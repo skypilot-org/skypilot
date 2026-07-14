@@ -370,8 +370,20 @@ def _resolve_server_config_path() -> Optional[str]:
 
 
 def get_server_config() -> config_utils.Config:
-    """Returns the server config."""
-    return _get_config_from_path(_resolve_server_config_path())
+    """Returns the effective server config.
+
+    This is the config file plus the DB-stored config overlay when the
+    server is backed by a database, read fresh from the backing store(s) on
+    every call. Unlike `to_dict()`, it is not affected by request-level
+    client config overrides (see `override_skypilot_config`), so it always
+    reflects the server's own config rather than the requesting client's.
+    """
+    server_config_path = _resolve_server_config_path()
+    content = None
+    if server_config_path is not None:
+        with open(server_config_path, 'rb') as f:
+            content = f.read()
+    return _compose_server_config(server_config_path, content)[0]
 
 
 def get_nested(keys: Tuple[str, ...],
@@ -1047,6 +1059,42 @@ def _swap_in_server_config(generation: int, config: config_utils.Config,
         config_context.loaded_generation = generation
 
 
+def _compose_server_config(
+    server_config_path: Optional[str],
+    content: Optional[bytes],
+) -> Tuple[config_utils.Config, Optional[str], Optional[str], Optional[str]]:
+    """Builds the effective server config: config file + DB-stored overlay.
+
+    Returns (server_config, file_db_url, db_url, db_value).
+    """
+    server_config = config_utils.Config()
+    file_db_url = None
+    if server_config_path is not None:
+        assert content is not None
+        server_config, file_db_url = _parse_and_validate_config(
+            server_config_path, content)
+    # The parse above moved a db url specified in the config file to the env
+    # var.
+    db_url = os.environ.get(constants.ENV_VAR_DB_CONNECTION_URI)
+    db_value = None
+    if db_url:
+        if len(server_config.keys()) > 1:
+            raise ValueError(
+                'If db config is specified, no other config is allowed')
+        logger.debug('retrieving config from database')
+        db_value = _read_config_yaml_value()
+        if db_value is not None:
+            db_config = config_utils.Config(yaml_utils.safe_load(db_value))
+            db_config.pop_nested(('db',), None)
+            if db_config:
+                server_config = overlay_skypilot_config(server_config,
+                                                        db_config)
+    if sky_logging.will_log(logger, sky_logging.DEBUG):
+        logger.debug(f'server config: \n'
+                     f'{config_utils.dump_redacted_yaml(server_config)}')
+    return server_config, file_db_url, db_url, db_value
+
+
 def _reload_config_as_server(cached_only: bool = False) -> bool:
     """Loads the server config, reusing the last load if its source is
     unchanged. With `cached_only`, only that reuse is tried.
@@ -1090,31 +1138,8 @@ def _reload_config_as_server(cached_only: bool = False) -> bool:
     if cached_only:
         return False
 
-    server_config = config_utils.Config()
-    file_db_url = None
-    if server_config_path is not None:
-        assert content is not None
-        server_config, file_db_url = _parse_and_validate_config(
-            server_config_path, content)
-    # The parse above moved a db url specified in the config file to the env
-    # var.
-    db_url = os.environ.get(constants.ENV_VAR_DB_CONNECTION_URI)
-    db_value = None
-    if db_url:
-        if len(server_config.keys()) > 1:
-            raise ValueError(
-                'If db config is specified, no other config is allowed')
-        logger.debug('retrieving config from database')
-        db_value = _read_config_yaml_value()
-        if db_value is not None:
-            db_config = config_utils.Config(yaml_utils.safe_load(db_value))
-            db_config.pop_nested(('db',), None)
-            if db_config:
-                server_config = overlay_skypilot_config(server_config,
-                                                        db_config)
-    if sky_logging.will_log(logger, sky_logging.DEBUG):
-        logger.debug(f'server config: \n'
-                     f'{config_utils.dump_redacted_yaml(server_config)}')
+    (server_config, file_db_url, db_url,
+     db_value) = _compose_server_config(server_config_path, content)
     config = copy.deepcopy(server_config)
     with _server_config_swap_lock:
         generation = next(_server_config_generations)
