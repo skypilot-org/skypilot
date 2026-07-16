@@ -1,5 +1,6 @@
 """Unit tests for sky.server.requests.executor module."""
 import asyncio
+import builtins
 import concurrent.futures
 import functools
 import gc
@@ -7,6 +8,8 @@ import os
 import pathlib
 import pickle
 import queue as queue_lib
+import subprocess
+import sys
 import textwrap
 import threading
 import time
@@ -4168,3 +4171,63 @@ def test_worker_releases_user_lock_before_backing_off(pause_harness,
     worker.process_request(pool, queue)
 
     assert events == ['release', 'wait']
+
+
+def test_executor_initializer_preloads_networkx():
+    """executor_initializer preloads networkx while module import stays lazy."""
+    script = """
+import sys
+from unittest import mock
+
+from sky.server.requests import executor
+
+assert 'networkx' not in sys.modules, (
+    'networkx should remain lazily imported at module load time'
+)
+
+with mock.patch.object(executor.setproctitle, 'setproctitle'), \\
+     mock.patch.object(executor.metrics_lib,
+                       'register_multiproc_cleanup_atexit'), \\
+     mock.patch.object(executor.plugins, 'load_plugins'), \\
+     mock.patch.object(executor.threading, 'Thread'):
+    executor.executor_initializer('long')
+
+assert 'networkx' in sys.modules
+nx = sys.modules['networkx']
+assert hasattr(nx, 'DiGraph')
+assert hasattr(nx, 'topological_generations')
+assert list(nx.topological_sort(nx.DiGraph())) == []
+"""
+    proc = subprocess.run(
+        [sys.executable, '-c', script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (f'stdout:\n{proc.stdout}\n'
+                                  f'stderr:\n{proc.stderr}')
+
+
+def test_executor_initializer_swallows_networkx_import_error(monkeypatch):
+    """Preload failures log a warning instead of breaking the pool."""
+    real_import = builtins.__import__
+
+    def _failing_import(name, *args, **kwargs):
+        if name == 'networkx' or name.startswith('networkx.'):
+            raise RuntimeError('simulated networkx import failure')
+        return real_import(name, *args, **kwargs)
+
+    warnings = []
+    monkeypatch.setattr(executor.setproctitle, 'setproctitle', lambda _: None)
+    monkeypatch.setattr(executor.metrics_lib,
+                        'register_multiproc_cleanup_atexit', lambda: None)
+    monkeypatch.setattr(executor.plugins, 'load_plugins', lambda _: None)
+    monkeypatch.setattr(executor.threading, 'Thread', mock.Mock())
+    monkeypatch.setattr(executor.logger, 'warning', warnings.append)
+    monkeypatch.delitem(sys.modules, 'networkx', raising=False)
+    monkeypatch.setattr(builtins, '__import__', _failing_import)
+
+    executor.executor_initializer('long')
+
+    assert any('Failed to preload networkx in executor worker' in w and
+               'simulated networkx import failure' in w for w in warnings)
