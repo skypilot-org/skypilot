@@ -726,8 +726,6 @@ OVERRIDEABLE_CONFIG_KEYS_IN_TASK: List[Tuple[str, ...]] = [
     ('pbs', 'qsub_options'),
     ('pbs', 'select_resources'),
     ('pbs', 'place'),
-    ('pbs', 'quota'),
-    ('pbs', 'cpu_queue'),
     ('active_workspace',),
 ]
 # When overriding the SkyPilot configs on the API server with the client one,
@@ -1101,8 +1099,7 @@ ALL_CLOUDS = ('aws', 'azure', 'gcp', 'ibm', 'lambda', 'scp', 'oci',
               'kubernetes', 'runpod', 'vast', 'vsphere', 'cudo', 'fluidstack',
               'paperspace', 'primeintellect', 'do', 'nebius', 'ssh', 'slurm',
               'pbs', 'hyperbolic', 'seeweb', 'shadeform', 'yotta', 'mithril',
-              'modal',
-              'verda')
+              'modal', 'verda')
 # END constants used for service catalog.
 
 # The user ID of the SkyPilot system.
