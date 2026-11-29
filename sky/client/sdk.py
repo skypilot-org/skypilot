@@ -1157,6 +1157,7 @@ def exec(  # pylint: disable=redefined-builtin
     dryrun: bool = False,
     down: bool = False,  # pylint: disable=redefined-outer-name
     backend: Optional['backends.Backend'] = None,
+    idempotency_key: Optional[str] = None,
 ) -> server_common.RequestId[Tuple[Optional[int],
                                    Optional['backends.ResourceHandle']]]:
     """Executes a task on an existing cluster.
@@ -1193,6 +1194,10 @@ def exec(  # pylint: disable=redefined-builtin
           up, the cluster will not be torn down for debugging purposes.
         backend: backend to use.  If None, use the default backend
           (CloudVMRayBackend).
+        idempotency_key: A UUID naming this exec. Calling exec again with
+          the same key and arguments, e.g. after losing the response, returns
+          the request the first call created instead of executing the task
+          again.
 
     Returns:
         The request ID of the exec request.
@@ -1212,6 +1217,7 @@ def exec(  # pylint: disable=redefined-builtin
         sky.exceptions.NotSupportedError: if the specified cluster is a
           controller that does not support this operation.
     """
+    headers = client_common.idempotency_headers(idempotency_key)
     if dryrun:
         usage_lib.skip_scarf_ping_for_current_operation()
     dag = dag_utils.convert_entrypoint_to_dag(task)
@@ -1229,7 +1235,11 @@ def exec(  # pylint: disable=redefined-builtin
     )
 
     response = server_common.make_authenticated_request(
-        'POST', '/exec', json=json.loads(body.model_dump_json()), timeout=5)
+        'POST',
+        '/exec',
+        json=json.loads(body.model_dump_json()),
+        headers=headers,
+        timeout=5)
     return server_common.get_request_id(response)
 
 

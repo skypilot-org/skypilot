@@ -91,6 +91,7 @@ from sky.server.auth import sa_token_cache
 from sky.server.auth import sessions as auth_sessions
 from sky.server.blob import blob_storage as bs
 from sky.server.requests import executor
+from sky.server.requests import idempotency
 from sky.server.requests import log_provider
 from sky.server.requests import payloads
 from sky.server.requests import preconditions
@@ -304,10 +305,31 @@ class RBACMiddleware(middleware_utils.ASGIMiddleware):
 
 
 class RequestIDMiddleware(middleware_utils.ASGIMiddleware):
-    """Middleware to add a request ID to each request."""
+    """Middleware to add a request ID to each request.
+
+    Also records the request's idempotency key. A request that takes one is
+    recorded under an ID derived from it where it is scheduled, since its name
+    and the user it runs as are not known here (see
+    sky.server.requests.idempotency); its endpoint stores that ID back in
+    request.state.request_id for the response header.
+    """
 
     async def on_request(self, request: fastapi.Request):
         request.state.request_id = requests_lib.get_new_request_id()
+        try:
+            idempotency.set_request_key(
+                idempotency.parse_key(
+                    request.headers.get(
+                        server_constants.IDEMPOTENCY_KEY_HEADER)))
+        except ValueError:
+            middleware_utils.mark_rejection(
+                request, middleware_utils.REJECT_REASON_IDEMPOTENCY_KEY)
+            return fastapi.responses.JSONResponse(
+                status_code=400,
+                content={
+                    'detail': (f'{server_constants.IDEMPOTENCY_KEY_HEADER} '
+                               'must be a UUID.')
+                })
         return None
 
     def on_response(self, request: fastapi.Request, status_code: int,
@@ -1518,6 +1540,22 @@ def handle_invalid_user_id_error(request: fastapi.Request,
                                           content={'detail': str(e)})
 
 
+@app.exception_handler(exceptions.IdempotencyKeyError)
+def handle_idempotency_key_error(request: fastapi.Request,
+                                 e: exceptions.IdempotencyKeyError):
+    del request  # request is not used
+    return fastapi.responses.JSONResponse(status_code=400,
+                                          content={'detail': str(e)})
+
+
+@app.exception_handler(exceptions.IdempotencyKeyConflictError)
+def handle_idempotency_key_conflict_error(
+        request: fastapi.Request, e: exceptions.IdempotencyKeyConflictError):
+    del request  # request is not used
+    return fastapi.responses.JSONResponse(status_code=409,
+                                          content={'detail': str(e)})
+
+
 @app.exception_handler(exceptions.ConcurrentWorkerExhaustedError)
 def handle_concurrent_worker_exhausted_error(
         request: fastapi.Request, e: exceptions.ConcurrentWorkerExhaustedError):
@@ -2712,7 +2750,7 @@ async def exec(request: fastapi.Request, exec_body: payloads.ExecBody) -> None:
     """Executes a task on an existing cluster."""
     cluster_name = exec_body.cluster_name
     await _reject_cluster_write_for_unauthorized(request, cluster_name)
-    await executor.schedule_request_async(
+    request.state.request_id = await executor.schedule_request_async(
         request_id=request.state.request_id,
         request_name=request_names.RequestName.CLUSTER_EXEC,
         request_body=exec_body,
@@ -2725,6 +2763,18 @@ async def exec(request: fastapi.Request, exec_body: payloads.ExecBody) -> None:
         request_cluster_name=cluster_name,
         auth_user=request.state.auth_user,
     )
+
+
+@app.post('/exec/withdraw')
+async def exec_withdraw(
+        request: fastapi.Request,
+        body: payloads.RequestBody) -> responses.RequestWithdrawalResponse:
+    """Withdraws the idempotency key of an exec request."""
+    withdrawal = await executor.withdraw_request_async(
+        request_names.RequestName.CLUSTER_EXEC, body, execution.exec,
+        request.state.auth_user)
+    request.state.request_id = withdrawal.request_id
+    return withdrawal
 
 
 @app.post('/stop')
@@ -3844,6 +3894,8 @@ async def health(request: fastapi.Request) -> responses.APIHealthResponse:
         # dashboard can hide the config UI for non-admins when enabled)
         restrict_config_to_admins=rbac.restrict_config_to_admins(),
         sync_call_max_limit=executor.get_sync_call_max_limit(),
+        idempotent_requests=sorted(server_constants.REQUEST_NAME_PREFIX + name
+                                   for name in idempotency.KEYED_REQUESTS),
     )
 
 

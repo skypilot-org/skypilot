@@ -11,7 +11,7 @@ from sky.skylet import runtime_utils
 # based on version info is needed.
 # For more details and code guidelines, refer to:
 # https://docs.skypilot.co/en/latest/developers/CONTRIBUTING.html#backward-compatibility-guidelines
-API_VERSION = 74  # managed jobs queue `include_counts`
+API_VERSION = 75  # idempotency keys on jobs launch and exec
 
 # The minimum peer API version that the code should still work with.
 # Notes (dev):
@@ -84,6 +84,14 @@ IMPERSONATE_USER_HEADER = 'X-SkyPilot-Impersonate-User'
 # server ignores the header and runs the request as the service account
 # itself, so the client refuses to send it.
 MIN_IMPERSONATION_API_VERSION = 68
+
+# The HTTP header carrying a client-chosen idempotency key (a UUID) for a
+# request that creates a request (see sky/server/requests/idempotency.py).
+IDEMPOTENCY_KEY_HEADER = 'X-SkyPilot-Idempotency-Key'
+# Minimum server API version that honors IDEMPOTENCY_KEY_HEADER. An older
+# server ignores the header and a retry can run the request twice, so the
+# client refuses to send it.
+MIN_IDEMPOTENCY_KEY_API_VERSION = 75
 
 # Minimum API version that supports Sky Batch (sky.batch module).
 MIN_BATCH_API_VERSION = 49

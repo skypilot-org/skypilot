@@ -832,6 +832,16 @@ class RequestAlreadyExistsError(Exception):
     pass
 
 
+class IdempotencyKeyError(Exception):
+    """Raised when a request cannot take the idempotency key it is sent with,
+    or a withdrawal is sent without one."""
+
+
+class IdempotencyKeyConflictError(Exception):
+    """Raised when an idempotency key was withdrawn, or used with a different
+    payload."""
+
+
 class PermissionDeniedError(Exception):
     """Raised when a user does not have permission to access a resource."""
     pass
