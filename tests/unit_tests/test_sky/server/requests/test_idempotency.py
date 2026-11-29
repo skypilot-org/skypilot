@@ -15,8 +15,10 @@ from fastapi.testclient import TestClient
 import pytest
 
 from sky import exceptions
+from sky import models
 from sky.client import common as client_common
 from sky.jobs import utils as managed_jobs_utils
+from sky.server import caller_usage
 from sky.server import constants as server_constants
 from sky.server import server
 from sky.server import versions
@@ -413,6 +415,26 @@ def test_a_launch_that_wins_the_race_is_returned_by_the_withdrawal(
     assert withdrawal.request_id == request_id
     assert withdrawal.status == 'PENDING'
     assert queue.request_ids == [request_id]
+
+
+def test_a_direct_retry_of_an_impersonated_launch_returns_it(queue):
+    """A service account acting for the user is attribution, not part of
+    the request: the user retrying directly replays it."""
+    key = str(uuid.uuid4())
+
+    async def impersonated() -> str:
+        caller_usage.set_impersonator(
+            models.User(id='sa-automation', name='automation'))
+        return await _launch_directly(key)
+
+    async def attempts():
+        first = await asyncio.create_task(impersonated())
+        return first, await asyncio.create_task(_launch_directly(key))
+
+    first, retry = asyncio.run(attempts())
+    assert retry == first
+    assert _stored(first).request_body.impersonator_id == 'sa-automation'
+    assert queue.request_ids == [first]
 
 
 def test_concurrent_replays_queue_one_launch(queue):
