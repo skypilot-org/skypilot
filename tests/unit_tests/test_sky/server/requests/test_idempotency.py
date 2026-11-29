@@ -154,6 +154,30 @@ def test_a_key_reused_with_other_arguments_is_refused(client, queue):
     assert len(queue.request_ids) == 1
 
 
+@pytest.mark.parametrize('change', [
+    {
+        'file_mounts_blob_id': 'other-upload'
+    },
+    {
+        'override_skypilot_config': {
+            'active_workspace': 'other'
+        }
+    },
+])
+def test_a_key_reused_with_other_uploads_or_config_is_refused(
+        client, queue, change):
+    key = str(uuid.uuid4())
+    _launch(client, key)
+    response = _launch(
+        client, key,
+        payloads.JobsLaunchBody(**{
+            **_launch_body().model_dump(),
+            **change
+        }))
+    assert response.status_code == 409
+    assert len(queue.request_ids) == 1
+
+
 def test_a_replay_from_a_restarted_client_returns_the_request(client, queue):
     """The caller's context, e.g. its usage run ID and entrypoint, changes
     when the client restarts; only the request's arguments must match."""
@@ -162,6 +186,10 @@ def test_a_replay_from_a_restarted_client_returns_the_request(client, queue):
     restarted = _launch_body()
     restarted.env_vars[usage_constants.USAGE_RUN_ID_ENV_VAR] = 'another-run'
     restarted.entrypoint_command = 'another command'
+    client.headers.update({
+        server_constants.API_VERSION_HEADER: str(server_constants.API_VERSION),
+        server_constants.VERSION_HEADER: '1.0.0-dev0',
+    })
     replay = _launch(client, key, restarted)
     assert replay.status_code == 200
     assert _request_id(replay) == _request_id(first)

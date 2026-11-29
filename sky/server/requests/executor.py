@@ -2186,20 +2186,20 @@ async def _create_request_async(request_id: str,
     return request
 
 
-async def schedule_request_async(
-        request_id: str,
-        request_name: request_names.RequestName,
-        request_body: payloads.RequestBody,
-        func: Callable[P, Any],
-        request_cluster_name: Optional[str] = None,
-        ignore_return_value: bool = False,
-        schedule_type: api_requests.ScheduleType = (
-            api_requests.ScheduleType.LONG),
-        is_skypilot_system: bool = False,
-        precondition: Optional[preconditions.Precondition] = None,
-        retryable: bool = False,
-        auth_user: Optional[models.User] = None,
-        active_workspace: Optional[str] = None) -> str:
+async def schedule_request_async(request_id: str,
+                                 request_name: request_names.RequestName,
+                                 request_body: payloads.RequestBody,
+                                 func: Callable[P, Any],
+                                 request_cluster_name: Optional[str] = None,
+                                 ignore_return_value: bool = False,
+                                 schedule_type: api_requests.ScheduleType = (
+                                     api_requests.ScheduleType.LONG),
+                                 is_skypilot_system: bool = False,
+                                 precondition: Optional[
+                                     preconditions.Precondition] = None,
+                                 retryable: bool = False,
+                                 auth_user: Optional[models.User] = None,
+                                 active_workspace: Optional[str] = None) -> str:
     """Schedule a request for execution.
 
     The request is queued for a worker process unless the execution policy
@@ -2335,7 +2335,8 @@ async def withdraw_request_async(
         exceptions.IdempotencyKeyError: The HTTP request carries no key, or
             request_name does not accept one.
     """
-    user_id = await _stamp_request_body_async(request_body, auth_user,
+    user_id = await _stamp_request_body_async(request_body,
+                                              auth_user,
                                               is_skypilot_system=False,
                                               active_workspace=None)
     request_id = idempotency.request_id(request_name, user_id)
