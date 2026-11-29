@@ -422,21 +422,23 @@ def test_a_launch_that_wins_the_race_is_returned_by_the_withdrawal(
 def test_a_direct_retry_of_an_impersonated_launch_returns_it(queue):
     """A service account acting for the user is attribution, not part of
     the request: the user retrying directly replays it. Both attempts are
-    authenticated as the user, as ImpersonationMiddleware leaves them."""
+    authenticated as the user, as ImpersonationMiddleware leaves them; the
+    body names another user, so the ID must come from the authenticated one."""
     key = str(uuid.uuid4())
-    alice = models.User(id=_ALICE, name='alice')
+    carol = models.User(id='ca11ab1e', name='carol')
 
     async def impersonated() -> str:
         caller_usage.set_impersonator(
             models.User(id='sa-automation', name='automation'))
-        return await _launch_directly(key, alice)
+        return await _launch_directly(key, carol)
 
     async def attempts():
         first = await asyncio.create_task(impersonated())
-        return first, await asyncio.create_task(_launch_directly(key, alice))
+        return first, await asyncio.create_task(_launch_directly(key, carol))
 
     first, retry = asyncio.run(attempts())
-    assert retry == first == _keyed_id('sky.jobs.launch', _ALICE, key)
+    assert retry == first == _keyed_id('sky.jobs.launch', carol.id, key)
+    assert _stored(first).user_id == carol.id
     stored = _stored(first).request_body
     assert stored.authenticated is True
     assert stored.impersonator_id == 'sa-automation'
