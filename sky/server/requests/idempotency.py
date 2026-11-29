@@ -45,7 +45,8 @@ KEYED_REQUESTS = frozenset({
 # Request body fields that describe the caller's process rather than the
 # request: its env vars (e.g. the usage run ID), the command it was started
 # with, how it reached the server, where its config file is (the config itself,
-# `override_skypilot_config`, is compared) and its client version.
+# `override_skypilot_config`, is compared), its client version, and the service
+# account that acted for the user, if any (the user is part of the request ID).
 _CALLER_CONTEXT_FIELDS = frozenset({
     'env_vars',
     'entrypoint',
@@ -54,6 +55,8 @@ _CALLER_CONTEXT_FIELDS = frozenset({
     'override_skypilot_config_path',
     'client_version',
     'client_api_version',
+    'impersonator_id',
+    'impersonator_name',
 })
 
 # The status message of a withdrawal placeholder.
