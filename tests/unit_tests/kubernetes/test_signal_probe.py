@@ -185,14 +185,26 @@ def test_install_command_reloads_our_own_profile():
     install = cmd.index(f'cp "$tmp" {apparmor.STAGING_PATH}')
     # Last occurrence: the final reload after the staged install (an earlier
     # one exists on the config-managed symlink branch).
-    reload_ = cmd.rindex(
-        f'apparmor_parser -r --skip-cache {apparmor.PROFILE_PATH}')
+    reload_ = cmd.rindex(f'apparmor_parser -r --skip-read-cache --write-cache '
+                         f'{apparmor.PROFILE_PATH}')
     # The reload is unconditional after the install: identical files flow
     # through cp + apparmor_parser -r again.
     assert reload_ > install
     # And a config-managed symlink is detected before any write, so the
     # link is reloaded through, never replaced.
     assert cmd.index(f'[ -L {apparmor.PROFILE_PATH} ]') < install
+
+
+def test_install_command_refreshes_the_compiled_cache():
+    """`--skip-cache` alone would leave a stale compiled cache behind: the
+    boot loader prefers a cache newer than the profile file, and a
+    config-managed symlink's target mtime cannot invalidate one, so the fix
+    could revert on the next reboot. Both reloads must skip reading the
+    cache and rewrite it."""
+    cmd = apparmor.install_profile_cmd('')
+    flags = '--skip-read-cache --write-cache'
+    # Once on the config-managed symlink branch, once after the install.
+    assert cmd.count(f'apparmor_parser -r {flags} ') == 2
 
 
 def test_install_command_matches_the_signal_rule_not_ptrace():
