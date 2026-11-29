@@ -26,6 +26,7 @@ from sky.server.requests import payloads
 from sky.server.requests import request_names
 from sky.server.requests import requests as requests_lib
 from sky.skylet import constants
+from sky.usage import constants as usage_constants
 
 _HEADER = server_constants.IDEMPOTENCY_KEY_HEADER
 _ALICE = 'abcd1234'
@@ -144,13 +145,27 @@ def test_a_replayed_launch_returns_the_recorded_request(client, queue):
     assert queue.request_ids == [_request_id(first)]
 
 
-def test_a_key_reused_with_another_payload_is_refused(client, queue):
+def test_a_key_reused_with_other_arguments_is_refused(client, queue):
     key = str(uuid.uuid4())
     _launch(client, key)
     response = _launch(client, key, _launch_body(run='echo other'))
     assert response.status_code == 409
-    assert 'different payload' in response.json()['detail']
+    assert 'different arguments' in response.json()['detail']
     assert len(queue.request_ids) == 1
+
+
+def test_a_replay_from_a_restarted_client_returns_the_request(client, queue):
+    """The caller's context, e.g. its usage run ID and entrypoint, changes
+    when the client restarts; only the request's arguments must match."""
+    key = str(uuid.uuid4())
+    first = _launch(client, key)
+    restarted = _launch_body()
+    restarted.env_vars[usage_constants.USAGE_RUN_ID_ENV_VAR] = 'another-run'
+    restarted.entrypoint_command = 'another command'
+    replay = _launch(client, key, restarted)
+    assert replay.status_code == 200
+    assert _request_id(replay) == _request_id(first)
+    assert queue.request_ids == [_request_id(first)]
 
 
 def test_another_user_never_reaches_the_request_of_a_key(client, queue):
@@ -222,6 +237,17 @@ def test_a_malformed_key_is_refused(client, queue, path):
         response = _post(client, path, body, 'not-a-uuid')
     assert response.status_code == 400
     assert _HEADER in response.json()['detail']
+    assert queue.request_ids == []
+
+
+def test_a_prepared_request_refuses_a_key(client, queue):
+    response = client.post('/jobs/wait',
+                           json=_json(
+                               payloads.JobsWaitBody(job_id=1,
+                                                     env_vars=_env(_ALICE))),
+                           headers={_HEADER: str(uuid.uuid4())})
+    assert response.status_code == 400
+    assert 'does not accept' in response.json()['detail']
     assert queue.request_ids == []
 
 

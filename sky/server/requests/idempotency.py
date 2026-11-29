@@ -7,7 +7,10 @@ random one:
 
 - Sending the request again with the same key, e.g. after its response was
   lost, returns the request the first attempt recorded instead of creating a
-  second one. The same key with a different payload is refused.
+  second one. The same key with different arguments is refused. The
+  arguments are the fields the request's body adds to `RequestBody`; the
+  caller's context (its env vars, entrypoint, config overrides) may differ
+  between attempts, e.g. after the client restarts.
 - The ID is namespaced by the caller, so a key never reaches another user's
   request.
 - The key can be withdrawn (``POST /jobs/launch/withdraw``,
@@ -24,7 +27,7 @@ cleared whenever the server starts.
 """
 import contextvars
 import json
-from typing import Optional
+from typing import Any, Dict, Optional
 import uuid
 
 from sky import exceptions
@@ -72,6 +75,21 @@ def set_request_key(key: Optional[str]) -> None:
     _request_key.set(key)
 
 
+def refuse_key(request_name: request_names.RequestName) -> None:
+    """Refuses an idempotency key sent with a request that does not take one.
+
+    Args:
+        request_name: The name of the request, without the 'sky.' prefix.
+
+    Raises:
+        exceptions.IdempotencyKeyError: The HTTP request carries a key.
+    """
+    if _request_key.get() is not None:
+        raise exceptions.IdempotencyKeyError(
+            f'{server_constants.REQUEST_NAME_PREFIX + request_name} does not '
+            f'accept the {server_constants.IDEMPOTENCY_KEY_HEADER} header.')
+
+
 def request_id(request_name: request_names.RequestName,
                user_id: str) -> Optional[str]:
     """Returns the ID of a request under the current HTTP request's key.
@@ -87,15 +105,20 @@ def request_id(request_name: request_names.RequestName,
     Raises:
         exceptions.IdempotencyKeyError: The request does not accept a key.
     """
+    if request_name not in KEYED_REQUESTS:
+        refuse_key(request_name)
+        return None
     key = _request_key.get()
     if key is None:
         return None
     name = server_constants.REQUEST_NAME_PREFIX + request_name
-    if request_name not in KEYED_REQUESTS:
-        raise exceptions.IdempotencyKeyError(
-            f'{name} does not accept the '
-            f'{server_constants.IDEMPOTENCY_KEY_HEADER} header.')
     return str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([name, user_id, key])))
+
+
+def _arguments(request_body: payloads.RequestBody) -> Dict[str, Any]:
+    """The fields a request's body adds to `RequestBody`."""
+    return request_body.model_dump(
+        exclude=set(payloads.RequestBody.model_fields))
 
 
 def is_replay(held: Optional[api_requests.Request],
@@ -111,15 +134,15 @@ def is_replay(held: Optional[api_requests.Request],
 
     Raises:
         exceptions.IdempotencyKeyConflictError: The key was withdrawn, or
-            used with a different payload.
+            used with different arguments.
     """
     if held is None:
         return False
     if held.status_msg == WITHDRAWN_STATUS_MSG:
         raise exceptions.IdempotencyKeyConflictError(
             f'The idempotency key of request {held.request_id} was withdrawn.')
-    if held.request_body.model_dump() != request_body.model_dump():
+    if _arguments(held.request_body) != _arguments(request_body):
         raise exceptions.IdempotencyKeyConflictError(
             f'Request {held.request_id} was submitted with this idempotency '
-            'key and a different payload.')
+            'key and different arguments.')
     return True
