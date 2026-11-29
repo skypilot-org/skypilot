@@ -23,8 +23,7 @@ SKY = os.path.join(os.path.dirname(__file__), '..', '.venv', 'bin', 'sky')
 RESULTS_CSV = os.path.join(os.path.dirname(__file__), 'results.csv')
 JOB_YAML = os.path.join(os.path.dirname(__file__), 'job.yaml')
 NUM_NODES = 4
-POLL_INTERVAL = 2  # seconds between log checks
-TIMEOUT = 600  # seconds before giving up (10 min)
+JOB_TIMEOUT = 900  # seconds for job completion (15 min)
 
 # Pre-pull the SkyPilot image into Kind (warm baseline)
 def pre_pull_sky_image():
@@ -45,35 +44,22 @@ def pre_pull_sky_image():
     print("  Image pre-pull complete.")
 
 
-def get_pod_info():
-    """Get all pods for the cluster (head + workers)."""
-    result = subprocess.run(
-        ['kubectl', 'get', 'pods', '-n', 'default', '-l', 'skypilot-cluster',
-         '-o', 'jsonpath={range .items[*]}{.metadata.name}{"\t"}{.status.phase}{"\t"}{.status.podIP}{"\n"}{end}'],
-        capture_output=True, text=True
-    )
-    pods = {}
-    for line in result.stdout.strip().split('\n'):
-        if line:
-            parts = line.split('\t')
-            if len(parts) >= 2:
-                pod_name = parts[0]
-                phase = parts[1]
-                pods[pod_name] = {'phase': phase, 'ip': parts[2] if len(parts) > 2 else ''}
-    return pods
-
-
 def submit_job():
-    """Submit the job and return the job ID and full output."""
+    """Submit the job and return the job ID and full output.
+    
+    Waits for job completion and captures the full streaming output
+    which includes rank timestamps.
+    """
     print(f"  Submitting job via: {SKY} jobs launch {JOB_YAML}")
     # Use subprocess.run with timeout and input 'y' to automatically accept the prompt
+    # Extended timeout for job completion (up to 15 min)
     process = subprocess.run(
         [SKY, 'jobs', 'launch', JOB_YAML],
         input='y\n',
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
-        timeout=300  # 5 min timeout
+        timeout=JOB_TIMEOUT  # 15 min timeout
     )
     output = process.stdout
     
@@ -122,9 +108,12 @@ def measure_trial(warm=True):
     
     T0 = time.time()  # Time when we start measuring
     
-    # Submit the job
+    # Submit the job (this blocks until the job completes)
     try:
         job_id, output = submit_job()
+    except subprocess.TimeoutExpired:
+        print(f"  ERROR: Job timed out after {JOB_TIMEOUT}s")
+        return None
     except Exception as e:
         print(f"  ERROR: Could not submit job: {e}")
         return None
@@ -132,25 +121,29 @@ def measure_trial(warm=True):
     print(f"  Job ID: {job_id}")
     print(f"  T0 (launch time): {datetime.fromtimestamp(T0).strftime('%H:%M:%S.%f')[:-3]}")
     
-    # Extract timestamps from job output (they're printed during job execution)
+    # Extract timestamps from the full job output (including streaming logs)
     all_timestamps = extract_timestamps_from_output(output)
     all_found = len(all_timestamps) >= NUM_NODES
     
     if not all_found:
         print(f"  WARNING: Only got {len(all_timestamps)} of {NUM_NODES} ranks")
         print(f"  Available timestamps: {all_timestamps}")
+    else:
+        print(f"  All {NUM_NODES} ranks captured in job output!")
     
     T9 = max(all_timestamps.values()) if all_timestamps else T0
     time_to_all = T9 - T0
     
-    # Compute PENDING and STARTING durations
+    # Compute PENDING and STARTING durations  
     t_pending = time.time() - T0  # From launch until job completes (approximation)
     t_starting = time.time() - T0  # Approximation until all Running
     
     print(f"\n  --- Results ---")
     print(f"  time-to-all-ranks-running: {time_to_all:.2f}s")
-    print(f"  PENDING duration (approx): {t_pending:.2f}s")
-    print(f"  STARTING duration (approx): {t_starting:.2f}s")
+    print(f"  Ranks found: {len(all_timestamps)}/{NUM_NODES}")
+    if all_timestamps:
+        print(f"  Individual rank times (sorted): {dict(sorted(all_timestamps.items()))}")
+    print(f"  Job total duration: {t_pending:.2f}s")
     
     # Record to CSV
     row = {

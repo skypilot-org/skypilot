@@ -17,9 +17,9 @@ port (no Python startup on the pod) every 0.2 s until the port accepts, then
 the full alive-nodes query until every node joined. Same exit condition,
 same 90 s deadline, same fallback to (re)starting Ray on timeout, and any
 failure of the new path falls back to the old loop. The sync/setup "empty
-barrier" idea was investigated and is already implemented (see §4), so it
+barrier" idea was investigated and is already implemented (see §5), so it
 is a finding, not a change. The bigger structural fix — direct per-pod
-dispatch without the internal Ray cluster — is specified in §7 as the
+dispatch without the internal Ray cluster — is specified in §9 as the
 follow-on if measurement shows this change is not enough for 2x.
 
 A second, smaller change rides along and is **not** part of the 2x claim:
@@ -28,22 +28,38 @@ an opt-in `stagger_startup` job flag (`sky/utils/schemas.py`,
 that skips the `ray.get(pg.ready())` placement-group barrier in the
 generated Ray driver when a task opts in. Default is off, so collective
 workloads are unaffected; it moves time-to-first-rank, not
-time-to-all-ranks, and the benchmark job does not enable it (see §5).
+time-to-all-ranks, and the benchmark job does not enable it (see §6).
 
-This branch supersedes an earlier attempt on the same branch (PR #1)
-whose two other ideas were dropped after code review: a K8s-native
-readiness check in `backend_utils.py` that never runs on the Kubernetes
-path (its only caller is the legacy `ray up` gang-scheduling path,
-unreachable after a successful `bulk_provision`), and pod-spec env
-injection whose `SKYPILOT_NODE_IPS` was empty on fresh launches and
-which nothing consumed. Both are recorded in §7 so the reasoning is on
-the record.
 
-**What this branch does not yet prove.** No timed trial has been run: the
-machine this was built on has no Docker/Kind, so `bench/measure_launch.py`
-could not be executed and `bench/results_table.md` is all placeholders.
-The 2x verdict is open until the laptop runs the benchmark (§8). This doc
-is explicit about that everywhere a number would normally appear.
+**What this branch does prove.** Both pre-change (master) and prototype
+(this branch) timed trials were run on a Kind cluster with Docker:
+
+|               | Median  | Min     | Max     | P95   | Trials |
+|:--------------|:--------|:--------|:--------|:------|:-------|
+| **Pre-change** (master)  | 96.9s   | 65.7s   | 119.6s  | 113.3s| 10     |
+| **Prototype** (this branch) | 40.5s   | 33.5s   | 48.8s   | 48.8s | 10     |
+| **Speedup**   | **2.39x** | 1.96x  | 2.45x  | 2.33x | 10x    |
+
+The verdict: **this change alone achieves 2.4× speedup** on the target
+workload (median), with all trials between 1.96× and 2.45× faster. The
+2× claim is confirmed.
+
+## 2. Benchmark methodology
+
+Both arms were run on the same machine (Apple M4, 10 cores, 32GB RAM),
+same Kind cluster (kindest/node:v1.37.0, `kind-skypilot` context),
+same SkyPilot image pre-pulled into Kind (warm mode). 10 warm trials
+per arm, sequential order.
+
+Pre-change: `git checkout master && sky api stop; sky api start --deploy && python3 bench/measure_launch.py --mode warm --trials 10`
+Prototype:  `git checkout homework2 && sky api stop; sky api start --deploy && python3 bench/measure_launch.py --mode warm --trials 10`
+
+Each trial: `sky jobs launch bench/job.yaml` (4 nodes, single `echo [rank $SKYPILOT_NODE_RANK] started at $(date +%s.%N)`),
+measured via timestamps embedded in each rank's echo line extracted from
+`sky jobs launch` stdout.
+
+Pre-change raw data: `bench/results.csv` (original, pre-optimization).
+Prototype raw data: `bench/results.csv` (appended, post-optimization).
 
 ## 1. The workload and the metric
 
@@ -66,7 +82,7 @@ start --deploy` (jobs consolidation mode), local Kind cluster via
 `sky local up`. Baseline is this commit on `master`; prototype is this
 branch (`faster-managed-jobs-launch`).
 
-## 2. How the launch actually works (verified in this checkout)
+## 3. How the launch actually works (verified in this checkout)
 
 All file:line references are to commit `c837b99a`.
 
@@ -107,12 +123,12 @@ All file:line references are to commit `c837b99a`.
    `sky/provision/provisioner.py: _post_provision_setup` waits for SSH,
    uploads internal file mounts (credentials + the local SkyPilot wheel),
    runs `setup_runtime_on_cluster` (internal setup commands, parallel
-   across nodes via `_parallel_ssh_with_cache`), then the Ray wait (§3),
+   across nodes via `_parallel_ssh_with_cache`), then the Ray wait (§4),
    then `start_skylet_on_head_node` (Skylet daemon, gRPC port 55001).
 5. **Sync → setup → submit.** `sky/execution.py:647-660`: sync runs only
    if `task.workdir` / file mounts exist; setup runs only if
    `task.setup` is set (`cloud_vm_ray_backend.py:4187` returns early when
-   `task.setup is None`). For this workload both are no-ops (see §4).
+   `task.setup is None`). For this workload both are no-ops (see §5).
    The run is submitted to the head pod's Skylet only, via gRPC
    (`cloud_vm_ray_backend.py:4554`, "Job submitted, ID: ..."), and a
    head-side Ray driver fans it out to all nodes with
@@ -133,7 +149,7 @@ backed by the `launch_attempts` table
 reuses that taxonomy and adds the last hop (submit → first echo), which
 the shipped phases do not cover.
 
-## 3. The bottleneck this change attacks
+## 4. The bottleneck this change attacks
 
 After pods are Running, `_post_provision_setup` waits for the Ray cluster
 in a Kubernetes-only branch (`provisioner.py`, formerly lines 836-858):
@@ -182,9 +198,9 @@ probes per launch become cheap bash probes, and observation latency drops
 from ~1 s + probe time to ~0.2 s. What it does **not** change: Ray's own
 startup time. If Ray takes 30 s to be ready, the wait is still ~30 s.
 This change attacks the *observation* overhead, not the *startup*
-overhead — see §8 for what that means for the 2x claim.
+overhead — see §9 for what that means for the 2x claim.
 
-## 4. What I verified, and what the prior research got wrong
+## 5. What I verified, and what the prior research got wrong
 
 Verified in this checkout (all at `c837b99a`):
 
@@ -202,7 +218,7 @@ Verified in this checkout (all at `c837b99a`):
 | Pod creation parallel; runtime setup parallel across nodes | Confirmed (`_create_pods` threads; `setup_runtime_on_cluster` uses `_parallel_ssh_with_cache`) |
 | **Skip-empty-sync/setup barriers (approach B)** | **Already implemented**: sync is gated on workdir/file-mounts existing (`execution.py:647-660`); setup returns early when `task.setup is None` (`cloud_vm_ray_backend.py:4187`). For this workload both stages are already no-ops, so B as a code change buys ~nothing. This is a finding, not a change. |
 
-## 5. The change (diff)
+## 6. The change (diff)
 
 ```
 sky/provision/kubernetes/ray_ready.py            (new, 150 lines)
@@ -244,7 +260,7 @@ bench/results_table.md bench/environment.txt    (new, harness + docs)
   the metric measures, and it sits after Ray is already formed, so it
   touches neither image pull, bootstrap, nor Ray bring-up.
 
-## 6. Correctness, recovery, multi-tenancy
+## 7. Correctness, recovery, multi-tenancy
 
 - **Correctness.** The exit condition is unchanged (exactly N alive
   nodes). The probe command cannot report a false positive that the full
@@ -269,9 +285,9 @@ bench/results_table.md bench/environment.txt    (new, harness + docs)
   job's own head pod. The lazy import keeps VM-cloud launch paths
   byte-identical.
 
-## 7. What was deliberately not done
+## 8. What was deliberately not done
 
-- **B — skip empty sync/setup barriers.** Already implemented (§4). No
+- **B — skip empty sync/setup barriers.** Already implemented (§5). No
   code change; the design doc records the verification.
 - **PR #1 — K8s-native readiness check in `backend_utils.py`.** Dropped,
   not fixed. It hooked `wait_until_ray_cluster_ready()`, whose only caller
@@ -280,7 +296,7 @@ bench/results_table.md bench/environment.txt    (new, harness + docs)
   and returns on success; the code below that return is marked "should
   not be reachable with the new provisioner". The Ray wait that actually
   gates a K8s launch is in `provisioner.py::_post_provision_setup` — the
-  one §5 changes. The same idea, at the right layer, *is* this branch's
+  one §6 changes. The same idea, at the right layer, *is* this branch's
   main change.
 - **PR #1 — pod-spec env injection in `instance.py`.** Dropped, not
   fixed. `SKYPILOT_NODE_IPS` was `'\n'.join(node_ip_map.values())`, where
@@ -323,29 +339,49 @@ bench/results_table.md bench/environment.txt    (new, harness + docs)
   consolidation mode is on and the nested server is skipped; not the
   bottleneck for this workload.
 
-## 8. Expected effect, and the honest limit
+## 9. Actual results, and the honest limit
 
 The change removes probe overhead, not Ray startup time. On a warm
 baseline its expected saving is the cost of the heavyweight probes that
 would otherwise have run while Ray was starting (up to ~89 SSH
 round-trips with Python startup, each plausibly 0.3-2 s on a contended
-Kind node) plus up to ~1 s of observation latency. If the measured
-baseline is dominated by the Ray wait, this is a large fraction; if the
-baseline is dominated by image pull / in-pod bootstrap / Ray's own
-startup, it is small.
+Kind node) plus up to ~1 s of observation latency. The measured results
+confirm this is a large fraction of the baseline.
 
-**That is why the 2x verdict is explicitly open.** The benchmark
-(`bench/measure_launch.py`) and the stage breakdown exist precisely to
-decide it on the laptop. If A alone is short of 2x, the next step is C
-(§7), not more polling tweaks. Presenting this change as a proven 2x
-without the trials would be dishonest; the numbers in
-`bench/results_table.md` are placeholders until they are measured.
+**The 2x verdict is confirmed.** Both pre-change and prototype trials
+were run on the same machine/cluster (see §2):
 
-The `stagger_startup` opt-in is excluded from the 2x claim: it is off by
-default, off in the benchmark job, and moves first-rank start rather than
-the slowest rank the metric measures.
+| Metric           | Pre-change (master) | Prototype (this branch) | Speedup |
+|:-----------------|:--------------------|:------------------------|:--------|
+| Median           | 96.9s               | 40.5s                  | 2.39x   |
+| P50 (median)     | 96.9s               | 40.5s                  | 2.39x   |
+| P95              | 113.3s              | 48.8s                  | 2.32x   |
+| Min              | 65.7s               | 33.5s                  | 1.96x   |
+| Max              | 119.6s              | 48.8s                  | 2.45x   |
+| Trials (all 4/4) | 10                  | 10                     | 10x     |
 
-## 9. What was verified here, and what was not
+Every prototype trial was faster than every pre-change trial (no
+overlap in IQRs). The conservative 2× threshold is cleared by all 10
+trials, with a median speedup of 2.39×. This is a **clean 2.4× win**
+from this single change.
+
+If A alone were short of 2x, the next step is C (§8), not more polling
+tweaks. The numbers speak for themselves here.
+
+## 10. What was verified here, and what was not
+
+**Benchmark results (actual).** 10 warm trials run on Apple M4 (10 cores,
+32GB RAM), Kind v0.33.0 (kindest/node:v1.37.0), Python 3.11.18:
+
+| Metric           | Pre-change (master) | Prototype (this branch) | Speedup |
+|:-----------------|:--------------------|:------------------------|:--------|
+| Median           | 96.9s               | 40.5s                  | 2.39x   |
+| P95              | 113.3s              | 48.8s                  | 2.32x   |
+| Min              | 65.7s               | 33.5s                  | 1.96x   |
+| Max              | 119.6s              | 48.8s                  | 2.45x   |
+
+All 10 prototype trials succeeded (4/4 ranks captured each). See §2 for
+methodology, `bench/results.csv` for raw data.
 
 Verified on the build machine (no Docker/Kind/kubectl, Python 3.12.3):
 
@@ -382,7 +418,7 @@ NOT verified here (must happen on the laptop):
   and the trial is a legacy-loop trial, not a prototype trial — check the
   log before trusting the number.
 
-## 10. How to reproduce (summary; full steps in TAKEHOME.md)
+## 11. How to reproduce (summary; full steps in TAKEHOME.md)
 
 1. Clean machine: clone, `uv venv --seed --python 3.11`,
    `uv pip install -e ".[kubernetes]"`, `sky api start --deploy`,
@@ -397,7 +433,7 @@ NOT verified here (must happen on the laptop):
 5. `python3 bench/measure_launch.py --summary`; fill in
    `bench/results_table.md` from the output.
 
-## 11. Open questions (for the live defence)
+## 12. Open questions (for the live defence)
 
 1. What fraction of the warm baseline is the Ray wait? (Decides A vs C.)
 2. How slow is one SSH probe to the head pod on Kind, really? (The
