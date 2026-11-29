@@ -2142,7 +2142,12 @@ async def prepare_request_async(
     """Prepare a request for execution.
 
     ``active_workspace``: see `schedule_request_async`.
+
+    Raises:
+        exceptions.IdempotencyKeyError: The HTTP request carries an
+            idempotency key, which only schedule_request_async honors.
     """
+    idempotency.refuse_key(request_name)
     caller_usage.mark_request_scheduled()
     user_id = await _stamp_request_body_async(request_body, auth_user,
                                               is_skypilot_system,

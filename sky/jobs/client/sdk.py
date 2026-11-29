@@ -203,7 +203,8 @@ def launch(
         idempotency_key: A UUID naming this launch. Launching again with the
             same key and arguments, e.g. after losing the response, returns
             the request the first launch created instead of launching another
-            job.
+            job. Pass ``job_group`` as a job id rather than a name, so a
+            retry resolves it to the same job.
         _need_confirmation: (Internal only) Whether to show a confirmation
             prompt before launching the job.
 
