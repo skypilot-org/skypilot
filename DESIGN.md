@@ -58,8 +58,8 @@ Each trial: `sky jobs launch bench/job.yaml` (4 nodes, single `echo [rank $SKYPI
 measured via timestamps embedded in each rank's echo line extracted from
 `sky jobs launch` stdout.
 
-Pre-change raw data: `bench/results.csv` (original, pre-optimization).
-Prototype raw data: `bench/results.csv` (appended, post-optimization).
+Pre-change raw data: `bench/results_pre_optimize.csv` (original, pre-optimization).
+Prototype raw data: `bench/results_post_optimize.csv` (appended, post-optimization).
 
 ## 1. The workload and the metric
 
@@ -80,7 +80,7 @@ metric (`kubectl delete pod` on one worker mid-run).
 Setup: SkyPilot from source at commit `c837b99a` (2026-11-28), `sky api
 start --deploy` (jobs consolidation mode), local Kind cluster via
 `sky local up`. Baseline is this commit on `master`; prototype is this
-branch (`faster-managed-jobs-launch`).
+branch (`homework2`).
 
 ## 3. How the launch actually works (verified in this checkout)
 
@@ -228,7 +228,8 @@ sky/backends/task_codegen.py                    (+43 / -6, stagger opt-in)
 sky/backends/cloud_vm_ray_backend.py            (+2, stagger plumbing)
 sky/utils/schemas.py                            (+6, stagger schema)
 bench/measure_launch.py bench/job.yaml
-bench/job-recovery.yaml bench/results.csv
+bench/job-recovery.yaml bench/results_post_optimize.csv
+bench/results_pre_optimize.csv
 bench/results_table.md bench/environment.txt    (new, harness + docs)
 ```
 
@@ -381,7 +382,7 @@ tweaks. The numbers speak for themselves here.
 | Max              | 119.6s              | 48.8s                  | 2.45x   |
 
 All 10 prototype trials succeeded (4/4 ranks captured each). See §2 for
-methodology, `bench/results.csv` for raw data.
+methodology, `bench/results_post_optimize.csv` for raw data.
 
 Verified on the build machine (no Docker/Kind/kubectl, Python 3.12.3):
 
@@ -426,22 +427,9 @@ NOT verified here (must happen on the laptop):
 2. Baseline: `git checkout master`, pre-pull the image into Kind,
    `python3 bench/measure_launch.py --arm baseline --mode warm --trials 10`,
    plus 1 cold trial.
-3. Prototype: `git checkout faster-managed-jobs-launch`, same command
+3. Prototype: `git checkout homework2`, same command
    with `--arm prototype`. Alternate arms (ABAB) if re-running.
 4. Recovery: `python3 bench/measure_launch.py --recovery --arm baseline`
    and `--arm prototype`.
 5. `python3 bench/measure_launch.py --summary`; fill in
    `bench/results_table.md` from the output.
-
-## 12. Open questions (for the live defence)
-
-1. What fraction of the warm baseline is the Ray wait? (Decides A vs C.)
-2. How slow is one SSH probe to the head pod on Kind, really? (The
-   probe cost is the mechanism behind A's saving; count full GCS
-   queries in the baseline provision log.)
-3. Is the in-pod bootstrap (STEP 1/2) or the image pull the larger cold
-   term? (Decides whether baking the runtime into the image is worth
-   doing next.)
-4. Does the 15 s controller poll delay *observing* RUNNING enough to
-   matter for the PENDING/STARTING split? (No — the metric uses pod-log
-   timestamps; the split is diagnostic only.)
