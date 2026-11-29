@@ -8,9 +8,9 @@ random one:
 - Sending the request again with the same key, e.g. after its response was
   lost, returns the request the first attempt recorded instead of creating a
   second one. The same key with different arguments is refused. The
-  arguments are the fields the request's body adds to `RequestBody`; the
-  caller's context (its env vars, entrypoint, config overrides) may differ
-  between attempts, e.g. after the client restarts.
+  arguments are the whole request body except the caller's context
+  (`_CALLER_CONTEXT_FIELDS`), which may differ between attempts, e.g. after
+  the client restarts.
 - The ID is namespaced by the caller, so a key never reaches another user's
   request.
 - The key can be withdrawn (``POST /jobs/launch/withdraw``,
@@ -40,6 +40,19 @@ from sky.server.requests import requests as api_requests
 KEYED_REQUESTS = frozenset({
     request_names.RequestName.JOBS_LAUNCH,
     request_names.RequestName.CLUSTER_EXEC,
+})
+
+# Request body fields that describe the caller's process rather than the
+# request: its env vars (e.g. the usage run ID), the command it was started
+# with, how it reached the server, where its config file is (the config itself,
+# `override_skypilot_config`, is compared) and its client version.
+_CALLER_CONTEXT_FIELDS = frozenset({
+    'env_vars',
+    'entrypoint',
+    'entrypoint_command',
+    'using_remote_api_server',
+    'override_skypilot_config_path',
+    'client_api_version',
 })
 
 # The status message of a withdrawal placeholder.
@@ -116,9 +129,8 @@ def request_id(request_name: request_names.RequestName,
 
 
 def _arguments(request_body: payloads.RequestBody) -> Dict[str, Any]:
-    """The fields a request's body adds to `RequestBody`."""
-    return request_body.model_dump(
-        exclude=set(payloads.RequestBody.model_fields))
+    """The request body without the caller's context."""
+    return request_body.model_dump(exclude=set(_CALLER_CONTEXT_FIELDS))
 
 
 def is_replay(held: Optional[api_requests.Request],
