@@ -129,7 +129,7 @@ Other exceptions may be raised depending on the backend.
 ### `sky.exec`
 
 ```python
-sky.exec(task: Union['sky.Task', 'sky.Dag'], cluster_name: Optional[str] = None, dryrun: bool = False, down: bool = False, backend: Optional['backends.Backend'] = None) -> server_common.RequestId[Tuple[Optional[int], Optional['backends.ResourceHandle']]]
+sky.exec(task: Union['sky.Task', 'sky.Dag'], cluster_name: Optional[str] = None, dryrun: bool = False, down: bool = False, backend: Optional['backends.Backend'] = None, idempotency_key: Optional[str] = None) -> server_common.RequestId[Tuple[Optional[int], Optional['backends.ResourceHandle']]]
 ```
 
 Executes a task on an existing cluster.
@@ -166,6 +166,10 @@ use ``sky.launch()`` instead.
       up, the cluster will not be torn down for debugging purposes.
     backend: backend to use.  If None, use the default backend
       (CloudVMRayBackend).
+    idempotency_key: A UUID naming this exec. Calling exec again with
+      the same key and arguments, e.g. after losing the response, returns
+      the request the first call created instead of executing the task
+      again.
 
 **Returns:**
     The request ID of the exec request.
