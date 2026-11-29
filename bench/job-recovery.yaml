@@ -1,8 +1,0 @@
-name: multinode-bench-recovery
-resources:
-  infra: kubernetes
-  cpus: 1+
-  memory: 1+
-  num_nodes: 4
-run: |
-  for i in $(seq 1 120); do echo "[rank ${SKYPILOT_NODE_RANK}] tick $i at $(date +%s.%N) on $(hostname)"; sleep 5; done
