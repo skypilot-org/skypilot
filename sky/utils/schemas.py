@@ -1268,6 +1268,12 @@ def get_task_job_schema():
                     'minimum': 1,
                 }],
             },
+            # Opt-in to staggered startup: tasks begin as their bundles are
+            # ready, not after all bundles are ready (default: False — barrier).
+            # Use only for tasks that run independently per node (no collective
+            # communication at start like PyTorch DDP or MPI). Default is False
+            # because the barrier ensures collective workloads work correctly.
+            'stagger_startup': {'type': 'boolean'},
         },
     }
 

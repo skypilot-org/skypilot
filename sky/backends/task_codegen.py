@@ -230,12 +230,21 @@ class TaskCodeGen:
         env_vars: Dict[str, str],
         log_dir: str,
         setup_cmd: Optional[str] = None,
+        stagger_startup: bool = False,
     ) -> None:
         """Generates code to set up the task on each node.
 
         stable_cluster_internal_ips is used to ensure that the
         SKYPILOT_NODE_RANK environment variable is assigned in a
         deterministic order whenever a new task is added.
+
+        Args:
+            stagger_startup: If True, tasks start as their individual bundles
+                are ready (not after all bundles are ready). Use only for
+                tasks that run independently on each node (no collective
+                communication at startup like PyTorch DDP or MPI).
+                Default: False — emits pg.ready() barrier so all tasks
+                start together (required for collective workloads).
         """
         raise NotImplementedError
 
@@ -440,7 +449,16 @@ class RayCodeGen(TaskCodeGen):
         env_vars: Dict[str, str],
         log_dir: str,
         setup_cmd: Optional[str] = None,
+        stagger_startup: bool = False,
     ) -> None:
+        """Generates code to set up the task on each node.
+
+        Args:
+            stagger_startup: If True, tasks start as their individual bundles
+                are ready (not after all bundles are ready). Use only for
+                tasks that run independently on each node (no collective
+                communication at startup). Default: False.
+        """
         assert self._has_prologue, ('Call add_prologue() before '
                                     'add_setup().')
         self._has_setup = True
@@ -476,13 +494,19 @@ class RayCodeGen(TaskCodeGen):
             f'pg = ray_util.placement_group({json.dumps(bundles)}, '
             f'\'STRICT_SPREAD\')')
         self._add_waiting_for_resources_msg(num_nodes)
-        self._code.append(
-            textwrap.dedent("""\
-            # FIXME: This will print the error message from autoscaler if
-            # it is waiting for other task to finish. We should hide the
-            # error message.
-            ray.get(pg.ready())"""))
+        if not stagger_startup:
+            # Barrier: wait for ALL bundles before any task starts.
+            # Required for collective workloads (PyTorch DDP, MPI, Horovod).
+            self._code.append(
+                textwrap.dedent("""\
+                # FIXME: This will print the error message from autoscaler if
+                # it is waiting for other task to finish. We should hide the
+                # error message.
+                ray.get(pg.ready())"""))
+        # else: stagger_startup=True — tasks start as bundles ready (opt-in)
         self._add_job_started_msg()
+
+
 
         job_id = self.job_id
         if setup_cmd is not None:
@@ -799,7 +823,14 @@ class SlurmCodeGen(TaskCodeGen):
         env_vars: Dict[str, str],
         log_dir: str,
         setup_cmd: Optional[str] = None,
+        stagger_startup: bool = False,
     ) -> None:
+        """Generates code to set up the task on each node (Slurm).
+
+        Args:
+            stagger_startup: Ignored for Slurm — always uses native srun
+                coordination for collective workloads.
+        """
         assert self._has_prologue, ('Call add_prologue() before add_setup().')
         self._has_setup = True
         self._cluster_num_nodes = len(stable_cluster_internal_ips)

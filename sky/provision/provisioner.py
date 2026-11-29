@@ -832,24 +832,61 @@ def _post_provision_setup(
             (ray_port, ray_cluster_healthy,
              head_ray_needs_restart) = check_ray_port_and_cluster_healthy()
         elif cloud_name.lower() in provision_constants.K8S_BASED_CLOUDS:
-            timeout = 90  # 1.5-min maximum timeout
-            start = time.time()
-            while True:
-                # Wait until Ray cluster is ready
+            # Two-stage Ray readiness wait (see
+            # sky/provision/kubernetes/ray_ready.py): cheap TCP probes of
+            # the head GCS port until it accepts, then the full alive-nodes
+            # query until every node joined. The legacy loop below ran the
+            # full query -- three Python startups over SSH per iteration --
+            # once a second for up to 90 s. Any failure of the fast path
+            # falls back to that loop, so behaviour is never worse than
+            # before.
+            try:
+                # Imported here, not at the top: importing
+                # sky.provision.kubernetes pulls in the Kubernetes client
+                # stack, which VM-cloud launches should not pay for.
+                from sky.provision.kubernetes import (  # pylint: disable=import-outside-toplevel
+                    ray_ready as kubernetes_ray_ready)
+
+                def _ray_gcs_port_open() -> bool:
+                    returncode, _, _ = head_runner.run(
+                        kubernetes_ray_ready.gcs_port_probe_command(),
+                        stream_logs=False,
+                        require_outputs=True,
+                        separate_stderr=True)
+                    return returncode == 0
+
                 (ray_port, ray_cluster_healthy,
-                 head_ray_needs_restart) = check_ray_port_and_cluster_healthy()
-                if ray_cluster_healthy:
-                    logger.debug('Ray cluster is ready. Skip head and worker '
-                                 'node ray cluster setup.')
-                    break
-                if time.time() - start > timeout:
-                    # In most cases, the ray cluster will be ready after a few
-                    # seconds. Trigger ray start on head or worker nodes to be
-                    # safe, if the ray cluster is not ready after timeout.
-                    break
-                logger.debug('Ray cluster is not ready yet, waiting for the '
-                             'async setup to complete...')
-                time.sleep(1)
+                 head_ray_needs_restart) = (
+                     kubernetes_ray_ready.wait_for_ray_cluster_ready(
+                         check_healthy=check_ray_port_and_cluster_healthy,
+                         check_port_open=_ray_gcs_port_open,
+                         timeout=90,  # 1.5-min maximum timeout
+                         default_ray_port=constants.SKY_REMOTE_RAY_PORT,
+                     ))
+            except Exception:  # pylint: disable=broad-except
+                logger.warning(
+                    'Fast Ray readiness wait failed; falling back to the '
+                    'legacy poll loop.', exc_info=True)
+                timeout = 90  # 1.5-min maximum timeout
+                start = time.time()
+                while True:
+                    # Wait until Ray cluster is ready
+                    (ray_port, ray_cluster_healthy,
+                     head_ray_needs_restart
+                    ) = check_ray_port_and_cluster_healthy()
+                    if ray_cluster_healthy:
+                        logger.debug('Ray cluster is ready. Skip head and '
+                                     'worker node ray cluster setup.')
+                        break
+                    if time.time() - start > timeout:
+                        # In most cases, the ray cluster will be ready after
+                        # a few seconds. Trigger ray start on head or worker
+                        # nodes to be safe, if the ray cluster is not ready
+                        # after timeout.
+                        break
+                    logger.debug('Ray cluster is not ready yet, waiting for '
+                                 'the async setup to complete...')
+                    time.sleep(1)
 
         if skip_ray_setup:
             logger.debug('Skip Ray cluster setup on the head node.')

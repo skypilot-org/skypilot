@@ -1,0 +1,1 @@
+trial,arm,mode,t0_epoch,t_pending_end_epoch,t_starting_end_epoch,t_head_running_epoch,t_all_running_epoch,t_head_echo_epoch,t_slowest_echo_epoch,time_to_all_ranks_running_s,head_workers_running_gap_s,head_to_slowest_echo_gap_s,notes

@@ -1,0 +1,23 @@
+# Environment in which this branch was built (NOT the measurement host).
+# Re-record on the laptop before running trials; see TAKEHOME.md.
+date_utc: 2026-11-28
+skypilot_commit: c837b99a98be5923886d84e7e01c04f6fbc3cccf
+skypilot_commit_subject: [Core] Default new authenticated users to the user role (#11521)
+branch: faster-managed-jobs-launch
+python: 3.12.3 (system; take-home setup wants 3.11 — use 3.11 on the laptop)
+git: 2.43.0
+uv: 0.13.10 (installed into .venv; project venv creation worked, package install did NOT)
+docker: NOT AVAILABLE on this machine
+kind: NOT AVAILABLE on this machine
+kubectl: NOT AVAILABLE on this machine
+host_cpu_count: 4
+host_mem_total_mb: 7934
+host_disk_free: 149G
+
+# INSTALL STATUS (build machine): editable install of SkyPilot FAILED three
+# times on sandbox network timeouts to PyPI (uv --seed pip fetch; uv
+# setuptools resolve; system-pip index fetch). No Docker/Kind/kubectl here,
+# so no timed trials were run on this machine. The laptop MUST run
+# `uv pip install -e ".[kubernetes]"` and re-record its own versions here
+# before benchmarking. See DESIGN.md "What was verified here" for what
+# was checked without the install.
