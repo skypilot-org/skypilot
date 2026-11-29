@@ -358,14 +358,16 @@ def _gate_insert(monkeypatch, status: requests_lib.RequestStatus):
     return reached, release
 
 
-async def _launch_directly(key: str) -> str:
+async def _launch_directly(key: str,
+                           auth_user: Optional[models.User] = None) -> str:
     idempotency.set_request_key(key)
     return await executor.schedule_request_async(
         request_id=str(uuid.uuid4()),
         request_name=request_names.RequestName.JOBS_LAUNCH,
         request_body=_launch_body(),
         func=_launch_body,
-        schedule_type=requests_lib.ScheduleType.SHORT)
+        schedule_type=requests_lib.ScheduleType.SHORT,
+        auth_user=auth_user)
 
 
 async def _withdraw_directly(key: str):
@@ -419,21 +421,25 @@ def test_a_launch_that_wins_the_race_is_returned_by_the_withdrawal(
 
 def test_a_direct_retry_of_an_impersonated_launch_returns_it(queue):
     """A service account acting for the user is attribution, not part of
-    the request: the user retrying directly replays it."""
+    the request: the user retrying directly replays it. Both attempts are
+    authenticated as the user, as ImpersonationMiddleware leaves them."""
     key = str(uuid.uuid4())
+    alice = models.User(id=_ALICE, name='alice')
 
     async def impersonated() -> str:
         caller_usage.set_impersonator(
             models.User(id='sa-automation', name='automation'))
-        return await _launch_directly(key)
+        return await _launch_directly(key, alice)
 
     async def attempts():
         first = await asyncio.create_task(impersonated())
-        return first, await asyncio.create_task(_launch_directly(key))
+        return first, await asyncio.create_task(_launch_directly(key, alice))
 
     first, retry = asyncio.run(attempts())
-    assert retry == first
-    assert _stored(first).request_body.impersonator_id == 'sa-automation'
+    assert retry == first == _keyed_id('sky.jobs.launch', _ALICE, key)
+    stored = _stored(first).request_body
+    assert stored.authenticated is True
+    assert stored.impersonator_id == 'sa-automation'
     assert queue.request_ids == [first]
 
 
