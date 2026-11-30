@@ -918,8 +918,9 @@ def test_every_read_api_model_exists():
     # pylint: disable=protected-access
     tables = [
         reads._CORE_KINDS, reads._APPS_KINDS, reads._BATCH_KINDS,
-        reads._NETWORKING_KINDS, reads._STORAGE_KINDS, reads._NODE_KINDS,
-        reads._AUTH_KINDS, reads._DISCOVERY_KINDS, reads._APIEXTENSIONS_KINDS,
+        reads._POLICY_KINDS, reads._AUTOSCALING_KINDS, reads._NETWORKING_KINDS,
+        reads._STORAGE_KINDS, reads._NODE_KINDS, reads._AUTH_KINDS,
+        reads._DISCOVERY_KINDS, reads._APIEXTENSIONS_KINDS,
         reads._SCHEDULING_KINDS
     ]
     for table in tables:

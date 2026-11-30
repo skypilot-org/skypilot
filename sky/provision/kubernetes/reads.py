@@ -190,6 +190,22 @@ PRIORITY_CLASSES = Resource(group='scheduling.k8s.io',
                             version='v1',
                             plural='priorityclasses',
                             namespaced=False)
+LIMIT_RANGES = Resource(group='',
+                        version='v1',
+                        plural='limitranges',
+                        namespaced=True)
+CRON_JOBS = Resource(group='batch',
+                     version='v1',
+                     plural='cronjobs',
+                     namespaced=True)
+POD_DISRUPTION_BUDGETS = Resource(group='policy',
+                                  version='v1',
+                                  plural='poddisruptionbudgets',
+                                  namespaced=True)
+HORIZONTAL_POD_AUTOSCALERS = Resource(group='autoscaling',
+                                      version='v1',
+                                      plural='horizontalpodautoscalers',
+                                      namespaced=True)
 
 # A connect timeout and a read timeout, or one timeout for the whole request,
 # in seconds.
@@ -914,6 +930,7 @@ _CORE_KINDS = _kinds(
     ('namespace', NAMESPACES, 'V1Namespace'),
     ('endpoints', ENDPOINTS, 'V1Endpoints'),
     ('resource_quota', RESOURCE_QUOTAS, 'V1ResourceQuota'),
+    ('limit_range', LIMIT_RANGES, 'V1LimitRange'),
 )
 _APPS_KINDS = _kinds(
     ('deployment', DEPLOYMENTS, 'V1Deployment'),
@@ -921,7 +938,13 @@ _APPS_KINDS = _kinds(
     ('stateful_set', STATEFUL_SETS, 'V1StatefulSet'),
     ('replica_set', REPLICA_SETS, 'V1ReplicaSet'),
 )
-_BATCH_KINDS = _kinds(('job', JOBS, 'V1Job'))
+_BATCH_KINDS = _kinds(('job', JOBS, 'V1Job'),
+                      ('cron_job', CRON_JOBS, 'V1CronJob'))
+_POLICY_KINDS = _kinds(
+    ('pod_disruption_budget', POD_DISRUPTION_BUDGETS, 'V1PodDisruptionBudget'))
+_AUTOSCALING_KINDS = _kinds(
+    ('horizontal_pod_autoscaler', HORIZONTAL_POD_AUTOSCALERS,
+     'V1HorizontalPodAutoscaler'))
 _NETWORKING_KINDS = _kinds(
     ('ingress', INGRESSES, 'V1Ingress'),
     ('ingress_class', INGRESS_CLASSES, 'V1IngressClass'),
@@ -964,6 +987,22 @@ def batch_api(context: Optional[str] = None,
               consistency: Consistency) -> ReadApi:
     """Reads of kubernetes.batch_api(context), e.g. list_namespaced_job()."""
     return ReadApi(context, consistency, _BATCH_KINDS)
+
+
+def policy_api(context: Optional[str] = None,
+               *,
+               consistency: Consistency) -> ReadApi:
+    """Reads of the client's PolicyV1Api, e.g.
+    list_namespaced_pod_disruption_budget()."""
+    return ReadApi(context, consistency, _POLICY_KINDS)
+
+
+def autoscaling_api(context: Optional[str] = None,
+                    *,
+                    consistency: Consistency) -> ReadApi:
+    """Reads of the client's AutoscalingV1Api, e.g.
+    list_namespaced_horizontal_pod_autoscaler()."""
+    return ReadApi(context, consistency, _AUTOSCALING_KINDS)
 
 
 def networking_api(context: Optional[str] = None,
