@@ -46,6 +46,7 @@ from sky import sky_logging
 from sky import skypilot_config
 from sky.adaptors import kubernetes as kubernetes_adaptor
 from sky.metrics import utils as metrics_utils
+from sky.schemas.api import responses
 from sky.server import caller_usage
 from sky.server import clean_env as clean_env_module
 from sky.server import common as server_common
@@ -58,6 +59,7 @@ from sky.server import versions
 from sky.server.auth import loopback
 from sky.server.requests import event_loop
 from sky.server.requests import heavy_requests
+from sky.server.requests import idempotency
 from sky.server.requests import payloads
 from sky.server.requests import preconditions
 from sky.server.requests import process
@@ -158,7 +160,8 @@ class ExecutionMode(enum.Enum):
     # thread executor; queue it when this process is at capacity.
     IN_PROCESS = 'in_process'
     # The execution policy handled the request and answers the client; no
-    # request row is written, so its request ID cannot be fetched.
+    # request row is written, so its request ID cannot be fetched, and a
+    # request sent again with the same idempotency key is handled again.
     HANDLED = 'handled'
 
 
@@ -1802,7 +1805,13 @@ async def prepare_request_async(
     is_skypilot_system: bool = False,
     auth_user: Optional[models.User] = None,
 ) -> api_requests.Request:
-    """Prepare a request for execution."""
+    """Prepare a request for execution.
+
+    Raises:
+        exceptions.IdempotencyKeyError: The HTTP request carries an
+            idempotency key, which only schedule_request_async honors.
+    """
+    idempotency.refuse_key(request_name)
     caller_usage.mark_request_scheduled()
     user_id = stamp_request_body(request_body, auth_user, is_skypilot_system)
     return await _create_request_async(request_id, request_name, request_body,
@@ -1851,11 +1860,16 @@ async def schedule_request_async(
         is_skypilot_system: bool = False,
         precondition: Optional[preconditions.Precondition] = None,
         retryable: bool = False,
-        auth_user: Optional[models.User] = None) -> None:
+        auth_user: Optional[models.User] = None) -> str:
     """Schedule a request for execution.
 
     The request is queued for a worker process unless the execution policy
     (see set_execution_policy) runs it in this process.
+
+    When the HTTP request carries an idempotency key, the request is recorded
+    under the ID derived from it instead of request_id, and a request already
+    recorded under that ID with the same payload is returned instead of being
+    scheduled again (see sky.server.requests.idempotency).
 
     Args:
         request_id: ID of the request.
@@ -1873,10 +1887,29 @@ async def schedule_request_async(
         precondition: If a precondition is provided, the request will only be
             scheduled for execution when the precondition is met (returns True).
             The precondition is waited asynchronously and does not block the
-            caller.
+            caller. It is bound to the ID the request is recorded under.
+
+    Returns:
+        The ID the request is recorded under.
+
+    Raises:
+        exceptions.IdempotencyKeyError: The request does not accept the
+            idempotency key it is sent with.
+        exceptions.IdempotencyKeyConflictError: The idempotency key was
+            withdrawn, or used with a different payload.
     """
     caller_usage.mark_request_scheduled()
     user_id = stamp_request_body(request_body, auth_user, is_skypilot_system)
+    keyed_request_id = idempotency.request_id(request_name, user_id)
+    if keyed_request_id is not None:
+        request_id = keyed_request_id
+        if precondition is not None:
+            precondition.request_id = request_id
+        # Checked before the execution policy, which must not run a request
+        # that is already recorded.
+        if idempotency.is_replay(
+                await api_requests.get_request_async(request_id), request_body):
+            return request_id
     if (schedule_type == api_requests.ScheduleType.SHORT and
             heavy_requests.enabled() and
             heavy_requests.is_heavy(request_name, request_body)):
@@ -1895,17 +1928,88 @@ async def schedule_request_async(
             ignore_return_value=ignore_return_value)
         mode = await _execution_policy(request)
         if mode == ExecutionMode.HANDLED:
-            return
+            return request_id
         func = request.func
-    request_task = await _create_request_async(request_id, request_name,
-                                               request_body, func,
-                                               request_cluster_name,
-                                               schedule_type, user_id)
+    try:
+        request_task = await _create_request_async(request_id, request_name,
+                                                   request_body, func,
+                                                   request_cluster_name,
+                                                   schedule_type, user_id)
+    except exceptions.RequestAlreadyExistsError:
+        # A concurrent request with the same key, or its withdrawal, won the
+        # insert.
+        if keyed_request_id is None or not idempotency.is_replay(
+                await api_requests.get_request_async(request_id), request_body):
+            raise
+        return request_id
     await schedule_prepared_request(request_task,
                                     ignore_return_value,
                                     precondition,
                                     retryable,
                                     in_process=mode == ExecutionMode.IN_PROCESS)
+    return request_id
+
+
+async def _create_or_get_request_async(
+        request: api_requests.Request) -> api_requests.Request:
+    """Records request unless one holds its ID; returns the one holding it."""
+    while not await api_requests.create_if_not_exists_async(request):
+        held = await api_requests.get_request_async(request.request_id)
+        # None when the holder was deleted since the insert; insert again.
+        if held is not None:
+            return held
+    return request
+
+
+async def withdraw_request_async(
+        request_name: request_names.RequestName,
+        request_body: payloads.RequestBody, func: Callable[..., Any],
+        auth_user: Optional[models.User]
+) -> responses.RequestWithdrawalResponse:
+    """Withdraw the idempotency key of the HTTP request.
+
+    If no request holds the key's ID, records a CANCELLED placeholder under
+    it, so a request sent with the key afterwards is refused and never
+    queued.
+
+    Args:
+        request_name: The name of the keyed request, e.g. "jobs.launch".
+        request_body: The body of the withdrawal.
+        func: The entrypoint of the keyed request; the placeholder never runs.
+        auth_user: The authenticated caller, if any.
+
+    Returns:
+        The request that holds the key's ID: the placeholder, or the keyed
+        request recorded before the withdrawal, which is left unchanged.
+        `withdrawn` tells them apart.
+
+    Raises:
+        exceptions.IdempotencyKeyError: The HTTP request carries no key, or
+            request_name does not accept one.
+    """
+    user_id = stamp_request_body(request_body, auth_user)
+    request_id = idempotency.request_id(request_name, user_id)
+    if request_id is None:
+        raise exceptions.IdempotencyKeyError(
+            f'A withdrawal needs the {server_constants.IDEMPOTENCY_KEY_HEADER} '
+            'header.')
+    now = time.time()
+    placeholder = api_requests.Request(
+        request_id=request_id,
+        name=server_constants.REQUEST_NAME_PREFIX + request_name,
+        entrypoint=func,
+        request_body=request_body,
+        status=api_requests.RequestStatus.CANCELLED,
+        created_at=now,
+        user_id=user_id,
+        status_msg=idempotency.WITHDRAWN_STATUS_MSG,
+        finished_at=now,
+    )
+    held = await _create_or_get_request_async(placeholder)
+    return responses.RequestWithdrawalResponse(
+        request_id=request_id,
+        withdrawn=held.status_msg == idempotency.WITHDRAWN_STATUS_MSG,
+        status=held.status.value)
 
 
 async def schedule_internal_daemon_async(

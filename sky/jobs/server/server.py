@@ -8,6 +8,7 @@ import fastapi
 from sky import sky_logging
 from sky.jobs import utils as managed_jobs_utils
 from sky.jobs.server import core
+from sky.schemas.api import responses
 from sky.server import download_utils
 from sky.server import stream_utils
 from sky.server.blob import blob_storage as bs
@@ -57,7 +58,7 @@ async def launch(request: fastapi.Request,
                     'controller.'))
     schedule_type = (api_requests.ScheduleType.SHORT
                      if consolidation_mode else api_requests.ScheduleType.LONG)
-    await executor.schedule_request_async(
+    request.state.request_id = await executor.schedule_request_async(
         request_id=request.state.request_id,
         request_name=request_names.RequestName.JOBS_LAUNCH,
         request_body=jobs_launch_body,
@@ -66,6 +67,18 @@ async def launch(request: fastapi.Request,
         request_cluster_name=common.JOB_CONTROLLER_NAME,
         auth_user=request.state.auth_user,
     )
+
+
+@router.post('/launch/withdraw')
+async def launch_withdraw(
+        request: fastapi.Request,
+        body: payloads.RequestBody) -> responses.RequestWithdrawalResponse:
+    """Withdraws the idempotency key of a managed job launch."""
+    withdrawal = await executor.withdraw_request_async(
+        request_names.RequestName.JOBS_LAUNCH, body, core.launch,
+        request.state.auth_user)
+    request.state.request_id = withdrawal.request_id
+    return withdrawal
 
 
 @router.post('/restart')

@@ -175,6 +175,7 @@ def launch(
     num_jobs: Optional[int] = None,
     job_group: Union[int, str, None, _AutoJobGroup] = AUTO_JOB_GROUP,
     depends_on: Optional[List[int]] = None,
+    idempotency_key: Optional[str] = None,
     # Internal only:
     # pylint: disable=invalid-name
     _need_confirmation: bool = False,
@@ -199,6 +200,11 @@ def launch(
             launch fails if one of them has already ended without succeeding.
             Requires an API server that runs managed jobs in consolidation
             mode.
+        idempotency_key: A UUID naming this launch. Launching again with the
+            same key and arguments, e.g. after losing the response, returns
+            the request the first launch created instead of launching another
+            job. Pass ``job_group`` as a job id rather than a name, so a
+            retry resolves it to the same job.
         _need_confirmation: (Internal only) Whether to show a confirmation
             prompt before launching the job.
 
@@ -235,6 +241,7 @@ def launch(
             raise exceptions.NotSupportedError(
                 'job.wait_for_scheduling_timeout is not supported by your API '
                 'server. Please upgrade the API server.')
+    headers = client_common.idempotency_headers(idempotency_key)
 
     if name is not None:
         dag.name = name
@@ -335,6 +342,7 @@ def launch(
             'POST',
             '/jobs/launch',
             json=json.loads(body.model_dump_json()),
+            headers=headers,
             timeout=(5, None))
         return server_common.get_request_id(response)
 

@@ -559,6 +559,25 @@ def request_result(request_id: str, status_code: int, body: Any,
     return request_task.get_return_value()
 
 
+def idempotency_headers(idempotency_key: Optional[str]) -> Dict[str, str]:
+    """The headers that send a request with an idempotency key, if any.
+
+    Raises:
+        exceptions.NotSupportedError: The API server predates idempotency
+            keys, so it would ignore the key.
+    """
+    if idempotency_key is None:
+        return {}
+    remote_api_version = versions.get_remote_api_version()
+    if (remote_api_version is None or remote_api_version <
+            server_constants.MIN_IDEMPOTENCY_KEY_API_VERSION):
+        with ux_utils.print_exception_no_traceback():
+            raise exceptions.NotSupportedError(
+                'Idempotency keys are not supported by your API server. '
+                'Please upgrade the API server.')
+    return {server_constants.IDEMPOTENCY_KEY_HEADER: idempotency_key}
+
+
 def sync_page_size(limit: Optional[int], min_api_version: int) -> Optional[int]:
     """The page size to fetch a list in as sync calls, or None for one call.
 

@@ -57,6 +57,7 @@ _KNOWN_VIEWER_DENIED: set = {
     # --- Cluster writes ---
     ('/launch', 'POST'),
     ('/exec', 'POST'),
+    ('/exec/withdraw', 'POST'),
     ('/start', 'POST'),
     ('/stop', 'POST'),
     ('/down', 'POST'),
@@ -77,6 +78,7 @@ _KNOWN_VIEWER_DENIED: set = {
     ('/users/me/workspace', 'POST'),
     # --- Managed jobs writes ---
     ('/jobs/launch', 'POST'),
+    ('/jobs/launch/withdraw', 'POST'),
     ('/jobs/restart', 'POST'),
     ('/jobs/cancel', 'POST'),
     ('/jobs/pool_apply', 'POST'),
