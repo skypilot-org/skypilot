@@ -474,6 +474,7 @@ _BACKGROUND_OPERATIONS = {
     'POST /jobs/pool_sync-down-logs',
     'POST /jobs/queue',
     'POST /jobs/queue/v2',
+    'POST /jobs/restart',
     'POST /jobs/wait',
     'POST /kubernetes_label_gpus',
     'POST /kubernetes_node_info',
