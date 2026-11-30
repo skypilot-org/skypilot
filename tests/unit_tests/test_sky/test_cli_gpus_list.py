@@ -98,65 +98,38 @@ class TestGpusList:
     # Input validation tests
     # ==========================================================================
 
-    def test_gpus_list_invalid_accelerator_format(self):
-        """Test show_gpus with invalid accelerator format (too many colons)."""
+    @pytest.mark.parametrize('output_format', ['table', 'json'])
+    @pytest.mark.parametrize(('accelerator', 'error'), [
+        ('V100:4:extra', 'Invalid accelerator string'),
+        ('V100:abc', 'Invalid accelerator quantity'),
+        ('V100:-1', 'Invalid accelerator quantity'),
+        ('V100:0', 'Invalid accelerator quantity'),
+        ('V100:4.0', 'Invalid accelerator quantity'),
+        ('V100:', 'Invalid accelerator quantity'),
+    ])
+    def test_gpus_list_rejects_invalid_accelerator(self, output_format,
+                                                   accelerator, error):
         self.cloud_registry_mock.return_value = None
-        self.sdk_get_mock.return_value = []
 
-        result = self.runner.invoke(command.gpus_list, ['V100:4:extra'])
+        with mock.patch.object(sdk, 'list_accelerators') as list_accelerators:
+            result = self.runner.invoke(command.gpus_list,
+                                        ['-o', output_format, accelerator])
 
-        assert result.exit_code != 0
-        assert 'Invalid accelerator string' in result.output
+        assert result.exit_code == 2
+        assert error in result.output
+        list_accelerators.assert_not_called()
 
-    def test_gpus_list_invalid_quantity(self):
-        """Test show_gpus with invalid quantity (non-integer)."""
+    def test_gpus_list_json_passes_accelerator_name_and_quantity(self):
         self.cloud_registry_mock.return_value = None
-        self.sdk_get_mock.return_value = []
 
-        result = self.runner.invoke(command.gpus_list, ['V100:abc'])
+        with mock.patch.object(sdk, 'list_accelerators') as list_accelerators:
+            result = self.runner.invoke(command.gpus_list,
+                                        ['-o', 'json', 'V100:4'])
 
-        assert result.exit_code != 0
-        assert 'Invalid accelerator quantity' in result.output
-
-    def test_gpus_list_negative_quantity(self):
-        """Test show_gpus with negative quantity."""
-        self.cloud_registry_mock.return_value = None
-        self.sdk_get_mock.return_value = []
-
-        result = self.runner.invoke(command.gpus_list, ['V100:-1'])
-
-        assert result.exit_code != 0
-        assert 'Invalid accelerator quantity' in result.output
-
-    def test_gpus_list_zero_quantity(self):
-        """Test show_gpus with zero quantity."""
-        self.cloud_registry_mock.return_value = None
-        self.sdk_get_mock.return_value = []
-
-        result = self.runner.invoke(command.gpus_list, ['V100:0'])
-
-        assert result.exit_code != 0
-        assert 'Invalid accelerator quantity' in result.output
-
-    def test_gpus_list_float_quantity(self):
-        """Test show_gpus with float quantity."""
-        self.cloud_registry_mock.return_value = None
-        self.sdk_get_mock.return_value = []
-
-        result = self.runner.invoke(command.gpus_list, ['V100:4.0'])
-
-        assert result.exit_code != 0
-        assert 'Invalid accelerator quantity' in result.output
-
-    def test_gpus_list_empty_accelerator_string(self):
-        """Test show_gpus with empty accelerator string after colon."""
-        self.cloud_registry_mock.return_value = None
-        self.sdk_get_mock.return_value = []
-
-        result = self.runner.invoke(command.gpus_list, ['V100:'])
-
-        assert result.exit_code != 0
-        assert 'Invalid accelerator quantity' in result.output
+        assert result.exit_code == 0
+        assert result.output.strip() == '{}'
+        assert list_accelerators.call_args.kwargs['name_filter'] == 'V100'
+        assert list_accelerators.call_args.kwargs['quantity_filter'] == 4
 
     # ==========================================================================
     # Flag validation tests
