@@ -112,7 +112,7 @@ class TestStopEventUsesActivityCheck:
               during_check=lambda world: None,
               stored_check=True):
         config = autostop_lib.AutostopConfig(1, 0, 'cloudvmray', wait_for)
-        world = {'config': config, 'ssh': False}
+        world = {'config': config, 'ssh': False, 'idle': True, 'managed': 0}
 
         def run_check():
             during_check(world)
@@ -122,9 +122,10 @@ class TestStopEventUsesActivityCheck:
                                side_effect=lambda: world['config']), \
              mock.patch.object(events.psutil, 'boot_time', return_value=0), \
              mock.patch.object(events.job_lib, 'is_cluster_idle',
-                               return_value=True), \
+                               side_effect=lambda: world['idle']), \
              mock.patch.object(events.managed_job_state,
-                               'get_num_alive_jobs', return_value=0), \
+                               'get_num_alive_jobs',
+                               side_effect=lambda: world['managed']), \
              mock.patch.object(autostop_lib, 'has_active_ssh_sessions',
                                side_effect=lambda: world['ssh']) as ssh, \
              mock.patch.object(autostop_lib, 'get_activity_check',
@@ -166,6 +167,21 @@ class TestStopEventUsesActivityCheck:
 
         check, reset, stop, _ = self._tick(
             autostop_lib.AutostopWaitFor.JOBS_AND_SSH, False, connect)
+        check.assert_called_once()
+        stop.assert_not_called()
+        reset.assert_called_once()
+
+    @pytest.mark.parametrize('managed', [False, True])
+    def test_job_started_during_check_keeps_cluster(self, managed):
+
+        def start_job(world):
+            if managed:
+                world['managed'] = 1
+            else:
+                world['idle'] = False
+
+        check, reset, stop, _ = self._tick(autostop_lib.AutostopWaitFor.JOBS,
+                                           False, start_job)
         check.assert_called_once()
         stop.assert_not_called()
         reset.assert_called_once()
