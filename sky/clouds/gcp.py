@@ -154,6 +154,16 @@ def _get_default():
     return google.auth.default()
 
 
+def _get_default_project_id() -> str:
+    _, project_id = _get_default()
+    if project_id is None:
+        raise exceptions.CloudUserIdentityError(
+            'Failed to get GCP project id. Please make sure you have '
+            'run the following: gcloud init; '
+            'gcloud auth application-default login')
+    return project_id
+
+
 @annotations.ttl_cache(scope='request', timer=time.time, maxsize=10, ttl=5)
 def _list_enabled_services(project_id: str) -> Set[str]:
     # requires serviceusage.services.list
@@ -906,14 +916,19 @@ class GCP(clouds.Cloud):
     def _check_storage_credentials(
             cls) -> Tuple[bool, Optional[Union[str, Dict[str, str]]]]:
         """Checks if the user has access credentials to this cloud's storage service."""
+        # GcsStore creates buckets using the default GCS client's project.
         return cls._check_credentials(
             [('storage', 'Cloud Storage')],
-            gcp_utils.get_minimal_storage_permissions())
+            gcp_utils.get_minimal_storage_permissions(),
+            use_workspace_project=False)
 
     @classmethod
     def _check_credentials(
-            cls, apis: List[Tuple[str, str]],
-            gcp_minimal_permissions: List[str]) -> Tuple[bool, Optional[str]]:
+            cls,
+            apis: List[Tuple[str, str]],
+            gcp_minimal_permissions: List[str],
+            *,
+            use_workspace_project: bool = True) -> Tuple[bool, Optional[str]]:
         """Checks if the user has access credentials to this cloud."""
         try:
             # pylint: disable=import-outside-toplevel,unused-import
@@ -963,7 +978,8 @@ class GCP(clouds.Cloud):
 
         try:
             # Check if application default credentials are set.
-            project_id = cls.get_project_id()
+            project_id = (cls.get_project_id() if use_workspace_project else
+                          _get_default_project_id())
 
             # Check if the user is activated.
             identity = cls.get_active_user_identity()
@@ -1171,13 +1187,7 @@ class GCP(clouds.Cloud):
             'project_id', None)
         if config_project_id:
             return config_project_id
-        _, project_id = _get_default()
-        if project_id is None:
-            raise exceptions.CloudUserIdentityError(
-                'Failed to get GCP project id. Please make sure you have '
-                'run the following: gcloud init; '
-                'gcloud auth application-default login')
-        return project_id
+        return _get_default_project_id()
 
     @staticmethod
     def _check_instance_type_accelerators_combination(
