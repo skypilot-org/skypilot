@@ -4,7 +4,6 @@ from unittest.mock import MagicMock
 from unittest.mock import Mock
 from unittest.mock import patch
 
-import common_test_fixtures
 import pytest
 
 from sky import global_user_state
@@ -15,13 +14,6 @@ from sky.provision.kubernetes import config as config_lib
 from sky.provision.kubernetes import constants as k8s_constants
 from sky.provision.kubernetes import volume as k8s_volume
 from sky.utils import volume as volume_lib
-
-
-@pytest.fixture(autouse=True)
-def _reads_via_client(monkeypatch):
-    # The tests fake the client through k8s_volume.kubernetes.
-    common_test_fixtures.route_kube_reads(monkeypatch,
-                                          lambda: k8s_volume.kubernetes)
 
 
 class MockPVC:

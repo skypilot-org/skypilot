@@ -1553,7 +1553,6 @@ def _get_in_cluster_identity_uid() -> Optional[str]:
     # clouds -> metrics).
     # pylint: disable=import-outside-toplevel
     from sky.adaptors import kubernetes as kubernetes_adaptors
-    from sky.provision.kubernetes import reads
 
     def _log_failure(message: str) -> None:
         # WARNING once per state change, DEBUG on repeats: a persistent
@@ -1569,8 +1568,8 @@ def _get_in_cluster_identity_uid() -> Optional[str]:
             logger.debug(message)
 
     try:
-        core = reads.core_api(kubernetes_adaptors.in_cluster_context_name(),
-                              consistency=reads.FRESH)
+        core = kubernetes_adaptors.core_api(
+            kubernetes_adaptors.in_cluster_context_name())
         uid = _read_cluster_identity_uid(core)
         if not uid:
             _record_anchor_read('no_uid')
@@ -1670,7 +1669,6 @@ def is_local_context(context: str) -> bool:
     # clouds -> metrics).
     # pylint: disable=import-outside-toplevel
     from sky.adaptors import kubernetes as kubernetes_adaptors
-    from sky.provision.kubernetes import reads
     if context == kubernetes_adaptors.in_cluster_context_name():
         return True
     now = time.time()
@@ -1686,7 +1684,7 @@ def is_local_context(context: str) -> bool:
     own_uid = _get_in_cluster_identity_uid()
     if own_uid is not None:
         try:
-            core = reads.core_api(context, consistency=reads.FRESH)
+            core = kubernetes_adaptors.core_api(context)
             probed_uid = _read_cluster_identity_uid(core)
             conclusive = bool(probed_uid)
             is_local = conclusive and probed_uid == own_uid

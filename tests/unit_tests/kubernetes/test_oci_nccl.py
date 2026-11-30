@@ -103,16 +103,14 @@ class TestGetEnvVars:
 
         core = mock.MagicMock()
         core.read_namespaced_config_map.side_effect = read
-        with mock.patch.object(oci_nccl.reads, 'core_api',
-                               return_value=core) as core_api, \
+        with mock.patch.object(oci_nccl.kubernetes, 'core_api',
+                               return_value=core), \
              mock.patch.object(oci_nccl.kubernetes, 'api_exception',
                                return_value=_FakeApiException):
             env = oci_nccl.get_env_vars('ctx',
                                         namespace,
                                         set(shapes),
                                         pod_local_rdma=pod_local_rdma)
-        for call in core_api.call_args_list:
-            assert call == mock.call('ctx', consistency=oci_nccl.reads.FRESH)
         return env, reads
 
     def test_parse_keeps_exact_match_prefix(self):

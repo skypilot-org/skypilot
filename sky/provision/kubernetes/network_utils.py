@@ -9,7 +9,6 @@ from sky import sky_logging
 from sky import skypilot_config
 from sky.adaptors import common as adaptors_common
 from sky.adaptors import kubernetes
-from sky.provision.kubernetes import reads
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.utils import directory_utils
 from sky.utils import kubernetes_enums
@@ -159,11 +158,8 @@ def create_or_replace_namespaced_ingress(
     networking_api = kubernetes.networking_api(context)
 
     try:
-        reads.networking_api(context,
-                             consistency=reads.FRESH).read_namespaced_ingress(
-                                 ingress_name,
-                                 namespace,
-                                 _request_timeout=kubernetes.API_TIMEOUT)
+        networking_api.read_namespaced_ingress(
+            ingress_name, namespace, _request_timeout=kubernetes.API_TIMEOUT)
     except kubernetes.kubernetes.client.ApiException as e:
         if e.status == 404:
             networking_api.create_namespaced_ingress(
@@ -201,11 +197,8 @@ def create_or_replace_namespaced_service(
     core_api = kubernetes.core_api(context)
 
     try:
-        reads.core_api(context,
-                       consistency=reads.FRESH).read_namespaced_service(
-                           service_name,
-                           namespace,
-                           _request_timeout=kubernetes.API_TIMEOUT)
+        core_api.read_namespaced_service(
+            service_name, namespace, _request_timeout=kubernetes.API_TIMEOUT)
     except kubernetes.kubernetes.client.ApiException as e:
         if e.status == 404:
             core_api.create_namespaced_service(
@@ -239,7 +232,7 @@ def delete_namespaced_service(context: Optional[str], namespace: str,
 def ingress_controller_exists(context: Optional[str],
                               ingress_class_name: str = 'nginx') -> bool:
     """Checks if an ingress controller exists in the cluster."""
-    networking_api = reads.networking_api(context, consistency=reads.FRESH)
+    networking_api = kubernetes.networking_api(context)
     ingress_classes = networking_api.list_ingress_class(
         _request_timeout=kubernetes.API_TIMEOUT).items
     return any(
@@ -252,7 +245,7 @@ def get_ingress_external_ip_and_ports(
     namespace: str = 'ingress-nginx'
 ) -> Tuple[Optional[str], Optional[Tuple[int, int]]]:
     """Returns external ip and ports for the ingress controller."""
-    core_api = reads.core_api(context, consistency=reads.CACHED)
+    core_api = kubernetes.core_api(context)
     ingress_services = [
         item for item in core_api.list_namespaced_service(
             namespace, _request_timeout=kubernetes.API_TIMEOUT).items
@@ -291,7 +284,7 @@ def get_loadbalancer_ip(context: Optional[str],
                         service_name: str,
                         timeout: int = 0) -> Optional[str]:
     """Returns the IP address of the load balancer."""
-    core_api = reads.core_api(context, consistency=reads.FRESH)
+    core_api = kubernetes.core_api(context)
 
     ip = None
 
@@ -315,7 +308,7 @@ def get_loadbalancer_ip(context: Optional[str],
 def get_pod_ip(context: Optional[str], namespace: str,
                pod_name: str) -> Optional[str]:
     """Returns the IP address of the pod."""
-    core_api = reads.core_api(context, consistency=reads.FRESH)
+    core_api = kubernetes.core_api(context)
     pod = core_api.read_namespaced_pod(pod_name,
                                        namespace,
                                        _request_timeout=kubernetes.API_TIMEOUT)

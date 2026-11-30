@@ -8,8 +8,6 @@ import pytest
 from sky.provision.kubernetes import debug
 import sky.utils.yaml_utils as yaml_utils
 
-pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
-
 
 class _FakeApiException(Exception):
     """Stand-in for kubernetes.client.rest.ApiException."""

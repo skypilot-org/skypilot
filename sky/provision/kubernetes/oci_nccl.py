@@ -255,11 +255,10 @@ def _read_configmap(context: Optional[str], namespaces: List[str],
     name = configmap_name(shape)
     for namespace in namespaces:
         try:
-            cm = reads.core_api(
-                context, consistency=reads.FRESH).read_namespaced_config_map(
-                    name=name,
-                    namespace=namespace,
-                    _request_timeout=kubernetes.API_TIMEOUT)
+            cm = kubernetes.core_api(context).read_namespaced_config_map(
+                name=name,
+                namespace=namespace,
+                _request_timeout=kubernetes.API_TIMEOUT)
         except kubernetes.api_exception() as e:
             if e.status in (403, 404):
                 continue

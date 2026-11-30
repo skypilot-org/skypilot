@@ -27,8 +27,6 @@ from sky.provision.kubernetes import utils
 from sky.skylet import constants
 from sky.utils import annotations
 
-pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
-
 
 # Test for exception on permanent errors like 401 (Unauthorized)
 def test_get_kubernetes_nodes():

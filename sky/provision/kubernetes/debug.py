@@ -25,13 +25,11 @@ import os
 import traceback
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from sky import exceptions
 from sky import sky_logging
 from sky.adaptors import kubernetes
 from sky.provision import constants as provision_constants
 from sky.provision.kubernetes import constants as k8s_constants
 from sky.provision.kubernetes import kai
-from sky.provision.kubernetes import reads
 from sky.utils import yaml_utils
 
 logger = sky_logging.init_logger(__name__)
@@ -129,7 +127,7 @@ def dump_cluster_resources(context: Optional[str], namespace: str,
 
     # The ApiClient turns typed k8s model objects into kubectl-style dicts
     # (camelCase keys), so the dumped YAML matches `kubectl get -o yaml`.
-    api_client = _fail_fast(kubernetes.api_client(context))
+    api_client = kubernetes.api_client(context)
 
     def to_dict(obj: Any) -> Dict[str, Any]:
         return _strip_managed_fields(api_client.sanitize_for_serialization(obj))
@@ -197,7 +195,7 @@ def dump_context_resources(context: Optional[str],
     errors: List[Dict[str, str]] = []
     os.makedirs(output_dir, exist_ok=True)
 
-    api_client = _fail_fast(kubernetes.api_client(context))
+    api_client = kubernetes.api_client(context)
 
     def to_dict(obj: Any) -> Dict[str, Any]:
         return _strip_managed_fields(api_client.sanitize_for_serialization(obj))
@@ -257,11 +255,12 @@ def context_reachable(context: Optional[str]) -> bool:
     collection for a live cluster on a transient hiccup.
     """
     try:
-        _fail_fast(kubernetes.api_client(context))
-        reads.core_api(context, consistency=reads.FRESH).list_namespaced_pod(
-            'default', limit=1, _request_timeout=kubernetes.API_TIMEOUT)
+        core = _fail_fast(kubernetes.core_api(context))
+        core.list_namespaced_pod('default',
+                                 limit=1,
+                                 _request_timeout=kubernetes.API_TIMEOUT)
         return True
-    except (kubernetes.max_retry_error(), exceptions.KubeAPIUnreachableError):
+    except kubernetes.max_retry_error():
         logger.debug(f'Kubernetes context {context!r} is unreachable; '
                      f'callers gating on reachability will skip it.')
         return False
@@ -295,9 +294,6 @@ def _fail_fast(api: Any) -> Any:
     their retries). Mutating ``connection_pool_kw`` takes effect because the
     per-host pool is created lazily on the first request. Best-effort: if the
     client internals differ, we leave retries as-is rather than crash.
-
-    The typed APIs and ``kubernetes.api_client`` (which the read APIs in
-    ``reads`` use) each hold their own ApiClient, so each needs this call.
 
     Returns ``api`` for call-site chaining, e.g.
     ``_fail_fast(kubernetes.core_api(context))``.
@@ -370,7 +366,7 @@ def _dump_pods(context: Optional[str], namespace: str,
     remaining calls rather than stacking timeouts. Any other failure (e.g. RBAC)
     leaves ``reachable`` True so the rest of the dump still proceeds.
     """
-    core = reads.core_api(context, consistency=reads.FRESH)
+    core = _fail_fast(kubernetes.core_api(context))
     label_selector = (f'{provision_constants.TAG_SKYPILOT_CLUSTER_NAME}='
                       f'{cluster_name_on_cloud}')
 
@@ -382,8 +378,7 @@ def _dump_pods(context: Optional[str], namespace: str,
             namespace,
             label_selector=label_selector,
             _request_timeout=kubernetes.API_TIMEOUT).items
-    except (kubernetes.max_retry_error(),
-            exceptions.KubeAPIUnreachableError) as e:
+    except kubernetes.max_retry_error() as e:
         # Couldn't connect -- the context is defunct. Signal the caller to skip
         # this cluster's remaining calls rather than stack timeouts.
         _record_error(errors, 'kubernetes/pods', e)
@@ -440,7 +435,7 @@ def _dump_labeled_resources(context: Optional[str], namespace: str,
     """
     label_selector = (f'{provision_constants.TAG_SKYPILOT_CLUSTER_NAME}='
                       f'{cluster_name_on_cloud}')
-    core = reads.core_api(context, consistency=reads.FRESH)
+    core = _fail_fast(kubernetes.core_api(context))
 
     # (filename, apiVersion, kind, lister) for the kinds SkyPilot may create.
     # Listing a kind we didn't create just returns an empty list, so an
@@ -453,8 +448,8 @@ def _dump_labeled_resources(context: Optional[str], namespace: str,
             namespace,
             label_selector=label_selector,
             _request_timeout=kubernetes.API_TIMEOUT).items),
-        ('deployments.yaml', 'apps/v1', 'Deployment', lambda: reads.apps_api(
-            context, consistency=reads.FRESH).list_namespaced_deployment(
+        ('deployments.yaml', 'apps/v1', 'Deployment', lambda: _fail_fast(
+            kubernetes.apps_api(context)).list_namespaced_deployment(
                 namespace,
                 label_selector=label_selector,
                 _request_timeout=kubernetes.API_TIMEOUT).items),
@@ -469,7 +464,7 @@ def _dump_labeled_resources(context: Optional[str], namespace: str,
                                                  _request_timeout=kubernetes.
                                                  API_TIMEOUT).items),
         ('ingresses.yaml', 'networking.k8s.io/v1', 'Ingress',
-         lambda: reads.networking_api(context, consistency=reads.FRESH).
+         lambda: _fail_fast(kubernetes.networking_api(context)).
          list_namespaced_ingress(namespace,
                                  label_selector=label_selector,
                                  _request_timeout=kubernetes.API_TIMEOUT).items
@@ -552,12 +547,11 @@ def _dump_gpu_metrics_pods(context: Optional[str], output_dir: str,
     to skip further cluster-wide calls on a defunct context. A reachable context
     that errors for another reason (e.g. RBAC 403) still returns True.
     """
-    core = reads.core_api(context, consistency=reads.FRESH)
+    core = _fail_fast(kubernetes.core_api(context))
     try:
         all_pods = core.list_pod_for_all_namespaces(
             _request_timeout=kubernetes.API_TIMEOUT).items
-    except (kubernetes.max_retry_error(),
-            exceptions.KubeAPIUnreachableError) as e:
+    except kubernetes.max_retry_error() as e:
         # Couldn't connect -- the context is likely defunct. Signal the caller
         # to skip the remaining cluster-wide calls rather than stack timeouts.
         _record_error(errors, 'gpu_metrics', e)
@@ -604,14 +598,13 @@ def _dump_gpu_metrics_pods(context: Optional[str], output_dir: str,
             suffix = '.previous' if previous else ''
             resource = f'gpu_metrics/{pod_name}{suffix}.log'
             try:
-                pod_log = _fail_fast(
-                    kubernetes.core_api(context)).read_namespaced_pod_log(
-                        name=pod_name,
-                        namespace=_GPU_METRICS_NAMESPACE,
-                        container=_PROMETHEUS_SERVER_CONTAINER,
-                        previous=previous,
-                        tail_lines=_PROMETHEUS_LOG_TAIL_LINES,
-                        _request_timeout=kubernetes.API_TIMEOUT)
+                pod_log = core.read_namespaced_pod_log(
+                    name=pod_name,
+                    namespace=_GPU_METRICS_NAMESPACE,
+                    container=_PROMETHEUS_SERVER_CONTAINER,
+                    previous=previous,
+                    tail_lines=_PROMETHEUS_LOG_TAIL_LINES,
+                    _request_timeout=kubernetes.API_TIMEOUT)
                 if not pod_log:
                     continue
                 if not previous:
@@ -674,9 +667,9 @@ def _dump_gpu_metrics_pods(context: Optional[str], output_dir: str,
 
     try:
         dcgm_ds = [
-            d for d in reads.apps_api(context, consistency=reads.FRESH).
-            list_daemon_set_for_all_namespaces(
-                _request_timeout=kubernetes.API_TIMEOUT).items
+            d for d in kubernetes.apps_api(
+                context).list_daemon_set_for_all_namespaces(
+                    _request_timeout=kubernetes.API_TIMEOUT).items
             if _DCGM_EXPORTER_NAME_SUBSTR in d.metadata.name
         ]
         if dcgm_ds:
@@ -732,7 +725,7 @@ def _dump_workload(context: Optional[str], namespace: str,
     the per-cluster RBAC scope. The cluster-wide Kueue config (queues, flavors,
     topologies) is dumped once per context by ``_dump_kueue_cluster_objects``.
     """
-    api = reads.custom_objects_api(context, consistency=reads.FRESH)
+    api = _fail_fast(kubernetes.custom_objects_api(context))
 
     def _probe(version: str) -> None:
         api.list_namespaced_custom_object(
@@ -771,7 +764,7 @@ def _dump_pod_group(context: Optional[str], namespace: str,
                     cluster_name_on_cloud: str, output_dir: str,
                     errors: List[Dict[str, str]]) -> None:
     """Dump this cluster's KAI PodGroup, named cluster_name_on_cloud."""
-    api = reads.custom_objects_api(context, consistency=reads.FRESH)
+    api = _fail_fast(kubernetes.custom_objects_api(context))
     try:
         pod_group = api.get_namespaced_custom_object(
             *kai.POD_GROUP_API,
@@ -803,7 +796,7 @@ def _dump_kueue_cluster_objects(context: Optional[str], output_dir: str,
     RBAC; best-effort. The served CRD version is resolved once via a
     cluster-scoped probe.
     """
-    api = reads.custom_objects_api(context, consistency=reads.FRESH)
+    api = _fail_fast(kubernetes.custom_objects_api(context))
 
     def _probe(version: str) -> None:
         api.list_cluster_custom_object(group=_KUEUE_GROUP,

@@ -7,7 +7,6 @@ from typing import Any, Callable, Dict, List, Optional, Union
 
 from sky.adaptors import kubernetes
 from sky.provision import common
-from sky.provision.kubernetes import reads
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.utils import yaml_utils
 
@@ -385,7 +384,7 @@ def _configure_autoscaler_service_account(
         name=name,
         create_fn=lambda: kubernetes.core_api(
             context).create_namespaced_service_account(namespace, account),
-        list_fn=lambda: reads.core_api(context, consistency=reads.FRESH).
+        list_fn=lambda: kubernetes.core_api(context).
         list_namespaced_service_account(namespace,
                                         field_selector=field_selector),
         # Nothing to compare/patch for service accounts.
@@ -426,8 +425,8 @@ def _configure_autoscaler_role(namespace: str, context: Optional[str],
         name=name,
         create_fn=lambda: kubernetes.auth_api(context).create_namespaced_role(
             namespace, resource),
-        list_fn=lambda: reads.auth_api(context, consistency=reads.FRESH).
-        list_namespaced_role(namespace, field_selector=field_selector),
+        list_fn=lambda: kubernetes.auth_api(context).list_namespaced_role(
+            namespace, field_selector=field_selector),
         patch_fn=lambda: kubernetes.auth_api(context).patch_namespaced_role(
             name, namespace, resource),
         needs_update_fn=lambda existing: new_role.rules != existing.rules,
@@ -485,8 +484,8 @@ def _configure_autoscaler_role_binding(
         name=name,
         create_fn=lambda: kubernetes.auth_api(
             context).create_namespaced_role_binding(rb_namespace, resource),
-        list_fn=lambda: reads.auth_api(
-            context, consistency=reads.FRESH).list_namespaced_role_binding(
+        list_fn=lambda: kubernetes.auth_api(
+            context).list_namespaced_role_binding(
                 rb_namespace, field_selector=field_selector),
         patch_fn=lambda: kubernetes.auth_api(context).
         patch_namespaced_role_binding(name, rb_namespace, resource),
@@ -521,8 +520,8 @@ def _configure_autoscaler_cluster_role(namespace, context,
         name=name,
         create_fn=lambda: kubernetes.auth_api(context).create_cluster_role(
             resource),
-        list_fn=lambda: reads.auth_api(context, consistency=reads.FRESH).
-        list_cluster_role(field_selector=field_selector),
+        list_fn=lambda: kubernetes.auth_api(context).list_cluster_role(
+            field_selector=field_selector),
         patch_fn=lambda: kubernetes.auth_api(context).patch_cluster_role(
             name, resource),
         needs_update_fn=lambda existing: new_cr.rules != existing.rules,
@@ -563,8 +562,8 @@ def _configure_autoscaler_cluster_role_binding(
         name=name,
         create_fn=lambda: kubernetes.auth_api(
             context).create_cluster_role_binding(resource),
-        list_fn=lambda: reads.auth_api(context, consistency=reads.FRESH).
-        list_cluster_role_binding(field_selector=field_selector),
+        list_fn=lambda: kubernetes.auth_api(context).list_cluster_role_binding(
+            field_selector=field_selector),
         patch_fn=lambda: kubernetes.auth_api(
             context).patch_cluster_role_binding(name, resource),
         needs_update_fn=lambda existing:
@@ -663,8 +662,8 @@ def _configure_fuse_mounting(provider_config: Dict[str, Any]) -> None:
         if e.status == 409:
             logger.info('_configure_fuse_mounting: DaemonSet already exists '
                         f'in namespace {fuse_proxy_namespace!r}')
-            existing_ds = reads.apps_api(
-                context, consistency=reads.FRESH).read_namespaced_daemon_set(
+            existing_ds = kubernetes.apps_api(
+                context).read_namespaced_daemon_set(
                     daemonset['metadata']['name'], fuse_proxy_namespace)
             ds_image = daemonset['spec']['template']['spec']['containers'][0][
                 'image']
@@ -709,9 +708,8 @@ def _configure_services(namespace: str, context: Optional[str],
 
         name = service['metadata']['name']
         field_selector = f'metadata.name={name}'
-        services = (reads.core_api(
-            context, consistency=reads.FRESH).list_namespaced_service(
-                namespace, field_selector=field_selector).items)
+        services = (kubernetes.core_api(context).list_namespaced_service(
+            namespace, field_selector=field_selector).items)
         if services:
             assert len(services) == 1
             existing_service = services[0]

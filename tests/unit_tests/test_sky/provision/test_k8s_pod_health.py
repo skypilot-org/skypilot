@@ -12,8 +12,6 @@ from sky.provision.kubernetes import utils as k8s_utils
 from sky.provision.kubernetes.instance import _check_nodes_health
 from sky.provision.kubernetes.instance import _get_pod_health_issues
 
-pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
-
 
 def _make_condition(type_: str,
                     status: str,

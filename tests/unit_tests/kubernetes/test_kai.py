@@ -17,7 +17,6 @@ from sky import global_user_state
 from sky.adaptors import kubernetes
 from sky.provision.kubernetes import instance
 from sky.provision.kubernetes import kai
-from sky.provision.kubernetes import reads
 from sky.provision.kubernetes import utils as kubernetes_utils
 
 CONTEXT = 'ctx'
@@ -43,8 +42,6 @@ class FakeKai:
         # Plurals SkyPilot may not read, and whether PodGroups are served.
         self.forbidden = set()
         self.serves_pod_groups = True
-        # Consistency of each read.
-        self.read_consistency = []
         # KAI orders levels broadest first.
         self.topologies = {
             'fabric': {
@@ -126,14 +123,6 @@ def cluster(monkeypatch):
                         API_TIMEOUT=kubernetes.API_TIMEOUT))
     monkeypatch.setattr(kubernetes_utils, 'filter_pods',
                         lambda *args: fake.live_pods)
-
-    def read_api(context, *, consistency):
-        del context
-        fake.read_consistency.append(consistency)
-        return fake
-
-    monkeypatch.setattr(reads, 'custom_objects_api', read_api)
-    monkeypatch.setattr(reads, 'core_api', read_api)
     return fake
 
 
@@ -261,8 +250,6 @@ def test_ensure_pod_group_keeps_running_cluster_gang(cluster):
 
     assert cluster.pod_groups[CLUSTER] == _running_gang()
     assert ('delete', CLUSTER) not in cluster.calls
-    # The gang the running pods belong to decides what may change.
-    assert cluster.read_consistency == [reads.FRESH]
 
 
 def test_ensure_pod_group_explains_a_context_without_kai(cluster):
@@ -417,8 +404,6 @@ def test_status_refresh_names_kai_eviction(cluster, monkeypatch):
     cluster.pod_group_events = [_evict_event(f'{POD}0'), _evict_event(POD)]
 
     assert RECLAIMED in _refresh_reason(monkeypatch)
-    # Only a message depends on the eviction reads.
-    assert set(cluster.read_consistency) == {reads.CACHED}
 
 
 def test_status_refresh_names_a_stale_gang_eviction(cluster, monkeypatch):
@@ -468,26 +453,14 @@ def _patch_pod_read(monkeypatch, pod):
             raise FakeApiException(404)
         return pod
 
-    kai_api = reads.core_api
-
-    def core_api(context, *, consistency):
-        kai_events = kai_api(context,
-                             consistency=consistency).list_namespaced_event
-
-        def list_namespaced_event(namespace, field_selector, **kwargs):
-            # PodGroup evictions come from the KAI fake; the pod has none.
-            if 'involvedObject.kind=PodGroup' in field_selector:
-                return kai_events(namespace, field_selector, **kwargs)
-            return SimpleNamespace(items=[])
-
-        return SimpleNamespace(read_namespaced_pod=read_namespaced_pod,
-                               list_namespaced_event=list_namespaced_event)
-
     monkeypatch.setattr(
         kubernetes_utils, 'kubernetes',
-        SimpleNamespace(api_exception=lambda: FakeApiException,
+        SimpleNamespace(core_api=lambda context: SimpleNamespace(
+            read_namespaced_pod=read_namespaced_pod,
+            list_namespaced_event=lambda *args, **kwargs: SimpleNamespace(items=
+                                                                          [])),
+                        api_exception=lambda: FakeApiException,
                         API_TIMEOUT=kubernetes.API_TIMEOUT))
-    monkeypatch.setattr(reads, 'core_api', core_api)
 
 
 # A pod KAI is still deleting can report its container as running.

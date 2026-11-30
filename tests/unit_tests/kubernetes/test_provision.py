@@ -26,8 +26,6 @@ from sky.utils import subprocess_utils
 from sky.utils import volume as volume_utils
 from sky.utils.db import db_utils
 
-pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
-
 
 def _remove_colorama_escape_codes(error_output):
     return [re.sub(r'\x1b\[[0-9;]*m', '', line) for line in error_output]
