@@ -3883,7 +3883,7 @@ async def health(request: fastapi.Request,
         responses.APIHealthResponse: The health response.
     """
     response.headers.append('Link',
-                            api_reference_urls.catalog_link(request.url.path))
+                            api_reference_urls.catalog_link('/api/health'))
     user = request.state.auth_user
     server_status = common.ApiServerStatus.HEALTHY
     if getattr(request.state, 'anonymous_user', False):
