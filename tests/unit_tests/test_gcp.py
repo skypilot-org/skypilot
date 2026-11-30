@@ -595,3 +595,113 @@ class TestIsReservationBound:
             zone='us-central1-a',
             filter='name=my-dense-res',
         )
+
+
+class TestGCPCustomRemoteIdentity:
+    """Tests for custom GCP service accounts via gcp.remote_identity."""
+
+    @pytest.mark.parametrize('value', [
+        None,
+        '',
+        'LOCAL_CREDENTIALS',
+        'SERVICE_ACCOUNT',
+        'NO_UPLOAD',
+        'local_credentials',
+        'service_account',
+        'no_upload',
+    ])
+    def test_resolve_custom_service_account_returns_none_for_modes(self, value):
+        assert gcp_config._resolve_custom_service_account(value) is None
+
+    def test_resolve_custom_service_account_returns_email(self):
+        email = 'worker-sa@my-project.iam.gserviceaccount.com'
+        assert gcp_config._resolve_custom_service_account(email) == email
+
+    def test_configure_iam_role_uses_custom_sa_for_compute_vm(self):
+        email = 'worker-sa@my-project.iam.gserviceaccount.com'
+        config = common.ProvisionConfig(
+            provider_config={
+                'project_id': 'my-project',
+                'remote_identity': email,
+            },
+            authentication_config={},
+            docker_config={},
+            node_config={'machineType': 'n1-standard-4'},
+            count=1,
+            tags={},
+            resume_stopped_nodes=False,
+            ports_to_open_on_launch=None,
+        )
+        crm = MagicMock()
+        iam = MagicMock()
+
+        iam_role = gcp_config._configure_iam_role(config, crm, iam)
+
+        assert iam_role == {
+            'serviceAccounts': [{
+                'email': email,
+                'scopes': ['https://www.googleapis.com/auth/cloud-platform'],
+            }]
+        }
+        crm.assert_not_called()
+        iam.assert_not_called()
+
+    def test_configure_iam_role_uses_custom_sa_for_tpu_vm(self):
+        email = 'tpu-sa@my-project.iam.gserviceaccount.com'
+        config = common.ProvisionConfig(
+            provider_config={
+                'project_id': 'my-project',
+                'remote_identity': email,
+                gcp_constants.HAS_TPU_PROVIDER_FIELD: True,
+            },
+            authentication_config={},
+            docker_config={},
+            node_config={'acceleratorType': 'v4-8'},
+            count=1,
+            tags={},
+            resume_stopped_nodes=False,
+            ports_to_open_on_launch=None,
+        )
+        crm = MagicMock()
+        iam = MagicMock()
+
+        iam_role = gcp_config._configure_iam_role(config, crm, iam)
+
+        assert iam_role == {
+            'serviceAccount': {
+                'email': email,
+                'scope': ['https://www.googleapis.com/auth/cloud-platform'],
+            }
+        }
+        crm.assert_not_called()
+        iam.assert_not_called()
+
+    def test_configure_iam_role_lowercase_mode_keeps_default_sa_path(
+            self, monkeypatch):
+        config = common.ProvisionConfig(
+            provider_config={
+                'project_id': 'my-project',
+                'remote_identity': 'service_account',
+            },
+            authentication_config={},
+            docker_config={},
+            node_config={'machineType': 'n1-standard-4'},
+            count=1,
+            tags={},
+            resume_stopped_nodes=False,
+            ports_to_open_on_launch=None,
+        )
+        default_email = 'skypilot-v1@my-project.iam.gserviceaccount.com'
+        mock_get_sa = MagicMock(return_value={
+            'email': default_email,
+            'projectId': 'my-project',
+        })
+        monkeypatch.setattr(gcp_config, '_get_service_account', mock_get_sa)
+        monkeypatch.setattr(gcp_config, '_is_permission_satisfied',
+                            lambda *args, **kwargs: (True, {}))
+
+        iam_role = gcp_config._configure_iam_role(config, MagicMock(),
+                                                  MagicMock())
+
+        mock_get_sa.assert_called_once()
+        assert iam_role['serviceAccounts'][0]['email'] == default_email

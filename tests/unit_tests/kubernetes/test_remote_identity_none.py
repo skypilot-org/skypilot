@@ -20,6 +20,7 @@ from sky import skypilot_config
 from sky.backends import backend_utils
 from sky.clouds import kubernetes as kubernetes_cloud
 from sky.provision.azure import config as azure_config
+from sky.provision.gcp import config as gcp_config
 from sky.provision.kubernetes import config as kubernetes_config
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.skylet import constants
@@ -848,7 +849,7 @@ class TestSchema:
 
     def test_enum_clouds_do_not(self):
         with pytest.raises(exceptions.InvalidSkyPilotConfigError):
-            common_utils.validate_schema({'gcp': {
+            common_utils.validate_schema({'nebius': {
                 'remote_identity': _NONE
             }}, schemas.get_config_schema(), 'err: ')
 
@@ -856,6 +857,10 @@ class TestSchema:
         # pylint: disable=protected-access
         assert azure_config._resolve_custom_managed_identity(
             _NONE, 'sub', 'rg').endswith('/userAssignedIdentities/NONE')
+
+    def test_gcp_keeps_reading_it_as_an_identity_name(self):
+        # pylint: disable=protected-access
+        assert gcp_config._resolve_custom_service_account(_NONE) == _NONE
 
 
 _LC = schemas.RemoteIdentityOptions.LOCAL_CREDENTIALS.value
