@@ -1,0 +1,462 @@
+"""Blocklist rules that name a permission (`RBACRule.permission`).
+
+A user-role blocklist rule may name a permission. A plugin-registered
+authorizer decides whether a user holds it; a route is let through for a user
+only if every blocklist rule matching the request names a permission the user
+holds. Such routes need only read on the caller's active workspace.
+"""
+import os
+
+import casbin
+import pytest
+import sqlalchemy
+import sqlalchemy_adapter
+
+from sky.users import permission
+from sky.users import rbac
+from sky.utils.db import migration_utils
+
+_MODEL_PATH = os.path.join(os.path.dirname(permission.__file__), 'model.conf')
+
+CORDON = '/plugins/api/nodes/:name/cordon'
+DRAIN = '/plugins/api/nodes/:name/drain'
+
+
+@pytest.fixture
+def engine(tmp_path):
+    url = f'sqlite:///{tmp_path}/state.db'
+    migration_utils.safe_alembic_upgrade(
+        sqlalchemy.create_engine(url),
+        migration_utils.GLOBAL_USER_STATE_DB_NAME,
+        migration_utils.GLOBAL_USER_STATE_VERSION)
+    engine = sqlalchemy.create_engine(url)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def no_config(monkeypatch):
+    """Built-in rules only: no operator `rbac` config."""
+    monkeypatch.setattr(rbac.skypilot_config,
+                        'get_nested',
+                        lambda keys, default_value=None: default_value)
+
+
+@pytest.fixture
+def grants(monkeypatch):
+    """Register an authorizer backed by `{user_id: {permission, ...}}`."""
+    held = {}
+    calls = []
+
+    def authorizer(user_id, name):
+        calls.append((user_id, name))
+        return name in held.get(user_id, set())
+
+    monkeypatch.setattr(permission, '_permission_authorizer', None)
+    permission.register_permission_authorizer(authorizer)
+    yield held, calls
+    permission.register_permission_authorizer(None)
+
+
+def _service(engine,
+             monkeypatch,
+             plugin_rules,
+             undeclared_rows=(),
+             complete=True):
+    """A service over a real enforcer whose stored policy matches
+    `plugin_rules` (list of (path, method, permission)), like startup does.
+
+    `undeclared_rows` are (path, method) blocklist rows stored but not
+    declared by any plugin this process loaded (a plugin that failed to load
+    here, or a row another replica wrote)."""
+    service = permission.PermissionService()
+    service.enforcer = casbin.SyncedEnforcer(
+        _MODEL_PATH,
+        sqlalchemy_adapter.Adapter(engine,
+                                   db_class=sqlalchemy_adapter.CasbinRule))
+    builtin = rbac.get_role_permissions()['user']['permissions']['blocklist']
+    rows = [('user', r['path'], r['method']) for r in builtin]
+    rows += [('user', path, method) for path, method, _ in plugin_rules]
+    rows += [('user', path, method) for path, method in undeclared_rows]
+    for row in dict.fromkeys(rows):
+        service.enforcer.add_policy(*row)
+    for user_id, role in (('u1', 'user'), ('u2', 'user'), ('adm', 'admin'),
+                          ('v1', 'viewer')):
+        service.enforcer.add_grouping_policy(user_id, role)
+    monkeypatch.setattr(
+        service, '_get_plugin_user_rules', lambda: [{
+            'path': path,
+            'method': method,
+            'permission': name
+        } for path, method, name in plugin_rules])
+    monkeypatch.setattr(service, '_get_plugin_viewer_allowlist', lambda: [])
+    monkeypatch.setattr(service, '_plugin_rbac_rules_complete',
+                        lambda: complete)
+    monkeypatch.setattr(service, '_lazy_initialize', lambda: None)
+    service._build_viewer_allowlist_no_lock()  # pylint: disable=protected-access
+    return service
+
+
+def _blocked(service, user_id, path, method='POST'):
+    return service.check_endpoint_permission(user_id, path, method)
+
+
+class TestPathCheck:
+
+    def test_holder_passes_others_are_blocked(self, engine, monkeypatch,
+                                              grants):
+        held, _ = grants
+        held['u1'] = {'node.cordon'}
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon')])
+        assert not _blocked(service, 'u1', '/plugins/api/nodes/n1/cordon')
+        assert _blocked(service, 'u2', '/plugins/api/nodes/n1/cordon')
+
+    def test_without_an_authorizer_the_route_stays_blocked(
+            self, engine, monkeypatch):
+        monkeypatch.setattr(permission, '_permission_authorizer', None)
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon')])
+        assert _blocked(service, 'u1', '/plugins/api/nodes/n1/cordon')
+
+    def test_viewer_is_never_opened(self, engine, monkeypatch, grants):
+        held, calls = grants
+        held['v1'] = {'node.cordon'}
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon')])
+        assert _blocked(service, 'v1', '/plugins/api/nodes/n1/cordon')
+        assert not calls
+
+    def test_admin_passes_without_asking(self, engine, monkeypatch, grants):
+        _, calls = grants
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon')])
+        assert not _blocked(service, 'adm', '/plugins/api/nodes/n1/cordon')
+        assert not calls
+
+    def test_untagged_rules_are_unaffected(self, engine, monkeypatch, grants):
+        held, calls = grants
+        held['u1'] = {'node.cordon'}
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon'),
+                            (DRAIN, 'POST', None)])
+        assert _blocked(service, 'u1', '/plugins/api/nodes/n1/drain')
+        # Built-in admin-only routes stay admin-only.
+        assert _blocked(service, 'u1', '/workspaces/create')
+        assert not calls
+
+    def test_only_the_tagged_method_is_opened(self, engine, monkeypatch,
+                                              grants):
+        held, _ = grants
+        held['u1'] = {'node.cordon'}
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon'),
+                            (CORDON, 'DELETE', None)])
+        assert not _blocked(service, 'u1', '/plugins/api/nodes/n1/cordon')
+        assert _blocked(service, 'u1', '/plugins/api/nodes/n1/cordon', 'DELETE')
+
+    def test_an_overlapping_untagged_rule_keeps_it_blocked(
+            self, engine, monkeypatch, grants):
+        held, _ = grants
+        held['u1'] = {'node.cordon'}
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon'),
+                            ('/plugins/api/nodes/*', 'POST', None)])
+        assert _blocked(service, 'u1', '/plugins/api/nodes/n1/cordon')
+
+    def test_the_same_route_declared_untagged_keeps_it_blocked(
+            self, engine, monkeypatch, grants):
+        held, _ = grants
+        held['u1'] = {'node.cordon'}
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon'),
+                            (CORDON, 'POST', None)])
+        assert _blocked(service, 'u1', '/plugins/api/nodes/n1/cordon')
+
+    def test_conflicting_permissions_keep_it_blocked(self, engine, monkeypatch,
+                                                     grants):
+        held, _ = grants
+        held['u1'] = {'node.cordon', 'node.drain'}
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon'),
+                            (CORDON, 'POST', 'node.drain')])
+        assert _blocked(service, 'u1', '/plugins/api/nodes/n1/cordon')
+
+    def test_every_matching_rule_must_be_held(self, engine, monkeypatch,
+                                              grants):
+        held, _ = grants
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon'),
+                            ('/plugins/api/nodes/*', 'POST', 'node.manage')])
+        held['u1'] = {'node.cordon'}
+        assert _blocked(service, 'u1', '/plugins/api/nodes/n1/cordon')
+        held['u1'] = {'node.cordon', 'node.manage'}
+        assert not _blocked(service, 'u1', '/plugins/api/nodes/n1/cordon')
+
+    def test_a_tag_cannot_open_a_built_in_rule(self, engine, monkeypatch,
+                                               grants):
+        """keyMatch2 builds an unescaped regex, so `|` matches more routes;
+        the built-in rule still blocks them."""
+        held, _ = grants
+        held['u1'] = {'x.any'}
+        service = _service(engine, monkeypatch,
+                           [('/plugins/x|/workspaces/create', 'POST', 'x.any')])
+        assert _blocked(service, 'u1', '/workspaces/create')
+
+    def test_a_stored_row_this_process_did_not_declare_keeps_it_blocked(
+            self, engine, monkeypatch, grants):
+        """The check reads the rows the enforcer blocked with: a row from a
+        plugin whose rules did not load here counts as naming nothing."""
+        held, _ = grants
+        held['u1'] = {'node.cordon'}
+        service = _service(engine,
+                           monkeypatch, [(CORDON, 'POST', 'node.cordon')],
+                           undeclared_rows=[('/plugins/api/nodes/*', 'POST')])
+        assert _blocked(service, 'u1', '/plugins/api/nodes/n1/cordon')
+
+    def test_incomplete_plugin_rules_refuse(self, engine, monkeypatch, grants):
+        held, _ = grants
+        held['u1'] = {'node.cordon'}
+        service = _service(engine,
+                           monkeypatch, [(CORDON, 'POST', 'node.cordon')],
+                           complete=False)
+        assert _blocked(service, 'u1', '/plugins/api/nodes/n1/cordon')
+
+    def test_an_operator_rule_on_the_route_keeps_it_blocked(
+            self, engine, monkeypatch, grants):
+        """`rbac.roles.user.permissions.blocklist` names no permission."""
+        roles = {
+            'user': {
+                'permissions': {
+                    'blocklist': [{
+                        'path': CORDON,
+                        'method': 'post'
+                    }]
+                }
+            }
+        }
+        monkeypatch.setattr(rbac.skypilot_config,
+                            'get_nested',
+                            lambda keys, default_value=None: roles
+                            if keys == ('rbac', 'roles') else default_value)
+        held, _ = grants
+        held['u1'] = {'node.cordon'}
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon')])
+        assert _blocked(service, 'u1', '/plugins/api/nodes/n1/cordon')
+
+    @pytest.mark.parametrize('answer', [RuntimeError('db down'), 'yes', 1])
+    def test_anything_but_true_refuses(self, engine, monkeypatch, answer):
+
+        def authorizer(user_id, name):
+            del user_id, name
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        monkeypatch.setattr(permission, '_permission_authorizer', authorizer)
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon')])
+        assert _blocked(service, 'u1', '/plugins/api/nodes/n1/cordon')
+
+    def test_unregister(self, engine, monkeypatch, grants):
+        held, _ = grants
+        held['u1'] = {'node.cordon'}
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon')])
+        permission.register_permission_authorizer(None)
+        assert _blocked(service, 'u1', '/plugins/api/nodes/n1/cordon')
+
+
+class TestWorkspaceClassification:
+
+    def test_opened_route_needs_only_read(self, engine, monkeypatch, grants):
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon'),
+                            (DRAIN, 'POST', None)])
+        assert service.is_read_only_endpoint('/plugins/api/nodes/n1/cordon',
+                                             'POST')
+        assert not service.is_read_only_endpoint('/plugins/api/nodes/n1/drain',
+                                                 'POST')
+        assert not service.is_read_only_endpoint('/plugins/api/nodes/n1/cordon',
+                                                 'DELETE')
+
+    def test_without_an_authorizer_nothing_changes(self, engine, monkeypatch):
+        monkeypatch.setattr(permission, '_permission_authorizer', None)
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon')])
+        assert not service.is_read_only_endpoint('/plugins/api/nodes/n1/cordon',
+                                                 'POST')
+
+    def test_partly_tagged_route_needs_write(self, engine, monkeypatch, grants):
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon'),
+                            ('/plugins/api/nodes/*', 'POST', None)])
+        assert not service.is_read_only_endpoint('/plugins/api/nodes/n1/cordon',
+                                                 'POST')
+
+    def test_always_write_endpoints_stay_write(self, engine, monkeypatch,
+                                               grants):
+        service = _service(engine, monkeypatch,
+                           [('/plugins/x|/launch', 'POST', 'x.any')])
+        assert not service.is_read_only_endpoint('/launch', 'POST')
+
+
+class TestBlockRules:
+
+    def test_built_in_rules_name_no_permission(self, engine, monkeypatch):
+        service = _service(engine, monkeypatch, [])
+        rules = service._user_block_rules  # pylint: disable=protected-access
+        assert ('/workspaces/create', 'POST', None) in rules
+        assert all(name is None for _, _, name in rules)
+
+    def test_plugin_rules_load_lazily_in_workers(self, monkeypatch):
+        """Uvicorn workers start with an empty plugin cache."""
+        # pylint: disable=import-outside-toplevel
+        from sky.server import plugins
+        loaded = []
+
+        def load():
+            loaded.append(True)
+            monkeypatch.setattr(plugins, '_PLUGIN_USER_RULES', [{
+                'path': CORDON,
+                'method': 'POST',
+                'permission': 'node.cordon'
+            }])
+            return {}
+
+        monkeypatch.setattr(plugins, '_PLUGIN_USER_RULES', [])
+        monkeypatch.setattr(plugins, 'load_plugin_rbac_rules', load)
+        service = permission.PermissionService()
+        rules = service._get_plugin_user_rules()  # pylint: disable=protected-access
+        assert loaded
+        assert rules == [{
+            'path': CORDON,
+            'method': 'POST',
+            'permission': 'node.cordon'
+        }]
+
+    def test_plugin_lookup_failure_contributes_nothing(self, monkeypatch):
+        # pylint: disable=import-outside-toplevel
+        from sky.server import plugins
+
+        def boom():
+            raise RuntimeError('broken plugin config')
+
+        monkeypatch.setattr(plugins, '_PLUGIN_USER_RULES', [])
+        monkeypatch.setattr(plugins, 'load_plugin_rbac_rules', boom)
+        service = permission.PermissionService()
+        assert service._get_plugin_user_rules() == []  # pylint: disable=protected-access
+
+    def test_lists_are_built_before_the_enforcer_is_published(
+            self, engine, monkeypatch):
+        """Threads skip the init lock once `enforcer` is set, so the lists
+        must already be built then."""
+        monkeypatch.setattr(permission.global_user_state,
+                            'initialize_and_get_db', lambda: engine)
+        monkeypatch.setattr(permission, '_enforcer_instance', None)
+        service = permission.PermissionService()
+        seen = []
+        monkeypatch.setattr(service, '_build_viewer_allowlist_no_lock',
+                            lambda: seen.append(service.enforcer))
+        service._lazy_initialize()  # pylint: disable=protected-access
+        assert seen == [None]
+        assert service.enforcer is not None
+
+    def test_a_failed_build_still_publishes_the_enforcer(
+            self, engine, monkeypatch):
+        """Malformed operator config must not fail every request."""
+        monkeypatch.setattr(permission.global_user_state,
+                            'initialize_and_get_db', lambda: engine)
+        monkeypatch.setattr(permission, '_enforcer_instance', None)
+        service = permission.PermissionService()
+
+        def broken():
+            raise KeyError('method')
+
+        monkeypatch.setattr(service, '_build_viewer_allowlist_no_lock', broken)
+        service._lazy_initialize()  # pylint: disable=protected-access
+        assert service.enforcer is not None
+
+
+def test_registering_clears_the_classification_cache(monkeypatch):
+    monkeypatch.setattr(permission.permission_service,
+                        '_read_only_endpoint_cache', {('/x', 'POST'): False})
+    monkeypatch.setattr(permission, '_permission_authorizer', None)
+    permission.register_permission_authorizer(lambda user_id, name: True)
+    try:
+        assert permission.permission_service._read_only_endpoint_cache == {}  # pylint: disable=protected-access
+    finally:
+        permission.register_permission_authorizer(None)
+
+
+def test_a_fresh_worker_opens_the_route_for_a_holder(engine, monkeypatch,
+                                                     tmp_path):
+    """End to end in a worker: rows stored by the main process, plugin rules
+    loaded lazily by the real loader, the real completeness flag."""
+    # pylint: disable=import-outside-toplevel
+    import sys
+    import types
+
+    import yaml
+
+    from sky.server import plugins
+
+    module_name = 'sky_test_worker_permission_plugin'
+
+    class NodePlugin(plugins.BasePlugin):
+
+        @property
+        def rbac_rules(self):
+            return [('user',
+                     plugins.RBACRule(path=CORDON,
+                                      method='POST',
+                                      permission='node.cordon'))]
+
+        def install(self, extension_context):
+            pass
+
+    NodePlugin.__module__ = module_name
+    module = types.ModuleType(module_name)
+    module.NodePlugin = NodePlugin
+    monkeypatch.setitem(sys.modules, module_name, module)
+    config_path = tmp_path / 'plugins.yaml'
+    config_path.write_text(
+        yaml.safe_dump({'plugins': [{
+            'class': f'{module_name}.NodePlugin'
+        }]}))
+    monkeypatch.setenv(plugins._PLUGINS_CONFIG_ENV_VAR, str(config_path))  # pylint: disable=protected-access
+    # A fresh worker: nothing loaded yet.
+    monkeypatch.setattr(plugins, '_PLUGIN_RBAC_RULES', {})
+    monkeypatch.setattr(plugins, '_PLUGIN_USER_RULES', [])
+    monkeypatch.setattr(plugins, '_PLUGIN_RBAC_RULES_COMPLETE', False)
+    monkeypatch.setattr(plugins, '_PLUGIN_VIEWER_ALLOWLIST', [])
+    # Rows as the main process stored them.
+    with engine.begin() as conn:
+        for row in (('p', 'user', CORDON, 'POST'), ('g', 'u1', 'user', None),
+                    ('g', 'u2', 'user', None)):
+            conn.execute(
+                sqlalchemy.text('INSERT INTO casbin_rule (ptype, v0, v1, v2) '
+                                'VALUES (:t, :a, :b, :c)'), {
+                                    't': row[0],
+                                    'a': row[1],
+                                    'b': row[2],
+                                    'c': row[3]
+                                })
+    monkeypatch.setattr(permission.global_user_state, 'initialize_and_get_db',
+                        lambda: engine)
+    monkeypatch.setattr(permission, '_enforcer_instance', None)
+    monkeypatch.setattr(permission, '_permission_authorizer', None)
+    permission.register_permission_authorizer(
+        lambda user_id, name: user_id == 'u1' and name == 'node.cordon')
+    try:
+        service = permission.PermissionService()
+        assert not service.check_endpoint_permission(
+            'u1', '/plugins/api/nodes/n1/cordon', 'POST')
+        assert service.check_endpoint_permission(
+            'u2', '/plugins/api/nodes/n1/cordon', 'POST')
+        assert plugins.plugin_rbac_rules_complete()
+        assert service.is_read_only_endpoint('/plugins/api/nodes/n1/cordon',
+                                             'POST')
+    finally:
+        permission.register_permission_authorizer(None)

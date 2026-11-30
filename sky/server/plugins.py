@@ -4,6 +4,7 @@ import dataclasses
 import enum
 import importlib
 import os
+import re
 import typing
 from typing import Any, ClassVar, Dict, FrozenSet, List, Optional, Tuple
 
@@ -202,10 +203,22 @@ class RBACRule:
               Example: '/plugins/api/credentials/*'
         method: The HTTP method to restrict. Example: 'POST', 'DELETE'
         description: Optional description of what this rule protects.
+        permission: Optional name of a permission that lets a user through
+            this rule, for `user`-role blocklist rules only. The rule blocks
+            as usual unless a plugin has registered a permission authorizer
+            (`sky.users.permission.register_permission_authorizer`) that says
+            the caller holds this permission, and every other blocklist rule
+            matching the request names a permission the caller holds too.
+            Only honored on plain plugin paths: under `/plugins/`, the first
+            two segments after it literal, and only letters, digits, `_`, `-`
+            plus the `:param` and `*` wildcards.
+            An endpoint opened this way acts outside the caller's active
+            workspace, so it needs only read access there.
     """
     path: str
     method: str
     description: Optional[str] = None
+    permission: Optional[str] = None
 
 
 class BasePlugin(abc.ABC):
@@ -591,6 +604,9 @@ def get_plugins() -> List[BasePlugin]:
 
 
 _PLUGIN_RBAC_RULES: Dict[str, List[Dict[str, str]]] = {}
+# User-role blocklist rules with the permission each names (or None). See
+# `get_plugin_user_rules`.
+_PLUGIN_USER_RULES: List[Dict[str, Optional[str]]] = []
 # True once a load has read the rules of every configured plugin. Until then
 # the collected rules may be missing some.
 _PLUGIN_RBAC_RULES_COMPLETE = False
@@ -607,14 +623,16 @@ def load_plugin_rbac_rules() -> Dict[str, List[Dict[str, str]]]:
     Returns:
         Dictionary mapping role names to lists of blocklist rules.
     """
-    global _PLUGIN_RBAC_RULES, _PLUGIN_RBAC_RULES_COMPLETE
+    global _PLUGIN_RBAC_RULES, _PLUGIN_USER_RULES, _PLUGIN_RBAC_RULES_COMPLETE
 
     config = _load_plugin_config()
     if not config:
+        _PLUGIN_USER_RULES = []
         _PLUGIN_RBAC_RULES_COMPLETE = True
         return {}
 
     rules_by_role: Dict[str, List[Dict[str, str]]] = {}
+    user_rules: List[Dict[str, Optional[str]]] = []
     complete = True
 
     for plugin_config in config.get('plugins', []):
@@ -639,6 +657,13 @@ def load_plugin_rbac_rules() -> Dict[str, List[Dict[str, str]]]:
                     'path': rule.path,
                     'method': rule.method,
                 })
+                rule_permission = _rule_permission(class_path, role, rule)
+                if role == 'user':
+                    user_rules.append({
+                        'path': rule.path,
+                        'method': rule.method,
+                        'permission': rule_permission,
+                    })
                 logger.debug(f'Collected RBAC rule from {class_path}: '
                              f'{role} {rule.method} {rule.path}')
         except Exception as e:  # pylint: disable=broad-except
@@ -646,8 +671,48 @@ def load_plugin_rbac_rules() -> Dict[str, List[Dict[str, str]]]:
             complete = False
 
     _PLUGIN_RBAC_RULES = rules_by_role
+    _PLUGIN_USER_RULES = user_rules
     _PLUGIN_RBAC_RULES_COMPLETE = complete
     return rules_by_role
+
+
+# Paths a permission may open. Casbin `keyMatch2` turns a pattern into a regex
+# without escaping it, so only plain path characters are accepted (`|`, `(` or
+# `.` would match routes outside the plugin). The first two segments after
+# `/plugins/` are literal, so one rule cannot open every plugin's routes.
+_PERMISSION_RULE_PATH = re.compile(
+    r'/plugins/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+(/[A-Za-z0-9_:*-]*)*)?')
+
+
+def _rule_permission(class_path: str, role: str,
+                     rule: RBACRule) -> Optional[str]:
+    """The rule's permission name, or None if it has none or a misused one.
+
+    A misused permission is ignored with a warning, so the rule still blocks.
+    """
+    rule_permission = getattr(rule, 'permission', None)
+    if rule_permission is None:
+        return None
+    if (role != 'user' or not isinstance(rule_permission, str) or
+            not rule_permission or not isinstance(rule.path, str) or
+            not _PERMISSION_RULE_PATH.fullmatch(rule.path)):
+        logger.warning(f'Ignoring permission {rule_permission!r} on RBAC rule '
+                       f'{role} {rule.method} {rule.path} from {class_path}: '
+                       'only user-role rules on plain plugin paths '
+                       '(/plugins/<name>/...) may name a permission, and it '
+                       'must be a non-empty string.')
+        return None
+    return rule_permission
+
+
+def get_plugin_user_rules() -> List[Dict[str, Optional[str]]]:
+    """User-role blocklist rules from plugins, each with its permission.
+
+    Collected by `load_plugin_rbac_rules`. Each record is
+    `{path, method, permission}`, where `permission` is None for a rule that
+    names none.
+    """
+    return _PLUGIN_USER_RULES
 
 
 def plugin_rbac_rules_complete() -> bool:
