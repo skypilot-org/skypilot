@@ -2,6 +2,8 @@
 import asyncio
 from unittest import mock
 
+from aiohttp import test_utils
+from aiohttp import web
 import httpx
 import pytest
 
@@ -14,6 +16,7 @@ def _make_request():
     request.method = 'GET'
     request.url.path = '/'
     request.url.query = ''
+    request.scope = {'path': '/', 'query_string': b''}
     request.headers.raw = []
     request.body = mock.AsyncMock(return_value=b'')
     return request
@@ -102,6 +105,45 @@ async def test_proxy_error_releases_least_load_accounting():
 
     assert isinstance(result, httpx.ReadTimeout)
     assert policy.load_map.get(replica_url) == 0
+
+
+@pytest.mark.parametrize(('request_target', 'include_raw_path'), [
+    ('/models/org%2Fname?tag=a%2Fb&tag=c+d', True),
+    ('/models/name%3Fpreview', True),
+    ('/models/name%3Fpreview?edition=v2', False),
+])
+@pytest.mark.asyncio
+async def test_proxy_preserves_escaped_request_target(request_target,
+                                                      include_raw_path):
+
+    async def echo_target(request):
+        return web.Response(text=request.raw_path)
+
+    replica = web.Application()
+    replica.router.add_get('/{path:.*}', echo_target)
+    async with test_utils.TestServer(replica) as server:
+        replica_url = str(server.make_url('/').origin())
+        lb = _make_load_balancer()
+        lb._load_balancing_policy.set_ready_replicas([replica_url])
+        lb._app.add_api_route('/{path:path}',
+                              lb._proxy_with_retries,
+                              methods=['GET'])
+
+        async def app(scope, receive, send):
+            if not include_raw_path:
+                scope.pop('raw_path', None)
+            await lb._app(scope, receive, send)
+
+        async with httpx.AsyncClient(base_url=replica_url,
+                                     trust_env=False) as replica_client:
+            lb._client_pool[replica_url] = replica_client
+            async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url='http://load-balancer') as client:
+                response = await client.get(request_target)
+
+    assert response.status_code == 200
+    assert response.text == request_target
 
 
 @pytest.mark.asyncio
