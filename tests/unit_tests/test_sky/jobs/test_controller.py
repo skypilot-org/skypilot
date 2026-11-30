@@ -11,10 +11,13 @@ and file mount cleanup in task_cleanup().
 import asyncio
 import contextlib
 import copy
+import os
 import random
 import runpy
 import statistics
+import subprocess
 import sys
+import textwrap
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
@@ -5137,3 +5140,52 @@ async def test_running_single_slice_job_checks_cluster_status(
                                                 MagicMock(),
                                                 callback_func=AsyncMock())
     assert refresh.called == checks_cluster
+
+
+def test_controller_crash_does_not_cancel_job_tasks(tmp_path):
+    """A crashing controller must exit without cancelling its job loops.
+
+    A cancelled job loop records CANCELLING and tears down the cluster, so
+    after a restart a healthy job would end up CANCELLED. Runs in a
+    subprocess because the crash path exits the process.
+    """
+    marker = tmp_path / 'job-cancelled'
+    script = textwrap.dedent(f"""        import asyncio
+        import pathlib
+
+        from sky.jobs import controller
+
+        async def job():
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                pathlib.Path({str(marker)!r}).touch()
+                raise
+
+        async def crash(self):
+            self.job_tasks[1] = asyncio.create_task(job())
+            await asyncio.sleep(0.1)
+            raise OSError(5, 'Input/output error')
+
+        async def idle(self):
+            await asyncio.sleep(60)
+
+        controller.ControllerManager.cancel_job = crash
+        controller.ControllerManager.monitor_loop = idle
+        controller.ControllerManager.deadline_loop = idle
+        asyncio.run(controller.main('uuid'))
+        """)
+
+    result = subprocess.run([sys.executable, '-c', script],
+                            env={
+                                **os.environ, 'HOME': str(tmp_path)
+                            },
+                            capture_output=True,
+                            text=True,
+                            timeout=120,
+                            check=False)
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert 'Controller server crashed' in output, output
+    assert not marker.exists(), output
