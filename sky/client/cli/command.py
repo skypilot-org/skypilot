@@ -2934,7 +2934,8 @@ def queue(clusters: List[str],
     json_output = output_format == flags.OUTPUT_FORMAT_JSON
     # Reserve stdout for the result even when another cluster fails or the
     # API sends progress logs. Keep those diagnostics visible on stderr.
-    output_stream = sys.stderr if json_output else None
+    output_stream = (typing.cast(io.TextIOBase, sys.stderr)
+                     if json_output else None)
     if not json_output:
         click.secho('Fetching and parsing job queue...', fg='cyan')
     if not clusters:
