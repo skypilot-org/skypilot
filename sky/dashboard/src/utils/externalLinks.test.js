@@ -28,6 +28,17 @@ const WANDB_LINE =
   WANDB_URL;
 
 describe('extractLinksFromLogs', () => {
+  it('uses the same URL for every matching label', () => {
+    const patterns = {
+      ...BUILTIN_URL_PATTERNS,
+      'Training run': /^https:\/\/wandb\.ai\//,
+    };
+    expect(extractLinksFromLogs([WANDB_LINE], patterns, {})).toEqual({
+      'W&B Run': WANDB_URL,
+      'Training run': WANDB_URL,
+    });
+  });
+
   it('extracts a W&B run URL from a prefixed log line', () => {
     const links = extractLinksFromLogs(
       ['Starting fake training run...', WANDB_LINE],
