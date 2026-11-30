@@ -668,11 +668,11 @@ SKY_APISERVER_AUTH_TIMEOUTS_TOTAL = prom.Counter(
     ['site', 'cause', 'pool'],
 )
 
-# How a request that ran a route handler got its identity. External-proxy auth
+# How a request that matched a route got its identity. External-proxy auth
 # fails open: an unusable header leaves the request with no identity instead
 # of a 401, so request and error counts stay normal. This is the only signal.
-# Requests a middleware answered itself (401s, login redirects) are not
-# counted; they are in SKY_APISERVER_REQUEST_REJECTIONS_TOTAL.
+# Requests a middleware answered itself (401s, login redirects) and router
+# 404s are not counted.
 AUTH_SOURCE_PROXY_HEADER = 'proxy_header'
 AUTH_SOURCE_OAUTH2_PROXY = 'oauth2_proxy'
 AUTH_SOURCE_BEARER = 'bearer'
@@ -686,7 +686,7 @@ _AUTH_SOURCES = (AUTH_SOURCE_PROXY_HEADER, AUTH_SOURCE_OAUTH2_PROXY,
                  AUTH_SOURCE_LOOPBACK, AUTH_SOURCE_NONE)
 SKY_APISERVER_REQUEST_AUTH_TOTAL = prom.Counter(
     'sky_apiserver_request_auth_total',
-    'Requests that reached a route handler, by how they were authenticated',
+    'Requests that matched a route, by how they were authenticated',
     ['source'],
 )
 
@@ -703,9 +703,8 @@ SKY_APISERVER_AUTH_PROXY_HEADER_UNUSABLE_TOTAL = prom.Counter(
     ['reason'],
 )
 
-# Export every label value at 0: increase() misses the first sample of a
-# series that appears mid-window, which would drop the first failure on a
-# fresh pod.
+# Export every label value at 0, so a scrape before the first failure gives
+# increase() a baseline; without it the first failure on a fresh pod is lost.
 for _source in _AUTH_SOURCES:
     SKY_APISERVER_REQUEST_AUTH_TOTAL.labels(source=_source)
 for _reason in _AUTH_PROXY_HEADER_UNUSABLE_REASONS:

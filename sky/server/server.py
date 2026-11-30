@@ -399,8 +399,11 @@ def _extract_user_from_header(
 
     if not user_name:
         if count_unusable:
-            metrics_utils.SKY_APISERVER_AUTH_PROXY_HEADER_UNUSABLE_TOTAL.labels(
-                reason=unusable_reason).inc()
+            middleware_utils.record_safely(
+                'an unusable auth proxy header',
+                middleware_utils.increment,
+                metrics_utils.SKY_APISERVER_AUTH_PROXY_HEADER_UNUSABLE_TOTAL,
+                reason=unusable_reason)
         return None
 
     # MD5 only derives a stable user id from the (non-secret) user name;

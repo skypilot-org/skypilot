@@ -2484,10 +2484,10 @@ class PrometheusMiddleware:
             user=user, method=method, status=status_code_group).inc()
         middleware_utils.record_rejection(request.scope, status_code,
                                           middleware_utils.REJECTION_KIND_HTTP)
-        # Only requests that ran a handler: a middleware's own 401 or redirect
-        # did not proceed. Health probes carry no identity and would swamp
-        # `none`.
-        if (_reached_router(request) and
+        # Only requests that matched a route: a middleware's own 401 or
+        # redirect did not proceed, and a router 404 has no `endpoint`. Health
+        # probes carry no identity and would swamp `none`.
+        if ('endpoint' in request.scope and
                 not raw_path.startswith('/api/health')):
             metrics_utils.SKY_APISERVER_REQUEST_AUTH_TOTAL.labels(
                 source=_get_auth_source_label(request)).inc()

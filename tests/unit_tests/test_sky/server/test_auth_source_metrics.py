@@ -215,6 +215,22 @@ def test_middleware_rejections_are_not_counted(client):
     assert _delta(before) == ({}, {})
 
 
+def test_unmatched_route_is_not_counted(client):
+    before = _snapshot()
+    assert client.get('/api/no-such-route').status_code == 404
+    assert _delta(before) == ({}, {})
+
+
+def test_failure_to_count_an_unusable_header_does_not_fail_the_request(client):
+    with mock.patch.object(
+            server.metrics_utils,
+            'SKY_APISERVER_AUTH_PROXY_HEADER_UNUSABLE_TOTAL') as counter:
+        counter.labels.side_effect = ValueError('bad label')
+        response = client.get('/api/status', headers={_HEADER: 'not-a-jwt'})
+    counter.labels.assert_called_once_with(reason='jwt_decode_error')
+    assert response.status_code == 200
+
+
 def test_untagged_identity_is_other(client):
     before = _snapshot()
     assert client.get('/api/status', headers={
