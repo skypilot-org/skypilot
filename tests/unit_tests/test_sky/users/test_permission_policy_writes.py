@@ -488,22 +488,26 @@ def test_upsert_refuses_rebind(engine, monkeypatch, return_user):
     assert (row.name, row.password, row.user_type) == ('alice', 'pw', 'basic')
 
 
-@pytest.mark.parametrize('stored_type, renamed', [('sso', False), (None, True),
-                                                  ('system', True)])
+@pytest.mark.parametrize('stored_type', ['sso', None, 'system'])
+@pytest.mark.parametrize('incoming_type', [None, 'system'])
 @pytest.mark.parametrize('return_user', [False, True])
 def test_unauthenticated_rename_spares_logged_in_rows(engine, monkeypatch,
-                                                      stored_type, renamed,
+                                                      stored_type,
+                                                      incoming_type,
                                                       return_user):
     """`sky api login` saves the server-assigned id, so a credential-less
     loopback request can carry a logged-in user's id: it must not rename
-    that row, or the user's next login is refused."""
+    that row, or the user's next login is refused. The server's own (SYSTEM)
+    rows rename any row. Covers both the read-first path and the statement,
+    so the two copies of the rule must agree."""
     _seed_user(engine, monkeypatch, 'alice@example.com', stored_type)
 
-    result = global_user_state.add_or_update_user(models.User(id='abcd1234',
-                                                              name='osuser'),
+    result = global_user_state.add_or_update_user(models.User(
+        id='abcd1234', name='osuser', user_type=incoming_type),
                                                   return_user=return_user,
                                                   allow_rename=True)
 
+    renamed = incoming_type == 'system' or stored_type != 'sso'
     name = 'osuser' if renamed else 'alice@example.com'
     if return_user:
         assert result[0] is False
@@ -511,7 +515,8 @@ def test_unauthenticated_rename_spares_logged_in_rows(engine, monkeypatch,
     else:
         assert result is False
     row = global_user_state.get_user('abcd1234')
-    assert (row.name, row.user_type) == (name, stored_type)
+    assert (row.name, row.user_type) == (name, (incoming_type or stored_type)
+                                         if renamed else stored_type)
     if not renamed:
         # The owner's next login still matches its row.
         assert global_user_state.add_or_update_user(

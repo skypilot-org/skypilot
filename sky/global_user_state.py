@@ -384,7 +384,10 @@ def _raise_user_id_conflict(session: orm.Session,
 
 def _overwrite_guard(user: models.User, allow_rename: bool,
                      incoming_name: typing.Any) -> typing.Any:
-    """WHERE limiting which existing row of the id the upsert may overwrite."""
+    """WHERE limiting which existing row of the id the upsert may overwrite.
+
+    `kept` in add_or_update_user mirrors this rule; change both together.
+    """
     if allow_rename and user.user_type == models.UserType.SYSTEM.value:
         # The server's own rows: always restorable.
         return None
@@ -406,8 +409,10 @@ def add_or_update_user(
 ) -> typing.Union[bool, typing.Tuple[bool, models.User]]:
     """Store the mapping from user hash to user name for display purposes.
 
-    Ids are derived from names, so an existing row with a different name is
-    a hash collision, not the same user: it is refused unless allow_rename.
+    Ids of authenticated users are derived from their names, so an existing
+    row with a different name is a hash collision, not the same user: it is
+    refused unless allow_rename. Rows written by unauthenticated requests may
+    carry another name (see allow_rename).
     With allow_rename, a SYSTEM user (the server's own rows) renames any
     row; any other user (the client-supplied identity of an unauthenticated
     request) renames only untyped and SYSTEM rows, and otherwise leaves the
@@ -442,7 +447,8 @@ def add_or_update_user(
             sqlalchemy.select(user_table).where(
                 user_table.c.id == user.id)).fetchone()
         system = models.UserType.SYSTEM.value
-        # A rename `_overwrite_guard` would refuse also leaves the row as is.
+        # A rename `_overwrite_guard` would refuse also leaves the row as is;
+        # mirrors that rule, so change both together.
         kept = (row is not None and allow_rename and
                 user.user_type != system and row.name != user.name and
                 row.type not in (None, system))
