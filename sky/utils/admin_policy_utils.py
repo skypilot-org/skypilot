@@ -268,11 +268,9 @@ def _route_workspace(
                 # A policy may route a request, but cannot grant access.
                 # Optimize creates nothing, so read access is enough, as for
                 # the endpoint itself.
-                access = ('read' if request_name
-                          == request_names.AdminPolicyRequestName.OPTIMIZE else
-                          'write')
                 action = (workspace_constants.WORKSPACE_ACTION_READ
-                          if access == 'read' else
+                          if request_name
+                          == request_names.AdminPolicyRequestName.OPTIMIZE else
                           workspace_constants.WORKSPACE_ACTION_WRITE)
                 try:
                     workspaces_core.check_workspace_permission(user,
@@ -285,7 +283,7 @@ def _route_workspace(
                         raise exceptions.UserRequestRejectedByPolicy(
                             f'Cannot run this request in workspace {label!r} '
                             f'(source: {source}): user {user.name!r} has no '
-                            f'{access} access to it.') from None
+                            f'{action} access to it.') from None
                 logger.info('Using workspace '
                             f'{skypilot_config.workspace_label(workspace)} '
                             f'(source: {source}).')

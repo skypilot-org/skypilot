@@ -824,6 +824,24 @@ class TestServeUpdate:
                 serve_impl.update(None, 'svc', workers=2, pool=True)
         next_step.assert_called_once()
 
+    def test_workers_only_update_with_an_ambiguous_name_proceeds(self):
+        """A name two workspaces share stops an update with a task, not a
+        workers-only one."""
+        record = {
+            'workspace': 'Alpha',
+            'yaml_content': 'pool:\n  workers: 1\nrun: echo\n'
+        }
+        two_alphas = {'ws-a': {'name': 'Alpha'}, 'ws-b': {'name': 'Alpha'}}
+        with self._env(record, active='default') as (task, next_step, apply), \
+             mock.patch('sky.skypilot_config._loaded_workspaces',
+                        return_value=two_alphas):
+            with pytest.raises(ValueError, match='More than one workspace'):
+                serve_impl.update(task, 'svc', pool=True)
+            with pytest.raises(_Proceeded):
+                serve_impl.update(None, 'svc', workers=2, pool=True)
+        next_step.assert_called_once()
+        assert apply.call_args.kwargs['existing_resource'] is None
+
     def test_update_without_a_task_is_not_held(self):
         """`jobs pool apply --workers N` makes no storage. Stopped by the
         missing service section of the loaded YAML, right after."""

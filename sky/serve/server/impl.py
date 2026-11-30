@@ -1027,8 +1027,15 @@ def update(
 
     service_workspace = service_record.get('workspace')
     if service_workspace is not None:
-        service_workspace = skypilot_config.resolve_workspace_ref(
-            service_workspace)
+        try:
+            service_workspace = skypilot_config.resolve_workspace_ref(
+                service_workspace)
+        except ValueError:
+            # A workers-only update is not checked against the workspace, so
+            # an ambiguous stored name leaves it where it is.
+            if task_given:
+                raise
+            service_workspace = None
 
     # If task is None and workers is specified, load existing configuration
     # and update replica count.
