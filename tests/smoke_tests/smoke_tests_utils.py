@@ -2,6 +2,7 @@ import configparser
 import contextlib
 import enum
 import functools
+import hashlib
 import inspect
 import json
 import os
@@ -1630,6 +1631,42 @@ RESTORE_API_SERVER_CONFIG = (
     f'{SKY_API_RESTART}')
 
 
+def assert_header_user_role_cmd(email: str, role: str) -> str:
+    """Shell command asserting the auth-proxy identity `email` has `role`.
+
+    Its first request with the header creates it and seeds its role.
+    """
+    base_url = ENDPOINT.rsplit('/api/health', 1)[0]
+    # The name check: /users/role answers admin for a caller without the
+    # header too.
+    return (f'r=$(curl -sS -H "X-Auth-Request-Email: {email}" '
+            f'{base_url}/users/role); echo "$r"; '
+            f'echo "$r" | python3 -c "import sys, json; '
+            f'd = json.load(sys.stdin); '
+            f"assert (d.get('name'), d.get('role')) == ({email!r}, {role!r}), "
+            f'd"')
+
+
+def promote_header_user_to_admin_cmd(email: str) -> str:
+    """Shell command creating the auth-proxy identity `email` as an admin.
+
+    The promotion is sent without the header, as the local unauthenticated
+    caller, which is admin.
+    """
+    base_url = ENDPOINT.rsplit('/api/health', 1)[0]
+    user_id = hashlib.md5(
+        email.encode(),
+        usedforsecurity=False).hexdigest()[:common_utils.USER_HASH_LENGTH]
+    body = json.dumps({'user_id': user_id, 'role': 'admin'})
+    return (f'curl -sS -o /dev/null -H "X-Auth-Request-Email: {email}" '
+            f'{base_url}/users/role && '
+            f'code=$(curl -sS -o /dev/null -w "%{{http_code}}" -X POST '
+            f'-H "Content-Type: application/json" -d \'{body}\' '
+            f'{base_url}/users/update); echo "promote {email}: HTTP $code"; '
+            f'[ "$code" = 200 ] || exit 1; '
+            f'{assert_header_user_role_cmd(email, "admin")}')
+
+
 def _get_controller_pod_name(controller_name: str) -> str:
     return (
         'kubectl get pods -l app -o custom-columns=NAME:.metadata.name,'
@@ -1677,9 +1714,11 @@ def server_side_is_consolidation_mode() -> bool:
             text=True,
             check=False,
         )
-        # If we see a jobs controller cluster, consolidation is off.
+        # If we see a jobs controller cluster, consolidation is off. Match the
+        # table row: with SKYPILOT_DEBUG=1, the config dump can print
+        # 'sky-jobs-controller-' on stdout before the table.
         for line in result.stdout.splitlines():
-            if 'sky-jobs-controller-' in line:
+            if line.startswith('sky-jobs-controller-'):
                 return False
         # No controller cluster found. Check if managed jobs work (i.e.
         # consolidation mode is active) by checking if jobs queue succeeds.
@@ -1846,7 +1885,8 @@ def wait_for_managed_job_status_sdk(job_name: Optional[str] = None,
             sky.jobs.queue_v2(refresh=False,
                               all_users=all_users,
                               job_ids=None if job_id is None else [job_id],
-                              fields=['job_id', 'job_name', 'status']))[0]
+                              fields=['job_id', 'job_name', 'status'],
+                              include_counts=False))[0]
         if job_id is None:
             matches = [j for j in jobs_list if j['job_name'] == job_name]
         else:

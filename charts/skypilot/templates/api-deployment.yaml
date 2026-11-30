@@ -38,6 +38,16 @@ spec:
   template:
     metadata:
       annotations:
+        {{- if include "skypilot.upstreamAuthEnabled" . | trim | eq "true" }}
+        # Roll the pods when the ingress shared secret changes, so the API
+        # server picks up the value the ingress now sends.
+        checksum/upstream-secret: {{ include "skypilot.ingressUpstreamSecretValue" . | sha256sum }}
+        {{- else if include "skypilot.externalProxyInlineSecret" . | trim }}
+        # Same for a literal auth.externalProxy.upstreamSecret. A Secret you
+        # manage yourself (upstreamSecretName) cannot be tracked here: restart
+        # the API server after rotating it.
+        checksum/upstream-secret: {{ include "skypilot.externalProxyInlineSecret" . | trim | sha256sum }}
+        {{- end }}
         {{- if .Values.apiService.metrics.enabled }}
         {{- if .Values.prometheus.useDedicatedScrapeConfig }}
         skypilot.co/scrape: "true"
@@ -128,6 +138,17 @@ spec:
         {{- if include "skypilot.ingressBasicAuthEnabled" . | trim | eq "true" }}
         - name: SKYPILOT_INGRESS_BASIC_AUTH_ENABLED
           value: "true"
+        {{- end }}
+        {{- if include "skypilot.serverTrustedProxyCheckEnabled" . | trim | eq "true" }}
+        # Shared secret with the ingress or the external proxy. When set, the
+        # API server rejects requests that bypassed it. The reference is not
+        # optional (the Kubernetes default), so a missing Secret or key keeps
+        # the pod from starting instead of silently turning the check off.
+        - name: SKYPILOT_SERVER_TRUSTED_PROXY_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "skypilot.trustedProxySecretRefName" . }}
+              key: secret
         {{- end }}
         {{- if .Values.gcpCredentials.enabled }}
         - name: GOOGLE_APPLICATION_CREDENTIALS
@@ -392,7 +413,7 @@ spec:
         {{- end }}
         - name: skypilot-config
           mountPath: /var/skypilot/config
-        {{- if or .Values.auth.externalProxy.enabled (eq (include "skypilot.ingressOAuthEnabled" .) "true") }}
+        {{- if include "skypilot.serverConfigEnabled" . | trim | eq "true" }}
         - name: skypilot-server-config
           mountPath: /root/.sky/.server.yaml
           subPath: server.yaml
@@ -872,7 +893,7 @@ spec:
       - name: skypilot-config
         configMap:
           name: {{ $fullName }}-config
-      {{- if or .Values.auth.externalProxy.enabled (eq (include "skypilot.ingressOAuthEnabled" .) "true") }}
+      {{- if include "skypilot.serverConfigEnabled" . | trim | eq "true" }}
       - name: skypilot-server-config
         configMap:
           name: {{ $fullName }}-server-config
