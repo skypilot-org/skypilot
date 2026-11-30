@@ -2487,7 +2487,8 @@ class PrometheusMiddleware:
         # Only requests that ran a handler: a middleware's own 401 or redirect
         # did not proceed. Health probes carry no identity and would swamp
         # `none`.
-        if _reached_router(request) and raw_path != '/api/health':
+        if (_reached_router(request) and
+                not raw_path.startswith('/api/health')):
             metrics_utils.SKY_APISERVER_REQUEST_AUTH_TOTAL.labels(
                 source=_get_auth_source_label(request)).inc()
         if _is_streaming_api(raw_path):

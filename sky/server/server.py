@@ -366,7 +366,7 @@ def _extract_identity_from_jwt(
         return None, metrics_utils.AUTH_PROXY_HEADER_JWT_DECODE_ERROR
     identity = payload.get(claim)
     if not identity:
-        logger.warning(f'JWT from header has no {claim!r} claim')
+        logger.warning(f'JWT from header has no usable {claim!r} claim')
         return None, metrics_utils.AUTH_PROXY_HEADER_JWT_CLAIM_MISSING
     return identity, None
 

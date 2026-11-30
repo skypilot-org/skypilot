@@ -20,6 +20,7 @@ import prometheus_client as prom
 import pytest
 
 from sky.server import config as server_config
+from sky.server import constants as server_constants
 from sky.server import metrics
 from sky.server import server
 from sky.skylet import constants
@@ -90,6 +91,7 @@ def client():
         return await call_next(request)
 
     # add_middleware puts the last one added outermost, as in server.py.
+    app.add_middleware(server.ImpersonationMiddleware)
     app.add_middleware(server.AuthProxyMiddleware)
     app.add_middleware(server.BearerTokenMiddleware)
     app.add_middleware(server.InitializeRequestAuthUserMiddleware)
@@ -162,6 +164,36 @@ def test_header_next_to_a_bearer_identity_is_not_unusable(client):
     assert _delta(before) == ({'bearer': 1}, {})
 
 
+def test_impersonated_request_keeps_the_callers_source(client):
+    """The service account authenticated the request; acting as another
+    user does not change how."""
+    before = _snapshot()
+    row = {'expires_at': None, 'last_used_at': int(time.time())}
+    caller = types.SimpleNamespace(name='sa')
+    target = types.SimpleNamespace(id='u-2', name='bob')
+    with mock.patch('sky.users.token_service.token_service') as tks, \
+            mock.patch.object(server.sa_token_cache, 'get',
+                              return_value=(row, caller)), \
+            mock.patch.object(server.impersonation, 'precheck'), \
+            mock.patch.object(server.impersonation, 'check',
+                              return_value=target) as check:
+        tks.secret_loaded.return_value = True
+        tks.verify_token.return_value = {
+            'sub': 'sa-1',
+            'name': 'sa',
+            'token_id': 'tok-1'
+        }
+        response = client.get(
+            '/api/status',
+            headers={
+                'Authorization': 'Bearer sky_token',
+                server_constants.IMPERSONATE_USER_HEADER: 'bob'
+            })
+    assert response.status_code == 200
+    check.assert_called_once()  # the impersonation really happened
+    assert _delta(before) == ({'bearer': 1}, {})
+
+
 def test_middleware_rejections_are_not_counted(client):
     """401s and login redirects did not proceed; they are rejections."""
     before = _snapshot()
@@ -220,10 +252,13 @@ def test_basic_auth_identity_is_basic(path):
         return response
 
     user = types.SimpleNamespace(id='u-1', name='alice')
+    before = _snapshot()
     with mock.patch.object(server, '_find_basic_auth_user', return_value=user):
         response = testclient.TestClient(app).get(path, auth=('alice', 'pw'))
     assert response.status_code == 200
     assert seen['source'] == 'basic'
+    expected = {} if path == '/api/health' else {'basic': 1}
+    assert _delta(before) == (expected, {})
 
 
 def _bare_request(state, client_host='10.0.0.1', headers=None):
