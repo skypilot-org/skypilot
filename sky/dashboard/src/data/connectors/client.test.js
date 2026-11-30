@@ -57,3 +57,134 @@ describe('getCurrentUserInfo', () => {
     });
   });
 });
+
+describe('getUserRole', () => {
+  test('one /users/role request is shared by concurrent callers', async () => {
+    global.fetch.mockReset();
+    let resolveFetch;
+    global.fetch.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveFetch = resolve;
+        })
+    );
+    let client;
+    jest.isolateModules(() => {
+      client = require('@/data/connectors/client');
+    });
+
+    // Three callers race while the request is in flight; they must all
+    // resolve from the same round trip instead of firing their own.
+    const pending = [
+      client.getUserRole(),
+      client.getUserRole(),
+      client.getUserRole(),
+    ];
+    resolveFetch(jsonResponse({ id: 'user-1', name: 'alice', role: 'admin' }));
+    await expect(Promise.all(pending)).resolves.toEqual([
+      { id: 'user-1', name: 'alice', role: 'admin' },
+      { id: 'user-1', name: 'alice', role: 'admin' },
+      { id: 'user-1', name: 'alice', role: 'admin' },
+    ]);
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+
+    // Subsequent callers reuse the cached payload without a new request.
+    await expect(client.getUserRole()).resolves.toEqual({
+      id: 'user-1',
+      name: 'alice',
+      role: 'admin',
+    });
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test('invalidateCurrentUserRole drops the cache and refetches', async () => {
+    global.fetch.mockReset();
+    global.fetch.mockResolvedValueOnce(
+      jsonResponse({ id: 'user-1', name: 'alice', role: 'user' })
+    );
+    global.fetch.mockResolvedValueOnce(
+      jsonResponse({ id: 'user-1', name: 'alice', role: 'admin' })
+    );
+    let client;
+    jest.isolateModules(() => {
+      client = require('@/data/connectors/client');
+    });
+
+    await expect(client.getUserRole()).resolves.toMatchObject({ role: 'user' });
+    client.invalidateCurrentUserRole();
+    await expect(client.getUserRole()).resolves.toMatchObject({
+      role: 'admin',
+    });
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  test('a failed lookup resolves the anonymous sentinel without caching it', async () => {
+    global.fetch.mockReset();
+    global.fetch
+      .mockRejectedValueOnce(new Error('network down'))
+      .mockResolvedValueOnce(
+        jsonResponse({ id: 'user-1', name: 'alice', role: 'user' })
+      );
+    let client;
+    jest.isolateModules(() => {
+      client = require('@/data/connectors/client');
+    });
+
+    await expect(client.getUserRole()).resolves.toEqual({
+      id: 'local',
+      name: 'local',
+      role: '',
+    });
+    // The failure was not cached: the next caller retries and succeeds.
+    await expect(client.getUserRole()).resolves.toMatchObject({
+      id: 'user-1',
+    });
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  test('a server error resolves the sentinel without caching it', async () => {
+    global.fetch.mockReset();
+    global.fetch
+      .mockResolvedValueOnce(jsonResponse({ detail: 'boom' }, { status: 503 }))
+      .mockResolvedValueOnce(
+        jsonResponse({ id: 'user-1', name: 'alice', role: 'user' })
+      );
+    let client;
+    jest.isolateModules(() => {
+      client = require('@/data/connectors/client');
+    });
+
+    await expect(client.getUserRole()).resolves.toEqual({
+      id: 'local',
+      name: 'local',
+      role: '',
+    });
+    await expect(client.getUserRole()).resolves.toMatchObject({
+      id: 'user-1',
+    });
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  test('a not-signed-in answer caches the sentinel', async () => {
+    global.fetch.mockReset();
+    global.fetch.mockResolvedValue(
+      jsonResponse({ detail: 'not authenticated' }, { status: 401 })
+    );
+    let client;
+    jest.isolateModules(() => {
+      client = require('@/data/connectors/client');
+    });
+
+    await expect(client.getUserRole()).resolves.toEqual({
+      id: 'local',
+      name: 'local',
+      role: '',
+    });
+    await expect(client.getUserRole()).resolves.toEqual({
+      id: 'local',
+      name: 'local',
+      role: '',
+    });
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+});

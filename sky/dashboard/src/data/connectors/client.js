@@ -31,6 +31,67 @@ function withVersionHeader(headers) {
 let cachedUserInfo = null;
 let userInfoPromise = null;
 
+// The raw {id, name, role} payload of GET /users/role, shared by every
+// dashboard component and (through SkyDashboardPluginAPI.getContext()) by
+// every plugin bundle. Components used to fetch this endpoint on their own,
+// which sent the same request 6-9 times per page load; the promise below
+// deduplicates concurrent callers and caches the resolved payload for the
+// page session, so a full page load pays exactly one round trip.
+// SPA navigations reuse the cached value; invalidateCurrentUserRole() drops
+// it (e.g. after the viewer's role changed server-side).
+let cachedUserRole = null;
+let userRolePromise = null;
+
+export function invalidateCurrentUserRole() {
+  cachedUserRole = null;
+  userRolePromise = null;
+  // getCurrentUserInfo() derives from the same lookup — drop its cache too
+  // so the next caller re-reads the (possibly changed) role.
+  cachedUserInfo = null;
+  userInfoPromise = null;
+}
+
+// Fetch the current user's {id, name, role}. Never rejects: a failed lookup
+// resolves to the anonymous 'local' sentinel so callers can treat it as a
+// value. Concurrent callers share one in-flight request.
+export function getUserRole() {
+  if (cachedUserRole) {
+    return Promise.resolve(cachedUserRole);
+  }
+  if (userRolePromise) {
+    return userRolePromise;
+  }
+  userRolePromise = (async () => {
+    try {
+      const baseUrl = window.location.origin;
+      const response = await fetch(`${baseUrl}/internal/dashboard/users/role`, {
+        headers: withVersionHeader({}),
+      });
+      if (response.ok) {
+        cachedUserRole = await response.json();
+      } else if (response.status === 401 || response.status === 403) {
+        // Not authenticated - use 'local' as fallback. A definitive
+        // not-signed-in answer is cached like a success, so an
+        // unauthenticated session does not re-ask on every component mount.
+        cachedUserRole = { id: 'local', name: 'local', role: '' };
+      } else {
+        // Server error: resolve the sentinel but leave the cache empty so
+        // the next caller retries the lookup.
+        userRolePromise = null;
+        return { id: 'local', name: 'local', role: '' };
+      }
+    } catch (error) {
+      // Transport failure: resolve the sentinel but leave the cache empty
+      // so the next caller retries the lookup.
+      console.error('Failed to get user info:', error);
+      userRolePromise = null;
+      return { id: 'local', name: 'local', role: '' };
+    }
+    return cachedUserRole;
+  })();
+  return userRolePromise;
+}
+
 // Fetch and cache the current user info
 export async function getCurrentUserInfo() {
   if (cachedUserInfo) {
@@ -42,26 +103,12 @@ export async function getCurrentUserInfo() {
   }
 
   userInfoPromise = (async () => {
-    try {
-      const baseUrl = window.location.origin;
-      const response = await fetch(`${baseUrl}/internal/dashboard/users/role`, {
-        headers: withVersionHeader({}),
-      });
-      if (response.ok) {
-        const data = await response.json();
-        cachedUserInfo = {
-          id: data.id || 'local',
-          name: data.name || data.id || 'local',
-          role: data.role,
-        };
-      } else {
-        // Not authenticated or error - use 'local' as fallback
-        cachedUserInfo = { id: 'local', name: 'local' };
-      }
-    } catch (error) {
-      console.error('Failed to get user info:', error);
-      cachedUserInfo = { id: 'local', name: 'local' };
-    }
+    const data = await getUserRole();
+    cachedUserInfo = {
+      id: data.id || 'local',
+      name: data.name || data.id || 'local',
+      role: data.role,
+    };
     return cachedUserInfo;
   })();
 
