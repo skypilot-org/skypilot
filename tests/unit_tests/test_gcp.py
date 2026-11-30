@@ -383,11 +383,12 @@ def test_gcp_get_usable_vpc_and_subnet_shared_vpc_with_subnet_names(
 def test_gcp_minimal_compute_permissions_skip_firewall_for_custom_subnet():
 
     def get_effective_region_config_side_effect(cloud,
-                                                region,
                                                 keys,
+                                                region=None,
                                                 default_value=None,
+                                                override_configs=None,
                                                 **kwargs):
-        del cloud, region, kwargs
+        del cloud, region, override_configs, kwargs
         if keys == ('subnet_names',):
             return ['train-subnet']
         return default_value
@@ -404,11 +405,12 @@ def test_gcp_minimal_compute_permissions_skip_firewall_for_custom_subnet():
 def test_gcp_minimal_compute_permissions_include_firewall_for_empty_subnets():
 
     def get_effective_region_config_side_effect(cloud,
-                                                region,
                                                 keys,
+                                                region=None,
                                                 default_value=None,
+                                                override_configs=None,
                                                 **kwargs):
-        del cloud, region, kwargs
+        del cloud, region, override_configs, kwargs
         if keys == ('subnet_names',):
             return []
         return default_value
@@ -611,11 +613,82 @@ class TestGCPCustomRemoteIdentity:
         'no_upload',
     ])
     def test_resolve_custom_service_account_returns_none_for_modes(self, value):
-        assert gcp_config._resolve_custom_service_account(value) is None
+        assert gcp_utils.resolve_custom_service_account(value) is None
 
     def test_resolve_custom_service_account_returns_email(self):
         email = 'worker-sa@my-project.iam.gserviceaccount.com'
-        assert gcp_config._resolve_custom_service_account(email) == email
+        assert gcp_utils.resolve_custom_service_account(email) == email
+
+    @pytest.mark.parametrize('remote_identity_config', [
+        'worker-sa@my-project.iam.gserviceaccount.com',
+        [
+            {
+                'sky-serve-*': 'ctrl-sa@my-project.iam.gserviceaccount.com'
+            },
+            {
+                '*': 'worker-sa@my-project.iam.gserviceaccount.com'
+            },
+        ],
+    ])
+    def test_minimal_compute_permissions_skip_sa_setup_for_custom_sa(
+            self, remote_identity_config):
+
+        def workspace_config_side_effect(cloud,
+                                         keys,
+                                         region=None,
+                                         default_value=None,
+                                         **kwargs):
+            del cloud, region, kwargs
+            if keys == ('remote_identity',):
+                return remote_identity_config
+            return default_value
+
+        with patch.object(skypilot_config,
+                          'get_effective_workspace_region_config',
+                          side_effect=workspace_config_side_effect):
+            permissions = gcp_utils.get_minimal_compute_permissions()
+
+        for perm in gcp_constants.SERVICE_ACCOUNT_SETUP_PERMISSIONS:
+            assert perm not in permissions
+
+    @pytest.mark.parametrize('remote_identity_config', [
+        None,
+        'LOCAL_CREDENTIALS',
+        'SERVICE_ACCOUNT',
+        'NO_UPLOAD',
+        'service_account',
+        [{
+            'sky-serve-*': 'ctrl-sa@my-project.iam.gserviceaccount.com'
+        }],
+        [
+            {
+                'sky-serve-*': 'SERVICE_ACCOUNT'
+            },
+            {
+                '*': 'worker-sa@my-project.iam.gserviceaccount.com'
+            },
+        ],
+    ])
+    def test_minimal_compute_permissions_include_sa_setup_when_needed(
+            self, remote_identity_config):
+
+        def workspace_config_side_effect(cloud,
+                                         keys,
+                                         region=None,
+                                         default_value=None,
+                                         **kwargs):
+            del cloud, region, kwargs
+            if keys == ('remote_identity',):
+                return remote_identity_config
+            return default_value
+
+        with patch.object(skypilot_config,
+                          'get_effective_workspace_region_config',
+                          side_effect=workspace_config_side_effect):
+            permissions = gcp_utils.get_minimal_compute_permissions()
+
+        for perm in gcp_constants.SERVICE_ACCOUNT_SETUP_PERMISSIONS:
+            assert perm in permissions
 
     def test_configure_iam_role_uses_custom_sa_for_compute_vm(self):
         email = 'worker-sa@my-project.iam.gserviceaccount.com'

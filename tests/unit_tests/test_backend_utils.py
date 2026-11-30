@@ -932,8 +932,8 @@ def test_replace_yaml_dicts_records_cluster_uid_on_relaunch(
     assert yaml_utils.read_yaml_str(out)['provider']['cluster_uid'] == expected
 
 
-def test_replace_yaml_dicts_updates_provider_remote_identity_on_relaunch():
-    """A relaunch takes the updated provider.remote_identity."""
+def test_replace_yaml_dicts_preserves_provider_remote_identity_on_restart():
+    """Restarting an existing cluster keeps its original provider.remote_identity."""
     new_yaml = ('cluster_name: c\n'
                 'provider:\n'
                 '  type: external\n'
@@ -953,7 +953,7 @@ def test_replace_yaml_dicts_updates_provider_remote_identity_on_relaunch():
         backend_utils._RAY_YAML_KEYS_TO_RESTORE_FOR_BACK_COMPATIBILITY,  # pylint: disable=protected-access
         backend_utils._RAY_YAML_KEYS_TO_RESTORE_EXCEPTIONS)  # pylint: disable=protected-access
     provider = yaml_utils.read_yaml_str(out)['provider']
-    assert provider['remote_identity'] == 'new-sa@proj.iam.gserviceaccount.com'
+    assert provider['remote_identity'] == 'old-sa@proj.iam.gserviceaccount.com'
     assert provider['project_id'] == 'old-project'
 
 

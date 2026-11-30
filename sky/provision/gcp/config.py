@@ -3,7 +3,7 @@ import copy
 import logging
 import time
 import typing
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
 from typing_extensions import TypedDict
 
@@ -14,7 +14,6 @@ from sky.provision import constants as provision_constants
 from sky.provision.gcp import constants
 from sky.provision.gcp import instance_utils
 from sky.utils import resources_utils
-from sky.utils import schemas
 
 logger = logging.getLogger(__name__)
 
@@ -324,30 +323,6 @@ def _is_permission_satisfied(service_account, crm, iam, required_permissions,
     return False, policy
 
 
-def _resolve_custom_service_account(
-        remote_identity: Optional[str]) -> Optional[str]:
-    """Return a custom service account email if configured, else None.
-
-    Returns None when remote_identity is unset or a mode name
-    (LOCAL_CREDENTIALS, SERVICE_ACCOUNT, NO_UPLOAD), matched
-    case-insensitively for backward compatibility.
-    """
-    if not isinstance(remote_identity, str) or not remote_identity:
-        return None
-
-    # NONE is Kubernetes-only; on GCP it stays a literal identity string,
-    # matching Azure.
-    enum_values = {
-        opt.value
-        for opt in schemas.RemoteIdentityOptions
-        if opt is not schemas.RemoteIdentityOptions.NONE
-    }
-    if remote_identity.upper() in enum_values:
-        return None
-
-    return remote_identity
-
-
 def _build_service_account_config(
         email: str, node_config: Dict[str, Any]) -> Dict[str, Any]:
     account_dict: Dict[str, Any] = {
@@ -376,7 +351,7 @@ def _configure_iam_role(config: common.ProvisionConfig, crm, iam) -> dict:
     Otherwise ensures the default SkyPilot service account exists with the
     required IAM roles.
     """
-    custom_sa_email = _resolve_custom_service_account(
+    custom_sa_email = gcp_utils.resolve_custom_service_account(
         config.provider_config.get('remote_identity'))
     if custom_sa_email is not None:
         logger.info('_configure_iam_role: Using custom service account '
