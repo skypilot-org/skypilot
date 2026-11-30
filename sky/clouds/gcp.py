@@ -979,13 +979,13 @@ class GCP(clouds.Cloud):
                 f'{common_utils.format_exception(e, use_bracket=True)}')
 
         # This takes user's credential info from "~/.config/gcloud/application_default_credentials.json".  # pylint: disable=line-too-long
-        credentials, project = _get_default()
+        credentials, _ = _get_default()
         crm = gcp.build('cloudresourcemanager',
                         'v1',
                         credentials=credentials,
                         cache_discovery=False)
         permissions = {'permissions': gcp_minimal_permissions}
-        request = crm.projects().testIamPermissions(resource=project,
+        request = crm.projects().testIamPermissions(resource=project_id,
                                                     body=permissions)
         try:
             ret_permissions = request.execute().get('permissions', [])
