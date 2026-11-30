@@ -56,6 +56,40 @@ describe('getCurrentUserInfo', () => {
       role: 'user',
     });
   });
+
+  test('follows getUserRole freshness, so role gates share one rule', async () => {
+    // The volumes page gates host-path deletion on the role from here; it
+    // must not hold a second, staler copy of the role after a promotion.
+    global.fetch.mockReset();
+    global.fetch.mockResolvedValue(
+      jsonResponse({ id: 'user-1', name: 'alice', role: 'user' })
+    );
+    let client;
+    jest.isolateModules(() => {
+      client = require('@/data/connectors/client');
+    });
+
+    const now = Date.now();
+    const dateNow = jest.spyOn(Date, 'now');
+    dateNow.mockReturnValue(now);
+    try {
+      await expect(client.getCurrentUserInfo()).resolves.toMatchObject({
+        role: 'user',
+      });
+      // Past the shared TTL the promotion is visible through the same
+      // lookup, with no second fetch path to go stale.
+      global.fetch.mockResolvedValueOnce(
+        jsonResponse({ id: 'user-1', name: 'alice', role: 'admin' })
+      );
+      dateNow.mockReturnValue(now + 6 * 60 * 1000);
+      await expect(client.getCurrentUserInfo()).resolves.toMatchObject({
+        role: 'admin',
+      });
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      dateNow.mockRestore();
+    }
+  });
 });
 
 describe('getUserRole', () => {

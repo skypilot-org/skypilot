@@ -27,10 +27,6 @@ function withVersionHeader(headers) {
   };
 }
 
-// Cache for current user info
-let cachedUserInfo = null;
-let userInfoPromise = null;
-
 // The raw {id, name, role} payload of GET /users/role, shared by every
 // dashboard component and (through SkyDashboardPluginAPI.getContext()) by
 // every plugin bundle. Components used to fetch this endpoint on their own,
@@ -57,10 +53,6 @@ export function invalidateCurrentUserRole() {
   userRoleGeneration += 1;
   cachedUserRole = null;
   userRolePromise = null;
-  // getCurrentUserInfo() derives from the same lookup — drop its cache too
-  // so the next caller re-reads the (possibly changed) role.
-  cachedUserInfo = null;
-  userInfoPromise = null;
 }
 
 // Fetch the current user's {id, name, role}. Never rejects: a failed lookup
@@ -129,27 +121,18 @@ export function getUserRole() {
   return userRolePromise;
 }
 
-// Fetch and cache the current user info
+// The normalized user info apiClient.fetchImmediate stamps onto request
+// bodies (SKYPILOT_USER_ID / SKYPILOT_USER) and the volumes page gates
+// host-path deletion on. Deliberately cache-less: freshness is owned by
+// getUserRole's shared cache, so every consumer — role gates included —
+// follows the same TTL instead of a second, staler copy.
 export async function getCurrentUserInfo() {
-  if (cachedUserInfo) {
-    return cachedUserInfo;
-  }
-
-  if (userInfoPromise) {
-    return userInfoPromise;
-  }
-
-  userInfoPromise = (async () => {
-    const data = await getUserRole();
-    cachedUserInfo = {
-      id: data.id || 'local',
-      name: data.name || data.id || 'local',
-      role: data.role,
-    };
-    return cachedUserInfo;
-  })();
-
-  return userInfoPromise;
+  const data = await getUserRole();
+  return {
+    id: data.id || 'local',
+    name: data.name || data.id || 'local',
+    role: data.role,
+  };
 }
 
 // Returns the result carried by an /api/get response.
