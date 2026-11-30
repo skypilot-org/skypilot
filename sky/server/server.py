@@ -259,6 +259,7 @@ async def _try_set_basic_auth_user(request: fastapi.Request):
         return
     if user is not None:
         request.state.auth_user = user
+        request.state.auth_source = metrics_utils.AUTH_SOURCE_BASIC
 
 
 @middleware_utils.websocket_aware
@@ -331,7 +332,8 @@ def _strip_jwt_padding(jwt_token: str) -> str:
         segment.rstrip('=') for segment in jwt_token.strip().split('.'))
 
 
-def _extract_identity_from_jwt(jwt_token: str, claim: str) -> Optional[str]:
+def _extract_identity_from_jwt(
+        jwt_token: str, claim: str) -> Tuple[Optional[str], Optional[str]]:
     """Extract identity claim from a JWT token without verification.
 
     This is for trusted proxy scenarios where the external proxy has already
@@ -342,7 +344,8 @@ def _extract_identity_from_jwt(jwt_token: str, claim: str) -> Optional[str]:
         claim: The claim name to extract (e.g., 'email', 'sub').
 
     Returns:
-        The claim value if found, None otherwise.
+        (claim value, None) if found, otherwise (None, the reason the token
+        is unusable, one of the metrics_utils.AUTH_PROXY_HEADER_* values).
     """
     try:
         # Trusted proxy scenario - skip all verification since the proxy
@@ -353,38 +356,51 @@ def _extract_identity_from_jwt(jwt_token: str, claim: str) -> Optional[str]:
                                    'verify_exp': False,
                                    'verify_aud': False,
                                })
-        return payload.get(claim)
     except pyjwt.exceptions.DecodeError as e:
         # The proxy set the header but it cannot be parsed, so the request
         # proceeds without an identity. That must not be silent.
         logger.warning(f'Failed to decode JWT from header: {e}')
-        return None
+        return None, metrics_utils.AUTH_PROXY_HEADER_JWT_DECODE_ERROR
     except Exception as e:  # pylint: disable=broad-except
         logger.warning(f'Unexpected error decoding JWT: {e}')
-        return None
+        return None, metrics_utils.AUTH_PROXY_HEADER_JWT_DECODE_ERROR
+    identity = payload.get(claim)
+    if not identity:
+        logger.warning(f'JWT from header has no {claim!r} claim')
+        return None, metrics_utils.AUTH_PROXY_HEADER_JWT_CLAIM_MISSING
+    return identity, None
 
 
 def _extract_user_from_header(
     request: fastapi.Request,
     proxy_config: server_config.ExternalProxyConfig,
+    count_unusable: bool = False,
 ) -> Optional[models.User]:
     """Extract user identity from request header.
 
     Supports both plaintext headers (e.g., X-Auth-Request-Email) and
-    JWT-encoded headers.
+    JWT-encoded headers. With count_unusable, a header that is present but
+    yields no identity is counted in the unusable-header metric.
     """
     if proxy_config.header_name not in request.headers:
         return None
 
     header_value = request.headers[proxy_config.header_name]
 
-    if proxy_config.header_format == 'jwt':
-        user_name = _extract_identity_from_jwt(header_value,
-                                               proxy_config.jwt_identity_claim)
+    user_name: Optional[str]
+    unusable_reason: Optional[str]
+    if not header_value:
+        user_name, unusable_reason = None, metrics_utils.AUTH_PROXY_HEADER_EMPTY
+    elif proxy_config.header_format == 'jwt':
+        user_name, unusable_reason = _extract_identity_from_jwt(
+            header_value, proxy_config.jwt_identity_claim)
     else:
-        user_name = header_value
+        user_name, unusable_reason = header_value, None
 
     if not user_name:
+        if count_unusable:
+            metrics_utils.SKY_APISERVER_AUTH_PROXY_HEADER_UNUSABLE_TOTAL.labels(
+                reason=unusable_reason).inc()
         return None
 
     # MD5 only derives a stable user id from the (non-secret) user name;
@@ -432,6 +448,7 @@ def _generate_auth_token(request: fastapi.Request) -> str:
 
 @middleware_utils.websocket_aware
 class InitializeRequestAuthUserMiddleware(middleware_utils.ASGIMiddleware):
+    """Resets the per-request auth state the auth middlewares fill in."""
 
     async def on_request(self, request: fastapi.Request):
         # Make sure that request.state.auth_user is set. Otherwise, we may get a
@@ -440,6 +457,8 @@ class InitializeRequestAuthUserMiddleware(middleware_utils.ASGIMiddleware):
         # The service account behind an impersonated request, see
         # ImpersonationMiddleware.
         request.state.impersonator = None
+        # Which middleware set auth_user, for SKY_APISERVER_REQUEST_AUTH_TOTAL.
+        request.state.auth_source = None
         return None
 
 
@@ -497,6 +516,7 @@ class BasicAuthMiddleware(middleware_utils.ASGIMiddleware):
         if user is None:
             return _basic_auth_401_response(request, 'Invalid credentials')
         request.state.auth_user = user
+        request.state.auth_source = metrics_utils.AUTH_SOURCE_BASIC
 
         return None
 
@@ -700,6 +720,7 @@ class BearerTokenMiddleware(middleware_utils.ASGIMiddleware):
             auth_user = models.User(id=user_id,
                                     name=user_name or user_info.name)
             request.state.auth_user = auth_user
+            request.state.auth_source = metrics_utils.AUTH_SOURCE_BEARER
 
             logger.debug(f'Authenticated service account: {user_id}')
 
@@ -818,7 +839,12 @@ class AuthProxyMiddleware(middleware_utils.ASGIMiddleware):
         if not self.config.enabled:
             return None
 
-        auth_user = _extract_user_from_header(request, self.config)
+        # A header next to an already-authenticated identity is ignored
+        # below, so it is not an unusable one.
+        auth_user = _extract_user_from_header(
+            request,
+            self.config,
+            count_unusable=request.state.auth_user is None)
 
         if request.state.auth_user is not None:
             # Previous middleware is trusted more than this middleware.  For
@@ -859,6 +885,7 @@ class AuthProxyMiddleware(middleware_utils.ASGIMiddleware):
         # Store user info in request.state for access by GET endpoints
         if auth_user is not None:
             request.state.auth_user = auth_user
+            request.state.auth_source = metrics_utils.AUTH_SOURCE_PROXY_HEADER
 
         return None
 

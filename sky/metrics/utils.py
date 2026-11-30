@@ -668,6 +668,49 @@ SKY_APISERVER_AUTH_TIMEOUTS_TOTAL = prom.Counter(
     ['site', 'cause', 'pool'],
 )
 
+# How a request that ran a route handler got its identity. External-proxy auth
+# fails open: an unusable header leaves the request with no identity instead
+# of a 401, so request and error counts stay normal. This is the only signal.
+# Requests a middleware answered itself (401s, login redirects) are not
+# counted; they are in SKY_APISERVER_REQUEST_REJECTIONS_TOTAL.
+AUTH_SOURCE_PROXY_HEADER = 'proxy_header'
+AUTH_SOURCE_OAUTH2_PROXY = 'oauth2_proxy'
+AUTH_SOURCE_BEARER = 'bearer'
+AUTH_SOURCE_BASIC = 'basic'
+# Set by a middleware that does not tag itself, e.g. a plugin's.
+AUTH_SOURCE_OTHER = 'other'
+AUTH_SOURCE_LOOPBACK = 'loopback'
+AUTH_SOURCE_NONE = 'none'
+_AUTH_SOURCES = (AUTH_SOURCE_PROXY_HEADER, AUTH_SOURCE_OAUTH2_PROXY,
+                 AUTH_SOURCE_BEARER, AUTH_SOURCE_BASIC, AUTH_SOURCE_OTHER,
+                 AUTH_SOURCE_LOOPBACK, AUTH_SOURCE_NONE)
+SKY_APISERVER_REQUEST_AUTH_TOTAL = prom.Counter(
+    'sky_apiserver_request_auth_total',
+    'Requests that reached a route handler, by how they were authenticated',
+    ['source'],
+)
+
+# The configured external-proxy header was present but produced no identity.
+AUTH_PROXY_HEADER_JWT_DECODE_ERROR = 'jwt_decode_error'
+AUTH_PROXY_HEADER_JWT_CLAIM_MISSING = 'jwt_claim_missing'
+AUTH_PROXY_HEADER_EMPTY = 'empty'
+_AUTH_PROXY_HEADER_UNUSABLE_REASONS = (AUTH_PROXY_HEADER_JWT_DECODE_ERROR,
+                                       AUTH_PROXY_HEADER_JWT_CLAIM_MISSING,
+                                       AUTH_PROXY_HEADER_EMPTY)
+SKY_APISERVER_AUTH_PROXY_HEADER_UNUSABLE_TOTAL = prom.Counter(
+    'sky_apiserver_auth_proxy_header_unusable_total',
+    'Requests whose external-proxy auth header was present but unusable',
+    ['reason'],
+)
+
+# Export every label value at 0: increase() misses the first sample of a
+# series that appears mid-window, which would drop the first failure on a
+# fresh pod.
+for _source in _AUTH_SOURCES:
+    SKY_APISERVER_REQUEST_AUTH_TOTAL.labels(source=_source)
+for _reason in _AUTH_PROXY_HEADER_UNUSABLE_REASONS:
+    SKY_APISERVER_AUTH_PROXY_HEADER_UNUSABLE_TOTAL.labels(reason=_reason)
+
 # Time a request spends waiting in the task queue (from creation to dequeue).
 SKY_APISERVER_QUEUE_WAIT_SECONDS = prom.Histogram(
     'sky_apiserver_queue_wait_seconds',
