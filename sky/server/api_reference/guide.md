@@ -104,10 +104,18 @@ Do not retry other `4xx` responses unchanged.
   `"include_credentials": false` and `"include_handle": false` unless you need
   SSH credentials or the cluster handle. The defaults return both, which makes
   responses large and puts SSH keys in them. Keep `"refresh": "NONE"` (the
-  default) for polling; `AUTO` and `FORCE` query the cloud or cluster.
-- `POST /jobs/queue/v2`: set `limit` and `page`, `"skip_finished": true` when
-  you only need active jobs, `fields` to return only the columns you use, and
-  `submitted_after` to read only new jobs.
+  default) for polling; `AUTO` and `FORCE` query the cloud or cluster. To read
+  clusters in pages, set `limit`; the newest launches come first. For the next
+  page, pass the `launched_at` and `name` of the last cluster you got as
+  `after_launched_at` and `after_name`.
+- `POST /jobs/queue/v2`: page with `limit` and, for each next page,
+  `after_job_id` set to the `job_id` of the last job you got; it cannot be
+  combined with `page` or with sorting by anything but `job_id`. Set
+  `"include_counts": false` unless you need `total`, `total_no_filter`,
+  `status_counts` or `infra_options`: computing them reads every matching job.
+  Also set
+  `"skip_finished": true` when you only need active jobs, `fields` to return
+  only the columns you use, and `submitted_after` to read only new jobs.
 {{slot:efficient_reads}}
 
 ## Files on your machine
