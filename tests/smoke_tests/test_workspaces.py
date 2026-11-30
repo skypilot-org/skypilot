@@ -1270,3 +1270,76 @@ def test_workspace_allowed_queues(generic_cloud: str):
         smoke_tests_utils.run_one_test(test)
     finally:
         local_dir_obj.cleanup()
+
+
+# ---------- Test admin policy workspace routing ----------
+@pytest.mark.managed_jobs
+@pytest.mark.no_remote_server
+# We can't restart the api server in the dependency test.
+@pytest.mark.no_dependency
+def test_workspace_admin_policy_routing(generic_cloud: str):
+    """A server admin policy that sets `active_workspace` routes a new cluster
+    and a managed job there, leaves a request on an existing cluster in the
+    cluster's workspace, and rejects a workspace that does not exist."""
+    name = smoke_tests_utils.get_cluster_name()
+    ws = f'{name}-pws'
+    config_dict = {
+        **smoke_tests_utils.LOW_CONTROLLER_RESOURCE_OVERRIDE_CONFIG,
+        'workspaces': {
+            ws: {}
+        },
+        'admin_policy': 'test_admin_policies.RouteWorkspaceByEnvPolicy',
+    }
+    # Makes the policy module importable by the server and the client.
+    policy_dir = os.path.dirname(os.path.abspath(__file__))
+    env = {
+        'PYTHONPATH': f'{policy_dir}:{os.environ.get("PYTHONPATH", "")}',
+    }
+    route = f'--env SMOKE_POLICY_WORKSPACE={ws}'
+    launch = (f'sky launch -y --infra {generic_cloud} '
+              f'{smoke_tests_utils.LOW_RESOURCE_ARG}')
+    routed = (f'echo "$s" | grep "Using workspace \'{ws}\'" | '
+              'grep "(source: admin policy)"')
+    test = smoke_tests_utils.Test(
+        'test_workspace_admin_policy_routing',
+        [
+            # Restart so the server picks up the merged config.
+            smoke_tests_utils.SKY_API_RESTART,
+            # No env var: the policy leaves the request in 'default'.
+            f'{launch} -c {name}-a echo hi',
+            f's=$({launch} -c {name}-b {route} echo hi 2>&1) || '
+            f'{{ echo "$s"; exit 1; }}; echo "$s"; {routed}',
+            f's=$(sky status); echo "$s"; '
+            f'echo "$s" | grep {name}-a | grep default | grep UP; '
+            f'echo "$s" | grep {name}-b | grep {ws} | grep UP',
+            # A request on an existing cluster stays in its workspace.
+            f's=$(sky exec {name}-a {route} echo hi 2>&1) || '
+            f'{{ echo "$s"; exit 1; }}; echo "$s"; '
+            f'echo "$s" | grep "existing cluster \'{name}-a\' is in '
+            f'workspace \'default\'"',
+            f's=$({launch} --dryrun --env SMOKE_POLICY_WORKSPACE={name}-nope '
+            f'echo hi 2>&1) && exit 1; echo "$s"; '
+            'echo "$s" | grep "set by the admin policy does not exist"',
+            f's=$(sky jobs launch -y -d -n {name}-job --infra {generic_cloud} '
+            f'{smoke_tests_utils.LOW_RESOURCE_ARG} {route} echo hi 2>&1) || '
+            f'{{ echo "$s"; exit 1; }}; echo "$s"; {routed}',
+            smoke_tests_utils.
+            get_cmd_wait_until_managed_job_status_contains_matching_job_name(
+                job_name=f'{name}-job',
+                job_status=[sky.ManagedJobStatus.SUCCEEDED],
+                timeout=10 * 60),
+            # The job record is in the routed workspace, not just the log.
+            f'sky jobs queue -v | grep -E "^[0-9]+ " | grep {name}-job | '
+            f'grep -w {ws}',
+        ],
+        teardown=(f'sky down -y {name}-a || true; '
+                  f'sky down -y {name}-b --config active_workspace={ws} '
+                  f'|| true; sky jobs cancel -y -n {name}-job '
+                  f'--config active_workspace={ws} || true; '
+                  f'export {skypilot_config.ENV_VAR_GLOBAL_CONFIG}= && '
+                  f'{smoke_tests_utils.SKY_API_RESTART}'),
+        env=env,
+        config_dict=config_dict,
+        timeout=smoke_tests_utils.get_timeout(generic_cloud),
+    )
+    smoke_tests_utils.run_one_test(test)

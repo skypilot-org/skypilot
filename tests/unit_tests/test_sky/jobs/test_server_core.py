@@ -854,6 +854,7 @@ def _launch_on_pool(consolidated, refusal):
          mock.patch.object(dag_lib.Dag, 'validate', side_effect=_Proceeded):
         try:
             jobs_core._launch(task,
+                              dag_utils.convert_entrypoint_to_dag(task), {},
                               name=None,
                               pool='p',
                               num_jobs=None,
