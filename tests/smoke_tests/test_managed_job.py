@@ -21,15 +21,18 @@
 #
 # Change cloud for generic tests to aws
 # > pytest tests/smoke_tests/test_managed_job.py --generic-cloud aws
+import hashlib
 import io
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 import tempfile
 import textwrap
 import time
 from typing import Dict, List, Optional
+import uuid
 
 import jinja2
 import pytest
@@ -374,6 +377,260 @@ def test_managed_jobs_cancelled_job_logs(generic_cloud: str):
         timeout=20 * 60,
     )
     smoke_tests_utils.run_one_test(test)
+
+
+@pytest.mark.managed_jobs
+@pytest.mark.no_hyperbolic  # Hyperbolic doesn't support host controllers and auto-stop
+@pytest.mark.no_shadeform  # Shadeform does not support host controllers
+def test_managed_jobs_restart(generic_cloud: str):
+    """`sky jobs launch --restart` runs a finished job again as a new job.
+
+    A failed job is restarted twice: as is, and with --env and --name
+    overrides. Each restart must be a new job that runs the stored spec (the
+    original's env value, or the override), while the original job stays as
+    it was.
+
+    The first restart happens after the jobs controller has stopped (it is
+    given a one-minute autostop), as when restarting a job from yesterday:
+    like `sky jobs launch`, the restart must start the controller again.
+    Without a separate controller (consolidation mode), or on Kubernetes and
+    RunPod, where the controller does not autostop, that step is a no-op.
+    """
+    name = smoke_tests_utils.get_cluster_name()
+    orig = f'{name}-orig'
+    override = f'{name}-ovr'
+    # Fails on purpose: restarting failed jobs is the main use case.
+    run = 'echo "restart-msg=$MSG"; exit 1'
+
+    def id_file(label):
+        return f'/tmp/{name}-{label}.id'
+
+    def job_id(label):
+        # Smoke runs print debug log lines to stdout too; keep the ID line.
+        return f'$(grep -E "^[0-9]+$" {id_file(label)} | tail -1)'
+
+    def submit(label, args):
+        return (f'sky jobs launch {args} -y -o id > {id_file(label)}; '
+                f'echo "{label} job: {job_id(label)}"; '
+                f'[ -n "{job_id(label)}" ]')
+
+    def row(label):
+        # -r: the controller may have autostopped since the last step.
+        return f'sky jobs queue -r | grep -E "^{job_id(label)}[[:space:]]"'
+
+    def wait_failed(label):
+        return (f'for i in $(seq 1 60); do r=$({row(label)}); echo "$r"; '
+                'echo "$r" | grep -qw FAILED && exit 0; sleep 10; done; '
+                'echo "Timed out waiting for FAILED"; exit 1')
+
+    def logs_contain(label, text):
+        return (f's=$(sky jobs logs -r {job_id(label)} --no-follow); '
+                f'echo "$s"; echo "$s" | grep "{text}"')
+
+    # A shared remote API server's controller serves other tests too.
+    wait_controller_stopped = 'echo "Shared API server: controller left up"'
+    controller_cloud = (smoke_tests_utils.pytest_controller_cloud() or
+                        generic_cloud).lower()
+    if controller_cloud in ('kubernetes', 'runpod'):
+        wait_controller_stopped = (
+            f'echo "Controller on {controller_cloud} does not autostop"')
+    elif not smoke_tests_utils.is_non_docker_remote_api_server():
+        wait_controller_stopped = (
+            'c=$(sky status -u | awk \'/^sky-jobs-controller-/ '
+            '{print $1; exit}\'); '
+            'if [ -z "$c" ]; then echo "No jobs controller"; exit 0; fi; '
+            'for i in $(seq 1 60); do '
+            's=$(sky status -r "$c" | grep "^$c"); echo "$s"; '
+            'echo "$s" | grep -qw STOPPED && exit 0; sleep 20; done; '
+            'echo "Timed out waiting for the controller to stop"; exit 1')
+
+    test = smoke_tests_utils.Test(
+        'managed_jobs_restart',
+        [
+            submit(
+                'orig', f'-n {orig} --infra {generic_cloud} '
+                f'{smoke_tests_utils.LOW_RESOURCE_ARG} --env MSG=first '
+                f'\'{run}\''),
+            wait_failed('orig'),
+            wait_controller_stopped,
+            # Restart as is: a new job, named <name>-rerun-<suffix>, runs the
+            # stored spec, env included. The controller is started again.
+            submit('rerun', f'--restart {job_id("orig")}'),
+            f'r=$({row("rerun")}); echo "$r"; '
+            f'echo "$r" | grep -E "[[:space:]]{orig}-rerun-[0-9a-f]{{6}}[[:space:]]"',
+            wait_failed('rerun'),
+            logs_contain('rerun', 'restart-msg=first'),
+            # Restart with overrides.
+            submit(
+                'ovr',
+                f'--restart {job_id("orig")} -n {override} --env MSG=second'),
+            f'r=$({row("ovr")}); echo "$r"; echo "$r" | grep -w "{override}"',
+            wait_failed('ovr'),
+            logs_contain('ovr', 'restart-msg=second'),
+            # The original job is untouched.
+            f'r=$({row("orig")}); echo "$r"; '
+            f'echo "$r" | grep -w "{orig}" | grep -w FAILED',
+        ],
+        f'sky jobs cancel -y -n {orig}; sky jobs cancel -y -n {override}; '
+        f'rm -f /tmp/{name}-*.id',
+        env={
+            skypilot_config.ENV_VAR_GLOBAL_CONFIG:
+                ('tests/test_yamls/'
+                 'low_resource_controller_autostop_sky_config.yaml'),
+        },
+        timeout=45 * 60,
+    )
+    smoke_tests_utils.run_one_test(test)
+
+
+@pytest.mark.managed_jobs
+@pytest.mark.no_remote_server
+@pytest.mark.no_dependency  # Restarts the API server.
+@pytest.mark.no_hyperbolic  # Hyperbolic doesn't support host controllers
+@pytest.mark.no_shadeform  # Shadeform does not support host controllers
+def test_managed_jobs_restart_needs_write_access_like_cancel(
+        generic_cloud: str):
+    """Restarting a job needs the same workspace access as cancelling it.
+
+    An owner runs two jobs in a private workspace that a viewer can only read
+    (``read_access: all``). The viewer sees both jobs but can act on neither:
+
+    * cancel: in their own workspace the controller skips a job from another
+      workspace; with that workspace selected the request is refused.
+    * restart: refused, also with ``--workspace`` naming a workspace the
+      viewer can write to (the new job would go there, but acting on the job
+      still needs write access to the workspace it ran in).
+
+    The owner can restart it. Needs a local API server it can restart with a
+    multi-user config; users are identified as in
+    test_workspace_private_access_pre_login_user.
+    """
+    if smoke_tests_utils.is_remote_server_test():
+        pytest.skip('Needs a local API server it can restart.')
+    name = smoke_tests_utils.get_cluster_name()
+    suffix = uuid.uuid4().hex[:8]
+    ws = f'restart-ws-{suffix}'
+
+    def as_user(user):
+        user_hash = hashlib.md5(
+            user.encode(),
+            usedforsecurity=False).hexdigest()[:common_utils.USER_HASH_LENGTH]
+        return (f'export {constants.USER_ID_ENV_VAR}="{user_hash}"; '
+                f'export {constants.USER_ENV_VAR}="{user}"; ')
+
+    owner = f'owner-{suffix}@example.com'
+    viewer = f'viewer-{suffix}@example.com'
+    as_owner, as_viewer = as_user(owner), as_user(viewer)
+    in_ws = f'--config active_workspace={ws}'
+
+    # Keep the lane's jobs mode across the server restart.
+    consolidation = ('consolidation_mode: true'
+                     if smoke_tests_utils.server_side_is_consolidation_mode()
+                     else '')
+    server_config = textwrap.dedent(f"""\
+        rbac:
+          default_role: user
+        jobs:
+          controller:
+            {consolidation}
+            resources:
+              cpus: 4+
+              memory: 16+
+        workspaces:
+          default: {{}}
+          {ws}:
+            private: true
+            read_access: all
+            allowed_users:
+              - {owner}
+    """)
+    with tempfile.NamedTemporaryFile(prefix='server_config_',
+                                     delete=False,
+                                     mode='w') as f:
+        f.write(server_config)
+        server_config_path = f.name
+
+    def id_file(label):
+        return f'/tmp/{name}-{label}.id'
+
+    def job_id(label):
+        return f'$(grep -E "^[0-9]+$" {id_file(label)} | tail -1)'
+
+    def submit(user, label, args):
+        return (f'{user}sky jobs launch {args} -y -d -o id > {id_file(label)}; '
+                f'echo "{label} job: {job_id(label)}"; '
+                f'[ -n "{job_id(label)}" ]')
+
+    def row(label):
+        return (f'{as_owner}sky jobs queue {in_ws} | '
+                f'grep -E "^{job_id(label)}[[:space:]]"')
+
+    def wait_status(label, status):
+        return (f'for i in $(seq 1 90); do r=$({row(label)}); echo "$r"; '
+                f'echo "$r" | grep -qw {status} && exit 0; sleep 10; done; '
+                f'echo "Timed out waiting for {status}"; exit 1')
+
+    def refused(user, cmd, text):
+        # The command must fail, and for the expected reason.
+        return (f'{user}s=$({cmd} 2>&1); rc=$?; echo "$s"; '
+                f'[ $rc -ne 0 ] && echo "$s" | grep -i "{text}"')
+
+    task = (f'--infra {generic_cloud} {smoke_tests_utils.LOW_RESOURCE_ARG}')
+    test = smoke_tests_utils.Test(
+        'managed_jobs_restart_needs_write_access_like_cancel',
+        [
+            f'export {skypilot_config.ENV_VAR_GLOBAL_CONFIG}='
+            f'{server_config_path} && {smoke_tests_utils.SKY_API_RESTART}',
+            # First contact creates both users as non-admins (see the test
+            # named above).
+            smoke_tests_utils.assert_header_user_role_cmd(owner, 'user'),
+            smoke_tests_utils.assert_header_user_role_cmd(viewer, 'user'),
+            f'{as_owner}sky check {in_ws} {generic_cloud}',
+            f'{as_viewer}sky check {generic_cloud}',
+            submit(as_owner, 'done', f'{in_ws} -n {name}-done {task} '
+                   '\'echo restart-msg-ok\''),
+            submit(as_owner, 'long',
+                   f'{in_ws} -n {name}-long {task} \'sleep 3600\''),
+            wait_status('done', 'SUCCEEDED'),
+            wait_status('long', 'RUNNING'),
+            # The viewer can see both jobs: the refusals below are about
+            # write access, not visibility.
+            f'{as_viewer}s=$(sky jobs queue -u); echo "$s"; '
+            f'echo "$s" | grep -E "^{job_id("done")}[[:space:]]" && '
+            f'echo "$s" | grep -E "^{job_id("long")}[[:space:]]"',
+            # Cancel from the viewer's own workspace: the job is skipped.
+            f'{as_viewer}s=$(sky jobs cancel -y {job_id("long")} 2>&1); '
+            'echo "$s"; echo "$s" | grep -i "workspace"',
+            # Cancel with the job's workspace selected: refused.
+            refused(as_viewer, f'sky jobs cancel -y {in_ws} {job_id("long")}',
+                    'permission'),
+            wait_status('long', 'RUNNING'),
+            # Restart: refused into the job's workspace and into one the
+            # viewer can write to.
+            refused(as_viewer, f'sky jobs launch -y -d --restart '
+                    f'{job_id("done")}', 'write access'),
+            refused(
+                as_viewer, f'sky jobs launch -y -d --restart '
+                f'{job_id("done")} --workspace default', 'write access'),
+            f'{as_viewer}s=$(sky jobs queue -u); echo "$s"; '
+            f'! echo "$s" | grep "{name}-done-rerun"',
+            # The owner can restart it.
+            submit(as_owner, 'rerun', f'{in_ws} --restart {job_id("done")}'),
+            wait_status('rerun', 'SUCCEEDED'),
+            f'{as_owner}s=$(sky jobs logs {in_ws} --no-follow '
+            f'{job_id("rerun")}); echo "$s"; echo "$s" | grep restart-msg-ok',
+        ],
+        teardown=(f'export {skypilot_config.ENV_VAR_GLOBAL_CONFIG}='
+                  f'{server_config_path}; {as_owner}'
+                  f'sky jobs cancel -y {in_ws} -n {name}-long || true; '
+                  f'rm -f /tmp/{name}-*.id; '
+                  f'export {skypilot_config.ENV_VAR_GLOBAL_CONFIG}= && '
+                  f'{smoke_tests_utils.SKY_API_RESTART}'),
+        timeout=45 * 60,
+    )
+    # The default `sky status -u` preamble runs as the ambient user.
+    smoke_tests_utils.run_one_test(test, check_sky_status=False)
+    os.unlink(server_config_path)
 
 
 @pytest.mark.managed_jobs
@@ -2074,6 +2331,80 @@ def test_managed_jobs_remote_identity_none(generic_cloud: str):
     smoke_tests_utils.run_one_test(test)
 
 
+@pytest.mark.kubernetes
+@pytest.mark.managed_jobs
+@pytest.mark.no_remote_server
+@pytest.mark.no_dependency  # Restarts the API server.
+def test_managed_jobs_admin_local_credentials_default_role_user():
+    """An admin's managed job may set remote_identity: LOCAL_CREDENTIALS
+    while rbac.default_role is user.
+
+    The controller's own API server seeds the job's user with the default
+    role, so it must not re-check the admin-only setting there; that was done
+    at submit. Otherwise the job retries forever and never starts. The new
+    user is seeded as admin on this server before the restart.
+    """
+    name = smoke_tests_utils.get_cluster_name()
+    user_name = f'lc-admin-{uuid.uuid4().hex[:8]}'
+    user_hash = uuid.uuid4().hex[:common_utils.USER_HASH_LENGTH]
+    as_user = (f'export {constants.USER_ID_ENV_VAR}="{user_hash}"; '
+               f'export {constants.USER_ENV_VAR}="{user_name}"; ')
+    low_resource_config = smoke_tests_utils.LOW_CONTROLLER_RESOURCE_ENV[
+        skypilot_config.ENV_VAR_GLOBAL_CONFIG]
+    server_config = yaml_utils.read_yaml(low_resource_config)
+    server_config['rbac'] = {'default_role': 'user'}
+    with tempfile.NamedTemporaryFile(prefix='server_config_',
+                                     suffix='.yaml',
+                                     delete=False,
+                                     mode='w') as f:
+        server_config_path = f.name
+    yaml_utils.dump_yaml(server_config_path, server_config)
+    # Only the controller's decision is under test, not what gets uploaded.
+    with tempfile.NamedTemporaryFile(prefix='task_',
+                                     suffix='.yaml',
+                                     delete=False,
+                                     mode='w') as f:
+        f.write(
+            textwrap.dedent("""\
+                config:
+                  kubernetes:
+                    remote_identity: LOCAL_CREDENTIALS
+                run: echo ok
+                """))
+        task_yaml = f.name
+    wait_succeeded = (
+        smoke_tests_utils.
+        get_cmd_wait_until_managed_job_status_contains_matching_job_name(
+            job_name=name,
+            job_status=[sky.ManagedJobStatus.SUCCEEDED],
+            timeout=600))
+    test = smoke_tests_utils.Test(
+        'managed_jobs_admin_local_credentials_default_role_user',
+        [
+            # Seeded with the default role, which is admin until the restart.
+            smoke_tests_utils.restart_api_server_with_config(
+                low_resource_config) + f' && {as_user}sky status',
+            smoke_tests_utils.restart_api_server_with_config(
+                server_config_path),
+            f'{as_user}sky jobs launch -n {name} --infra kubernetes '
+            f'{smoke_tests_utils.LOW_RESOURCE_ARG} -y -d {task_yaml}',
+            # On failure, show why: a refusal is only in the controller log.
+            # A subshell, since the wait exits on its timeout.
+            f'{as_user}( {wait_succeeded} ) || '
+            f'{{ sky jobs logs --controller -n {name} --no-follow | tail -40; '
+            'false; }',
+        ],
+        (f'{as_user}sky jobs cancel -y -n {name}; '
+         f'{smoke_tests_utils.RESTORE_API_SERVER_CONFIG}'),
+        env=smoke_tests_utils.LOW_CONTROLLER_RESOURCE_ENV,
+        timeout=25 * 60)
+    try:
+        smoke_tests_utils.run_one_test(test)
+    finally:
+        os.unlink(server_config_path)
+        os.unlink(task_yaml)
+
+
 # Only run this test on Kubernetes since this test relies on
 # kubernetes.pod_config
 @pytest.mark.kubernetes
@@ -2528,6 +2859,122 @@ def test_managed_jobs_logs_gc(generic_cloud: str):
         teardown=f'sky jobs cancel -y -n {name}; sky api stop',
         env=smoke_tests_utils.LOW_CONTROLLER_RESOURCE_ENV,
         timeout=20 * 60,
+    )
+    smoke_tests_utils.run_one_test(test)
+
+
+@pytest.mark.kubernetes
+@pytest.mark.no_remote_server  # Restarts the API server
+@pytest.mark.managed_jobs
+@pytest.mark.no_dependency  # restart api server requires full dependency installed
+def test_managed_jobs_launch_limit_keeps_recovered_jobs():
+    """Turning on the per-user launch limit across a restart strands nothing.
+
+    Two of a user's jobs are stuck launching (an image that cannot be pulled
+    keeps them in launch backoff) and a third is running when
+    ``jobs.max_launching_jobs_per_user`` is set to 2 and the API server
+    restarts. Recovery puts all three back in the queue. The stuck jobs have
+    the lower ids, so they are claimed first and put the user at the limit.
+    The running job must still be claimed again (it has a live task): it is
+    never reported as held and it finishes as SUCCEEDED. A job submitted
+    afterwards is held, and released once a stuck job is cancelled.
+    """
+    if not smoke_tests_utils.server_side_is_consolidation_mode():
+        pytest.skip('Needs consolidation mode: the API server restart must '
+                    'restart the jobs controllers.')
+    name = smoke_tests_utils.get_cluster_name()
+    stuck_1 = f'{name}-stuck-1'
+    stuck_2 = f'{name}-stuck-2'
+    running = f'{name}-run'
+    held = f'{name}-held'
+    bad_image = 'nonexistent-registry.invalid/sky/missing:bad-tag'
+    limit = 2
+
+    def _launch(job_name: str, *args: str) -> str:
+        # Flags go before the entrypoint that follows `--`.
+        return (f'sky jobs launch -n {job_name} --infra kubernetes '
+                f'{smoke_tests_utils.LOW_RESOURCE_ARG} -y -d {" ".join(args)}')
+
+    def _row(job_name: str) -> str:
+        # The job's row in the verbose queue, which carries DETAILS.
+        return (
+            f'QUEUE=$(sky jobs queue -v) && echo "$QUEUE" && '
+            f'ROW=$(echo "$QUEUE" | grep -E "^[0-9]+[[:space:]].*{job_name}" '
+            f'| head -n1) && echo "ROW=$ROW"')
+
+    held_text = f'user already has {limit} jobs'
+    # Add the limit to the server config the restart below loads. The config
+    # path is the merged temp file override_sky_config wrote.
+    set_limit = (
+        'python3 -c "import os, yaml; '
+        'p = os.environ[\'SKYPILOT_GLOBAL_CONFIG\']; '
+        'c = yaml.safe_load(open(p)) or {}; '
+        f'c.setdefault(\'jobs\', {{}})[\'max_launching_jobs_per_user\'] = {limit}; '
+        'open(p, \'w\').write(yaml.safe_dump(c))" && '
+        'cat "$SKYPILOT_GLOBAL_CONFIG"')
+
+    test = smoke_tests_utils.Test(
+        'managed-jobs-launch-limit-keeps-recovered-jobs',
+        [
+            # Lower ids first: the two jobs that will count toward the limit.
+            _launch(stuck_1, f'--image-id docker:{bad_image}', '-- echo hi'),
+            _launch(stuck_2, f'--image-id docker:{bad_image}', '-- echo hi'),
+            # Long enough to still be running at the restart, short enough to
+            # finish soon after it.
+            _launch(running, '-- "sleep 240"'),
+            smoke_tests_utils.
+            get_cmd_wait_until_managed_job_status_contains_matching_job_name(
+                job_name=running,
+                job_status=[sky.ManagedJobStatus.RUNNING],
+                timeout=300),
+            # Both stuck jobs are claimed and not running.
+            smoke_tests_utils.
+            get_cmd_wait_until_managed_job_status_contains_matching_job_name(
+                job_name=stuck_2,
+                job_status=[
+                    sky.ManagedJobStatus.STARTING, sky.ManagedJobStatus.PENDING
+                ],
+                timeout=120),
+            set_limit,
+            smoke_tests_utils.SKY_API_RESTART,
+            # The recovered running job is claimed again: it is never shown as
+            # held, and it finishes.
+            ('start=$SECONDS; while true; do '
+             f'{_row(running)}; '
+             f'if echo "$ROW" | grep -q "{held_text}"; then '
+             '  echo "Recovered running job reported as held"; exit 1; fi; '
+             'if echo "$ROW" | grep -q "SUCCEEDED"; then break; fi; '
+             'if (( SECONDS - start > 420 )); then '
+             '  echo "Timeout waiting for the recovered job to finish"; exit 1; '
+             'fi; sleep 10; done'),
+            # The limit is in force: a new job of the same user is held while
+            # the two stuck jobs count...
+            _launch(held, '-- echo hi'),
+            ('start=$SECONDS; while true; do '
+             f'{_row(held)}; '
+             f'if echo "$ROW" | grep -q "{held_text}"; then break; fi; '
+             'if (( SECONDS - start > 120 )); then '
+             '  echo "Timeout waiting for the new job to be held"; exit 1; '
+             'fi; sleep 5; done'),
+            # ...and released once one of them stops counting.
+            f'sky jobs cancel -y -n {stuck_1}',
+            smoke_tests_utils.
+            get_cmd_wait_until_managed_job_status_contains_matching_job_name(
+                job_name=held,
+                job_status=[
+                    sky.ManagedJobStatus.STARTING, sky.ManagedJobStatus.RUNNING,
+                    sky.ManagedJobStatus.SUCCEEDED
+                ],
+                timeout=300),
+        ],
+        config_dict=smoke_tests_utils.LOW_CONTROLLER_RESOURCE_OVERRIDE_CONFIG,
+        # Stop the API server so that it doesn't refer to the deleted config
+        # file after the test exits.
+        teardown=(f'sky jobs cancel -y -n {stuck_1}; '
+                  f'sky jobs cancel -y -n {stuck_2}; '
+                  f'sky jobs cancel -y -n {running}; '
+                  f'sky jobs cancel -y -n {held}; sky api stop'),
+        timeout=30 * 60,
     )
     smoke_tests_utils.run_one_test(test)
 
@@ -3427,6 +3874,94 @@ def test_job_group_task_logs(generic_cloud: str):
 
 @pytest.mark.managed_jobs
 @pytest.mark.kubernetes
+def test_completed_task_logs_while_pipeline_running(generic_cloud: str):
+    """Read a completed task's saved logs while the next task is running."""
+    name = smoke_tests_utils.get_cluster_name()
+    completed_marker = 'COMPLETED_TASK_LOG_MARKER'
+    running_marker = 'RUNNING_TASK_LOG_MARKER'
+
+    def task_rows():
+        rows = sky.get(
+            jobs_sdk.queue_v2(
+                refresh=False,
+                name_match=name,
+                fields=['job_id', 'job_name', 'task_id', 'status']))[0]
+        rows = [row for row in rows if row['job_name'] == name]
+        assert len(rows) == 2, f'Expected two task rows: {rows}'
+        assert len({row['job_id'] for row in rows}) == 1, rows
+        return {row['task_id']: row for row in rows}
+
+    def check_completed_logs():
+        deadline = time.monotonic() + 600
+        while True:
+            rows = task_rows()
+            statuses = {task_id: _status(row) for task_id, row in rows.items()}
+            yield f'Pipeline task statuses: {statuses}'
+            if statuses == {
+                    0: sky.ManagedJobStatus.SUCCEEDED,
+                    1: sky.ManagedJobStatus.RUNNING
+            }:
+                break
+            assert not any(status.is_failed() or status in (
+                sky.ManagedJobStatus.CANCELLING, sky.ManagedJobStatus.CANCELLED)
+                           for status in statuses.values()), rows
+            assert statuses[1] != sky.ManagedJobStatus.SUCCEEDED, (
+                'Second task finished before the log checks')
+            assert time.monotonic() < deadline, rows
+            time.sleep(5)
+
+        job_id = rows[0]['job_id']
+        for task_filter in ('0', 'completed'):
+            result = subprocess.run([
+                'sky', 'jobs', 'logs',
+                str(job_id), task_filter, '--no-follow'
+            ],
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=45,
+                                    check=True)
+            yield result.stdout
+            yield result.stderr
+            assert completed_marker in result.stdout, result.stdout
+            assert running_marker not in result.stdout, result.stdout
+            assert 'Job finished' not in result.stdout, result.stdout
+            assert _status(task_rows()[1]) == sky.ManagedJobStatus.RUNNING, (
+                'Second task must remain running throughout the log checks')
+
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.yaml') as f:
+        f.write(
+            textwrap.dedent(f"""\
+            name: {name}
+            ---
+            name: completed
+            resources:
+              infra: {generic_cloud}
+              cpus: 2+
+              memory: 4+
+            run: echo {completed_marker}
+            ---
+            name: running
+            resources:
+              infra: {generic_cloud}
+              cpus: 2+
+              memory: 4+
+            run: |
+              echo {running_marker}
+              sleep 600
+            """))
+        f.flush()
+        test = smoke_tests_utils.Test(
+            'completed_task_logs_while_pipeline_running',
+            [f'sky jobs launch {f.name} -y -d', check_completed_logs],
+            f'sky jobs cancel -y -n {name}',
+            env=smoke_tests_utils.LOW_CONTROLLER_RESOURCE_ENV,
+            timeout=15 * 60,
+        )
+        smoke_tests_utils.run_one_test(test)
+
+
+@pytest.mark.managed_jobs
+@pytest.mark.kubernetes
 def test_job_group_task_logs_sdk(generic_cloud: str):
     """Test SDK task filtering with typed task parameter (int vs str).
 
@@ -3787,8 +4322,10 @@ def test_managed_jobs_log_tail_cleanup(generic_cloud: str):
                                 text=True,
                                 timeout=60,
                                 check=False)
+        # Match the table row: with SKYPILOT_DEBUG=1, the config dump can
+        # print 'sky-jobs-controller-' on stdout before the table.
         for line in result.stdout.splitlines():
-            if 'sky-jobs-controller-' in line:
+            if line.startswith('sky-jobs-controller-'):
                 return line.split()[0]
         raise RuntimeError('No jobs controller found in sky status.')
 
@@ -3938,14 +4475,43 @@ def test_managed_jobs_consolidation_mode_file_mount_cleanup(generic_cloud: str):
         smoke_tests_utils.run_one_test(test)
 
 
+def _save_queue_submitted_at(job_name: str, status: str, path: str) -> str:
+    """Returns a command that writes the queue's submitted_at for a job to path.
+
+    The command fails unless the job is in `status` and the queue reports a
+    submitted_at for it. It reads the queue through the SDK and writes the
+    value from Python, because importing sky can print logs to stdout, which
+    would corrupt a value captured from the CLI.
+    """
+    snippet = ('import sky; '
+               'records, _, _, _ = sky.get(sky.jobs.queue_v2('
+               f'refresh=False, name_match="{job_name}")); '
+               'jobs = [job for job in records '
+               f'if job["job_name"] == "{job_name}"]; '
+               'assert len(jobs) == 1, jobs; '
+               f'assert jobs[0]["status"] == sky.ManagedJobStatus.{status}, '
+               'jobs[0]; '
+               'assert jobs[0]["submitted_at"], jobs[0]; '
+               f'open("{path}", "w").write(repr(jobs[0]["submitted_at"]))')
+    return f'python -c {shlex.quote(snippet)}'
+
+
 @pytest.mark.managed_jobs
 def test_managed_jobs_depends_on(generic_cloud: str):
-    """Test that --depends-on waits for success and cancels on failure."""
+    """Test that --depends-on waits for success and cancels on failure, and
+    that the queue reports the dependent job's submission time both while it
+    waits and after it runs."""
     if not smoke_tests_utils.server_side_is_consolidation_mode():
         pytest.skip('--depends-on requires consolidation mode.')
 
     name = smoke_tests_utils.get_cluster_name()
     up_id_file = f'/tmp/{name}-up-id'
+    pending_submitted_at_file = f'/tmp/{name}-down-pending-submitted-at'
+    finished_submitted_at_file = f'/tmp/{name}-down-finished-submitted-at'
+    save_pending_submitted_at = _save_queue_submitted_at(
+        f'{name}-down', 'PENDING', pending_submitted_at_file)
+    save_finished_submitted_at = _save_queue_submitted_at(
+        f'{name}-down', 'SUCCEEDED', finished_submitted_at_file)
     launch = (f'sky jobs launch -y --infra {generic_cloud} '
               f'{smoke_tests_utils.LOW_RESOURCE_ARG}')
     # Debug logs from loading the config reach stdout before -o takes effect.
@@ -3971,11 +4537,23 @@ def test_managed_jobs_depends_on(generic_cloud: str):
             (f'up_id=$(cat {up_id_file}); s=$(sky jobs queue -v); echo "$s"; '
              f'echo "$s" | grep {name}-down | grep PENDING | '
              f'grep "Dependency: $up_id"'),
+            # No controller has picked up the dependent job yet, so it has not
+            # begun launching. The queue still reports when it was submitted.
+            # Save that time to compare against once the job has run.
+            f'{save_pending_submitted_at} && cat {pending_submitted_at_file}',
             smoke_tests_utils.
             get_cmd_wait_until_managed_job_status_contains_matching_job_name(
                 job_name=f'{name}-down',
                 job_status=[sky.ManagedJobStatus.SUCCEEDED],
                 timeout=600),
+            # The dependent job began launching only after `sleep 120` in its
+            # dependency finished, so its launch time is minutes after its
+            # submission. The queue must keep reporting the submission time
+            # saved above, not switch to the launch time.
+            (f'{save_finished_submitted_at} && '
+             f'echo "pending: $(cat {pending_submitted_at_file}), '
+             f'finished: $(cat {finished_submitted_at_file})" && '
+             f'cmp {pending_submitted_at_file} {finished_submitted_at_file}'),
             smoke_tests_utils.
             get_cmd_wait_until_managed_job_status_contains_matching_job_name(
                 job_name=f'{name}-up',
@@ -3994,7 +4572,8 @@ def test_managed_jobs_depends_on(generic_cloud: str):
         ],
         (f'sky jobs cancel -y -n {name}-up; sky jobs cancel -y -n {name}-down; '
          f'sky jobs cancel -y -n {name}-bad; '
-         f'sky jobs cancel -y -n {name}-skip; rm -f {up_id_file}'),
+         f'sky jobs cancel -y -n {name}-skip; rm -f {up_id_file} '
+         f'{pending_submitted_at_file} {finished_submitted_at_file}'),
         env=smoke_tests_utils.LOW_CONTROLLER_RESOURCE_ENV,
         timeout=20 * 60,
     )
@@ -5054,8 +5633,10 @@ def test_managed_jobs_emergency_recovery(generic_cloud: str):
                                     text=True,
                                     timeout=60,
                                     check=False).stdout
+        # Match the table row: with SKYPILOT_DEBUG=1, the config dump can
+        # print 'sky-jobs-controller-' on stdout before the table.
         for line in status_out.splitlines():
-            if 'sky-jobs-controller-' in line:
+            if line.startswith('sky-jobs-controller-'):
                 controller = line.split()[0]
                 break
         if controller is None:

@@ -14,8 +14,10 @@ authenticated endpoint fails for the duration of the DB incident.
 pooler (no server connection is assigned yet) or waiting for a pool
 checkout. On timeout the request fails fast with a 503 the client retries
 with backoff; note the executor thread itself keeps running until the DB
-layer releases it, so the auth executor still acts as a saturation
-buffer — requests beyond it fail fast with the worker-exhausted 503.
+layer releases it. Lookups beyond the auth executor's threads wait in its
+bounded queue, within the same deadline, and are skipped if their caller
+timed out; once the queue is full too, requests fail fast with the
+worker-exhausted 503.
 
 Both timeout and executor exhaustion must be converted to responses
 *inside* the middleware: app-level exception handlers wrap the router
@@ -185,10 +187,11 @@ async def _run_with_deadline(pool: Any, pool_name: str,
 async def call_with_deadline(func: Callable[..., Any], *args: Any) -> Any:
     """Run a sync auth DB lookup on the auth executor with a total deadline.
 
-    Raises ``asyncio.TimeoutError`` when the deadline elapses (or when the
-    database cut the call off at its own, aligned timeout -- see
-    `_SERVER_TIMEOUT_PGCODES`) and ``ConcurrentWorkerExhaustedError`` when
-    the executor is saturated.
+    Raises ``asyncio.TimeoutError`` when the deadline elapses, including
+    time spent waiting for a free thread (or when the database cut the call
+    off at its own, aligned timeout -- see `_SERVER_TIMEOUT_PGCODES`), and
+    ``ConcurrentWorkerExhaustedError`` when the executor and its queue are
+    full.
     """
     return await _run_with_deadline(executor.get_auth_thread_executor(),
                                     POOL_AUTH, func, *args)
@@ -214,6 +217,12 @@ def _mark(request: Optional[fastapi.Request], reason: str) -> None:
     request it answers."""
     if request is not None:
         middleware_utils.mark_rejection(request, reason)
+
+
+def _seed_login_role(user_id: str) -> None:
+    # A login is the only seed that may make the first admin; a bulk
+    # provisioner (SCIM) must not hand admin to whoever comes first.
+    permission.seed_new_user_role(user_id, bootstrap_admin=True)
 
 
 async def ensure_role_for_authenticated_user(
@@ -243,7 +252,7 @@ async def ensure_role_for_authenticated_user(
     """
     if newly_added:
         try:
-            await _call_on_request_pool(permission.seed_new_user_role, user_id)
+            await _call_on_request_pool(_seed_login_role, user_id)
         except exceptions.ConcurrentWorkerExhaustedError as e:
             logger.error(f'Concurrent worker exhausted seeding a role for '
                          f'{user_id}: {e}')

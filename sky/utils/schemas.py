@@ -5,7 +5,7 @@ https://json-schema.org/
 """
 import enum
 import os
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from sky.skylet import autostop_lib
 from sky.skylet import constants
@@ -48,6 +48,14 @@ _extra_jobs_properties: Dict[str, Any] = {}
 _extra_kubernetes_properties: Dict[str, Any] = {}
 
 _extra_slurm_properties: Dict[str, Any] = {}
+
+# Registry for plugin-provided properties of a workspace entry under the
+# top-level `workspaces:` config section (siblings of `private` and
+# `allowed_users`).
+_extra_workspace_properties: Dict[str, Any] = {}
+# Names of the registered workspace properties that only control who may use
+# the workspace, never its infrastructure (see register_workspace_property).
+_access_only_workspace_properties: Set[str] = set()
 
 # Registry for plugin-provided properties under the top-level
 # `plugins:` config section. Keyed by plugin name.
@@ -125,6 +133,67 @@ def register_slurm_property(name: str, schema: Dict[str, Any]) -> None:
             (e.g., {'type': 'string'}).
     """
     _extra_slurm_properties[name] = schema
+
+
+def register_workspace_property(name: str,
+                                schema: Dict[str, Any],
+                                *,
+                                access_only: bool = False) -> None:
+    """Register an additional property for every workspace entry.
+
+    This allows plugins to extend the per-workspace schema under the
+    ``workspaces`` config section with custom fields, alongside ``private``
+    and ``allowed_users``. The property is merged into the schema's
+    properties dict, so it passes JSON schema validation even with
+    additionalProperties: False.
+
+    Args:
+        name: The property name. Must not be a built-in workspace property
+            (``private``, ``allowed_users``, ...) or a cloud name: those
+            carry infrastructure settings and their own validation, which a
+            registration must not override or exempt from the active-resource
+            checks.
+        schema: The JSON Schema for the property
+            (e.g., {'type': 'array', 'items': {'type': 'string'}}).
+        access_only: Whether the property only controls who may use the
+            workspace, like ``allowed_users``, and never its infrastructure.
+            Changing an access-only property does not require the workspace
+            to have no active clusters or jobs.
+
+    Raises:
+        ValueError: If ``name`` is a built-in workspace property or a cloud.
+    """
+    # Cloud keys are matched case-insensitively by the dashboard, so compare
+    # the lowercased name.
+    if name.lower() in _reserved_workspace_property_names():
+        raise ValueError(
+            f'Cannot register workspace property {name!r}: it is a built-in '
+            'workspace property or a cloud name.')
+    _extra_workspace_properties[name] = schema
+    if access_only:
+        _access_only_workspace_properties.add(name)
+    else:
+        _access_only_workspace_properties.discard(name)
+
+
+def access_only_workspace_properties() -> FrozenSet[str]:
+    """Registered workspace properties that only control access."""
+    return frozenset(_access_only_workspace_properties)
+
+
+def _reserved_workspace_property_names() -> FrozenSet[str]:
+    """Workspace entry keys a plugin may not register: the built-in
+    properties and every cloud name (including the pattern-matched clouds
+    that only accept ``disabled``)."""
+    workspace_entry = get_config_schema(
+    )['properties']['workspaces']['additionalProperties']
+    builtin = set(
+        workspace_entry['properties']) - set(_extra_workspace_properties)
+    clouds = {
+        cloud.lower()
+        for cloud in list(constants.ALL_CLOUDS) + constants.STORAGE_ONLY_CLOUDS
+    }
+    return frozenset(builtin | clouds)
 
 
 def _check_not_both_fields_present(field1: str, field2: str):
@@ -537,6 +606,9 @@ def _get_single_resources_schema():
                     'gcp_queued_resource': {
                         'type': 'boolean',
                     },
+                    'multi_host': {
+                        'type': 'boolean',
+                    },
                 }
             },
             '_no_missing_accel_warnings': {
@@ -709,6 +781,9 @@ def get_volume_schema():
                     },
                     'cleanup_on_deletion': {
                         'type': 'boolean',
+                    },
+                    'environment_name': {
+                        'type': 'string',
                     },
                 },
             },
@@ -1473,6 +1548,11 @@ def get_default_remote_identity(cloud: str) -> str:
     """Get the default remote identity for the specified cloud."""
     if cloud in ('kubernetes', 'ssh'):
         return RemoteIdentityOptions.SERVICE_ACCOUNT.value
+    if cloud == 'modal':
+        # A Modal cluster is a Modal container, which has its own identity
+        # (see sky/provision/modal/modal_utils.py); modal ignores a token
+        # there. Other clusters, e.g. a jobs controller, still get the token.
+        return RemoteIdentityOptions.NO_UPLOAD.value
     return RemoteIdentityOptions.LOCAL_CREDENTIALS.value
 
 
@@ -1510,9 +1590,34 @@ _REMOTE_IDENTITY_SCHEMA_KUBERNETES = {
     },
 }
 
+# Slurm's time_str2secs grammar (src/common/parse_time.c), case-insensitive.
+SLURM_SBATCH_TIME_PATTERN = (
+    r'(?ai)^(?:-1|infinite|unlimited|\d+|\d+:\d+|'
+    r'\d+:\d+:\d+|\d+-\d+|\d+-\d+:\d+|\d+-\d+:\d+:\d+)\Z')
+
+_SBATCH_TIME_SCHEMA = {
+    'oneOf': [
+        {
+            'type': 'string',
+            'pattern': SLURM_SBATCH_TIME_PATTERN
+        },
+        {
+            'type': 'integer',
+            'minimum': -1
+        },
+        {
+            'enum': [None, False]
+        },
+    ]
+}
+
 _SBATCH_OPTIONS_SCHEMA = {
     'type': 'object',
     'required': [],
+    'properties': {
+        'time': _SBATCH_TIME_SCHEMA,
+        't': _SBATCH_TIME_SCHEMA,
+    },
     'additionalProperties': {
         'oneOf': [
             {
@@ -1531,6 +1636,16 @@ _SBATCH_OPTIONS_SCHEMA = {
                 'type': 'null'
             },
         ]
+    },
+}
+
+# The queues a workspace's jobs can use. Unset means any queue.
+_ALLOWED_QUEUES_SCHEMA = {
+    'type': 'array',
+    'items': {
+        'type': 'string',
+        # One queue name per entry.
+        'pattern': r'^[^,\s]+$',
     },
 }
 
@@ -1553,6 +1668,7 @@ _SLURM_QUOTA_SCHEMA = {
             'type': 'string',
             'minLength': 1,
         },
+        'allowed_queues': _ALLOWED_QUEUES_SCHEMA,
     },
 }
 
@@ -1652,6 +1768,30 @@ _CONTEXT_CONFIG_SCHEMA_MINIMAL = {
             }, {
                 'required': ['namespace']
             }]
+        },
+    },
+}
+
+_KAI_SCHEMA = {
+    'type': 'object',
+    'required': [],
+    'additionalProperties': False,
+    'properties': {
+        'queue': {
+            'type': 'string',
+        },
+        'preemptibility': {
+            'type': 'string',
+            'enum': ['preemptible', 'non-preemptible'],
+        },
+        'topology': {
+            'type': 'string',
+        },
+        'required_topology_level': {
+            'type': 'string',
+        },
+        'preferred_topology_level': {
+            'type': 'string',
         },
     },
 }
@@ -1769,6 +1909,7 @@ _CONTEXT_CONFIG_SCHEMA_KUBERNETES = {
             },
         },
     },
+    'kai': _KAI_SCHEMA,
     # Alias of `kueue.local_queue_name`; `quota.queue` takes precedence
     # when both are set. Permissive so plugins can layer their own
     # sub-fields under `quota` without requiring per-key OSS schema
@@ -1947,6 +2088,9 @@ def get_config_schema():
                     },
                     'task_logs_gc_retention_hours': {
                         'type': 'integer',
+                    },
+                    'stream_task_logs_to_controller_log': {
+                        'type': 'boolean',
                     },
                 },
             },
@@ -2154,6 +2298,10 @@ def get_config_schema():
                 },
                 'resource_group_vm': {
                     'type': 'string',
+                },
+                'subnet_id': {
+                    'type': 'string',
+                    'minLength': 1,
                 },
                 'vpc_name': {
                     'oneOf': [{
@@ -2417,6 +2565,9 @@ def get_config_schema():
                             'image_tag_gpu': {
                                 'type': 'string',
                             },
+                            'oci_config_profile': {
+                                'type': 'string',
+                            },
                             'vcn_ocid': {
                                 'type': 'string',
                             },
@@ -2652,6 +2803,11 @@ def get_config_schema():
             'restrict_config_to_admins': {
                 'type': 'boolean',
             },
+            # When true, admin service accounts may act as other users through
+            # the impersonation header. Defaults to false.
+            'allow_impersonation': {
+                'type': 'boolean',
+            },
             # Per-role permission overrides. Schema is intentionally
             # permissive (additionalProperties: True on
             # `permissions`) because admin/user use `blocklist`
@@ -2691,7 +2847,11 @@ def get_config_schema():
         # each key is a workspace name
         'additionalProperties': {
             'type': 'object',
-            'additionalProperties': False,
+            # On the server, plugins have registered their properties via
+            # register_workspace_property(), so we can be strict. On the
+            # client (and before plugins load) we allow unknown properties
+            # to pass through for server-side validation.
+            'additionalProperties': _allow_additional_properties(),
             'patternProperties': {
                 # Pattern for clouds with no workspace-specific config -
                 # only allow 'disabled' property.
@@ -2812,6 +2972,7 @@ def get_config_schema():
                                 },
                             },
                         },
+                        'kai': _KAI_SCHEMA,
                         'quota': {
                             'type': 'object',
                             'required': [],
@@ -2823,6 +2984,7 @@ def get_config_schema():
                                 'queue': {
                                     'type': 'string',
                                 },
+                                'allowed_queues': _ALLOWED_QUEUES_SCHEMA,
                             },
                         },
                         'context_configs': {
@@ -2855,6 +3017,7 @@ def get_config_schema():
                                             },
                                         },
                                     },
+                                    'kai': _KAI_SCHEMA,
                                     'quota': {
                                         'type': 'object',
                                         'required': [],
@@ -2944,6 +3107,7 @@ def get_config_schema():
                     },
                     'additionalProperties': False,
                 },
+                **_extra_workspace_properties,
             },
         },
     }
@@ -3212,10 +3376,23 @@ def get_config_schema():
             'db': {
                 'type': 'string',
             },
-            'jobs': _get_controller_schema(extra_properties={
-                'status_check': jobs_status_check_schema,
-                **_extra_jobs_properties,
-            },),
+            'jobs': _get_controller_schema(
+                extra_properties={
+                    'status_check': jobs_status_check_schema,
+                    # Most claimed, not yet running jobs one user may hold; see
+                    # sky.jobs.state.get_waiting_job_async.
+                    'max_launching_jobs_per_user': {
+                        'type': 'integer',
+                        'minimum': 1,
+                    },
+                    # Opt-in for the deprecated managed-job `event_callback`
+                    # (off by default); see
+                    # sky.jobs.utils.event_callbacks_allowed.
+                    'allow_event_callback': {
+                        'type': 'boolean',
+                    },
+                    **_extra_jobs_properties,
+                },),
             'serve': _get_controller_schema(),
             'allowed_clouds': allowed_clouds,
             'admin_policy': admin_policy_schema,

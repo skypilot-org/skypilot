@@ -1,4 +1,6 @@
 """The database for managed jobs status."""
+from __future__ import annotations
+
 # TODO(zhwu): maybe use file based status instead of database, so
 # that we can easily switch to a s3-based storage.
 import asyncio
@@ -13,13 +15,6 @@ from typing import (Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple,
                     Union)
 
 import colorama
-import sqlalchemy
-from sqlalchemy import exc as sqlalchemy_exc
-from sqlalchemy import orm
-from sqlalchemy.dialects import postgresql
-from sqlalchemy.dialects import sqlite
-from sqlalchemy.ext import asyncio as sql_async
-from sqlalchemy.ext import declarative
 
 from sky import exceptions
 from sky import resources as resources_lib
@@ -32,18 +27,32 @@ from sky.skylet import constants
 from sky.utils import asyncio_utils
 from sky.utils import common_utils
 from sky.utils import infra_utils
+# Tests monkeypatch state.migration_utils.db_lock; schema upgrades use state_db.
 from sky.utils.db import db_utils
-from sky.utils.db import migration_utils
+from sky.utils.db import migration_utils  # pylint: disable=unused-import
 from sky.utils.db import retries as db_retries
+from sky.utils.db import sqlalchemy_deps
 from sky.utils.plugin_extensions import ExternalClusterFailure
 
 if typing.TYPE_CHECKING:
+    import sqlalchemy
+    from sqlalchemy import orm
     from sqlalchemy.engine import row
+    from sqlalchemy.ext import asyncio as sql_async
 
     from sky.schemas.generated import managed_jobsv1_pb2
 else:
     managed_jobsv1_pb2 = adaptors_common.LazyImport(
         'sky.schemas.generated.managed_jobsv1_pb2')
+    # Non-TYPE_CHECKING path must bind these before use sites below so pylint
+    # does not treat the TYPE_CHECKING imports as the only assignment.
+    sqlalchemy = None  # type: ignore
+    sqlalchemy_exc = None  # type: ignore
+    orm = None  # type: ignore
+    postgresql = None  # type: ignore
+    sqlite = None  # type: ignore
+    sql_async = None  # type: ignore
+    declarative = None  # type: ignore
 
 # Separate callback types for sync and async contexts
 SyncCallbackType = Callable[[str], None]
@@ -59,502 +68,60 @@ DEFAULT_JOB_EVENT_RETENTION_HOURS = 30 * 24.0
 # Run the job event retention daemon every hour
 JOB_EVENT_DAEMON_INTERVAL_SECONDS = 3600
 
-Base = declarative.declarative_base()
-
-# === Database schema ===
-# `spot` table contains all the finest-grained tasks, including all the
-# tasks of a managed job (called spot for legacy reason, as it is generalized
-# from the previous managed spot jobs). All tasks of the same job will have the
-# same `spot_job_id`.
-# The `job_name` column is now deprecated. It now holds the task's name, i.e.,
-# the same content as the `task_name` column.
-# The `job_id` is now not really a job id, but a only a unique
-# identifier/primary key for all the tasks. We will use `spot_job_id`
-# to identify the job.
-# TODO(zhwu): schema migration may be needed.
-
-# The daemon's two "not processed yet" predicates, used by both the index
-# definitions and the migration so an index cannot drift from the query it
-# exists to serve.
-#
-# Both are built from _MEASURABLE rather than spelled out, because the first
-# version of this spelled them out and the second one lost a clause: without
-# the origin columns the never-ran index kept every pre-upgrade row forever --
-# 1078 unmatchable rows against 0 real candidates on the tenant it was measured
-# on, which is the very thing partial indexes were introduced here to stop.
-#
-# Each predicate must stay implied by its query's WHERE or the planner cannot
-# use the index. Every clause here is one the corresponding query already has.
-_MEASURABLE = 'created_at IS NOT NULL AND eligible_at IS NOT NULL'
-
-PENDING_TIMELINE_PREDICATE = f't_time_to_running IS NULL AND {_MEASURABLE}'
-NEVER_RAN_PREDICATE = (f't_controller_queue IS NULL AND start_at IS NULL AND '
-                       f'{_MEASURABLE}')
-
-# A task the scheduler has claimed that has neither started nor finished. Used
-# three ways -- the partial index below, its migration, and the WHERE of the
-# stall scan in sky/jobs/stall.py -- so the query cannot drift from the index
-# that serves it even by editing one of them. The two above are shared by two
-# places each; this one closes the remaining gap.
-#
-# It holds in-flight claimed work only: a row leaves the moment it starts or
-# ends, so the index tracks what is outstanding rather than job history.
-CLAIMED_IN_FLIGHT_PREDICATE = ('submitted_at IS NOT NULL AND '
-                               'start_at IS NULL AND end_at IS NULL')
-
-# Claimed and not finished, whether or not it has started: what a controller
-# process is holding. Deliberately one predicate wider than the one above --
-# a running job still occupies its slot -- so it cannot share that index.
-CLAIMED_LIVE_PREDICATE = 'submitted_at IS NOT NULL AND end_at IS NULL'
-
-spot_table = sqlalchemy.Table(
-    'spot',
-    Base.metadata,
-    sqlalchemy.Column('job_id',
-                      sqlalchemy.Integer,
-                      primary_key=True,
-                      autoincrement=True),
-    sqlalchemy.Column('job_name', sqlalchemy.Text),
-    sqlalchemy.Column('resources', sqlalchemy.Text),
-    sqlalchemy.Column('submitted_at', sqlalchemy.Float),
-    # Indexed because non-terminal-status filtering on this column is on the
-    # hot path for the pool dashboard (per-pool job listing) and skip_finished
-    # queries; without it the filter is a full table scan over all (including
-    # finished) tasks.
-    sqlalchemy.Column('status', sqlalchemy.Text, index=True),
-    sqlalchemy.Column('run_timestamp', sqlalchemy.Text),
-    sqlalchemy.Column('start_at', sqlalchemy.Float, server_default=None),
-    sqlalchemy.Column('end_at', sqlalchemy.Float, server_default=None),
-    sqlalchemy.Column('last_recovered_at',
-                      sqlalchemy.Float,
-                      server_default='-1'),
-    sqlalchemy.Column('recovery_count', sqlalchemy.Integer, server_default='0'),
-    sqlalchemy.Column('job_duration', sqlalchemy.Float, server_default='0'),
-    sqlalchemy.Column('failure_reason', sqlalchemy.Text),
-    sqlalchemy.Column('spot_job_id', sqlalchemy.Integer, index=True),
-    sqlalchemy.Column('task_id', sqlalchemy.Integer, server_default='0'),
-    sqlalchemy.Column('task_name', sqlalchemy.Text),
-    sqlalchemy.Column('specs', sqlalchemy.Text),
-    sqlalchemy.Column('local_log_file', sqlalchemy.Text, server_default=None),
-    sqlalchemy.Column('metadata', sqlalchemy.Text, server_default='{}'),
-    sqlalchemy.Column('links', sqlalchemy.JSON, server_default=None),
-    sqlalchemy.Column('logs_cleaned_at', sqlalchemy.Float, server_default=None),
-    sqlalchemy.Column('full_resources', sqlalchemy.JSON, server_default=None),
-    # Whether this task is a primary task (True) or auxiliary task (False)
-    # within a job group. NULL for non-job-group jobs (single jobs/pipelines).
-    # Auxiliary tasks are terminated when all primary tasks complete.
-    sqlalchemy.Column('is_primary_in_job_group',
-                      sqlalchemy.Boolean,
-                      server_default=None),
-    # For a RECOVERING task, whether the current recovery episode carries
-    # "failure credit": TRUE iff a genuine preemption/failure (recovery
-    # source FAILURE) is involved in this episode; FALSE for purely
-    # system-driven episodes (EMERGENCY / RESTART). Deliberately a separate
-    # fact from the per-occurrence causes in job_events.recovery_source: a
-    # system-driven interruption of a failure recovery neither grants nor
-    # erases the credit. Set when the episode opens, cleared (NULL) on every
-    # exit from recovery, and read by set_recovered_async to decide whether
-    # the completed episode increments recovery_count (NULL — rows written
-    # before this column existed — is treated as credited for back-compat).
-    sqlalchemy.Column('recovering_from_failure',
-                      sqlalchemy.Boolean,
-                      server_default=None),
-    # Optional plugin-provided override for the user-facing status. The core
-    # state machine never reads this column; it always uses `status`. Read
-    # paths (status counts, status filter, returned status) may surface this
-    # value instead of `status` via the optional `status_expr` seam, without
-    # altering the underlying job lifecycle. NULL means "no override".
-    sqlalchemy.Column('status_override', sqlalchemy.Text, server_default=None),
-    # When the job was accepted, as epoch seconds. T0 of the launch timeline.
-    #
-    # A separate column rather than reusing the PENDING job_events row, whose
-    # timestamp is written as a naive local datetime while every other
-    # timestamp here is time.time(). Subtracting the two is wrong by the UTC
-    # offset on any non-UTC deployment and can come out negative -- and a
-    # negative observation lands silently in a histogram's lowest bucket, so
-    # the metric would look healthy while being wrong.
-    sqlalchemy.Column('created_at', sqlalchemy.Float, server_default=None),
-    # When this task could first have started, as epoch seconds. The origin the
-    # startup breakdown is measured from.
-    #
-    # Equal to created_at for a single task and for every task of a job group,
-    # whose tasks all begin waiting together. A pipeline runs its tasks one
-    # after another, so task N is not waiting on anything of ours until task
-    # N-1 finishes -- measuring from submission would fold every upstream
-    # task's runtime into t_controller_queue, which claims to mean "the
-    # scheduler was saturated". Unbounded, and indistinguishable downstream:
-    # the histogram is labelled by workspace only.
-    #
-    # Recording the moment rather than special-casing the formula keeps one
-    # meaning for every task.
-    #
-    # Written on the consolidation path only: of the three set_pending callers,
-    # just the one in jobs/server/core.py passes it -- the skylet service and
-    # the generated remote-controller code do not. So on a remote controller
-    # this is NULL for every task and the correction above does not apply
-    # there. Deliberate rather than overlooked: that path keeps its own
-    # database, the metrics daemon never reads these rows, and the breakdown is
-    # scoped to consolidation. Readers require it NOT NULL, so a row without it
-    # is skipped rather than measured from the wrong origin.
-    sqlalchemy.Column('eligible_at', sqlalchemy.Float, server_default=None),
-    # The launch timeline, denormalized once the job first reaches RUNNING, so
-    # the jobs list renders from one indexed row read instead of a per-job scan
-    # of launch_attempts.
-    #
-    # Only two of these are read today. t_time_to_running and
-    # t_controller_queue are the conditional-UPDATE targets that make recording
-    # exactly-once across processes, one for a task that ran and one for a task
-    # that never did. The other six have no reader: the Prometheus series are
-    # observed from the in-memory breakdown in the same call that computes it,
-    # not from these columns. They are stored for the job-detail view, which
-    # lands separately -- so if that view is dropped, these should go with it
-    # rather than linger as a table that nothing consults.
-    #
-    # Write-once: they describe how long the job took to
-    # start, which a preemption three hours later does not redefine.
-    #
-    # Together they partition the wall clock from created_at to RUNNING:
-    #   controller_queue  accepted -> a controller claimed the job
-    #   retry_overhead    launch attempts that were thrown away, plus backoff
-    #   provision_setup   the final attempt's provision start -> instances asked
-    #   queue_wait        asked for -> admitted by an external scheduler
-    #   node_startup      admitted -> instances up
-    #   runtime_setup     instances up -> the job is RUNNING
-    sqlalchemy.Column('t_controller_queue',
-                      sqlalchemy.Float,
-                      server_default=None),
-    sqlalchemy.Column('t_retry_overhead', sqlalchemy.Float,
-                      server_default=None),
-    # Time that belongs to no phase we can name: a job placed on a warm pool
-    # never provisions, and one launched before these milestones has no
-    # attempt to break down. Kept apart from retry_overhead so such a job does
-    # not read as "99% retried launches", which is the misdiagnosis this
-    # breakdown exists to prevent.
-    sqlalchemy.Column('t_unattributed', sqlalchemy.Float, server_default=None),
-    sqlalchemy.Column('t_provision_setup',
-                      sqlalchemy.Float,
-                      server_default=None),
-    sqlalchemy.Column('t_queue_wait', sqlalchemy.Float, server_default=None),
-    sqlalchemy.Column('t_node_startup', sqlalchemy.Float, server_default=None),
-    sqlalchemy.Column('t_runtime_setup', sqlalchemy.Float, server_default=None),
-    # The headline: accepted -> RUNNING. Measured directly rather than summed,
-    # because histogram quantiles are not additive.
-    sqlalchemy.Column('t_time_to_running',
-                      sqlalchemy.Float,
-                      server_default=None),
-    # The metrics daemon's pending-timeline query, once a minute. Without it
-    # that query full-scans spot and sorts the result to return the handful of
-    # jobs that just started -- and in the steady state, to return nothing.
-    # The predicate selects the rows without a timeline; start_at then serves
-    # the ordering from the index rather than a temp b-tree.
-    #
-    # Partial, and that is the whole point rather than a refinement. A full
-    # index stores one entry per task ever run and keeps it forever: a
-    # pre-upgrade row has no created_at, so it can never satisfy the query,
-    # is never given a timeline, and never leaves the unprocessed group it
-    # sorts to the front of. Every tick then walks the entire history to reach
-    # the few rows with work in them -- 9156 dead entries against 9 live ones
-    # on the dev tenant this was measured on. Restricted to what the query can
-    # return, the index holds the pending work instead, and a row drops out of
-    # it the moment its timeline is recorded.
-    #
-    # Safe to restrict because the marker column is only ever asked IS NULL --
-    # both selects and both conditional updates -- so no query wants the rows
-    # this leaves out. The predicates must keep matching those queries or the
-    # planner will quietly stop using the index, which is what the EXPLAIN
-    # tests are for.
-    sqlalchemy.Index(
-        'ix_spot_pending_timeline',
-        'start_at',
-        postgresql_where=sqlalchemy.text(PENDING_TIMELINE_PREDICATE),
-        sqlite_where=sqlalchemy.text(PENDING_TIMELINE_PREDICATE)),
-    sqlalchemy.Index('ix_spot_never_ran',
-                     'end_at',
-                     postgresql_where=sqlalchemy.text(NEVER_RAN_PREDICATE),
-                     sqlite_where=sqlalchemy.text(NEVER_RAN_PREDICATE)),
-    # submitted_at is the indexed column so the stall scan's `<= cutoff` is a
-    # range scan and its ORDER BY submitted_at needs no sort.
-    sqlalchemy.Index(
-        'ix_spot_unattended',
-        'submitted_at',
-        postgresql_where=sqlalchemy.text(CLAIMED_IN_FLIGHT_PREDICATE),
-        sqlite_where=sqlalchemy.text(CLAIMED_IN_FLIGHT_PREDICATE)),
-    # Occupancy: how many jobs the controllers are holding. Counted on every
-    # refresh, and the predicate is wider than the one above, so without this
-    # the count is a sequential scan of every task ever run.
-    sqlalchemy.Index('ix_spot_claimed_live',
-                     'spot_job_id',
-                     postgresql_where=sqlalchemy.text(CLAIMED_LIVE_PREDICATE),
-                     sqlite_where=sqlalchemy.text(CLAIMED_LIVE_PREDICATE)),
-)
-
-job_info_table = sqlalchemy.Table(
-    'job_info',
-    Base.metadata,
-    sqlalchemy.Column('spot_job_id',
-                      sqlalchemy.Integer,
-                      primary_key=True,
-                      autoincrement=True),
-    sqlalchemy.Column('name', sqlalchemy.Text),
-    # Indexed: every scheduling attempt filters on schedule_state (e.g.
-    # get_waiting_job_async, get_num_launching_jobs, get_num_alive_jobs),
-    # and active-state rows are a tiny fraction of the table.
-    sqlalchemy.Column('schedule_state', sqlalchemy.Text, index=True),
-    sqlalchemy.Column('controller_pid', sqlalchemy.Integer,
-                      server_default=None),
-    sqlalchemy.Column('controller_pid_started_at',
-                      sqlalchemy.Float,
-                      server_default=None),
-    sqlalchemy.Column('dag_yaml_path', sqlalchemy.Text),
-    sqlalchemy.Column('env_file_path', sqlalchemy.Text),
-    sqlalchemy.Column('dag_yaml_content', sqlalchemy.Text, server_default=None),
-    sqlalchemy.Column('env_file_content', sqlalchemy.Text, server_default=None),
-    sqlalchemy.Column('config_file_content',
-                      sqlalchemy.Text,
-                      server_default=None),
-    sqlalchemy.Column('user_hash', sqlalchemy.Text),
-    sqlalchemy.Column('workspace', sqlalchemy.Text, server_default=None),
-    sqlalchemy.Column('priority',
-                      sqlalchemy.Integer,
-                      server_default=str(constants.DEFAULT_PRIORITY)),
-    sqlalchemy.Column('priority_class', sqlalchemy.Text, server_default=None),
-    sqlalchemy.Column('entrypoint', sqlalchemy.Text, server_default=None),
-    sqlalchemy.Column('original_user_yaml_path',
-                      sqlalchemy.Text,
-                      server_default=None),
-    sqlalchemy.Column('original_user_yaml_content',
-                      sqlalchemy.Text,
-                      server_default=None),
-    # Indexed: every per-pool dashboard query and pool_status request filters
-    # by this column. Without an index a job_info table with tens of thousands
-    # of (mostly finished) rows turns each pool lookup into a full scan.
-    sqlalchemy.Column('pool', sqlalchemy.Text, server_default=None, index=True),
-    # Indexed: pool_status fetches per-replica used_by lists by filtering on
-    # current_cluster_name; the index keeps that fast when many jobs share
-    # the same pool.
-    sqlalchemy.Column('current_cluster_name',
-                      sqlalchemy.Text,
-                      server_default=None,
-                      index=True),
-    sqlalchemy.Column('job_id_on_pool_cluster',
-                      sqlalchemy.Integer,
-                      server_default=None),
-    sqlalchemy.Column('pool_hash', sqlalchemy.Text, server_default=None),
-    sqlalchemy.Column('controller_logs_cleaned_at',
-                      sqlalchemy.Float,
-                      server_default=None),
-    # DAG execution mode: 'parallel' (job group) or 'serial' (pipeline/single)
-    sqlalchemy.Column('execution',
-                      sqlalchemy.Text,
-                      server_default=DagExecution.SERIAL.value),
-    # Infrastructure columns for efficient filtering/sorting
-    sqlalchemy.Column('cloud', sqlalchemy.Text, server_default=None),
-    sqlalchemy.Column('region', sqlalchemy.Text, server_default=None),
-    sqlalchemy.Column('zone', sqlalchemy.Text, server_default=None),
-    # Whether this job is a batch coordinator (ds.map()).  Batch jobs are
-    # serialized one-at-a-time per pool by the scheduler.
-    sqlalchemy.Column('is_batch',
-                      sqlalchemy.Boolean,
-                      server_default=sqlalchemy.sql.expression.false()),
-    # Node names for dashboard display (comma-separated)
-    sqlalchemy.Column('node_names', sqlalchemy.Text, server_default=None),
-    # In consolidation mode, managed jobs shares the filemount blob managed
-    # by API server. This id is a reference to the blob.
-    sqlalchemy.Column('file_mounts_blob_id',
-                      sqlalchemy.Text,
-                      server_default=None),
-    # Emergency recovery attempts used in the current episode (bounded retry
-    # budget for unexpected controller errors). NULL means 0.
-    sqlalchemy.Column('emergency_recovery_count',
-                      sqlalchemy.Integer,
-                      server_default=None),
-    # Timestamp of the most recent emergency recovery attempt; used for
-    # retry backoff and budget decay.
-    sqlalchemy.Column('last_emergency_recovery_at',
-                      sqlalchemy.Float,
-                      server_default=None),
-    # Where a job launched from inside another managed job came from (e.g.
-    # an eval job launched by a job group's watcher task). All NULL for
-    # top-level jobs. Written once on the child's row; parent rows are never
-    # mutated.
-    #   root_job_id: the top-level job of the tree. Load-bearing: the group
-    #     the job is shown under and the lifecycle it shares (cancelled with
-    #     the root, swept when the root's primary tasks finish).
-    #   parent_job_id: the job that launched this one (== root for a direct
-    #     member).
-    #   parent_task_id: the task within the parent that launched this one.
-    #     Display only.
-    sqlalchemy.Column('root_job_id',
-                      sqlalchemy.Integer,
-                      server_default=None,
-                      index=True),
-    sqlalchemy.Column('parent_job_id',
-                      sqlalchemy.Integer,
-                      server_default=None,
-                      index=True),
-    sqlalchemy.Column('parent_task_id', sqlalchemy.Integer,
-                      server_default=None),
-    #   dynamic_task_index: a dynamic task's ordinal within its root's tree
-    # (the root's declared tasks are 0..n-1, dynamic tasks number on from n in
-    #     attach order); `<root>-<index>` names it on the CLI. NULL for
-    #     top-level jobs.
-    #   dynamic_task_count: on the root's row, how many dynamic tasks have
-    #     attached; incremented atomically to hand out the next index.
-    sqlalchemy.Column('dynamic_task_index',
-                      sqlalchemy.Integer,
-                      server_default=None),
-    sqlalchemy.Column('dynamic_task_count',
-                      sqlalchemy.Integer,
-                      server_default=None),
-    sqlalchemy.Index('ux_job_info_root_dynamic_task_index',
-                     'root_job_id',
-                     'dynamic_task_index',
-                     unique=True),
-)
-
-# Separate table for API access token IDs associated with managed jobs.
-# Maps job_id -> token_id for cleanup when the job completes.
-api_access_token_table = sqlalchemy.Table(
-    'api_access_tokens',
-    Base.metadata,
-    sqlalchemy.Column('job_id', sqlalchemy.Integer, primary_key=True),
-    sqlalchemy.Column('token_id', sqlalchemy.Text, nullable=False),
-)
-
-# TODO(cooperc): drop the table in a migration
-ha_recovery_script_table = sqlalchemy.Table(
-    'ha_recovery_script',
-    Base.metadata,
-    sqlalchemy.Column('job_id', sqlalchemy.Integer, primary_key=True),
-    sqlalchemy.Column('script', sqlalchemy.Text),
-)
-
-job_events_table = sqlalchemy.Table(
-    'job_events',
-    Base.metadata,
-    sqlalchemy.Column('id',
-                      sqlalchemy.Integer,
-                      primary_key=True,
-                      autoincrement=True),
-    # See comment above for explanation of the legacy spot_job_id and
-    # task_id columns.
-    sqlalchemy.Column('spot_job_id', sqlalchemy.Integer, index=True),
-    sqlalchemy.Column('task_id', sqlalchemy.Integer, index=True),
-    sqlalchemy.Column('new_status', sqlalchemy.Text),
-    sqlalchemy.Column('code', sqlalchemy.Text),
-    sqlalchemy.Column('reason', sqlalchemy.Text),
-    sqlalchemy.Column('timestamp',
-                      sqlalchemy.DateTime(timezone=True),
-                      index=True),
-    # A RecoverySource value (FAILURE / EMERGENCY / RESTART) recording why
-    # the job is recovering, so consumers can count only failure-driven
-    # recoveries. Set on new_status='RECOVERING' events, and on the
-    # RUNNING / WINDING_DOWN event an emergency recovery writes when it
-    # keeps the task on its cluster instead of relaunching it
-    # (record_emergency_kept_running_async). NULL on all other events and
-    # on RECOVERING events written before this column existed (treated as
-    # FAILURE for back-compat).
-    sqlalchemy.Column('recovery_source', sqlalchemy.Text, server_default=None),
-)
-
-batch_state_table = sqlalchemy.Table(
-    'batch_state',
-    Base.metadata,
-    sqlalchemy.Column('job_id', sqlalchemy.Integer, nullable=False),
-    sqlalchemy.Column('batch_idx', sqlalchemy.Integer, nullable=False),
-    sqlalchemy.Column('start_idx', sqlalchemy.Integer, nullable=False),
-    sqlalchemy.Column('end_idx', sqlalchemy.Integer, nullable=False),
-    sqlalchemy.Column('status',
-                      sqlalchemy.Text,
-                      nullable=False,
-                      server_default='PENDING'),
-    sqlalchemy.Column('worker_cluster', sqlalchemy.Text),
-    sqlalchemy.Column('retry_count',
-                      sqlalchemy.Integer,
-                      nullable=False,
-                      server_default='0'),
-    sqlalchemy.Column('updated_at', sqlalchemy.Float),
-    sqlalchemy.PrimaryKeyConstraint('job_id', 'batch_idx'),
-)
-
-# Jobs a managed job waits for: it is claimed by a controller only once all of
-# them are DONE, and runs only if all of them succeeded.
-job_dependencies_table = sqlalchemy.Table(
-    'job_dependencies',
-    Base.metadata,
-    sqlalchemy.Column('spot_job_id', sqlalchemy.Integer, nullable=False),
-    sqlalchemy.Column('depends_on_job_id', sqlalchemy.Integer, nullable=False),
-    sqlalchemy.PrimaryKeyConstraint('spot_job_id', 'depends_on_job_id'),
-)
+# Separate from TYPE_CHECKING so mypy keeps the sqlalchemy module imports for
+# annotations; runtime overwrites the placeholders from the else branch above.
+if sqlalchemy_deps.sqlalchemy_available():
+    # Schema in sky.jobs.state_db (column 0); avoid indenting table defs.
+    # Explicit binds (not globals().update) so mypy/pylint see the names.
+    # Keep in sync with state_db.__all__ (unit-tested).
+    # pylint: disable=protected-access
+    from sky.jobs import state_db as _jobs_db
+    sqlalchemy = _jobs_db.sqlalchemy
+    sqlalchemy_exc = _jobs_db.sqlalchemy_exc
+    orm = _jobs_db.orm
+    postgresql = _jobs_db.postgresql
+    sqlite = _jobs_db.sqlite
+    sql_async = _jobs_db.sql_async
+    declarative = _jobs_db.declarative
+    Base = _jobs_db.Base
+    _MEASURABLE = _jobs_db._MEASURABLE
+    PENDING_TIMELINE_PREDICATE = _jobs_db.PENDING_TIMELINE_PREDICATE
+    NEVER_RAN_PREDICATE = _jobs_db.NEVER_RAN_PREDICATE
+    CLAIMED_IN_FLIGHT_PREDICATE = _jobs_db.CLAIMED_IN_FLIGHT_PREDICATE
+    CLAIMED_LIVE_PREDICATE = _jobs_db.CLAIMED_LIVE_PREDICATE
+    spot_table = _jobs_db.spot_table
+    job_info_table = _jobs_db.job_info_table
+    job_info_tree_root = _jobs_db.job_info_tree_root
+    api_access_token_table = _jobs_db.api_access_token_table
+    ha_recovery_script_table = _jobs_db.ha_recovery_script_table
+    job_events_table = _jobs_db.job_events_table
+    batch_state_table = _jobs_db.batch_state_table
+    job_dependencies_table = _jobs_db.job_dependencies_table
+    _unfinished_dependency_exists = _jobs_db._unfinished_dependency_exists
+    _users_at_launch_limit = _jobs_db._users_at_launch_limit
+    _has_live_task = _jobs_db._has_live_task
+    _not_held_by_launch_limit = _jobs_db._not_held_by_launch_limit
+    get_held_job_ids = _jobs_db.get_held_job_ids
+    users_at_launch_limit_sql = _jobs_db.users_at_launch_limit_sql
+    _batch_progress_subquery = _jobs_db._batch_progress_subquery
+    create_table = _jobs_db.create_table
+    _db_manager = _jobs_db._db_manager
+else:
+    # Client-only install: enums/helpers below still import. DB APIs
+    # fail with a clear install hint when first used.
+    Base = None  # type: ignore  # pylint: disable=invalid-name
+    _db_manager = sqlalchemy_deps.UnavailableDatabaseManager()  # type: ignore
 
 
-def _unfinished_dependency_exists() -> sqlalchemy.sql.elements.ColumnElement:
-    """True for a job_info row with a dependency that is not DONE yet.
-
-    Correlates to ``job_info_table`` in the enclosing query. A NULL
-    schedule_state (a job from before schedule states existed) does not count
-    as unfinished, and neither does a dependency whose row is gone; the
-    controller then finds it did not succeed.
-    """
-    dependency_info = job_info_table.alias('dependency_info')
-    return sqlalchemy.exists().where(
-        sqlalchemy.and_(
-            job_dependencies_table.c.spot_job_id ==
-            job_info_table.c.spot_job_id,
-            dependency_info.c.spot_job_id ==
-            job_dependencies_table.c.depends_on_job_id,
-            dependency_info.c.schedule_state !=
-            ManagedJobScheduleState.DONE.value,
-        ))
-
-
-# Subquery that aggregates batch_state into per-job progress counts.
-# Used by jobs-queue queries to supply batch_total_batches and
-# batch_completed_batches without denormalized columns on job_info.
-_batch_progress_subquery = sqlalchemy.select(
-    batch_state_table.c.job_id,
-    sqlalchemy.func.count().label(  # pylint: disable=not-callable
-        'batch_total_batches'),
-    sqlalchemy.func.count(  # pylint: disable=not-callable
-        sqlalchemy.case((batch_state_table.c.status
-                         == 'COMPLETED', 1),)).label('batch_completed_batches'),
-).group_by(batch_state_table.c.job_id).subquery('batch_progress')
-
-
-def create_table(engine: sqlalchemy.engine.Engine):
-    # Enable WAL mode to avoid locking issues.
-    # See: issue #3863, #1441 and PR #1509
-    # https://github.com/microsoft/WSL/issues/2395
-    # TODO(romilb): We do not enable WAL for WSL because of known issue in WSL.
-    #  This may cause the database locked problem from WSL issue #1441.
-    if (engine.dialect.name == db_utils.SQLAlchemyDialect.SQLITE.value and
-            not common_utils.is_wsl()):
-        try:
-            with orm.Session(engine) as session:
-                session.execute(sqlalchemy.text('PRAGMA journal_mode=WAL'))
-                session.execute(sqlalchemy.text('PRAGMA synchronous=1'))
-                session.commit()
-        except sqlalchemy_exc.OperationalError as e:
-            if 'database is locked' not in str(e):
-                raise
-            # If the database is locked, it is OK to continue, as the WAL mode
-            # is not critical and is likely to be enabled by other processes.
-
-    migration_utils.safe_alembic_upgrade(engine,
-                                         migration_utils.SPOT_JOBS_DB_NAME,
-                                         migration_utils.SPOT_JOBS_VERSION)
-
-
-_db_manager = db_utils.DatabaseManager('spot_jobs', create_table)
-
-
-def get_engine() -> sqlalchemy.engine.Engine:
+def get_engine():
     """The managed-jobs database engine.
 
     For readers in this package that run their own SQL -- sky/jobs/stall.py
     asks a question no accessor here answers -- so that they do not reach into
     this module's manager and couple themselves to its internals.
     """
+    sqlalchemy_deps.require_sqlalchemy()
+    assert _db_manager is not None
     return _db_manager.get_engine()
 
 
@@ -699,6 +266,7 @@ def _get_jobs_dict(r: 'row.RowMapping') -> Dict[str, Any]:
         '_task_name': m.get('job_name'),  # deprecated, from spot table
         'resources': m.get('resources'),
         'submitted_at': m.get('submitted_at'),
+        'created_at': m.get('created_at'),
         'status': m.get('status'),
         'run_timestamp': m.get('run_timestamp'),
         'start_at': m.get('start_at'),
@@ -1231,7 +799,8 @@ def set_job_info_without_job_id(
         parent_job_id: Optional[int] = None,
         parent_task_id: Optional[int] = None,
         root_job_id: Optional[int] = None,
-        dynamic_task_index: Optional[int] = None) -> int:
+        dynamic_task_index: Optional[int] = None,
+        submission_request_id: Optional[str] = None) -> int:
     engine = _db_manager.get_engine()
     with orm.Session(engine) as session:
         if engine.dialect.name == db_utils.SQLAlchemyDialect.SQLITE.value:
@@ -1263,6 +832,7 @@ def set_job_info_without_job_id(
             parent_job_id=parent_job_id,
             parent_task_id=parent_task_id,
             dynamic_task_index=dynamic_task_index,
+            submission_request_id=submission_request_id,
         )
 
         if engine.dialect.name == db_utils.SQLAlchemyDialect.SQLITE.value:
@@ -1364,12 +934,13 @@ async def set_backoff_pending_async(job_id: int,
 
 
 async def set_restarting_async(job_id: int, task_id: int, recovering: bool):
-    """Set the task back to STARTING or RECOVERING from PENDING.
+    """Set the task back to STARTING or RECOVERING.
 
     This should not be used for the initial transition from PENDING to STARTING.
-    In that case, use set_starting instead. This function should only be used
-    after using set_backoff_pending to transition back to PENDING during
-    launch retry backoff.
+    In that case, use set_starting instead. This function is used after
+    set_backoff_pending moved the task to PENDING during launch retry backoff,
+    and to launch again a resumed pool task that never got a worker (STARTING
+    or RECOVERING).
     """
     target_status = ManagedJobStatus.STARTING
     if recovering:
@@ -1593,20 +1164,24 @@ def set_local_log_file(job_id: int, task_id: Optional[int],
 
 
 # ======== utility functions ========
-def get_nonterminal_job_ids_by_name(name: Optional[str],
-                                    user_hash: Optional[str] = None,
-                                    all_users: bool = False) -> List[int]:
+def get_nonterminal_job_ids_by_name(
+        name: Optional[str],
+        user_hash: Optional[str] = None,
+        all_users: bool = False,
+        workspaces: Optional[Set[str]] = None) -> List[int]:
     """Get non-terminal job ids by name.
 
     If name is None:
     1. if all_users is False, get for the given user_hash
     2. otherwise, get for all users
+
+    If workspaces is not None, only jobs in those workspaces.
     """
     engine = _db_manager.get_engine()
     with orm.Session(engine) as session:
         # Build the query using SQLAlchemy core
         query = sqlalchemy.select(
-            spot_table.c.spot_job_id.distinct()).select_from(
+            spot_table.c.spot_job_id).distinct().select_from(
                 spot_table.outerjoin(
                     job_info_table,
                     spot_table.c.spot_job_id == job_info_table.c.spot_job_id,
@@ -1636,6 +1211,9 @@ def get_nonterminal_job_ids_by_name(name: Optional[str],
                     sqlalchemy.and_(job_info_table.c.name.is_(None),
                                     spot_table.c.task_name == name),
                 ))
+        if workspaces is not None:
+            where_conditions.append(
+                job_info_table.c.workspace.in_(list(workspaces)))
         query = query.where(sqlalchemy.and_(*where_conditions)).order_by(
             spot_table.c.spot_job_id.desc())
         rows = session.execute(query).fetchall()
@@ -1661,7 +1239,7 @@ def get_jobs_to_check_status(job_id: Optional[int] = None) -> List[int]:
         ]
 
         query = sqlalchemy.select(
-            spot_table.c.spot_job_id.distinct()).select_from(
+            spot_table.c.spot_job_id).distinct().select_from(
                 spot_table.outerjoin(
                     job_info_table,
                     spot_table.c.spot_job_id == job_info_table.c.spot_job_id))
@@ -1950,7 +1528,8 @@ def get_managed_job_tasks(job_id: int) -> List[Dict[str, Any]]:
         rows = session.execute(query).fetchall()
     jobs = []
     for row in rows:
-        job_dict = _get_jobs_dict(row._mapping)  # pylint: disable=protected-access
+        # pylint: disable=protected-access
+        job_dict = _get_jobs_dict(row._mapping)
         job_dict['status'] = ManagedJobStatus(job_dict['status'])
         job_dict['schedule_state'] = ManagedJobScheduleState(
             job_dict['schedule_state'])
@@ -2011,9 +1590,10 @@ def get_managed_jobs_total() -> int:
     """Get the total number of managed jobs."""
     engine = _db_manager.get_engine()
     with orm.Session(engine) as session:
+        # pylint: disable=not-callable
         result = session.execute(
-            sqlalchemy.select(sqlalchemy.func.count()  # pylint: disable=not-callable
-                             ).select_from(spot_table)).fetchone()
+            sqlalchemy.select(
+                sqlalchemy.func.count()).select_from(spot_table)).fetchone()
         return result[0] if result else 0
 
 
@@ -2036,7 +1616,7 @@ def get_active_file_mounts_blob_ids() -> Set[str]:
                     spot_table.c.status.in_(terminal_status_values)),
             )).distinct())
     query = sqlalchemy.select(
-        job_info_table.c.file_mounts_blob_id.distinct()).where(
+        job_info_table.c.file_mounts_blob_id).distinct().where(
             sqlalchemy.and_(
                 job_info_table.c.file_mounts_blob_id.is_not(None),
                 job_info_table.c.spot_job_id.in_(non_terminal_job_ids_subquery),
@@ -2047,13 +1627,18 @@ def get_active_file_mounts_blob_ids() -> Set[str]:
 
 
 def get_managed_jobs_highest_priority(
-        conn: Optional[sqlalchemy.engine.Connection] = None) -> int:
+        conn: Optional[sqlalchemy.engine.Connection] = None,
+        max_launching_jobs_per_user: Optional[int] = None) -> int:
     """Get the highest priority of the managed jobs.
 
     `conn` runs the query on a connection the caller already owns, which is how
     a caller with a statement budget keeps this inside it -- see
     sky/jobs/stall.py, where an unbounded query on the metrics thread is the
     thing the budget exists to prevent.
+
+    A job that the per-user launch limit holds back (see
+    get_waiting_job_async) does not contend for a controller, so it blocks
+    nobody.
     """
     query = sqlalchemy.select(
         sqlalchemy.func.max(job_info_table.c.priority)
@@ -2069,6 +1654,7 @@ def get_managed_jobs_highest_priority(
             # A job waiting on its dependencies does not contend for a
             # controller, so it blocks nobody.
             ~_unfinished_dependency_exists(),
+            _not_held_by_launch_limit(max_launching_jobs_per_user),
         ))
     with orm.Session(
             conn if conn is not None else _db_manager.get_engine()) as session:
@@ -2117,8 +1703,10 @@ def _tree_root_expr() -> 'sqlalchemy.ColumnElement':
 
     A job launched from inside another managed job (a dynamic job group
     member) has its own spot_job_id but belongs, for listing purposes, to
-    the tree of its root. The queue pages and counts by this expression so
-    a group and everything launched under it stay on one page.
+    the tree of its root. The queue counts and orders by this expression so
+    a group and everything launched under it stay together. It falls back to
+    spot's id so a spot row without a job_info row is its own root; selecting
+    a page uses ``job_info_tree_root``, which the tree-root indexes cover.
     """
     return sqlalchemy.func.coalesce(job_info_table.c.root_job_id,
                                     spot_table.c.spot_job_id)
@@ -2193,6 +1781,21 @@ _QUEUE_UNSELECTED_JOB_INFO_COLUMNS = frozenset(
     {'dag_yaml_content', 'env_file_content', 'config_file_content'})
 
 
+def _submission_time() -> 'sqlalchemy.ColumnElement':
+    """When the user submitted the job: what the queue sorts and filters by.
+
+    This is created_at, which set_pending writes for every task at
+    submission, so all rows of a job sort and filter together. submitted_at
+    is when the task began launching and is NULL while the job waits for a
+    controller (set_pending_cancelled and CLAIMED_IN_FLIGHT_PREDICATE rely on
+    that), so it is only the fallback for rows that predate created_at.
+    get_managed_job_queue shows this value as submitted_at for task 0 and
+    for job group tasks.
+    """
+    return sqlalchemy.func.coalesce(spot_table.c.created_at,
+                                    spot_table.c.submitted_at)
+
+
 def build_managed_jobs_with_filters_no_status_query(
     fields: Optional[List[str]] = None,
     job_ids: Optional[List[int]] = None,
@@ -2211,8 +1814,13 @@ def build_managed_jobs_with_filters_no_status_query(
     status_count: bool = False,
     infra_options: bool = False,
     status_expr: Optional['sqlalchemy.ColumnElement'] = None,
+    page_roots: bool = False,
 ) -> sqlalchemy.Select:
     """Build a query to get managed jobs from the database with filters.
+
+    page_roots selects each matching row's tree root (``job_info_tree_root``)
+    from job_info joined to spot, so a page can walk the tree-root indexes.
+    A spot row without a job_info row predates job_info and is not listed.
 
     status_expr is an optional SQLAlchemy expression used in place of the raw
     ``spot.status`` column whenever a user-facing status is needed (the
@@ -2223,16 +1831,14 @@ def build_managed_jobs_with_filters_no_status_query(
     job_ids keeps only those jobs' own rows. tree_root_ids keeps only the
     rows of the trees rooted at those ids (the roots' tasks and every job
     launched under them). The ids must be tree roots; see
-    ``get_tree_root_ids``. Pagination passes the roots on the current page,
-    and the tree lookup (``include_tree``) passes the requested jobs' roots.
+    ``get_tree_root_ids``. The tree lookup (``include_tree``) passes the
+    requested jobs' roots.
     See the module comment above ``_tree_root_expr`` for the whole picture.
 
-    submitted_after / submitted_before are epoch seconds (matching the
-    ``submitted_at`` column) and restrict the result to jobs submitted within
-    the inclusive window. A still-active job that hasn't been submitted yet
-    (NULL ``submitted_at``) is treated as submitted now, so it is kept or
-    dropped by the window like a job submitted at the current moment; a
-    terminal job that never got a ``submitted_at`` is excluded from the window.
+    submitted_after / submitted_before are epoch seconds and restrict the
+    result to jobs whose submission time (``_submission_time``) falls within
+    the inclusive window. A row with no submission time at all predates
+    ``created_at`` and never began launching, and is excluded from any window.
     """
     # Join spot and job_info tables to get the job name for each task.
     # We use LEFT OUTER JOIN mainly for backward compatibility, as for an
@@ -2250,15 +1856,19 @@ def build_managed_jobs_with_filters_no_status_query(
             sqlalchemy.func.count(  # pylint: disable=not-callable
                 sqlalchemy.distinct(_tree_root_expr())).label('count'))
     elif count_only:
-        query = sqlalchemy.select(sqlalchemy.func.count().label('count'))  # pylint: disable=not-callable
+        # pylint: disable=not-callable
+        query = sqlalchemy.select(sqlalchemy.func.count().label('count'))
     elif status_count:
         status_col = (status_expr
                       if status_expr is not None else spot_table.c.status)
+        # pylint: disable=not-callable
         query = sqlalchemy.select(status_col.label('status'),
-                                  sqlalchemy.func.count().label('count'))  # pylint: disable=not-callable
+                                  sqlalchemy.func.count().label('count'))
     elif infra_options:
         query = sqlalchemy.select(job_info_table.c.cloud,
                                   job_info_table.c.region).distinct()
+    elif page_roots:
+        query = sqlalchemy.select(job_info_tree_root().label('tree_root'))
     else:
         query = sqlalchemy.select(
             spot_table,
@@ -2267,10 +1877,17 @@ def build_managed_jobs_with_filters_no_status_query(
             _batch_progress_subquery.c.batch_total_batches,
             _batch_progress_subquery.c.batch_completed_batches,
         )
-    query = query.select_from(
-        spot_table.outerjoin(
-            job_info_table,
-            spot_table.c.spot_job_id == job_info_table.c.spot_job_id).outerjoin(
+    if page_roots:
+        query = query.select_from(
+            job_info_table.join(
+                spot_table,
+                spot_table.c.spot_job_id == job_info_table.c.spot_job_id))
+    else:
+        query = query.select_from(
+            spot_table.outerjoin(
+                job_info_table,
+                spot_table.c.spot_job_id == job_info_table.c.spot_job_id).
+            outerjoin(
                 _batch_progress_subquery,
                 spot_table.c.spot_job_id == _batch_progress_subquery.c.job_id))
     if skip_finished:
@@ -2290,7 +1907,8 @@ def build_managed_jobs_with_filters_no_status_query(
                 )).distinct())
         query = query.where(
             spot_table.c.spot_job_id.in_(non_terminal_job_ids_subquery))
-    if not count_only and not status_count and not infra_options and fields:
+    if (not count_only and not status_count and not infra_options and
+            not page_roots and fields):
         # Resolve requested field names to explicit ColumnElements from
         # the joined tables.
         selected_columns = [_map_response_field_to_db_column(f) for f in fields]
@@ -2337,26 +1955,10 @@ def build_managed_jobs_with_filters_no_status_query(
                     infra.zone.lower(), autoescape=True))
     if user_hashes is not None:
         query = query.where(job_info_table.c.user_hash.in_(user_hashes))
-    if submitted_after is not None or submitted_before is not None:
-        # submitted_at is NULL until a job leaves PENDING (it is set at
-        # STARTING). For a still-active job that just means "not submitted
-        # yet", so treat it as submitted "now". A terminal job with no
-        # submitted_at never started (cancelled/failed before STARTING) and
-        # has no submission time, so leave it NULL to exclude it from the
-        # window rather than letting it masquerade as "now".
-        terminal_values = [
-            s.value for s in ManagedJobStatus.terminal_statuses()
-        ]
-        effective_submitted_at = sqlalchemy.case(
-            (spot_table.c.submitted_at.is_not(None), spot_table.c.submitted_at),
-            (sqlalchemy.or_(
-                spot_table.c.status.is_(None),
-                ~spot_table.c.status.in_(terminal_values)), time.time()),
-        )
-        if submitted_after is not None:
-            query = query.where(effective_submitted_at >= submitted_after)
-        if submitted_before is not None:
-            query = query.where(effective_submitted_at <= submitted_before)
+    if submitted_after is not None:
+        query = query.where(_submission_time() >= submitted_after)
+    if submitted_before is not None:
+        query = query.where(_submission_time() <= submitted_before)
     return query
 
 
@@ -2377,12 +1979,14 @@ def build_managed_jobs_with_filters_query(
     count_only: bool = False,
     count_unique_jobs: bool = False,
     status_expr: Optional['sqlalchemy.ColumnElement'] = None,
+    page_roots: bool = False,
 ) -> sqlalchemy.Select:
     """Build a query to get managed jobs from the database with filters.
 
     See build_managed_jobs_with_filters_no_status_query for the meaning of
-    status_expr; here it is also used to match the ``statuses`` filter against
-    the refined status instead of the raw ``spot.status`` column.
+    page_roots and status_expr; status_expr is also used here to match the
+    ``statuses`` filter against the refined status instead of the raw
+    ``spot.status`` column.
     """
     query = build_managed_jobs_with_filters_no_status_query(
         fields=fields,
@@ -2400,6 +2004,7 @@ def build_managed_jobs_with_filters_query(
         count_only=count_only,
         count_unique_jobs=count_unique_jobs,
         status_expr=status_expr,
+        page_roots=page_roots,
     )
     if statuses is not None:
         status_col = (status_expr
@@ -2679,7 +2284,7 @@ def _sort_field_map(
         'id': spot_table.c.spot_job_id,
         'job_name': spot_table.c.job_name,
         'name': spot_table.c.job_name,
-        'submitted_at': spot_table.c.submitted_at,
+        'submitted_at': _submission_time(),
         # Sort by the refined status (status_expr) when provided, so the order
         # matches the displayed/grouped status instead of the raw column.
         'status':
@@ -2738,7 +2343,8 @@ def _load_job_rows(engine: sqlalchemy.engine.Engine,
         rows = session.execute(query).fetchall()
     jobs: List[Dict[str, Any]] = []
     for row in rows:
-        job_dict = _get_jobs_dict(row._mapping)  # pylint: disable=protected-access
+        # pylint: disable=protected-access
+        job_dict = _get_jobs_dict(row._mapping)
         if job_dict.get('status') is not None:
             job_dict['status'] = ManagedJobStatus(job_dict['status'])
         if job_dict.get('schedule_state') is not None:
@@ -2790,7 +2396,9 @@ def get_managed_jobs_with_filters(
     sort_order: Optional[str] = None,
     status_expr: Optional['sqlalchemy.ColumnElement'] = None,
     tree_root_ids: Optional[List[int]] = None,
-) -> Tuple[List[Dict[str, Any]], int]:
+    after_job_id: Optional[int] = None,
+    count_total: bool = True,
+) -> Tuple[List[Dict[str, Any]], Optional[int]]:
     """Get managed jobs from the database with filters.
 
     status_expr, when provided, is used to match the ``statuses`` filter
@@ -2819,36 +2427,44 @@ def get_managed_jobs_with_filters(
             'recovery_count', 'recoveries', 'resources', 'user_hash', 'user',
             'cloud', 'infra'.
         sort_order: Sort direction, 'asc' or 'desc'. Defaults to 'desc'.
+        after_job_id: With pagination, only the trees whose root comes after
+            this job id in job id order. The total ignores it. The caller
+            sorts by job id (see ``utils.check_queue_cursor``).
+        count_total: Whether to count the matching top-level jobs. The count
+            reads every matching row.
 
     Returns:
         A tuple containing
          - the list of managed jobs (all tasks for the paginated jobs)
-         - the total number of unique jobs (not tasks)
+         - the total number of unique jobs (not tasks), or None without
+           count_total
     """
     sort_field_map = _sort_field_map(status_expr)
 
     engine = _db_manager.get_engine()
 
-    # Count unique top-level jobs (tree roots), not tasks
-    count_query = build_managed_jobs_with_filters_query(
-        fields=None,
-        job_ids=job_ids,
-        tree_root_ids=tree_root_ids,
-        accessible_workspaces=accessible_workspaces,
-        workspace_match=workspace_match,
-        name_match=name_match,
-        pool_match=pool_match,
-        infra_match=infra_match,
-        user_hashes=user_hashes,
-        statuses=statuses,
-        skip_finished=skip_finished,
-        submitted_after=submitted_after,
-        submitted_before=submitted_before,
-        count_unique_jobs=True,
-        status_expr=status_expr,
-    )
-    with orm.Session(engine) as session:
-        total = session.execute(count_query).fetchone()[0]
+    total: Optional[int] = None
+    if count_total:
+        # Count unique top-level jobs (tree roots), not tasks
+        count_query = build_managed_jobs_with_filters_query(
+            fields=None,
+            job_ids=job_ids,
+            tree_root_ids=tree_root_ids,
+            accessible_workspaces=accessible_workspaces,
+            workspace_match=workspace_match,
+            name_match=name_match,
+            pool_match=pool_match,
+            infra_match=infra_match,
+            user_hashes=user_hashes,
+            statuses=statuses,
+            skip_finished=skip_finished,
+            submitted_after=submitted_after,
+            submitted_before=submitted_before,
+            count_unique_jobs=True,
+            status_expr=status_expr,
+        )
+        with orm.Session(engine) as session:
+            total = session.execute(count_query).fetchone()[0]
 
     # Pagination pages by tree so a group and its dynamic tasks share a page.
     # Two queries: the roots of the trees with a matching row, sorted and
@@ -2858,9 +2474,10 @@ def get_managed_jobs_with_filters(
         # Use GROUP BY instead of DISTINCT to allow ORDER BY on different
         # columns (PostgreSQL requires ORDER BY columns to be in SELECT list
         # when using DISTINCT).
-        # The builder gives task rows. Keep only each row's tree root, group
-        # so each tree is one unit, sort, slice: the page is a slice of trees.
-        tree_root = _tree_root_expr()
+        # Each matching row's tree root, grouped so each tree is one unit,
+        # sorted and sliced: the page is a slice of trees. In the default id
+        # order the slice and the cursor walk a tree-root index.
+        tree_root = job_info_tree_root()
         job_ids_subquery = build_managed_jobs_with_filters_query(
             fields=None,
             job_ids=job_ids,
@@ -2876,7 +2493,8 @@ def get_managed_jobs_with_filters(
             submitted_after=submitted_after,
             submitted_before=submitted_before,
             status_expr=status_expr,
-        ).with_only_columns(tree_root.label('tree_root')).group_by(tree_root)
+            page_roots=True,
+        ).group_by(tree_root)
 
         # Apply sorting to pagination query - this determines which trees
         # appear on each page. Use MAX aggregate for columns not in GROUP BY
@@ -2898,6 +2516,16 @@ def get_managed_jobs_with_filters(
             # Default sort: root id desc (newest top-level job first)
             job_ids_subquery = job_ids_subquery.order_by(tree_root.desc())
 
+        if after_job_id is not None:
+            # sort_order applies only with sort_by; without it the order is
+            # descending.
+            if sort_by and sort_order == 'asc':
+                job_ids_subquery = job_ids_subquery.where(
+                    tree_root > after_job_id)
+            else:
+                job_ids_subquery = job_ids_subquery.where(
+                    tree_root < after_job_id)
+
         job_ids_subquery = job_ids_subquery.offset(
             (page - 1) * limit).limit(limit)
 
@@ -2909,13 +2537,12 @@ def get_managed_jobs_with_filters(
         if not paginated_root_ids:
             return [], total
 
-        # Now get every row in those trees
+        # Now get every row in those trees. The page's roots were chosen from
+        # the caller's scope above, so this is the only tree constraint the
+        # final query needs, and the tree-root index serves it.
         query = build_managed_jobs_with_filters_query(
             fields=fields,
             job_ids=job_ids,
-            # The page's roots were chosen from the caller's scope above, so
-            # this is the only tree constraint the final query needs.
-            tree_root_ids=paginated_root_ids,
             accessible_workspaces=accessible_workspaces,
             workspace_match=workspace_match,
             name_match=name_match,
@@ -2924,8 +2551,10 @@ def get_managed_jobs_with_filters(
             user_hashes=user_hashes,
             statuses=statuses,
             skip_finished=skip_finished,
+            submitted_after=submitted_after,
+            submitted_before=submitted_before,
             status_expr=status_expr,
-        )
+        ).where(job_info_tree_root().in_(paginated_root_ids))
     else:
         # No pagination - get all jobs
         query = build_managed_jobs_with_filters_query(
@@ -2963,14 +2592,20 @@ def get_task_name(job_id: int, task_id: int) -> str:
         return task_name[0]
 
 
-def get_latest_job_id() -> Optional[int]:
-    """Get the latest job id."""
+def get_latest_job_id(workspaces: Optional[Set[str]] = None) -> Optional[int]:
+    """Get the latest job id, among jobs in `workspaces` if given."""
     engine = _db_manager.get_engine()
     with orm.Session(engine) as session:
+        query = sqlalchemy.select(
+            spot_table.c.spot_job_id).where(spot_table.c.task_id == 0)
+        if workspaces is not None:
+            query = query.join(
+                job_info_table,
+                spot_table.c.spot_job_id == job_info_table.c.spot_job_id).where(
+                    job_info_table.c.workspace.in_(list(workspaces)))
         job_id = session.execute(
-            sqlalchemy.select(spot_table.c.spot_job_id).where(
-                spot_table.c.task_id == 0).order_by(
-                    spot_table.c.submitted_at.desc()).limit(1)).fetchone()
+            query.order_by(
+                spot_table.c.submitted_at.desc()).limit(1)).fetchone()
         return job_id[0] if job_id else None
 
 
@@ -3319,6 +2954,16 @@ def set_api_access_token_id(job_id: int, token_id: str) -> None:
 
 
 @db_retries.retry
+def get_submission_request_id(job_id: int) -> Optional[str]:
+    """The id of the request that created the job, if a launch request did."""
+    engine = _db_manager.get_engine()
+    with orm.Session(engine) as session:
+        return session.execute(
+            sqlalchemy.select(job_info_table.c.submission_request_id).where(
+                job_info_table.c.spot_job_id == job_id)).scalar()
+
+
+@db_retries.retry
 def get_api_access_token_id(job_id: int) -> Optional[str]:
     """Get the API access token ID for a managed job."""
     engine = _db_manager.get_engine()
@@ -3458,14 +3103,18 @@ def get_pending_jobs_count_by_pool(pool: str) -> int:
         return result[0] if result else 0
 
 
-def get_nonterminal_job_ids_by_pool(pool: str,
-                                    cluster_name: Optional[str] = None
-                                   ) -> List[int]:
-    """Get nonterminal job ids in a pool."""
+def get_nonterminal_job_ids_by_pool(
+        pool: str,
+        cluster_name: Optional[str] = None,
+        workspaces: Optional[Set[str]] = None) -> List[int]:
+    """Get nonterminal job ids in a pool.
+
+    If workspaces is not None, only jobs in those workspaces.
+    """
     engine = _db_manager.get_engine()
     with orm.Session(engine) as session:
         query = sqlalchemy.select(
-            spot_table.c.spot_job_id.distinct()).select_from(
+            spot_table.c.spot_job_id).distinct().select_from(
                 spot_table.outerjoin(
                     job_info_table,
                     spot_table.c.spot_job_id == job_info_table.c.spot_job_id))
@@ -3478,6 +3127,9 @@ def get_nonterminal_job_ids_by_pool(pool: str,
         if cluster_name is not None:
             and_conditions.append(
                 job_info_table.c.current_cluster_name == cluster_name)
+        if workspaces is not None:
+            and_conditions.append(
+                job_info_table.c.workspace.in_(list(workspaces)))
         query = query.where(sqlalchemy.and_(*and_conditions)).order_by(
             spot_table.c.spot_job_id.asc())
         rows = session.execute(query).fetchall()
@@ -3632,11 +3284,21 @@ def get_pool_worker_used_resources(
 
 @db_retries.retry_async
 async def get_waiting_job_async(
-        pid: int, pid_started_at: float) -> Optional[Dict[str, Any]]:
+    pid: int,
+    pid_started_at: float,
+    max_launching_jobs_per_user: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
     """Get the next job that should transition to LAUNCHING.
 
     Selects the highest-priority WAITING or ALIVE_WAITING job and atomically
     transitions it to LAUNCHING state to prevent race conditions.
+
+    With ``max_launching_jobs_per_user`` set, skips the non-pool jobs of a user
+    who already has that many claimed jobs that are not running yet, so one
+    user's jobs waiting for resources cannot take every controller slot. The
+    check is not atomic with the claim: concurrent claims by several
+    controller processes can each pass it, so a user can briefly exceed the
+    limit by up to the number of controller processes.
 
     Returns the job information if a job was successfully transitioned to
     LAUNCHING, or None if no suitable job was found.
@@ -3684,6 +3346,7 @@ async def get_waiting_job_async(
                 ),
                 # A job waits until every job it depends on is DONE.
                 ~_unfinished_dependency_exists(),
+                _not_held_by_launch_limit(max_launching_jobs_per_user),
             )).order_by(
                 job_info_table.c.priority.desc(),
                 job_info_table.c.spot_job_id.asc(),
@@ -3758,6 +3421,41 @@ async def get_latest_task_id_status_async(
     """Returns the (task id, status) of the latest task of a job."""
     id_statuses = await get_all_task_ids_statuses_async(job_id)
     return get_latest_task_id_from_statuses(id_statuses)
+
+
+@db_retries.retry_async
+async def get_launched_task_name_async(job_id: int) -> Optional[str]:
+    """The name of the job's current task, if that task may have a cluster.
+
+    The current task is the first one that is not terminal (else the last
+    one). Returns None for a job group, whose tasks run on several clusters,
+    and when the current task has not been submitted to a cluster yet.
+    """
+    engine = await _db_manager.get_async_engine()
+    async with sql_async.AsyncSession(engine) as session:
+        result = await session.execute(
+            sqlalchemy.select(
+                spot_table.c.task_id,
+                spot_table.c.status,
+                spot_table.c.task_name,
+                spot_table.c.submitted_at,
+                job_info_table.c.execution,
+            ).select_from(
+                spot_table.join(
+                    job_info_table, spot_table.c.spot_job_id ==
+                    job_info_table.c.spot_job_id)).where(
+                        spot_table.c.spot_job_id == job_id).order_by(
+                            spot_table.c.task_id.asc()))
+        rows = result.fetchall()
+    if not rows or rows[0][4] == DagExecution.PARALLEL.value:
+        return None
+    task_id, _ = get_latest_task_id_from_statuses([
+        (row[0], ManagedJobStatus(row[1])) for row in rows
+    ])
+    row = next(row for row in rows if row[0] == task_id)
+    if row[3] is None:
+        return None
+    return row[2]
 
 
 @db_retries.retry_async
@@ -5686,10 +5384,8 @@ def get_jobs_launched_from(
     if not job_ids:
         return []
     engine = _db_manager.get_engine()
-    roots = sqlalchemy.select(
-        sqlalchemy.func.coalesce(job_info_table.c.root_job_id,
-                                 job_info_table.c.spot_job_id)).where(
-                                     job_info_table.c.spot_job_id.in_(job_ids))
+    roots = sqlalchemy.select(job_info_tree_root()).where(
+        job_info_table.c.spot_job_id.in_(job_ids))
     with orm.Session(engine) as session:
         rows = session.execute(
             sqlalchemy.select(
@@ -5839,12 +5535,13 @@ def reset_jobs_for_recovery() -> None:
         session.commit()
 
 
-def get_all_job_ids_by_name(name: Optional[str]) -> List[int]:
-    """Get all job ids by name."""
+def get_all_job_ids_by_name(name: Optional[str],
+                            workspaces: Optional[Set[str]] = None) -> List[int]:
+    """Get all job ids by name, among jobs in `workspaces` if given."""
     engine = _db_manager.get_engine()
     with orm.Session(engine) as session:
         query = sqlalchemy.select(
-            spot_table.c.spot_job_id.distinct()).select_from(
+            spot_table.c.spot_job_id).distinct().select_from(
                 spot_table.outerjoin(
                     job_info_table,
                     spot_table.c.spot_job_id == job_info_table.c.spot_job_id))
@@ -5857,6 +5554,9 @@ def get_all_job_ids_by_name(name: Optional[str]) -> List[int]:
                 sqlalchemy.and_(job_info_table.c.name.is_(None),
                                 spot_table.c.task_name == name))
             query = query.where(name_condition)
+        if workspaces is not None:
+            query = query.where(job_info_table.c.workspace.in_(
+                list(workspaces)))
         query = query.order_by(spot_table.c.spot_job_id.desc())
         rows = session.execute(query).fetchall()
         job_ids = [row[0] for row in rows if row[0] is not None]
@@ -6390,7 +6090,8 @@ def get_jobs_pending_launch_timeline(limit: int = 200) -> List[Dict[str, Any]]:
                     spot_table.c.eligible_at.is_not(None),
                     spot_table.c.t_time_to_running.is_(None),
                 )).order_by(spot_table.c.start_at).limit(limit)).all()
-        return [dict(row._mapping) for row in rows]  # pylint: disable=protected-access
+        # pylint: disable=protected-access
+        return [dict(row._mapping) for row in rows]
 
 
 @db_retries.retry
@@ -6455,7 +6156,8 @@ def get_jobs_that_never_ran(limit: int = 200) -> List[Dict[str, Any]]:
                     spot_table.c.eligible_at.is_not(None),
                     spot_table.c.t_controller_queue.is_(None),
                 )).order_by(spot_table.c.end_at).limit(limit)).all()
-        return [dict(row._mapping) for row in rows]  # pylint: disable=protected-access
+        # pylint: disable=protected-access
+        return [dict(row._mapping) for row in rows]
 
 
 @db_retries.retry
