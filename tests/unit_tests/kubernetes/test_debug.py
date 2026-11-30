@@ -56,7 +56,11 @@ def _all_ns_pods(*ns_name_pairs):
     is a (namespace, name) pair."""
     return SimpleNamespace(items=[
         SimpleNamespace(_marker='pod',
-                        metadata=SimpleNamespace(namespace=ns, name=name))
+                        metadata=SimpleNamespace(namespace=ns, name=name),
+                        spec=SimpleNamespace(node_name='node-1'),
+                        status=SimpleNamespace(phase='Running',
+                                               init_container_statuses=None,
+                                               container_statuses=None))
         for ns, name in ns_name_pairs
     ])
 
@@ -78,6 +82,8 @@ def k8s_apis(monkeypatch):
     core.list_namespaced_secret.return_value = _list()
     core.read_namespaced_config_map.side_effect = _FakeApiException(404)
     core.read_namespaced_pod_log.return_value = ''
+    core.list_node.return_value = SimpleNamespace(items=[])
+    core.list_event_for_all_namespaces.return_value = SimpleNamespace(items=[])
 
     apps = mock.MagicMock()
     apps.list_namespaced_deployment.return_value = _list()
@@ -814,3 +820,132 @@ def test_context_reachable_true_on_non_connection_error(k8s_apis):
     k8s_apis.core.list_namespaced_pod.side_effect = _FakeApiException(403)
 
     assert debug.context_reachable('ctx') is True
+
+
+def _container(name, restarts=0, waiting=None, terminated=None):
+    return SimpleNamespace(name=name,
+                           restart_count=restarts,
+                           ready=not (restarts or waiting),
+                           state=SimpleNamespace(waiting=SimpleNamespace(
+                               reason=waiting) if waiting else None),
+                           last_state=SimpleNamespace(terminated=terminated))
+
+
+def _health_pod(ns, name, phase='Running', containers=()):
+    return SimpleNamespace(metadata=SimpleNamespace(namespace=ns, name=name),
+                           spec=SimpleNamespace(node_name='node-1'),
+                           status=SimpleNamespace(
+                               phase=phase,
+                               init_container_statuses=None,
+                               container_statuses=list(containers)))
+
+
+def _health_event(ns, kind, name, reason, last, etype='Warning'):
+    return SimpleNamespace(metadata=SimpleNamespace(namespace=ns),
+                           involved_object=SimpleNamespace(kind=kind,
+                                                           name=name),
+                           type=etype,
+                           reason=reason,
+                           message=f'{reason} on {name}',
+                           count=1,
+                           last_timestamp=last,
+                           event_time=None,
+                           first_timestamp=None)
+
+
+def test_context_health_dumped(tmp_path, k8s_apis):
+    """health/ holds node conditions, only the unhealthy pods (newest
+    termination first), and Warning and Node events."""
+    crashed = SimpleNamespace(reason='Error',
+                              exit_code=1,
+                              started_at='2026-11-30T18:20:00Z',
+                              finished_at='2026-11-30T18:35:00Z')
+    k8s_apis.core.list_pod_for_all_namespaces.return_value = SimpleNamespace(
+        items=[
+            _health_pod('default', 'healthy', containers=[_container('c')]),
+            _health_pod('kserve',
+                        'controller',
+                        containers=[
+                            _container('manager',
+                                       restarts=3,
+                                       waiting='CrashLoopBackOff',
+                                       terminated=crashed)
+                        ]),
+            _health_pod(
+                'team',
+                'model',
+                containers=[_container('main', waiting='ImagePullBackOff')]),
+            _health_pod('team', 'pending', phase='Pending'),
+        ])
+    k8s_apis.core.list_node.return_value = SimpleNamespace(items=[
+        SimpleNamespace(
+            metadata=SimpleNamespace(name='node-1',
+                                     creation_timestamp='2026-01-01T00:00:00Z'),
+            spec=SimpleNamespace(unschedulable=None),
+            status=SimpleNamespace(conditions=[
+                SimpleNamespace(type='Ready',
+                                status='True',
+                                reason='KubeletReady',
+                                last_transition_time='2026-11-30T18:32:00Z')
+            ]))
+    ])
+
+    def _list_events(field_selector, **kwargs):
+        del kwargs
+        if field_selector == 'type=Warning':
+            return SimpleNamespace(items=[
+                _health_event('kserve', 'Pod', 'controller', 'Unhealthy',
+                              '2026-11-30T18:33:00Z'),
+                _health_event('kserve', 'Pod', 'controller', 'BackOff',
+                              '2026-11-30T18:34:00Z'),
+            ])
+        assert field_selector == 'involvedObject.kind=Node'
+        return SimpleNamespace(items=[
+            _health_event('default', 'Node', 'node-1', 'RegisteredNode',
+                          '2026-11-30T18:32:00Z', 'Normal')
+        ])
+
+    k8s_apis.core.list_event_for_all_namespaces.side_effect = _list_events
+
+    errors = _run_context(tmp_path)
+
+    assert not errors
+    hdir = tmp_path / 'health'
+    nodes = yaml_utils.read_yaml_all(str(hdir / 'nodes.yaml'))
+    assert nodes[0]['name'] == 'node-1'
+    assert nodes[0]['conditions'][0]['type'] == 'Ready'
+    pods = yaml_utils.read_yaml_all(str(hdir / 'unhealthy_pods.yaml'))
+    assert [p['name'] for p in pods] == ['controller', 'model', 'pending']
+    manager = pods[0]['containers'][0]
+    assert manager['restarts'] == 3
+    assert manager['waiting'] == 'CrashLoopBackOff'
+    assert manager['last_terminated']['exit_code'] == 1
+    warnings = yaml_utils.read_yaml_all(str(hdir / 'warning_events.yaml'))
+    assert [e['reason'] for e in warnings] == ['BackOff', 'Unhealthy']
+    node_events = yaml_utils.read_yaml_all(str(hdir / 'node_events.yaml'))
+    assert node_events[0]['object'] == 'Node/node-1'
+
+
+def test_context_health_failure_is_recorded_per_file(tmp_path, k8s_apis):
+    """A forbidden node list is recorded, and the other health files are
+    still collected."""
+    k8s_apis.core.list_node.side_effect = _FakeApiException(403)
+    k8s_apis.core.list_event_for_all_namespaces.return_value = (SimpleNamespace(
+        items=[
+            _health_event('ns', 'Pod', 'p', 'BackOff', '2026-11-30T18:34:00Z')
+        ]))
+
+    errors = _run_context(tmp_path)
+
+    assert [e['resource'] for e in errors] == ['health/nodes.yaml']
+    assert (tmp_path / 'health' / 'warning_events.yaml').exists()
+
+
+def test_context_broken_skips_health(tmp_path, k8s_apis):
+    k8s_apis.core.list_pod_for_all_namespaces.side_effect = _FakeMaxRetryError(
+        'connection refused')
+
+    _run_context(tmp_path)
+
+    k8s_apis.core.list_node.assert_not_called()
+    assert not (tmp_path / 'health').exists()

@@ -9,7 +9,8 @@ There are two entry points, split by scope:
   events, the Services/Deployments/etc. it created, and its 1:1 Kueue Workload).
   Namespace-scoped, so it works even under minimal (namespace-only) RBAC.
 - ``dump_context_resources`` -- the cluster-WIDE infra that is *not* tied to any
-  one SkyPilot cluster (GPU-metrics pods, the non-Workload Kueue objects). The
+  one SkyPilot cluster (GPU-metrics pods, the non-Workload Kueue objects, and
+  node, pod and event health). The
   caller fetches this once per unique kube context, not once per cluster. These
   are cluster-wide API calls, so they need broader RBAC and are best-effort.
 
@@ -76,6 +77,10 @@ _PROMETHEUS_SERVER_CONTAINER = 'prometheus-server'
 _PROMETHEUS_LOG_TAIL_LINES = 2000
 _KUBE_STATE_METRICS_NAME_SUBSTR = 'kube-state-metrics'
 _DCGM_EXPORTER_NAME_SUBSTR = 'dcgm-exporter'
+
+# Cap on the pods and events written to each health/ file, so a large or noisy
+# cluster cannot bloat the dump. The most recent entries are kept.
+_HEALTH_MAX_ITEMS = 500
 
 # Keys in a serialized Secret whose values must never leave the cluster.
 _SECRET_REDACTED_KEYS = ('data', 'stringData')
@@ -182,6 +187,11 @@ def dump_context_resources(context: Optional[str],
           kueue/               # if Kueue is installed on the context:
             localqueues.yaml  clusterqueues.yaml
             resourceflavors.yaml  topologies.yaml
+          health/              # control-plane and add-on health:
+            nodes.yaml         # node conditions and creation times
+            unhealthy_pods.yaml  # pods that restarted or are not running
+            warning_events.yaml  # Warning events in every namespace
+            node_events.yaml   # events on Node objects (e.g. RegisteredNode)
 
     These are cluster-wide API calls (``list_pod_for_all_namespaces`` /
     cluster-scoped custom-object lists), so they need broader RBAC than the
@@ -207,6 +217,7 @@ def dump_context_resources(context: Optional[str],
     # defunct -- skip the Kueue calls too rather than racking up more timeouts.
     if reachable:
         _dump_kueue_cluster_objects(context, output_dir, errors)
+        _dump_context_health(context, output_dir, errors)
 
     # Always drop a marker recording the context + whether it was reachable.
     # Without it, a reachable context with no cluster-wide infra (or an
@@ -689,6 +700,147 @@ def _dump_gpu_metrics_pods(context: Optional[str], output_dir: str,
         _record_error(errors, 'gpu_metrics/dcgm-exporter-daemonset', e)
 
     return True
+
+
+def _dump_context_health(context: Optional[str], output_dir: str,
+                         errors: List[Dict[str, str]]) -> None:
+    """Dump a context's node, pod and event health into ``health/``.
+
+    An outage of the context's API server restarts pods across every
+    namespace and node at the same time, and the nodes re-register when it
+    comes back. These files show that pattern without logs or shell access:
+
+    - ``nodes.yaml``: each node's creation time and conditions.
+    - ``unhealthy_pods.yaml``: pods in any namespace that have restarted, have
+      a waiting container (CrashLoopBackOff, ImagePullBackOff), or are not
+      Running or Succeeded. Each entry has the last termination's reason,
+      exit code and times.
+    - ``warning_events.yaml``: Warning events in every namespace.
+    - ``node_events.yaml``: events on Node objects, of any type.
+
+    Entries are slimmed to the fields above. Pod and event lists are capped at
+    ``_HEALTH_MAX_ITEMS``, keeping the most recent. Events expire after about
+    an hour on most clusters, so they cover only the last hour. Each file is
+    best-effort: a failure is recorded and the others are still written.
+    """
+    core = reads.core_api(context, consistency=reads.FRESH)
+    health_dir = os.path.join(output_dir, 'health')
+
+    def _write(filename: str, list_items: Callable[[], List[Any]],
+               slim: Callable[[Any], Dict[str, Any]]) -> None:
+        try:
+            items = [slim(item) for item in list_items()]
+        except Exception as e:  # pylint: disable=broad-except
+            _record_error(errors, f'health/{filename}', e)
+            return
+        if items:
+            os.makedirs(health_dir, exist_ok=True)
+            _write_yaml(os.path.join(health_dir, filename), items)
+
+    def _events(field_selector: str) -> List[Any]:
+        events = core.list_event_for_all_namespaces(
+            field_selector=field_selector,
+            _request_timeout=kubernetes.API_TIMEOUT).items
+        return sorted(events, key=_event_time, reverse=True)[:_HEALTH_MAX_ITEMS]
+
+    def _unhealthy_pods() -> List[Any]:
+        pods = core.list_pod_for_all_namespaces(
+            _request_timeout=kubernetes.API_TIMEOUT).items
+        unhealthy = [p for p in pods if _pod_unhealthy(p)]
+        return sorted(unhealthy, key=_pod_last_finish,
+                      reverse=True)[:_HEALTH_MAX_ITEMS]
+
+    _write(
+        'nodes.yaml',
+        lambda: core.list_node(_request_timeout=kubernetes.API_TIMEOUT).items,
+        _slim_node)
+    _write('unhealthy_pods.yaml', _unhealthy_pods, _slim_pod)
+    _write('warning_events.yaml', lambda: _events('type=Warning'), _slim_event)
+    _write('node_events.yaml', lambda: _events('involvedObject.kind=Node'),
+           _slim_event)
+
+
+def _container_statuses(pod: Any) -> List[Any]:
+    status = pod.status
+    return (status.init_container_statuses or
+            []) + (status.container_statuses or [])
+
+
+def _pod_unhealthy(pod: Any) -> bool:
+    if pod.status.phase not in ('Running', 'Succeeded'):
+        return True
+    return any(c.restart_count or (c.state and c.state.waiting)
+               for c in _container_statuses(pod))
+
+
+def _pod_last_finish(pod: Any) -> str:
+    """Return the latest container termination time as an ISO string."""
+    times = [
+        str(c.last_state.terminated.finished_at)
+        for c in _container_statuses(pod)
+        if c.last_state and c.last_state.terminated
+    ]
+    return max(times, default='')
+
+
+def _event_time(event: Any) -> str:
+    return str(event.last_timestamp or event.event_time or
+               event.first_timestamp or '')
+
+
+def _slim_node(node: Any) -> Dict[str, Any]:
+    return {
+        'name': node.metadata.name,
+        'created': str(node.metadata.creation_timestamp),
+        'unschedulable': bool(node.spec and node.spec.unschedulable),
+        'conditions': [{
+            'type': c.type,
+            'status': c.status,
+            'reason': c.reason,
+            'last_transition': str(c.last_transition_time),
+        } for c in (node.status.conditions or [])],
+    }
+
+
+def _slim_pod(pod: Any) -> Dict[str, Any]:
+    containers = []
+    for c in _container_statuses(pod):
+        entry: Dict[str, Any] = {
+            'name': c.name,
+            'restarts': c.restart_count,
+            'ready': c.ready,
+        }
+        if c.state and c.state.waiting:
+            entry['waiting'] = c.state.waiting.reason
+        last = c.last_state.terminated if c.last_state else None
+        if last:
+            entry['last_terminated'] = {
+                'reason': last.reason,
+                'exit_code': last.exit_code,
+                'started': str(last.started_at),
+                'finished': str(last.finished_at),
+            }
+        containers.append(entry)
+    return {
+        'namespace': pod.metadata.namespace,
+        'name': pod.metadata.name,
+        'node': pod.spec.node_name if pod.spec else None,
+        'phase': pod.status.phase,
+        'containers': containers,
+    }
+
+
+def _slim_event(event: Any) -> Dict[str, Any]:
+    obj = event.involved_object
+    return {
+        'last_seen': _event_time(event),
+        'namespace': event.metadata.namespace,
+        'object': f'{obj.kind}/{obj.name}',
+        'type': event.type,
+        'reason': event.reason,
+        'message': event.message,
+        'count': event.count,
+    }
 
 
 def _resolve_kueue_version(probe: Callable[[str],
