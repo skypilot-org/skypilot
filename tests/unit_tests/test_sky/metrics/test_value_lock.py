@@ -4,6 +4,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from unittest import mock
 
 from prometheus_client import multiprocess
@@ -20,6 +21,21 @@ def _shared_lock(value_class):
     """The lock that all values of a multiprocess value class share."""
     inc = value_class.inc
     return inc.__closure__[inc.__code__.co_freevars.index('lock')].cell_contents
+
+
+def _another_thread_can_take(lock) -> bool:
+    """Whether the lock behind the _SpinLocks is free. `lock` is that lock."""
+    taken = []
+
+    def take():
+        if lock.acquire(blocking=False):
+            lock.release()
+            taken.append(True)
+
+    thread = threading.Thread(target=take)
+    thread.start()
+    thread.join()
+    return bool(taken)
 
 
 def _run_in_threads(target):
@@ -58,12 +74,107 @@ def test_spin_lock_excludes_while_waiters_retry():
 
 
 def test_spin_lock_is_released_when_the_body_raises():
-    lock = value_lock._SpinLock()  # pylint: disable=protected-access
-    with pytest.raises(RuntimeError):
-        with lock:
-            raise RuntimeError('boom')
     # pylint: disable=protected-access
-    assert lock._lock.acquire(blocking=False)
+    with pytest.raises(RuntimeError):
+        with value_lock._SpinLock():
+            assert not _another_thread_can_take(value_lock._LOCK)
+            raise RuntimeError('boom')
+    assert _another_thread_can_take(value_lock._LOCK)
+
+
+def test_spin_lock_is_released_when_entering_is_interrupted_after_the_take(
+        monkeypatch):
+    """A signal handler can raise in __enter__ right after the lock is taken,
+    and `with` does not call __exit__ then."""
+    # pylint: disable=protected-access
+    lock = value_lock._LOCK
+
+    class _InterruptedAfterTheTake:
+
+        def acquire(self, blocking):
+            assert lock.acquire(blocking=blocking)
+            raise KeyboardInterrupt
+
+        def release(self):
+            lock.release()
+
+    monkeypatch.setattr(value_lock, '_LOCK', _InterruptedAfterTheTake())
+    with pytest.raises(KeyboardInterrupt):
+        with value_lock._SpinLock():
+            pass
+    released = _another_thread_can_take(lock)
+    if not released:
+        # The lock is the process's: left held, it would hang the tests that
+        # update metrics after this one.
+        lock.release()
+    assert released
+
+
+def test_spin_lock_release_is_not_python():
+    """No signal handler can run inside a C method, so none can raise between
+    the end of a `with` body and the release."""
+    # pylint: disable=protected-access
+    assert isinstance(value_lock._SpinLock.__exit__, types.BuiltinMethodType)
+
+
+# Updates one multiprocess counter in a loop. A timer raises KeyboardInterrupt
+# in that loop at a random moment, which is what the SIGTERM handler of a
+# request worker does when the request is cancelled. After every interrupt an
+# update from another thread has to complete.
+_INTERRUPTED_UPDATES = """
+import os
+import random
+import signal
+import threading
+
+import prometheus_client as prom
+
+import sky.metrics  # Installs the lock.
+
+counter = prom.Counter('sky_test_value_lock_interrupted', 'Test.',
+                       registry=None)
+
+
+def handler(signum, frame):
+    raise KeyboardInterrupt
+
+
+signal.signal(signal.SIGALRM, handler)
+interrupts = 0
+for _ in range({rounds}):
+    try:
+        signal.setitimer(signal.ITIMER_REAL, random.uniform(2e-5, 3e-4))
+        while True:
+            counter.inc()
+    except KeyboardInterrupt:
+        interrupts += 1
+    update = threading.Thread(target=counter.inc, daemon=True)
+    update.start()
+    update.join(5)
+    if update.is_alive():
+        print(f'held after interrupt {{interrupts}}', flush=True)
+        os._exit(1)
+print(f'interrupts={{interrupts}}')
+"""
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 10),
+    reason='Before Python 3.10 a signal handler can run between a `with` body '
+    'and its __exit__, which leaves threading.Lock held as well.')
+def test_a_signal_that_interrupts_an_update_leaves_the_lock_free(tmp_path):
+    rounds = 2000
+    env = dict(os.environ, PROMETHEUS_MULTIPROC_DIR=str(tmp_path))
+    result = subprocess.run(
+        [sys.executable, '-c',
+         _INTERRUPTED_UPDATES.format(rounds=rounds)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-1] == f'interrupts={rounds}'
 
 
 def test_install_replaces_the_lock_and_updates_still_land(

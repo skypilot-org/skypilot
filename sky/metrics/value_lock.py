@@ -17,6 +17,10 @@ request that updates a few dozen values can spend seconds in the queue.
 that finds the lock held gives up the GIL and tries again. The lock is then
 only ever taken by a running thread, which releases it microseconds later.
 
+A metric update can be interrupted: cancelling a request raises
+``KeyboardInterrupt`` from a signal handler in the main thread of its worker
+process. ``_SpinLock`` is released then too, as ``threading.Lock`` is.
+
 A leaf module, like ``sky.metrics.db``: the ``sky.metrics`` package imports
 it first, so it imports nothing else from ``sky``.
 """
@@ -32,20 +36,38 @@ logger = logging.getLogger(__name__)
 # holds the lock shared by all of a process's values.
 _LOCK_VARIABLE = 'lock'
 
+# The lock behind every _SpinLock: one per process, like the lock it replaces.
+# An RLock, because its release() refuses a thread that does not hold it,
+# which _SpinLock.__enter__ relies on.
+_LOCK = threading.RLock()
+
 
 class _SpinLock:
-    """Mutual exclusion in which a waiter retries instead of sleeping."""
+    """Mutual exclusion in which a waiter retries instead of sleeping.
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
+    A signal handler can raise between any two bytecodes of the main thread,
+    and a lock that it leaves held blocks every later metric update of the
+    process. So the release is the lock's own ``__exit__``, C code that no
+    handler runs inside, and ``__enter__`` gives the lock back when anything
+    is raised in it.
+    """
+
+    __exit__ = staticmethod(_LOCK.__exit__)
 
     def __enter__(self) -> None:
-        while not self._lock.acquire(blocking=False):
-            # Gives up the GIL, so the holder can run and release the lock.
-            time.sleep(0)
-
-    def __exit__(self, *exc_info) -> None:
-        self._lock.release()
+        try:
+            while not _LOCK.acquire(blocking=False):
+                # Gives up the GIL, so the holder can run and release the lock.
+                time.sleep(0)
+        except BaseException:
+            # A signal handler raised, possibly right after acquire() took the
+            # lock. `with` does not call __exit__ when __enter__ raises.
+            try:
+                _LOCK.release()
+            except RuntimeError:
+                # This thread had not taken the lock yet.
+                pass
+            raise
 
 
 def install() -> None:
