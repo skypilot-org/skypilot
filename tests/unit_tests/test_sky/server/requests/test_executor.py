@@ -94,7 +94,8 @@ def mock_global_user_state():
 
     def mock_add_or_update_user(user,
                                 allow_duplicate_name=True,
-                                return_user=False):
+                                return_user=False,
+                                allow_rename=False):
         if return_user:
             return True, mock_user
         return True
@@ -3273,8 +3274,7 @@ def counted_user_upsert(stub_override_request_env_deps, monkeypatch):
     upserts = []
 
     def fake_add_or_update_user(user, return_user=False, **kwargs):
-        del kwargs
-        upserts.append(user.id)
+        upserts.append((user.id, kwargs.get('allow_rename', False)))
         return (True, user) if return_user else True
 
     monkeypatch.setattr('sky.global_user_state.add_or_update_user',
@@ -3302,7 +3302,8 @@ def test_authenticated_request_skips_user_upsert(counted_user_upsert):
 
 def test_unauthenticated_request_upserts_user(counted_user_upsert):
     _run_override_as_user(authenticated=False)
-    assert counted_user_upsert == ['user-1']
+    # The client chose the id, so a new name for it is a rename, allowed.
+    assert counted_user_upsert == [('user-1', True)]
     executor._seed_role_if_missing.assert_called_once_with('user-1')
 
 

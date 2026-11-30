@@ -350,6 +350,22 @@ def jwt_secret_unavailable_response(
         })
 
 
+def user_id_conflict_response(
+    e: exceptions.UserIdConflictError,
+    request: Optional[fastapi.Request] = None
+) -> fastapi.responses.JSONResponse:
+    """409 for a login whose user id is held by another user."""
+    logger.error(f'Refusing login of {e.incoming_name!r}: its user id '
+                 f'{e.user_id} belongs to {e.existing_name!r}.')
+    _mark(request, middleware_utils.REJECT_REASON_USER_ID_CONFLICT)
+    return fastapi.responses.JSONResponse(
+        status_code=409,
+        content={
+            'detail': (f'User id for {e.incoming_name} collides with an '
+                       'existing user. Contact your administrator.')
+        })
+
+
 def worker_exhausted_response(
     request: Optional[fastapi.Request] = None
 ) -> fastapi.responses.JSONResponse:

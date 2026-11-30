@@ -705,10 +705,12 @@ class PermissionService:
 
         system_roles = _system_user_roles()
         for system_user_id in system_roles:
-            global_user_state.add_or_update_user(
-                models.User(id=system_user_id,
-                            name=system_user_id,
-                            user_type=models.UserType.SYSTEM.value))
+            system_user = models.User(id=system_user_id,
+                                      name=system_user_id,
+                                      user_type=models.UserType.SYSTEM.value)
+            # allow_rename: unauthenticated requests rename the SERVER_ID row
+            # to the caller's name; the server owns these rows and resets it.
+            global_user_state.add_or_update_user(system_user, allow_rename=True)
         all_users = global_user_state.get_all_users()
 
         # Read from storage under the policy lock, so nothing another process

@@ -22,6 +22,7 @@ from typing import (Any, Dict, Iterator, List, Literal, Optional, Set, Tuple,
                     Union)
 import uuid
 
+from sky import exceptions
 from sky import models
 from sky import sky_logging
 from sky import skypilot_config
@@ -371,13 +372,55 @@ def set_user_password(user_id: str, password: str) -> bool:
         return result.rowcount > 0
 
 
+def _raise_user_id_conflict(session: orm.Session,
+                            user: models.User) -> typing.NoReturn:
+    existing_name = session.execute(
+        sqlalchemy.select(
+            user_table.c.name).where(user_table.c.id == user.id)).scalar()
+    session.rollback()
+    assert user.name is not None
+    raise exceptions.UserIdConflictError(user.id, existing_name, user.name)
+
+
+def _overwrite_guard(user: models.User, allow_rename: bool,
+                     incoming_name: typing.Any) -> typing.Any:
+    """WHERE limiting which existing row of the id the upsert may overwrite.
+
+    `kept` in add_or_update_user mirrors this rule; change both together.
+    """
+    if allow_rename and user.user_type == models.UserType.SYSTEM.value:
+        # The server's own rows: always restorable.
+        return None
+    same_name = user_table.c.name == incoming_name
+    if not allow_rename:
+        return same_name
+    # An unauthenticated client's id may be one a login assigned (`sky api
+    # login` saves it), so it may rename only rows no login created.
+    return sqlalchemy.or_(same_name, user_table.c.type.is_(None),
+                          user_table.c.type == models.UserType.SYSTEM.value)
+
+
 @metrics_lib.time_me
 def add_or_update_user(
     user: models.User,
     allow_duplicate_name: bool = True,
-    return_user: bool = False
+    return_user: bool = False,
+    allow_rename: bool = False,
 ) -> typing.Union[bool, typing.Tuple[bool, models.User]]:
     """Store the mapping from user hash to user name for display purposes.
+
+    Ids of authenticated users are derived from their names, so an existing
+    row with a different name is a hash collision, not the same user: it is
+    refused unless allow_rename. Rows written by unauthenticated requests may
+    carry another name (see allow_rename).
+    With allow_rename, a SYSTEM user (the server's own rows) renames any
+    row; any other user (the client-supplied identity of an unauthenticated
+    request) renames only untyped and SYSTEM rows, and otherwise leaves the
+    row as is and gets it back.
+
+    Raises:
+        exceptions.UserIdConflictError: the id exists under another name and
+            allow_rename is False.
 
     Returns:
         If return_user=False: bool (whether the user is newly added)
@@ -403,9 +446,17 @@ def add_or_update_user(
         row = session.execute(
             sqlalchemy.select(user_table).where(
                 user_table.c.id == user.id)).fetchone()
-        if (row is not None and row.name == user.name and
-            (not user.password or row.password == user.password) and
-            (not user.user_type or row.type == user.user_type)):
+        system = models.UserType.SYSTEM.value
+        # A rename `_overwrite_guard` would refuse also leaves the row as is;
+        # mirrors that rule, so change both together.
+        kept = (row is not None and allow_rename and
+                user.user_type != system and row.name != user.name and
+                row.type not in (None, system))
+        if row is not None and (
+                kept or
+            (row.name == user.name and
+             (not user.password or row.password == user.password) and
+             (not user.user_type or row.type == user.user_type))):
             if return_user:
                 return False, models.User(
                     id=row.id,
@@ -463,7 +514,11 @@ def add_or_update_user(
                     update_values[user_table.c.type] = user.user_type
 
                 update_stmnt = sqlalchemy.update(user_table).where(
-                    user_table.c.id == user.id).values(update_values)
+                    user_table.c.id == user.id)
+                guard = _overwrite_guard(user, allow_rename, user.name)
+                if guard is not None:
+                    update_stmnt = update_stmnt.where(guard)
+                update_stmnt = update_stmnt.values(update_values)
                 if use_returning:
                     update_stmnt = update_stmnt.returning(
                         user_table.c.id,
@@ -477,6 +532,12 @@ def add_or_update_user(
                 result = session.execute(update_stmnt)
                 if use_returning:
                     row = result.fetchone()
+                    updated = row is not None
+                else:
+                    updated = result.rowcount > 0
+                if not updated and not allow_rename:
+                    # Also reached if the row was deleted after the insert.
+                    _raise_user_id_conflict(session, user)
 
             session.commit()
 
@@ -523,22 +584,35 @@ def add_or_update_user(
             # Never clear a type; see the SQLite branch.
             if user.user_type:
                 set_[user_table.c.type] = user.user_type
+            # The WHERE leaves a row it refuses untouched and out of
+            # RETURNING.
             upsert_stmnt = insert_stmnt.on_conflict_do_update(
-                index_elements=[user_table.c.id], set_=set_).returning(
-                    user_table.c.id,
-                    user_table.c.name,
-                    user_table.c.password,
-                    user_table.c.created_at,
-                    user_table.c.type,
-                    user_table.c.preferred_workspace,
-                    # This will be True for INSERT, False for UPDATE
-                    sqlalchemy.literal_column('(xmax = 0)').label('was_inserted'
-                                                                 ))
+                index_elements=[user_table.c.id],
+                set_=set_,
+                where=_overwrite_guard(user, allow_rename,
+                                       insert_stmnt.excluded.name))
+            upsert_stmnt = upsert_stmnt.returning(
+                user_table.c.id,
+                user_table.c.name,
+                user_table.c.password,
+                user_table.c.created_at,
+                user_table.c.type,
+                user_table.c.preferred_workspace,
+                # This will be True for INSERT, False for UPDATE
+                sqlalchemy.literal_column('(xmax = 0)').label('was_inserted'))
 
             result = session.execute(upsert_stmnt)
             row = result.fetchone()
-
-            was_inserted = bool(row.was_inserted) if row else False
+            if row is None:
+                if not allow_rename:
+                    _raise_user_id_conflict(session, user)
+                # Left as is: return the stored row.
+                row = session.execute(
+                    sqlalchemy.select(user_table).where(
+                        user_table.c.id == user.id)).fetchone()
+                was_inserted = False
+            else:
+                was_inserted = bool(row.was_inserted)
             session.commit()
 
             if return_user:

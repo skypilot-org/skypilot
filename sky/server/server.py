@@ -976,6 +976,8 @@ class AuthProxyMiddleware(middleware_utils.ASGIMiddleware):
                 logger.error(f'Concurrent worker exhausted during auth proxy '
                              f'user upsert: {e}')
                 return db_lookup.worker_exhausted_response(request)
+            except exceptions.UserIdConflictError as e:
+                return db_lookup.user_id_conflict_response(e, request)
             # Same deadline as the upsert above; see the helper for why a new
             # user's seed is awaited while a returning one's repair is queued.
             failed = await db_lookup.ensure_role_for_authenticated_user(
