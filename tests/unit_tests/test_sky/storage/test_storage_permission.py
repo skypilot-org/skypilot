@@ -22,6 +22,7 @@ from sky.server import server
 from sky.skylet import constants
 from sky.users import permission
 from sky.utils import annotations
+from sky.utils import dag_utils
 from sky.utils import locks
 from sky.utils import status_lib
 from sky.utils.db import db_utils
@@ -253,6 +254,7 @@ def _launch_naming(user_id,
          mock.patch('sky.jobs.server.core.clouds.Kubernetes.'
                     'check_request_keeps_server_identity', side_effect=_Proceeded):
         jobs_core._launch(task,
+                          dag_utils.convert_entrypoint_to_dag(task), {},
                           name=None,
                           pool=None,
                           num_jobs=None,
