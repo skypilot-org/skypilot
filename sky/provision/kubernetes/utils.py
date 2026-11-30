@@ -6241,6 +6241,10 @@ def get_skypilot_pods(context: Optional[str] = None) -> List[Any]:
             'Please check if the cluster is healthy and retry. To debug, run: '
             'kubectl get pods --selector=skypilot-cluster-name --all-namespaces'
         ) from None
+    except kubernetes.api_exception() as e:
+        raise exceptions.ResourcesUnavailableError(
+            f'Failed to list SkyPilot pods in Kubernetes context {context!r}: '
+            f'{e.status} {e.reason}') from e
     return pods
 
 

@@ -791,7 +791,7 @@ def test_read_api_fails_fast_on_a_known_unreachable_context(api):
     'list_pod', 'read_node_for_all_namespaces', 'list_namespaced_node',
     'read_namespaced_node', 'read_pod', 'create_namespaced_pod',
     'list_namespaced_pod_for_all_namespaces', 'list_namespaced_widget',
-    '_kinds_cache'
+    '_kinds_cache', 'read_namespaced_limit_range_status'
 ])
 def test_read_api_has_only_the_clients_reads(method):
     with pytest.raises(AttributeError):
@@ -964,3 +964,63 @@ def test_custom_objects_read_api_returns_the_continue_token(api):
                                                             limit=1)
 
     assert queues['metadata'] == {'resourceVersion': '5', 'continue': 'next'}
+
+
+def test_read_api_starts_paging_at_the_api_server(api):
+    client = api(
+        dict(_TYPED_POD_LIST,
+             metadata={
+                 'resourceVersion': '42',
+                 'continue': 'next'
+             }))
+
+    page = reads.core_api(
+        'ctx', consistency=reads.FRESH).list_pod_for_all_namespaces(limit=2)
+
+    assert page.metadata._continue == 'next'
+    assert client.calls[0][2]['query_params'] == [('limit', '2')]
+
+
+def test_in_flight_settles_followers_when_a_copy_fails(monkeypatch):
+    # pylint: disable=protected-access
+    in_flight = reads._InFlight()
+    entered = threading.Event()
+    follower_waiting = threading.Event()
+    release = threading.Event()
+
+    class _Future(futures.Future):
+
+        def result(self, timeout=None):
+            follower_waiting.set()
+            return super().result(timeout)
+
+    monkeypatch.setattr(reads, 'futures', mock.Mock(Future=_Future))
+
+    def fn():
+        entered.set()
+        release.wait(timeout=10)
+        return 'result'
+
+    def copy_result(result):
+        raise RuntimeError('cannot copy')
+
+    errors = {}
+
+    def run(role):
+        try:
+            in_flight.do('key', fn, copy_result=copy_result)
+        except RuntimeError as e:
+            errors[role] = e
+
+    leader = threading.Thread(target=run, args=('leader',))
+    leader.start()
+    assert entered.wait(timeout=10)
+    follower = threading.Thread(target=run, args=('follower',))
+    follower.start()
+    assert follower_waiting.wait(timeout=10)
+    release.set()
+    leader.join(timeout=10)
+    follower.join(timeout=10)
+
+    assert not follower.is_alive()
+    assert set(errors) == {'leader', 'follower'}

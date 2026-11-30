@@ -667,9 +667,13 @@ class _InFlight:
             followers = call.followers
         if copy_result is None:
             call.result.set_result(result)
-        else:
-            call.result.set_result(
-                [copy_result(result) for _ in range(followers)])
+            return result
+        try:
+            copies = [copy_result(result) for _ in range(followers)]
+        except BaseException as e:
+            call.result.set_exception(e)
+            raise
+        call.result.set_result(copies)
         return result
 
 
@@ -743,10 +747,12 @@ class ReadApi:
     """
 
     def __init__(self, context: Optional[str], consistency: Consistency,
-                 kinds: Dict[str, _Kind]) -> None:
+                 kinds: Dict[str, _Kind], client_api: str) -> None:
         self._context = context
         self._consistency = consistency
         self._kinds = kinds
+        # The kubernetes client API class this mirrors, e.g. 'CoreV1Api'.
+        self._client_api = client_api
 
     def __getattr__(self, method: str) -> Callable[..., Any]:
         if method.startswith('_'):
@@ -762,9 +768,10 @@ class ReadApi:
         if verb == 'read' and rest.endswith('_status'):
             rest, subresource = rest[:-len('_status')], 'status'
         kind = self._kinds.get(rest)
+        client_api = getattr(kubernetes.kubernetes.client, self._client_api)
         if (verb not in ('list', 'read') or kind is None or
             (namespaced and all_namespaces) or kind.resource.namespaced !=
-            (namespaced or all_namespaces)):
+            (namespaced or all_namespaces) or not hasattr(client_api, method)):
             raise AttributeError(f'{type(self).__name__} has no {method}().')
         resource = kind.resource
         convert = kubernetes_utils.k8s_object_converter(kind.model)
@@ -971,7 +978,7 @@ def core_api(context: Optional[str] = None,
              *,
              consistency: Consistency) -> ReadApi:
     """Reads of kubernetes.core_api(context), e.g. list_namespaced_pod()."""
-    return ReadApi(context, consistency, _CORE_KINDS)
+    return ReadApi(context, consistency, _CORE_KINDS, 'CoreV1Api')
 
 
 def apps_api(context: Optional[str] = None,
@@ -979,14 +986,14 @@ def apps_api(context: Optional[str] = None,
              consistency: Consistency) -> ReadApi:
     """Reads of kubernetes.apps_api(context), e.g. read_namespaced_deployment().
     """
-    return ReadApi(context, consistency, _APPS_KINDS)
+    return ReadApi(context, consistency, _APPS_KINDS, 'AppsV1Api')
 
 
 def batch_api(context: Optional[str] = None,
               *,
               consistency: Consistency) -> ReadApi:
     """Reads of kubernetes.batch_api(context), e.g. list_namespaced_job()."""
-    return ReadApi(context, consistency, _BATCH_KINDS)
+    return ReadApi(context, consistency, _BATCH_KINDS, 'BatchV1Api')
 
 
 def policy_api(context: Optional[str] = None,
@@ -994,7 +1001,7 @@ def policy_api(context: Optional[str] = None,
                consistency: Consistency) -> ReadApi:
     """Reads of the client's PolicyV1Api, e.g.
     list_namespaced_pod_disruption_budget()."""
-    return ReadApi(context, consistency, _POLICY_KINDS)
+    return ReadApi(context, consistency, _POLICY_KINDS, 'PolicyV1Api')
 
 
 def autoscaling_api(context: Optional[str] = None,
@@ -1002,7 +1009,7 @@ def autoscaling_api(context: Optional[str] = None,
                     consistency: Consistency) -> ReadApi:
     """Reads of the client's AutoscalingV1Api, e.g.
     list_namespaced_horizontal_pod_autoscaler()."""
-    return ReadApi(context, consistency, _AUTOSCALING_KINDS)
+    return ReadApi(context, consistency, _AUTOSCALING_KINDS, 'AutoscalingV1Api')
 
 
 def networking_api(context: Optional[str] = None,
@@ -1010,28 +1017,28 @@ def networking_api(context: Optional[str] = None,
                    consistency: Consistency) -> ReadApi:
     """Reads of kubernetes.networking_api(context), e.g. list_ingress_class().
     """
-    return ReadApi(context, consistency, _NETWORKING_KINDS)
+    return ReadApi(context, consistency, _NETWORKING_KINDS, 'NetworkingV1Api')
 
 
 def storage_api(context: Optional[str] = None,
                 *,
                 consistency: Consistency) -> ReadApi:
     """Reads of kubernetes.storage_api(context), e.g. read_storage_class()."""
-    return ReadApi(context, consistency, _STORAGE_KINDS)
+    return ReadApi(context, consistency, _STORAGE_KINDS, 'StorageV1Api')
 
 
 def node_api(context: Optional[str] = None,
              *,
              consistency: Consistency) -> ReadApi:
     """Reads of kubernetes.node_api(context), e.g. list_runtime_class()."""
-    return ReadApi(context, consistency, _NODE_KINDS)
+    return ReadApi(context, consistency, _NODE_KINDS, 'NodeV1Api')
 
 
 def auth_api(context: Optional[str] = None,
              *,
              consistency: Consistency) -> ReadApi:
     """Reads of kubernetes.auth_api(context), e.g. list_namespaced_role()."""
-    return ReadApi(context, consistency, _AUTH_KINDS)
+    return ReadApi(context, consistency, _AUTH_KINDS, 'RbacAuthorizationV1Api')
 
 
 def discovery_api(context: Optional[str] = None,
@@ -1039,7 +1046,7 @@ def discovery_api(context: Optional[str] = None,
                   consistency: Consistency) -> ReadApi:
     """Reads of the client's DiscoveryV1Api, e.g.
     list_namespaced_endpoint_slice()."""
-    return ReadApi(context, consistency, _DISCOVERY_KINDS)
+    return ReadApi(context, consistency, _DISCOVERY_KINDS, 'DiscoveryV1Api')
 
 
 def apiextensions_api(context: Optional[str] = None,
@@ -1047,14 +1054,15 @@ def apiextensions_api(context: Optional[str] = None,
                       consistency: Consistency) -> ReadApi:
     """Reads of the client's ApiextensionsV1Api, e.g.
     read_custom_resource_definition()."""
-    return ReadApi(context, consistency, _APIEXTENSIONS_KINDS)
+    return ReadApi(context, consistency, _APIEXTENSIONS_KINDS,
+                   'ApiextensionsV1Api')
 
 
 def scheduling_api(context: Optional[str] = None,
                    *,
                    consistency: Consistency) -> ReadApi:
     """Reads of the client's SchedulingV1Api, e.g. list_priority_class()."""
-    return ReadApi(context, consistency, _SCHEDULING_KINDS)
+    return ReadApi(context, consistency, _SCHEDULING_KINDS, 'SchedulingV1Api')
 
 
 def custom_objects_api(context: Optional[str] = None,

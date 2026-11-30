@@ -6,6 +6,8 @@ from unittest import mock
 
 import pytest
 
+from sky import exceptions
+from sky.adaptors import kubernetes
 from sky.provision import constants as provision_constants
 from sky.provision.kubernetes import instance
 from sky.provision.kubernetes import reads
@@ -219,6 +221,17 @@ def test_skypilot_pods_are_read_from_a_cache(monkeypatch):
     assert pods[0].metadata.name == _HEAD
     assert pods[0].status.start_time == datetime.datetime(
         2026, 11, 19, 0, 0, 10, tzinfo=datetime.timezone.utc)
+
+
+def test_skypilot_pods_a_denied_list_is_unavailable_resources(monkeypatch):
+    """Kubernetes status turns ResourcesUnavailableError into a ValueError."""
+    core = mock.MagicMock()
+    core.list_pod_for_all_namespaces.side_effect = (kubernetes.api_exception()(
+        status=403, reason='Forbidden'))
+    monkeypatch.setattr(reads, 'core_api', lambda context, *, consistency: core)
+
+    with pytest.raises(exceptions.ResourcesUnavailableError, match='403'):
+        utils.get_skypilot_pods(_CONTEXT)
 
 
 def _query_instances(monkeypatch,
