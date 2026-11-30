@@ -121,18 +121,31 @@ export function getUserRole() {
   return userRolePromise;
 }
 
-// The normalized user info apiClient.fetchImmediate stamps onto request
-// bodies (SKYPILOT_USER_ID / SKYPILOT_USER) and the volumes page gates
-// host-path deletion on. Deliberately cache-less: freshness is owned by
-// getUserRole's shared cache, so every consumer — role gates included —
-// follows the same TTL instead of a second, staler copy.
-export async function getCurrentUserInfo() {
-  const data = await getUserRole();
-  return {
+// The identity apiClient.fetchImmediate stamps onto request bodies
+// (SKYPILOT_USER_ID / SKYPILOT_USER). A signed-in user's id and name do not
+// change, so once the shared cache holds a value it is returned immediately
+// — even past the TTL — while the refresh runs in the background: request
+// dispatch never waits on a role round-trip after the first lookup.
+// Consumers that gate on the ROLE must call getUserRole() instead, which
+// waits for the refresh past the TTL.
+export function getCurrentUserInfo() {
+  const cached = cachedUserRole;
+  if (cached) {
+    if (Date.now() - cached.fetchedAt >= USER_ROLE_TTL_MS) {
+      // Serve the stale identity now; refresh for later callers.
+      getUserRole().catch(() => {});
+    }
+    return Promise.resolve({
+      id: cached.data.id || 'local',
+      name: cached.data.name || cached.data.id || 'local',
+      role: cached.data.role,
+    });
+  }
+  return getUserRole().then((data) => ({
     id: data.id || 'local',
     name: data.name || data.id || 'local',
     role: data.role,
-  };
+  }));
 }
 
 // Returns the result carried by an /api/get response.

@@ -39,7 +39,7 @@ describe('apiClient.fetch', () => {
 });
 
 describe('getCurrentUserInfo', () => {
-  test('keeps the role, which the volumes page gates delete on', async () => {
+  test('normalizes the payload, keeping the role', async () => {
     global.fetch.mockReset();
     global.fetch.mockResolvedValue(
       jsonResponse({ id: 'user-1', name: 'alice', role: 'user' })
@@ -57,9 +57,10 @@ describe('getCurrentUserInfo', () => {
     });
   });
 
-  test('follows getUserRole freshness, so role gates share one rule', async () => {
-    // The volumes page gates host-path deletion on the role from here; it
-    // must not hold a second, staler copy of the role after a promotion.
+  test('serves a stale identity without waiting, refreshing in the background', async () => {
+    // A user's id/name never change, so request dispatch (fetchImmediate)
+    // must not block on the TTL refresh; the fresh value lands for later
+    // callers. Role gates use getUserRole(), which does wait.
     global.fetch.mockReset();
     global.fetch.mockResolvedValue(
       jsonResponse({ id: 'user-1', name: 'alice', role: 'user' })
@@ -74,14 +75,32 @@ describe('getCurrentUserInfo', () => {
     dateNow.mockReturnValue(now);
     try {
       await expect(client.getCurrentUserInfo()).resolves.toMatchObject({
-        role: 'user',
+        id: 'user-1',
       });
-      // Past the shared TTL the promotion is visible through the same
-      // lookup, with no second fetch path to go stale.
-      global.fetch.mockResolvedValueOnce(
-        jsonResponse({ id: 'user-1', name: 'alice', role: 'admin' })
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+
+      // Past the TTL: the identity resolves immediately from the stale
+      // entry (no fresh round-trip awaited)...
+      let resolveRefresh;
+      global.fetch.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveRefresh = resolve;
+          })
       );
       dateNow.mockReturnValue(now + 6 * 60 * 1000);
+      await expect(client.getCurrentUserInfo()).resolves.toMatchObject({
+        id: 'user-1',
+        role: 'user',
+      });
+
+      // ...while the background refresh is in flight; once it lands, the
+      // refreshed value (a promotion, say) is what later callers get.
+      resolveRefresh(
+        jsonResponse({ id: 'user-1', name: 'alice', role: 'admin' })
+      );
+      // Let the background refresh settle before reading again.
+      await client.getUserRole();
       await expect(client.getCurrentUserInfo()).resolves.toMatchObject({
         role: 'admin',
       });
