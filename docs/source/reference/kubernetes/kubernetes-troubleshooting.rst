@@ -316,7 +316,7 @@ Pods cannot signal their own processes
 --------------------------------------
 
 **Symptom:** :code:`sky launch` on Kubernetes fails quickly with an error like
-``Pod '...' cannot signal its own processes: the node denied `kill```), or —
+``Pod '...' cannot signal its own processes: the node denied `kill```, or —
 on SkyPilot versions without this check — the launch hangs for a long time at
 runtime provisioning and finally fails with ``rsync timed out`` or
 ``connection unexpectedly closed``, even though the cluster and network are
