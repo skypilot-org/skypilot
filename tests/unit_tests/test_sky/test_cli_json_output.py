@@ -11,6 +11,7 @@ from unittest import mock
 from click import testing as cli_testing
 import pytest
 
+from sky import exceptions
 from sky.catalog import common as catalog_common
 from sky.client import sdk
 from sky.client.cli import command
@@ -689,6 +690,40 @@ class TestQueueJsonOutput:
         assert result.exit_code == 0, result.output
         parsed = json.loads(result.output)
         assert parsed == {}
+
+    @pytest.mark.parametrize('discover_clusters', [False, True])
+    def test_json_stdout_stays_parseable_when_a_cluster_query_fails(
+            self, monkeypatch, discover_clusters):
+        records = [self._make_job_record()]
+
+        def get_clusters(*args, output_stream=None, **kwargs):
+            print('Discovering clusters', file=output_stream)
+            return [{'name': 'healthy'}, {'name': 'stopped'}]
+
+        def stream_and_get(request_id, output_stream=None):
+            if request_id == 'stopped':
+                raise exceptions.ClusterNotUpError('Cluster is stopped')
+            print('Reading the job queue', file=output_stream)
+            return records
+
+        monkeypatch.setattr(command, '_get_cluster_records_and_set_ssh_config',
+                            get_clusters)
+        monkeypatch.setattr(sdk, 'queue', lambda cluster, *_: cluster)
+        monkeypatch.setattr(sdk, 'stream_and_get', stream_and_get)
+
+        runner = cli_testing.CliRunner(mix_stderr=False)
+        clusters = [] if discover_clusters else ['healthy', 'stopped']
+        result = runner.invoke(command.queue, [*clusters, '-o', 'json'])
+
+        assert result.exit_code == 0, result.output
+        parsed = json.loads(result.stdout)
+        assert set(parsed) == {'healthy'}
+        assert parsed['healthy'][0]['status'] == 'RUNNING'
+        assert 'Reading the job queue' in result.stderr
+        assert "Failed to get the job queue for cluster 'stopped'" in result.stderr
+        assert 'Cluster is stopped' in result.stderr
+        if discover_clusters:
+            assert 'Discovering clusters' in result.stderr
 
 
 class TestCostReportJsonOutput:
