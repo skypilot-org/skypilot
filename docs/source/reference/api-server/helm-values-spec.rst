@@ -1955,7 +1955,7 @@ Authentication enforced at the ingress does not stop a pod inside the cluster fr
 .. _helm-values-networkPolicy-enabled:
 
 ``networkPolicy.enabled``
-'''''''''''''''''''''''''
+^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Create the NetworkPolicy.
 
@@ -1969,7 +1969,7 @@ Default: ``false``
 .. _helm-values-networkPolicy-ingressController:
 
 ``networkPolicy.ingressController``
-'''''''''''''''''''''''''''''''''''
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Which pods count as the ingress controller (or, with :ref:`auth.externalProxy <helm-values-auth-externalProxy>`, your proxy). By default this is the ingress-nginx controller installed by this chart. When ``ingress-nginx.enabled`` is ``false``, set ``namespaceSelector`` (and optionally ``podSelector``) to select your controller or proxy; the chart refuses to render if it cannot tell where it runs, because the policy would block every client.
 
@@ -2005,7 +2005,7 @@ Default: ``null``
 .. _helm-values-networkPolicy-extraFrom:
 
 ``networkPolicy.extraFrom``
-'''''''''''''''''''''''''''
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Additional allowed sources, as standard NetworkPolicy ``from`` entries (``podSelector``, ``namespaceSelector`` or ``ipBlock``). Use it for anything else that must reach the API server directly, such as an external load balancer or an in-cluster client. An ``ipBlock`` admits every source in that range, pods included: check that the range does not also hold pod addresses (see the EKS note under :ref:`networkPolicy <helm-values-networkPolicy>`).
 
