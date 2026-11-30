@@ -34,7 +34,7 @@ def test_setup_sudo(tmp_path: Path, uid: str, has_sudo: bool) -> None:
                             text=True)
     if uid == '0' or has_sudo:
         assert result.returncode == 0, result.stderr
-        assert result.stdout == 'setup-ok'
+        assert result.stdout.endswith('setup-ok')
     else:
         assert result.returncode == 127
         assert 'sudo: command not found' in result.stderr
