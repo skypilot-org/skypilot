@@ -1328,6 +1328,9 @@ def test_workspace_admin_policy_routing(generic_cloud: str):
                 job_name=f'{name}-job',
                 job_status=[sky.ManagedJobStatus.SUCCEEDED],
                 timeout=10 * 60),
+            # The job record is in the routed workspace, not just the log.
+            f'sky jobs queue -v | grep -E "^[0-9]+ " | grep {name}-job | '
+            f'grep -w {ws}',
         ],
         teardown=(f'sky down -y {name}-a || true; '
                   f'sky down -y {name}-b --config active_workspace={ws} '
