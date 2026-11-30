@@ -15,10 +15,13 @@ import pytest
 import sqlalchemy
 import sqlalchemy_adapter
 
+from sky import exceptions
 from sky import global_user_state
 from sky import models
 from sky import skypilot_config
 from sky.users import permission
+from sky.users import resolver as resolver_lib
+from sky.utils import common
 from sky.utils.db import migration_utils
 from sky.workspaces import core
 
@@ -67,7 +70,9 @@ def service(engine, monkeypatch):
                         lambda: engine)
     monkeypatch.setattr(permission, '_policy_lock', contextlib.nullcontext)
     monkeypatch.setattr(permission, '_enforcer_instance', None)
-    monkeypatch.setattr(permission.rbac, 'get_default_role', lambda: 'user')
+    monkeypatch.setattr(permission.rbac,
+                        'get_default_role',
+                        lambda authenticated=True: 'user')
     service = permission.PermissionService()
     service._lazy_initialize()
     return service
@@ -308,6 +313,81 @@ def test_new_user_resync_adds_the_missing_grant(service, engine, monkeypatch):
                                   ('alice', 'ws-b', '*')}
 
 
+def test_new_users_resync_grants_a_batch_under_one_lock(service, engine,
+                                                        monkeypatch):
+    # Each user already holds one grant, so a lookup keyed on one user misses;
+    # ws-a is partly granted, so skipping a workspace with any grant misses.
+    service.add_workspace_policy('ws-a', ['alice'])
+    service.add_workspace_policy('ws-c', ['bob'])
+    workspaces = {
+        'ws-a': {
+            'private': True,
+            'allowed_users': ['alice', 'bob-name']
+        },
+        'ws-b': {
+            'private': True,
+            'allowed_users': ['alice']
+        },
+        'ws-c': {
+            'private': True,
+            'allowed_users': ['bob-name']
+        },
+        'ws-open': {
+            'allowed_users': ['carol']
+        },
+    }
+    config_locks = []
+    monkeypatch.setenv('IS_SKYPILOT_SERVER', '1')
+    monkeypatch.setattr(skypilot_config, 'get_nested',
+                        lambda *a, **k: copy.deepcopy(workspaces))
+    monkeypatch.setattr(skypilot_config, 'reload_config', lambda: None)
+    monkeypatch.setattr(
+        skypilot_config, 'get_skypilot_config_lock',
+        lambda *a, **k: config_locks.append(1) or contextlib.nullcontext())
+    resolver = mock.Mock()
+    resolver.entries_for.side_effect = {
+        'alice': ['alice'],
+        'bob': ['bob', 'bob-name'],
+        'carol': ['carol'],
+    }.get
+    with mock.patch('sky.users.resolver.UserResolver',
+                    return_value=resolver), _policy_commits(engine) as counts:
+        service.resync_workspace_policies_for_new_users(
+            ['alice', 'bob', 'carol', 'alice'])
+    assert config_locks == [1]
+    assert counts['commits'] == 1
+    with engine.connect() as conn:
+        rows = conn.execute(
+            sqlalchemy.text('SELECT v0, v1, v2 FROM casbin_rule '
+                            'WHERE ptype = \'p\'')).fetchall()
+    # A list, not a set: an existing or repeated grant must not be re-inserted.
+    assert sorted(tuple(r) for r in rows) == [('alice', 'ws-a', '*'),
+                                              ('alice', 'ws-b', '*'),
+                                              ('bob', 'ws-a', '*'),
+                                              ('bob', 'ws-c', '*')]
+
+
+def test_new_user_resync_ignores_a_username_that_is_another_users_id(
+        service, engine, monkeypatch):
+    # 'c0ffee00' is alice's id; bob's username happens to equal it.
+    workspaces = {'ws-a': {'private': True, 'allowed_users': ['c0ffee00']}}
+    monkeypatch.setenv('IS_SKYPILOT_SERVER', '1')
+    monkeypatch.setattr(skypilot_config, 'get_nested',
+                        lambda *a, **k: copy.deepcopy(workspaces))
+    monkeypatch.setattr(skypilot_config, 'reload_config', lambda: None)
+    monkeypatch.setattr(skypilot_config, 'get_skypilot_config_lock',
+                        lambda *a, **k: contextlib.nullcontext())
+    users = [
+        models.User(id='c0ffee00', name='alice'),
+        models.User(id='b0b0b0b0', name='c0ffee00')
+    ]
+    with mock.patch('sky.users.resolver.UserResolver',
+                    return_value=resolver_lib.UserResolver(users, [])):
+        service.resync_workspace_policies_for_new_users(
+            ['c0ffee00', 'b0b0b0b0'])
+    assert _rows(engine, 'p') == {('c0ffee00', 'ws-a', '*')}
+
+
 def _startup_patches(monkeypatch, service, rules_complete):
     monkeypatch.setattr(
         permission.rbac, 'get_role_permissions', lambda **_: {
@@ -365,6 +445,84 @@ def test_startup_keeps_role_rules_when_plugin_rules_failed(
     # Without every plugin's rules, a missing rule may be one of theirs.
     assert (plugin_rule in rows) is not rules_complete
     assert ('alice', 'gone', '*') not in rows
+
+
+def test_startup_restores_the_server_rows_name(service, engine, monkeypatch):
+    """A same-host CLI request renames the SERVER_ID row to the local user;
+    startup must write the server's own name back, not refuse it."""
+    real_upsert = global_user_state.add_or_update_user
+    _startup_patches(monkeypatch, service, rules_complete=True)
+    monkeypatch.setattr(global_user_state, 'add_or_update_user', real_upsert)
+    monkeypatch.setattr(global_user_state._db_manager, '_engine', engine)
+    users = global_user_state.user_table
+    with engine.begin() as conn:
+        conn.execute(
+            sqlalchemy.insert(users).values(id=common.SERVER_ID,
+                                            name='localuser'))
+
+    service._maybe_initialize_policies()
+
+    assert global_user_state.get_user(common.SERVER_ID).name == common.SERVER_ID
+
+
+def _seed_user(engine, monkeypatch, name, user_type):
+    monkeypatch.setattr(global_user_state._db_manager, '_engine', engine)
+    with engine.begin() as conn:
+        conn.execute(
+            sqlalchemy.insert(global_user_state.user_table).values(
+                id='abcd1234', name=name, password='pw', type=user_type))
+
+
+@pytest.mark.parametrize('return_user', [False, True])
+def test_upsert_refuses_rebind(engine, monkeypatch, return_user):
+    """Both dialects' write statements refuse a colliding name."""
+    _seed_user(engine, monkeypatch, 'alice', 'basic')
+
+    with pytest.raises(exceptions.UserIdConflictError):
+        global_user_state.add_or_update_user(models.User(id='abcd1234',
+                                                         name='mallory',
+                                                         user_type='sso'),
+                                             return_user=return_user)
+
+    row = global_user_state.get_user('abcd1234')
+    assert (row.name, row.password, row.user_type) == ('alice', 'pw', 'basic')
+
+
+@pytest.mark.parametrize('stored_type', ['sso', None, 'system'])
+@pytest.mark.parametrize('incoming_type', [None, 'system'])
+@pytest.mark.parametrize('return_user', [False, True])
+def test_unauthenticated_rename_spares_logged_in_rows(engine, monkeypatch,
+                                                      stored_type,
+                                                      incoming_type,
+                                                      return_user):
+    """`sky api login` saves the server-assigned id, so a credential-less
+    loopback request can carry a logged-in user's id: it must not rename
+    that row, or the user's next login is refused. The server's own (SYSTEM)
+    rows rename any row. Covers both the read-first path and the statement,
+    so the two copies of the rule must agree."""
+    _seed_user(engine, monkeypatch, 'alice@example.com', stored_type)
+
+    result = global_user_state.add_or_update_user(models.User(
+        id='abcd1234', name='osuser', user_type=incoming_type),
+                                                  return_user=return_user,
+                                                  allow_rename=True)
+
+    renamed = incoming_type == 'system' or stored_type != 'sso'
+    name = 'osuser' if renamed else 'alice@example.com'
+    if return_user:
+        assert result[0] is False
+        assert result[1].name == name
+    else:
+        assert result is False
+    row = global_user_state.get_user('abcd1234')
+    assert (row.name, row.user_type) == (name, (incoming_type or stored_type)
+                                         if renamed else stored_type)
+    if not renamed:
+        # The owner's next login still matches its row.
+        assert global_user_state.add_or_update_user(
+            models.User(id='abcd1234',
+                        name='alice@example.com',
+                        user_type=stored_type)) is False
 
 
 def _add_user_row(engine, user_id):

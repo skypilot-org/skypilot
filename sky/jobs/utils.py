@@ -140,6 +140,12 @@ _JOB_CANCELLED_MESSAGE = (
 # update the state.
 _FINAL_JOB_STATUS_WAIT_TIMEOUT_SECONDS = 120
 
+# A launch request marked ended may still be unwinding in its worker process.
+_SUBMISSION_END_GRACE_SECONDS = 120
+# A launch request missing from this API server's request store may be running
+# on another API server whose request store is not shared with this one.
+_SUBMISSION_UNSEEN_REQUEST_TIMEOUT_SECONDS = 3600
+
 # Terminal task statuses for which the controller downloads the task's logs
 # from its cluster and records their local path.
 _STATUSES_WITH_PERSISTED_LOGS = (
@@ -922,6 +928,43 @@ def controller_process_alive(record: managed_job_state.ControllerPidRecord,
         return False
 
 
+def _interrupted_submission_reason(
+        job_id: int, created_at: Optional[float],
+        requests: Dict[str, Optional['requests_lib.Request']]) -> Optional[str]:
+    """Why an INACTIVE job can no longer reach the scheduler, else None.
+
+    Only the request that created the job moves it from INACTIVE to WAITING,
+    so once that request has ended the job stays INACTIVE for good.
+
+    Args:
+        job_id: The INACTIVE job.
+        created_at: When the job's first task row was written.
+        requests: Requests already looked up in this pass, by id; the jobs of
+            one launch share a request. Filled in as a side effect.
+    """
+    request_id = managed_job_state.get_submission_request_id(job_id)
+    if request_id is None:
+        return None
+    if request_id not in requests:
+        requests[request_id] = requests_lib.get_request(
+            request_id, fields=['status', 'finished_at'])
+    request = requests[request_id]
+    now = time.time()
+    if request is None:
+        if (created_at is None or
+                now - created_at < _SUBMISSION_UNSEEN_REQUEST_TIMEOUT_SECONDS):
+            return None
+    elif (request.status in requests_lib.RequestStatus.active_statuses() or
+          (request.finished_at is not None and
+           now - request.finished_at < _SUBMISSION_END_GRACE_SECONDS)):
+        return None
+    ended = ('no longer exists'
+             if request is None else f'ended as {request.status.value}')
+    return (f'The job was never submitted: its launch request {request_id} '
+            f'{ended} before the job reached the scheduler. Launch the job '
+            'again.')
+
+
 def update_managed_jobs_statuses(job_id: Optional[int] = None):
     """Update managed job status if the controller process failed abnormally.
 
@@ -985,6 +1028,7 @@ def update_managed_jobs_statuses(job_id: Optional[int] = None):
         # job_id is already terminal, or if job_id is None, there are no jobs
         # that need to be checked.
         return
+    submission_requests: Dict[str, Optional['requests_lib.Request']] = {}
 
     for job_id in job_ids:
         assert job_id is not None
@@ -1027,10 +1071,22 @@ def update_managed_jobs_statuses(job_id: Optional[int] = None):
                 # status is FAILED_DRIVER or FAILED.
                 logger.error('Failed to setup the cloud dependencies for '
                              'the managed job.')
-            elif (schedule_state in [
-                    managed_job_state.ManagedJobScheduleState.INACTIVE,
-                    managed_job_state.ManagedJobScheduleState.WAITING,
-            ]):
+            elif (schedule_state ==
+                  managed_job_state.ManagedJobScheduleState.INACTIVE):
+                interrupted = _interrupted_submission_reason(
+                    job_id, tasks[0]['created_at'], submission_requests)
+                if interrupted is not None:
+                    logger.error(f'Job {job_id}: {interrupted}')
+                    managed_job_state.set_failed(
+                        job_id,
+                        task_id=None,
+                        failure_type=managed_job_state.ManagedJobStatus.
+                        FAILED_CONTROLLER,
+                        failure_reason=interrupted)
+                    scheduler.job_done(job_id, idempotent=True)
+                continue
+            elif (schedule_state ==
+                  managed_job_state.ManagedJobScheduleState.WAITING):
                 # It is expected that the controller hasn't been started yet.
                 continue
             elif (schedule_state ==
@@ -1877,7 +1933,8 @@ def cancel_jobs_by_id(job_ids: Optional[List[int]],
                       cancel_launched_from: bool = True) -> str:
     """Cancel jobs by id.
 
-    If job_ids is None, cancel all jobs.
+    If job_ids is None, cancel all of the user's jobs, or with all_users,
+    every job in the current workspace.
 
     Args:
         cancel_request_info: who requested the cancellation, recorded in each
@@ -1889,14 +1946,19 @@ def cancel_jobs_by_id(job_ids: Optional[List[int]],
             tree). False when the caller already holds the full list, e.g.
             the controller sweep.
     """
+    if current_workspace is None:
+        current_workspace = constants.SKYPILOT_DEFAULT_WORKSPACE
     if job_ids is None:
+        # All users' jobs: only the active workspace's, so the reply never
+        # lists ids from other workspaces. Own jobs keep the skipped hint.
         job_ids = managed_job_state.get_nonterminal_job_ids_by_name(
-            None, user_hash, all_users)
+            None,
+            user_hash,
+            all_users,
+            workspaces={current_workspace} if all_users else None)
     job_ids = list(set(job_ids))
     if not job_ids:
         return 'No job to cancel.'
-    if current_workspace is None:
-        current_workspace = constants.SKYPILOT_DEFAULT_WORKSPACE
 
     # Cancelling a job takes every job launched under it, at any depth: a
     # job launched from inside a managed job records that job as its parent
@@ -2084,8 +2146,11 @@ def cancel_job_by_name(
         graceful: bool = False,
         graceful_timeout: Optional[int] = None,
         cancel_request_info: Optional[CancelRequestInfo] = None) -> str:
-    """Cancel a job by name."""
-    job_ids = managed_job_state.get_nonterminal_job_ids_by_name(job_name)
+    """Cancel a job by name, looked up in the active workspace only."""
+    if current_workspace is None:
+        current_workspace = constants.SKYPILOT_DEFAULT_WORKSPACE
+    job_ids = managed_job_state.get_nonterminal_job_ids_by_name(
+        job_name, workspaces={current_workspace})
     if not job_ids:
         return f'No running job found with name {job_name!r}.'
     if len(job_ids) > 1:
@@ -2104,8 +2169,11 @@ def cancel_jobs_by_pool(
         pool_name: str,
         current_workspace: Optional[str] = None,
         cancel_request_info: Optional[CancelRequestInfo] = None) -> str:
-    """Cancel all jobs in a pool."""
-    job_ids = managed_job_state.get_nonterminal_job_ids_by_pool(pool_name)
+    """Cancel all jobs in a pool in the active workspace."""
+    if current_workspace is None:
+        current_workspace = constants.SKYPILOT_DEFAULT_WORKSPACE
+    job_ids = managed_job_state.get_nonterminal_job_ids_by_pool(
+        pool_name, workspaces={current_workspace})
     if not job_ids:
         return f'No running job found in pool {pool_name!r}.'
     return cancel_jobs_by_id(job_ids,
@@ -3410,6 +3478,8 @@ def dump_managed_job_queue(
     submitted_after: Optional[float] = None,
     submitted_before: Optional[float] = None,
     include_tree: bool = False,
+    after_job_id: Optional[int] = None,
+    include_counts: bool = True,
 ) -> str:
     # Passed by name: this is called from generated code that pins the
     # arguments it knows about, and the parameter list has outgrown the point
@@ -3425,13 +3495,15 @@ def dump_managed_job_queue(
                               infra_match=infra_match,
                               page=page,
                               limit=limit,
+                              after_job_id=after_job_id,
                               user_hashes=user_hashes,
                               statuses=statuses,
                               fields=fields,
                               sort_by=sort_by,
                               sort_order=sort_order,
                               submitted_after=submitted_after,
-                              submitted_before=submitted_before))
+                              submitted_before=submitted_before,
+                              include_counts=include_counts))
 
 
 def _update_fields(fields: List[str],) -> Tuple[List[str], bool]:
@@ -3770,6 +3842,25 @@ def _reject_tree_lookup_extras(job_ids, workspace_match, name_match, pool_match,
                          f'got {", ".join(given)}.')
 
 
+def check_queue_cursor(after_job_id: Optional[int], page: Optional[int],
+                       limit: Optional[int], sort_by: Optional[str]) -> None:
+    """Raises ValueError when the queue cannot be paged by `after_job_id`.
+
+    The cursor is the last top-level job of the previous page in job id
+    order, so it needs a page size, no page number past the first, and the
+    job id order.
+    """
+    if after_job_id is None:
+        return
+    if limit is None:
+        raise ValueError('after_job_id requires limit.')
+    if page not in (None, 1):
+        raise ValueError('after_job_id cannot be combined with page.')
+    if sort_by not in (None, 'job_id', 'id'):
+        raise ValueError('after_job_id requires sorting by job id, got '
+                         f'sort_by={sort_by!r}.')
+
+
 def get_managed_job_queue(
     skip_finished: bool = False,
     accessible_workspaces: Optional[List[str]] = None,
@@ -3789,6 +3880,8 @@ def get_managed_job_queue(
     submitted_before: Optional[float] = None,
     status_expr: Optional['sqlalchemy.ColumnElement'] = None,
     include_tree: bool = False,
+    after_job_id: Optional[int] = None,
+    include_counts: bool = True,
 ) -> Dict[str, Any]:
     """Get the managed job queue.
 
@@ -3816,10 +3909,18 @@ def get_managed_job_queue(
             the jobs launched under it, at any depth. The ids are resolved to
             their tree roots first, so ids from the same tree return that
             tree once. The total and the status counts cover the trees.
+        after_job_id: With limit, the page of top-level jobs after this one
+            in job id order. The total and the status counts ignore it.
+        include_counts: Whether to compute total, total_no_filter,
+            status_counts and infra_options. Each reads every matching job;
+            without it they are None and a page costs only its own rows.
 
     Returns:
         A dictionary containing the managed job queue.
     """
+    check_queue_cursor(after_job_id, page, limit, sort_by)
+    if after_job_id is not None and page is None:
+        page = 1
     tree_root_ids: Optional[List[int]] = None
     if include_tree:
         _reject_tree_lookup_extras(job_ids, workspace_match, name_match,
@@ -3841,39 +3942,44 @@ def get_managed_job_queue(
     if fields:
         updated_fields, cluster_handle_required = _update_fields(fields)
 
-    total_no_filter = managed_job_state.get_managed_jobs_total()
+    total_no_filter: Optional[int] = None
+    infra_options: Optional[List[str]] = None
+    status_counts: Optional[Dict[str, int]] = None
+    if include_counts:
+        total_no_filter = managed_job_state.get_managed_jobs_total()
 
-    # The values the dashboard's Infra filter offers. Computed over the same
-    # set the counts are, and without `infra_match`, so picking one option
-    # does not hide the others. See `get_infra_options_with_filters`.
-    infra_options = managed_job_state.get_infra_options_with_filters(
-        job_ids=job_ids,
-        tree_root_ids=tree_root_ids,
-        accessible_workspaces=accessible_workspaces,
-        workspace_match=workspace_match,
-        name_match=name_match,
-        pool_match=pool_match,
-        user_hashes=user_hashes,
-        skip_finished=skip_finished,
-        submitted_after=submitted_after,
-        submitted_before=submitted_before,
-    )
+        # The values the dashboard's Infra filter offers. Computed over the
+        # same set the counts are, and without `infra_match`, so picking one
+        # option does not hide the others. See
+        # `get_infra_options_with_filters`.
+        infra_options = managed_job_state.get_infra_options_with_filters(
+            job_ids=job_ids,
+            tree_root_ids=tree_root_ids,
+            accessible_workspaces=accessible_workspaces,
+            workspace_match=workspace_match,
+            name_match=name_match,
+            pool_match=pool_match,
+            user_hashes=user_hashes,
+            skip_finished=skip_finished,
+            submitted_after=submitted_after,
+            submitted_before=submitted_before,
+        )
 
-    status_counts = managed_job_state.get_status_count_with_filters(
-        fields=fields,
-        job_ids=job_ids,
-        tree_root_ids=tree_root_ids,
-        accessible_workspaces=accessible_workspaces,
-        workspace_match=workspace_match,
-        name_match=name_match,
-        pool_match=pool_match,
-        infra_match=infra_match,
-        user_hashes=user_hashes,
-        skip_finished=skip_finished,
-        submitted_after=submitted_after,
-        submitted_before=submitted_before,
-        status_expr=status_expr,
-    )
+        status_counts = managed_job_state.get_status_count_with_filters(
+            fields=fields,
+            job_ids=job_ids,
+            tree_root_ids=tree_root_ids,
+            accessible_workspaces=accessible_workspaces,
+            workspace_match=workspace_match,
+            name_match=name_match,
+            pool_match=pool_match,
+            infra_match=infra_match,
+            user_hashes=user_hashes,
+            skip_finished=skip_finished,
+            submitted_after=submitted_after,
+            submitted_before=submitted_before,
+            status_expr=status_expr,
+        )
 
     jobs, total = managed_job_state.get_managed_jobs_with_filters(
         fields=updated_fields,
@@ -3891,9 +3997,11 @@ def get_managed_job_queue(
         submitted_before=submitted_before,
         page=page,
         limit=limit,
+        after_job_id=after_job_id,
         sort_by=sort_by,
         sort_order=sort_order,
         status_expr=status_expr,
+        count_total=include_counts,
     )
 
     if cluster_handle_required:
@@ -4882,6 +4990,18 @@ INCLUDE_TREE_UNSUPPORTED_MESSAGE = (
 # The managed jobs version that first accepted `include_tree`.
 INCLUDE_TREE_MANAGED_JOBS_VERSION = 27
 
+# Same for `after_job_id`: a controller that predates it would return the
+# first page again.
+QUEUE_CURSOR_UNSUPPORTED_MARKER = 'SKYPILOT_QUEUE_CURSOR_UNSUPPORTED'
+QUEUE_CURSOR_UNSUPPORTED_MESSAGE = (
+    'The jobs controller does not support paging managed jobs by job id. '
+    'Launching your next managed job updates the controller automatically; '
+    'try again after that.')
+# The managed jobs version that first accepted `after_job_id`.
+QUEUE_CURSOR_MANAGED_JOBS_VERSION = 28
+# The managed jobs version that first accepted `include_counts`.
+QUEUE_COUNTS_MANAGED_JOBS_VERSION = 30
+
 
 class ManagedJobCodeGen:
     """Code generator for managed job utility functions.
@@ -4935,6 +5055,8 @@ class ManagedJobCodeGen:
         submitted_after: Optional[float] = None,
         submitted_before: Optional[float] = None,
         include_tree: bool = False,
+        after_job_id: Optional[int] = None,
+        include_counts: bool = True,
     ) -> str:
         marker = INFRA_FILTER_UNSUPPORTED_MARKER
         message = INFRA_FILTER_UNSUPPORTED_MESSAGE
@@ -4942,6 +5064,10 @@ class ManagedJobCodeGen:
         tree_marker = INCLUDE_TREE_UNSUPPORTED_MARKER
         tree_message = INCLUDE_TREE_UNSUPPORTED_MESSAGE
         tree_version = INCLUDE_TREE_MANAGED_JOBS_VERSION
+        cursor_marker = QUEUE_CURSOR_UNSUPPORTED_MARKER
+        cursor_message = QUEUE_CURSOR_UNSUPPORTED_MESSAGE
+        cursor_version = QUEUE_CURSOR_MANAGED_JOBS_VERSION
+        counts_version = QUEUE_COUNTS_MANAGED_JOBS_VERSION
         code = textwrap.dedent(f"""\
         # An infra filter a controller cannot apply must be an error, not a
         # silently wider answer: unlike every other filter here, dropping it
@@ -4955,6 +5081,12 @@ class ManagedJobCodeGen:
         _include_tree = {include_tree!r}
         if _include_tree and managed_job_version < {tree_version}:
             raise RuntimeError('{tree_marker}: {tree_message}')
+        # Same for after_job_id: an old controller would return the first
+        # page again.
+        _after_job_id = {after_job_id!r}
+        if (_after_job_id is not None and
+                managed_job_version < {cursor_version}):
+            raise RuntimeError('{cursor_marker}: {cursor_message}')
         # Filter out is_primary_in_job_group for older controllers (< 15)
         _fields = {fields!r}
         if managed_job_version < 15 and _fields is not None:
@@ -5062,7 +5194,7 @@ class ManagedJobCodeGen:
                                 sort_order={sort_order!r},
                                 submitted_after={submitted_after!r},
                                 submitted_before={submitted_before!r})
-        else:
+        elif managed_job_version < {cursor_version}:
             job_table = utils.dump_managed_job_queue(
                                 skip_finished={skip_finished},
                                 accessible_workspaces={accessible_workspaces!r},
@@ -5081,6 +5213,30 @@ class ManagedJobCodeGen:
                                 sort_order={sort_order!r},
                                 submitted_after={submitted_after!r},
                                 submitted_before={submitted_before!r})
+        else:
+            # An older controller computes the counts whatever was asked.
+            _counts = ({{'include_counts': {include_counts!r}}}
+                       if managed_job_version >= {counts_version} else {{}})
+            job_table = utils.dump_managed_job_queue(
+                                skip_finished={skip_finished},
+                                accessible_workspaces={accessible_workspaces!r},
+                                job_ids={job_ids!r},
+                                include_tree=_include_tree,
+                                workspace_match={workspace_match!r},
+                                name_match={name_match!r},
+                                pool_match={pool_match!r},
+                                infra_match={infra_match!r},
+                                page={page!r},
+                                limit={limit!r},
+                                after_job_id=_after_job_id,
+                                user_hashes={user_hashes!r},
+                                statuses={statuses!r},
+                                fields=_fields,
+                                sort_by={sort_by!r},
+                                sort_order={sort_order!r},
+                                submitted_after={submitted_after!r},
+                                submitted_before={submitted_before!r},
+                                **_counts)
         print(job_table, flush=True)
         """)
         return cls._build(code)
@@ -5233,6 +5389,17 @@ class ManagedJobCodeGen:
         # Get controller version
         controller_version = controller_constants.SKYLET_VERSION
         print(f"controller_version:{controller_version}", flush=True)
+        """)
+        return cls._build(code)
+
+    @classmethod
+    def get_job_spec(cls, job_id: int) -> str:
+        """Generate code to print one job's stored spec (DAG YAML)."""
+        code = textwrap.dedent(f"""\
+        from sky.jobs import file_content_utils
+        from sky.utils import message_utils
+        dag_yaml = file_content_utils.get_job_dag_content({job_id!r})
+        print(message_utils.encode_payload(dag_yaml), end="", flush=True)
         """)
         return cls._build(code)
 

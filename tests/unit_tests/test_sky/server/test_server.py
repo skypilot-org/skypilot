@@ -14,12 +14,16 @@ import zipfile
 
 import fastapi
 from fastapi import testclient
+import filelock
 import prometheus_client as prom
 import pytest
+import sqlalchemy
+from sqlalchemy.ext import asyncio as sqlalchemy_asyncio
 import uvicorn
 
 from sky import core
 from sky import models
+from sky.jobs import state as managed_job_state
 from sky.schemas.api import responses as api_responses
 from sky.server import common as server_common
 from sky.server import constants as server_constants
@@ -119,6 +123,10 @@ def test_no_deploy_flag_uses_default_workers(mock_executor_start,
     assert call_args['port'] == 46580
 
 
+# Server-side apply always names the workspace the request runs in.
+_SERVER_APPLIED_CONFIG = config_utils.Config({'active_workspace': 'default'})
+
+
 @pytest.mark.asyncio
 async def test_validate_keeps_the_shared_log_handler():
     """`/validate` runs in a thread of the API server process.
@@ -142,7 +150,7 @@ async def test_validate_keeps_the_shared_log_handler():
          mock.patch('sky.server.server.dag_utils.load_chain_dag_from_yaml_str',
                    return_value=mock_dag), \
          mock.patch('sky.server.server.admin_policy_utils.apply',
-                   return_value=(mock_dag, config_utils.Config())), \
+                   return_value=(mock_dag, _SERVER_APPLIED_CONFIG)), \
          mock.patch.object(mock_dag, 'validate'):
         await server.validate(mock_validate_body, mock_request)
 
@@ -166,7 +174,7 @@ async def test_validate():
          mock.patch('sky.server.server.dag_utils.load_chain_dag_from_yaml_str',
                    return_value=mock_dag), \
          mock.patch('sky.server.server.admin_policy_utils.apply',
-                   return_value=(mock_dag, config_utils.Config())), \
+                   return_value=(mock_dag, _SERVER_APPLIED_CONFIG)), \
          mock.patch.object(mock_dag, 'validate') as mock_validate:
         # Call validate endpoint
         await server.validate(mock_validate_body, mock_request)
@@ -180,7 +188,7 @@ async def test_validate():
          mock.patch('sky.server.server.dag_utils.load_chain_dag_from_yaml_str',
                    return_value=mock_dag), \
          mock.patch('sky.server.server.admin_policy_utils.apply',
-                   return_value=(mock_dag, config_utils.Config())), \
+                   return_value=(mock_dag, _SERVER_APPLIED_CONFIG)), \
          mock.patch.object(mock_dag, 'validate',
                           side_effect=ValueError(error_msg)):
         with pytest.raises(fastapi.HTTPException) as exc_info:
@@ -201,7 +209,7 @@ async def test_validate():
          mock.patch('sky.server.server.dag_utils.load_chain_dag_from_yaml_str',
                    return_value=mock_dag), \
          mock.patch('sky.server.server.admin_policy_utils.apply',
-                   return_value=(mock_dag, config_utils.Config())), \
+                   return_value=(mock_dag, _SERVER_APPLIED_CONFIG)), \
          mock.patch.object(mock_dag, 'validate',
                           side_effect=slow_validate):
         # Start validation in background
@@ -280,7 +288,7 @@ def test_server_run_uses_uvloop(mock_asyncio_run, mock_hijack_sys_attrs):
     """Test that Server.run uses uvloop event loop policy."""
     from sky.server.uvicorn import Server
 
-    threads_before = len(threading.enumerate())
+    threads_before = set(threading.enumerate())
 
     config = uvicorn.Config(app='sky.server.server:app',
                             host='127.0.0.1',
@@ -320,8 +328,12 @@ def test_server_run_uses_uvloop(mock_asyncio_run, mock_hijack_sys_attrs):
         server_instance.run()
 
     mock_asyncio_run.assert_called_once()
-    threads_after = len(threading.enumerate())
-    assert threads_after == threads_before
+    # A leak is a thread run() started that is still alive. Comparing counts
+    # instead would also fail when a thread left by an earlier test on this
+    # worker (e.g., an idle anyio worker from a TestClient request) exits
+    # meanwhile, which is not a leak.
+    leaked = set(threading.enumerate()) - threads_before
+    assert not leaked, f'Server.run() leaked threads: {leaked}'
 
     # Check uvloop policy was set (if uvloop is available)
     if uvloop_available:
@@ -347,6 +359,20 @@ async def test_all_contexts_scopes_authenticated_users(auth_user, func):
 
     _, kwargs = mock_schedule.call_args
     assert kwargs['func'] is func
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('auth_user',
+                         [models.User(id='alice-id', name='alice'), None])
+async def test_dashboard_config_scopes_local_contexts_to_caller(
+        monkeypatch, auth_user):
+    seen = []
+    monkeypatch.setattr(server, '_get_local_contexts',
+                        lambda user: seen.append(user) or [])
+    request = mock.MagicMock()
+    request.state.auth_user = auth_user
+    await server.dashboard_config(request)
+    assert seen == [auth_user]
 
 
 @pytest.mark.asyncio
@@ -789,6 +815,73 @@ async def test_cleanup_blobs_blob_of_live_service_not_deleted(tmp_path):
             await server.cleanup_unreferenced_file_mounts()
 
     assert blob_path.exists(), 'Blob of a live service should not be deleted'
+
+
+@pytest.fixture
+def _jobs_db(tmp_path, monkeypatch):
+    """An isolated SQLite managed-jobs DB (as in jobs/test_state.py)."""
+    db_path = tmp_path / 'managed_jobs_testing.db'
+    engine = sqlalchemy.create_engine(f'sqlite:///{db_path}')
+    async_engine = sqlalchemy_asyncio.create_async_engine(
+        f'sqlite+aiosqlite:///{db_path}', connect_args={'timeout': 30})
+
+    @contextlib.contextmanager
+    def _tmp_db_lock(_section: str):
+        with filelock.FileLock(str(tmp_path / f'.{_section}.lock'), timeout=10):
+            yield
+
+    monkeypatch.setattr(managed_job_state.migration_utils, 'db_lock',
+                        _tmp_db_lock)
+    monkeypatch.setattr(managed_job_state._db_manager, '_engine', engine)
+    monkeypatch.setattr(managed_job_state._db_manager, '_engine_async',
+                        async_engine)
+    managed_job_state.create_table(engine)
+    yield engine
+
+
+def _add_pending_job(blob_id):
+    job_id = managed_job_state.set_job_info_without_job_id(
+        name='j',
+        workspace='default',
+        entrypoint='sky jobs launch',
+        pool=None,
+        pool_hash=None,
+        user_hash='userA',
+        file_mounts_blob_id=blob_id)
+    managed_job_state.set_pending(job_id, 0, 'task', 'r', '{}', None,
+                                  time.time())
+
+
+@pytest.mark.asyncio
+async def test_cleanup_blobs_live_job_pins_only_the_blob_it_recorded(
+        tmp_path, _jobs_db):
+    """A live job whose sources were staged to a bucket records no blob, so its
+    upload is reclaimed after the grace period. A live job that still reads
+    its blob keeps it."""
+    clients_dir = tmp_path / 'clients'
+    blobs_dir = _make_blobs_dir(clients_dir, user='userA')
+    old_mtime = time.time() - 7200  # 2 hours ago
+    staged_blob_id = 'c' * 64
+    read_blob = _create_blob(blobs_dir, _BLOB_HEX, old_mtime)
+    staged_blob = _create_blob(blobs_dir, staged_blob_id, old_mtime)
+    _add_pending_job(_BLOB_HEX)
+    _add_pending_job(None)
+
+    with mock.patch.object(server_common, 'API_SERVER_CLIENT_DIR',
+                           clients_dir), \
+         mock.patch('sky.server.requests.requests'
+                    '.get_active_file_mounts_blob_ids',
+                    return_value=set()), \
+         mock.patch('sky.serve.serve_state.get_active_file_mounts_blob_ids',
+                    return_value=set()), \
+         mock.patch('asyncio.sleep',
+                    side_effect=_mock_sleep_cancel()):
+        with pytest.raises(asyncio.CancelledError):
+            await server.cleanup_unreferenced_file_mounts()
+
+    assert read_blob.exists(), 'Blob a live job reads should not be deleted'
+    assert not staged_blob.exists(), (
+        'Blob of a job staged to a bucket should be deleted')
 
 
 # --- Tests for _resolve_dynamic_route ---
@@ -1242,7 +1335,7 @@ def test_dashboard_config_endpoint_serializes_external_links(monkeypatch):
             'label': 'Malformed entry without regex or url',
         }])
     monkeypatch.setattr(server, '_get_local_contexts',
-                        lambda: ['kind-local-named'])
+                        lambda user: ['kind-local-named'])
 
     client = TestClient(server.app)
     response = client.get('/dashboard_config')
@@ -1290,7 +1383,7 @@ def test_dashboard_config_endpoint_sanitizes_scope(monkeypatch):
             'url': 'https://wiki.internal.example.com',
             'scope': 'cluster',
         }])
-    monkeypatch.setattr(server, '_get_local_contexts', lambda: [])
+    monkeypatch.setattr(server, '_get_local_contexts', lambda user: [])
 
     client = TestClient(server.app)
     response = client.get('/dashboard_config')
@@ -1328,7 +1421,7 @@ def test_dashboard_config_endpoint_omits_local_contexts_on_failure(monkeypatch):
     monkeypatch.setattr(skypilot_config, 'get_nested',
                         lambda keys, default: default)
 
-    def _boom():
+    def _boom(user):
         raise RuntimeError('kubeconfig exploded')
 
     monkeypatch.setattr(server, '_get_local_contexts', _boom)

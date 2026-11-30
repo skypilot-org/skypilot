@@ -287,7 +287,7 @@ Below is the configuration syntax and some example values. See detailed explanat
       env: "-e YOUR_CUSTOM=YOUR_VAL"
 
   :ref:`rbac <config-yaml-rbac>`:
-    :ref:`default_role <config-yaml-rbac-default-role>`: admin
+    :ref:`default_role <config-yaml-rbac-default-role>`: user
     :ref:`allow_impersonation <config-yaml-rbac-allow-impersonation>`: false
 
   :ref:`db <config-yaml-db>`: postgresql://postgres@localhost/skypilot
@@ -3017,7 +3017,9 @@ Supported fields:
     metrics from several clusters. Without a filter, all series returned by
     ``url`` are attributed to this cluster. Clusters sharing a ``url``
     automatically exclude each other's filtered slices, so a fleet is never
-    counted twice.
+    counted twice. URLs are compared as text: give Prometheus servers that
+    run on different login nodes distinct URLs (for example the node's
+    hostname rather than ``localhost``).
   - ``via``: Name of another Slurm cluster whose login node runs the
     ``/federate`` request instead of this cluster's own, for a central
     Prometheus reachable from only some login nodes. The fetched series are
@@ -3122,6 +3124,7 @@ Advanced OCI configuration (optional).
 
 ``oci_config_profile``
     The profile name in ``~/.oci/config`` to use for launching instances.
+    A region-specific section can name a different profile for that region; ``sky check`` probes every profile named this way, and the key and token files of all of them are copied to clusters.
     Default: ``DEFAULT``
 
 ``compartment_ocid``
@@ -3526,9 +3529,25 @@ RBAC configuration (optional).
 ``rbac.default_role``
 ~~~~~~~~~~~~~~~~~~~~~
 
-Default role for users (optional).  Either ``admin`` or ``user``.
+Default role for new users (optional).  Either ``admin`` or ``user``.
 
-If not specified, the default role is ``admin``.
+If not specified:
+
+- Users the API server authenticates (through SSO, an auth proxy or the API
+  server's own basic auth) and service accounts created without a role get
+  ``user``.
+- Requests that reach the API server without authentication, such as those to
+  an API server that only uses basic auth on its ingress, run as ``admin``.
+
+If specified, new users get this role instead. Existing users keep their roles.
+
+When it is unset and no user or service account that can still log in holds
+``admin``, the first new user who logs in through an auth proxy or OAuth2 proxy
+gets ``admin``, so a deployment without a usable administrator is not locked
+out. Admins that can no longer log in do not count: basic-auth users once
+the API server's basic auth is turned off, and service accounts whose tokens
+have all expired.
+This applies again if every admin is later removed.
 
 .. TODO(aylei): Refine this after unified authentication.
 

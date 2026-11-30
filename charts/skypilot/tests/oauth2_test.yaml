@@ -13,6 +13,8 @@ tests:
     set:
       auth.oauth.enabled: false
       ingress.oauth2-proxy.enabled: false
+      # No auth at all: the chart refuses to render without an explicit opt-in.
+      auth.allowUnauthenticated: true
     asserts:
       - hasDocuments:
           count: 0
