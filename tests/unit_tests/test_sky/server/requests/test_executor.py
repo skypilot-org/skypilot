@@ -1556,12 +1556,12 @@ async def test_authenticated_groups_survive_request_handoff(
                         mock.AsyncMock(return_value=True))
     monkeypatch.setattr(versions, 'get_remote_api_version', lambda: None)
     monkeypatch.setattr(workspace_access, 'for_current_request', lambda: None)
-    body = payloads.RequestBody(
-        env_vars={
-            constants.USER_GROUPS_ENV_VAR: 'client-spoofed',
-            constants.USER_ID_ENV_VAR: 'client-user-id',
-            constants.USER_ENV_VAR: 'client-user',
-        })
+    body = payloads.RequestBody(env_vars={
+        constants.USER_GROUPS_ENV_VAR: 'client-spoofed',
+        constants.USER_ID_ENV_VAR: 'client-user-id',
+        constants.USER_ENV_VAR: 'client-user',
+    },
+                                from_loopback=False)
     request = await executor.prepare_request_async(
         request_id='test-groups',
         request_name='test.groups',
@@ -1573,7 +1573,9 @@ async def test_authenticated_groups_survive_request_handoff(
     with executor.override_request_env_and_config(request.request_body,
                                                   request_id=request.request_id,
                                                   request_name=request.name):
-        assert stub_override_request_env_deps.groups == expected
+        user = executor.server_common.reload_for_new_request.call_args.kwargs[
+            'user']
+        assert user.groups == expected
 
 
 def test_override_env_skipped_for_daemon_request(stub_override_request_env_deps,
