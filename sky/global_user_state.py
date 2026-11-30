@@ -444,7 +444,8 @@ def add_or_update_user(
         system = models.UserType.SYSTEM.value
         # A rename `_overwrite_guard` would refuse also leaves the row as is.
         kept = (row is not None and allow_rename and
-                user.user_type != system and row.type not in (None, system))
+                user.user_type != system and row.name != user.name and
+                row.type not in (None, system))
         if row is not None and (
                 kept or
             (row.name == user.name and
