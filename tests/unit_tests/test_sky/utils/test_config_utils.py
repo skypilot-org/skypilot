@@ -1248,27 +1248,26 @@ def test_redact_sensitive_values() -> None:
     assert config == original
 
 
-def test_redact_idle_detection_webhook() -> None:
-    """A chat webhook URL is a credential; the metrics URL is not."""
+@pytest.mark.parametrize('source', ['http', 'prometheus'])
+def test_redact_idle_detection_urls(source) -> None:
     config = {
         'idle_detection': {
             'source': {
-                'http': {
-                    'url': 'https://idle.example.com/check'
+                source: {
+                    'url': 'https://user:secret@example.com/?token=secret'
                 }
             },
             'notify': {
-                'webhook': 'https://hooks.example.com/services/T0/B0/secret'
-            },
+                'webhook': 'https://hooks.example.com/services/secret'
+            }
         }
     }
-
     redacted = config_utils.redact_sensitive_values(config)
-
     assert redacted['idle_detection']['notify'][
         'webhook'] == config_utils.REDACTED_VALUE
-    assert redacted['idle_detection']['source']['http'][
-        'url'] == 'https://idle.example.com/check'
+    assert redacted['idle_detection']['source'][source][
+        'url'] == config_utils.REDACTED_VALUE
+    assert 'secret' in config['idle_detection']['source'][source]['url']
 
 
 def test_redact_sensitive_values_docker_login_lists() -> None:

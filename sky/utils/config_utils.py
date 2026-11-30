@@ -134,6 +134,8 @@ SENSITIVE_CONFIG_PATHS: List[Tuple[str, ...]] = [
     ('api_server', 'service_account_token'),
     # Chat webhooks carry their credential in the URL.
     ('idle_detection', 'notify', 'webhook'),
+    ('idle_detection', 'source', 'http', 'url'),
+    ('idle_detection', 'source', 'prometheus', 'url'),
 ]
 for _controller in ('jobs', 'serve'):
     for _resources_path in (('resources',), ('resources', 'any_of', '*'),
