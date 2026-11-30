@@ -421,9 +421,9 @@ def test_reads_under_different_kubeconfigs_are_not_shared(api, monkeypatch):
 
     class _Recording:
 
-        def do(self, key, fn):
+        def do(self, key, fn, copy_result=None):
             keys.append(key)
-            return in_flight.do(key, fn)
+            return in_flight.do(key, fn, copy_result)
 
     monkeypatch.setattr(reads, '_IN_FLIGHT', _Recording())
     for kubeconfig in ('/a/config', '/b/config'):
@@ -636,3 +636,305 @@ def test_object_converter_is_shared_per_type():
 
     assert convert is kubernetes_utils.k8s_object_converter('V1ConfigMap')
     assert (config_map.metadata.name, config_map.data) == ('cm', {'k': 'v'})
+
+
+_TYPED_POD_LIST = {
+    'metadata': {
+        'resourceVersion': '42'
+    },
+    'items': [{
+        'metadata': {
+            'name': 'a',
+            'namespace': 'ns'
+        },
+        'spec': {
+            'containers': [{
+                'name': 'c'
+            }],
+            'priority': 1
+        }
+    }, {
+        'metadata': {
+            'name': 'b',
+            'namespace': 'ns'
+        }
+    }],
+}
+
+
+def _cache(*items, resource_version='7'):
+    plugin_extensions.ClusterStateSource.register(
+        lambda query: plugin_extensions.CachedObjects(items=list(items),
+                                                      resource_version=
+                                                      resource_version,
+                                                      staleness_seconds=0))
+
+
+def _not_found_body(message):
+    error = _api_error(404)
+    error.body = json.dumps({'kind': 'Status', 'message': message})
+    return error
+
+
+def test_read_api_lists_like_the_client(api):
+    client = api(_TYPED_POD_LIST)
+
+    pods = reads.core_api('ctx', consistency=reads.FRESH).list_namespaced_pod(
+        'ns',
+        label_selector='app=web',
+        field_selector='spec.nodeName=n',
+        limit=5)
+
+    assert isinstance(pods, kubernetes.kubernetes.client.V1PodList)
+    assert [pod.metadata.name for pod in pods.items] == ['a', 'b']
+    assert pods.items[0].spec.priority == 1
+    assert pods.metadata.resource_version == '42'
+    path, _, kwargs = client.calls[0]
+    assert path == '/api/v1/namespaces/ns/pods'
+    assert kwargs['query_params'] == [('labelSelector', 'app=web'),
+                                      ('fieldSelector', 'spec.nodeName=n'),
+                                      ('limit', '5')]
+    assert kwargs['_request_timeout'] == reads.LONG_READ_TIMEOUT
+
+
+@pytest.mark.parametrize('read,path', [
+    (lambda core: core.list_pod_for_all_namespaces(), '/api/v1/pods'),
+    (lambda core: core.list_node(), '/api/v1/nodes'),
+])
+def test_read_api_lists_every_namespace_and_cluster_scope(api, read, path):
+    client = api(_TYPED_POD_LIST)
+
+    read(reads.core_api('ctx', consistency=reads.FRESH))
+
+    assert client.calls[0][0] == path
+
+
+def test_read_api_reads_one_object(api):
+    client = api({'metadata': {'name': 'd', 'resourceVersion': '3'}})
+
+    deployment = reads.apps_api(
+        'ctx', consistency=reads.FRESH).read_namespaced_deployment_status(
+            'd', 'ns', _request_timeout=9)
+
+    assert isinstance(deployment, kubernetes.kubernetes.client.V1Deployment)
+    assert deployment.metadata.name == 'd'
+    path, _, kwargs = client.calls[0]
+    assert path == '/apis/apps/v1/namespaces/ns/deployments/d/status'
+    assert kwargs['_request_timeout'] == 9
+
+
+def test_read_api_defaults_a_read_to_the_api_timeout(api):
+    client = api({'metadata': {'name': 'n'}})
+
+    reads.core_api('ctx', consistency=reads.FRESH).read_node('n')
+
+    assert client.calls[0][0] == '/api/v1/nodes/n'
+    assert client.calls[0][2]['_request_timeout'] == kubernetes.API_TIMEOUT
+
+
+def test_read_api_raises_the_api_servers_404(api):
+    error = _not_found_body('pods "p" not found')
+    api(error)
+
+    with pytest.raises(kubernetes.api_exception()) as raised:
+        reads.core_api('ctx',
+                       consistency=reads.FRESH).read_namespaced_pod('p', 'ns')
+
+    assert raised.value is error
+
+
+def test_read_api_raises_404_for_an_object_the_cache_lacks(api):
+    client = api(_POD_LIST)
+    _cache()
+
+    with pytest.raises(kubernetes.api_exception()) as raised:
+        reads.core_api('ctx',
+                       consistency=reads.CACHED).read_namespaced_pod('p', 'ns')
+
+    assert raised.value.status == 404
+    status = json.loads(raised.value.body)
+    assert (status['reason'], status['details']['name']) == ('NotFound', 'p')
+    assert not client.calls
+
+
+def test_read_api_converts_cached_objects(api):
+    api(_POD_LIST)
+    _cache({'metadata': {'name': 'cached'}})
+
+    pods = reads.core_api('ctx',
+                          consistency=reads.CACHED).list_namespaced_pod('ns')
+
+    assert [pod.metadata.name for pod in pods.items] == ['cached']
+    assert pods.metadata.resource_version == '7'
+
+
+@pytest.mark.parametrize('status', [403, 500])
+def test_read_api_raises_what_the_api_server_answered(api, status):
+    error = _api_error(status)
+    client = api(error)
+
+    with pytest.raises(kubernetes.api_exception()) as raised:
+        reads.core_api('ctx', consistency=reads.FRESH).list_node()
+
+    assert raised.value is error
+    assert len(client.calls) == 1
+
+
+def test_read_api_raises_the_transport_error(api):
+    error = kubernetes.max_retry_error()(None, '/api/v1/nodes', reason='down')
+    api(error)
+
+    with pytest.raises(kubernetes.max_retry_error()) as raised:
+        reads.core_api('ctx', consistency=reads.FRESH).list_node()
+
+    assert raised.value is error
+
+
+def test_read_api_fails_fast_on_a_known_unreachable_context(api):
+    client = api(_POD_LIST)
+    kubernetes_utils.register_context_unreachable_check(
+        lambda context: 'agent disconnected')
+
+    with pytest.raises(exceptions.KubeAPIUnreachableError):
+        reads.core_api('ctx', consistency=reads.FRESH).list_node()
+
+    assert not client.calls
+
+
+@pytest.mark.parametrize('method', [
+    'list_pod', 'read_node_for_all_namespaces', 'list_namespaced_node',
+    'read_namespaced_node', 'read_pod', 'create_namespaced_pod',
+    'list_namespaced_pod_for_all_namespaces', 'list_namespaced_widget',
+    '_kinds_cache'
+])
+def test_read_api_has_only_the_clients_reads(method):
+    with pytest.raises(AttributeError):
+        getattr(reads.core_api('ctx', consistency=reads.FRESH), method)
+
+
+def test_read_api_rejects_arguments_it_does_not_apply(api):
+    api(_POD_LIST)
+
+    with pytest.raises(TypeError, match='watch'):
+        reads.core_api('ctx', consistency=reads.FRESH).list_node(watch=True)
+
+
+def test_custom_objects_read_api_returns_json(api):
+    client = api({
+        'metadata': {
+            'resourceVersion': '5'
+        },
+        'items': [{
+            'metadata': {
+                'name': 'q'
+            }
+        }]
+    })
+
+    queues = reads.custom_objects_api(
+        'ctx', consistency=reads.FRESH).list_namespaced_custom_object(
+            'kueue.x-k8s.io', 'v1beta1', 'ns', 'localqueues')
+
+    assert queues == {
+        'apiVersion': 'kueue.x-k8s.io/v1beta1',
+        'items': [{
+            'metadata': {
+                'name': 'q'
+            }
+        }],
+        'metadata': {
+            'resourceVersion': '5'
+        },
+    }
+    assert client.calls[0][0] == (
+        '/apis/kueue.x-k8s.io/v1beta1/namespaces/ns/localqueues')
+
+
+def test_custom_objects_read_api_gets_one_object(api):
+    client = api({'metadata': {'name': 'cq'}})
+
+    queue = reads.custom_objects_api(
+        'ctx', consistency=reads.FRESH).get_cluster_custom_object(
+            'kueue.x-k8s.io', 'v1beta1', 'clusterqueues', 'cq')
+
+    assert queue == {'metadata': {'name': 'cq'}}
+    assert client.calls[0][0] == (
+        '/apis/kueue.x-k8s.io/v1beta1/clusterqueues/cq')
+
+
+def test_custom_objects_read_api_raises_404_for_an_unserved_type(api):
+    error = _not_found_body('the server could not find the requested resource')
+    api(error)
+
+    with pytest.raises(kubernetes.api_exception()) as raised:
+        reads.custom_objects_api(
+            'ctx', consistency=reads.FRESH).list_cluster_custom_object(
+                'kueue.x-k8s.io', 'v1beta1', 'clusterqueues')
+
+    assert raised.value is error
+
+
+def test_custom_objects_read_api_copies_cached_objects(api):
+    api(_POD_LIST)
+    cached = {'metadata': {'name': 'cq', 'labels': {'a': 'b'}}}
+    _cache(cached)
+
+    queues = reads.custom_objects_api(
+        'ctx', consistency=reads.CACHED).list_cluster_custom_object(
+            'kueue.x-k8s.io', 'v1beta1', 'clusterqueues')
+    queues['items'][0]['metadata']['labels']['a'] = 'changed'
+
+    assert cached['metadata']['labels'] == {'a': 'b'}
+
+
+def test_in_flight_gives_each_follower_its_own_copy(monkeypatch):
+    # pylint: disable=protected-access
+    in_flight = reads._InFlight()
+    entered = threading.Event()
+    follower_waiting = threading.Event()
+    release = threading.Event()
+
+    class _Future(futures.Future):
+
+        def result(self, timeout=None):
+            follower_waiting.set()
+            return super().result(timeout)
+
+    monkeypatch.setattr(reads, 'futures', mock.Mock(Future=_Future))
+
+    def fn():
+        entered.set()
+        release.wait(timeout=10)
+        return ([{'name': 'a'}], '1')
+
+    def run(role):
+        results[role] = in_flight.do('key', fn, copy_result=reads._copy_items)
+
+    results = {}
+    leader = threading.Thread(target=run, args=('leader',))
+    leader.start()
+    assert entered.wait(timeout=10)
+    follower = threading.Thread(target=run, args=('follower',))
+    follower.start()
+    assert follower_waiting.wait(timeout=10)
+    release.set()
+    leader.join(timeout=10)
+    follower.join(timeout=10)
+
+    assert results['leader'] == results['follower'] == ([{'name': 'a'}], '1')
+    assert results['leader'][0][0] is not results['follower'][0][0]
+
+
+def test_every_read_api_model_exists():
+    models = kubernetes.kubernetes.client.models
+    # pylint: disable=protected-access
+    tables = [
+        reads._CORE_KINDS, reads._APPS_KINDS, reads._BATCH_KINDS,
+        reads._NETWORKING_KINDS, reads._STORAGE_KINDS, reads._NODE_KINDS,
+        reads._AUTH_KINDS, reads._DISCOVERY_KINDS, reads._APIEXTENSIONS_KINDS,
+        reads._SCHEDULING_KINDS
+    ]
+    for table in tables:
+        for kind in table.values():
+            assert hasattr(models, kind.model), kind.model
+            assert hasattr(models, f'{kind.model}List'), kind.model
