@@ -1034,7 +1034,7 @@ def _jobs_db(tmp_path, monkeypatch):
 
 
 class _Submitted(Exception):
-    """Raised right after the local submission, to stop ``_launch`` there."""
+    """Raised right after the local submission, to stop ``launch`` there."""
 
 
 _BLOB_ID = 'b' * 64
@@ -1064,7 +1064,7 @@ def _skypilot_config(path, content):
 
 
 def _submit(tmp_path, blob_id, bucket):
-    """Run ``_launch`` in consolidation mode through the real staging and the
+    """Run ``launch`` in consolidation mode through the real staging and the
     local submission, with a workdir, a directory and a file mount.
 
     Args:
@@ -1121,16 +1121,10 @@ def _submit(tmp_path, blob_id, bucket):
          mock.patch.object(jobs_core, '_maybe_submit_job_locally',
                            side_effect=_submit_locally):
         with pytest.raises(_Submitted):
-            jobs_core._launch(task,
-                              name='j',
-                              pool=None,
-                              num_jobs=None,
-                              stream_logs=False,
-                              file_mounts_blob_id=blob_id,
-                              parent_job_id=None,
-                              parent_task_id=None,
-                              root_job_id=None,
-                              depends_on=[])
+            jobs_core.launch(task,
+                             name='j',
+                             stream_logs=False,
+                             file_mounts_blob_id=blob_id)
     assert len(submitted['job_ids']) == 1
     return submitted['job_ids'][0], submitted['dag']
 
