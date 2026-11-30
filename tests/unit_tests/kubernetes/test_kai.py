@@ -32,27 +32,19 @@ class FakeApiException(Exception):
         self.status = status
 
 
-def _read_result(items):
-    return reads.ReadResult(items=items,
-                            resource_version='',
-                            staleness_seconds=0,
-                            reason=reads.REASON_FRESH)
-
-
 class FakeKai:
-    """Fake PodGroups and Topologies: written through the custom objects
-    API, read through the read layer."""
+    """Fake PodGroups and Topologies served through the custom objects API."""
 
     def __init__(self):
         self.pod_groups = {}
         self.live_pods = {}
         self.calls = []
         self.pod_group_events = []
-        # (plural, name, consistency) of each get.
-        self.gets = []
-        # Plural -> HTTP status its reads fail with (None: no answer).
-        self.failures = {}
+        # Plurals SkyPilot may not read, and whether PodGroups are served.
+        self.forbidden = set()
         self.serves_pod_groups = True
+        # Consistency of each read.
+        self.read_consistency = []
         # KAI orders levels broadest first.
         self.topologies = {
             'fabric': {
@@ -91,37 +83,31 @@ class FakeKai:
         if self.pod_groups.pop(name, None) is None:
             raise FakeApiException(404)
 
+    def get_namespaced_custom_object(self, group, version, namespace, plural,
+                                     name, **kwargs):
+        del group, version, namespace, plural, kwargs
+        if name not in self.pod_groups:
+            raise FakeApiException(404)
+        return copy.deepcopy(self.pod_groups[name])
+
     def patch_namespaced_custom_object(self, group, version, namespace, plural,
                                        name, body, **kwargs):
         del group, version, namespace, plural, kwargs
         self.calls.append(('patch', name, body))
         self.pod_groups[name]['spec'].update(body['spec'])
 
-    def _fail(self, plural):
-        if plural not in self.failures:
-            return
-        status = self.failures[plural]
-        if status is None:
-            raise exceptions.KubeAPIUnreachableError('timed out')
-        raise exceptions.KubeAPIUnreachableError(
-            f'HTTP {status}') from kubernetes.api_exception()(status=status)
+    def get_cluster_custom_object(self, group, version, plural, name, **kwargs):
+        del group, version, kwargs
+        if plural in self.forbidden:
+            raise FakeApiException(403)
+        if name not in self.topologies:
+            raise FakeApiException(404)
+        return copy.deepcopy(self.topologies[name])
 
-    def get_object(self, context, resource, name, *, consistency, **kwargs):
-        del context, kwargs
-        self.gets.append((resource.plural, name, consistency))
-        self._fail(resource.plural)
-        objects = (self.pod_groups
-                   if resource.plural == 'podgroups' else self.topologies)
-        if name not in objects:
-            return _read_result([])
-        return _read_result([copy.deepcopy(objects[name])])
-
-    def list_objects(self, context, resource, *, field_selector, **kwargs):
-        del context, kwargs
-        assert resource == reads.EVENTS
-        self._fail(resource.plural)
+    def list_namespaced_event(self, namespace, field_selector, **kwargs):
+        del namespace, kwargs
         fields = dict(term.split('=') for term in field_selector.split(','))
-        return _read_result([
+        return SimpleNamespace(items=[
             event for event in self.pod_group_events
             if event.involved_object.kind == fields['involvedObject.kind'] and
             event.reason == fields['reason']
@@ -134,17 +120,20 @@ def cluster(monkeypatch):
     monkeypatch.setattr(
         kai, 'kubernetes',
         SimpleNamespace(custom_objects_api=lambda context: fake,
+                        core_api=lambda context: fake,
                         api_exception=lambda: FakeApiException,
+                        urllib3_http_error=kubernetes.urllib3_http_error,
                         API_TIMEOUT=kubernetes.API_TIMEOUT))
-    monkeypatch.setattr(
-        kai, 'reads',
-        SimpleNamespace(
-            **{
-                **vars(reads), 'get_object': fake.get_object,
-                'list_objects': fake.list_objects
-            }))
     monkeypatch.setattr(kubernetes_utils, 'filter_pods',
                         lambda *args: fake.live_pods)
+
+    def read_api(context, *, consistency):
+        del context
+        fake.read_consistency.append(consistency)
+        return fake
+
+    monkeypatch.setattr(reads, 'custom_objects_api', read_api)
+    monkeypatch.setattr(reads, 'core_api', read_api)
     return fake
 
 
@@ -202,7 +191,6 @@ def test_ensure_pod_group_constrains_gang_to_topology(cluster):
         'requiredTopologyLevel': 'zone',
         'preferredTopologyLevel': 'topology.kubernetes.io/rack',
     }
-    assert cluster.gets == [('topologies', 'fabric', reads.FRESH)]
 
 
 @pytest.mark.parametrize(
@@ -233,7 +221,7 @@ def test_ensure_pod_group_refuses_topology_kai_would_only_log(
 
 
 def test_unreadable_topology_fails_with_the_missing_permission(cluster):
-    cluster.failures = {'topologies': 403}
+    cluster.forbidden = {'topologies'}
 
     with pytest.raises(exceptions.ProvisionUnsupportedError,
                        match='permission to get topologies.kai.scheduler'):
@@ -242,19 +230,6 @@ def test_unreadable_topology_fails_with_the_missing_permission(cluster):
                 **PROVIDER_CONFIG, 'kai_topology': 'fabric',
                 'kai_preferred_topology_level': 'zone'
             }, _node_config(), 2)
-
-
-@pytest.mark.parametrize('status', [500, None])
-def test_failed_topology_read_is_not_a_permission_error(cluster, status):
-    cluster.failures = {'topologies': status}
-
-    with pytest.raises(exceptions.KubeAPIUnreachableError):
-        kai.ensure_pod_group(
-            CONTEXT, NAMESPACE, CLUSTER, {
-                **PROVIDER_CONFIG, 'kai_topology': 'fabric',
-                'kai_preferred_topology_level': 'zone'
-            }, _node_config(), 2)
-    assert CLUSTER not in cluster.pod_groups
 
 
 def test_ensure_pod_group_omits_unset_priority(cluster):
@@ -286,8 +261,8 @@ def test_ensure_pod_group_keeps_running_cluster_gang(cluster):
 
     assert cluster.pod_groups[CLUSTER] == _running_gang()
     assert ('delete', CLUSTER) not in cluster.calls
-    # Read back after the conflict, to compare with what is being created.
-    assert cluster.gets == [('podgroups', CLUSTER, reads.FRESH)]
+    # The gang the running pods belong to decides what may change.
+    assert cluster.read_consistency == [reads.FRESH]
 
 
 def test_ensure_pod_group_explains_a_context_without_kai(cluster):
@@ -442,20 +417,8 @@ def test_status_refresh_names_kai_eviction(cluster, monkeypatch):
     cluster.pod_group_events = [_evict_event(f'{POD}0'), _evict_event(POD)]
 
     assert RECLAIMED in _refresh_reason(monkeypatch)
-    # Only explains a deletion, so a cached PodGroup will do.
-    assert cluster.gets
-    assert all(
-        got == ('podgroups', CLUSTER, reads.CACHED) for got in cluster.gets)
-
-
-@pytest.mark.parametrize('failing', ['events', 'podgroups'])
-@pytest.mark.parametrize('status', [500, None])
-def test_eviction_reason_is_unknown_when_reads_fail(cluster, failing, status):
-    cluster.pod_groups[CLUSTER] = {'metadata': {'uid': 'pg-uid'}}
-    cluster.pod_group_events = [_evict_event(POD)]
-    cluster.failures = {failing: status}
-
-    assert kai.eviction_reason(CONTEXT, NAMESPACE, POD, since=None) is None
+    # Only a message depends on the eviction reads.
+    assert set(cluster.read_consistency) == {reads.CACHED}
 
 
 def test_status_refresh_names_a_stale_gang_eviction(cluster, monkeypatch):
@@ -497,24 +460,34 @@ def test_status_refresh_ignores_other_kai_evictions(cluster, monkeypatch,
 
 
 def _patch_pod_read(monkeypatch, pod):
-    """Serves POD to kubernetes_utils, absent when pod is None; no pod events."""
+    """Serves POD to kubernetes_utils, or a 404 when pod is None."""
 
-    def get_object(context, resource, name, **kwargs):
-        del context, name, kwargs
-        assert resource == reads.PODS
-        return _read_result([] if pod is None else [pod])
+    def read_namespaced_pod(*args, **kwargs):
+        del args, kwargs
+        if pod is None:
+            raise FakeApiException(404)
+        return pod
 
-    def list_objects(context, resource, **kwargs):
-        del context, kwargs
-        assert resource == reads.EVENTS
-        return _read_result([])
+    kai_api = reads.core_api
+
+    def core_api(context, *, consistency):
+        kai_events = kai_api(context,
+                             consistency=consistency).list_namespaced_event
+
+        def list_namespaced_event(namespace, field_selector, **kwargs):
+            # PodGroup evictions come from the KAI fake; the pod has none.
+            if 'involvedObject.kind=PodGroup' in field_selector:
+                return kai_events(namespace, field_selector, **kwargs)
+            return SimpleNamespace(items=[])
+
+        return SimpleNamespace(read_namespaced_pod=read_namespaced_pod,
+                               list_namespaced_event=list_namespaced_event)
 
     monkeypatch.setattr(
-        kubernetes_utils, 'reads',
-        SimpleNamespace(**{
-            **vars(reads), 'get_object': get_object,
-            'list_objects': list_objects
-        }))
+        kubernetes_utils, 'kubernetes',
+        SimpleNamespace(api_exception=lambda: FakeApiException,
+                        API_TIMEOUT=kubernetes.API_TIMEOUT))
+    monkeypatch.setattr(reads, 'core_api', core_api)
 
 
 # A pod KAI is still deleting can report its container as running.

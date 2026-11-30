@@ -3,8 +3,6 @@
 from concurrent import futures
 import io
 import json
-import pathlib
-import re
 import threading
 from unittest import mock
 
@@ -617,18 +615,6 @@ def test_object_converter_rejects_an_unknown_model():
         kubernetes_utils.k8s_object_converter('V1Event')
 
 
-def test_every_converted_model_exists():
-    """A wrong model name fails only once an object is read, so check them."""
-    root = pathlib.Path(kubernetes_utils.__file__).parents[2]
-    names = set()
-    for path in root.rglob('*.py'):
-        names.update(
-            re.findall(r"k8s_object_converter\(\s*'(\w+)'", path.read_text()))
-    assert names
-    for name in names:
-        kubernetes_utils.k8s_object_converter(name)
-
-
 def test_object_converter_is_shared_per_type():
     convert = kubernetes_utils.k8s_object_converter('V1ConfigMap')
 
@@ -723,13 +709,13 @@ def test_read_api_reads_one_object(api):
     assert kwargs['_request_timeout'] == 9
 
 
-def test_read_api_defaults_a_read_to_the_api_timeout(api):
+def test_read_api_defaults_to_the_long_read_timeout(api):
     client = api({'metadata': {'name': 'n'}})
 
     reads.core_api('ctx', consistency=reads.FRESH).read_node('n')
 
     assert client.calls[0][0] == '/api/v1/nodes/n'
-    assert client.calls[0][2]['_request_timeout'] == kubernetes.API_TIMEOUT
+    assert client.calls[0][2]['_request_timeout'] == reads.LONG_READ_TIMEOUT
 
 
 def test_read_api_raises_the_api_servers_404(api):

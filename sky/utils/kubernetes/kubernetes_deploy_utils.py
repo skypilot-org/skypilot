@@ -7,7 +7,6 @@ import textwrap
 from typing import Optional, Tuple
 
 from sky import check as sky_check
-from sky import exceptions
 from sky import sky_logging
 from sky.backends import backend_utils
 from sky.clouds import cloud as sky_cloud
@@ -15,6 +14,7 @@ from sky.provision.kubernetes import reads
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.skylet import constants
 from sky.skylet import log_lib
+from sky.utils import common_utils
 from sky.utils import log_utils
 from sky.utils import rich_utils
 from sky.utils import ux_utils
@@ -206,11 +206,9 @@ def deploy_local_cluster(name: Optional[str],
                                    clouds=['kubernetes'])
     if cluster_created:
         # Prepare completion message which shows CPU and GPU count
-        nodes = reads.list_objects(context_name,
-                                   reads.NODES,
-                                   consistency=reads.FRESH,
-                                   attempts=1).items
-        num_cpus = int(nodes[0]['status']['capacity']['cpu'])
+        core_api = reads.core_api(context_name, consistency=reads.FRESH)
+        nodes = core_api.list_node().items
+        num_cpus = int(nodes[0].status.capacity['cpu'])
 
         # GPU count/type parsing
         gpu_message = ''
@@ -220,26 +218,19 @@ def deploy_local_cluster(name: Optional[str],
             control_plane_name = f'{name}-control-plane'
             gpu_type_str = ''
             try:
-                control_plane = reads.get_object(context_name,
-                                                 reads.NODES,
-                                                 control_plane_name,
-                                                 consistency=reads.FRESH,
-                                                 attempts=1).items
-            except exceptions.KubeAPIUnreachableError as e:
-                logger.warning(f'Failed to get GPU type: {e}')
+                control_plane = core_api.read_node(control_plane_name)
+            except Exception as e:  # pylint: disable=broad-except
+                logger.warning('Failed to get GPU type: '
+                               f'{common_utils.format_exception(e)}')
             else:
-                if control_plane:
-                    labels = control_plane[0]['metadata'].get('labels') or {}
-                    gpu_type_str = labels.get('skypilot.co/accelerator',
-                                              '').strip() + ' '
-                else:
-                    logger.warning('Failed to get GPU type: node '
-                                   f'{control_plane_name} not found.')
+                labels = control_plane.metadata.labels or {}
+                gpu_type_str = labels.get('skypilot.co/accelerator',
+                                          '').strip() + ' '
 
             # Get number of GPUs (sum of nvidia.com/gpu resources)
             gpu_count = sum(
-                int((node['status'].get('allocatable') or {}
-                    ).get('nvidia.com/gpu', 0)) for node in nodes)
+                int((node.status.allocatable or {}).get('nvidia.com/gpu', 0))
+                for node in nodes)
             gpu_message = f' and {gpu_count} {gpu_type_str}GPUs'
 
             gpu_hint = (

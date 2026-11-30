@@ -252,12 +252,17 @@ When updating dependencies:
 
 ### Kubernetes Reads
 
-Read Kubernetes objects with `reads.list_objects()` and `reads.get_object()` in `sky/provision/kubernetes/reads.py`, not with the Kubernetes client's `list_*`/`read_*`/`get_*` methods:
+Read Kubernetes objects through the read APIs in `sky/provision/kubernetes/reads.py`, not through the Kubernetes client's `list_*`/`read_*`/`get_*` methods. `reads.core_api(context, consistency=...)`, `reads.apps_api()`, `reads.custom_objects_api()` and the others mirror the client APIs: the same method names and arguments, the same objects returned, and the same errors raised (`ApiException`, 404 for an absent object included):
+
+```python
+pods = reads.core_api(context, consistency=reads.FRESH).list_namespaced_pod(
+    namespace, label_selector=selector).items
+```
 
 - `consistency=reads.CACHED` lets a registered cluster state cache serve the read. Use it for views, status and diagnostics that tolerate a few seconds of staleness.
 - `consistency=reads.FRESH` reads the API server. Use it when the result feeds a write, a control decision, a wait loop, or a permission check.
-- A missing object is an empty `items`. Other failures raise `KubeAPIUnreachableError`; `reads.http_status(e)` gives the HTTP status the API server answered.
-- `convert` turns each object into what the caller needs, e.g. `kubernetes_utils.k8s_object_converter('V1Pod')` for client objects. Do not modify unconverted items; they may be shared.
+- A read API sends one request. It raises `KubeAPIUnreachableError` only when it sent none because the context is known to be unreachable.
+- `reads.list_objects()` and `reads.get_object()` return Kubernetes API JSON and tell whether the cache answered; use them for that, or with a `convert` of your own.
 - Writes, watches, logs and exec use the Kubernetes client directly.
 
 ## Key Modules Reference

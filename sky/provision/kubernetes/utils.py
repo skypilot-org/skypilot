@@ -2970,14 +2970,12 @@ def _diagnose_deleted_pod(context: Optional[str], namespace: str,
     going away -- they are the only record left of who did it.
     """
     try:
-        events = reads.list_objects(
-            context,
-            reads.EVENTS,
-            namespace=namespace,
-            field_selector=(f'involvedObject.kind=Pod,'
-                            f'involvedObject.name={pod_name}'),
-            attempts=1,
-            convert=k8s_object_converter('CoreV1Event')).items
+        events = reads.core_api(
+            context, consistency=reads.CACHED).list_namespaced_event(
+                namespace,
+                field_selector=(f'involvedObject.kind=Pod,'
+                                f'involvedObject.name={pod_name}'),
+                _request_timeout=kubernetes.API_TIMEOUT).items
         events = sorted(events,
                         key=lambda event: event.metadata.creation_timestamp,
                         reverse=True)
@@ -3054,17 +3052,17 @@ def diagnose_terminated_pod(context: Optional[str], namespace: str,
     raise.
     """
     try:
-        pods = reads.get_object(context,
-                                reads.PODS,
-                                pod_name,
-                                namespace=namespace,
-                                attempts=1,
-                                convert=k8s_pod_from_dict).items
+        pod = reads.core_api(context,
+                             consistency=reads.CACHED).read_namespaced_pod(
+                                 pod_name,
+                                 namespace,
+                                 _request_timeout=kubernetes.API_TIMEOUT)
+    except kubernetes.api_exception() as e:
+        if getattr(e, 'status', None) != 404:
+            return None
+        return _diagnose_deleted_pod(context, namespace, pod_name)
     except Exception:  # pylint: disable=broad-except
         return None
-    if not pods:
-        return _diagnose_deleted_pod(context, namespace, pod_name)
-    pod = pods[0]
     # Checked first: a pod KAI is deleting may not show as terminated yet, and
     # once it does, the exit status KAI caused reads as the workload failing.
     eviction = _kai_eviction_reason(context, namespace, pod_name, pod)
@@ -3961,36 +3959,12 @@ def get_port(svc_name: str, namespace: str, context: Optional[str]) -> int:
         namespace (str): Kubernetes namespace to look for the service in.
         context (str): Kubernetes context to use.
     """
-    # The port is the cluster's SSH port, so it must not come from a cache that
-    # may still hold a deleted service of the same name.
-    services = reads.get_object(context,
-                                reads.SERVICES,
-                                svc_name,
-                                namespace=namespace,
-                                consistency=reads.FRESH,
-                                attempts=1,
-                                timeout=reads.LONG_READ_TIMEOUT).items
-    if not services:
-        raise ValueError(f'Service {svc_name!r} not found in namespace '
-                         f'{namespace!r} of context {context!r}.')
-    return services[0]['spec']['ports'][0].get('nodePort')
-
-
-def _credential_probe_failure(error: exceptions.KubeAPIUnreachableError) -> str:
-    """The check_credentials() message for a failed credential probe."""
-    cause = error.__cause__
-    if isinstance(cause, kubernetes.config_exception()):
-        return f'Invalid configuration file: {str(cause)}'
-    status = reads.http_status(error)
-    if status == 401:
-        return ('Invalid credentials - do you have permission '
-                'to access the cluster?')
-    if isinstance(cause, kubernetes.max_retry_error()):
-        return ('Failed to communicate with the cluster - timeout. '
-                'Check if your cluster is running and your network '
-                'is stable.')
-    return ('Failed to communicate with the cluster: '
-            f'{str(error if cause is None else cause)}')
+    # The cluster's SSH port: a cache may still hold a deleted service of the
+    # same name.
+    head_service = reads.core_api(
+        context,
+        consistency=reads.FRESH).read_namespaced_service(svc_name, namespace)
+    return head_service.spec.ports[0].node_port
 
 
 def check_credentials(context: Optional[str],
@@ -4020,16 +3994,8 @@ def check_credentials(context: Optional[str],
     """
     try:
         namespace = get_namespace(context=context, cloud=cloud)
-        try:
-            reads.list_objects(context,
-                               reads.PODS,
-                               namespace=namespace,
-                               consistency=reads.FRESH,
-                               attempts=1,
-                               timeout=timeout,
-                               limit=1)
-        except exceptions.KubeAPIUnreachableError as e:
-            return False, _credential_probe_failure(e)
+        reads.core_api(context, consistency=reads.FRESH).list_namespaced_pod(
+            namespace, limit=1, _request_timeout=timeout)
         # This call is "free" because this function is a cached call,
         # and it will not be called again in this function.
         get_kubernetes_nodes(context=context)
@@ -4494,23 +4460,14 @@ _cluster_uid_cache: Dict[Optional[str], Tuple[Tuple[Any, ...], Optional[str],
 _cluster_uid_cache_lock = threading.Lock()
 
 
-def read_cluster_uid(context: Optional[str], timeout: float) -> Optional[str]:
-    """Reads the kube-system namespace UID through the given context.
-
-    Returns None if the namespace is absent or has no UID.
-
-    Raises:
-        exceptions.KubeAPIUnreachableError: The read failed.
-    """
-    namespaces = reads.get_object(context,
-                                  reads.NAMESPACES,
-                                  CLUSTER_IDENTITY_NAMESPACE,
-                                  attempts=1,
-                                  timeout=timeout,
-                                  consistency=reads.FRESH).items
-    if not namespaces:
+def read_cluster_uid(core, timeout: float) -> Optional[str]:
+    """Reads the kube-system namespace UID through the given read API, e.g.
+    reads.core_api(context, consistency=reads.FRESH)."""
+    namespace = core.read_namespace(CLUSTER_IDENTITY_NAMESPACE,
+                                    _request_timeout=timeout)
+    if namespace is None or namespace.metadata is None:
         return None
-    return namespaces[0].get('metadata', {}).get('uid')
+    return namespace.metadata.uid
 
 
 def get_cluster_uid(context: Optional[str],
@@ -4533,7 +4490,8 @@ def get_cluster_uid(context: Optional[str],
     uid: Optional[str] = None
     try:
         # The in-cluster name, unlike None, never falls back to kubeconfig.
-        uid = read_cluster_uid(context, _CLUSTER_UID_READ_TIMEOUT_SECONDS)
+        uid = read_cluster_uid(reads.core_api(context, consistency=reads.FRESH),
+                               _CLUSTER_UID_READ_TIMEOUT_SECONDS)
     except Exception as e:  # pylint: disable=broad-except
         logger.debug(f'Failed to read the {CLUSTER_IDENTITY_NAMESPACE!r} '
                      f'namespace UID of context {context!r}: {e}')
@@ -5429,16 +5387,17 @@ def merge_custom_metadata(
     config_utils.merge_k8s_configs(original_metadata, custom_metadata)
 
 
+@_retry_on_error(resource_type='runtimeclass')
 def check_nvidia_runtime_class(*, context: Optional[str] = None) -> bool:
     """Checks if the 'nvidia' RuntimeClass exists in the cluster"""
-    try:
-        runtime_classes = reads.list_objects(context,
-                                             reads.RUNTIME_CLASSES,
-                                             timeout=reads.LONG_READ_TIMEOUT,
-                                             consistency=reads.FRESH).items
-    except exceptions.KubernetesResourceNotServedError:
-        return False
-    return any(rc['metadata']['name'] == 'nvidia' for rc in runtime_classes)
+    # Fetch the list of available RuntimeClasses
+    runtime_classes = reads.node_api(
+        context, consistency=reads.FRESH).list_runtime_class()
+
+    # Check if 'nvidia' RuntimeClass exists
+    nvidia_exists = any(
+        rc.metadata.name == 'nvidia' for rc in runtime_classes.items)
+    return nvidia_exists
 
 
 def check_secret_exists(secret_name: str, namespace: str,
@@ -5450,13 +5409,15 @@ def check_secret_exists(secret_name: str, namespace: str,
         namespace: Namespace to check
     """
 
-    return bool(
-        reads.get_object(context,
-                         reads.SECRETS,
-                         secret_name,
-                         namespace=namespace,
-                         consistency=reads.FRESH,
-                         attempts=1).items)
+    try:
+        reads.core_api(context, consistency=reads.FRESH).read_namespaced_secret(
+            secret_name, namespace, _request_timeout=kubernetes.API_TIMEOUT)
+    except kubernetes.api_exception() as e:
+        if e.status == 404:
+            return False
+        raise
+    else:
+        return True
 
 
 def create_namespace(namespace: str, context: Optional[str]) -> None:
@@ -5469,12 +5430,13 @@ def create_namespace(namespace: str, context: Optional[str]) -> None:
         context: Name of the context to use. Can be none to use default context.
     """
     kubernetes_client = kubernetes.kubernetes.client
-    if reads.get_object(context,
-                        reads.NAMESPACES,
-                        namespace,
-                        consistency=reads.FRESH,
-                        attempts=1,
-                        timeout=reads.LONG_READ_TIMEOUT).items:
+    try:
+        reads.core_api(context,
+                       consistency=reads.FRESH).read_namespace(namespace)
+    except kubernetes.api_exception() as e:
+        if e.status != 404:
+            raise
+    else:
         return
 
     ns_metadata = dict(name=namespace, labels={'parent': 'skypilot'})
@@ -6018,15 +5980,11 @@ def filter_pods(namespace: str,
             [f'status.phase!={status}' for status in non_included_pod_statuses])
 
     label_selector = to_label_selector(tag_filters)
-    pod_list = reads.list_objects(context,
-                                  reads.PODS,
-                                  namespace=namespace,
-                                  label_selector=label_selector,
+    pod_list = reads.core_api(context,
+                              consistency=reads.FRESH).list_namespaced_pod(
+                                  namespace,
                                   field_selector=field_selector,
-                                  consistency=reads.FRESH,
-                                  attempts=1,
-                                  convert=k8s_pod_from_dict,
-                                  timeout=reads.LONG_READ_TIMEOUT)
+                                  label_selector=label_selector)
 
     # Don't return pods marked for deletion,
     # i.e. pods with non-null metadata.DeletionTimestamp.
@@ -6272,13 +6230,18 @@ def get_skypilot_pods(context: Optional[str] = None) -> List[Any]:
     """
     if context is None:
         context = get_current_kube_config_context_name()
-    return reads.list_objects(
-        context,
-        reads.PODS,
-        label_selector=provision_constants.TAG_SKYPILOT_CLUSTER_NAME,
-        consistency=reads.CACHED,
-        convert=k8s_pod_from_dict,
-        attempts=1).items
+    try:
+        pods = reads.core_api(
+            context, consistency=reads.CACHED).list_pod_for_all_namespaces(
+                label_selector=provision_constants.TAG_SKYPILOT_CLUSTER_NAME,
+                _request_timeout=kubernetes.API_TIMEOUT).items
+    except kubernetes.max_retry_error():
+        raise exceptions.ResourcesUnavailableError(
+            'Timed out trying to get SkyPilot pods from Kubernetes cluster. '
+            'Please check if the cluster is healthy and retry. To debug, run: '
+            'kubectl get pods --selector=skypilot-cluster-name --all-namespaces'
+        ) from None
+    return pods
 
 
 def is_tpu_on_gke(accelerator: str, normalize: bool = True) -> bool:
@@ -6790,21 +6753,18 @@ def get_pvc_events(context: Optional[str],
                    namespace: str,
                    pvc_name: str,
                    reverse: bool = True) -> List[Any]:
-    """Get the events for a PVC, sorted by creation_timestamp.
-
-    Read from the API server: they decide whether a volume can be used.
-    """
+    """Get the events for a PVC, sorted by creation_timestamp."""
     try:
-        pvc_events = reads.list_objects(
-            context,
-            reads.EVENTS,
-            namespace=namespace,
-            field_selector=(f'involvedObject.name={pvc_name},'
-                            'involvedObject.kind=PersistentVolumeClaim'),
-            consistency=reads.FRESH,
-            attempts=1,
-            convert=k8s_object_converter('CoreV1Event'))
-    except exceptions.KubeAPIUnreachableError as e:
+        # They decide whether a volume can be used.
+        pvc_events = reads.core_api(
+            context, consistency=reads.FRESH).list_namespaced_event(
+                namespace,
+                field_selector=(f'involvedObject.name={pvc_name},'
+                                'involvedObject.kind=PersistentVolumeClaim'),
+                _request_timeout=kubernetes.API_TIMEOUT)
+    except (kubernetes.max_retry_error(), kubernetes.api_exception(),
+            kubernetes.config_exception(),
+            exceptions.KubeAPIUnreachableError) as e:
         logger.warning(f'Failed to get PVC events: {e}')
         return []
 

@@ -64,16 +64,17 @@ def initialize_configmap_sync_on_startup(config_file_path: str) -> None:
         namespace = _get_kubernetes_namespace()
         configmap_name = _get_configmap_name()
 
-        if reads.get_object(None,
-                            reads.CONFIG_MAPS,
-                            configmap_name,
-                            namespace=namespace,
-                            consistency=reads.FRESH,
-                            attempts=1,
-                            timeout=reads.LONG_READ_TIMEOUT).items:
+        # Check if ConfigMap exists
+        try:
+            reads.core_api(consistency=reads.FRESH).read_namespaced_config_map(
+                name=configmap_name, namespace=namespace)
             # ConfigMap exists, don't overwrite it
             logger.debug(f'ConfigMap {configmap_name} already exists')
             return
+        except kubernetes.kubernetes.client.rest.ApiException as e:
+            if e.status != 404:
+                raise
+            # ConfigMap doesn't exist, create it
 
         current_config = skypilot_config.parse_and_validate_config_file(
             config_file_path)

@@ -304,29 +304,12 @@ def _get_resource(container_resources: Dict[str, Any], resource_name: str,
         return kubernetes_utils.parse_cpu_or_gpu_resource(resource_quantity)
 
 
-def _find_by_name(context: Optional[str], resource: reads.Resource,
-                  namespace: Optional[str], name: str,
-                  object_type: str) -> Optional[Any]:
-    """The named object as a kubernetes client object, or None if absent."""
-    # A list, not a get, so SkyPilot needs only the list verb on its roles.
-    items = reads.list_objects(
-        context,
-        resource,
-        namespace=namespace,
-        field_selector=f'metadata.name={name}',
-        consistency=reads.FRESH,
-        convert=kubernetes_utils.k8s_object_converter(object_type),
-        attempts=1,
-        timeout=reads.LONG_READ_TIMEOUT).items
-    return items[0] if items else None
-
-
 def _create_or_patch_resource(
     log_prefix: str,
     resource_field: str,
     name: str,
     create_fn: Callable[[], Any],
-    find_fn: Callable[[], Optional[Any]],
+    list_fn: Callable[[], Any],
     patch_fn: Optional[Callable[[], None]],
     needs_update_fn: Optional[Callable[[Any], bool]],
     new_rules: Optional[List[Any]] = None,
@@ -337,7 +320,8 @@ def _create_or_patch_resource(
     creation), re-reads and falls through to compare/patch. If the resource
     exists (found initially or after 409), compares and patches if needed.
     """
-    existing = find_fn()
+    items = list_fn().items
+    existing = items[0] if items else None
 
     if existing is None:
         logger.info(f'{log_prefix}: '
@@ -349,9 +333,7 @@ def _create_or_patch_resource(
                 raise
             # Concurrently created by another process; re-read
             # and fall through to compare/patch below.
-            existing = find_fn()
-            if existing is None:
-                raise
+            existing = list_fn().items[0]
         else:
             logger.info(f'{log_prefix}: '
                         f'{created_msg(resource_field, name)}')
@@ -395,15 +377,17 @@ def _configure_autoscaler_service_account(
         raise InvalidNamespaceError(resource_field, namespace)
 
     name = account['metadata']['name']
+    field_selector = f'metadata.name={name}'
 
     _create_or_patch_resource(
         log_prefix=log_prefix,
         resource_field=resource_field,
         name=name,
-        create_fn=lambda: kubernetes.core_api(context).
-        create_namespaced_service_account(namespace, account),
-        find_fn=lambda: _find_by_name(context, reads.SERVICE_ACCOUNTS,
-                                      namespace, name, 'V1ServiceAccount'),
+        create_fn=lambda: kubernetes.core_api(
+            context).create_namespaced_service_account(namespace, account),
+        list_fn=lambda: reads.core_api(context, consistency=reads.FRESH).
+        list_namespaced_service_account(namespace,
+                                        field_selector=field_selector),
         # Nothing to compare/patch for service accounts.
         patch_fn=None,
         needs_update_fn=None,
@@ -433,6 +417,7 @@ def _configure_autoscaler_role(namespace: str, context: Optional[str],
         namespace = resource['metadata']['namespace']
 
     name = resource['metadata']['name']
+    field_selector = f'metadata.name={name}'
     new_role = kubernetes_utils.dict_to_k8s_object(resource, 'V1Role')
 
     _create_or_patch_resource(
@@ -441,8 +426,8 @@ def _configure_autoscaler_role(namespace: str, context: Optional[str],
         name=name,
         create_fn=lambda: kubernetes.auth_api(context).create_namespaced_role(
             namespace, resource),
-        find_fn=lambda: _find_by_name(context, reads.ROLES, namespace, name,
-                                      'V1Role'),
+        list_fn=lambda: reads.auth_api(context, consistency=reads.FRESH).
+        list_namespaced_role(namespace, field_selector=field_selector),
         patch_fn=lambda: kubernetes.auth_api(context).patch_namespaced_role(
             name, namespace, resource),
         needs_update_fn=lambda existing: new_role.rules != existing.rules,
@@ -491,6 +476,7 @@ def _configure_autoscaler_role_binding(
     # Override name if provided
     resource['metadata']['name'] = override_name or resource['metadata']['name']
     name = resource['metadata']['name']
+    field_selector = f'metadata.name={name}'
     new_rb = kubernetes_utils.dict_to_k8s_object(resource, 'V1RoleBinding')
 
     _create_or_patch_resource(
@@ -499,8 +485,9 @@ def _configure_autoscaler_role_binding(
         name=name,
         create_fn=lambda: kubernetes.auth_api(
             context).create_namespaced_role_binding(rb_namespace, resource),
-        find_fn=lambda: _find_by_name(context, reads.ROLE_BINDINGS,
-                                      rb_namespace, name, 'V1RoleBinding'),
+        list_fn=lambda: reads.auth_api(
+            context, consistency=reads.FRESH).list_namespaced_role_binding(
+                rb_namespace, field_selector=field_selector),
         patch_fn=lambda: kubernetes.auth_api(context).
         patch_namespaced_role_binding(name, rb_namespace, resource),
         needs_update_fn=lambda existing:
@@ -525,6 +512,7 @@ def _configure_autoscaler_cluster_role(namespace, context,
         raise InvalidNamespaceError(resource_field, namespace)
 
     name = resource['metadata']['name']
+    field_selector = f'metadata.name={name}'
     new_cr = kubernetes_utils.dict_to_k8s_object(resource, 'V1ClusterRole')
 
     _create_or_patch_resource(
@@ -533,8 +521,8 @@ def _configure_autoscaler_cluster_role(namespace, context,
         name=name,
         create_fn=lambda: kubernetes.auth_api(context).create_cluster_role(
             resource),
-        find_fn=lambda: _find_by_name(context, reads.CLUSTER_ROLES, None, name,
-                                      'V1ClusterRole'),
+        list_fn=lambda: reads.auth_api(context, consistency=reads.FRESH).
+        list_cluster_role(field_selector=field_selector),
         patch_fn=lambda: kubernetes.auth_api(context).patch_cluster_role(
             name, resource),
         needs_update_fn=lambda existing: new_cr.rules != existing.rules,
@@ -565,6 +553,7 @@ def _configure_autoscaler_cluster_role_binding(
                 resource_field + f' subject {subject_name}', namespace)
 
     name = resource['metadata']['name']
+    field_selector = f'metadata.name={name}'
     new_binding = kubernetes_utils.dict_to_k8s_object(resource,
                                                       'V1ClusterRoleBinding')
 
@@ -574,8 +563,8 @@ def _configure_autoscaler_cluster_role_binding(
         name=name,
         create_fn=lambda: kubernetes.auth_api(
             context).create_cluster_role_binding(resource),
-        find_fn=lambda: _find_by_name(context, reads.CLUSTER_ROLE_BINDINGS,
-                                      None, name, 'V1ClusterRoleBinding'),
+        list_fn=lambda: reads.auth_api(context, consistency=reads.FRESH).
+        list_cluster_role_binding(field_selector=field_selector),
         patch_fn=lambda: kubernetes.auth_api(
             context).patch_cluster_role_binding(name, resource),
         needs_update_fn=lambda existing:
@@ -674,20 +663,12 @@ def _configure_fuse_mounting(provider_config: Dict[str, Any]) -> None:
         if e.status == 409:
             logger.info('_configure_fuse_mounting: DaemonSet already exists '
                         f'in namespace {fuse_proxy_namespace!r}')
-            existing = reads.get_object(context,
-                                        reads.DAEMON_SETS,
-                                        daemonset['metadata']['name'],
-                                        namespace=fuse_proxy_namespace,
-                                        consistency=reads.FRESH,
-                                        attempts=1,
-                                        timeout=reads.LONG_READ_TIMEOUT).items
-            if not existing:
-                raise
+            existing_ds = reads.apps_api(
+                context, consistency=reads.FRESH).read_namespaced_daemon_set(
+                    daemonset['metadata']['name'], fuse_proxy_namespace)
             ds_image = daemonset['spec']['template']['spec']['containers'][0][
                 'image']
-            existing_image = existing[0]['spec']['template']['spec'][
-                'containers'][0].get('image')
-            if existing_image != ds_image:
+            if existing_ds.spec.template.spec.containers[0].image != ds_image:
                 logger.info(
                     '_configure_fuse_mounting: Updating DaemonSet image.')
                 kubernetes.apps_api(context).patch_namespaced_daemon_set(
@@ -727,18 +708,13 @@ def _configure_services(namespace: str, context: Optional[str],
             raise InvalidNamespaceError(service_field, namespace)
 
         name = service['metadata']['name']
-        existing_services = reads.list_objects(
-            context,
-            reads.SERVICES,
-            namespace=namespace,
-            field_selector=f'metadata.name={name}',
-            consistency=reads.FRESH,
-            convert=kubernetes_utils.k8s_object_converter('V1Service'),
-            attempts=1,
-            timeout=reads.LONG_READ_TIMEOUT).items
-        if existing_services:
-            assert len(existing_services) == 1
-            existing_service = existing_services[0]
+        field_selector = f'metadata.name={name}'
+        services = (reads.core_api(
+            context, consistency=reads.FRESH).list_namespaced_service(
+                namespace, field_selector=field_selector).items)
+        if services:
+            assert len(services) == 1
+            existing_service = services[0]
             # Convert to k8s object to compare
             new_svc = kubernetes_utils.dict_to_k8s_object(service, 'V1Service')
             if new_svc.spec.ports == existing_service.spec.ports:

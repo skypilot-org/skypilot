@@ -698,7 +698,8 @@ class ReadApi:
     They raise what the client raises: ApiException for what the API server
     answered, 404 for an absent object included, and the client's transport
     errors. KubeAPIUnreachableError means no request was sent because the
-    context is known to be unreachable. Each call tries the API server once.
+    context is known to be unreachable. Each call tries the API server once,
+    with LONG_READ_TIMEOUT unless _request_timeout says otherwise.
     """
 
     def __init__(self, context: Optional[str], consistency: Consistency,
@@ -766,7 +767,7 @@ class ReadApi:
                               self._consistency,
                               convert,
                               1,
-                              kwargs.get('_request_timeout'),
+                              kwargs.get('_request_timeout', LONG_READ_TIMEOUT),
                               None,
                               owned=True))
             if not result.items:
@@ -846,6 +847,7 @@ class CustomObjectsReadApi:
     def _get(self, resource: Resource, namespace: Optional[str], name: str,
              kwargs: Dict[str, Any]) -> Dict[str, Any]:
         _check_args(f'get {resource.label}', kwargs, _READ_ARGS)
+        timeout = kwargs.get('_request_timeout', LONG_READ_TIMEOUT)
         result = _client_errors(lambda: _read(self._context,
                                               resource,
                                               namespace,
@@ -856,7 +858,7 @@ class CustomObjectsReadApi:
                                               self._consistency,
                                               None,
                                               1,
-                                              kwargs.get('_request_timeout'),
+                                              timeout,
                                               None,
                                               owned=True))
         if not result.items:

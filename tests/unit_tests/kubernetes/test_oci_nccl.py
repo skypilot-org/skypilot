@@ -2,10 +2,7 @@
 from unittest import mock
 from unittest.mock import patch
 
-from sky import exceptions
-from sky.adaptors import kubernetes
 from sky.provision.kubernetes import oci_nccl
-from sky.provision.kubernetes import reads as reads_lib
 from sky.provision.kubernetes import utils as kubernetes_utils
 
 
@@ -13,11 +10,11 @@ def _eq(actual, expected):
     assert actual == expected, (actual, expected)
 
 
-def _http_error(status):
-    """A failed read that the API server answered with status."""
-    error = exceptions.KubeAPIUnreachableError(f'HTTP {status}')
-    error.__cause__ = kubernetes.api_exception()(status=status)
-    return error
+class _FakeApiException(Exception):
+
+    def __init__(self, status):
+        super().__init__(f'HTTP {status}')
+        self.status = status
 
 
 class TestGetEnvVars:
@@ -90,33 +87,32 @@ class TestGetEnvVars:
         """Runs get_oci_nccl_env_vars against fake ConfigMaps.
 
         configmaps maps (namespace, name) to the nccl.conf text, or to an
-        exception to raise for that read. Anything absent does not exist.
+        exception to raise for that read. Anything absent is a 404.
         """
         configmaps = configmaps or {}
         reads = []
 
-        def get_object(context, resource, name, *, namespace, **kwargs):
-            del context
-            assert resource == reads_lib.CONFIG_MAPS
-            # A tuning hint is not worth retrying a failing API server.
-            assert kwargs.get('attempts') == 1
+        def read(name, namespace, **kwargs):
+            # A hung API server must not hang the launch.
+            assert kwargs.get('_request_timeout') is not None
             reads.append((namespace, name))
-            entry = configmaps.get((namespace, name))
+            entry = configmaps.get((namespace, name), _FakeApiException(404))
             if isinstance(entry, Exception):
                 raise entry
-            items = [] if entry is None else [{'data': {'nccl.conf': entry}}]
-            return reads_lib.ReadResult(items=items,
-                                        resource_version='',
-                                        staleness_seconds=0,
-                                        reason=None)
+            return mock.MagicMock(data={'nccl.conf': entry})
 
-        with mock.patch.object(oci_nccl.reads,
-                               'get_object',
-                               side_effect=get_object):
+        core = mock.MagicMock()
+        core.read_namespaced_config_map.side_effect = read
+        with mock.patch.object(oci_nccl.reads, 'core_api',
+                               return_value=core) as core_api, \
+             mock.patch.object(oci_nccl.kubernetes, 'api_exception',
+                               return_value=_FakeApiException):
             env = oci_nccl.get_env_vars('ctx',
                                         namespace,
                                         set(shapes),
                                         pod_local_rdma=pod_local_rdma)
+        for call in core_api.call_args_list:
+            assert call == mock.call('ctx', consistency=oci_nccl.reads.FRESH)
         return env, reads
 
     def test_parse_keeps_exact_match_prefix(self):
@@ -221,7 +217,7 @@ class TestGetEnvVars:
         assert env['NCCL_IB_HCA'] == 'pod-ns'
         assert reads == [('skypilot', name)]
         env, _ = self._env({'BM.GPU.B300.8'}, {
-            ('skypilot', name): _http_error(403),
+            ('skypilot', name): _FakeApiException(403),
             ('default', name): 'NCCL_IB_HCA=default-ns',
         })
         assert env['NCCL_IB_HCA'] == 'default-ns'
@@ -230,8 +226,7 @@ class TestGetEnvVars:
         """No ConfigMap readable is never a launch failure."""
         name = 'oci-nccl-parameters-bm-gpu-b200-8'
         table = self._env({'BM.GPU.B200.8'})[0]
-        for error in (_http_error(403), _http_error(500),
-                      exceptions.KubeAPIUnreachableError('timed out'),
+        for error in (_FakeApiException(403), _FakeApiException(500),
                       RuntimeError('connection reset')):
             cms = {(ns, name): error for ns in ('skypilot', 'default')}
             env, _ = self._env({'BM.GPU.B200.8'}, cms)

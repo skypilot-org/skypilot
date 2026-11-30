@@ -200,14 +200,22 @@ def test_allocated_resources_read_pods_holding_resources(serve):
     assert 'status.phase!=Running' not in call.kwargs['field_selector']
 
 
-def test_skypilot_pods_are_read_from_a_cache(serve):
-    fake = serve(pods=[[_pod()]])
+def test_skypilot_pods_are_read_from_a_cache(monkeypatch):
+    core = mock.MagicMock()
+    core.list_pod_for_all_namespaces.return_value.items = [
+        utils.k8s_pod_from_dict(_pod())
+    ]
+    made = []
+
+    def core_api(context, *, consistency):
+        made.append((context, consistency))
+        return core
+
+    monkeypatch.setattr(reads, 'core_api', core_api)
     pods = utils.get_skypilot_pods(_CONTEXT)
-    assert fake.call_args.args == (_CONTEXT, reads.PODS)
-    assert fake.call_args.kwargs['label_selector'] == (
-        provision_constants.TAG_SKYPILOT_CLUSTER_NAME)
-    assert fake.call_args.kwargs['consistency'] == reads.CACHED
-    assert fake.call_args.kwargs['attempts'] == 1
+    assert made == [(_CONTEXT, reads.CACHED)]
+    assert core.list_pod_for_all_namespaces.call_args.kwargs[
+        'label_selector'] == provision_constants.TAG_SKYPILOT_CLUSTER_NAME
     assert pods[0].metadata.name == _HEAD
     assert pods[0].status.start_time == datetime.datetime(
         2026, 11, 19, 0, 0, 10, tzinfo=datetime.timezone.utc)
