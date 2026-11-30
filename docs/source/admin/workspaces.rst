@@ -297,6 +297,14 @@ For team-c, since it has no workspace set, all CLI or API calls there will use t
 
    See also :ref:`config-sources-and-overrides` for various ways to set configuration.
 
+.. note::
+
+   A :ref:`server-side admin policy <server-side-admin-policy>` can route a request to another workspace by setting ``active_workspace`` in the config it returns. The request then runs in that workspace, and the user sees ``Using workspace '<name>' (source: admin policy)``. A policy cannot grant access: the request is rejected if the user cannot write to the workspace the policy picked.
+
+   A policy cannot move what already exists. A request on an existing cluster, an update of an existing service or pool, and a job attached to a job group, follow the policy only to the workspace the cluster, service, pool or group is in; launches that the jobs or serve controllers issue never move. Otherwise SkyPilot logs a warning and the request stays in its own workspace. A policy that names a workspace that does not exist, or a name that several workspaces share, rejects a request it would move.
+
+   The server picks the user's own workspace before the policy runs. A user who belongs to several workspaces, has not chosen one, and cannot use ``default`` still gets the ambiguous-workspace error on requests that change something, even if the policy would route them. Such a user still needs ``-w`` (or ``--config active_workspace=...``) or ``sky workspace use``.
+
 
 Workspaces in UI
 ----------------
