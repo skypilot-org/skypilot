@@ -17,24 +17,21 @@ def test_setup_sudo(tmp_path: Path, uid: str, has_sudo: bool) -> None:
                                  '{%- for initial_setup_command', 1)[0]
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
-    for name in ('mkdir', 'touch', 'bash'):
+    for name in ('bash',):
         (bin_dir / name).symlink_to(shutil.which(name))
-    id_path = bin_dir / 'id'
-    id_path.write_text(f'#!/bin/sh\nprintf "{uid}\\n"\n')
-    id_path.chmod(0o755)
+    stubs = f'id() {{ printf "{uid}\\n"; }};'
     if has_sudo:
-        sudo = bin_dir / 'sudo'
-        sudo.write_text('#!/bin/sh\nexec "$@"\n')
-        sudo.chmod(0o755)
-    result = subprocess.run(
-        ['/bin/bash', '-c', prelude + '\nsudo bash -c \'printf setup-ok\''],
-        env={
-            'HOME': str(tmp_path),
-            'PATH': str(bin_dir)
-        },
-        check=False,
-        capture_output=True,
-        text=True)
+        stubs += ' sudo() { "$@"; };'
+    (tmp_path / '.bashrc').write_text('alias sudo=""\n')
+    command = ('true && ([ -f ~/.bashrc ] && source ~/.bashrc || true)'
+               f' && PATH={bin_dir} && export PATH OMP_NUM_THREADS=1 '
+               f'PYTHONWARNINGS=ignore && {stubs} (' + prelude +
+               '\nsudo bash -c \'printf setup-ok\')')
+    result = subprocess.run(['/bin/bash', '--login', '-c', '-i', command],
+                            env={'HOME': str(tmp_path)},
+                            check=False,
+                            capture_output=True,
+                            text=True)
     if uid == '0' or has_sudo:
         assert result.returncode == 0, result.stderr
         assert result.stdout == 'setup-ok'
