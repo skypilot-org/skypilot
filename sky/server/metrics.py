@@ -34,6 +34,7 @@ from sky.server import container_memory
 from sky.server import local_disk
 from sky.server import loop_stall
 from sky.server import middleware_utils
+from sky.server.auth import loopback
 from sky.skylet import runtime_utils
 from sky.utils import annotations
 from sky.utils import common
@@ -2231,6 +2232,18 @@ def _get_user_label(request: fastapi.Request) -> str:
     return 'anonymous'
 
 
+def _get_auth_source_label(request: fastapi.Request) -> str:
+    """How the request got its identity (SKY_APISERVER_REQUEST_AUTH_TOTAL)."""
+    source = getattr(request.state, 'auth_source', None)
+    if source is not None:
+        return source
+    if getattr(request.state, 'auth_user', None) is not None:
+        return metrics_utils.AUTH_SOURCE_OTHER
+    if loopback.is_loopback_request(request):
+        return metrics_utils.AUTH_SOURCE_LOOPBACK
+    return metrics_utils.AUTH_SOURCE_NONE
+
+
 # Prefixes that bound the `path` label of an unrouted request -- one a
 # middleware answered without the router running; see `_unrouted_path_label`.
 # The prefixes are the routers mounted in sky/server/server.py plus the
@@ -2471,6 +2484,13 @@ class PrometheusMiddleware:
             user=user, method=method, status=status_code_group).inc()
         middleware_utils.record_rejection(request.scope, status_code,
                                           middleware_utils.REJECTION_KIND_HTTP)
+        # Only requests that matched a route: a middleware's own 401 or
+        # redirect did not proceed, and a router 404 has no `endpoint`. Health
+        # probes carry no identity and would swamp `none`.
+        if ('endpoint' in request.scope and
+                not raw_path.startswith('/api/health')):
+            metrics_utils.SKY_APISERVER_REQUEST_AUTH_TOTAL.labels(
+                source=_get_auth_source_label(request)).inc()
         if _is_streaming_api(raw_path):
             # Exclude streaming APIs, the duration is not meaningful.
             # TODO(aylei): measure the duration of async execution instead.
