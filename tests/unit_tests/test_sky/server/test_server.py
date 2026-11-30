@@ -146,7 +146,7 @@ async def test_validate_keeps_the_shared_log_handler():
          mock.patch('sky.server.server.dag_utils.load_chain_dag_from_yaml_str',
                    return_value=mock_dag), \
          mock.patch('sky.server.server.admin_policy_utils.apply',
-                   return_value=(mock_dag, config_utils.Config())), \
+                   return_value=(mock_dag, _SERVER_APPLIED_CONFIG)), \
          mock.patch.object(mock_dag, 'validate'):
         await server.validate(mock_validate_body, mock_request)
 

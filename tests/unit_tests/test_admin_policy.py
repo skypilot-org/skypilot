@@ -1336,8 +1336,8 @@ def test_routing_without_write_access_is_rejected(server_policy, task):
 
 
 def test_validate_routes_without_checking_access(server_policy, task):
-    # The pre-check runs with the identity the client sent; the request itself
-    # is checked with the authenticated user.
+    # Controllers call the pre-check before relaunches; the request it
+    # precedes is checked itself.
     server_policy.check.side_effect = exceptions.PermissionDeniedError('denied')
     _, config = admin_policy_utils.apply(
         task, request_name=request_names.AdminPolicyRequestName.VALIDATE)
@@ -1395,10 +1395,11 @@ def _controller_record(cluster_name: str) -> dict:
 
 
 def _launch_managed_job(consolidation: bool,
-                        parent_job_id: Optional[int] = None) -> dict:
+                        parent_job_id: Optional[int] = None,
+                        pool: Optional[str] = None) -> dict:
     """Runs jobs launch under the installed policy; returns what it saw."""
     task = sky.Task(name='train', run='echo hi')
-    seen = {'controller_entry_ws': [], 'controller_ws': []}
+    seen = {'controller_entry_ws': [], 'controller_ws': [], 'pool_check_ws': []}
     controller = _controller_record('sky-jobs-controller-1')
 
     def execution_launch(*_args, cluster_name, _request_name, **_kwargs):
@@ -1490,7 +1491,14 @@ def _launch_managed_job(consolidation: bool,
               '_consolidated_launch',
               side_effect=consolidated_launch)
         patch(jobs_core.execution, 'launch', side_effect=execution_launch)
-        jobs_core.launch(task, stream_logs=False, parent_job_id=parent_job_id)
+        patch(jobs_core.serve_utils,
+              'get_pool_refusal',
+              side_effect=lambda _pool, ws: seen['pool_check_ws'].append(ws))
+        patch(jobs_core.serve_state, 'get_service_hash', return_value='h')
+        jobs_core.launch(task,
+                         pool=pool,
+                         stream_logs=False,
+                         parent_job_id=parent_job_id)
 
     record = (local_record
               if consolidation else backend.set_job_info_without_job_id)
@@ -1556,6 +1564,18 @@ def test_jobs_launch_applies_the_policy_once_per_request(
     assert seen['snapshot'].get_nested(_LABELS, None) == {'policy-runs': '1'}
     assert seen['launch_labels'] is None
     assert seen['record_ws'] == _ROUTED_WS
+
+
+@pytest.mark.parametrize('consolidation', [True, False])
+def test_pool_job_is_checked_in_the_routed_workspace(server_policy, tmp_path,
+                                                     monkeypatch,
+                                                     consolidation):
+    """A pool the policy placed in ws-a takes jobs launched from default."""
+    monkeypatch.setenv('HOME', str(tmp_path))
+    seen = _launch_managed_job(consolidation, pool='p')
+    # A remote controller checks the pool against the recorded workspace.
+    assert seen['record_ws'] == _ROUTED_WS
+    assert seen['pool_check_ws'] == ([_ROUTED_WS] if consolidation else [])
 
 
 def test_attached_job_keeps_its_group_workspace(server_policy, policy_logs,
@@ -1867,3 +1887,137 @@ def test_workspace_named_by_name_is_checked():
         with skypilot_config.replace_skypilot_config_in_process(config):
             admin_policy_utils.apply(task,
                                      request_name=_Requests.CLUSTER_LAUNCH)
+
+
+@pytest.mark.parametrize('request_name,existing', [
+    (request_names.AdminPolicyRequestName.JOBS_LAUNCH_CLUSTER, None),
+    (request_names.AdminPolicyRequestName.SERVE_LAUNCH_REPLICA, None),
+    (request_names.AdminPolicyRequestName.SERVE_UPDATE, None),
+    (request_names.AdminPolicyRequestName.JOBS_LAUNCH,
+     ('parent job 5', 'ws-w')),
+])
+def test_unresolvable_policy_workspace_keeps_requests_that_stay(
+        server_policy, policy_logs, task, request_name, existing):
+    """A deleted or renamed target must not stop recoveries or updates."""
+    server_policy.cls = _PinMissingWorkspacePolicy
+    with skypilot_config.override_skypilot_config({'active_workspace': 'ws-w'}):
+        _, config = admin_policy_utils.apply(task,
+                                             request_name=request_name,
+                                             existing_resource=existing)
+    assert config['active_workspace'] == 'ws-w'
+    server_policy.check.assert_not_called()
+    logged = policy_logs.getvalue()
+    assert ('WARNING The admin policy set an unknown or ambiguous workspace '
+            f'for request {request_name}, but it stays in workspace '
+            "'ws-w'" in logged)
+    assert 'ws-missing' not in logged
+
+
+def test_unresolvable_policy_workspace_keeps_an_existing_cluster_request(
+        server_policy, task):
+    server_policy.cls = _PinMissingWorkspacePolicy
+    server_policy.cluster_workspace.return_value = 'ws-w'
+    with skypilot_config.override_skypilot_config({'active_workspace': 'ws-w'}):
+        _, config = admin_policy_utils.apply(
+            task,
+            request_name=request_names.AdminPolicyRequestName.CLUSTER_EXEC,
+            request_options=_options('existing-cluster'))
+    assert config['active_workspace'] == 'ws-w'
+
+
+def test_optimize_needs_only_read_access(server_policy, task):
+    """A policy routing optimize to a workspace the user can only read."""
+
+    def check(_user, _workspace, action):
+        if action != 'read':
+            raise exceptions.PermissionDeniedError('denied')
+
+    server_policy.check.side_effect = check
+    _, config = admin_policy_utils.apply(
+        task, request_name=request_names.AdminPolicyRequestName.OPTIMIZE)
+    assert config['active_workspace'] == _ROUTED_WS
+    server_policy.check.assert_called_once_with(_USER,
+                                                _ROUTED_WS,
+                                                action='read')
+    with pytest.raises(exceptions.UserRequestRejectedByPolicy,
+                       match="user 'alice' has no write access"):
+        admin_policy_utils.apply(
+            task, request_name=request_names.AdminPolicyRequestName.JOBS_LAUNCH)
+
+
+@pytest.mark.parametrize('service_ws,routed', [('ws-a', True), ('ws-w', False)])
+def test_service_update_follows_the_policy_only_to_the_service(
+        server_policy, policy_logs, task, service_ws, routed):
+    _, config = admin_policy_utils.apply(
+        task,
+        request_name=request_names.AdminPolicyRequestName.SERVE_UPDATE,
+        existing_resource=("service 'svc'", service_ws))
+    if routed:
+        assert config['active_workspace'] == _ROUTED_WS
+        server_policy.check.assert_called_once_with(_USER,
+                                                    _ROUTED_WS,
+                                                    action='write')
+    else:
+        assert config['active_workspace'] == 'default'
+        server_policy.check.assert_not_called()
+        assert ("but it stays in workspace 'default': service 'svc' is in "
+                "workspace 'ws-w'" in policy_logs.getvalue())
+
+
+def test_applied_hook_sees_the_routed_workspace(server_policy, applied_hook,
+                                                task):
+    seen = []
+    applied_hook.side_effect = lambda *_args, **_kwargs: seen.append(
+        skypilot_config.get_active_workspace())
+    admin_policy_utils.apply(
+        task, request_name=request_names.AdminPolicyRequestName.JOBS_LAUNCH)
+    assert seen == [_ROUTED_WS]
+    assert skypilot_config.get_active_workspace() == 'default'
+
+
+_ROUTING_QUEUE_CONFIG = config_utils.Config({
+    'admin_policy': 'unused.Policy',
+    'workspaces': {
+        'team-a': {
+            'kubernetes': {
+                'quota': {
+                    'allowed_queues': ['team-a-high']
+                }
+            }
+        },
+        'team-b': {
+            'kubernetes': {
+                'quota': {
+                    'allowed_queues': ['team-b-high']
+                }
+            }
+        },
+    },
+})
+
+
+@pytest.mark.parametrize('queue,allowed', [('team-a-high', True),
+                                           ('team-b-high', False)])
+def test_queue_is_checked_in_the_routed_workspace(monkeypatch, queue, allowed):
+    """The request is in team-b and the policy routes it to team-a."""
+    monkeypatch.setattr(_PinRefPolicy, 'ref', 'team-a')
+    monkeypatch.setattr(admin_policy_utils, '_get_policy_impl',
+                        lambda location: _PinRefPolicy())
+    task = _queued_task({'kubernetes': {'quota': {'queue': queue}}})
+    with mock.patch('sky.utils.common_utils.get_current_user',
+                    return_value=_USER), \
+            mock.patch('sky.workspaces.core.check_workspace_permission'):
+        if allowed:
+            _, config = _apply_in('team-b',
+                                  task,
+                                  _Requests.JOBS_LAUNCH,
+                                  config=_ROUTING_QUEUE_CONFIG)
+            assert config['active_workspace'] == 'team-a'
+        else:
+            with pytest.raises(exceptions.PermissionDeniedError,
+                               match="Queue 'team-b-high' is not allowed in "
+                               "workspace 'team-a'"):
+                _apply_in('team-b',
+                          task,
+                          _Requests.JOBS_LAUNCH,
+                          config=_ROUTING_QUEUE_CONFIG)

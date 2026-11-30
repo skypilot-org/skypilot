@@ -29,6 +29,7 @@ from sky.serve import serve_utils
 from sky.serve import service
 from sky.serve.server import impl as serve_impl
 from sky.skylet import constants
+from sky.utils import dag_utils
 from sky.utils import resource_checker
 from sky.utils import status_lib
 from sky.utils import status_lib as status_lib_mod
@@ -606,6 +607,7 @@ class TestJobsLaunch:
                                          persistent=persistent)
         })
         return jobs_core._launch(task,
+                                 dag_utils.convert_entrypoint_to_dag(task), {},
                                  name=None,
                                  pool=None,
                                  num_jobs=None,
@@ -737,11 +739,17 @@ class TestServeUpdate:
     version included, in the active workspace."""
 
     _ACTIVE = 'sky.serve.server.impl.skypilot_config.get_active_workspace'
+    # The first step after the workspace check.
+    _NEXT_STEP = ('sky.serve.server.impl.clouds.Kubernetes.'
+                  'check_request_keeps_server_identity')
 
     @contextlib.contextmanager
-    def _env(self, record, active):
+    def _env(self, record, active, routed=None):
+        """``routed``: the workspace the policy routes the update to; the
+        active one is then not mocked, so the update really enters it."""
         task = mock.MagicMock()
-        task.validate.side_effect = _Proceeded
+        active_ctx = (mock.patch(self._ACTIVE, return_value=active)
+                      if routed is None else contextlib.nullcontext())
         with mock.patch('sky.serve.server.impl.controller_utils.'
                         'get_controller_for_pool'), \
              mock.patch('sky.serve.server.impl.backend_utils.'
@@ -754,37 +762,67 @@ class TestServeUpdate:
                             spec=backends.CloudVmRayBackend)), \
              mock.patch('sky.serve.server.impl._get_service_record',
                         return_value=record), \
-             mock.patch(self._ACTIVE, return_value=active):
-            yield task
+             mock.patch('sky.serve.server.impl.serve_utils.'
+                        'validate_service_task'), \
+             mock.patch('sky.serve.server.impl.admin_policy_utils.apply',
+                        side_effect=lambda t, **_: (mock.MagicMock(tasks=[t]), {
+                            'active_workspace': routed or active
+                        })) as apply, \
+             active_ctx, \
+             mock.patch(self._NEXT_STEP, side_effect=_Proceeded) as next_step:
+            yield task, next_step, apply
 
     def test_update_from_another_workspace_is_refused(self):
-        with self._env({'workspace': 'ws-a'}, active='default') as task:
+        with self._env({'workspace': 'ws-a'},
+                       active='default') as (task, next_step, _):
             with pytest.raises(ValueError,
                                match="'svc' runs in workspace 'ws-a' and the "
                                "active workspace is 'default'"):
                 serve_impl.update(task, 'svc')
-        task.validate.assert_not_called()
+        next_step.assert_not_called()
 
     def test_update_from_the_services_workspace_proceeds(self):
-        with self._env({'workspace': 'ws-a'}, active='ws-a') as task:
+        with self._env({'workspace': 'ws-a'}, active='ws-a') as (task, _, _):
             with pytest.raises(_Proceeded):
                 serve_impl.update(task, 'svc')
 
     def test_controller_that_reports_no_workspace_is_not_held(self):
         """An older controller, or one whose config a pod restart lost."""
         for record in ({}, {'workspace': None}):
-            with self._env(record, active='default') as task:
+            with self._env(record, active='default') as (task, _, _):
                 with pytest.raises(_Proceeded):
                     serve_impl.update(task, 'svc')
 
     def test_workspace_recorded_by_name_is_resolved(self):
-        with self._env({'workspace': 'Alpha'}, active='ws-a') as task, \
+        with self._env({'workspace': 'Alpha'}, active='ws-a') as (task, _, _), \
              mock.patch('sky.skypilot_config._loaded_workspaces',
                         return_value={'ws-a': {
                             'name': 'Alpha'
                         }}):
             with pytest.raises(_Proceeded):
                 serve_impl.update(task, 'svc')
+
+    def test_update_the_policy_routes_to_the_services_workspace_proceeds(self):
+        """The request is in default; the policy routes it to ws-a."""
+        with self._env({'workspace': 'ws-a'}, active='default',
+                       routed='ws-a') as (task, next_step, apply):
+            with pytest.raises(_Proceeded):
+                serve_impl.update(task, 'svc')
+        next_step.assert_called_once()
+        assert apply.call_args.kwargs['existing_resource'] == ("service 'svc'",
+                                                               'ws-a')
+
+    def test_workers_only_update_is_not_held(self):
+        """`jobs pool apply --workers N` loads the pool's own task, which
+        makes no storage."""
+        record = {
+            'workspace': 'ws-a',
+            'yaml_content': 'pool:\n  workers: 1\nrun: echo\n'
+        }
+        with self._env(record, active='default') as (_, next_step, _):
+            with pytest.raises(_Proceeded):
+                serve_impl.update(None, 'svc', workers=2, pool=True)
+        next_step.assert_called_once()
 
     def test_update_without_a_task_is_not_held(self):
         """`jobs pool apply --workers N` makes no storage. Stopped by the
@@ -832,7 +870,9 @@ class TestServeStorage:
              mock.patch('sky.serve.server.impl.dag_utils.'
                         'convert_entrypoint_to_dag', return_value=dag), \
              mock.patch('sky.serve.server.impl.admin_policy_utils.apply',
-                        return_value=(dag, {})), \
+                        return_value=(dag, {
+                            'active_workspace': active
+                        })), \
              mock.patch('sky.serve.server.impl.serve_utils.'
                         'validate_service_task'), \
              mock.patch('sky.serve.server.impl.clouds.Kubernetes.'
