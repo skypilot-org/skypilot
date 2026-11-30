@@ -207,9 +207,9 @@ class AdminPolicy(PolicyInterface):
     At server side, setting `active_workspace` in skypilot_config routes the
     request to that workspace, if the user can write to it (read, for
     optimize): a policy can route a request but cannot grant access. Requests
-    on an existing cluster, service or pool, and jobs attached to a job group,
-    move only to the workspace of what they act on; launches issued by
-    controllers never move.
+    on an existing cluster, updates of an existing service or pool, and jobs
+    attached to a job group, move only to the workspace of what they act on;
+    launches issued by controllers never move.
 
     Users can register a subclass of AdminPolicy in the SkyPilot config file
     under the key 'admin_policy', e.g.

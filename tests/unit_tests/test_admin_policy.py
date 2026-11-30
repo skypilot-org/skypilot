@@ -1287,12 +1287,14 @@ def test_policy_workspace_resolves_a_renamed_workspace(server_policy,
             in policy_logs.getvalue())
 
 
-@pytest.mark.parametrize('readable,shown', [({'ws-1a2b'}, 'team-a'),
-                                            (set(), 'ws-1a2b')])
+@pytest.mark.parametrize('readable,shown,resource_shown',
+                         [({'ws-1a2b', 'ws-c'}, 'team-a', 'team-c'),
+                          (set(), 'ws-1a2b', 'ws-c')])
 def test_messages_show_the_policy_workspace_name_only_to_readers(
         server_policy, policy_logs, task, tmp_path, monkeypatch, readable,
-        shown):
-    _use_workspaces(tmp_path, monkeypatch, '  ws-1a2b: {name: team-a}\n')
+        shown, resource_shown):
+    _use_workspaces(tmp_path, monkeypatch, '  ws-1a2b: {name: team-a}\n'
+                    '  ws-c: {name: team-c}\n')
     server_policy.cls = _PinRefPolicy
     monkeypatch.setattr('sky.workspaces.core.get_readable_workspace_names',
                         lambda: readable)
@@ -1300,6 +1302,14 @@ def test_messages_show_the_policy_workspace_name_only_to_readers(
     admin_policy_utils.apply(
         task, request_name=request_names.AdminPolicyRequestName.SERVE_UPDATE)
     assert (f"The admin policy set workspace {shown!r} for request"
+            in policy_logs.getvalue())
+    # A cluster in another workspace keeps the request: the warning names
+    # the cluster's workspace too.
+    admin_policy_utils.apply(
+        task,
+        request_name=request_names.AdminPolicyRequestName.CLUSTER_EXEC,
+        existing_resource=("cluster 'c'", 'ws-c'))
+    assert (f"cluster 'c' is in workspace {resource_shown!r}"
             in policy_logs.getvalue())
     # The user cannot write to it: the rejection names it.
     server_policy.check.side_effect = exceptions.PermissionDeniedError('denied')

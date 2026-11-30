@@ -242,8 +242,8 @@ def _route_workspace(
             # the policy routes there: a mismatch keeps the usual error.
             resource, resource_ws = existing_resource
             if resource_ws != policy_ws:
-                reason = (f'{resource} is in workspace '
-                          f'{skypilot_config.workspace_label(resource_ws)}')
+                label = workspaces_core.workspace_label_for_caller(resource_ws)
+                reason = f'{resource} is in workspace {label!r}'
         elif request_name == request_names.AdminPolicyRequestName.SERVE_UPDATE:
             reason = 'the workspace of the service is unknown'
         if reason is not None:

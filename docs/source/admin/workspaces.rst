@@ -301,7 +301,7 @@ For team-c, since it has no workspace set, all CLI or API calls there will use t
 
    A :ref:`server-side admin policy <server-side-admin-policy>` can route a request to another workspace by setting ``active_workspace`` in the config it returns. The request then runs in that workspace, and the user sees ``Using workspace '<name>' (source: admin policy)``. A policy cannot grant access: the request is rejected if the user cannot write to the workspace the policy picked.
 
-   A policy cannot move what already exists. A request on an existing cluster, service or pool, and a job attached to a job group, follow the policy only to the workspace the cluster, service, pool or group is in; launches that the jobs or serve controllers issue never move. Otherwise SkyPilot logs a warning and the request stays in its own workspace. A policy that names a workspace that does not exist, or a name that several workspaces share, rejects a request it would move.
+   A policy cannot move what already exists. A request on an existing cluster, an update of an existing service or pool, and a job attached to a job group, follow the policy only to the workspace the cluster, service, pool or group is in; launches that the jobs or serve controllers issue never move. Otherwise SkyPilot logs a warning and the request stays in its own workspace. A policy that names a workspace that does not exist, or a name that several workspaces share, rejects a request it would move.
 
 
 Workspaces in UI
