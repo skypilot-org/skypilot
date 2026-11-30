@@ -228,7 +228,7 @@ tests:
     asserts:
       - equal:
           path: metadata.annotations["nginx.ingress.kubernetes.io/auth-response-headers"]
-          value: X-Auth-Request-Email, X-Skypilot-Auth, X-Auth-Request-User
+          value: X-Auth-Request-Email, X-Auth-Request-Groups, X-Skypilot-Auth, X-Auth-Request-User
 
   - it: upgrading with --reuse-values from a chart without upstreamAuthEnabled keeps the check on
     set:
