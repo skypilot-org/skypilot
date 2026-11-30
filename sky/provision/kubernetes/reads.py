@@ -56,6 +56,8 @@ REASON_NO_SOURCE = 'no_source'
 REASON_UNNAMED_CONTEXT = 'unnamed_context'
 # A subresource, e.g. a Deployment's status; a source serves objects only.
 REASON_SUBRESOURCE = 'subresource'
+# A later page of a list; a source serves whole lists only.
+REASON_CONTINUE = 'continue'
 
 
 @dataclasses.dataclass(frozen=True)
@@ -238,11 +240,15 @@ class ReadResult:
             for a direct read.
         reason: Why the read went to the API server; None when the cache
             served it.
+        continue_token: The API server's token for the next page of a list
+            read with a limit; '' when there is none, always for a cached
+            list.
     """
     items: List[Any]
     resource_version: str
     staleness_seconds: float
     reason: Optional[str]
+    continue_token: str = ''
 
     @property
     def source(self) -> str:
@@ -377,21 +383,30 @@ def http_status(error: BaseException) -> Optional[int]:
     return None
 
 
-def _read(context: Optional[str], resource: Resource, namespace: Optional[str],
-          name: Optional[str], subresource: Optional[str],
-          label_selector: Optional[str], field_selector: Optional[str],
-          consistency: Consistency, convert: Optional[Callable[[Dict[str, Any]],
-                                                               Any]],
-          attempts: Optional[int], timeout: Optional[Timeout],
-          limit: Optional[int], *, owned: bool) -> ReadResult:
+def _read(context: Optional[str],
+          resource: Resource,
+          namespace: Optional[str],
+          name: Optional[str],
+          subresource: Optional[str],
+          label_selector: Optional[str],
+          field_selector: Optional[str],
+          consistency: Consistency,
+          convert: Optional[Callable[[Dict[str, Any]], Any]],
+          attempts: Optional[int],
+          timeout: Optional[Timeout],
+          limit: Optional[int],
+          *,
+          owned: bool,
+          continue_token: Optional[str] = None) -> ReadResult:
     """A read; with owned, the items are the caller's alone and a get of an
-    absent object raises the API server's 404."""
+    absent object raises the API server's 404. continue_token reads the
+    next page of a list from the API server."""
     if namespace is not None and not resource.namespaced:
         raise ValueError(f'{resource.label} is cluster-scoped; got namespace '
                          f'{namespace!r}.')
     served = None
     if (isinstance(consistency, Cached) and context is not None and
-            subresource is None):
+            subresource is None and continue_token is None):
         object_query = plugin_extensions.ObjectQuery(
             context=context,
             group=resource.group,
@@ -431,6 +446,8 @@ def _read(context: Optional[str], resource: Resource, namespace: Optional[str],
         reason = REASON_FRESH
     elif subresource is not None:
         reason = REASON_SUBRESOURCE
+    elif continue_token is not None:
+        reason = REASON_CONTINUE
     elif context is None:
         reason = REASON_UNNAMED_CONTEXT
     else:
@@ -445,7 +462,8 @@ def _read(context: Optional[str], resource: Resource, namespace: Optional[str],
         (key, value)
         for key, value in (('labelSelector', label_selector), ('fieldSelector',
                                                                field_selector),
-                           ('limit', None if limit is None else str(limit)))
+                           ('limit', None if limit is None else str(limit)),
+                           ('continue', continue_token))
         if value)
     if timeout is None:
         timeout = kubernetes.API_TIMEOUT
@@ -476,13 +494,14 @@ def _read(context: Optional[str], resource: Resource, namespace: Optional[str],
             ) from got
         if owned:
             raise got
-        items, resource_version = [], ''
+        items, resource_version, next_token = [], '', ''
     else:
-        items, resource_version = got
+        items, resource_version, next_token = got
     return ReadResult(items=items,
                       resource_version=resource_version,
                       staleness_seconds=0,
-                      reason=reason)
+                      reason=reason,
+                      continue_token=next_token)
 
 
 def _get(attempts: Optional[int], resource_type: str, **kwargs: Any) -> Any:
@@ -500,8 +519,8 @@ def _get_once(*, context: Optional[str], resource_label: str, path: str,
                            ...], convert: Optional[Callable[[Dict[str, Any]],
                                                             Any]],
               timeout: Timeout, is_list: bool) -> Any:
-    """One GET of path: (items, resourceVersion), or the 404 the API server
-    answered."""
+    """One GET of path: (items, resourceVersion, continue token), or the 404
+    the API server answered."""
     start = time.monotonic()
     outcome = 'error'
     try:
@@ -520,7 +539,7 @@ def _get_once(*, context: Optional[str], resource_label: str, path: str,
             else:
                 obj = json.loads(response.data)
                 got = ([obj if convert is None else convert(obj)],
-                       _object_version([obj]))
+                       _object_version([obj]), '')
         except (kubernetes.urllib3.exceptions.HTTPError, ijson.JSONError,
                 json.JSONDecodeError) as e:
             # A body cut off mid-read is retried like a request that failed.
@@ -547,16 +566,17 @@ def _object_version(items: List[Dict[str, Any]]) -> str:
 
 
 def _parse_list(
-    response: Any, convert: Optional[Callable[[Dict[str, Any]],
-                                              Any]]) -> Tuple[List[Any], str]:
-    """(items, resourceVersion) of a LIST response, converting as it streams."""
+    response: Any, convert: Optional[Callable[[Dict[str, Any]], Any]]
+) -> Tuple[List[Any], str, str]:
+    """(items, resourceVersion, continue token) of a LIST response, converting
+    as it streams."""
     items: List[Any] = []
     parsed = ijson.sendable_list()
-    versions = ijson.sendable_list()
+    metas = ijson.sendable_list()
     items_parser = ijson.items_coro(parsed, 'items.item', use_float=True)
-    # Dropped once it has the resourceVersion, which the API server writes
+    # Dropped once it has the list metadata, which the API server writes
     # before the items.
-    version_parser: Any = ijson.items_coro(versions, 'metadata.resourceVersion')
+    meta_parser: Any = ijson.items_coro(metas, 'metadata')
 
     def take_parsed() -> None:
         items.extend(parsed if convert is None else map(convert, parsed))
@@ -564,27 +584,28 @@ def _parse_list(
 
     for chunk in iter(lambda: response.read(_CHUNK_SIZE), b''):
         items_parser.send(chunk)
-        if version_parser is not None:
-            version_parser.send(chunk)
-            if versions:
+        if meta_parser is not None:
+            meta_parser.send(chunk)
+            if metas:
                 try:
-                    version_parser.close()
+                    meta_parser.close()
                 except ijson.IncompleteJSONError:
                     pass  # It has not seen the rest of the response.
-                version_parser = None
+                meta_parser = None
         take_parsed()
     items_parser.close()
-    if version_parser is not None:
-        version_parser.close()
+    if meta_parser is not None:
+        meta_parser.close()
     take_parsed()
-    return items, versions[0] if versions else ''
+    meta = (metas[0] if metas else None) or {}
+    return items, meta.get('resourceVersion', ''), meta.get('continue') or ''
 
 
 def _copy_items(got: Any) -> Any:
     """A copy of a _get() result whose items another caller may modify."""
     if isinstance(got, tuple):
-        items, resource_version = got
-        return copy.deepcopy(items), resource_version
+        items, resource_version, next_token = got
+        return copy.deepcopy(items), resource_version, next_token
     return got
 
 
@@ -647,8 +668,9 @@ class _Kind:
     model: str
 
 
-_LIST_ARGS = frozenset(
-    {'label_selector', 'field_selector', 'limit', '_request_timeout'})
+_LIST_ARGS = frozenset({
+    'label_selector', 'field_selector', 'limit', '_continue', '_request_timeout'
+})
 _READ_ARGS = frozenset({'_request_timeout'})
 
 
@@ -693,8 +715,10 @@ def _not_found(resource: Resource, name: str) -> Exception:
 class ReadApi:
     """The list_* and read_* methods of a kubernetes client API.
 
-    Methods take the client's arguments (selectors, limit and
+    Methods take the client's arguments (selectors, limit, _continue and
     _request_timeout) and return its objects, which belong to the caller.
+    A list served from the cache is cut to the limit and has no continue
+    token, so a caller that pages reads FRESH.
     They raise what the client raises: ApiException for what the API server
     answered, 404 for an absent object included, and the client's transport
     errors. KubeAPIUnreachableError means no request was sent because the
@@ -746,12 +770,14 @@ class ReadApi:
                               1,
                               kwargs.get('_request_timeout', LONG_READ_TIMEOUT),
                               kwargs.get('limit'),
-                              owned=True))
+                              owned=True,
+                              continue_token=kwargs.get('_continue')))
             models = kubernetes.kubernetes.client.models
             return getattr(models, list_model)(
                 items=result.items,
                 metadata=models.V1ListMeta(
-                    resource_version=result.resource_version))
+                    resource_version=result.resource_version,
+                    _continue=result.continue_token or None))
 
         def read_object(name: str, namespace: Optional[str],
                         kwargs: Dict[str, Any]) -> Any:
@@ -835,12 +861,16 @@ class CustomObjectsReadApi:
                           1,
                           kwargs.get('_request_timeout', LONG_READ_TIMEOUT),
                           kwargs.get('limit'),
-                          owned=True))
+                          owned=True,
+                          continue_token=kwargs.get('_continue')))
         return {
             'apiVersion': f'{resource.group}/{resource.version}',
             'items': result.items,
             'metadata': {
-                'resourceVersion': result.resource_version
+                'resourceVersion': result.resource_version,
+                **({
+                    'continue': result.continue_token
+                } if result.continue_token else {}),
             },
         }
 

@@ -891,7 +891,7 @@ def test_in_flight_gives_each_follower_its_own_copy(monkeypatch):
     def fn():
         entered.set()
         release.wait(timeout=10)
-        return ([{'name': 'a'}], '1')
+        return ([{'name': 'a'}], '1', '')
 
     def run(role):
         results[role] = in_flight.do('key', fn, copy_result=reads._copy_items)
@@ -907,7 +907,9 @@ def test_in_flight_gives_each_follower_its_own_copy(monkeypatch):
     leader.join(timeout=10)
     follower.join(timeout=10)
 
-    assert results['leader'] == results['follower'] == ([{'name': 'a'}], '1')
+    assert results['leader'] == results['follower'] == ([{
+        'name': 'a'
+    }], '1', '')
     assert results['leader'][0][0] is not results['follower'][0][0]
 
 
@@ -924,3 +926,40 @@ def test_every_read_api_model_exists():
         for kind in table.values():
             assert hasattr(models, kind.model), kind.model
             assert hasattr(models, f'{kind.model}List'), kind.model
+
+
+def test_read_api_pages_through_the_api_server(api):
+    first = dict(_TYPED_POD_LIST,
+                 metadata={
+                     'resourceVersion': '42',
+                     'continue': 'next'
+                 })
+    client = api(first, _TYPED_POD_LIST)
+    queries = []
+    plugin_extensions.ClusterStateSource.register(queries.append)
+    core = reads.core_api('ctx', consistency=reads.CACHED)
+
+    page = core.list_pod_for_all_namespaces(limit=2, _continue='start')
+    last = core.list_pod_for_all_namespaces(limit=2,
+                                            _continue=page.metadata._continue)
+
+    assert page.metadata._continue == 'next'
+    assert last.metadata._continue is None
+    assert [kwargs['query_params'] for _, _, kwargs in client.calls] == [
+        [('limit', '2'), ('continue', 'start')],
+        [('limit', '2'), ('continue', 'next')],
+    ]
+    assert not queries
+
+
+def test_custom_objects_read_api_returns_the_continue_token(api):
+    api({'metadata': {'resourceVersion': '5', 'continue': 'next'}, 'items': []})
+
+    queues = reads.custom_objects_api(
+        'ctx',
+        consistency=reads.FRESH).list_cluster_custom_object('kueue.x-k8s.io',
+                                                            'v1beta1',
+                                                            'clusterqueues',
+                                                            limit=1)
+
+    assert queues['metadata'] == {'resourceVersion': '5', 'continue': 'next'}
