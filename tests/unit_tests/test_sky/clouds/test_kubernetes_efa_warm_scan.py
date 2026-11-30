@@ -182,3 +182,29 @@ def test_gfd_labelled_p5_still_matches_a_plain_h100_request():
     assert meta == {
         'efa_count': 32
     }, (f'GFD-labelled p5 must satisfy an H100 request; got {meta}')
+
+
+@pytest.mark.parametrize('efa_count', [None, 0])
+def test_matching_non_efa_node_does_not_use_catalog(efa_count):
+    with mock.patch.object(ck.Kubernetes,
+                           '_derive_efa_count_from_catalog',
+                           return_value=32) as derived:
+        net, meta = _detect([_node('h100', 8, efa_count)],
+                            acc_type='H100',
+                            acc_count=8,
+                            label_values=['h100'],
+                            autoscaler='karpenter')
+    derived.assert_not_called()
+    assert (net, meta) == (ck.KubernetesHighPerformanceNetworkType.NONE, None)
+
+
+def test_non_efa_node_does_not_hide_later_efa_node():
+    net, meta = _detect(
+        [_node('h100', 8, None), _node('h100', 8, 32)],
+        acc_type='H100',
+        acc_count=8,
+        label_values=['h100'],
+        autoscaler='karpenter')
+    assert (net, meta) == (ck.KubernetesHighPerformanceNetworkType.AWS_EFA, {
+        'efa_count': 32
+    })
