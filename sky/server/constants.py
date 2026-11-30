@@ -200,6 +200,18 @@ EMPTY_PICKLED_VALUE = 'gAROLg=='
 OAUTH2_PROXY_BASE_URL_ENV_VAR = 'SKYPILOT_AUTH_OAUTH2_PROXY_BASE_URL'
 OAUTH2_PROXY_ENABLED_ENV_VAR = 'SKYPILOT_AUTH_OAUTH2_PROXY_ENABLED'
 
+# Shared secret between the front proxy (e.g., the ingress) and the API
+# server. When set (the Helm chart sets it whenever authentication is enforced
+# at the ingress), identity headers (e.g., X-Auth-Request-Email) are only
+# honored on requests that present this secret in TRUSTED_PROXY_AUTH_HEADER,
+# and anonymous requests that did not come through the proxy are rejected.
+# Set by the Helm chart via the api-deployment env; unset for local servers
+# and deployments using the API server's built-in auth, leaving the legacy
+# behavior unchanged.
+# Server-only (SKYPILOT_SERVER_ prefix): never taken from a client's env.
+TRUSTED_PROXY_SECRET_ENV_VAR = 'SKYPILOT_SERVER_TRUSTED_PROXY_SECRET'
+TRUSTED_PROXY_AUTH_HEADER = 'X-SkyPilot-Proxy-Auth'
+
 # The websockets library (used by uvicorn for WebSocket upgrades) defaults to
 # MAX_LINE_LENGTH=8192 bytes per header line. Large auth cookies from an auth
 # proxy (e.g. oauth2-proxy) can exceed 8KB, causing WebSocket

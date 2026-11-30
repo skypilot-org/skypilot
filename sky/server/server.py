@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import datetime
 import hashlib
+import hmac
 import html
 import json
 import multiprocessing
@@ -212,6 +213,59 @@ def _bearer_auth_401_response(request: fastapi.Request,
             'Cache-Control': 'no-store',
         },
         content=content)
+
+
+def _trusted_proxy_secret() -> Optional[bytes]:
+    """The shared front-proxy secret, or None when enforcement is off.
+
+    Set (by the Helm chart) only when authentication is enforced at the
+    ingress. Unset for local servers, deployments exposed without auth, and
+    deployments using the API server's built-in auth, which all keep the
+    legacy behavior.
+    """
+    secret = os.environ.get(server_constants.TRUSTED_PROXY_SECRET_ENV_VAR, '')
+    if not secret:
+        return None
+    return secret.encode('utf-8')
+
+
+def _is_trusted_proxy_request(request: fastapi.Request) -> bool:
+    """Whether the request is proven to originate from the front proxy.
+
+    True when enforcement is off. When on, only requests presenting the shared
+    secret in the proxy auth header — or loopback requests from the same pod
+    (sidecars, the local client) — are trusted; everything else reached the
+    API server without passing the front proxy, so identity headers it may
+    carry are attacker-controlled.
+    """
+    secret = _trusted_proxy_secret()
+    if secret is None:
+        return True
+    if loopback.is_loopback_request(request):
+        return True
+    provided = request.headers.get(server_constants.TRUSTED_PROXY_AUTH_HEADER,
+                                   '')
+    if not provided:
+        return False
+    return hmac.compare_digest(provided.encode('utf-8'), secret)
+
+
+def _trusted_proxy_401_response(request: fastapi.Request):
+    """Return a 401 response for requests that bypassed the front proxy."""
+    middleware_utils.mark_rejection(request,
+                                    middleware_utils.REJECT_REASON_UNAUTHORIZED)
+    middleware_utils.mark_auth_rejection(
+        request, 'Request did not come through the authenticated front proxy.')
+    return fastapi.responses.JSONResponse(
+        status_code=401,
+        headers={
+            'Cache-Control': 'no-store',
+        },
+        content={
+            'detail': ('Authentication required: this API server only accepts '
+                       'requests through its authenticated ingress (or with a '
+                       'service account token / API server credentials).')
+        })
 
 
 def _find_basic_auth_user(username: str,
@@ -820,6 +874,42 @@ class ImpersonationMiddleware(middleware_utils.ASGIMiddleware):
 
 
 @middleware_utils.websocket_aware
+class TrustedProxyAuthMiddleware(middleware_utils.ASGIMiddleware):
+    """Reject anonymous requests that did not pass the front proxy.
+
+    Only active when the trusted-proxy secret is configured (the Helm chart
+    sets it when authentication is enforced at the ingress). In that mode an
+    anonymous request that lacks the proxy secret bypassed the ingress (e.g.,
+    a pod in the cluster reaching the ClusterIP Service directly), where the
+    legacy behavior would treat it as admin. It is rejected here instead.
+
+    Unaffected: requests authenticated by a service account token or the
+    built-in auth (auth_user is set by then — this middleware runs after all
+    auth middlewares), requests carrying the proxy secret (they passed the
+    ingress, which authenticated them), loopback requests from the same pod,
+    and /api/health, which stays reachable anonymously for probes.
+
+    With the secret unset (local servers, no-auth deployments, built-in
+    server auth) this middleware passes everything through, preserving the
+    legacy behavior exactly.
+    """
+
+    async def on_request(self, request: fastapi.Request):
+        if _trusted_proxy_secret() is None:
+            return None
+        if request.state.auth_user is not None:
+            # Authenticated by a bearer token, built-in auth, or a verified
+            # proxy identity header.
+            return None
+        if _is_trusted_proxy_request(request):
+            # Passed the front proxy (verified secret) or from loopback.
+            return None
+        if request.url.path.startswith('/api/health'):
+            return None
+        return _trusted_proxy_401_response(request)
+
+
+@middleware_utils.websocket_aware
 class AuthProxyMiddleware(middleware_utils.ASGIMiddleware):
     """Middleware to handle external auth proxy.
 
@@ -840,6 +930,14 @@ class AuthProxyMiddleware(middleware_utils.ASGIMiddleware):
 
     async def on_request(self, request: fastapi.Request):
         if not self.config.enabled:
+            return None
+
+        # With the trusted-proxy secret configured, the identity header is
+        # only honored on requests proven to come from the front proxy (or
+        # loopback): a request that reached the API server directly could
+        # carry a spoofed header and must not mint an identity.
+        if (_trusted_proxy_secret() is not None and
+                not _is_trusted_proxy_request(request)):
             return None
 
         # A header next to an already-authenticated identity is ignored
@@ -1449,6 +1547,11 @@ app.add_middleware(APIVersionMiddleware)
 # RBACMiddleware must precede all the auth middleware, so it can access
 # request.state.auth_user.
 app.add_middleware(RBACMiddleware)
+# TrustedProxyAuthMiddleware wraps RBACMiddleware: added after it, it runs on
+# the request path after every auth middleware has had its chance to set
+# auth_user (they are all added later), and can reject anonymous requests
+# that bypassed the front proxy before RBAC sees them.
+app.add_middleware(TrustedProxyAuthMiddleware)
 # ImpersonationMiddleware sits between RBACMiddleware and all the auth
 # middleware: it needs the authenticated caller, and RBAC must check the
 # impersonated user.
