@@ -239,11 +239,18 @@ class TestPostgresUpsertRefusesRebind:
         # No exact SET text: SQLAlchemy 2.1 adds a ::VARCHAR cast there.
         assert 'WHERE users.name = excluded.name RETURNING' in sql
 
-    def test_allow_rename_drops_the_where(self, postgres_session):
+    def test_system_rename_drops_the_where(self, postgres_session):
+        global_user_state.add_or_update_user(models.User(
+            id='u-1', name='tester', user_type=models.UserType.SYSTEM.value),
+                                             allow_rename=True)
+        assert 'WHERE' not in self._upsert_sql(postgres_session)
+
+    def test_unauthenticated_rename_spares_typed_rows(self, postgres_session):
         global_user_state.add_or_update_user(models.User(id='u-1',
                                                          name='tester'),
                                              allow_rename=True)
-        assert 'WHERE' not in self._upsert_sql(postgres_session)
+        assert ('WHERE users.name = excluded.name OR users.type IS NULL OR '
+                'users.type = ') in self._upsert_sql(postgres_session)
 
     @pytest.mark.parametrize('return_user', [False, True])
     def test_no_returned_row_raises(self, postgres_session, return_user):

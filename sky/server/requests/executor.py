@@ -1066,8 +1066,8 @@ def override_request_env_and_config(
                 id=request_body.env_vars[constants.USER_ID_ENV_VAR],
                 name=request_body.env_vars[constants.USER_ENV_VAR])
             if not authenticated:
-                # The client chose this id, so a new name for it is a rename
-                # by its owner, not a hash collision.
+                # Client-asserted identity: it may rename only rows no login
+                # created; a logged-in user's row keeps its name.
                 _, user = global_user_state.add_or_update_user(
                     user, return_user=True, allow_rename=True)
                 _seed_role_if_missing(user.id)

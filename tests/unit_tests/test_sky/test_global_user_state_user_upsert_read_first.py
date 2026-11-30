@@ -93,8 +93,8 @@ def test_unchanged_user_with_return_user_gets_the_stored_row(executed):
     'update, expected',
     [
         # A changed field is written.
-        (models.User(id='u-1', name='alice2', user_type='legacy',
-                     password='h1'), ('alice2', 'legacy', 'h1')),
+        (models.User(id='u-1', name='alice2', user_type='system',
+                     password='h1'), ('alice2', 'system', 'h1')),
         (models.User(id='u-1', name='alice', user_type='sso', password='h1'),
          ('alice', 'sso', 'h1')),
         (models.User(id='u-1', name='alice', user_type='legacy', password='h2'),
@@ -105,7 +105,7 @@ def test_changed_user_is_written(executed, update, expected):
         models.User(id='u-1', name='alice', user_type='legacy', password='h1'))
     executed.clear()
 
-    # allow_rename: the first case renames, which is refused by default.
+    # allow_rename: the first case renames, which only a SYSTEM user may.
     assert global_user_state.add_or_update_user(update,
                                                 allow_rename=True) is False
     assert _writes(executed)

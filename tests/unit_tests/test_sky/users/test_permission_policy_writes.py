@@ -15,6 +15,7 @@ import pytest
 import sqlalchemy
 import sqlalchemy_adapter
 
+from sky import exceptions
 from sky import global_user_state
 from sky import models
 from sky import skypilot_config
@@ -462,6 +463,61 @@ def test_startup_restores_the_server_rows_name(service, engine, monkeypatch):
     service._maybe_initialize_policies()
 
     assert global_user_state.get_user(common.SERVER_ID).name == common.SERVER_ID
+
+
+def _seed_user(engine, monkeypatch, name, user_type):
+    monkeypatch.setattr(global_user_state._db_manager, '_engine', engine)
+    with engine.begin() as conn:
+        conn.execute(
+            sqlalchemy.insert(global_user_state.user_table).values(
+                id='abcd1234', name=name, password='pw', type=user_type))
+
+
+@pytest.mark.parametrize('return_user', [False, True])
+def test_upsert_refuses_rebind(engine, monkeypatch, return_user):
+    """Both dialects' write statements refuse a colliding name."""
+    _seed_user(engine, monkeypatch, 'alice', 'basic')
+
+    with pytest.raises(exceptions.UserIdConflictError):
+        global_user_state.add_or_update_user(models.User(id='abcd1234',
+                                                         name='mallory',
+                                                         user_type='sso'),
+                                             return_user=return_user)
+
+    row = global_user_state.get_user('abcd1234')
+    assert (row.name, row.password, row.user_type) == ('alice', 'pw', 'basic')
+
+
+@pytest.mark.parametrize('stored_type, renamed', [('sso', False), (None, True),
+                                                  ('system', True)])
+@pytest.mark.parametrize('return_user', [False, True])
+def test_unauthenticated_rename_spares_logged_in_rows(engine, monkeypatch,
+                                                      stored_type, renamed,
+                                                      return_user):
+    """`sky api login` saves the server-assigned id, so a credential-less
+    loopback request can carry a logged-in user's id: it must not rename
+    that row, or the user's next login is refused."""
+    _seed_user(engine, monkeypatch, 'alice@example.com', stored_type)
+
+    result = global_user_state.add_or_update_user(models.User(id='abcd1234',
+                                                              name='osuser'),
+                                                  return_user=return_user,
+                                                  allow_rename=True)
+
+    name = 'osuser' if renamed else 'alice@example.com'
+    if return_user:
+        assert result[0] is False
+        assert result[1].name == name
+    else:
+        assert result is False
+    row = global_user_state.get_user('abcd1234')
+    assert (row.name, row.user_type) == (name, stored_type)
+    if not renamed:
+        # The owner's next login still matches its row.
+        assert global_user_state.add_or_update_user(
+            models.User(id='abcd1234',
+                        name='alice@example.com',
+                        user_type=stored_type)) is False
 
 
 def _add_user_row(engine, user_id):
