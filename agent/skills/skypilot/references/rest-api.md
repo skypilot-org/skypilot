@@ -19,7 +19,7 @@ Every API server describes itself. Read these from the server you will call, not
 | `/api-reference/` | Swagger UI, for a human to browse and try calls. |
 | `/.well-known/api-catalog` | RFC 9727 catalog linking to the three above. |
 
-`GET /api/health` needs no auth and returns `Link: </.well-known/api-catalog>; rel="api-catalog"`. The other paths need the same auth as the API.
+`GET /api/health` needs no auth and returns `Link: <../.well-known/api-catalog>; rel="api-catalog"`. That link and the links in the catalog are relative: resolve them against the URL they came from, do not append them to `$ENDPOINT`. The other paths need the same auth as the API.
 
 Ask the user for the API server endpoint. A local server (`sky api start`) listens on `http://127.0.0.1:46580` and needs no token.
 

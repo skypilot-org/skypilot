@@ -108,12 +108,17 @@ Do not retry other `4xx` responses unchanged.
   clusters in pages, set `limit`; the newest launches come first. For the next
   page, pass the `launched_at` and `name` of the last cluster you got as
   `after_launched_at` and `after_name`.
-- `POST /jobs/queue/v2`: page with `limit` and, for each next page,
-  `after_job_id` set to the `job_id` of the last job you got; it cannot be
-  combined with `page` or with sorting by anything but `job_id`. Set
-  `"include_counts": false` unless you need `total`, `total_no_filter`,
-  `status_counts` or `infra_options`: computing them reads every matching job.
-  Also set
+- `POST /jobs/queue/v2`: `limit` counts top-level jobs; a page also lists the
+  jobs they launched, whose `root_job_id` names their top-level job. For the
+  next page, set `after_job_id` to the smallest top-level job ID on the page you
+  got (the largest with `"sort_by": "job_id", "sort_order": "asc"`), where a
+  row's top-level job ID is its `root_job_id`, or its `job_id` when that is
+  null. Keep `root_job_id` in `fields`. The cursor cannot be combined with
+  `page` or with sorting by anything but `job_id`. If `/api/get` fails with
+  error type `QueueCursorNotSupportedError`, the jobs controller predates the
+  cursor: page with `page` (from 1) and `limit` instead. Set `"include_counts":
+  false` unless you need `total`, `total_no_filter`, `status_counts` or
+  `infra_options`: computing them reads every matching job. Also set
   `"skip_finished": true` when you only need active jobs, `fields` to return
   only the columns you use, and `submitted_after` to read only new jobs.
 {{slot:efficient_reads}}

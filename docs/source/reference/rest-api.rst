@@ -22,7 +22,7 @@ Every API server describes its own API at these paths:
    * - ``/.well-known/api-catalog``
      - API catalog (`RFC 9727 <https://www.rfc-editor.org/rfc/rfc9727>`__) that links to the three above.
 
-They need the same authentication as the rest of the API, and users with the ``viewer`` role can read them. ``GET /api/health`` needs no authentication and points to the catalog with the header ``Link: </.well-known/api-catalog>; rel="api-catalog"``. ``/docs`` and ``/redoc`` redirect to ``/api-reference/``.
+They need the same authentication as the rest of the API, and users with the ``viewer`` role can read them. ``GET /api/health`` needs no authentication and points to the catalog with the header ``Link: <../.well-known/api-catalog>; rel="api-catalog"``. That link, the links in the catalog and the OpenAPI document's ``servers`` are relative, so they work when the API server sits under a path prefix; resolve them against the URL they came from. ``/docs`` and ``/redoc`` redirect to ``/api-reference/``.
 
 The document and the guide describe the server that serves them, so read them from your own API server rather than from another deployment.
 
