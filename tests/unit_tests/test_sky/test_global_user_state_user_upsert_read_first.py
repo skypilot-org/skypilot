@@ -73,6 +73,22 @@ def test_unchanged_user_is_not_written(executed):
     assert not _writes(executed)
 
 
+def test_refused_unauthenticated_rename_is_not_written(executed):
+    """Settles on the read, like an unchanged user: no lock per request."""
+    global_user_state.add_or_update_user(
+        models.User(id='u-1', name='alice', user_type='sso'))
+    executed.clear()
+
+    newly_added, user = global_user_state.add_or_update_user(models.User(
+        id='u-1', name='osuser'),
+                                                             return_user=True,
+                                                             allow_rename=True)
+
+    assert newly_added is False
+    assert user.name == 'alice'
+    assert not _writes(executed)
+
+
 def test_unchanged_user_with_return_user_gets_the_stored_row(executed):
     global_user_state.add_or_update_user(
         models.User(id='u-1', name='alice', user_type='legacy', password='h1'))
@@ -105,9 +121,10 @@ def test_changed_user_is_written(executed, update, expected):
         models.User(id='u-1', name='alice', user_type='legacy', password='h1'))
     executed.clear()
 
-    # allow_rename: the first case renames, which only a SYSTEM user may.
+    # The first case renames, which only a SYSTEM user may.
+    rename = update.name != 'alice'
     assert global_user_state.add_or_update_user(update,
-                                                allow_rename=True) is False
+                                                allow_rename=rename) is False
     assert _writes(executed)
     stored = global_user_state.get_user('u-1')
     assert stored is not None

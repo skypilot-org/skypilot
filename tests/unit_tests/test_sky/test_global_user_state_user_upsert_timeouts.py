@@ -90,7 +90,10 @@ class _RecordingSession:
         self.statements.append(statement)
         result = mock.Mock()
         if isinstance(statement, sqlalchemy.sql.expression.Select):
-            result.fetchone.return_value = self.select_row
+            row = self.select_row
+            if isinstance(row, list):  # One row per SELECT, in order.
+                row = row.pop(0)
+            result.fetchone.return_value = row
             return result
         result.fetchone.return_value = self.upsert_row
         result.rowcount = 1
@@ -260,6 +263,31 @@ class TestPostgresUpsertRefusesRebind:
                                                              name='tester'),
                                                  return_user=return_user)
         assert postgres_session.commit_after is None
+
+    @pytest.mark.parametrize('return_user', [False, True])
+    def test_refused_unauthenticated_rename_returns_the_stored_row(
+            self, postgres_session, return_user):
+        """The read-first missed the row and the WHERE refused it."""
+        stored = mock.Mock(id='u-1',
+                           password=None,
+                           created_at=1,
+                           type='sso',
+                           preferred_workspace=None)
+        stored.name = 'alice'
+        postgres_session.select_row = [None, stored]
+        postgres_session.upsert_row = None
+
+        result = global_user_state.add_or_update_user(models.User(
+            id='u-1', name='osuser'),
+                                                      return_user=return_user,
+                                                      allow_rename=True)
+
+        if return_user:
+            assert result[0] is False
+            assert (result[1].name, result[1].user_type) == ('alice', 'sso')
+        else:
+            assert result is False
+        assert postgres_session.commit_after is not None
 
 
 class TestAuthDbTimeoutSetting:

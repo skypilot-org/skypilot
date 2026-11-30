@@ -409,7 +409,7 @@ def add_or_update_user(
     Ids are derived from names, so an existing row with a different name is
     a hash collision, not the same user: it is refused unless allow_rename.
     With allow_rename, a SYSTEM user (the server's own rows) renames any
-    row; an untyped user (the client-supplied identity of an unauthenticated
+    row; any other user (the client-supplied identity of an unauthenticated
     request) renames only untyped and SYSTEM rows, and otherwise leaves the
     row as is and gets it back.
 
@@ -441,9 +441,15 @@ def add_or_update_user(
         row = session.execute(
             sqlalchemy.select(user_table).where(
                 user_table.c.id == user.id)).fetchone()
-        if (row is not None and row.name == user.name and
-            (not user.password or row.password == user.password) and
-            (not user.user_type or row.type == user.user_type)):
+        system = models.UserType.SYSTEM.value
+        # A rename `_overwrite_guard` would refuse also leaves the row as is.
+        kept = (row is not None and allow_rename and
+                user.user_type != system and row.type not in (None, system))
+        if row is not None and (
+                kept or
+            (row.name == user.name and
+             (not user.password or row.password == user.password) and
+             (not user.user_type or row.type == user.user_type))):
             if return_user:
                 return False, models.User(
                     id=row.id,
@@ -522,12 +528,9 @@ def add_or_update_user(
                     updated = row is not None
                 else:
                     updated = result.rowcount > 0
-                if not updated:
-                    if not allow_rename:
-                        # Also reached if the row was deleted after the insert.
-                        _raise_user_id_conflict(session, user)
-                    # Left as is; the stored row is read back below.
-                    row = None
+                if not updated and not allow_rename:
+                    # Also reached if the row was deleted after the insert.
+                    _raise_user_id_conflict(session, user)
 
             session.commit()
 

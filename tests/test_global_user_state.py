@@ -414,6 +414,44 @@ def _hide_users_row_from_first_read(engine, user_id):
 @pytest.mark.parametrize('race', [False, True])
 @pytest.mark.parametrize('return_user', [False, True])
 @pytest.mark.parametrize('should_mock', [True, False])
+def test_unauthenticated_rename_spares_logged_in_row(_mock_db_conn, should_mock,
+                                                     return_user, race):
+    """Kept by the read-first, and by the write statement when that read
+    missed the row."""
+
+    def test():
+        user_id = 'abcd1234'
+        global_user_state.add_or_update_user(
+            sky.models.User(id=user_id, name='alice', user_type='sso'))
+        if race:
+            hidden = _hide_users_row_from_first_read(
+                global_user_state._db_manager.get_engine(), user_id)
+
+        result = global_user_state.add_or_update_user(sky.models.User(
+            id=user_id, name='osuser'),
+                                                      return_user=return_user,
+                                                      allow_rename=True)
+
+        if race:
+            assert hidden, 'the read-first SELECT was not intercepted'
+        if return_user:
+            assert result[0] is False
+            assert result[1].name == 'alice'
+        else:
+            assert result is False
+        assert global_user_state.get_user(user_id).name == 'alice'
+
+    if should_mock:
+        with mock.patch('sky.global_user_state._sqlite_supports_returning',
+                        return_value=False):
+            test()
+    else:
+        test()
+
+
+@pytest.mark.parametrize('race', [False, True])
+@pytest.mark.parametrize('return_user', [False, True])
+@pytest.mark.parametrize('should_mock', [True, False])
 def test_add_or_update_user_refuses_rebind(_mock_db_conn, should_mock,
                                            return_user, race):
     """A different name on an existing id is a hash collision: refused."""
