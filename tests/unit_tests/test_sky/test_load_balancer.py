@@ -2,6 +2,8 @@
 import asyncio
 from unittest import mock
 
+from aiohttp import test_utils
+from aiohttp import web
 import httpx
 import pytest
 
@@ -50,7 +52,7 @@ def _make_streaming_response(response_body, aclose_side_effect=None):
     proxy_response = mock.MagicMock()
     proxy_response.aiter_raw.return_value = response_body
     proxy_response.status_code = 200
-    proxy_response.headers = {}
+    proxy_response.headers = httpx.Headers()
     proxy_response.aclose = mock.AsyncMock(side_effect=aclose_side_effect)
     return proxy_response
 
@@ -353,3 +355,36 @@ def test_instance_aware_least_load_rotates_equal_load_ties():
     selected_replicas = [policy._select_replica(None) for _ in range(4)]
 
     assert selected_replicas == replicas * 2
+
+
+@pytest.mark.asyncio
+async def test_proxy_forwards_separate_set_cookie_headers():
+    cookies = ['theme=dark; Path=/', 'language=en; Path=/']
+
+    async def replica_response(_request):
+        return web.Response(text='preferences saved',
+                            headers=[
+                                ('Set-Cookie', cookie) for cookie in cookies
+                            ])
+
+    replica = web.Application()
+    replica.router.add_get('/preferences', replica_response)
+    async with test_utils.TestServer(replica) as server:
+        replica_url = str(server.make_url('/').origin())
+        lb = _make_load_balancer()
+        lb._load_balancing_policy.set_ready_replicas([replica_url])
+        lb._app.add_api_route('/{path:path}',
+                              lb._proxy_with_retries,
+                              methods=['GET'])
+        async with httpx.AsyncClient(base_url=replica_url,
+                                     trust_env=False) as replica_client:
+            lb._client_pool[replica_url] = replica_client
+            async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=lb._app),
+                    base_url='http://load-balancer') as client:
+                response = await client.get('/preferences')
+
+        assert response.status_code == 200
+        assert response.text == 'preferences saved'
+        assert response.headers.get_list('set-cookie') == cookies
+        assert dict(response.cookies) == {'theme': 'dark', 'language': 'en'}
