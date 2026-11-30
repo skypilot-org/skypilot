@@ -852,6 +852,8 @@ _RESOURCE_CREATING_REQUEST_NAMES_FOR_RESOLUTION_LOG = {
     request_names.RequestName.CLUSTER_LAUNCH.value,
     server_constants.REQUEST_NAME_PREFIX +
     request_names.RequestName.JOBS_LAUNCH.value,
+    server_constants.REQUEST_NAME_PREFIX +
+    request_names.RequestName.JOBS_RESTART.value,
 }
 
 # Reads that prepare a write (`sky launch`, `sky volumes apply`, ...). A user
@@ -1058,12 +1060,16 @@ def override_request_env_and_config(
             # TODO(zhwu): we need to make the entire request a context
             # available to the entire request execution, so that we can
             # access info like user through the execution.
+            # No user_type: this is the only writer of a type-NULL user, which
+            # `permission.seed_new_user_role` reads as never authenticated.
             user = models.User(
                 id=request_body.env_vars[constants.USER_ID_ENV_VAR],
                 name=request_body.env_vars[constants.USER_ENV_VAR])
             if not authenticated:
-                _, user = global_user_state.add_or_update_user(user,
-                                                               return_user=True)
+                # Client-asserted identity: it may rename only rows no login
+                # created; a logged-in user's row keeps its name.
+                _, user = global_user_state.add_or_update_user(
+                    user, return_user=True, allow_rename=True)
                 _seed_role_if_missing(user.id)
             using_remote_api_server = request_body.using_remote_api_server
 
@@ -1756,10 +1762,10 @@ def stamp_request_body(request_body: payloads.RequestBody,
                 f'Invalid user id: {user_id!r}.')
     if is_skypilot_system:
         user_id = constants.SKYPILOT_SYSTEM_USER_ID
-        global_user_state.add_or_update_user(
-            models.User(id=user_id,
-                        name=user_id,
-                        user_type=models.UserType.SYSTEM.value))
+        system_user = models.User(id=user_id,
+                                  name=user_id,
+                                  user_type=models.UserType.SYSTEM.value)
+        global_user_state.add_or_update_user(system_user, allow_rename=True)
     # Capture the client's API version from the FastAPI dispatch context
     # into the request body so it survives the process boundary into the
     # worker that runs the request. APIVersionMiddleware set the

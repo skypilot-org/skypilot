@@ -701,6 +701,20 @@ class JobsLaunchBody(RequestBody):
         return kwargs
 
 
+class JobsRestartBody(RequestBody):
+    """The request body for the jobs restart endpoint."""
+    # Exactly one of job_id and job_name names the job to restart.
+    job_id: Optional[int] = None
+    job_name: Optional[str] = None
+    name: Optional[str] = None
+    pool: Optional[str] = None
+    # Resources.copy() kwargs, with `cloud` as a string.
+    resources_override: Optional[Dict[str, Any]] = None
+    env_overrides: Optional[List[Tuple[str, str]]] = None
+    secrets_overrides: Optional[List[Tuple[str, str]]] = None
+    num_nodes: Optional[int] = None
+
+
 class JobsQueueBody(RequestBody):
     """The request body for the jobs queue endpoint."""
     refresh: bool = False
@@ -734,6 +748,11 @@ class JobsQueueV2Body(RequestBody):
     # in job id order. Servers older than MIN_JOBS_QUEUE_CURSOR_API_VERSION
     # ignore this field, so the client checks the server version first.
     after_job_id: Optional[int] = None
+    # Whether to compute total, total_no_filter, status_counts and
+    # infra_options; each reads every matching job. Without it they come back
+    # as None. Servers older than MIN_JOBS_QUEUE_INCLUDE_COUNTS_API_VERSION
+    # ignore this field and compute them.
+    include_counts: bool = True
     statuses: Optional[List[str]] = None
     # The fields to return in the response.
     # Refer to the fields in the `class ManagedJobRecord` in `response.py`

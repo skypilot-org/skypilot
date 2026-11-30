@@ -8,6 +8,7 @@ import grpc
 
 from sky import exceptions
 from sky import sky_logging
+from sky.jobs import file_content_utils
 from sky.jobs import state as managed_job_state
 from sky.jobs import utils as managed_job_utils
 from sky.schemas.generated import autostopv1_pb2
@@ -519,6 +520,8 @@ class ManagedJobsServiceImpl(managed_jobsv1_pb2_grpc.ManagedJobsServiceServicer
                 limit=request.limit if request.HasField('limit') else None,
                 after_job_id=request.after_job_id
                 if request.HasField('after_job_id') else None,
+                include_counts=request.include_counts
+                if request.HasField('include_counts') else True,
                 sort_by=request.sort_by
                 if request.HasField('sort_by') else None,
                 sort_order=request.sort_order
@@ -608,16 +611,17 @@ class ManagedJobsServiceImpl(managed_jobsv1_pb2_grpc.ManagedJobsServiceServicer
                     dynamic_task_index=job.get('dynamic_task_index'))
                 jobs_info.append(job_info)
 
+            # Without include_counts these are None; the caller drops them.
             return managed_jobsv1_pb2.GetJobTableResponse(
                 jobs=jobs_info,
-                total=total,
-                total_no_filter=total_no_filter,
-                status_counts=status_counts,
+                total=total or 0,
+                total_no_filter=total_no_filter or 0,
+                status_counts=status_counts or {},
                 # Tell the caller the infra filter was honoured. A server that
                 # predates the field leaves it false, which is how the caller
                 # tells an empty result apart from an unfiltered one.
                 infra_match_applied=True,
-                infra_options=infra_options,
+                infra_options=infra_options or [],
                 # Same for include_tree: the caller cannot otherwise tell a
                 # tree answer from a root-only one.
                 include_tree_applied=True,
@@ -638,6 +642,16 @@ class ManagedJobsServiceImpl(managed_jobsv1_pb2_grpc.ManagedJobsServiceServicer
             job_ids = managed_job_state.get_all_job_ids_by_name(job_name)
             return managed_jobsv1_pb2.GetAllJobIdsByNameResponse(
                 job_ids=job_ids)
+        except Exception as e:  # pylint: disable=broad-except
+            context.abort(grpc.StatusCode.INTERNAL, str(e))
+
+    def GetJobSpec(  # type: ignore[return]
+            self, request: managed_jobsv1_pb2.GetJobSpecRequest,
+            context: grpc.ServicerContext
+    ) -> managed_jobsv1_pb2.GetJobSpecResponse:
+        try:
+            dag_yaml = file_content_utils.get_job_dag_content(request.job_id)
+            return managed_jobsv1_pb2.GetJobSpecResponse(dag_yaml=dag_yaml)
         except Exception as e:  # pylint: disable=broad-except
             context.abort(grpc.StatusCode.INTERNAL, str(e))
 

@@ -944,6 +944,20 @@ class PoolRefusedError(Exception):
         self.workspace = workspace
 
 
+class UserIdConflictError(Exception):
+    """A user's id is already held by a user with a different name."""
+
+    def __init__(self, user_id: str, existing_name: Optional[str],
+                 incoming_name: str) -> None:
+        # The existing name stays out of the message: it is another user's
+        # identity, and callers may surface the message to the client.
+        super().__init__(f'User id {user_id} for {incoming_name!r} is already '
+                         'held by another user.')
+        self.user_id = user_id
+        self.existing_name = existing_name
+        self.incoming_name = incoming_name
+
+
 # Exception types that indicate gRPC failed and the caller should fall
 # back to the legacy SSH code path.
 SKYLET_GRPC_FALLBACK_ERRORS = (

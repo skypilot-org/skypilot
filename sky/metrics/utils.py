@@ -668,6 +668,48 @@ SKY_APISERVER_AUTH_TIMEOUTS_TOTAL = prom.Counter(
     ['site', 'cause', 'pool'],
 )
 
+# How a request that matched a route got its identity. External-proxy auth
+# fails open: an unusable header leaves the request with no identity instead
+# of a 401, so request and error counts stay normal. This is the only signal.
+# Requests a middleware answered itself (401s, login redirects) and router
+# 404s are not counted.
+AUTH_SOURCE_PROXY_HEADER = 'proxy_header'
+AUTH_SOURCE_OAUTH2_PROXY = 'oauth2_proxy'
+AUTH_SOURCE_BEARER = 'bearer'
+AUTH_SOURCE_BASIC = 'basic'
+# Set by a middleware that does not tag itself, e.g. a plugin's.
+AUTH_SOURCE_OTHER = 'other'
+AUTH_SOURCE_LOOPBACK = 'loopback'
+AUTH_SOURCE_NONE = 'none'
+_AUTH_SOURCES = (AUTH_SOURCE_PROXY_HEADER, AUTH_SOURCE_OAUTH2_PROXY,
+                 AUTH_SOURCE_BEARER, AUTH_SOURCE_BASIC, AUTH_SOURCE_OTHER,
+                 AUTH_SOURCE_LOOPBACK, AUTH_SOURCE_NONE)
+SKY_APISERVER_REQUEST_AUTH_TOTAL = prom.Counter(
+    'sky_apiserver_request_auth_total',
+    'Requests that matched a route, by how they were authenticated',
+    ['source'],
+)
+
+# The configured external-proxy header was present but produced no identity.
+AUTH_PROXY_HEADER_JWT_DECODE_ERROR = 'jwt_decode_error'
+AUTH_PROXY_HEADER_JWT_CLAIM_MISSING = 'jwt_claim_missing'
+AUTH_PROXY_HEADER_EMPTY = 'empty'
+_AUTH_PROXY_HEADER_UNUSABLE_REASONS = (AUTH_PROXY_HEADER_JWT_DECODE_ERROR,
+                                       AUTH_PROXY_HEADER_JWT_CLAIM_MISSING,
+                                       AUTH_PROXY_HEADER_EMPTY)
+SKY_APISERVER_AUTH_PROXY_HEADER_UNUSABLE_TOTAL = prom.Counter(
+    'sky_apiserver_auth_proxy_header_unusable_total',
+    'Requests whose external-proxy auth header was present but unusable',
+    ['reason'],
+)
+
+# Export every label value at 0, so a scrape before the first failure gives
+# increase() a baseline; without it the first failure on a fresh pod is lost.
+for _source in _AUTH_SOURCES:
+    SKY_APISERVER_REQUEST_AUTH_TOTAL.labels(source=_source)
+for _reason in _AUTH_PROXY_HEADER_UNUSABLE_REASONS:
+    SKY_APISERVER_AUTH_PROXY_HEADER_UNUSABLE_TOTAL.labels(reason=_reason)
+
 # Time a request spends waiting in the task queue (from creation to dequeue).
 SKY_APISERVER_QUEUE_WAIT_SECONDS = prom.Histogram(
     'sky_apiserver_queue_wait_seconds',
@@ -1511,6 +1553,7 @@ def _get_in_cluster_identity_uid() -> Optional[str]:
     # clouds -> metrics).
     # pylint: disable=import-outside-toplevel
     from sky.adaptors import kubernetes as kubernetes_adaptors
+    from sky.provision.kubernetes import reads
 
     def _log_failure(message: str) -> None:
         # WARNING once per state change, DEBUG on repeats: a persistent
@@ -1526,8 +1569,8 @@ def _get_in_cluster_identity_uid() -> Optional[str]:
             logger.debug(message)
 
     try:
-        core = kubernetes_adaptors.core_api(
-            kubernetes_adaptors.in_cluster_context_name())
+        core = reads.core_api(kubernetes_adaptors.in_cluster_context_name(),
+                              consistency=reads.FRESH)
         uid = _read_cluster_identity_uid(core)
         if not uid:
             _record_anchor_read('no_uid')
@@ -1627,6 +1670,7 @@ def is_local_context(context: str) -> bool:
     # clouds -> metrics).
     # pylint: disable=import-outside-toplevel
     from sky.adaptors import kubernetes as kubernetes_adaptors
+    from sky.provision.kubernetes import reads
     if context == kubernetes_adaptors.in_cluster_context_name():
         return True
     now = time.time()
@@ -1642,7 +1686,7 @@ def is_local_context(context: str) -> bool:
     own_uid = _get_in_cluster_identity_uid()
     if own_uid is not None:
         try:
-            core = kubernetes_adaptors.core_api(context)
+            core = reads.core_api(context, consistency=reads.FRESH)
             probed_uid = _read_cluster_identity_uid(core)
             conclusive = bool(probed_uid)
             is_local = conclusive and probed_uid == own_uid

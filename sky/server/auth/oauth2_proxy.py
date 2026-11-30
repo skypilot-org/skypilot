@@ -15,6 +15,7 @@ from sky import exceptions
 from sky import global_user_state
 from sky import models
 from sky import sky_logging
+from sky.metrics import utils as metrics_utils
 from sky.server import constants as server_constants
 from sky.server import middleware_utils
 from sky.server.auth import db_lookup
@@ -186,11 +187,15 @@ class OAuth2ProxyMiddleware(middleware_utils.ASGIMiddleware):
                     logger.error(f'Concurrent worker exhausted during '
                                  f'oauth2-proxy user upsert: {e}')
                     return db_lookup.worker_exhausted_response(request)
+                except exceptions.UserIdConflictError as e:
+                    return db_lookup.user_id_conflict_response(e, request)
                 failed = await db_lookup.ensure_role_for_authenticated_user(
                     auth_user.id, newly_added, request=request)
                 if failed is not None:
                     return failed
                 request.state.auth_user = auth_user
+                request.state.auth_source = (
+                    metrics_utils.AUTH_SOURCE_OAUTH2_PROXY)
                 return None
             elif auth_response.status == http.HTTPStatus.UNAUTHORIZED:
                 # For /api/health, we should allow unauthenticated requests to

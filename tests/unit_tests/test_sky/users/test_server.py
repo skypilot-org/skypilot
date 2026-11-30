@@ -12,6 +12,7 @@ import sqlalchemy
 import sqlalchemy_adapter
 import yaml
 
+from sky import exceptions
 from sky import global_user_state
 from sky import models
 from sky import skypilot_config
@@ -637,6 +638,60 @@ class TestUsersEndpoints:
         assert exc_info.value.status_code == 400
         assert 'already exists' in str(exc_info.value.detail)
         mock_get_user_by_name.assert_called_once_with('alice')
+
+    @mock.patch('sky.global_user_state.get_user_by_name', return_value=None)
+    @mock.patch('sky.users.rbac.get_supported_roles',
+                return_value=['admin', 'user'])
+    @mock.patch('sky.users.permission.permission_service.update_role')
+    @mock.patch('sky.global_user_state.add_or_update_user',
+                side_effect=exceptions.UserIdConflictError(
+                    'u-1', 'alice', 'mallory'))
+    @mock.patch('sky.users.rbac.get_default_role', return_value='user')
+    def test_user_create_id_conflict(self, mock_get_default_role,
+                                     mock_add_or_update_user, mock_update_role,
+                                     mock_get_supported_roles,
+                                     mock_get_user_by_name):
+        """A username whose id is held by another user is refused, and the
+        holder's role is left alone."""
+        del mock_get_default_role, mock_add_or_update_user
+        del mock_get_supported_roles, mock_get_user_by_name
+        with pytest.raises(fastapi.HTTPException) as exc_info:
+            server.user_create(
+                payloads.UserCreateBody(username='mallory',
+                                        password='pw123',
+                                        role='admin'))
+        assert exc_info.value.status_code == 400
+        assert 'collides' in exc_info.value.detail
+        assert 'alice' not in exc_info.value.detail
+        mock_update_role.assert_not_called()
+
+    @mock.patch('sky.global_user_state.get_user_by_name', return_value=None)
+    @mock.patch('sky.users.rbac.get_supported_roles',
+                return_value=['admin', 'user'])
+    @mock.patch('sky.users.permission.permission_service.update_role')
+    @mock.patch('sky.global_user_state.add_or_update_user')
+    @mock.patch('sky.users.rbac.get_default_role', return_value='user')
+    def test_user_import_id_conflict(self, mock_get_default_role,
+                                     mock_add_or_update_user, mock_update_role,
+                                     mock_get_supported_roles,
+                                     mock_get_user_by_name):
+        """A colliding row is reported and its holder's role is left alone;
+        the other rows are still created."""
+        del mock_get_default_role, mock_get_supported_roles
+        del mock_get_user_by_name
+        mock_add_or_update_user.side_effect = [
+            exceptions.UserIdConflictError('u-1', 'alice', 'mallory'), None
+        ]
+        result = server.user_import(
+            payloads.UserImportBody(csv_content='username,password,role\n'
+                                    'mallory,pw1,admin\n'
+                                    'carol,pw2,user'))
+        assert result['success_count'] == 1
+        assert len(result['creation_errors']) == 1
+        assert result['creation_errors'][0].startswith('mallory: ')
+        assert 'alice' not in result['creation_errors'][0]
+        assert mock_update_role.call_count == 1
+        assert mock_update_role.call_args[0][1] == 'user'
 
     @mock.patch('sky.global_user_state.get_user_by_name')
     @mock.patch('sky.users.rbac.get_supported_roles')

@@ -182,6 +182,39 @@ class TestGetVersion:
         context_mock.abort.assert_not_called()
 
 
+class TestGetJobSpec:
+    """Test class for GetJobSpec RPC method."""
+
+    @pytest.fixture(autouse=True)
+    def setup(self, _seed_test_jobs):
+        self.job_ids = _seed_test_jobs
+        self.service = services.ManagedJobsServiceImpl()
+
+    def test_returns_the_stored_spec(self):
+        job_id = self.job_ids['job_id1']
+        state.set_job_dag_yaml_content(job_id, 'name: a\nrun: echo hi\n')
+        context_mock = mock.Mock()
+        response = self.service.GetJobSpec(
+            managed_jobsv1_pb2.GetJobSpecRequest(job_id=job_id), context_mock)
+        assert response.dag_yaml == 'name: a\nrun: echo hi\n'
+        context_mock.abort.assert_not_called()
+
+    def test_unknown_job_has_no_spec(self):
+        response = self.service.GetJobSpec(
+            managed_jobsv1_pb2.GetJobSpecRequest(job_id=999999), mock.Mock())
+        assert not response.HasField('dag_yaml')
+
+    def test_error_aborts_with_internal(self):
+        with mock.patch('sky.jobs.file_content_utils.get_job_dag_content',
+                        side_effect=Exception('db down')):
+            context_mock = mock.Mock()
+            self.service.GetJobSpec(
+                managed_jobsv1_pb2.GetJobSpecRequest(job_id=1), context_mock)
+        status_code, message = context_mock.abort.call_args[0]
+        assert status_code == grpc.StatusCode.INTERNAL
+        assert 'db down' in message
+
+
 class TestGetAllJobIdsByName:
     """Test class for GetAllJobIdsByName RPC method."""
 
@@ -438,6 +471,26 @@ class TestGetJobTable:
         context_mock.abort.assert_not_called()
         assert [j.job_id for j in response.jobs
                ] == [self.job_ids['job_id3'], self.job_ids['job_id4']]
+
+    def test_get_job_table_include_counts(self):
+        """Counts by default; without include_counts the response leaves them
+        at zero and the jobs are unchanged."""
+        context_mock = mock.Mock()
+        workspaces = managed_jobsv1_pb2.Workspaces(workspaces=['ws1', 'ws2'])
+        response = self.service.GetJobTable(
+            managed_jobsv1_pb2.GetJobTableRequest(
+                accessible_workspaces=workspaces, limit=2), context_mock)
+        assert response.total == 4 and sum(response.status_counts.values()) == 4
+        response = self.service.GetJobTable(
+            managed_jobsv1_pb2.GetJobTableRequest(
+                accessible_workspaces=workspaces,
+                page=1,
+                limit=2,
+                include_counts=False), context_mock)
+        context_mock.abort.assert_not_called()
+        assert len({j.job_id for j in response.jobs}) == 2
+        assert response.total == 0 and response.total_no_filter == 0
+        assert not response.status_counts and not response.infra_options
 
     def test_get_job_table_no_accessible_workspaces(self):
         """Test basic GetJobTable functionality without specified accessible

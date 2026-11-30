@@ -119,6 +119,10 @@ def test_no_deploy_flag_uses_default_workers(mock_executor_start,
     assert call_args['port'] == 46580
 
 
+# Server-side apply always names the workspace the request runs in.
+_SERVER_APPLIED_CONFIG = config_utils.Config({'active_workspace': 'default'})
+
+
 @pytest.mark.asyncio
 async def test_validate_keeps_the_shared_log_handler():
     """`/validate` runs in a thread of the API server process.
@@ -142,7 +146,7 @@ async def test_validate_keeps_the_shared_log_handler():
          mock.patch('sky.server.server.dag_utils.load_chain_dag_from_yaml_str',
                    return_value=mock_dag), \
          mock.patch('sky.server.server.admin_policy_utils.apply',
-                   return_value=(mock_dag, config_utils.Config())), \
+                   return_value=(mock_dag, _SERVER_APPLIED_CONFIG)), \
          mock.patch.object(mock_dag, 'validate'):
         await server.validate(mock_validate_body, mock_request)
 
@@ -166,7 +170,7 @@ async def test_validate():
          mock.patch('sky.server.server.dag_utils.load_chain_dag_from_yaml_str',
                    return_value=mock_dag), \
          mock.patch('sky.server.server.admin_policy_utils.apply',
-                   return_value=(mock_dag, config_utils.Config())), \
+                   return_value=(mock_dag, _SERVER_APPLIED_CONFIG)), \
          mock.patch.object(mock_dag, 'validate') as mock_validate:
         # Call validate endpoint
         await server.validate(mock_validate_body, mock_request)
@@ -180,7 +184,7 @@ async def test_validate():
          mock.patch('sky.server.server.dag_utils.load_chain_dag_from_yaml_str',
                    return_value=mock_dag), \
          mock.patch('sky.server.server.admin_policy_utils.apply',
-                   return_value=(mock_dag, config_utils.Config())), \
+                   return_value=(mock_dag, _SERVER_APPLIED_CONFIG)), \
          mock.patch.object(mock_dag, 'validate',
                           side_effect=ValueError(error_msg)):
         with pytest.raises(fastapi.HTTPException) as exc_info:
@@ -201,7 +205,7 @@ async def test_validate():
          mock.patch('sky.server.server.dag_utils.load_chain_dag_from_yaml_str',
                    return_value=mock_dag), \
          mock.patch('sky.server.server.admin_policy_utils.apply',
-                   return_value=(mock_dag, config_utils.Config())), \
+                   return_value=(mock_dag, _SERVER_APPLIED_CONFIG)), \
          mock.patch.object(mock_dag, 'validate',
                           side_effect=slow_validate):
         # Start validation in background
@@ -280,7 +284,7 @@ def test_server_run_uses_uvloop(mock_asyncio_run, mock_hijack_sys_attrs):
     """Test that Server.run uses uvloop event loop policy."""
     from sky.server.uvicorn import Server
 
-    threads_before = len(threading.enumerate())
+    threads_before = set(threading.enumerate())
 
     config = uvicorn.Config(app='sky.server.server:app',
                             host='127.0.0.1',
@@ -320,8 +324,12 @@ def test_server_run_uses_uvloop(mock_asyncio_run, mock_hijack_sys_attrs):
         server_instance.run()
 
     mock_asyncio_run.assert_called_once()
-    threads_after = len(threading.enumerate())
-    assert threads_after == threads_before
+    # A leak is a thread run() started that is still alive. Comparing counts
+    # instead would also fail when a thread left by an earlier test on this
+    # worker (e.g., an idle anyio worker from a TestClient request) exits
+    # meanwhile, which is not a leak.
+    leaked = set(threading.enumerate()) - threads_before
+    assert not leaked, f'Server.run() leaked threads: {leaked}'
 
     # Check uvloop policy was set (if uvloop is available)
     if uvloop_available:
