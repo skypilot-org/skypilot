@@ -85,6 +85,7 @@ from sky.server import version_check
 from sky.server import versions
 from sky.server import websocket_utils
 from sky.server.api_reference import routes as api_reference_rest
+from sky.server.api_reference import urls as api_reference_urls
 from sky.server.auth import db_lookup
 from sky.server.auth import impersonation
 from sky.server.auth import loopback
@@ -3881,7 +3882,8 @@ async def health(request: fastapi.Request,
     Returns:
         responses.APIHealthResponse: The health response.
     """
-    response.headers.append('Link', api_reference_rest.CATALOG_LINK)
+    response.headers.append('Link',
+                            api_reference_urls.catalog_link(request.url.path))
     user = request.state.auth_user
     server_status = common.ApiServerStatus.HEALTHY
     if getattr(request.state, 'anonymous_user', False):

@@ -143,4 +143,9 @@ directly, point them at git repositories or cloud storage instead.
 `GET /.well-known/api-catalog` (RFC 9727) links to this guide and to the OpenAPI
 document. All three need the same bearer token as the rest of the API.
 `GET /api/health`, which needs no token, points to the catalog with the header
-`Link: </.well-known/api-catalog>; rel="api-catalog"`.
+`Link: <../.well-known/api-catalog>; rel="api-catalog"`.
+
+The links in the catalog, in that header and in the OpenAPI document's
+`servers` are relative, so they work when the server sits under a path prefix.
+Resolve each against the URL of the response it came from (RFC 3986); do not
+append it to your endpoint.

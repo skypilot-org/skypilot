@@ -14,6 +14,7 @@ from fastapi import routing
 import sky
 from sky.server import constants as server_constants
 from sky.server.api_reference import extensions
+from sky.server.api_reference import urls
 from sky.server.api_reference import visibility
 
 REQUEST_ID_HEADER = 'X-Skypilot-Request-ID'
@@ -217,7 +218,7 @@ def build(app: fastapi.FastAPI, guide: str) -> Dict[str, Any]:
                 (server_constants.MIN_COMPATIBLE_API_VERSION),
         },
         'servers': [{
-            'url': '/'
+            'url': urls.relative_ref('/', urls.OPENAPI_PATH)
         }],
         'security': [{
             'serviceAccountToken': []

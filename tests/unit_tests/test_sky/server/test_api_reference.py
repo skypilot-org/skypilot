@@ -4,6 +4,7 @@ import json
 import logging
 import re
 from typing import Any, Dict
+import urllib.parse
 import uuid
 
 from casbin import util as casbin_util
@@ -16,6 +17,7 @@ from sky.server import constants as server_constants
 from sky.server.api_reference import extensions
 from sky.server.api_reference import routes
 from sky.server.api_reference import schema
+from sky.server.api_reference import urls
 from sky.server.api_reference import visibility
 from sky.server.requests import executor
 from sky.server.requests import payloads
@@ -262,6 +264,25 @@ def test_build_drops_components_no_public_operation_uses():
     assert 'InternalBody' not in schemas
 
 
+# Where a proxy that strips a path prefix (e.g. the Helm chart's ingress.path)
+# serves the API server.
+_PREFIX = 'http://testserver/prefix'
+
+
+def _under_prefix(base: str, ref: str) -> str:
+    """The server path that ``ref``, found in the response for path ``base``,
+    points to when the server is served under ``_PREFIX``."""
+    url = urllib.parse.urljoin(_PREFIX + base, ref)
+    assert url.startswith(_PREFIX + '/'), (base, ref, url)
+    return url[len(_PREFIX):]
+
+
+def _link_target(base: str, link: str) -> str:
+    match = re.fullmatch(r'<([^>]+)>; rel="api-catalog"', link)
+    assert match is not None, link
+    return _under_prefix(base, match.group(1))
+
+
 @pytest.fixture
 def client():
     with testclient.TestClient(_app()) as test_client:
@@ -269,24 +290,27 @@ def client():
 
 
 def test_api_catalog(client):
-    response = client.get(routes.CATALOG_PATH)
+    response = client.get(urls.CATALOG_PATH)
     assert response.status_code == 200
     assert response.headers['content-type'].startswith(
         'application/linkset+json')
-    assert response.headers['link'] == routes.CATALOG_LINK
+    assert _link_target(urls.CATALOG_PATH,
+                        response.headers['link']) == urls.CATALOG_PATH
     (entry,) = response.json()['linkset']
-    assert entry['service-desc'][0]['href'] == routes.OPENAPI_PATH
-    assert [doc['href'] for doc in entry['service-doc']] == [
-        routes.GUIDE_PATH,
-        routes.PAGE_PATH,
-    ]
+    assert _under_prefix(urls.CATALOG_PATH, entry['anchor']) == '/'
+    assert _under_prefix(urls.CATALOG_PATH,
+                         entry['service-desc'][0]['href']) == urls.OPENAPI_PATH
+    assert [
+        _under_prefix(urls.CATALOG_PATH, doc['href'])
+        for doc in entry['service-doc']
+    ] == [urls.GUIDE_PATH, urls.PAGE_PATH]
 
-    head = client.head(routes.CATALOG_PATH)
+    head = client.head(urls.CATALOG_PATH)
     assert head.status_code == 200
 
 
 def test_guide_has_this_servers_api_version(client):
-    response = client.get(routes.GUIDE_PATH)
+    response = client.get(urls.GUIDE_PATH)
     assert response.status_code == 200
     assert response.headers['content-type'].startswith('text/markdown')
     text = response.text
@@ -330,22 +354,27 @@ def test_guide_slots_are_the_ones_the_template_has():
 
 
 def test_openapi_document(client):
-    response = client.get(routes.OPENAPI_PATH)
+    response = client.get(urls.OPENAPI_PATH)
     assert response.status_code == 200
     doc = json.loads(response.content)
     assert '/launch' in doc['paths']
     assert '/dashboard_config' not in doc['paths']
     assert doc['info']['description'] == routes.guide()
     # The reference routes document others, not themselves.
-    assert routes.OPENAPI_PATH not in doc['paths']
+    assert urls.OPENAPI_PATH not in doc['paths']
+    assert _under_prefix(urls.OPENAPI_PATH, doc['servers'][0]['url']) == '/'
 
 
 def test_page_loads_only_same_origin_assets(client):
-    page = client.get(routes.PAGE_PATH)
+    page = client.get(urls.PAGE_PATH)
     assert page.status_code == 200
     assert page.headers['content-type'].startswith('text/html')
     links = re.findall(r'(?:src|href)="([^"]+)"', page.text)
-    assets = [link for link in links if not link.startswith('data:')]
+    assets = [
+        _under_prefix(urls.PAGE_PATH, link)
+        for link in links
+        if not link.startswith('data:')
+    ]
     assert sorted(assets) == [
         '/api-reference/swagger-init.js',
         '/api-reference/swagger-ui-bundle.js',
@@ -369,7 +398,8 @@ def test_page_loads_only_same_origin_assets(client):
     assert revalidated.status_code == 304
 
     init = served['/api-reference/swagger-init.js'].text
-    assert f"url: '{routes.OPENAPI_PATH}'" in init
+    spec = re.search(r"url: '([^']+)'", init).group(1)
+    assert _under_prefix(urls.PAGE_PATH, spec) == urls.OPENAPI_PATH
     assert 'queryConfigEnabled: false' in init
     assert 'const REQUEST_HEADERS = {};' in init
 
@@ -386,7 +416,8 @@ def test_default_docs_redirect_to_the_page(client):
     for path in ('/docs', '/redoc', '/api-reference'):
         response = client.get(path, follow_redirects=False)
         assert response.status_code == 307
-        assert response.headers['location'] == routes.PAGE_PATH
+        assert _under_prefix(path,
+                             response.headers['location']) == urls.PAGE_PATH
     assert client.get('/docs/oauth2-redirect').status_code == 404
 
 
@@ -414,9 +445,10 @@ def test_reference_of_the_api_server():
     from sky.server import server
 
     test_client = testclient.TestClient(server.app)
-    assert test_client.get('/api/health').headers['link'] == (
-        routes.CATALOG_LINK)
-    doc = test_client.get(routes.OPENAPI_PATH).json()
+    assert _link_target(
+        '/api/health',
+        test_client.get('/api/health').headers['link']) == urls.CATALOG_PATH
+    doc = test_client.get(urls.OPENAPI_PATH).json()
     paths = doc['paths']
 
     assert paths['/launch']['post']['x-skypilot-async'] is True
@@ -522,7 +554,7 @@ def test_background_operations_of_the_api_server():
     # pylint: disable=import-outside-toplevel
     from sky.server import server
 
-    doc = testclient.TestClient(server.app).get(routes.OPENAPI_PATH).json()
+    doc = testclient.TestClient(server.app).get(urls.OPENAPI_PATH).json()
     by_operation = schema.routes_by_operation(server.app)
     marked = {
         f'{method.upper()} {path}' for path, operations in doc['paths'].items()

@@ -4,7 +4,7 @@
 const REQUEST_HEADERS = {{request_headers}};
 
 window.ui = SwaggerUIBundle({
-  url: '/api-reference/openapi.json',
+  url: 'openapi.json',
   dom_id: '#swagger-ui',
   deepLinking: true,
   queryConfigEnabled: false,

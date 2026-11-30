@@ -14,13 +14,7 @@ from fastapi import routing
 from sky.server import constants as server_constants
 from sky.server.api_reference import extensions
 from sky.server.api_reference import schema
-
-CATALOG_PATH = '/.well-known/api-catalog'
-OPENAPI_PATH = '/api-reference/openapi.json'
-GUIDE_PATH = '/api-reference/guide.md'
-PAGE_PATH = '/api-reference/'
-# RFC 9727 link relation to the catalog.
-CATALOG_LINK = f'<{CATALOG_PATH}>; rel="api-catalog"'
+from sky.server.api_reference import urls
 
 # RFC 9727: the API catalog is a linkset (RFC 9264) with this profile.
 _CATALOG_MEDIA_TYPE = ('application/linkset+json; '
@@ -32,7 +26,7 @@ _JS = 'text/javascript; charset=utf-8'
 _INIT_SCRIPT_PATH = '/api-reference/swagger-init.js'
 # Path -> (file, media type) of the static files of the page.
 _PAGE_FILES = {
-    PAGE_PATH: (_DIR / 'index.html', 'text/html; charset=utf-8'),
+    urls.PAGE_PATH: (_DIR / 'index.html', 'text/html; charset=utf-8'),
     '/api-reference/swagger-ui-bundle.js': (
         _SWAGGER_UI_DIR / 'swagger-ui-bundle.js',
         _JS,
@@ -73,20 +67,24 @@ def guide() -> str:
 
 
 def _catalog() -> dict:
+
+    def ref(path: str) -> str:
+        return urls.relative_ref(path, urls.CATALOG_PATH)
+
     return {
         'linkset': [{
-            'anchor': '/',
+            'anchor': ref('/'),
             'service-desc': [{
-                'href': OPENAPI_PATH,
+                'href': ref(urls.OPENAPI_PATH),
                 'type': 'application/vnd.oai.openapi+json',
             }],
             'service-doc': [
                 {
-                    'href': GUIDE_PATH,
+                    'href': ref(urls.GUIDE_PATH),
                     'type': 'text/markdown'
                 },
                 {
-                    'href': PAGE_PATH,
+                    'href': ref(urls.PAGE_PATH),
                     'type': 'text/html'
                 },
             ],
@@ -94,12 +92,12 @@ def _catalog() -> dict:
     }
 
 
-@router.api_route(CATALOG_PATH, methods=['GET', 'HEAD'])
+@router.api_route(urls.CATALOG_PATH, methods=['GET', 'HEAD'])
 def api_catalog() -> fastapi.Response:
     return fastapi.Response(
         content=json.dumps(_catalog()),
         media_type=_CATALOG_MEDIA_TYPE,
-        headers={'Link': CATALOG_LINK},
+        headers={'Link': urls.catalog_link(urls.CATALOG_PATH)},
     )
 
 
@@ -110,13 +108,13 @@ def _openapi_body(app: fastapi.FastAPI) -> bytes:
 
 # Sync handlers run in the threadpool: the first build reads the whole app
 # schema, which takes about a second.
-@router.get(OPENAPI_PATH)
+@router.get(urls.OPENAPI_PATH)
 def openapi_document(request: fastapi.Request) -> fastapi.Response:
     return fastapi.Response(content=_openapi_body(request.app),
                             media_type='application/json')
 
 
-@router.get(GUIDE_PATH)
+@router.get(urls.GUIDE_PATH)
 def guide_document() -> fastapi.Response:
     return fastapi.Response(content=guide(),
                             media_type='text/markdown; charset=utf-8')
@@ -193,9 +191,10 @@ def init_script(request: fastapi.Request) -> fastapi.Response:
 # path before FastAPI's trailing-slash redirect.
 @router.get('/docs')
 @router.get('/redoc')
-@router.get(PAGE_PATH.rstrip('/'))
-def default_docs() -> responses.RedirectResponse:
-    return responses.RedirectResponse(PAGE_PATH)
+@router.get(urls.PAGE_PATH.rstrip('/'))
+def default_docs(request: fastapi.Request) -> responses.RedirectResponse:
+    return responses.RedirectResponse(
+        urls.relative_ref(urls.PAGE_PATH, request.url.path))
 
 
 # (path, method) of every route above.
