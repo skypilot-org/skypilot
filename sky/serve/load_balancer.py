@@ -307,9 +307,10 @@ class SkyServeLoadBalancer:
             await asyncio.sleep(current_backoff)
 
     def run(self):
-        self._app.add_api_route('/{path:path}',
-                                self._proxy_with_retries,
-                                methods=['GET', 'POST', 'PUT', 'DELETE'])
+        self._app.add_api_route(
+            '/{path:path}',
+            self._proxy_with_retries,
+            methods=['GET', 'HEAD', 'POST', 'PUT', 'DELETE'])
 
         @self._app.on_event('startup')
         async def startup():
