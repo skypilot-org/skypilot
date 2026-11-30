@@ -105,7 +105,9 @@ def test_changed_user_is_written(executed, update, expected):
         models.User(id='u-1', name='alice', user_type='legacy', password='h1'))
     executed.clear()
 
-    assert global_user_state.add_or_update_user(update) is False
+    # allow_rename: the first case renames, which is refused by default.
+    assert global_user_state.add_or_update_user(update,
+                                                allow_rename=True) is False
     assert _writes(executed)
     stored = global_user_state.get_user('u-1')
     assert stored is not None

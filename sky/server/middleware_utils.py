@@ -133,6 +133,8 @@ REJECT_REASON_AUTH_PROXY_UNAVAILABLE = 'auth_proxy_unavailable'
 # code (bounded by the HTTP status set).
 REJECT_REASON_AUTH_PROXY_BAD_RESPONSE = 'auth_proxy_bad_response'
 REJECT_REASON_REQUEST_WORKER_EXHAUSTED = 'request_worker_exhausted'
+# The authenticated name hashes to a user id held by another user.
+REJECT_REASON_USER_ID_CONFLICT = 'user_id_conflict'
 # Stamped by `websocket_aware` when a middleware raises while judging a
 # WebSocket handshake, so the crash is attributed in the rejection counter
 # instead of showing up as an unexplained `error` outcome.

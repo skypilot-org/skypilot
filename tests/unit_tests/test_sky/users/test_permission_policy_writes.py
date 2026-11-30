@@ -20,6 +20,7 @@ from sky import models
 from sky import skypilot_config
 from sky.users import permission
 from sky.users import resolver as resolver_lib
+from sky.utils import common
 from sky.utils.db import migration_utils
 from sky.workspaces import core
 
@@ -443,6 +444,24 @@ def test_startup_keeps_role_rules_when_plugin_rules_failed(
     # Without every plugin's rules, a missing rule may be one of theirs.
     assert (plugin_rule in rows) is not rules_complete
     assert ('alice', 'gone', '*') not in rows
+
+
+def test_startup_restores_the_server_rows_name(service, engine, monkeypatch):
+    """A same-host CLI request renames the SERVER_ID row to the local user;
+    startup must write the server's own name back, not refuse it."""
+    real_upsert = global_user_state.add_or_update_user
+    _startup_patches(monkeypatch, service, rules_complete=True)
+    monkeypatch.setattr(global_user_state, 'add_or_update_user', real_upsert)
+    monkeypatch.setattr(global_user_state._db_manager, '_engine', engine)
+    users = global_user_state.user_table
+    with engine.begin() as conn:
+        conn.execute(
+            sqlalchemy.insert(users).values(id=common.SERVER_ID,
+                                            name='localuser'))
+
+    service._maybe_initialize_policies()
+
+    assert global_user_state.get_user(common.SERVER_ID).name == common.SERVER_ID
 
 
 def _add_user_row(engine, user_id):

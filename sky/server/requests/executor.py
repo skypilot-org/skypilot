@@ -1066,8 +1066,10 @@ def override_request_env_and_config(
                 id=request_body.env_vars[constants.USER_ID_ENV_VAR],
                 name=request_body.env_vars[constants.USER_ENV_VAR])
             if not authenticated:
-                _, user = global_user_state.add_or_update_user(user,
-                                                               return_user=True)
+                # The client chose this id, so a new name for it is a rename
+                # by its owner, not a hash collision.
+                _, user = global_user_state.add_or_update_user(
+                    user, return_user=True, allow_rename=True)
                 _seed_role_if_missing(user.id)
             using_remote_api_server = request_body.using_remote_api_server
 
@@ -1760,10 +1762,10 @@ def stamp_request_body(request_body: payloads.RequestBody,
                 f'Invalid user id: {user_id!r}.')
     if is_skypilot_system:
         user_id = constants.SKYPILOT_SYSTEM_USER_ID
-        global_user_state.add_or_update_user(
-            models.User(id=user_id,
-                        name=user_id,
-                        user_type=models.UserType.SYSTEM.value))
+        system_user = models.User(id=user_id,
+                                  name=user_id,
+                                  user_type=models.UserType.SYSTEM.value)
+        global_user_state.add_or_update_user(system_user, allow_rename=True)
     # Capture the client's API version from the FastAPI dispatch context
     # into the request body so it survives the process boundary into the
     # worker that runs the request. APIVersionMiddleware set the

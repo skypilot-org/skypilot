@@ -186,6 +186,8 @@ class OAuth2ProxyMiddleware(middleware_utils.ASGIMiddleware):
                     logger.error(f'Concurrent worker exhausted during '
                                  f'oauth2-proxy user upsert: {e}')
                     return db_lookup.worker_exhausted_response(request)
+                except exceptions.UserIdConflictError as e:
+                    return db_lookup.user_id_conflict_response(e, request)
                 failed = await db_lookup.ensure_role_for_authenticated_user(
                     auth_user.id, newly_added, request=request)
                 if failed is not None:
