@@ -117,6 +117,7 @@ class TestGpusList:
 
         assert result.exit_code == 2
         assert error in result.output
+        self.enabled_clouds_fn_mock.assert_not_called()
         list_accelerators.assert_not_called()
 
     def test_gpus_list_json_passes_accelerator_name_and_quantity(self):
