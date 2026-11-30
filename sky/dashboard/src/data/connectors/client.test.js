@@ -187,4 +187,103 @@ describe('getUserRole', () => {
     });
     expect(global.fetch).toHaveBeenCalledTimes(1);
   });
+
+  test('builds the URL from ENDPOINT, so a path prefix is honored', async () => {
+    global.fetch.mockReset();
+    global.fetch.mockResolvedValue(
+      jsonResponse({ id: 'user-1', name: 'alice', role: 'user' })
+    );
+    // Serve the dashboard under a path prefix, as an ingress would.
+    const originalLocation = window.location;
+    delete window.location;
+    window.location = new URL(
+      'http://localhost/first-server/dashboard/clusters'
+    );
+    let client;
+    let endpoint;
+    try {
+      jest.isolateModules(() => {
+        endpoint = require('@/data/connectors/constants').ENDPOINT;
+        client = require('@/data/connectors/client');
+      });
+      await client.getUserRole();
+      expect(global.fetch.mock.calls[0][0]).toBe(
+        `http://localhost${endpoint}/users/role`
+      );
+      expect(endpoint).toBe('/first-server/internal/dashboard');
+    } finally {
+      window.location = originalLocation;
+    }
+  });
+
+  test('a request in flight across an invalidation cannot repopulate the cache', async () => {
+    global.fetch.mockReset();
+    let resolveFetch;
+    global.fetch.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveFetch = resolve;
+        })
+    );
+    let client;
+    jest.isolateModules(() => {
+      client = require('@/data/connectors/client');
+    });
+
+    const pending = client.getUserRole();
+    // The role changes server-side while the first request is in flight.
+    client.invalidateCurrentUserRole();
+    resolveFetch(jsonResponse({ id: 'user-1', name: 'alice', role: 'user' }));
+    await expect(pending).resolves.toMatchObject({ role: 'user' });
+
+    // The stale completion must not have repopulated the cache: the next
+    // caller fetches again and sees the new role.
+    global.fetch.mockResolvedValueOnce(
+      jsonResponse({ id: 'user-1', name: 'alice', role: 'admin' })
+    );
+    await expect(client.getUserRole()).resolves.toMatchObject({
+      role: 'admin',
+    });
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  test('the cached role expires after the TTL and is refetched', async () => {
+    global.fetch.mockReset();
+    global.fetch.mockResolvedValue(
+      jsonResponse({ id: 'user-1', name: 'alice', role: 'user' })
+    );
+    let client;
+    jest.isolateModules(() => {
+      client = require('@/data/connectors/client');
+    });
+
+    const now = Date.now();
+    const dateNow = jest.spyOn(Date, 'now');
+    dateNow.mockReturnValue(now);
+    try {
+      await expect(client.getUserRole()).resolves.toMatchObject({
+        role: 'user',
+      });
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+
+      // Fresh within the TTL: served from the cache.
+      dateNow.mockReturnValue(now + 4 * 60 * 1000);
+      await expect(client.getUserRole()).resolves.toMatchObject({
+        role: 'user',
+      });
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+
+      // A role changed server-side: past the TTL the next lookup refetches.
+      global.fetch.mockResolvedValueOnce(
+        jsonResponse({ id: 'user-1', name: 'alice', role: 'admin' })
+      );
+      dateNow.mockReturnValue(now + 6 * 60 * 1000);
+      await expect(client.getUserRole()).resolves.toMatchObject({
+        role: 'admin',
+      });
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      dateNow.mockRestore();
+    }
+  });
 });

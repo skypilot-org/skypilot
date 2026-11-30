@@ -494,14 +494,11 @@ export function Users() {
   }, []);
 
   const getUserRole = useCallback(async () => {
-    if (userRoleCache && Date.now() - userRoleCache.timestamp < 5 * 60 * 1000) {
-      return userRoleCache;
-    }
-
     setRoleLoading(true);
     try {
-      // Shared session-cached lookup in client.js; this wrapper keeps the
-      // page-local {role, name, id, timestamp} cache for the UI.
+      // The network lookup, its TTL and its retry behavior live in the
+      // shared cache in client.js (fetchUserRole); this wrapper only
+      // mirrors the result into page state for rendering.
       const data = await fetchUserRole();
       const roleData = {
         role: data.role,
@@ -516,7 +513,7 @@ export function Users() {
       setRoleLoading(false);
       throw error;
     }
-  }, [userRoleCache]);
+  }, []);
 
   useEffect(() => {
     getUserRole().catch(() => {

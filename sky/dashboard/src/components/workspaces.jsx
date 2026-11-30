@@ -346,15 +346,10 @@ export function Workspaces() {
   const isMobile = useMobile();
   const workspaceOpenChecks = usePluginAccessChecks('workspaces.detail.open');
 
-  // Function to get user role with caching. The network lookup is the shared
-  // session cache in client.js (fetchUserRole); this keeps the page-local
-  // {role, name, timestamp} cache for the permission-denial dialog.
+  // Function to get user role. The network lookup, its TTL and its retry
+  // behavior live in the shared cache in client.js (fetchUserRole); this
+  // wrapper only mirrors the result into page state for rendering.
   const getUserRole = async () => {
-    // Return cached result if available and less than 5 minutes old
-    if (userRoleCache && Date.now() - userRoleCache.timestamp < 5 * 60 * 1000) {
-      return userRoleCache;
-    }
-
     setRoleLoading(true);
     try {
       const data = await fetchUserRole();

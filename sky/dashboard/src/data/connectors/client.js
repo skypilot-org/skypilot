@@ -35,14 +35,26 @@ let userInfoPromise = null;
 // dashboard component and (through SkyDashboardPluginAPI.getContext()) by
 // every plugin bundle. Components used to fetch this endpoint on their own,
 // which sent the same request 6-9 times per page load; the promise below
-// deduplicates concurrent callers and caches the resolved payload for the
-// page session, so a full page load pays exactly one round trip.
-// SPA navigations reuse the cached value; invalidateCurrentUserRole() drops
-// it (e.g. after the viewer's role changed server-side).
-let cachedUserRole = null;
+// deduplicates concurrent callers and caches the resolved payload, so a
+// full page load pays exactly one round trip.
+//
+// Freshness: the payload is cached for USER_ROLE_TTL_MS (matching the
+// per-page caches this replaces), so a role changed server-side — e.g.
+// another admin promoting the viewer — is picked up on the next lookup
+// after the TTL, without extra requests while it is fresh. A transport
+// failure or 5xx is never cached, so the next caller retries.
+// invalidateCurrentUserRole() drops the caches immediately (e.g. after the
+// viewer's own role changed server-side through this dashboard).
+const USER_ROLE_TTL_MS = 5 * 60 * 1000;
+const ANONYMOUS_USER_ROLE = { id: 'local', name: 'local', role: '' };
+let cachedUserRole = null; // { data, fetchedAt }
 let userRolePromise = null;
+// Bumped by invalidateCurrentUserRole(); a request started before an
+// invalidation must not repopulate the cache with its (now stale) result.
+let userRoleGeneration = 0;
 
 export function invalidateCurrentUserRole() {
+  userRoleGeneration += 1;
   cachedUserRole = null;
   userRolePromise = null;
   // getCurrentUserInfo() derives from the same lookup — drop its cache too
@@ -55,40 +67,65 @@ export function invalidateCurrentUserRole() {
 // resolves to the anonymous 'local' sentinel so callers can treat it as a
 // value. Concurrent callers share one in-flight request.
 export function getUserRole() {
-  if (cachedUserRole) {
-    return Promise.resolve(cachedUserRole);
+  if (
+    cachedUserRole &&
+    Date.now() - cachedUserRole.fetchedAt < USER_ROLE_TTL_MS
+  ) {
+    return Promise.resolve(cachedUserRole.data);
   }
   if (userRolePromise) {
     return userRolePromise;
   }
-  userRolePromise = (async () => {
+  const generation = userRoleGeneration;
+  const request = (async () => {
+    let data;
     try {
       const baseUrl = window.location.origin;
-      const response = await fetch(`${baseUrl}/internal/dashboard/users/role`, {
+      // ENDPOINT is derived from the dashboard's URL path, so a
+      // path-prefixed deployment (e.g. behind an ingress that serves the
+      // dashboard under /first-server/dashboard) reaches the API server the
+      // same way apiClient.get does.
+      const response = await fetch(`${baseUrl}${ENDPOINT}/users/role`, {
         headers: withVersionHeader({}),
       });
       if (response.ok) {
-        cachedUserRole = await response.json();
+        data = await response.json();
       } else if (response.status === 401 || response.status === 403) {
-        // Not authenticated - use 'local' as fallback. A definitive
-        // not-signed-in answer is cached like a success, so an
-        // unauthenticated session does not re-ask on every component mount.
-        cachedUserRole = { id: 'local', name: 'local', role: '' };
+        // Not authenticated. A definitive not-signed-in answer is cached
+        // like a success, so an unauthenticated session does not re-ask on
+        // every component mount.
+        data = ANONYMOUS_USER_ROLE;
       } else {
         // Server error: resolve the sentinel but leave the cache empty so
         // the next caller retries the lookup.
-        userRolePromise = null;
-        return { id: 'local', name: 'local', role: '' };
+        if (userRolePromise === request) {
+          userRolePromise = null;
+        }
+        return ANONYMOUS_USER_ROLE;
       }
     } catch (error) {
       // Transport failure: resolve the sentinel but leave the cache empty
       // so the next caller retries the lookup.
       console.error('Failed to get user info:', error);
-      userRolePromise = null;
-      return { id: 'local', name: 'local', role: '' };
+      if (userRolePromise === request) {
+        userRolePromise = null;
+      }
+      return ANONYMOUS_USER_ROLE;
     }
-    return cachedUserRole;
+    // The in-flight slot is only needed for deduplication while the request
+    // runs; later callers take the cache path (and refetch past the TTL).
+    if (userRolePromise === request) {
+      userRolePromise = null;
+    }
+    // Only a request from the current generation may repopulate the cache:
+    // one that was in flight across an invalidateCurrentUserRole() would
+    // otherwise undo the invalidation with its stale result.
+    if (generation === userRoleGeneration) {
+      cachedUserRole = { data, fetchedAt: Date.now() };
+    }
+    return data;
   })();
+  userRolePromise = request;
   return userRolePromise;
 }
 
