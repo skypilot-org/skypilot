@@ -13,6 +13,8 @@ from sky.provision import common as provision_common
 from sky.provision.kubernetes import instance as k8s_instance
 from sky.provision.kubernetes import utils as kubernetes_utils
 
+pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
+
 _FMT = kubernetes_utils.GKELabelFormatter
 
 
