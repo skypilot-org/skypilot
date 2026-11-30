@@ -4830,16 +4830,16 @@ class TestDetectNetworkTypeEfaScaleFromZero(unittest.TestCase):
         self.assertIsNotNone(meta)
         self.assertEqual(meta['efa_count'], 32)
 
-    def test_matching_gpu_without_efa_uses_catalog(self):
+    def test_matching_gpu_without_efa_does_not_use_catalog(self):
         node = self._node(
             {
                 **self._AWS_SYSTEM_NODE_LABELS,
                 'nvidia.com/gpu.product': 'H100',
             }, {'nvidia.com/gpu': '8'})
         net, meta = self._detect([node], 8, 'H100', derived_efa=32)
-        self.assertEqual(
-            net, kubernetes.KubernetesHighPerformanceNetworkType.AWS_EFA)
-        self.assertEqual(meta, {'efa_count': 32})
+        self.assertEqual(net,
+                         kubernetes.KubernetesHighPerformanceNetworkType.NONE)
+        self.assertIsNone(meta)
 
     def test_unready_node_does_not_disable_healthy_efa_node(self):
         unready = self._node(

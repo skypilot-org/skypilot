@@ -2365,6 +2365,7 @@ class Kubernetes(clouds.Cloud):
         # so this stays True on a scale-from-zero cluster where only system
         # nodes are up -- letting the fallback below still derive an EFA count.
         saw_aws_efa_node = False
+        saw_matching_non_efa_node = False
 
         try:
             nodes = kubernetes_utils.get_kubernetes_nodes(
@@ -2441,6 +2442,7 @@ class Kubernetes(clouds.Cloud):
                                     metadata = {'efa_count': efa_count}
                                     return (network_type, metadata)
                             # No EFA available, but it's an AWS node
+                            saw_matching_non_efa_node = True
                             continue
 
                     # Check for GKE clusters with specific GPUDirect variants
@@ -2532,8 +2534,9 @@ class Kubernetes(clouds.Cloud):
         # hosted catalog predating the MaximumEfaInterfaces column, or an
         # accelerator/instance it can't resolve -- rather than reporting an EFA
         # fabric it can't size.
-        if (saw_aws_efa_node and autoscaler_type is not None and
-                acc_type is not None and acc_count):
+        if (saw_aws_efa_node and not saw_matching_non_efa_node and
+                autoscaler_type is not None and acc_type is not None and
+                acc_count):
             derived_efa = cls._derive_efa_count_from_catalog(
                 acc_type, acc_count)
             if derived_efa is not None:
