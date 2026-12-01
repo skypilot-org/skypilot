@@ -297,6 +297,18 @@ def _only_default_answered(data: Dict[str, Any]) -> Dict[str, Any]:
     return {**data, 'return_value': json.dumps(value)}
 
 
+# The private workspace the viewer cannot see. A module global because twists
+# are installed before the test body creates it.
+_HIDDEN: List[str] = []
+
+
+def _hidden_answered(data: Dict[str, Any]) -> Dict[str, Any]:
+    """The batch also answers for a workspace the viewer cannot see."""
+    value = json.loads(data.get('return_value') or '{}')
+    value.update({ws: [] for ws in _HIDDEN})
+    return {**data, 'return_value': json.dumps(value)}
+
+
 def _is_expanded_batch(route: Route) -> bool:
     return _query(route.request.url).get('expand') == ['true']
 
@@ -501,6 +513,11 @@ def test_context_detail_page(make_user, open_as, infra_context, twist):
           expect=r'the enabled-clouds batch must return every workspace',
           apply=_rewrite_async_result(BATCH, _is_expanded_batch,
                                       _only_default_answered)),
+    Twist('res-infra-batch-answers-hidden-workspace',
+          'res',
+          expect=r'must not return a workspace the viewer cannot see',
+          apply=_rewrite_async_result(BATCH, _is_expanded_batch,
+                                      _hidden_answered)),
     Twist('res-infra-context-in-every-workspace',
           'res',
           expect=r'a workspace without Kubernetes must not list',
@@ -511,6 +528,11 @@ def test_context_detail_page(make_user, open_as, infra_context, twist):
 def test_workspace_selector_filters_contexts(make_user, open_as, infra_context,
                                              make_workspace, uid, twist):
     context = infra_context
+    # Created before `ws`, so seeing `ws` in the answer shows this one's config
+    # has landed too.
+    owner = make_user('owner')
+    hidden = make_workspace('hidden', private=True, allowed_users=[owner.name])
+    _HIDDEN[:] = [hidden]
     ws_id = make_workspace('ws')
     ws_name = f'{uid}-ws'
     viewer = make_user('viewer')
@@ -522,6 +544,9 @@ def test_workspace_selector_filters_contexts(make_user, open_as, infra_context,
     assert {'default', ws_id} <= set(answered), (
         'the enabled-clouds batch must return every workspace the viewer can '
         f'see (default and {ws_id}), got {sorted(answered)}')
+    assert hidden not in answered, (
+        'the enabled-clouds batch must not return a workspace the viewer '
+        f'cannot see ({hidden}), got {sorted(answered)}')
     expect(_context_row(page, context),
            'All Workspaces must list the default workspace\'s context'
           ).to_be_visible()

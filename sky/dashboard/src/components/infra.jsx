@@ -3530,8 +3530,8 @@ export function GPUs() {
     // `getWorkspaceContexts` reads `getEnabledCloudsBatch` internally
     // through the cache; without this invalidation, re-running
     // `getWorkspaceContexts` after Refresh sees a stale batch and
-    // reports outdated context lists. invalidateFunction clears every
-    // (workspaces, expand) variant in one call.
+    // reports outdated context lists. invalidateFunction clears both
+    // expand variants in one call.
     dashboardCache.invalidateFunction(getEnabledCloudsBatch);
     dashboardCache.invalidate(getCloudInfrastructure, [false]); // Keep for backwards compatibility
     dashboardCache.invalidate(getSSHNodePools);

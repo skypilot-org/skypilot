@@ -1862,9 +1862,7 @@ async def enabled_clouds_batch(request: fastapi.Request,
     auth_user = request.state.auth_user
     if auth_user is not None and workspace_list:
         # Visibility, not usability: reporting a workspace's enabled clouds is a
-        # read, so a read-only-visible workspace must survive this filter (the
-        # dashboard asks for every workspace it can see at once, and dropping
-        # one would fail the whole batch).
+        # read, so a read-only-visible workspace must survive this filter.
         workspace_list = list(await context_utils.to_thread_with_executor(
             None,
             permission.permission_service.get_accessible_workspace_names,
