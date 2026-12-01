@@ -3568,40 +3568,93 @@ def test_eager_workers_warns_without_memory_aware_sizing(
         executor.eager_workers_enabled.cache_clear()
 
 
+def _client_body(active_workspace=None):
+    overrides = ({} if active_workspace is None else {
+        'active_workspace': active_workspace
+    })
+    return payloads.RequestBody(env_vars={
+        constants.USER_ID_ENV_VAR: 'abcd1234',
+        constants.USER_ENV_VAR: 'alice',
+    },
+                                override_skypilot_config=overrides)
+
+
+@pytest.fixture
+def server_workspaces(monkeypatch):
+    """The server defines a workspace the caller is not in, and team-b."""
+    real_get_nested = skypilot_config.get_nested
+
+    def get_nested(keys, default_value, override_configs=None):
+        if keys == ('workspaces',):
+            return {'someone-elses': {'private': True}, 'team-b': {}}
+        return real_get_nested(keys, default_value, override_configs)
+
+    monkeypatch.setattr(skypilot_config, 'get_nested', get_nested)
+
+
+def test_stamp_writes_active_workspace_for_workspace_independent_requests(
+        monkeypatch):
+    """For a workspace-independent request the server writes the request's
+    `active_workspace` last: the scheduling code's choice, or the default.
+    Other requests keep the client's value."""
+    alice = models.User(id='abcd1234', name='alice')
+    access = {'value': workspace_constants.WORKSPACE_ACTION_WRITE}
+    monkeypatch.setattr(executor.workspace_access,
+                        'for_current_request',
+                        lambda user_id=None: access['value'])
+
+    body = _client_body('someone-elses')
+    executor.stamp_request_body(body,
+                                auth_user=alice,
+                                active_workspace='team-b')
+    assert body.override_skypilot_config['active_workspace'] == 'someone-elses'
+
+    access['value'] = workspace_constants.WORKSPACE_ACTION_NONE
+    body = _client_body('someone-elses')
+    executor.stamp_request_body(body,
+                                auth_user=alice,
+                                active_workspace='team-b')
+    assert body.override_skypilot_config['active_workspace'] == 'team-b'
+
+    body = _client_body('someone-elses')
+    executor.stamp_request_body(body, auth_user=alice)
+    assert (body.override_skypilot_config['active_workspace'] ==
+            constants.SKYPILOT_DEFAULT_WORKSPACE)
+
+
+@pytest.mark.parametrize('chosen, expected', [
+    ('team-b', 'team-b'),
+    ('deleted-workspace', constants.SKYPILOT_DEFAULT_WORKSPACE),
+    (None, constants.SKYPILOT_DEFAULT_WORKSPACE),
+])
 def test_workspace_independent_request_skips_the_workspace_step(
-        stub_override_request_env_deps, monkeypatch):
-    """Delegated infrastructure work is not checked against the caller's
-    workspaces, and runs in the default workspace even when the client names
-    another one."""
+        stub_override_request_env_deps, server_workspaces, monkeypatch, chosen,
+        expected):
+    """Stamped workspace-independent, the request is not checked against the
+    caller's workspaces and runs in the workspace the server wrote, or the
+    default if that one no longer exists; never the one the client named."""
     checks = []
     monkeypatch.setattr(
         'sky.workspaces.core.reject_request_for_unauthorized_workspace',
         lambda *args, **kwargs: checks.append('check'))
     monkeypatch.setattr('sky.workspaces.core.resolve_workspace_for_user',
                         lambda *args, **kwargs: checks.append('resolve'))
-    # The server defines a workspace the caller is not in.
-    real_get_nested = skypilot_config.get_nested
-
-    def get_nested(keys, default_value, override_configs=None):
-        if keys == ('workspaces',):
-            return {'someone-elses': {'private': True}}
-        return real_get_nested(keys, default_value, override_configs)
-
-    monkeypatch.setattr(skypilot_config, 'get_nested', get_nested)
-    body = payloads.RequestBody(
-        env_vars={
-            constants.USER_ID_ENV_VAR: 'client-user-id',
-            constants.USER_ENV_VAR: 'client-user',
-        },
-        override_skypilot_config={'active_workspace': 'someone-elses'})
-    body.workspace_access = workspace_constants.WORKSPACE_ACTION_NONE
+    monkeypatch.setattr(
+        executor.workspace_access,
+        'for_current_request',
+        lambda user_id=None: workspace_constants.WORKSPACE_ACTION_NONE)
+    body = _client_body('someone-elses')
+    executor.stamp_request_body(body,
+                                auth_user=models.User(id='abcd1234',
+                                                      name='alice'),
+                                active_workspace=chosen)
     with executor.override_request_env_and_config(
             body,
             request_id='not-a-daemon-uuid',
             request_name='plugins.node_cordon'):
         active = skypilot_config.get_active_workspace()
     assert checks == []
-    assert active == constants.SKYPILOT_DEFAULT_WORKSPACE
+    assert active == expected
 
 
 def test_other_requests_still_get_the_workspace_check(
@@ -3622,28 +3675,6 @@ def test_other_requests_still_get_the_workspace_check(
     assert checks == [workspace_constants.WORKSPACE_ACTION_WRITE]
 
 
-def test_workspace_independent_request_survives_a_deleted_workspace(
-        stub_override_request_env_deps, monkeypatch):
-    """A client config naming a workspace that no longer exists must not fail
-    a workspace-independent request: it runs in the default workspace."""
-    monkeypatch.setattr(
-        'sky.workspaces.core.reject_request_for_unauthorized_workspace',
-        mock.Mock())
-    body = payloads.RequestBody(
-        env_vars={
-            constants.USER_ID_ENV_VAR: 'client-user-id',
-            constants.USER_ENV_VAR: 'client-user',
-        },
-        override_skypilot_config={'active_workspace': 'deleted-workspace'})
-    body.workspace_access = workspace_constants.WORKSPACE_ACTION_NONE
-    with executor.override_request_env_and_config(
-            body,
-            request_id='not-a-daemon-uuid',
-            request_name='plugins.node_cordon'):
-        active = skypilot_config.get_active_workspace()
-    assert active == constants.SKYPILOT_DEFAULT_WORKSPACE
-
-
 def test_other_requests_naming_a_deleted_workspace_still_fail(
         stub_override_request_env_deps):
     body = payloads.RequestBody(
@@ -3658,70 +3689,3 @@ def test_other_requests_naming_a_deleted_workspace_still_fail(
                 body, request_id='not-a-daemon-uuid',
                 request_name='sky.launch'):
             pass
-
-
-def test_stamp_keeps_run_workspace_only_for_workspace_independent_requests(
-        monkeypatch):
-    """`run_workspace` is server-set: a client value never survives, and only
-    a workspace-independent request keeps the one the server chose."""
-    alice = models.User(id='abcd1234', name='alice')
-    access = {'value': workspace_constants.WORKSPACE_ACTION_WRITE}
-    monkeypatch.setattr(executor.workspace_access,
-                        'for_current_request',
-                        lambda user_id=None: access['value'])
-    body = payloads.RequestBody(env_vars={
-        constants.USER_ID_ENV_VAR: 'abcd1234',
-        constants.USER_ENV_VAR: 'alice',
-    },
-                                run_workspace='client-chosen')
-    executor.stamp_request_body(body, auth_user=alice)
-    assert body.run_workspace is None
-    executor.stamp_request_body(body, auth_user=alice, run_workspace='team-b')
-    assert body.run_workspace is None
-    access['value'] = workspace_constants.WORKSPACE_ACTION_NONE
-    executor.stamp_request_body(body, auth_user=alice, run_workspace='team-b')
-    assert body.run_workspace == 'team-b'
-    assert 'run_workspace' not in body.to_kwargs()
-
-
-def _independent_body(run_workspace):
-    body = payloads.RequestBody(
-        env_vars={
-            constants.USER_ID_ENV_VAR: 'client-user-id',
-            constants.USER_ENV_VAR: 'client-user',
-        },
-        override_skypilot_config={'active_workspace': 'someone-elses'})
-    body.workspace_access = workspace_constants.WORKSPACE_ACTION_NONE
-    body.run_workspace = run_workspace
-    return body
-
-
-@pytest.mark.parametrize('run_workspace, expected', [
-    ('team-b', 'team-b'),
-    ('deleted-workspace', constants.SKYPILOT_DEFAULT_WORKSPACE),
-    (None, constants.SKYPILOT_DEFAULT_WORKSPACE),
-])
-def test_workspace_independent_request_runs_in_the_chosen_workspace(
-        stub_override_request_env_deps, monkeypatch, run_workspace, expected):
-    """It runs in the workspace the server chose for its target, or the
-    default when none was chosen or it no longer exists; never in the one the
-    client named."""
-    checks = []
-    monkeypatch.setattr(
-        'sky.workspaces.core.reject_request_for_unauthorized_workspace',
-        lambda *args, **kwargs: checks.append('check'))
-    real_get_nested = skypilot_config.get_nested
-
-    def get_nested(keys, default_value, override_configs=None):
-        if keys == ('workspaces',):
-            return {'someone-elses': {'private': True}, 'team-b': {}}
-        return real_get_nested(keys, default_value, override_configs)
-
-    monkeypatch.setattr(skypilot_config, 'get_nested', get_nested)
-    with executor.override_request_env_and_config(
-            _independent_body(run_workspace),
-            request_id='not-a-daemon-uuid',
-            request_name='plugins.node_cordon'):
-        active = skypilot_config.get_active_workspace()
-    assert active == expected
-    assert checks == []
