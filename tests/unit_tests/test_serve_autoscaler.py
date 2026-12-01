@@ -7,6 +7,7 @@ import pytest
 from sky.serve import autoscalers
 from sky.serve import replica_managers
 from sky.serve import serve_state
+from sky.serve import serve_utils
 from sky.serve import service_spec
 
 
@@ -197,22 +198,28 @@ class TestAutoscalerOnRecoveredVersion(unittest.TestCase):
 
 
 @pytest.mark.parametrize(
-    'delay, observations',
+    'delay, observations, update_at',
     [
         # Slow controller polls should not stretch a ten-minute delay.
-        (600, [(0, 0, False), (595, 0, False), (600, 0, True)]),
+        (600, [(0, 0, False), (595, 0, False), (600, 0, True)], None),
         # Fast polls cannot shorten the delay.
-        (60, [(0, 0, False), (15, 0, False), (20, 0, False), (60, 0, True)]),
+        (60, [(0, 0, False), (15, 0, False), (20, 0, False),
+              (60, 0, True)], None),
         # Observing demand again restarts the delay.
         (60, [(0, 0, False), (40, 1, False), (50, 0, False), (109, 0, False),
-              (110, 0, True)]),
-        (0, [(0, 0, True)]),
+              (110, 0, True)], None),
+        # A version update starts a new window from the next low-demand poll.
+        (60, [(0, 0, False), (40, 0, False), (50, 0, False), (60, 0, False),
+              (109, 0, False), (110, 0, True)], 50),
+        (0, [(0, 0, True)], None),
     ])
-def test_pool_downscale_uses_elapsed_time(monkeypatch, delay, observations):
+def test_pool_downscale_uses_elapsed_time(monkeypatch, delay, observations,
+                                          update_at):
     spec = service_spec.SkyServiceSpec.from_yaml_config({
         'pool': {
             'min_workers': 0,
             'max_workers': 2,
+            'queue_length_threshold': 1,
             'downscale_delay_seconds': delay,
         },
     })
@@ -234,9 +241,14 @@ def test_pool_downscale_uses_elapsed_time(monkeypatch, delay, observations):
 
     for now, queued, should_scale_down in observations:
         monotonic.return_value = now
+        if now == update_at:
+            # Keep the target at two when update_version recalculates it.
+            pending_jobs.return_value = 1
+            autoscaler.update_version(2, spec, serve_utils.DEFAULT_UPDATE_MODE)
+            idle.version = busy.version = 2
         pending_jobs.return_value = queued
-        decisions = autoscaler.generate_scaling_decisions([idle, busy],
-                                                          active_versions=[1])
+        decisions = autoscaler.generate_scaling_decisions(
+            [idle, busy], active_versions=[autoscaler.latest_version])
         expected = [
             autoscalers.AutoscalerDecision(
                 autoscalers.AutoscalerDecisionOperator.SCALE_DOWN, 1)
