@@ -24,6 +24,13 @@ The level is derived from the **endpoint**, in two ordered rules:
    ``rbac.roles.viewer.permissions.allowlist``) needs only ``read``; anything
    else needs ``write``.
 
+Before both: an admin-only route an admin may delegate (every user-role
+blocklist rule matching it names a permission, ``RBACRule.permission``) acts on
+infrastructure, not on a workspace. Called by an admin, or by a user the
+permission authorizer confirms holds that permission, it needs ``none``: like
+an admin's request, it is not checked against the active workspace. Anyone
+else who reaches it keeps the classification below.
+
 Mutating an *existing* resource is deliberately not what this classifies:
 that must be gated on the resource's own workspace (see
 ``workspaces_core.check_cluster_write_permission``), not on the caller's
@@ -57,7 +64,7 @@ def get_request_endpoint() -> Optional[Tuple[str, str]]:
     return _request_endpoint.get()
 
 
-def for_current_request() -> str:
+def for_current_request(skip_workspace_check: bool = False) -> str:
     """The access level this request needs on the caller's active workspace.
 
     Must be called in the FastAPI dispatch context (where the endpoint
@@ -65,8 +72,15 @@ def for_current_request() -> str:
     result is stamped onto the request body so the worker process — which
     cannot see the ContextVar — can enforce it.
 
+    Args:
+        skip_workspace_check: Decided by the caller off the event loop
+            (`executor._may_skip_workspace_check`): an authenticated admin, or
+            a user the permission authorizer confirms holds the permission
+            naming this delegated route. Only then is the result ``none``.
+
     Returns:
-        `WORKSPACE_ACTION_READ` or `WORKSPACE_ACTION_WRITE`.
+        `WORKSPACE_ACTION_NONE`, `WORKSPACE_ACTION_READ` or
+        `WORKSPACE_ACTION_WRITE`.
     """
     endpoint = get_request_endpoint()
     if endpoint is None:
@@ -74,6 +88,8 @@ def for_current_request() -> str:
         # direct callers. Daemons run as the system user, which passes either
         # level; fail safe for anything else.
         return workspace_constants.WORKSPACE_ACTION_WRITE
+    if skip_workspace_check:
+        return workspace_constants.WORKSPACE_ACTION_NONE
     path, method = endpoint
     try:
         read_only = permission.permission_service.is_read_only_endpoint(
