@@ -2056,7 +2056,16 @@ def format_service_table(service_records: List[Dict[str, Any]], show_all: bool,
 
     replica_infos: List[Dict[str, Any]] = []
     for record in service_records:
-        for replica in record['replica_info']:
+        replicas_for_service = record['replica_info']
+        if not pool:
+            # Prioritize ready, newer replicas before truncating the table.
+            # Sorting within each service keeps its replicas together.
+            replicas_for_service = sorted(
+                replicas_for_service,
+                key=lambda replica:
+                (replica['status'] != serve_state.ReplicaStatus.READY, -int(
+                    replica.get('version') or 0), replica['replica_id']))
+        for replica in replicas_for_service:
             replica['service_name'] = record['name']
             replica_infos.append(replica)
 
