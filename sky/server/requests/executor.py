@@ -1822,7 +1822,10 @@ def stamp_request_body(request_body: payloads.RequestBody,
     # caller's active workspace here, while the dispatched endpoint is still
     # visible, and stamp it so the worker can enforce it. Overwrite
     # unconditionally — a client-supplied value must never be trusted.
-    request_body.workspace_access = workspace_access.for_current_request()
+    # Only an authenticated caller can skip the workspace check; a
+    # client-asserted id never does.
+    request_body.workspace_access = workspace_access.for_current_request(
+        auth_user.id if auth_user is not None else None)
     # Same again for whether the request came from loopback; it decides which
     # client env vars and config overrides the worker honors.
     request_body.from_loopback = loopback.get_request_from_loopback()

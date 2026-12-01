@@ -26,8 +26,10 @@ The level is derived from the **endpoint**, in two ordered rules:
 
 Before both: an admin-only route an admin may delegate (every user-role
 blocklist rule matching it names a permission, ``RBACRule.permission``) acts on
-infrastructure, not on a workspace, and needs ``none``: like an admin's
-request, it is not checked against the active workspace.
+infrastructure, not on a workspace. Called by an admin, or by a user the
+permission authorizer confirms holds that permission, it needs ``none``: like
+an admin's request, it is not checked against the active workspace. Anyone
+else who reaches it keeps the classification below.
 
 Mutating an *existing* resource is deliberately not what this classifies:
 that must be gated on the resource's own workspace (see
@@ -62,13 +64,18 @@ def get_request_endpoint() -> Optional[Tuple[str, str]]:
     return _request_endpoint.get()
 
 
-def for_current_request() -> str:
+def for_current_request(user_id: Optional[str] = None) -> str:
     """The access level this request needs on the caller's active workspace.
 
     Must be called in the FastAPI dispatch context (where the endpoint
     ContextVar is visible), i.e. from `executor.prepare_request_async`. The
     result is stamped onto the request body so the worker process — which
     cannot see the ContextVar — can enforce it.
+
+    Args:
+        user_id: The caller. ``none`` (no workspace check) is only ever given
+            to an admin, or to a user the permission authorizer confirms holds
+            the permission naming the route.
 
     Returns:
         `WORKSPACE_ACTION_NONE`, `WORKSPACE_ACTION_READ` or
@@ -82,8 +89,9 @@ def for_current_request() -> str:
         return workspace_constants.WORKSPACE_ACTION_WRITE
     path, method = endpoint
     try:
-        if permission.permission_service.is_workspace_independent_endpoint(
-                path, method):
+        if (user_id is not None and
+                permission.permission_service.may_skip_workspace_check(
+                    user_id, path, method)):
             return workspace_constants.WORKSPACE_ACTION_NONE
         read_only = permission.permission_service.is_read_only_endpoint(
             path, method)

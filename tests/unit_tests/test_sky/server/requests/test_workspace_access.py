@@ -563,26 +563,35 @@ class TestEveryExecutorEndpointIsClassified:
 
 
 class TestWorkspaceIndependentEndpoints:
-    """A delegated admin route needs no workspace access at all."""
+    """A delegated admin route skips the workspace check only for an admin or
+    a confirmed holder of the permission."""
 
-    def test_stamped_none(self, monkeypatch):
+    @pytest.fixture
+    def delegated(self, monkeypatch):
         service = permission.permission_service
-        monkeypatch.setattr(service, 'is_workspace_independent_endpoint',
-                            lambda path, method: path == '/plugins/api/x/op')
+        monkeypatch.setattr(
+            service, 'may_skip_workspace_check', lambda user_id, path, method:
+            user_id == 'holder' and path == '/plugins/api/x/op')
         monkeypatch.setattr(service, 'is_read_only_endpoint',
                             lambda path, method: False)
+
+    def test_holder_is_stamped_none(self, delegated):
         workspace_access.set_request_endpoint('/plugins/api/x/op', 'POST')
-        assert (workspace_access.for_current_request() ==
+        assert (workspace_access.for_current_request('holder') ==
                 workspace_constants.WORKSPACE_ACTION_NONE)
-        workspace_access.set_request_endpoint('/plugins/api/x/other', 'POST')
-        assert workspace_access.for_current_request() == WRITE
+
+    @pytest.mark.parametrize('user_id', ['someone-else', None])
+    def test_others_and_unauthenticated_keep_the_check(self, delegated,
+                                                       user_id):
+        workspace_access.set_request_endpoint('/plugins/api/x/op', 'POST')
+        assert workspace_access.for_current_request(user_id) == WRITE
 
     def test_a_classification_failure_is_write(self, monkeypatch):
 
-        def boom(path, method):
+        def boom(*args):
             raise RuntimeError('broken')
 
         monkeypatch.setattr(permission.permission_service,
-                            'is_workspace_independent_endpoint', boom)
+                            'may_skip_workspace_check', boom)
         workspace_access.set_request_endpoint('/plugins/api/x/op', 'POST')
-        assert workspace_access.for_current_request() == WRITE
+        assert workspace_access.for_current_request('holder') == WRITE

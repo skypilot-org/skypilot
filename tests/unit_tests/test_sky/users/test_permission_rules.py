@@ -306,6 +306,51 @@ class TestWorkspaceClassification:
         assert not service.is_workspace_independent_endpoint('/launch', 'POST')
 
 
+class TestMaySkipWorkspaceCheck:
+    """The skip depends on how the caller got through, not only the route."""
+
+    def test_holder_and_admin_skip(self, engine, monkeypatch, grants):
+        held, _ = grants
+        held['u1'] = {'node.cordon'}
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon')])
+        skip = service.may_skip_workspace_check
+        assert skip('u1', '/plugins/api/nodes/n1/cordon', 'POST')
+        assert skip('adm', '/plugins/api/nodes/n1/cordon', 'POST')
+
+    def test_others_keep_the_check(self, engine, monkeypatch, grants):
+        del grants
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon')])
+        skip = service.may_skip_workspace_check
+        assert not skip('u2', '/plugins/api/nodes/n1/cordon', 'POST')
+        assert not skip('v1', '/plugins/api/nodes/n1/cordon', 'POST')
+
+    def test_a_viewer_allowlisted_route_never_skips(self, engine, monkeypatch,
+                                                    grants):
+        held, _ = grants
+        held['u1'] = {'node.cordon'}
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon')])
+        service._viewer_allowlist = [(CORDON, 'POST')]  # pylint: disable=protected-access
+        service._workspace_independent_cache = {}  # pylint: disable=protected-access
+        assert not service.is_workspace_independent_endpoint(
+            '/plugins/api/nodes/n1/cordon', 'POST')
+        assert not service.may_skip_workspace_check(
+            'adm', '/plugins/api/nodes/n1/cordon', 'POST')
+
+    def test_an_authorizer_failure_keeps_the_check(self, engine, monkeypatch):
+
+        def broken(user_id, name):
+            raise RuntimeError('down')
+
+        monkeypatch.setattr(permission, '_permission_authorizer', broken)
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon')])
+        assert not service.may_skip_workspace_check(
+            'u1', '/plugins/api/nodes/n1/cordon', 'POST')
+
+
 class TestBlockRules:
 
     def test_built_in_rules_name_no_permission(self, engine, monkeypatch):

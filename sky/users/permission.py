@@ -1600,15 +1600,14 @@ class PermissionService:
         return result
 
     def is_workspace_independent_endpoint(self, path: str, method: str) -> bool:
-        """Whether this endpoint acts on infrastructure, not on a workspace.
+        """Whether this endpoint is admin work an admin may delegate.
 
-        True for an admin-only route that an admin may delegate: every
-        user-role blocklist rule matching it names a permission
-        (`RBACRule.permission`) and a permission authorizer is registered.
-        Only admins and holders of the permission get past the RBAC check to
-        such a route, so, as for an admin, the request is not checked against
-        the caller's active workspace (`workspace_access`). Always-write
-        endpoints never qualify.
+        True for an admin-only route whose matching user-role blocklist rules
+        all name a permission (`RBACRule.permission`), while a permission
+        authorizer is registered. Such a route acts on infrastructure, not on
+        a workspace. Always-write endpoints and viewer-allowlisted routes never
+        qualify. Whether a given request skips the workspace check also
+        depends on the caller (`may_skip_workspace_check`).
         """
         if _permission_authorizer is None:
             return False
@@ -1618,12 +1617,44 @@ class PermissionService:
         if cached is not None:
             return cached
         result = (not rbac.is_always_write_endpoint(path, method) and
+                  not self._is_viewer_allowed(path, method) and
                   self._declared_route_permissions(path, method) is not None)
         if (len(self._workspace_independent_cache) >=
                 _READ_ONLY_ENDPOINT_CACHE_MAX):
             self._workspace_independent_cache = {}
         self._workspace_independent_cache[key] = result
         return result
+
+    def may_skip_workspace_check(self, user_id: str, path: str,
+                                 method: str) -> bool:
+        """Whether this caller's request to this endpoint skips the workspace
+        check: the endpoint is delegated admin work
+        (`is_workspace_independent_endpoint`), and the caller is an admin or
+        a user the authorizer confirms holds every permission naming it.
+
+        Decided from the caller, not only from the endpoint, so a request that
+        reached the route some other way keeps its workspace check. Reads
+        in-memory roles and asks the authorizer; only for delegated routes.
+        """
+        if not self.is_workspace_independent_endpoint(path, method):
+            return False
+        roles = self.roles_in_memory(user_id)
+        if rbac.RoleName.ADMIN.value in roles:
+            return True
+        if (rbac.RoleName.USER.value not in roles or
+                rbac.RoleName.VIEWER.value in roles):
+            return False
+        authorizer = _permission_authorizer
+        names = self._declared_route_permissions(path, method)
+        if authorizer is None or not names:
+            return False
+        try:
+            return all(
+                authorizer(user_id, name) is True for name in sorted(names))
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f'Permission authorizer failed for {method} {path}; '
+                           f'keeping the workspace check: {e}')
+            return False
 
     @staticmethod
     def _matches_endpoint(entries: List[tuple], path: str, method: str) -> bool:
