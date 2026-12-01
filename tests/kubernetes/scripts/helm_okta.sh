@@ -405,14 +405,23 @@ deploy_and_login() {
     }'
 
     if [[ "$mode" == "legacy" ]]; then
-        # Add oauth2-proxy annotations to main ingress
+        # Add oauth2-proxy annotations to main ingress.
+        # Only override auth-url / auth-signin (kind-cluster networking: the
+        # auth request must go to the in-cluster oauth2-proxy service, and the
+        # sign-in page must use the NodePort). Keep the chart-rendered
+        # auth-snippet and configuration-snippet: the configuration-snippet
+        # carries the trusted-proxy secret (proxy_set_header
+        # X-SkyPilot-Proxy-Auth) that proves a request passed the
+        # authenticated ingress. Nulling it out strips that header, and the
+        # API server (SKYPILOT_SERVER_TRUSTED_PROXY_SECRET set) then rejects
+        # every authenticated request with 401. The auth-snippet declares
+        # $x_skypilot_auth_mode, which the configuration-snippet references,
+        # so the two must stay paired.
         kubectl patch ingress skypilot-ingress -n $NAMESPACE --type='merge' -p='{
           "metadata": {
             "annotations": {
               "nginx.ingress.kubernetes.io/auth-url": "http://skypilot-oauth2-proxy.'$NAMESPACE'.svc.cluster.local:4180/oauth2/auth",
-              "nginx.ingress.kubernetes.io/auth-signin": "http://$host:'$NODEPORT'/oauth2/start?rd=$escaped_request_uri",
-              "nginx.ingress.kubernetes.io/auth-snippet": null,
-              "nginx.ingress.kubernetes.io/configuration-snippet": null
+              "nginx.ingress.kubernetes.io/auth-signin": "http://$host:'$NODEPORT'/oauth2/start?rd=$escaped_request_uri"
             }
           }
         }'
