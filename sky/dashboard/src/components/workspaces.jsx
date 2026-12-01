@@ -323,7 +323,7 @@ export function Workspaces() {
   // Sorting state
   const [sortConfig, setSortConfig] = useState({
     key: 'displayName',
-    direction: 'asc',
+    direction: 'ascending',
   });
 
   // Search state
@@ -712,16 +712,16 @@ export function Workspaces() {
 
   // Sorting functionality
   const handleSort = (key) => {
-    let direction = 'asc';
-    if (sortConfig.key === key && sortConfig.direction === 'asc') {
-      direction = 'desc';
+    let direction = 'ascending';
+    if (sortConfig.key === key && sortConfig.direction === 'ascending') {
+      direction = 'descending';
     }
     setSortConfig({ key, direction });
   };
 
   const getSortDirection = (key) => {
     if (sortConfig.key === key) {
-      return sortConfig.direction === 'asc' ? ' ↑' : ' ↓';
+      return sortConfig.direction === 'ascending' ? ' ↑' : ' ↓';
     }
     return '';
   };

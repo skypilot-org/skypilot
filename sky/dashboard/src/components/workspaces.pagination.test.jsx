@@ -140,6 +140,12 @@ test('pages through the full list, 30 rows by default', async () => {
   expect(sorted(seen.flat())).toEqual(names(65));
 });
 
+test('the table opens sorted by name, A to Z', async () => {
+  render(<Workspaces />);
+  await screen.findByText('1 – 30 of 65');
+  expect(rowNames()).toEqual(names(30));
+});
+
 test('a search matches every page and returns to page 1', async () => {
   render(<Workspaces />);
   await screen.findByText('1 – 30 of 65');
