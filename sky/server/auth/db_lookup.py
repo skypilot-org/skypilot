@@ -260,7 +260,8 @@ async def ensure_role_for_authenticated_user(
         except exceptions.ConcurrentWorkerExhaustedError as e:
             logger.error(f'Concurrent worker exhausted seeding a role for '
                          f'{user_id}: {e}')
-            permission.permission_service.queue_role_repair(user_id)
+            permission.permission_service.queue_role_repair(
+                user_id, bootstrap_admin=True)
             return worker_exhausted_response(request=request)
         except asyncio.TimeoutError:
             # Separated from the clause below for the log, not the answer: the
@@ -271,7 +272,8 @@ async def ensure_role_for_authenticated_user(
             logger.error(f'Seeding a role for new user {user_id} did not '
                          f'finish within {AUTH_DB_TIMEOUT_SECONDS}s; queueing '
                          f'it off the request')
-            permission.permission_service.queue_role_repair(user_id)
+            permission.permission_service.queue_role_repair(
+                user_id, bootstrap_admin=True)
             return role_seed_unavailable_response(request=request)
         except Exception as e:  # pylint: disable=broad-except
             # Everything else, because an exception raised in a middleware
@@ -283,7 +285,8 @@ async def ensure_role_for_authenticated_user(
             logger.error(f'Seeding a role for new user {user_id} failed; '
                          f'queueing it off the request: '
                          f'{common_utils.format_exception(e)}')
-            permission.permission_service.queue_role_repair(user_id)
+            permission.permission_service.queue_role_repair(
+                user_id, bootstrap_admin=True)
             return role_seed_unavailable_response(request=request)
         return None
     if not permission.permission_service.probably_has_role(user_id):

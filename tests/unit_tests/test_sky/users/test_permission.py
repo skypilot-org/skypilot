@@ -2311,13 +2311,11 @@ class TestScheduledRoleRepair:
     def test_a_denial_queues_a_repair(self, policy_db):
         worker = policy_db()
         worker.enforcer.load_policy()
-        queued = []
-        with mock.patch.object(worker,
-                               '_schedule_role_repair',
-                               side_effect=queued.append):
+        with mock.patch.object(worker, '_schedule_role_repair') as schedule:
             assert worker.check_endpoint_permission('ghost', '/users/export',
                                                     'GET')
-        assert queued == ['ghost']
+        # Never a bootstrap: only a brand-new login asks for that.
+        schedule.assert_called_once_with('ghost', False, False)
 
     def test_the_repair_runs_off_the_request(self, policy_db):
         """Nothing blocking happens on the caller's thread."""
@@ -2539,7 +2537,9 @@ class TestScheduledRoleRepair:
             assert worker.check_endpoint_permission('ghost', '/users/export',
                                                     'GET')
             worker._repair_queue.join()
-        seed.assert_called_once_with('ghost', existing_user_only=True)
+        seed.assert_called_once_with('ghost',
+                                     bootstrap_admin=False,
+                                     existing_user_only=True)
 
     def test_a_failed_repair_is_swallowed(self, policy_db):
         """Nothing awaits it, and the next request tries again."""

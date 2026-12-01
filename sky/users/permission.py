@@ -465,6 +465,11 @@ class PermissionService:
         # starts a thread. See `_schedule_role_repair`.
         self._repair_queue: 'queue.Queue[str]' = queue.Queue()
         self._repair_in_flight: Set[str] = set()
+        # Queued principals whose repair also owes a first-login admin
+        # bootstrap, or a workspace grant a bounded seed skipped. Cleared with
+        # the in-flight entry.
+        self._repair_bootstrap: Set[str] = set()
+        self._repair_resync: Set[str] = set()
         self._repair_worker: Optional[threading.Thread] = None
         self._repair_lock = threading.Lock()
         # Background policy refresh: the poller (one per server) and the
@@ -1151,7 +1156,10 @@ class PermissionService:
                     1.0 / _PROBE_DUTY_CYCLE - 1.0)
         return roles()
 
-    def _schedule_role_repair(self, user_id: str) -> None:
+    def _schedule_role_repair(self,
+                              user_id: str,
+                              bootstrap_admin: bool = False,
+                              resync_grants: bool = False) -> None:
         """Queue a seed for a principal the policy holds no role for.
 
         Off the request because the caller runs inside the auth executor's 5s
@@ -1174,6 +1182,8 @@ class PermissionService:
             # Already queued before the cap: otherwise a principal that is
             # waiting its turn gets logged as one that was turned away.
             if user_id in self._repair_in_flight:
+                self._mark_repair_no_lock(user_id, bootstrap_admin,
+                                          resync_grants)
                 return
             if len(self._repair_in_flight) >= _REPAIR_MAX_IN_FLIGHT:
                 # Rate-limited like the denial log, and for the same reason:
@@ -1193,6 +1203,7 @@ class PermissionService:
             if not self.claim_role_seed_attempt(user_id):
                 return
             self._repair_in_flight.add(user_id)
+            self._mark_repair_no_lock(user_id, bootstrap_admin, resync_grants)
             try:
                 if self._repair_worker is None:
                     self._start_repair_worker()
@@ -1201,9 +1212,22 @@ class PermissionService:
                 # for the life of the process: the entry below is what dedups
                 # later attempts, and only the drain worker removes it -- and
                 # there is no worker.
-                self._repair_in_flight.discard(user_id)
+                self._clear_repair_no_lock(user_id)
                 raise
         self._repair_queue.put(user_id)
+
+    def _mark_repair_no_lock(self, user_id: str, bootstrap_admin: bool,
+                             resync_grants: bool) -> None:
+        """Record what a queued repair owes. The caller holds `_repair_lock`."""
+        if bootstrap_admin:
+            self._repair_bootstrap.add(user_id)
+        if resync_grants:
+            self._repair_resync.add(user_id)
+
+    def _clear_repair_no_lock(self, user_id: str) -> None:
+        self._repair_in_flight.discard(user_id)
+        self._repair_bootstrap.discard(user_id)
+        self._repair_resync.discard(user_id)
 
     def _start_repair_worker(self) -> None:
         """Attach a drain thread. The caller holds `_repair_lock`."""
@@ -1230,17 +1254,26 @@ class PermissionService:
                 # itself: a caller that stubs the repair body would otherwise
                 # leave the principal marked as queued forever.
                 with self._repair_lock:
-                    self._repair_in_flight.discard(user_id)
+                    self._clear_repair_no_lock(user_id)
                 self._repair_queue.task_done()
 
     def _run_role_repair(self, user_id: str) -> None:
         """Body of a queued repair. Never raises: nothing awaits it."""
+        with self._repair_lock:
+            bootstrap_admin = user_id in self._repair_bootstrap
+            resync_grants = user_id in self._repair_resync
         try:
             if not self.role_seed_missing(user_id):
+                if resync_grants:
+                    self.resync_workspace_policies_for_new_user(user_id)
                 return
             logger.warning(f'User {user_id} has no role; seeding one now. '
                            f'Their original seed did not complete.')
-            seed_new_user_role(user_id, existing_user_only=True)
+            # A timed-out first login keeps its bootstrap: without it, the
+            # next new login would become the first admin instead.
+            seed_new_user_role(user_id,
+                               bootstrap_admin=bootstrap_admin,
+                               existing_user_only=True)
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f'Queued role repair for {user_id} failed; a later '
                            f'request retries: '
@@ -1327,7 +1360,10 @@ class PermissionService:
                                 _NO_ROLE_PROBE_TTL_SECONDS,
                                 _NO_ROLE_PROBE_CACHE_MAX)
 
-    def queue_role_repair(self, user_id: str) -> None:
+    def queue_role_repair(self,
+                          user_id: str,
+                          bootstrap_admin: bool = False,
+                          resync_grants: bool = False) -> None:
         """Hand a role-less principal to the off-request repair queue.
 
         Cheap and non-blocking -- an in-memory claim and a queue put -- so an
@@ -1342,9 +1378,15 @@ class PermissionService:
         the drain thread can (`RuntimeError` when the process is out of
         threads), and a repair nobody is waiting for must not turn a login into
         a 500. The next caller retries.
+
+        `bootstrap_admin` is for a brand-new login whose own seed (which
+        bootstraps) did not complete; see `add_user_if_not_exists`.
+        `resync_grants` asks the repair to grant private-workspace access even
+        if the principal has a role, for a bounded seed that ran out of time
+        after the role write.
         """
         try:
-            self._schedule_role_repair(user_id)
+            self._schedule_role_repair(user_id, bootstrap_admin, resync_grants)
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f'Could not queue a role repair for {user_id}; a '
                            f'later request retries: '
@@ -2077,7 +2119,10 @@ def _read_published_policy_version() -> Optional[str]:
 
 
 def _deadline(timeout: Optional[float]) -> Optional[float]:
-    return None if timeout is None else time.monotonic() + timeout
+    """Capped at the default lock wait, so a long budget cannot extend it."""
+    if timeout is None:
+        return None
+    return time.monotonic() + min(timeout, POLICY_UPDATE_LOCK_TIMEOUT_SECONDS)
 
 
 def _time_left(deadline: Optional[float]) -> Optional[float]:
@@ -2094,9 +2139,10 @@ def _policy_lock(
         timeout: Optional[float] = None) -> Generator[None, None, None]:
     """Context manager for policy update lock.
 
-    Waits `timeout` seconds (default `POLICY_UPDATE_LOCK_TIMEOUT_SECONDS`).
+    Waits `timeout` seconds, at most (and by default)
+    `POLICY_UPDATE_LOCK_TIMEOUT_SECONDS`.
     """
-    if timeout is None:
+    if timeout is None or timeout > POLICY_UPDATE_LOCK_TIMEOUT_SECONDS:
         timeout = POLICY_UPDATE_LOCK_TIMEOUT_SECONDS
     try:
         with locks.get_lock(
@@ -2174,9 +2220,11 @@ def seed_new_user_role(user_id: str,
     `rbac.default_role` is unset) makes the user admin when no human admin
     exists yet; see `add_user_if_not_exists`.
 
-    `lock_timeout` bounds every lock wait in here together. Only the role write
-    fails on it, with `exceptions.PolicyLockTimeoutError`; the config reload
-    and the workspace grant degrade as they do on their own timeouts.
+    `lock_timeout` bounds every lock wait in here together, at most
+    `POLICY_UPDATE_LOCK_TIMEOUT_SECONDS`. Only the role write fails on it, with
+    `exceptions.PolicyLockTimeoutError`; the config reload degrades as it does
+    on its own timeout, and a workspace grant that does not finish in time is
+    queued to finish off the request.
 
     `existing_user_only` skips the seed if the users row is gone once the
     policy lock is held. For the off-request repair, whose user may be deleted
@@ -2210,10 +2258,17 @@ def seed_new_user_role(user_id: str,
             user_id, lock_timeout=_time_left(deadline))
     except Exception as e:  # pylint: disable=broad-except
         # Don't fail the user's first request over a transient grant
-        # failure (lock timeout, DB error): the grant is retried on the
-        # zero-accessible-workspaces path in
-        # `workspaces.core.resolve_workspace_for_user`, which re-syncs
-        # once more before denying access.
-        logger.error('Failed to grant private-workspace access for new '
-                     f'user {user_id}; will retry on their next workspace '
-                     f'resolution: {common_utils.format_exception(e)}')
+        # failure (lock timeout, DB error).
+        if deadline is not None:
+            # The grant had only what the role write left of the budget. The
+            # zero-accessible-workspaces retry in
+            # `workspaces.core.resolve_workspace_for_user` misses anyone who
+            # can reach another workspace, so finish it with default waits.
+            logger.warning('Granting private-workspace access for new user '
+                           f'{user_id} did not finish in time; queueing it: '
+                           f'{common_utils.format_exception(e)}')
+            permission_service.queue_role_repair(user_id, resync_grants=True)
+        else:
+            logger.error('Failed to grant private-workspace access for new '
+                         f'user {user_id}; will retry on their next workspace '
+                         f'resolution: {common_utils.format_exception(e)}')
