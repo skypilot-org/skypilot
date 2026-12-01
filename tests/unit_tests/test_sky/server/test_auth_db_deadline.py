@@ -396,8 +396,12 @@ class TestAuthProxyRoleRepair:
                 mock.patch('sky.users.permission.permission_service'
                           ) as perm_service:
             await middleware.dispatch(mock_request, call_next_sentinel)
-        # A login seed is the one that may make the first admin.
-        seed.assert_called_once_with('u-1', bootstrap_admin=True)
+        # A login seed is the one that may make the first admin. Its lock wait
+        # is bounded like the request, so a timed-out login frees its thread.
+        seed.assert_called_once_with(
+            'u-1',
+            bootstrap_admin=True,
+            lock_timeout=db_lookup.AUTH_DB_TIMEOUT_SECONDS)
         perm_service.queue_role_repair.assert_not_called()
 
     @pytest.mark.asyncio

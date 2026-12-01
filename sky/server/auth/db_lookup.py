@@ -222,7 +222,11 @@ def _mark(request: Optional[fastapi.Request], reason: str) -> None:
 def _seed_login_role(user_id: str) -> None:
     # A login is the only seed that may make the first admin; a bulk
     # provisioner (SCIM) must not hand admin to whoever comes first.
-    permission.seed_new_user_role(user_id, bootstrap_admin=True)
+    # Bounded like the caller's deadline, so a timed-out login does not leave
+    # its thread parked on the policy lock.
+    permission.seed_new_user_role(user_id,
+                                  bootstrap_admin=True,
+                                  lock_timeout=AUTH_DB_TIMEOUT_SECONDS)
 
 
 async def ensure_role_for_authenticated_user(
@@ -274,8 +278,8 @@ async def ensure_role_for_authenticated_user(
             # surfaces as a bare 500, which clients do not retry (see this
             # module's docstring). Note a contended policy lock arrives here
             # rather than above: `_policy_lock` converts its own timeout into a
-            # RuntimeError. That is the common case for this branch, and what
-            # the response's wording is written for.
+            # `PolicyLockTimeoutError`. That is the common case for this
+            # branch, and what the response's wording is written for.
             logger.error(f'Seeding a role for new user {user_id} failed; '
                          f'queueing it off the request: '
                          f'{common_utils.format_exception(e)}')

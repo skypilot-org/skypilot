@@ -1077,6 +1077,16 @@ def test_seed_gives_up_on_a_held_lock_within_its_deadline(
     assert _rows(engine, 'g') == set()
 
 
+def test_update_role_gives_up_on_a_held_lock_within_its_timeout(
+        service, engine, monkeypatch, tmp_path):
+    with _policy_lock_held_elsewhere(monkeypatch, tmp_path):
+        start = time.monotonic()
+        with pytest.raises(exceptions.PolicyLockTimeoutError):
+            service.update_role('alice', 'admin', lock_timeout=0.5)
+        assert time.monotonic() - start < 3
+    assert _rows(engine, 'g') == set()
+
+
 @pytest.mark.parametrize('row_deleted', [True, False])
 def test_repair_skips_a_user_deleted_while_it_waited_for_the_lock(
         service, engine, monkeypatch, tmp_path, row_deleted):

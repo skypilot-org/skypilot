@@ -871,25 +871,30 @@ class PermissionService:
     def update_role(self,
                     user_id: str,
                     new_role: str,
-                    existing_user_only: bool = False) -> bool:
+                    existing_user_only: bool = False,
+                    lock_timeout: Optional[float] = None) -> bool:
         """Replace every role held by a user with `new_role`. Returns False if
         skipped for `existing_user_only` (see `update_roles`)."""
         return not self.update_roles({user_id: new_role},
-                                     existing_users_only=existing_user_only)
+                                     existing_users_only=existing_user_only,
+                                     lock_timeout=lock_timeout)
 
     def update_roles(self,
                      roles: Dict[str, str],
-                     existing_users_only: bool = False) -> List[str]:
+                     existing_users_only: bool = False,
+                     lock_timeout: Optional[float] = None) -> List[str]:
         """Give each user exactly the role mapped to it, in one write.
 
         With `existing_users_only`, users without a record are skipped and
         returned. The check runs under the policy lock that
         `delete_user_and_record` also holds, so a user deleted after the
         caller's own check is not given a role a recreated user would inherit.
+
+        `lock_timeout` bounds the policy lock wait (see `_policy_lock`).
         """
         if not roles:
             return []
-        with _policy_lock():
+        with _policy_lock(lock_timeout):
             with self._policy_transaction() as rows:
                 ids = sorted(roles)
                 missing: List[str] = []
