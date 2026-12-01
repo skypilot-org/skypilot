@@ -556,7 +556,7 @@ export function Workspaces() {
         let enabledCloudsMap = {};
         try {
           enabledCloudsMap = await dashboardCache.get(getEnabledCloudsBatch, [
-            configuredWorkspaceNames,
+            false,
           ]);
         } catch (error) {
           console.error('Error fetching enabled clouds batch:', error);

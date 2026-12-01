@@ -1847,10 +1847,16 @@ async def enabled_clouds(request: fastapi.Request,
 
 @app.get('/enabled_clouds/batch')
 async def enabled_clouds_batch(request: fastapi.Request,
-                               workspaces: str = '',
+                               workspaces: Optional[str] = None,
                                expand: bool = False) -> None:
-    """Gets enabled clouds for multiple workspaces in a single request."""
-    workspace_list = [w.strip() for w in workspaces.split(',') if w.strip()]
+    """Gets enabled clouds for multiple workspaces in a single request.
+
+    Omitting `workspaces` means every workspace visible to the caller, so the
+    URL does not grow with the number of workspaces.
+    """
+    workspace_list = None if workspaces is None else [
+        w.strip() for w in workspaces.split(',') if w.strip()
+    ]
     # API-layer authorization: filter out workspaces the caller cannot access
     # before the request reaches the core function (defense-in-depth).
     auth_user = request.state.auth_user

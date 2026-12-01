@@ -269,7 +269,8 @@ class EnabledCloudsBody(RequestBody):
 
 class EnabledCloudsBatchBody(RequestBody):
     """The request body for the batch enabled clouds endpoint."""
-    workspaces: List[str]
+    # None: every workspace visible to the caller.
+    workspaces: Optional[List[str]] = None
     expand: bool = False
 
 

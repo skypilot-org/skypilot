@@ -166,9 +166,18 @@ def _drop_param(url: str, key: str) -> str:
 
 def _only_default_workspace(url: str) -> str:
     parts = urllib.parse.urlparse(url)
-    q = [(k, 'default' if k == 'workspaces' else v)
-         for k, v in urllib.parse.parse_qsl(parts.query)]
+    q = [(k, v)
+         for k, v in urllib.parse.parse_qsl(parts.query)
+         if k != 'workspaces'] + [('workspaces', 'default')]
     return parts._replace(query=urllib.parse.urlencode(q)).geturl()
+
+
+def _assert_batch_names_no_workspace(query: Dict[str, List[str]]) -> None:
+    # The server picks every workspace the caller can see; a list in the URL
+    # grows with the number of workspaces and breaks past proxy limits.
+    assert 'workspaces' not in query, (
+        'the enabled-clouds batch must not list workspaces in the URL, '
+        f'got {query}')
 
 
 def _rewrite_async_result(path: str, match, rewrite):
@@ -290,10 +299,7 @@ def test_infra_without_enabled_infra_shows_setup_hint(make_user, open_as,
     page = open_as(viewer, '/dashboard/infra')
     _wait_loaded(page)
 
-    query = _expanded_batch(page)
-    assert 'default' in query.get('workspaces', [''])[0].split(','), (
-        'the enabled-clouds batch must ask for the default workspace, '
-        f'got {query}')
+    _assert_batch_names_no_workspace(_expanded_batch(page))
     _wait_requests(page,
                    'POST',
                    '/slurm_cluster_names',
@@ -357,10 +363,7 @@ def test_kubernetes_context_listed_until_refresh_rechecks_it(
     page = open_as(viewer, '/dashboard/infra')
     _wait_loaded(page)
 
-    query = _expanded_batch(page)
-    assert 'default' in query.get('workspaces', [''])[0].split(','), (
-        f'the enabled-clouds batch must ask for the default workspace, '
-        f'got {query}')
+    _assert_batch_names_no_workspace(_expanded_batch(page))
     bodies = [
         json.loads(r.post_data or '{}')
         for r in _wait_requests(page,
@@ -463,7 +466,7 @@ def test_context_detail_page(make_user, open_as, infra_context, twist):
 @with_twists(
     Twist('req-infra-batch-only-default-workspace',
           'req',
-          expect=r'the enabled-clouds batch must ask for every workspace',
+          expect=r'the enabled-clouds batch must not list workspaces',
           apply=_rewrite_get(BATCH, _only_default_workspace)),
     Twist('res-infra-context-in-every-workspace',
           'res',
@@ -481,11 +484,7 @@ def test_workspace_selector_filters_contexts(make_user, open_as, infra_context,
     page = open_as(viewer, '/dashboard/infra')
     _wait_loaded(page)
 
-    query = _expanded_batch(page)
-    asked = query.get('workspaces', [''])[0].split(',')
-    assert 'default' in asked and ws_id in asked, (
-        'the enabled-clouds batch must ask for every workspace '
-        f'(default and {ws_id}), got {asked}')
+    _assert_batch_names_no_workspace(_expanded_batch(page))
     expect(_context_row(page, context),
            'All Workspaces must list the default workspace\'s context'
           ).to_be_visible()
