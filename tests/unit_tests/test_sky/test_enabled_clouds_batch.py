@@ -17,6 +17,7 @@ from sky.skylet import constants
 from sky.usage import usage_lib
 from sky.users import permission
 from sky.utils import common_utils
+from sky.utils import context
 from sky.utils import locks
 from sky.utils.db import db_utils
 from sky.workspaces import core as workspaces_core
@@ -115,6 +116,25 @@ def test_same_result_as_one_by_one(server, monkeypatch, user_id, readable,
     batch = core.enabled_clouds_batch(_ALL, expand=expand)
     assert set(batch) == readable
     assert batch == _one_by_one(_ALL, expand)
+
+
+def test_expand_threads_see_the_request_config(server, monkeypatch):
+    """expand=True runs in pool threads; they must see the request's config."""
+    _as(monkeypatch, 'admin')
+    monkeypatch.setattr(
+        core, '_enabled_infras',
+        lambda ws, cached, expand: skypilot_config.get_nested(
+            ('kubernetes', 'provision_timeout'), None))
+
+    def request():
+        context.initialize()
+        with skypilot_config.override_skypilot_config(
+            {'kubernetes': {
+                'provision_timeout': 7
+            }}):
+            return core.enabled_clouds_batch(['ws-a'], expand=True)
+
+    assert contextvars.Context().run(request) == {'ws-a': 7}
 
 
 def test_cached_clouds_batch_matches_single_reads(server, monkeypatch):
