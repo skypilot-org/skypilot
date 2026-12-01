@@ -168,6 +168,25 @@ else
     echo "nginx ingress admission webhook not found, skipping deletion"
 fi
 
+# Enable snippet annotations on the ingress controller itself.
+# Since ingress-nginx 1.9 the controller drops snippet directives
+# (configuration-snippet, auth-snippet) when rendering nginx.conf unless
+# allow-snippet-annotations is true in its ConfigMap (the default is false,
+# and the kind deploy.yaml leaves the ConfigMap empty). Deleting the
+# admission webhook above only bypasses the admission-time rejection — the
+# controller still strips the snippets at runtime. The chart's
+# configuration-snippet carries the trusted-proxy secret
+# (proxy_set_header X-SkyPilot-Proxy-Auth) that the API server requires
+# when auth is enforced at the ingress, so without this every authenticated
+# request is rejected with 401.
+echo "Enabling snippet annotations on the ingress-nginx controller..."
+kubectl patch configmap ingress-nginx-controller -n ingress-nginx -p '{"data":{"allow-snippet-annotations":"true"}}'
+if kubectl get deployment ingress-nginx-controller -n ingress-nginx >/dev/null 2>&1; then
+    kubectl -n ingress-nginx rollout restart deployment ingress-nginx-controller
+    kubectl -n ingress-nginx rollout status deployment ingress-nginx-controller --timeout=180s
+fi
+echo "✅ snippet annotations enabled on the ingress-nginx controller"
+
 # Patch the nginx ingress controller service to use NodePort $NODEPORT
 echo "Configuring nginx ingress controller to use NodePort $NODEPORT..."
 kubectl patch svc ingress-nginx-controller -n ingress-nginx -p '{
