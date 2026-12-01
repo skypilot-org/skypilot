@@ -478,6 +478,15 @@ def auth_api(context: Optional[str] = None):
 @annotations.lru_cache(scope='request',
                        keep_if=_kubeconfig_unchanged_since_last_refresh)
 @_retryable_kubernetes_client
+def authentication_api(context: Optional[str] = None):
+    return kubernetes.client.AuthenticationV1Api(
+        api_client=_get_api_client(context))
+
+
+@_api_logging_decorator('urllib3', logging.ERROR)
+@annotations.lru_cache(scope='request',
+                       keep_if=_kubeconfig_unchanged_since_last_refresh)
+@_retryable_kubernetes_client
 def networking_api(context: Optional[str] = None):
     return kubernetes.client.NetworkingV1Api(
         api_client=_get_api_client(context))

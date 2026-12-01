@@ -1178,11 +1178,12 @@ def launch_cluster_for_cloud_cmd(cloud: str,
         # running the test on the remote server if --remote-server is specified.
         return 'true'
     else:
-        # The helper's kubectl needs its pod's token, which NONE removes.
-        identity = (' --config kubernetes.remote_identity=SERVICE_ACCOUNT'
-                    if is_remote_identity_none_test() else '')
+        # The helper's kubectl needs more than the workload service account
+        # grants, so it uses the server's uploaded kubeconfig (also under
+        # NONE, which would remove the pod's token).
         return (f'sky launch -y -c {cluster_name} --infra {cloud} '
-                f'{LOW_RESOURCE_ARG} --async{identity}')
+                f'{LOW_RESOURCE_ARG} --async '
+                '--config kubernetes.remote_identity=LOCAL_CREDENTIALS')
 
 
 def k8s_landed_context_file(name: str) -> str:
@@ -1195,13 +1196,10 @@ def resolve_k8s_context_cmd(name: str) -> str:
     to the same context. For Kubernetes a cluster's ``region`` is its context.
 
     On a multi-context API server the cluster may land on any context. The
-    cloud-cmd helper is a regular (non-controller) cluster, so by default it
-    uses the Kubernetes SERVICE_ACCOUNT remote_identity: its ``kubectl`` runs
-    with the helper pod's own in-cluster credentials, which only reach the
-    helper's own cluster (the API server's multi-context kubeconfig is uploaded
-    only to controller clusters). Pinning the helper to the target's context
-    puts both on the same cluster, so the helper's ``kubectl`` can see the
-    target's resources.
+    cloud-cmd helper's ``kubectl`` runs against the context the helper itself
+    landed on (see :func:`run_cloud_cmd_on_cluster`). Pinning the helper to the
+    target's context puts both on the same cluster, so the helper's
+    ``kubectl`` can see the target's resources.
     """
     # Write the context from within Python rather than redirecting stdout:
     # importing sky may emit logs to stdout (e.g. LOG_TO_STDOUT=1), which would
@@ -1256,6 +1254,19 @@ def cloud_cmd_landed_k8s_infra(test_cluster_name: str) -> str:
     )
 
 
+# The helper's kubectl reads the API server's uploaded kubeconfig (see
+# launch_cluster_for_cloud_cmd); point it at the context the helper itself
+# landed on, which is where in-cluster credentials used to reach.
+_USE_OWN_K8S_CONTEXT = (
+    '__sky_helper_ctx=$(python -c "import json, os; '
+    'i = json.loads(os.environ[\'SKYPILOT_CLUSTER_INFO\']); '
+    'print(i[\'region\'] if i[\'cloud\'] in (\'Kubernetes\', \'SSH\') '
+    'else \'\')") && '
+    '{ [ -z "$__sky_helper_ctx" ] || [ ! -f ~/.kube/config ] || '
+    '! command -v kubectl >/dev/null || '
+    'kubectl config use-context "$__sky_helper_ctx" >/dev/null; }')
+
+
 def run_cloud_cmd_on_cluster(test_cluster_name: str,
                              cmd: str,
                              envs: Set[str] = None,
@@ -1277,6 +1288,10 @@ def run_cloud_cmd_on_cluster(test_cluster_name: str,
     ) and not is_remote_server_test():
         return cmd
     else:
+        # Group `cmd` so that a failure here cannot fall through to any `||`
+        # branches in `cmd`.
+        cmd = (f'{_USE_OWN_K8S_CONTEXT} && '
+               f'{{ {cmd.rstrip().rstrip(";")}; }}')
         if setup_cmd is not None:
             # Group `cmd` so that a setup failure fails the whole command
             # instead of falling through to any `||` branches in `cmd`.

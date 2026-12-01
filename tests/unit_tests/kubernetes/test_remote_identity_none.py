@@ -246,6 +246,37 @@ class TestPodConfigCannotHandBackAToken:
         _identity(task_config=_k8s(pod_config={'spec': spec}))
 
 
+class TestManagedAccountName:
+    """Naming one of SkyPilot's own accounts behaves as SERVICE_ACCOUNT.
+
+    Otherwise a controller would run as the workload account, bound only to
+    the narrow workload Role.
+    """
+
+    @pytest.mark.parametrize('named', [
+        kubernetes_utils.DEFAULT_SERVICE_ACCOUNT_NAME,
+        kubernetes_utils.CONTROLLER_SERVICE_ACCOUNT_NAME
+    ])
+    @pytest.mark.parametrize('display_name,account,is_controller', [
+        ('sky-jobs-controller-abcd1234',
+         kubernetes_utils.CONTROLLER_SERVICE_ACCOUNT_NAME, True),
+        ('test-cluster', kubernetes_utils.DEFAULT_SERVICE_ACCOUNT_NAME, False),
+    ])
+    def test_resolves_by_cluster_kind(self, server_config, named, display_name,
+                                      account, is_controller):
+        server_config(_k8s(remote_identity=named))
+        v = _deploy_vars(display_name=display_name)
+        assert v['k8s_service_account_name'] == account
+        assert v['k8s_is_controller'] is is_controller
+        assert v['k8s_automount_sa_token'] == 'true'
+
+    def test_an_operator_account_is_left_alone(self, server_config):
+        server_config(_k8s(remote_identity='my-own-sa'))
+        v = _deploy_vars(display_name='sky-jobs-controller-abcd1234')
+        assert v['k8s_service_account_name'] == 'my-own-sa'
+        assert v['k8s_is_controller'] is False
+
+
 class TestExemptions:
 
     def test_a_controller_ignores_none(self, server_config):
@@ -529,7 +560,7 @@ class TestBootstrap:
                  '_configure_autoscaler_cluster_role',
                  '_configure_autoscaler_cluster_role_binding',
                  '_configure_skypilot_system_namespace',
-                 '_configure_fuse_mounting')
+                 '_configure_fuse_mounting', 'remove_legacy_workload_bindings')
         patches = {n: mock.patch.object(kubernetes_config, n) for n in names}
         mocks = {n: p.start() for n, p in patches.items()}
         try:
@@ -545,7 +576,8 @@ class TestBootstrap:
         for name in ('_configure_autoscaler_role',
                      '_configure_autoscaler_role_binding',
                      '_configure_autoscaler_cluster_role',
-                     '_configure_autoscaler_cluster_role_binding'):
+                     '_configure_autoscaler_cluster_role_binding',
+                     'remove_legacy_workload_bindings'):
             mocks[name].assert_not_called()
 
     def test_the_same_account_name_without_none_gets_its_roles(self):

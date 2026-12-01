@@ -3,12 +3,15 @@ import copy
 import logging
 import math
 import os
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import (Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple,
+                    Union)
 
 from sky.adaptors import kubernetes
 from sky.provision import common
+from sky.provision import constants as provision_constants
 from sky.provision.kubernetes import reads
 from sky.provision.kubernetes import utils as kubernetes_utils
+from sky.utils import common as common_lib
 from sky.utils import yaml_utils
 
 logger = logging.getLogger(__name__)
@@ -63,6 +66,7 @@ def bootstrap_instances(
             context,
             config.provider_config,
             resource_field='autoscaler_role_binding')
+        remove_legacy_workload_bindings(namespace, context)
         _configure_autoscaler_cluster_role(namespace, context,
                                            config.provider_config)
         _configure_autoscaler_cluster_role_binding(namespace, context,
@@ -571,6 +575,316 @@ def _configure_autoscaler_cluster_role_binding(
         (new_binding.role_ref != existing.role_ref or new_binding.subjects !=
          existing.subjects),
     )
+
+
+# Bindings older releases gave skypilot-service-account. Only the bindings are
+# removed: the roles are inert without them, and operator-created accounts
+# still bind skypilot-system-service-account-role.
+_LEGACY_ROLE_BINDING = (
+    f'{kubernetes_utils.DEFAULT_SERVICE_ACCOUNT_NAME}-role-binding')
+_LEGACY_ROLE = 'skypilot-service-account-role'
+_LEGACY_SYSTEM_NAMESPACE = 'skypilot-system'
+_LEGACY_SYSTEM_ROLE_BINDING_PREFIX = (
+    'skypilot-system-service-account-role-binding-')
+_LEGACY_SYSTEM_ROLE = 'skypilot-system-service-account-role'
+_LEGACY_CLUSTER_ROLE_BINDING = 'skypilot-service-account-cluster-role-binding'
+_LEGACY_CLUSTER_ROLE = 'skypilot-service-account-cluster-role'
+_LEGACY_INGRESS_NAMESPACE = 'ingress-nginx'
+_LEGACY_INGRESS_ROLE_BINDING = 'skypilot-service-account-ingress-role-binding'
+_LEGACY_INGRESS_ROLE = 'skypilot-service-account-ingress-role'
+
+
+def find_legacy_controllers(namespace: str,
+                            context: Optional[str]) -> List[str]:
+    """Controller pods and Deployments running as the workload account.
+
+    Controllers started before they had an account of their own run as
+    skypilot-service-account and get their permissions from the legacy
+    bindings, which must stay until such a controller is recreated. Reads
+    FRESH: a cached list can miss a just-created controller pod.
+
+    Returns:
+        '<kind>/<name>' for each one found.
+
+    Raises:
+        ApiException: if the pods or Deployments cannot be listed.
+    """
+    account = kubernetes_utils.DEFAULT_SERVICE_ACCOUNT_NAME
+    label = provision_constants.TAG_SKYPILOT_CLUSTER_NAME
+    pods = reads.core_api(context, consistency=reads.FRESH).list_namespaced_pod(
+        namespace,
+        label_selector=label,
+        field_selector=f'spec.serviceAccountName={account}').items
+    deployments = reads.apps_api(
+        context, consistency=reads.FRESH).list_namespaced_deployment(
+            namespace, label_selector=label).items
+    found = []
+    for kind, obj, spec in (
+        [('pod', p, p.spec) for p in pods] +
+        [('deployment', d, d.spec.template.spec) for d in deployments]):
+        # The label is name_on_cloud. On Kubernetes its 42-character limit
+        # leaves a controller's display name, and so its prefix, untruncated.
+        cluster = (obj.metadata.labels or {}).get(label, '')
+        if (spec.service_account_name == account and
+                common_lib.is_controller_name(cluster)):
+            found.append(f'{kind}/{obj.metadata.name}')
+    return found
+
+
+class _LegacyBinding(NamedTuple):
+    """A binding an older release gave the workload account."""
+    namespace: Optional[str]  # None for a ClusterRoleBinding.
+    name: str
+    role_kind: str
+    role_name: str
+    # Many provisioners cannot read these; the docs carry the commands.
+    quiet_forbidden_read: bool = False
+
+    def describe(self, context: Optional[str]) -> Tuple[str, str]:
+        """The binding for a log line, and the command that deletes it."""
+        if self.namespace is None:
+            desc = f'ClusterRoleBinding {self.name}'
+            cmd = f'kubectl delete clusterrolebinding {self.name}'
+        else:
+            desc = f'RoleBinding {self.namespace}/{self.name}'
+            cmd = (f'kubectl delete rolebinding {self.name} '
+                   f'-n {self.namespace}')
+        if context is not None:
+            cmd += f' --context {context}'
+        return desc, cmd
+
+
+# (context, binding) pairs already warned about: the condition usually
+# persists, and repeating it on every launch is noise.
+_warned_legacy_bindings: Set[Tuple[Optional[str], str]] = set()
+
+
+def _warn_once(context: Optional[str], desc: str, msg: str) -> None:
+    key = (context, desc)
+    if key in _warned_legacy_bindings:
+        logger.debug(msg)
+        return
+    _warned_legacy_bindings.add(key)
+    logger.warning(msg)
+
+
+def remove_legacy_workload_bindings(namespace: str,
+                                    context: Optional[str]) -> None:
+    """Deletes the bindings that gave the workload account broad access.
+
+    Best-effort and never raises: a binding is deleted only if it still has
+    the roleRef and the single subject SkyPilot gave it, and nothing is
+    deleted while a controller in the namespace still runs as the workload
+    account. Anything left behind is reported with the command to remove it.
+    Once none are left, this costs one read per binding.
+    """
+    legacy = [
+        _LegacyBinding(namespace, _LEGACY_ROLE_BINDING, 'Role', _LEGACY_ROLE),
+        _LegacyBinding(_LEGACY_SYSTEM_NAMESPACE,
+                       f'{_LEGACY_SYSTEM_ROLE_BINDING_PREFIX}{namespace}',
+                       'Role',
+                       _LEGACY_SYSTEM_ROLE,
+                       quiet_forbidden_read=True),
+        _LegacyBinding(None,
+                       _LEGACY_CLUSTER_ROLE_BINDING,
+                       'ClusterRole',
+                       _LEGACY_CLUSTER_ROLE,
+                       quiet_forbidden_read=True),
+        _LegacyBinding(_LEGACY_INGRESS_NAMESPACE,
+                       _LEGACY_INGRESS_ROLE_BINDING,
+                       'Role',
+                       _LEGACY_INGRESS_ROLE,
+                       quiet_forbidden_read=True),
+    ]
+    found = []
+    for spec in legacy:
+        binding = _read_legacy_binding(context, namespace, spec)
+        if binding is None:
+            continue
+        # Running workload pods autodown through the legacy binding until
+        # the new one exists, which a controller launch does not create.
+        if (spec.name == _LEGACY_ROLE_BINDING and
+                not _workload_binding_exists(namespace, context)):
+            continue
+        found.append((spec, binding))
+    if not found:
+        return
+
+    try:
+        controllers = find_legacy_controllers(namespace, context)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(f'Not removing the legacy bindings of service account '
+                       f'{namespace}/'
+                       f'{kubernetes_utils.DEFAULT_SERVICE_ACCOUNT_NAME}: '
+                       f'could not check for controllers still using them: '
+                       f'{e}')
+        return
+    if controllers:
+        logger.warning(
+            f'Not removing the legacy bindings of service account '
+            f'{namespace}/{kubernetes_utils.DEFAULT_SERVICE_ACCOUNT_NAME}: '
+            f'{", ".join(controllers)} still runs as it. Pods in this '
+            'namespace keep broad permissions until that controller is '
+            'recreated: tear it down (sky down <controller>) when idle.')
+        return
+
+    for spec, binding in found:
+        if spec.namespace is None and not _crb_is_not_the_provisioners(
+                context, namespace, spec):
+            continue
+        _delete_legacy_binding(context, spec, binding)
+
+
+def _workload_binding_exists(namespace: str, context: Optional[str]) -> bool:
+    try:
+        reads.auth_api(context,
+                       consistency=reads.FRESH).read_namespaced_role_binding(
+                           kubernetes_utils.WORKLOAD_ROLE_BINDING_NAME,
+                           namespace)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.debug(f'Keeping {namespace}/{_LEGACY_ROLE_BINDING}: '
+                     f'{kubernetes_utils.WORKLOAD_ROLE_BINDING_NAME} '
+                     f'not readable: {e}')
+        return False
+    return True
+
+
+def _crb_is_not_the_provisioners(context: Optional[str], namespace: str,
+                                 spec: _LegacyBinding) -> bool:
+    """Whether the legacy ClusterRoleBinding may go, warning if not.
+
+    generate_kubeconfig.sh creates one with the same name, roleRef and subject
+    for an operator who provisions as skypilot-service-account; that one must
+    stay. Unless SelfSubjectReview says otherwise, it is kept.
+    """
+    desc, cmd = spec.describe(context)
+    workload = (f'system:serviceaccount:{namespace}:'
+                f'{kubernetes_utils.DEFAULT_SERVICE_ACCOUNT_NAME}')
+    problem = None
+    try:
+        api = kubernetes.authentication_api(context)
+        if getattr(api, 'create_self_subject_review', None) is None:
+            problem = ('SelfSubjectReview API unavailable in the kubernetes '
+                       'Python client')
+        else:
+            review = api.create_self_subject_review(
+                body=kubernetes.kubernetes.client.V1SelfSubjectReview(),
+                _request_timeout=kubernetes.API_TIMEOUT)
+            user_info = getattr(getattr(review, 'status', None), 'user_info',
+                                None)
+            username = getattr(user_info, 'username', None)
+            if username is None:
+                problem = 'SelfSubjectReview returned no user'
+            elif username == workload:
+                _warn_once(
+                    context, desc,
+                    f'Not removing legacy {desc}: the provisioner itself '
+                    f'runs as {workload}. Pods share the provisioner\'s '
+                    'identity, so their permissions cannot be narrowed.')
+                return False
+    except kubernetes.api_exception() as e:
+        if e.status == 404:
+            problem = ('SelfSubjectReview API unavailable (Kubernetes older '
+                       'than 1.28)')
+        else:
+            problem = f'SelfSubjectReview failed ({e.status} {e.reason})'
+    except Exception as e:  # pylint: disable=broad-except
+        problem = f'SelfSubjectReview failed ({e})'
+    if problem is not None:
+        _warn_once(
+            context, desc, f'Not removing legacy {desc}: cannot check who the '
+            f'provisioner is: {problem}. If pods should not hold it and the '
+            f'provisioner is not {workload}, remove it with: {cmd}')
+        return False
+    return True
+
+
+def _read_legacy_binding(context: Optional[str], subject_namespace: str,
+                         spec: _LegacyBinding) -> Optional[Any]:
+    """The binding if it is still exactly as SkyPilot made it, else None."""
+    desc, cmd = spec.describe(context)
+    read_api = reads.auth_api(context, consistency=reads.FRESH)
+    try:
+        if spec.namespace is None:
+            binding = read_api.read_cluster_role_binding(spec.name)
+        else:
+            binding = read_api.read_namespaced_role_binding(
+                spec.name, spec.namespace)
+    except kubernetes.api_exception() as e:
+        if e.status == 404:
+            return None
+        if e.status == 403 and spec.quiet_forbidden_read:
+            logger.debug(f'Cannot read legacy {desc}: {e.reason}')
+            return None
+        _warn_once(
+            context, desc, f'Cannot read legacy {desc} to remove it '
+            f'({e.status} {e.reason}). If it exists, remove it with: {cmd}')
+        return None
+    except Exception as e:  # pylint: disable=broad-except
+        _warn_once(
+            context, desc, f'Cannot read legacy {desc} to remove it ({e}). '
+            f'If it exists, remove it with: {cmd}')
+        return None
+
+    role_ref = binding.role_ref
+    subjects = binding.subjects or []
+    ours = (len(subjects) == 1 and subjects[0].kind == 'ServiceAccount' and
+            subjects[0].name == kubernetes_utils.DEFAULT_SERVICE_ACCOUNT_NAME
+            and role_ref.kind == spec.role_kind and
+            role_ref.name == spec.role_name)
+    if ours and subjects[0].namespace != subject_namespace:
+        # A fixed-name binding last bootstrapped from another namespace; that
+        # namespace's next launch removes it.
+        logger.debug(f'Not removing legacy {desc}: it binds namespace '
+                     f'{subjects[0].namespace!r}.')
+        return None
+    if not ours:
+        _warn_once(
+            context, desc, f'Not removing legacy {desc}: its roleRef or '
+            'subjects were changed after SkyPilot created it. If pods should '
+            f'not hold it, remove it with: {cmd}')
+        return None
+    return binding
+
+
+def _delete_legacy_binding(context: Optional[str], spec: _LegacyBinding,
+                           binding: Any) -> None:
+    """Deletes a binding read earlier, only if it is unchanged since."""
+    desc, cmd = spec.describe(context)
+    k8s_client = kubernetes.kubernetes.client
+    body = k8s_client.V1DeleteOptions(preconditions=k8s_client.V1Preconditions(
+        uid=binding.metadata.uid,
+        resource_version=binding.metadata.resource_version))
+    try:
+        if spec.namespace is None:
+            kubernetes.auth_api(context).delete_cluster_role_binding(
+                spec.name, body=body, _request_timeout=kubernetes.API_TIMEOUT)
+        else:
+            kubernetes.auth_api(context).delete_namespaced_role_binding(
+                spec.name,
+                spec.namespace,
+                body=body,
+                _request_timeout=kubernetes.API_TIMEOUT)
+    except kubernetes.api_exception() as e:
+        if e.status == 404:
+            return
+        if e.status == 409:
+            _warn_once(
+                context, desc, f'Not removing legacy {desc}: it changed while '
+                f'being removed. If pods should not hold it, remove it with: '
+                f'{cmd}')
+            return
+        _warn_once(
+            context, desc, f'Could not remove legacy {desc}, which grants '
+            f'pods broad permissions ({e.status} {e.reason}). Remove it with: '
+            f'{cmd}')
+        return
+    except Exception as e:  # pylint: disable=broad-except
+        _warn_once(
+            context, desc, f'Could not remove legacy {desc}, which grants '
+            f'pods broad permissions ({e}). Remove it with: {cmd}')
+        return
+    logger.info(f'Removed legacy {desc}.')
 
 
 def _configure_skypilot_system_namespace(

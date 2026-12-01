@@ -209,18 +209,68 @@
         "labels": {
           "parent": "skypilot"
         },
-        "name": "skypilot-service-account-role"
+        "name": "skypilot-workload-role"
       },
       "rules": [
         {
           "apiGroups": [
-            "*"
+            ""
           ],
           "resources": [
-            "*"
+            "pods"
           ],
           "verbs": [
-            "*"
+            "get",
+            "list",
+            "delete"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "services"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "delete",
+            "deletecollection"
+          ]
+        },
+        {
+          "apiGroups": [
+            "apps"
+          ],
+          "resources": [
+            "deployments"
+          ],
+          "verbs": [
+            "get",
+            "list"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create"
+          ]
+        },
+        {
+          "apiGroups": [
+            "scheduling.run.ai"
+          ],
+          "resources": [
+            "podgroups"
+          ],
+          "verbs": [
+            "patch"
           ]
         }
       ]
@@ -232,12 +282,12 @@
         "labels": {
           "parent": "skypilot"
         },
-        "name": "skypilot-service-account-role-binding"
+        "name": "skypilot-service-account-workload-role-binding"
       },
       "roleRef": {
         "apiGroup": "rbac.authorization.k8s.io",
         "kind": "Role",
-        "name": "skypilot-service-account-role"
+        "name": "skypilot-workload-role"
       },
       "subjects": [
         {

@@ -229,9 +229,14 @@ When SkyPilot launches a pod on Kubernetes, it creates a service account
 **workload service account** is used by the skylet process running inside the
 pod for operations such as autodown (automatically tearing down idle clusters).
 
-By default, this service account is granted broad namespace permissions.
-If you want to restrict the workload service account to the minimum permissions
-needed for autodown, you can create a custom service account with the
+By default, SkyPilot binds this service account to the Role
+``skypilot-workload-role`` (RoleBinding
+``skypilot-service-account-workload-role-binding``), which grants only what
+autodown needs: the rules shown below. Code in a pod cannot use this account's
+token to read Secrets, create pods, exec into pods or change RBAC (see the
+limits below).
+
+To manage these permissions yourself, create a custom service account with the
 following role and configure SkyPilot to use it via
 :code:`remote_identity` in :ref:`~/.sky/config.yaml <config-yaml>`.
 
@@ -270,6 +275,11 @@ following role and configure SkyPilot to use it via
       - apiGroups: [""]
         resources: ["events"]
         verbs: ["create"]
+      # Required only with the KAI scheduler: lowers the gang size before
+      # a multi-node cluster tears itself down.
+      - apiGroups: ["scheduling.run.ai"]
+        resources: ["podgroups"]
+        verbs: ["patch"]
 
 To use a custom workload service account, create the service account and role
 above, then set the following in :ref:`~/.sky/config.yaml <config-yaml>`:
@@ -283,9 +293,73 @@ above, then set the following in :ref:`~/.sky/config.yaml <config-yaml>`:
 .. note::
 
     If your workload pods need to perform additional operations beyond autodown
-    (e.g., launching new SkyPilot clusters from within a pod, or running
-    ``sky`` commands inside the pod), the workload service account will need
-    broader permissions similar to the `Minimum Permissions Required for SkyPilot`_.
+    (e.g., running ``kubectl`` inside the pod, or launching new SkyPilot
+    clusters from within a pod against the same Kubernetes cluster), set
+    ``remote_identity`` to a service account you create with the permissions
+    they need. Earlier releases bound ``skypilot-service-account`` to every
+    resource in the namespace, so such pods worked without it.
+
+The narrower role does not change what a user who can launch clusters can
+request through ``kubernetes.pod_config``: those pods are created by the
+SkyPilot API server with its own permissions. The workload service account can
+also still delete any pod or service in its namespace.
+
+Removing the old bindings
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Earlier releases bound ``skypilot-service-account`` to broad roles through four
+bindings: ``skypilot-service-account-role-binding`` in the namespace,
+``skypilot-system-service-account-role-binding-<namespace>`` in
+``skypilot-system``, ``skypilot-service-account-ingress-role-binding`` in
+``ingress-nginx``, and the ClusterRoleBinding
+``skypilot-service-account-cluster-role-binding``. A launch into a namespace
+that uses ``skypilot-service-account`` or the controller account removes them.
+The roles themselves are left in place. A binding is kept when:
+
+- it was modified after SkyPilot created it (its role or subjects changed);
+- a jobs or serve controller in the namespace still runs as
+  ``skypilot-service-account`` (controllers started before v0.14.3). All four
+  stay until that controller is torn down and recreated;
+- it is ``skypilot-service-account-role-binding`` and the namespace has no
+  ``skypilot-service-account-workload-role-binding`` yet, i.e. until the first
+  cluster launch there (a controller launch does not create it);
+- it is the ClusterRoleBinding and SkyPilot cannot check that the API server
+  itself does not authenticate as ``skypilot-service-account``: on Kubernetes
+  older than 1.28, with a ``kubernetes`` Python client older than 28.1, or when
+  the API server does authenticate as it;
+- the API server lacks permission to delete it, in ``skypilot-system``,
+  ``ingress-nginx`` or at cluster scope.
+
+Launches with ``remote_identity: NONE`` or a service account of your own never
+remove bindings. A controller still running an older release re-creates
+``skypilot-service-account-role-binding`` on each launch it makes; the next
+launch from the upgraded API server removes it again.
+
+The ClusterRoleBinding has the same name, role and subject as the one
+``generate_kubeconfig.sh`` creates when run with
+``SKYPILOT_SA_NAME=skypilot-service-account``. If such a kubeconfig is used by
+someone other than this API server, the cleanup removes its cluster-scoped
+access (reading nodes and runtime classes); give that kubeconfig a service
+account of a different name.
+
+For a namespace that will not see another launch, remove the bindings by hand.
+Check first that no controller in it runs as ``skypilot-service-account``, and
+keep ``skypilot-service-account-role-binding`` while clusters launched before
+the upgrade still run there: they autodown through it.
+
+.. code-block:: bash
+
+    NAMESPACE=default
+    kubectl get pods,deployments -n $NAMESPACE -l skypilot-cluster-name \
+      -o custom-columns=NAME:.metadata.name,SA:.spec.serviceAccountName,DEPLOYMENT_SA:.spec.template.spec.serviceAccountName
+    kubectl delete rolebinding skypilot-service-account-role-binding -n $NAMESPACE
+    kubectl delete rolebinding skypilot-system-service-account-role-binding-$NAMESPACE -n skypilot-system
+    kubectl delete rolebinding skypilot-service-account-ingress-role-binding -n ingress-nginx
+    # Only if this binding's subject is skypilot-service-account in $NAMESPACE,
+    # and nothing you run authenticates as that account (e.g. a kubeconfig
+    # made by generate_kubeconfig.sh):
+    kubectl get clusterrolebinding skypilot-service-account-cluster-role-binding -o yaml
+    kubectl delete clusterrolebinding skypilot-service-account-cluster-role-binding
 
 .. _kubernetes-remote-identity-none:
 
@@ -361,6 +435,9 @@ run inside the API server and no pod holds these permissions at all.
 If you set ``remote_identity`` to a service account of your own, SkyPilot
 creates and reconciles nothing — you own that account's permissions for
 controllers and workloads alike.
+Setting ``remote_identity`` to ``skypilot-service-account`` or
+``skypilot-controller-service-account`` is the same as ``SERVICE_ACCOUNT``:
+each kind of cluster still gets its own account.
 
 .. _k8s-sa-example:
 

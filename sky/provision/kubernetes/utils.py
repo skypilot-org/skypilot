@@ -205,6 +205,40 @@ CONTROLLER_SERVICE_ACCOUNT_NAME = 'skypilot-controller-service-account'
 # Service accounts SkyPilot creates and reconciles itself.
 MANAGED_SERVICE_ACCOUNT_NAMES = (DEFAULT_SERVICE_ACCOUNT_NAME,
                                  CONTROLLER_SERVICE_ACCOUNT_NAME)
+# The workload account's namespaced Role: only what autodown calls. A name of
+# its own, so narrowing it never touches the controller's Role.
+WORKLOAD_ROLE_NAME = 'skypilot-workload-role'
+WORKLOAD_ROLE_BINDING_NAME = (
+    f'{DEFAULT_SERVICE_ACCOUNT_NAME}-workload-role-binding')
+# Must match autoscaler_role in kubernetes-ray.yml.j2; a unit test pins it.
+# Public for code outside the template that reconciles existing namespaces.
+WORKLOAD_ROLE_RULES: List[Dict[str, List[str]]] = [
+    {
+        'apiGroups': [''],
+        'resources': ['pods'],
+        'verbs': ['get', 'list', 'delete']
+    },
+    {
+        'apiGroups': [''],
+        'resources': ['services'],
+        'verbs': ['get', 'list', 'delete', 'deletecollection']
+    },
+    {
+        'apiGroups': ['apps'],
+        'resources': ['deployments'],
+        'verbs': ['get', 'list']
+    },
+    {
+        'apiGroups': [''],
+        'resources': ['events'],
+        'verbs': ['create']
+    },
+    {
+        'apiGroups': ['scheduling.run.ai'],
+        'resources': ['podgroups'],
+        'verbs': ['patch']
+    },
+]
 
 MEMORY_SIZE_UNITS = {
     'm': 0.001,
