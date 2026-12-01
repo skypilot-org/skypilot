@@ -2315,7 +2315,9 @@ class TestScheduledRoleRepair:
             assert worker.check_endpoint_permission('ghost', '/users/export',
                                                     'GET')
         # Never a bootstrap: only a brand-new login asks for that.
-        schedule.assert_called_once_with('ghost', False, False)
+        schedule.assert_called_once_with('ghost',
+                                         bootstrap_admin=False,
+                                         resync_grants=False)
 
     def test_the_repair_runs_off_the_request(self, policy_db):
         """Nothing blocking happens on the caller's thread."""
