@@ -52,6 +52,9 @@ available_node_types:
       ImageId: {{image_id}}
       DiskSize: {{disk_size}}
       use_spot: {{ use_spot }}
+      {%- if use_spot %}
+      spot_pricing: {{ spot_pricing | default({}) | tojson }}
+      {%- endif %}
       network_tier: {{network_tier}}
       disk_tier: {{disk_tier}}
       disk_encrypted: {{disk_encrypted}}

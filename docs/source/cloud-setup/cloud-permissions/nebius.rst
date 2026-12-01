@@ -115,11 +115,11 @@ To ensure your VM’s IP address remains static across stop-start operations, se
 Spot VMs
 --------
 
-Set ``resources.use_spot: true`` to explicitly accept the current Nebius spot
-price. SkyPilot launches price-taking VMs; no pricing policy is required.
-Prices can change while a VM runs, and SkyPilot does not set a maximum bid.
-Displayed costs are estimates; ``max_hourly_cost`` filters estimated costs
-and does not enforce a running price limit.
+Set ``resources.use_spot: true`` to launch a preemptible VM. By default the VM
+accepts the current Nebius spot price, which can change while the VM runs.
+To cap the price per GPU-hour, configure an existing Nebius policy using
+:ref:`config-yaml-nebius-spot-pricing`. Displayed costs are estimates;
+``max_hourly_cost`` filters estimated costs and does not enforce a running price limit.
 
 Use ``sky jobs launch task.yaml`` for managed recovery after preemption.
 

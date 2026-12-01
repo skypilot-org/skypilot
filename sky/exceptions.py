@@ -297,6 +297,14 @@ class ProvisionUnsupportedError(Exception):
     pass
 
 
+class ProvisionPolicyError(Exception):
+    """A provisioning policy rejected this launch.
+
+    Other requested offers may still succeed.
+    """
+    pass
+
+
 class SkyPilotExcludeArgsBaseException(Exception):
     """Base class for exceptions that don't need args while serialization.
 

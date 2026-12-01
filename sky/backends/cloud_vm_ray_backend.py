@@ -1355,7 +1355,8 @@ class RetryingVmProvisioner(object):
                         # Pausing to wait on an external condition: keep the
                         # resources for resume, do not tear down or fail over.
                         raise
-                    except exceptions.ProvisionUnsupportedError as e:
+                    except (exceptions.ProvisionUnsupportedError,
+                            exceptions.ProvisionPolicyError) as e:
                         # The request itself cannot be served here, so the
                         # remaining zones of this candidate cannot help. Tear
                         # down what was created and let the caller decide
@@ -1911,7 +1912,8 @@ class RetryingVmProvisioner(object):
                     self._blocked_resources,
                     resources_lib.Resources(cloud=to_provision.cloud))
                 failover_history.append(e)
-            except exceptions.ProvisionUnsupportedError as e:
+            except (exceptions.ProvisionUnsupportedError,
+                    exceptions.ProvisionPolicyError) as e:
                 # Recorded in the history like any other failover reason, but
                 # deliberately not as a ResourcesUnavailableError: a caller
                 # deciding whether to keep waiting for capacity reads the
