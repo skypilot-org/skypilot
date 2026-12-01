@@ -100,7 +100,7 @@ export function SidebarProvider({ children }) {
             const response = await fetch(`${fullEndpoint}/users/role`);
             if (response.ok) {
               const roleData = await response.json();
-              // Fall back to the least-privileged role if the payload has no
+              // Fall back to the regular 'user' role if the payload has no
               // role, so admin-gated views (e.g. the Config page) never hang
               // waiting on a null role.
               setUserRole(roleData.role || 'user');
@@ -108,7 +108,7 @@ export function SidebarProvider({ children }) {
               setUserRole('user');
             }
           } catch (error) {
-            // On any failure, resolve to the least-privileged role rather
+            // On any failure, resolve to the regular 'user' role rather
             // than leaving it null (which would hang admin-gated views).
             console.log('Could not fetch user role:', error);
             setUserRole('user');
@@ -120,7 +120,7 @@ export function SidebarProvider({ children }) {
       .catch((error) => {
         console.error('Error fetching user data:', error);
         // User-data fetch failed entirely; resolve the role to the
-        // least-privileged value so admin-gated views don't hang on null.
+        // regular 'user' role so admin-gated views don't hang on null.
         setUserRole('user');
       });
   }, [fullEndpoint]);
