@@ -28,6 +28,9 @@ import {
 } from '@/components/elements/icons';
 import { Settings, User, Clock, FileCode, Activity } from 'lucide-react';
 
+// Badge text for non-admin roles in the user menu.
+const ROLE_LABELS = { user: 'User', viewer: 'Viewer' };
+
 // Map icon names to icon components for plugin nav links
 const ICON_MAP = {
   key: KeyIcon,
@@ -97,7 +100,7 @@ export function SidebarProvider({ children }) {
             const response = await fetch(`${fullEndpoint}/users/role`);
             if (response.ok) {
               const roleData = await response.json();
-              // Fall back to the least-privileged role if the payload has no
+              // Fall back to the regular 'user' role if the payload has no
               // role, so admin-gated views (e.g. the Config page) never hang
               // waiting on a null role.
               setUserRole(roleData.role || 'user');
@@ -105,7 +108,7 @@ export function SidebarProvider({ children }) {
               setUserRole('user');
             }
           } catch (error) {
-            // On any failure, resolve to the least-privileged role rather
+            // On any failure, resolve to the regular 'user' role rather
             // than leaving it null (which would hang admin-gated views).
             console.log('Could not fetch user role:', error);
             setUserRole('user');
@@ -117,7 +120,7 @@ export function SidebarProvider({ children }) {
       .catch((error) => {
         console.error('Error fetching user data:', error);
         // User-data fetch failed entirely; resolve the role to the
-        // least-privileged value so admin-gated views don't hang on null.
+        // regular 'user' role so admin-gated views don't hang on null.
         setUserRole('user');
       });
   }, [fullEndpoint]);
@@ -766,7 +769,7 @@ export function TopBar() {
                               ) : (
                                 <span className="inline-flex items-center text-content-secondary">
                                   <User className="w-3 h-3 mr-1" />
-                                  User
+                                  {ROLE_LABELS[userRole] || userRole}
                                 </span>
                               )}
                             </div>
