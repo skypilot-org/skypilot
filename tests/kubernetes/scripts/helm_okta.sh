@@ -179,9 +179,12 @@ kubectl patch configmap ingress-nginx-controller -n ingress-nginx --type merge -
         "allow-snippet-annotations": "true",
         "annotations-risk-level": "Critical"
     }
-}'
-kubectl rollout restart deployment ingress-nginx-controller -n ingress-nginx
-kubectl rollout status deployment ingress-nginx-controller -n ingress-nginx --timeout=300s
+}' || { echo "ERROR: failed to allow snippet annotations on the ingress controller"; exit 1; }
+if ! kubectl rollout restart deployment ingress-nginx-controller -n ingress-nginx ||
+    ! kubectl rollout status deployment ingress-nginx-controller -n ingress-nginx --timeout=300s; then
+    echo "ERROR: ingress controller did not restart with snippet annotations allowed"
+    exit 1
+fi
 echo "✅ snippet annotations allowed"
 
 # Patch the nginx ingress controller service to use NodePort $NODEPORT
