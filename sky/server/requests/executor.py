@@ -1116,8 +1116,18 @@ def override_request_env_and_config(
             f'override path: {request_body.override_skypilot_config_path}')
         # A new request: forget any workspace left on this (reused) thread.
         skypilot_config.clear_active_workspace()
+        override_config = request_body.override_skypilot_config
+        if (getattr(request_body, 'workspace_access',
+                    None) == workspace_constants.WORKSPACE_ACTION_NONE and
+                override_config and 'active_workspace' in override_config):
+            # A workspace-independent request runs in the default workspace;
+            # the client's workspace (which may no longer exist) must not
+            # fail it before that is chosen.
+            override_config = dict(override_config)
+            override_config['active_workspace'] = (
+                constants.SKYPILOT_DEFAULT_WORKSPACE)
         with skypilot_config.override_skypilot_config(
-                request_body.override_skypilot_config,
+                override_config,
                 request_body.override_skypilot_config_path,
                 from_loopback=from_loopback):
             # Skip permission check for sky.workspaces.get request

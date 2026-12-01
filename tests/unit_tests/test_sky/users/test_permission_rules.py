@@ -3,15 +3,20 @@
 A user-role blocklist rule may name a permission. A plugin-registered
 authorizer decides whether a user holds it; a route is let through for a user
 only if every blocklist rule matching the request names a permission the user
-holds. Such routes need only read on the caller's active workspace.
+holds. Such routes are admin work on infrastructure: a request from an admin
+or a holder skips the active-workspace check.
 """
 import os
+import sys
+import types
 
 import casbin
 import pytest
 import sqlalchemy
 import sqlalchemy_adapter
+import yaml
 
+from sky.server import plugins
 from sky.users import permission
 from sky.users import rbac
 from sky.utils.db import migration_utils
@@ -361,8 +366,6 @@ class TestBlockRules:
 
     def test_plugin_rules_load_lazily_in_workers(self, monkeypatch):
         """Uvicorn workers start with an empty plugin cache."""
-        # pylint: disable=import-outside-toplevel
-        from sky.server import plugins
         loaded = []
 
         def load():
@@ -386,8 +389,6 @@ class TestBlockRules:
         }]
 
     def test_plugin_lookup_failure_contributes_nothing(self, monkeypatch):
-        # pylint: disable=import-outside-toplevel
-        from sky.server import plugins
 
         def boom():
             raise RuntimeError('broken plugin config')
@@ -443,14 +444,6 @@ def test_a_fresh_worker_opens_the_route_for_a_holder(engine, monkeypatch,
                                                      tmp_path):
     """End to end in a worker: rows stored by the main process, plugin rules
     loaded lazily by the real loader, the real completeness flag."""
-    # pylint: disable=import-outside-toplevel
-    import sys
-    import types
-
-    import yaml
-
-    from sky.server import plugins
-
     module_name = 'sky_test_worker_permission_plugin'
 
     class NodePlugin(plugins.BasePlugin):

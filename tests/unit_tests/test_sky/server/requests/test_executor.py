@@ -40,6 +40,7 @@ from sky.utils import context
 from sky.utils import context_utils
 from sky.utils import timeline
 from sky.utils.db import db_utils
+from sky.workspaces import constants as workspace_constants
 
 
 @pytest.fixture()
@@ -3572,8 +3573,6 @@ def test_workspace_independent_request_skips_the_workspace_step(
     """Delegated infrastructure work is not checked against the caller's
     workspaces, and runs in the default workspace even when the client names
     another one."""
-    from sky import skypilot_config
-    from sky.workspaces import constants as workspace_constants
     checks = []
     monkeypatch.setattr(
         'sky.workspaces.core.reject_request_for_unauthorized_workspace',
@@ -3607,7 +3606,6 @@ def test_workspace_independent_request_skips_the_workspace_step(
 
 def test_other_requests_still_get_the_workspace_check(
         stub_override_request_env_deps, monkeypatch):
-    from sky.workspaces import constants as workspace_constants
     checks = []
     monkeypatch.setattr(
         'sky.workspaces.core.reject_request_for_unauthorized_workspace',
@@ -3622,3 +3620,41 @@ def test_other_requests_still_get_the_workspace_check(
             body, request_id='not-a-daemon-uuid', request_name='sky.launch'):
         pass
     assert checks == [workspace_constants.WORKSPACE_ACTION_WRITE]
+
+
+def test_workspace_independent_request_survives_a_deleted_workspace(
+        stub_override_request_env_deps, monkeypatch):
+    """A client config naming a workspace that no longer exists must not fail
+    a workspace-independent request: it runs in the default workspace."""
+    monkeypatch.setattr(
+        'sky.workspaces.core.reject_request_for_unauthorized_workspace',
+        mock.Mock())
+    body = payloads.RequestBody(
+        env_vars={
+            constants.USER_ID_ENV_VAR: 'client-user-id',
+            constants.USER_ENV_VAR: 'client-user',
+        },
+        override_skypilot_config={'active_workspace': 'deleted-workspace'})
+    body.workspace_access = workspace_constants.WORKSPACE_ACTION_NONE
+    with executor.override_request_env_and_config(
+            body,
+            request_id='not-a-daemon-uuid',
+            request_name='plugins.node_cordon'):
+        active = skypilot_config.get_active_workspace()
+    assert active == constants.SKYPILOT_DEFAULT_WORKSPACE
+
+
+def test_other_requests_naming_a_deleted_workspace_still_fail(
+        stub_override_request_env_deps):
+    body = payloads.RequestBody(
+        env_vars={
+            constants.USER_ID_ENV_VAR: 'client-user-id',
+            constants.USER_ENV_VAR: 'client-user',
+        },
+        override_skypilot_config={'active_workspace': 'deleted-workspace'})
+    body.workspace_access = workspace_constants.WORKSPACE_ACTION_WRITE
+    with pytest.raises(ValueError, match='does not exist'):
+        with executor.override_request_env_and_config(
+                body, request_id='not-a-daemon-uuid',
+                request_name='sky.launch'):
+            pass
