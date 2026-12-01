@@ -311,7 +311,7 @@ export function Workspaces() {
     getPersistedPageSize(
       WORKSPACES_PAGE_SIZE_STORAGE_KEY,
       WORKSPACES_PAGE_SIZE_OPTIONS,
-      30
+      10
     )
   );
   const [rawWorkspacesData, setRawWorkspacesData] = useState(null);

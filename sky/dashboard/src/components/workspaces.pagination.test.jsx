@@ -84,7 +84,7 @@ const nextPage = () =>
 
 beforeEach(() => {
   window.localStorage.clear();
-  mockGetWorkspaces.mockResolvedValue(workspacesConfig(65));
+  mockGetWorkspaces.mockResolvedValue(workspacesConfig(25));
   mockGetEnabledCloudsBatch.mockResolvedValue({});
   mockDeleteWorkspace.mockReset();
 });
@@ -94,17 +94,17 @@ const sorted = (a) => [...a].sort();
 test('rows render while the enabled-clouds batch is still pending', async () => {
   mockGetEnabledCloudsBatch.mockReturnValue(new Promise(() => {}));
   render(<Workspaces />);
-  await screen.findByText('1 – 30 of 65');
+  await screen.findByText('1 – 10 of 25');
   const row = screen.getByRole('button', { name: rowNames()[0] }).closest('tr');
   expect(within(row).getAllByRole('progressbar').length).toBeGreaterThan(0);
   // Same args as the cache preloader, so its cached result is reused.
-  expect(mockGetEnabledCloudsBatch).toHaveBeenCalledWith(names(65), false);
+  expect(mockGetEnabledCloudsBatch).toHaveBeenCalledWith(names(25), false);
 });
 
 test('rows render without waiting for the page preload', async () => {
   cachePreloader.preloadForPage.mockReturnValueOnce(new Promise(() => {}));
   render(<Workspaces />);
-  expect(await screen.findByText('1 – 30 of 65')).toBeTruthy();
+  expect(await screen.findByText('1 – 10 of 25')).toBeTruthy();
 });
 
 test('a workspace named constructor renders while the batch is pending', async () => {
@@ -117,81 +117,82 @@ test('a workspace named constructor renders while the batch is pending', async (
 
 test('the Infra column fills in when the batch returns', async () => {
   mockGetEnabledCloudsBatch.mockResolvedValue(
-    Object.fromEntries(names(65).map((n) => [n, ['AWS']]))
+    Object.fromEntries(names(25).map((n) => [n, ['AWS']]))
   );
   render(<Workspaces />);
-  await screen.findByText('1 – 30 of 65');
+  await screen.findByText('1 – 10 of 25');
   const row = screen.getByRole('button', { name: rowNames()[0] }).closest('tr');
   expect(await within(row).findByText('AWS')).toBeTruthy();
 });
 
-test('pages through the full list, 30 rows by default', async () => {
+test('pages through the full list, 10 rows by default', async () => {
   render(<Workspaces />);
-  await screen.findByText('1 – 30 of 65');
+  await screen.findByText('1 – 10 of 25');
   const seen = [rowNames()];
-  for (const range of ['31 – 60 of 65', '61 – 65 of 65']) {
+  for (const range of ['11 – 20 of 25', '21 – 25 of 25']) {
     await act(async () => {
       fireEvent.click(nextPage());
     });
     expect(screen.getByText(range)).toBeTruthy();
     seen.push(rowNames());
   }
-  expect(seen.map((rows) => rows.length)).toEqual([30, 30, 5]);
-  expect(sorted(seen.flat())).toEqual(names(65));
+  expect(seen.map((rows) => rows.length)).toEqual([10, 10, 5]);
+  expect(sorted(seen.flat())).toEqual(names(25));
 });
 
 test('the table opens sorted by name, A to Z', async () => {
   render(<Workspaces />);
-  await screen.findByText('1 – 30 of 65');
-  expect(rowNames()).toEqual(names(30));
+  await screen.findByText('1 – 10 of 25');
+  expect(rowNames()).toEqual(names(10));
 });
 
 test('a search matches every page and returns to page 1', async () => {
   render(<Workspaces />);
-  await screen.findByText('1 – 30 of 65');
+  await screen.findByText('1 – 10 of 25');
   await act(async () => {
     fireEvent.click(nextPage());
     fireEvent.click(nextPage());
   });
-  expect(screen.getByText('61 – 65 of 65')).toBeTruthy();
+  expect(screen.getByText('21 – 25 of 25')).toBeTruthy();
+  // ws-05 is on page 1, ws-15 on page 2.
   await act(async () => {
     fireEvent.change(screen.getByPlaceholderText('Filter workspaces'), {
-      target: { value: 'ws-0' },
+      target: { value: '5' },
     });
   });
-  expect(sorted(rowNames())).toEqual(names(10));
-  expect(screen.getByText('1 – 10 of 10')).toBeTruthy();
+  expect(rowNames()).toEqual(['ws-05', 'ws-15']);
+  expect(screen.getByText('1 – 2 of 2')).toBeTruthy();
 });
 
 test('the page size is remembered', async () => {
   const { unmount } = render(<Workspaces />);
-  await screen.findByText('1 – 30 of 65');
+  await screen.findByText('1 – 10 of 25');
   await act(async () => {
     fireEvent.change(screen.getByRole('combobox'), {
       target: { value: '100' },
     });
   });
-  expect(rowNames()).toHaveLength(65);
+  expect(rowNames()).toHaveLength(25);
   unmount();
 
   render(<Workspaces />);
-  await screen.findByText('1 – 65 of 65');
-  expect(rowNames()).toHaveLength(65);
+  await screen.findByText('1 – 25 of 25');
+  expect(rowNames()).toHaveLength(25);
 });
 
 test('deleting the only row on the last page moves to the page before', async () => {
-  // 61 workspaces: the last page holds one row.
-  mockGetWorkspaces.mockResolvedValue(workspacesConfig(61));
+  // 21 workspaces: the last page holds one row.
+  mockGetWorkspaces.mockResolvedValue(workspacesConfig(21));
   render(<Workspaces />);
-  await screen.findByText('1 – 30 of 61');
+  await screen.findByText('1 – 10 of 21');
   await act(async () => {
     fireEvent.click(nextPage());
     fireEvent.click(nextPage());
   });
-  expect(screen.getByText('61 – 61 of 61')).toBeTruthy();
+  expect(screen.getByText('21 – 21 of 21')).toBeTruthy();
   const [last] = rowNames();
 
-  const remaining = workspacesConfig(61);
+  const remaining = workspacesConfig(21);
   delete remaining[last];
   mockGetWorkspaces.mockResolvedValue(remaining);
   const row = screen.getByRole('button', { name: last }).closest('tr');
@@ -203,6 +204,6 @@ test('deleting the only row on the last page moves to the page before', async ()
     fireEvent.click(within(dialog).getByRole('button', { name: /^Delete/ }));
   });
   expect(mockDeleteWorkspace).toHaveBeenCalledWith(last);
-  expect(await screen.findByText('31 – 60 of 60')).toBeTruthy();
-  expect(rowNames()).toHaveLength(30);
+  expect(await screen.findByText('11 – 20 of 20')).toBeTruthy();
+  expect(rowNames()).toHaveLength(10);
 });
