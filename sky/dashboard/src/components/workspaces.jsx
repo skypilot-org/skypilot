@@ -64,6 +64,7 @@ import {
   anyAccessCheckAllows,
   usePluginAccessChecks,
 } from '@/plugins/PluginProvider';
+import { PluginSlot } from '@/plugins/PluginSlot';
 import {
   CLOUD_CANONICALIZATIONS,
   CLUSTER_NOT_UP_ERROR,
@@ -836,6 +837,39 @@ export function Workspaces() {
     );
   }
 
+  const workspaceSearchInput = (
+    <div className="relative flex-1 sm:flex-none">
+      <input
+        type="text"
+        placeholder="Filter workspaces"
+        value={searchQuery}
+        onChange={(e) => setSearchQuery(e.target.value)}
+        className="h-8 w-full sm:w-96 px-3 pr-8 text-sm border border-line-strong rounded-md focus:ring-0 focus:outline-none"
+      />
+      {searchQuery && (
+        <button
+          onClick={() => setSearchQuery('')}
+          className="absolute right-2 top-1/2 transform -translate-y-1/2 text-content-faint hover:text-content-secondary"
+          title="Clear search"
+        >
+          <svg
+            className="h-4 w-4"
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+          >
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeWidth={2}
+              d="M6 18L18 6M6 6l12 12"
+            />
+          </svg>
+        </button>
+      )}
+    </div>
+  );
+
   return (
     <div>
       {/* Error/Success messages positioned at top right, below navigation bar */}
@@ -926,36 +960,18 @@ export function Workspaces() {
 
       {/* Search and Create Workspace Row */}
       <div className="flex items-center justify-between mb-4">
-        <div className="relative flex-1 sm:flex-none">
-          <input
-            type="text"
-            placeholder="Filter workspaces"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="h-8 w-full sm:w-96 px-3 pr-8 text-sm border border-line-strong rounded-md focus:ring-0 focus:outline-none"
-          />
-          {searchQuery && (
-            <button
-              onClick={() => setSearchQuery('')}
-              className="absolute right-2 top-1/2 transform -translate-y-1/2 text-content-faint hover:text-content-secondary"
-              title="Clear search"
-            >
-              <svg
-                className="h-4 w-4"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M6 18L18 6M6 6l12 12"
-                />
-              </svg>
-            </button>
-          )}
-        </div>
+        <PluginSlot
+          name="workspaces.filters.input"
+          context={{
+            searchQuery,
+            setSearchQuery,
+            workspaceNames: workspaceDetails.map((w) => w.displayName),
+            placeholder: 'Filter workspaces',
+            defaultContent: workspaceSearchInput,
+          }}
+          wrapperClassName="w-full sm:w-auto max-w-xl"
+          fallback={workspaceSearchInput}
+        />
 
         {/* Create Workspace Button */}
         <button
