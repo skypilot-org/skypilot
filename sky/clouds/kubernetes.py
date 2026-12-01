@@ -1251,10 +1251,18 @@ class Kubernetes(clouds.Cloud):
             # like to support exec-auth when the user is also using SSH infra)
             # For NO_UPLOAD, we don't upload credentials but still need a
             # service account for pod creation.
+            requested = k8s_service_account_name
             k8s_service_account_name = (
                 kubernetes_utils.CONTROLLER_SERVICE_ACCOUNT_NAME
                 if is_controller else
                 kubernetes_utils.DEFAULT_SERVICE_ACCOUNT_NAME)
+            if (requested in kubernetes_utils.MANAGED_SERVICE_ACCOUNT_NAMES and
+                    requested != k8s_service_account_name):
+                logger.info(f'`remote_identity: {requested}` names one of '
+                            'SkyPilot\'s own service accounts; cluster '
+                            f'{cluster_name.display_name!r} uses '
+                            f'{k8s_service_account_name!r}, the one for its '
+                            'kind of cluster.')
         else:
             # An operator-supplied account owns its own permissions; SkyPilot
             # creates and reconciles nothing for it, controller or not.

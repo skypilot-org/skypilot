@@ -318,8 +318,10 @@ The roles themselves are left in place. A binding is kept when:
 
 - it was modified after SkyPilot created it (its role or subjects changed);
 - a jobs or serve controller in the namespace still runs as
-  ``skypilot-service-account`` (controllers started before v0.14.3). All four
-  stay until that controller is torn down and recreated;
+  ``skypilot-service-account``: one started before v0.14.3, or one whose
+  ``remote_identity`` named ``skypilot-service-account`` before this release.
+  All four stay until that controller is torn down; recreated, it gets the
+  controller account;
 - it is ``skypilot-service-account-role-binding`` and the namespace has no
   ``skypilot-service-account-workload-role-binding`` yet, i.e. until the first
   cluster launch there (a controller launch does not create it);
@@ -352,7 +354,10 @@ the upgrade still run there: they autodown through it.
     NAMESPACE=default
     kubectl get pods,deployments -n $NAMESPACE -l skypilot-cluster-name \
       -o custom-columns=NAME:.metadata.name,SA:.spec.serviceAccountName,DEPLOYMENT_SA:.spec.template.spec.serviceAccountName
-    kubectl delete rolebinding skypilot-service-account-role-binding -n $NAMESPACE
+    # Only once the new binding exists; until then, running clusters autodown
+    # through the old one.
+    kubectl get rolebinding skypilot-service-account-workload-role-binding -n $NAMESPACE \
+      && kubectl delete rolebinding skypilot-service-account-role-binding -n $NAMESPACE
     kubectl delete rolebinding skypilot-system-service-account-role-binding-$NAMESPACE -n skypilot-system
     kubectl delete rolebinding skypilot-service-account-ingress-role-binding -n ingress-nginx
     # Only if this binding's subject is skypilot-service-account in $NAMESPACE,

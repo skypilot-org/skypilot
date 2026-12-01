@@ -1066,3 +1066,80 @@ def test_glob_does_not_report_hidden_managed_clusters_as_missing(
     expected = {'web-1', 'web-job-7'} if include_managed else {'web-1'}
     assert {record['name'] for record in records} == expected
     assert not any('not found' in str(call) for call in info.call_args_list)
+
+
+@pytest.mark.parametrize(
+    'from_new,expected_binding,expected_crb',
+    [
+        # A workload relaunch renders the current RBAC, leaving out what the
+        # current template leaves out.
+        (backend_utils._K8S_WORKLOAD_RBAC_KEYS_FROM_NEW_RENDER,
+         'skypilot-service-account-workload-role-binding', None),
+        # A controller keeps what it was launched with.
+        ((), 'skypilot-service-account-role-binding',
+         'skypilot-service-account-cluster-role-binding'),
+    ])
+def test_replace_yaml_dicts_takes_kubernetes_rbac_from_the_new_render(
+        from_new, expected_binding, expected_crb):
+    old = yaml_utils.dump_yaml_str({
+        'cluster_name': 'c',
+        'provider': {
+            'type': 'external',
+            'namespace': 'ns',
+            'autoscaler_role_binding': {
+                'metadata': {
+                    'name': 'skypilot-service-account-role-binding'
+                }
+            },
+            'autoscaler_cluster_role_binding': {
+                'metadata': {
+                    'name': 'skypilot-service-account-cluster-role-binding'
+                }
+            },
+        },
+        'available_node_types': {
+            'ray_head_default': {
+                'node_config': {
+                    'spec': {
+                        'serviceAccountName': 'old-sa'
+                    }
+                }
+            }
+        },
+    })
+    new = yaml_utils.dump_yaml_str({
+        'cluster_name': 'c',
+        'provider': {
+            'type': 'external',
+            'namespace': 'ns',
+            'autoscaler_role_binding': {
+                'metadata': {
+                    'name': 'skypilot-service-account-workload-role-binding'
+                }
+            },
+        },
+        'available_node_types': {
+            'ray_head_default': {
+                'node_config': {
+                    'spec': {
+                        'serviceAccountName': 'new-sa'
+                    }
+                }
+            }
+        },
+    })
+    out = yaml_utils.read_yaml_str(
+        backend_utils._replace_yaml_dicts(  # pylint: disable=protected-access
+            new,
+            old,
+            backend_utils._RAY_YAML_KEYS_TO_RESTORE_FOR_BACK_COMPATIBILITY,  # pylint: disable=protected-access
+            backend_utils._RAY_YAML_KEYS_TO_RESTORE_EXCEPTIONS,  # pylint: disable=protected-access
+            from_new))
+    provider = out['provider']
+    assert provider['autoscaler_role_binding']['metadata'][
+        'name'] == expected_binding
+    assert (provider.get('autoscaler_cluster_role_binding',
+                         {}).get('metadata', {}).get('name') == expected_crb)
+    # The pod spec is still the old one.
+    assert out['available_node_types']['ray_head_default']['node_config'][
+        'spec']['serviceAccountName'] == 'old-sa'

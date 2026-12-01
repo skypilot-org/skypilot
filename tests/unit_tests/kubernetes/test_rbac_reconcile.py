@@ -10,6 +10,7 @@ The upsert is correct for picking up a new release's rules and equally undoes
 a narrowing an operator applied on purpose; SkyPilot cannot tell them apart,
 so it must at least say what it is doing.
 """
+import contextlib
 import json
 import pathlib
 import types
@@ -217,6 +218,8 @@ class _FakeRbacApi:
         self.deleted = []
         self.list_consistency = {}
         self.pod_field_selector = None
+        # global_user_state.get_clusters() records.
+        self.clusters = []
         self.unexpected = []
         self._consistency = None
 
@@ -293,17 +296,25 @@ class _FakeRbacApi:
             user_info=types.SimpleNamespace(username=self.whoami)))
 
 
-def _cleanup(fake, authentication_api=None):
-    """Runs the cleanup against the fake; returns the warnings logged."""
+@contextlib.contextmanager
+def _fake_apis(fake, authentication_api=None):
     with mock.patch.object(config.reads, 'auth_api', fake.read_api), \
          mock.patch.object(config.reads, 'core_api', fake.read_api), \
          mock.patch.object(config.reads, 'apps_api', fake.read_api), \
          mock.patch.object(config.kubernetes, 'auth_api', fake.write_api), \
          mock.patch.object(config.kubernetes, 'authentication_api',
                            authentication_api or fake.write_api), \
+         mock.patch.object(config.global_user_state, 'get_clusters',
+                           lambda: fake.clusters), \
          mock.patch.object(config, 'logger') as logger:
-        config.remove_legacy_workload_bindings(_NS, 'ctx')
+        yield logger
     assert not fake.unexpected, fake.unexpected
+
+
+def _cleanup(fake, authentication_api=None):
+    """Runs the cleanup against the fake; returns the warnings logged."""
+    with _fake_apis(fake, authentication_api) as logger:
+        config.remove_legacy_workload_bindings(_NS, 'ctx')
     fake.debug = [c[0][0] for c in logger.debug.call_args_list]
     return [c[0][0] for c in logger.warning.call_args_list]
 
@@ -367,6 +378,32 @@ def test_nothing_is_listed_once_no_legacy_binding_is_left(leftover):
     assert not _cleanup(fake)
     assert not fake.list_consistency
     assert not fake.deleted
+
+
+def _record(display, on_cloud):
+    return {
+        'name': display,
+        'handle': types.SimpleNamespace(cluster_name_on_cloud=on_cloud)
+    }
+
+
+@pytest.mark.parametrize(
+    'display,blocks',
+    [
+        # A user cluster named before look-alikes were refused.
+        ('sky_jobs_controller_x', False),
+        ('Sky-Serve-Controller-x', False),
+        ('sky-jobs-controller-1a2b3c4d', True),
+    ])
+def test_known_cluster_is_judged_by_its_display_name(display, blocks):
+    on_cloud = common_utils.make_cluster_name_on_cloud(
+        display, kubernetes_cloud.Kubernetes.max_cluster_name_length())
+    assert common_lib.is_controller_name(on_cloud)
+    fake = _FakeRbacApi()
+    fake.pods.append(_pod('p', on_cloud, _SA))
+    fake.clusters = [_record(display, on_cloud), {'name': 'x', 'handle': None}]
+    _cleanup(fake)
+    assert bool(fake.deleted) is not blocks
 
 
 @pytest.mark.parametrize(
@@ -565,7 +602,7 @@ def test_client_without_self_subject_review_keeps_the_crb():
     assert len(warnings) == 1 and 'API unavailable' in warnings[0]
 
 
-def _bootstrap_order(service_account, extra=None):
+def _bootstrap_order(service_account, extra=None, cluster_name='c'):
     """bootstrap_instances with the configurers recorded, in call order."""
     provider = {'namespace': _NS, 'context': 'ctx'}
     provider.update(extra or {})
@@ -594,7 +631,7 @@ def _bootstrap_order(service_account, extra=None):
     for p in patches:
         p.start()
     try:
-        config.bootstrap_instances('kubernetes', 'c', cfg)
+        config.bootstrap_instances('kubernetes', cluster_name, cfg)
     finally:
         for p in patches:
             p.stop()
@@ -610,6 +647,71 @@ def test_cleanup_runs_after_the_new_binding_on_both_launches(service_account):
         ('_configure_autoscaler_role_binding', 'autoscaler_role_binding'))
     cleanup = calls.index(('remove_legacy_workload_bindings', None))
     assert binding < cleanup
+
+
+@pytest.mark.parametrize('service_account',
+                         [_SA, 'skypilot-controller-'
+                          'service-account'])
+def test_cleanup_runs_after_every_configurer(service_account):
+    """A relaunch restoring a pre-split provider block re-creates legacy
+    bindings in any of the configurers, so the cleanup must come last."""
+    calls = [
+        n
+        for n, _ in _bootstrap_order(service_account, {'port_mode': 'ingress'})
+    ]
+    cleanup = calls.index('remove_legacy_workload_bindings')
+    configurers = [
+        i for i, n in enumerate(calls)
+        if n.startswith('_configure_') and n != '_configure_fuse_mounting'
+    ]
+    assert configurers and max(configurers) < cleanup
+
+
+def test_relaunch_with_an_old_provider_leaves_no_legacy_binding():
+    """Every configurer re-creates all four legacy bindings, as an old
+    provider block restored on relaunch would; none may survive."""
+    fake = _FakeRbacApi()
+
+    def recreate(*args, **kwargs):
+        del args, kwargs
+        for ns, name, kind, role in _LEGACY.values():
+            fake.bindings[(ns, name)] = _binding(ns, name, kind, role)
+
+    cfg = provision_common.ProvisionConfig(
+        provider_config={
+            'namespace': _NS,
+            'context': 'ctx',
+            'port_mode': 'ingress'
+        },
+        authentication_config={},
+        docker_config={},
+        node_config={'spec': {
+            'serviceAccountName': _SA
+        }},
+        count=1,
+        tags={},
+        resume_stopped_nodes=False,
+        ports_to_open_on_launch=None,
+    )
+    names = ('_configure_services', '_configure_autoscaler_service_account',
+             '_configure_autoscaler_role', '_configure_autoscaler_role_binding',
+             '_configure_autoscaler_cluster_role',
+             '_configure_autoscaler_cluster_role_binding',
+             '_configure_skypilot_system_namespace')
+    with contextlib.ExitStack() as stack:
+        for n in names:
+            stack.enter_context(mock.patch.object(config, n, recreate))
+        stack.enter_context(_fake_apis(fake))
+        config.bootstrap_instances('kubernetes', 'c', cfg)
+    assert not set(fake.bindings) & {(v[0], v[1]) for v in _LEGACY.values()}
+
+
+def test_controller_relaunched_as_the_workload_account_keeps_the_bindings():
+    """Its restored node_config still names the workload account, and it gets
+    its permissions from the legacy bindings."""
+    calls = _bootstrap_order(_SA,
+                             cluster_name='sky-jobs-controller-1a2b3c4d-1a2b')
+    assert ('remove_legacy_workload_bindings', None) not in calls
 
 
 @pytest.mark.parametrize('service_account,extra', [
