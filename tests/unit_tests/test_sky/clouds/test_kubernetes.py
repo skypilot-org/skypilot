@@ -16,6 +16,8 @@ from sky.clouds.utils import gcp_utils
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.utils import resources_utils
 
+pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
+
 
 class TestKubernetesExistingAllowedContexts(unittest.TestCase):
     """Test cases for Kubernetes.existing_allowed_contexts method."""

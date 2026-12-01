@@ -23,6 +23,7 @@ from sky.provision.kubernetes import constants as k8s_constants
 from sky.provision.kubernetes import host_network_ports
 from sky.provision.kubernetes import host_network_probe
 from sky.provision.kubernetes import kai
+from sky.provision.kubernetes import reads
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.provision.kubernetes import volume
 from sky.utils import command_runner
@@ -296,8 +297,8 @@ def is_high_availability_cluster_by_kubectl(
     `cluster_name`.
     """
     try:
-        deployment_list = kubernetes.apps_api(
-            context).list_namespaced_deployment(
+        deployment_list = reads.apps_api(
+            context, consistency=reads.FRESH).list_namespaced_deployment(
                 namespace,
                 label_selector=
                 f'{constants.TAG_SKYPILOT_CLUSTER_NAME}={cluster_name}')
@@ -509,11 +510,11 @@ def _get_pending_pvcs(
     pending_pvcs: List[PendingPvc] = []
     for pvc_name in pvc_names:
         try:
-            pvc = kubernetes.core_api(
-                context).read_namespaced_persistent_volume_claim(
-                    name=pvc_name,
-                    namespace=namespace,
-                    _request_timeout=kubernetes.API_TIMEOUT)
+            pvc = reads.core_api(context, consistency=reads.FRESH
+                                ).read_namespaced_persistent_volume_claim(
+                                    name=pvc_name,
+                                    namespace=namespace,
+                                    _request_timeout=kubernetes.API_TIMEOUT)
             if pvc.status.phase != 'Pending':
                 continue
             # Get events for the PVC to understand why it's pending
@@ -774,10 +775,11 @@ def _raise_pod_scheduling_errors(
     for new_node in new_nodes:
         expected_pod_name = new_node.metadata.name
         try:
-            pod = kubernetes.core_api(context).read_namespaced_pod(
-                expected_pod_name,
-                namespace,
-                _request_timeout=_POD_POLL_REQUEST_TIMEOUT)
+            pod = reads.core_api(context,
+                                 consistency=reads.FRESH).read_namespaced_pod(
+                                     expected_pod_name,
+                                     namespace,
+                                     _request_timeout=_POD_POLL_REQUEST_TIMEOUT)
         except kubernetes.api_exception() as e:
             if e.status != 404:
                 raise
@@ -814,11 +816,12 @@ def _raise_pod_scheduling_errors(
         if pod_status != 'Pending':
             continue
         pod_name = pod._metadata._name  # pylint: disable=protected-access
-        events = kubernetes.core_api(context).list_namespaced_event(
-            namespace,
-            field_selector=(f'involvedObject.name={pod_name},'
-                            'involvedObject.kind=Pod'),
-            _request_timeout=_POD_POLL_REQUEST_TIMEOUT)
+        events = reads.core_api(
+            context, consistency=reads.CACHED).list_namespaced_event(
+                namespace,
+                field_selector=(f'involvedObject.name={pod_name},'
+                                'involvedObject.kind=Pod'),
+                _request_timeout=_POD_POLL_REQUEST_TIMEOUT)
         # Events created in the past hours are kept by
         # Kubernetes python client and we want to surface
         # the latest event message
@@ -947,6 +950,103 @@ def _raise_pod_scheduling_errors(
     raise config_lib.KubernetesError(f'{timeout_err_msg}')
 
 
+# Probe for nodes whose container runtime forbids processes in a container
+# from signaling each other. containerd's default AppArmor profile (before
+# containerd/containerd#14487) only lets peers labeled exactly
+# `cri-containerd.apparmor.d` exchange signals. With
+# kernel.apparmor_restrict_unprivileged_unconfined=1 (the default on Ubuntu
+# 26.04), runc's profile switch becomes a stack, so container processes are
+# labeled `cri-containerd.apparmor.d//&unconfined` and every in-container
+# kill() fails with EACCES. SkyPilot cannot run there: the receiving rsync
+# process never gets the SIGUSR2 that tells it to exit, so the first file sync
+# hangs until its timeout, and job cancellation cannot kill processes either.
+# See skypilot-org/skypilot#10167.
+#
+# The sleep's stdio is detached so that, when kill is denied, the surviving
+# sleep does not hold the exec stream open.
+_SIGNAL_PROBE_DENIED_CODE = 87
+_SIGNAL_PROBE_CMD = ('sleep 60 </dev/null >/dev/null 2>&1 & '
+                     'if kill $! 2>/dev/null; then exit 0; fi; '
+                     'cat /proc/self/attr/current 2>/dev/null; '
+                     f'exit {_SIGNAL_PROBE_DENIED_CODE}')
+_SIGNAL_PROBE_TIMEOUT_SECONDS = 60
+_SIGNAL_DENIED_DOCS_URL = (
+    'https://docs.skypilot.co/en/latest/reference/kubernetes/'
+    'kubernetes-troubleshooting.html#pods-cannot-signal-their-own-processes')
+
+
+def _signal_denied_message(context: Optional[str],
+                           denied: List[Tuple[str, Optional[str], str]]) -> str:
+    """Builds the error for pods whose processes cannot signal each other."""
+    pod_name, node_name, label = denied[0]
+    where = f'Pod {pod_name!r}'
+    if node_name:
+        where += f' on node {node_name!r}'
+    if len(denied) > 1:
+        where += f' (and {len(denied) - 1} more pod(s))'
+    label_str = f' (AppArmor label: {label})' if label else ''
+    # SSH Node Pool contexts are named `ssh-<pool>` (see sky/clouds/ssh.py).
+    if context is not None and context.startswith('ssh-'):
+        fix = ('re-run `sky ssh up` to install the fixed AppArmor profile on '
+               'the nodes')
+    else:
+        fix = ('ask your cluster admin to fix the nodes, or set '
+               '`appArmorProfile: Unconfined` for SkyPilot pods in '
+               '`kubernetes.pod_config`')
+    return (f'{where} cannot signal its own processes: the node denied '
+            f'`kill`{label_str}. SkyPilot needs this for file sync and job '
+            'cancellation. This is a containerd bug on nodes with '
+            '`kernel.apparmor_restrict_unprivileged_unconfined=1`, the '
+            f'default on Ubuntu 26.04. To fix, {fix}. Details: '
+            f'{_SIGNAL_DENIED_DOCS_URL}')
+
+
+def _check_pods_can_signal(namespace: str, context: Optional[str],
+                           pods: List[Any]) -> None:
+    """Fails fast if processes in the pods cannot signal each other.
+
+    Raises:
+        config_lib.KubernetesError: if any pod denies in-container signals.
+    """
+
+    def _probe(pod) -> Optional[Tuple[str, Optional[str], str]]:
+        pod_name = pod.metadata.name
+        runner = command_runner.KubernetesCommandRunner(
+            ((namespace, context), pod_name),
+            container=k8s_constants.RAY_NODE_CONTAINER_NAME)
+        rc, stdout, stderr = runner.run(_SIGNAL_PROBE_CMD,
+                                        require_outputs=True,
+                                        stream_logs=False,
+                                        timeout=_SIGNAL_PROBE_TIMEOUT_SECONDS)
+        if rc == _SIGNAL_PROBE_DENIED_CODE:
+            # `pod` was read before it was scheduled, so re-read it for the
+            # node name. Only on this failure path, so launches pay nothing;
+            # bounded so a stalled API server cannot delay the error we
+            # already have enough information to report.
+            node_name = None
+            try:
+                node_name = kubernetes.core_api(context).read_namespaced_pod(
+                    pod_name,
+                    namespace,
+                    _request_timeout=_POD_POLL_REQUEST_TIMEOUT).spec.node_name
+            except Exception:  # pylint: disable=broad-except
+                pass
+            return pod_name, node_name, stdout.strip()
+        if rc != 0:
+            # The probe itself could not run. Do not fail the launch on it;
+            # the setup steps that follow surface any real problem.
+            logger.debug(f'Signal probe in pod {pod_name!r} returned {rc}: '
+                         f'{stdout}{stderr}')
+        return None
+
+    num_threads = max(1, min(_NUM_THREADS, len(pods)))
+    results = subprocess_utils.run_in_parallel(_probe, pods, num_threads)
+    denied = [r for r in results if r is not None]
+    if denied:
+        raise config_lib.KubernetesError(_signal_denied_message(
+            context, denied))
+
+
 def _raise_command_running_error(message: str, command: str, pod_name: str,
                                  rc: int, stdout: str) -> None:
     if rc == 0:
@@ -971,10 +1071,11 @@ def _detect_cluster_event_reason_occurred(namespace, context, search_start,
             return event.metadata.creation_timestamp
         return None
 
-    events = kubernetes.core_api(context).list_namespaced_event(
-        namespace=namespace,
-        field_selector=f'reason={reason}',
-        _request_timeout=_POD_POLL_REQUEST_TIMEOUT)
+    events = reads.core_api(context,
+                            consistency=reads.FRESH).list_namespaced_event(
+                                namespace=namespace,
+                                field_selector=f'reason={reason}',
+                                _request_timeout=_POD_POLL_REQUEST_TIMEOUT)
     for event in events.items:
         ts = _get_event_timestamp(event)
         if ts and _convert_to_utc(ts) > search_start:
@@ -1048,8 +1149,10 @@ def _update_spinner_message(*, iteration: int, pods: List[Any],
 
 @timeline.event
 def _is_transport_error(e: Exception) -> bool:
-    """See api_errors.is_transport_error."""
-    return api_errors.is_transport_error(e)
+    """See api_errors.is_transport_error; a read that was not sent because
+    the context is known to be unreachable counts too."""
+    return (isinstance(e, exceptions.KubeAPIUnreachableError) or
+            api_errors.is_transport_error(e))
 
 
 def _count_transport_error(e: Exception, first_error_time: Optional[float],
@@ -1204,14 +1307,15 @@ def _wait_for_pods_to_schedule(namespace,
         cluster_name_on_cloud = new_nodes[0].metadata.labels[
             constants.TAG_SKYPILOT_CLUSTER_NAME]
         try:
-            pods = kubernetes.core_api(context).list_namespaced_pod(
-                namespace,
-                label_selector=(f'{constants.TAG_SKYPILOT_CLUSTER_NAME}='
-                                f'{cluster_name_on_cloud}'),
-                _request_timeout=_POD_POLL_REQUEST_TIMEOUT).items
+            pods = reads.core_api(
+                context, consistency=reads.FRESH).list_namespaced_pod(
+                    namespace,
+                    label_selector=(f'{constants.TAG_SKYPILOT_CLUSTER_NAME}='
+                                    f'{cluster_name_on_cloud}'),
+                    _request_timeout=_POD_POLL_REQUEST_TIMEOUT).items
             transport_error_since = None
-        except (kubernetes.api_exception(),
-                kubernetes.urllib3_http_error()) as e:
+        except (kubernetes.api_exception(), kubernetes.urllib3_http_error(),
+                exceptions.KubeAPIUnreachableError) as e:
             # Treat a transport failure as a missed poll and retry within
             # the deadline above; see _POD_POLL_REQUEST_TIMEOUT for why the
             # call must be bounded rather than left to block indefinitely.
@@ -1735,14 +1839,15 @@ def _wait_for_pods_to_run(namespace, context, cluster_name, new_pods):
         cluster_name_on_cloud = new_pods[0].metadata.labels[
             constants.TAG_SKYPILOT_CLUSTER_NAME]
         try:
-            all_pods = kubernetes.core_api(context).list_namespaced_pod(
-                namespace,
-                label_selector=(f'{constants.TAG_SKYPILOT_CLUSTER_NAME}='
-                                f'{cluster_name_on_cloud}'),
-                _request_timeout=_POD_POLL_REQUEST_TIMEOUT).items
+            all_pods = reads.core_api(
+                context, consistency=reads.FRESH).list_namespaced_pod(
+                    namespace,
+                    label_selector=(f'{constants.TAG_SKYPILOT_CLUSTER_NAME}='
+                                    f'{cluster_name_on_cloud}'),
+                    _request_timeout=_POD_POLL_REQUEST_TIMEOUT).items
             transport_error_since = None
-        except (kubernetes.api_exception(),
-                kubernetes.urllib3_http_error()) as e:
+        except (kubernetes.api_exception(), kubernetes.urllib3_http_error(),
+                exceptions.KubeAPIUnreachableError) as e:
             # Same missed-poll treatment as in _wait_for_pods_to_schedule.
             # This loop has no deadline, so the transport-error grace window
             # is what keeps a persistently unreachable API server from
@@ -2055,8 +2160,9 @@ def _force_remove_terminating_pod(pod_name: str, namespace: str,
     """
     finalizers: List[str] = []
     try:
-        pod = kubernetes.core_api(context).read_namespaced_pod(
-            pod_name, namespace)
+        pod = reads.core_api(context,
+                             consistency=reads.FRESH).read_namespaced_pod(
+                                 pod_name, namespace)
         # Only reached from the 409 "object is being deleted" branch, so the pod
         # must be terminating; assert to catch misuse from any future caller.
         assert pod.metadata.deletion_timestamp is not None, (
@@ -2316,14 +2422,16 @@ def _wait_for_deployment_pod(context,
     start_time = time.time()
     while time.time() - start_time < timeout:
         # Refresh the deployment status
-        deployment = kubernetes.apps_api(
-            context).read_namespaced_deployment_status(deployment_name,
-                                                       namespace)
+        deployment = reads.apps_api(
+            context, consistency=reads.FRESH).read_namespaced_deployment_status(
+                deployment_name, namespace)
         if (deployment.status and
                 deployment.status.ready_replicas is not None and
                 deployment.status.ready_replicas >= target_replicas):
-            pods = kubernetes.core_api(context).list_namespaced_pod(
-                namespace, label_selector=label_selector).items
+            pods = reads.core_api(context,
+                                  consistency=reads.FRESH).list_namespaced_pod(
+                                      namespace,
+                                      label_selector=label_selector).items
             return pods
 
         ready_replicas = (deployment.status.ready_replicas
@@ -2997,6 +3105,7 @@ def _create_pods(region: str, cluster_name: str, cluster_name_on_cloud: str,
     logger.debug(f'run_instances: waiting for pods to be running: '
                  f'{[pod.metadata.name for pod in pods]}')
     _wait_for_pods_to_run(namespace, context, cluster_name, pods)
+    _check_pods_can_signal(namespace, context, pods)
     if tpu_vms_per_slice:
         _check_tpu_slices_in_one_node_pool(namespace, context,
                                            cluster_name_on_cloud)
@@ -3140,8 +3249,11 @@ def _wait_for_pod_gone(namespace: str, context: Optional[str],
     start_time = time.time()
     while time.time() - start_time < _TIMEOUT_FOR_POD_TERMINATION:
         try:
-            kubernetes.core_api(context).read_namespaced_pod(
-                pod_name, namespace, _request_timeout=kubernetes.API_TIMEOUT)
+            reads.core_api(context,
+                           consistency=reads.FRESH).read_namespaced_pod(
+                               pod_name,
+                               namespace,
+                               _request_timeout=kubernetes.API_TIMEOUT)
         except kubernetes.api_exception() as e:
             if e.status == 404:
                 return True
@@ -3353,8 +3465,9 @@ def _head_block_from_configmap(cluster_name_on_cloud: str, namespace: str,
     """
     name = host_network_probe.ray_ports_configmap_name(cluster_name_on_cloud)
     try:
-        cm = kubernetes.core_api(context).read_namespaced_config_map(
-            name=name, namespace=namespace)
+        cm = reads.core_api(context,
+                            consistency=reads.FRESH).read_namespaced_config_map(
+                                name=name, namespace=namespace)
     except kubernetes.api_exception() as e:
         if e.status != 404:
             raise
@@ -3394,8 +3507,9 @@ def _read_host_network_sshd_ports(cluster_name_on_cloud: str, namespace: str,
     while True:
         out: Dict[str, int] = {}
         try:
-            cm = kubernetes.core_api(context).read_namespaced_config_map(
-                name=name, namespace=namespace)
+            cm = reads.core_api(
+                context, consistency=reads.FRESH).read_namespaced_config_map(
+                    name=name, namespace=namespace)
         except kubernetes.api_exception() as e:
             if e.status != 404:
                 raise
@@ -3425,12 +3539,6 @@ def _read_host_network_sshd_ports(cluster_name_on_cloud: str, namespace: str,
                 f'`sky status -r`.')
             return out
         time.sleep(_HOST_NETWORK_SSHD_WAIT_INTERVAL_S)
-
-
-# Tags get_cluster_info() puts on the pods of a multi-host TPU slice; the
-# task runner exports them as TPU_WORKER_ID, TPU_WORKER_HOSTNAMES and
-# TPU_NAME (see kubernetes_utils.tpu_worker_env_vars()).
-_GKE_NODEPOOL_LABEL = 'cloud.google.com/gke-nodepool'
 
 
 def _multi_host_tpu_vms_per_slice(node_selector: Any) -> int:
@@ -3473,7 +3581,7 @@ def _add_tpu_slice_placement(pod_spec: Dict[str, Any], slice_name: str) -> None:
                     kubernetes_utils.TPU_SLICE_LABEL: slice_name
                 }
             },
-            'topologyKey': _GKE_NODEPOOL_LABEL,
+            'topologyKey': kubernetes_utils.GKE_NODEPOOL_LABEL_KEY,
         })
     affinity.setdefault('podAntiAffinity', {}).setdefault(
         'requiredDuringSchedulingIgnoredDuringExecution', []
@@ -3492,7 +3600,7 @@ def _add_tpu_slice_placement(pod_spec: Dict[str, Any], slice_name: str) -> None:
                 'values': [slice_name],
             }]
         },
-        'topologyKey': _GKE_NODEPOOL_LABEL,
+        'topologyKey': kubernetes_utils.GKE_NODEPOOL_LABEL_KEY,
     })
 
 
@@ -3528,13 +3636,14 @@ def _tpu_slice_pods_by_node_pool(
     label_selector = (
         f'{kubernetes_utils.GKELabelFormatter.TPU_TOPOLOGY_LABEL_KEY} in '
         f'({",".join(sorted(topologies))})')
-    nodes = kubernetes.core_api(context).list_node(
-        label_selector=label_selector,
-        _request_timeout=kubernetes.API_TIMEOUT).items
+    nodes = reads.core_api(context,
+                           consistency=reads.FRESH).list_node(
+                               label_selector=label_selector,
+                               _request_timeout=kubernetes.API_TIMEOUT).items
     node_pool_by_name = {
         node.metadata.name: (node.metadata.labels or
-                             {}).get(_GKE_NODEPOOL_LABEL, node.metadata.name)
-        for node in nodes
+                             {}).get(kubernetes_utils.GKE_NODEPOOL_LABEL_KEY,
+                                     node.metadata.name) for node in nodes
     }
     slice_pods: Dict[str, List[str]] = {}
     for pod_name, node_name in slice_members:
@@ -4061,8 +4170,13 @@ def _inspect_nodes(
     def _inspect_node(name: str) -> _NodeState:
         # One unreadable node must not lose the others: all of it in the try.
         try:
-            node = kubernetes.core_api(context).read_node(
-                name, _request_timeout=kubernetes.API_TIMEOUT)
+            try:
+                node = reads.core_api(context,
+                                      consistency=reads.CACHED).read_node(name)
+            except kubernetes.api_exception() as e:
+                if e.status == 404:
+                    return _NodeState(True, _NODE_GONE, [])
+                raise
             taints = (_evicting_taints(node, tolerations, since)
                       if tolerations is not None else [])
             node_status = getattr(node, 'status', None)
@@ -4072,11 +4186,6 @@ def _inspect_nodes(
             if getattr(getattr(node, 'spec', None), 'unschedulable', False):
                 return _NodeState(True, _NODE_CORDONED, taints)
             return _NodeState(True, None, taints)
-        except kubernetes.api_exception() as e:
-            if e.status == 404:
-                return _NodeState(True, _NODE_GONE, [])
-            logger.debug(f'Failed to read node {name}: {e}')
-            return _NodeState(False, None, [])
         except Exception as e:  # pylint: disable=broad-except
             logger.debug(f'Failed to read node {name}: {e}')
             return _NodeState(False, None, [])
@@ -4353,10 +4462,12 @@ def _get_pod_events(context: Optional[str], namespace: str,
     """Get the events for a pod, sorted by timestamp, most recent first."""
     pod_field_selector = (
         f'involvedObject.kind=Pod,involvedObject.name={pod_name}')
-    pod_events = kubernetes.core_api(context).list_namespaced_event(
-        namespace,
-        field_selector=pod_field_selector,
-        _request_timeout=kubernetes.API_TIMEOUT).items
+    # The pod wait loops classify a pending pod by them.
+    pod_events = reads.core_api(
+        context, consistency=reads.FRESH).list_namespaced_event(
+            namespace,
+            field_selector=pod_field_selector,
+            _request_timeout=kubernetes.API_TIMEOUT).items
     return sorted(
         pod_events,
         key=lambda event: event.metadata.creation_timestamp,
@@ -4429,8 +4540,11 @@ def _get_pod_failure_reason_from_status(context: Optional[str], namespace: str,
     the live status or this fallback caught it), else None. Never raises.
     """
     try:
-        pod = kubernetes.core_api(context).read_namespaced_pod(
-            pod_name, namespace, _request_timeout=kubernetes.API_TIMEOUT)
+        pod = reads.core_api(context,
+                             consistency=reads.CACHED).read_namespaced_pod(
+                                 pod_name,
+                                 namespace,
+                                 _request_timeout=kubernetes.API_TIMEOUT)
     except Exception:  # pylint: disable=broad-except
         return None
     if not kubernetes_utils.pod_terminated_abnormally(pod):
@@ -4576,10 +4690,11 @@ def get_cluster_autostop_event(
         namespace = kubernetes_utils.get_namespace_from_config(provider_config)
         context = kubernetes_utils.get_control_context_from_config(
             provider_config)
-        events = kubernetes.core_api(context).list_namespaced_event(
-            namespace,
-            field_selector=f'reason={AUTOSTOP_EVENT_REASON}',
-            _request_timeout=kubernetes.API_TIMEOUT).items
+        events = reads.core_api(
+            context, consistency=reads.FRESH).list_namespaced_event(
+                namespace,
+                field_selector=f'reason={AUTOSTOP_EVENT_REASON}',
+                _request_timeout=kubernetes.API_TIMEOUT).items
     except Exception as e:  # pylint: disable=broad-except
         logger.debug(f'Failed to read autodown event for '
                      f'{cluster_name_on_cloud}: {e}')
@@ -4916,10 +5031,11 @@ def _record_pod_missing_events(context: Optional[str], namespace: str,
     if last_scheduled_node is not None:
         node_field_selector = ('involvedObject.kind=Node,'
                                f'involvedObject.name={last_scheduled_node}')
-        node_events = kubernetes.core_api(context).list_namespaced_event(
-            namespace,
-            field_selector=node_field_selector,
-            _request_timeout=kubernetes.API_TIMEOUT).items
+        node_events = reads.core_api(
+            context, consistency=reads.CACHED).list_namespaced_event(
+                namespace,
+                field_selector=node_field_selector,
+                _request_timeout=kubernetes.API_TIMEOUT).items
         node_events = sorted(
             kubernetes_utils.events_since(node_events, since),
             key=lambda event: event.metadata.creation_timestamp,
@@ -5286,10 +5402,32 @@ def _deleted_pods_error(
     return config_lib.KubernetesError(message)
 
 
-def list_namespaced_pod(context: Optional[str], namespace: str,
-                        cluster_name_on_cloud: str, is_ssh: bool, identity: str,
-                        label_selector: str) -> List[Any]:
-    # Get all the pods with the label skypilot-cluster-name: <cluster_name>
+def list_namespaced_pod(
+    context: Optional[str],
+    namespace: str,
+    cluster_name_on_cloud: str,
+    is_ssh: bool,
+    identity: str,
+    label_selector: str,
+    cache_accepts: Optional[Callable[[List[Any]], bool]] = None,
+) -> List[Any]:
+    """Lists the pods matching label_selector.
+
+    Args:
+        cache_accepts: None reads the API server. Otherwise a cached answer is
+            returned when cache_accepts(pods) is true, and any other answer is
+            read again from the API server.
+    """
+
+    def read(consistency: reads.Consistency) -> reads.ReadResult:
+        return reads.list_objects(context,
+                                  reads.PODS,
+                                  namespace=namespace,
+                                  label_selector=label_selector,
+                                  consistency=consistency,
+                                  convert=kubernetes_utils.k8s_pod_from_dict,
+                                  attempts=1)
+
     try:
         # log the query parameters we pass to the k8s api
         logger.debug(f'Querying k8s api for pods:\n'
@@ -5297,19 +5435,19 @@ def list_namespaced_pod(context: Optional[str], namespace: str,
                      f'namespace: {namespace}\n'
                      f'label selector:`{label_selector}`.')
 
-        response = kubernetes.core_api(context).list_namespaced_pod(
-            namespace,
-            label_selector=label_selector,
-            _request_timeout=kubernetes.API_TIMEOUT)
+        result = read(reads.FRESH if cache_accepts is None else reads.CACHED)
+        if (cache_accepts is not None and
+                result.source == reads.SOURCE_CACHE and
+                not cache_accepts(result.items)):
+            result = read(reads.FRESH)
 
         # log PodList response info
         if sky_logging.logging_enabled(logger, sky_logging.DEBUG):
             logger.debug(f'k8s api response for `{label_selector}`:\n'
-                         f'apiVersion={response.api_version}, '
-                         f'kind={response.kind},\n'
-                         f'metadata={response.metadata}')
+                         f'source={result.source}, reason={result.reason}, '
+                         f'resourceVersion={result.resource_version}')
 
-        pods = response.items
+        pods = result.items
 
         # log detailed Pod info
         if sky_logging.logging_enabled(logger, sky_logging.DEBUG):
@@ -5330,23 +5468,20 @@ def list_namespaced_pod(context: Optional[str], namespace: str,
                              f'pod.status={pod.status}')
         return pods
 
-    except kubernetes.max_retry_error():
+    except exceptions.KubeAPIUnreachableError as e:
+        if is_ssh:
+            node_pool = common_utils.removeprefix(context,
+                                                  'ssh-') if context else ''
+            hint = (f'Please check if the SSH Node Pool {node_pool} is up and '
+                    'accessible. To debug, run `sky check ssh` to check the '
+                    'status of the SSH Node Pool.')
+        else:
+            hint = (f'Check if the {identity} in context {context} is up and '
+                    'accessible.')
         with ux_utils.print_exception_no_traceback():
-            if is_ssh:
-                node_pool = common_utils.removeprefix(context,
-                                                      'ssh-') if context else ''
-                msg = (
-                    f'Cannot connect to SSH Node Pool {node_pool}. '
-                    'Please check if the SSH Node Pool is up and accessible. '
-                    'To debug, run `sky check ssh` to check the status of '
-                    'the SSH Node Pool.')
-            else:
-                ctx = kubernetes_utils.get_current_kube_config_context_name()
-                msg = (f'Network error - check if the {identity} in '
-                       f'context {ctx} is up and accessible.')
             raise exceptions.ClusterStatusFetchingError(
-                f'Failed to query cluster {cluster_name_on_cloud!r} status. ' +
-                msg) from None
+                f'Failed to query cluster {cluster_name_on_cloud!r} status: '
+                f'{common_utils.format_exception(e)} {hint}') from None
     except Exception as e:  # pylint: disable=broad-except
         with ux_utils.print_exception_no_traceback():
             raise exceptions.ClusterStatusFetchingError(
@@ -5385,10 +5520,25 @@ def query_instances(
     identity = 'SSH Node Pool' if is_ssh else 'Kubernetes cluster'
     label_selector = (f'{constants.TAG_SKYPILOT_CLUSTER_NAME}='
                       f'{cluster_name_on_cloud}')
+    # Find the list of pod names that should be there
+    # from k8s services. Filter duplicates as -ssh service
+    # creates a duplicate entry.
+    target_pod_names = {
+        service['spec']['selector']['component']
+        for service in provider_config.get('services', [])
+    }
 
     attempts = 0
-    pods = list_namespaced_pod(context, namespace, cluster_name_on_cloud,
-                               is_ssh, identity, label_selector)
+    pods = list_namespaced_pod(
+        context,
+        namespace,
+        cluster_name_on_cloud,
+        is_ssh,
+        identity,
+        label_selector,
+        # Verifying a teardown must not see pods a stale cache still holds.
+        cache_accepts=((lambda pods: _all_pods_up(pods, target_pod_names))
+                       if non_terminated_only else None))
     # When we see no pods returned from the k8s api, we assume the pods have
     # been terminated by the user directly and mark the cluster as terminated
     # in the global user state.
@@ -5450,15 +5600,6 @@ def query_instances(
         pod_name = pod.metadata.name
         cluster_status[pod_name] = (pod_status, reason)
 
-    # Find the list of pod names that should be there
-    # from k8s services. Filter duplicates as -ssh service
-    # creates a duplicate entry.
-    target_pod_names = list(
-        set([
-            service['spec']['selector']['component']
-            for service in provider_config.get('services', [])
-        ]))
-
     first_pod = True
     for target_pod_name in target_pod_names:
         if target_pod_name not in cluster_status:
@@ -5472,6 +5613,20 @@ def query_instances(
                 cluster_status[target_pod_name] = (None, reason)
 
     return cluster_status
+
+
+def _all_pods_up(pods: List[Any], target_pod_names: Set[str]) -> bool:
+    """Whether every expected pod is present, Running and healthy."""
+    if not pods:
+        return False
+    # Services select pods by component label; a Deployment's pod has a
+    # generated name.
+    present = ({pod.metadata.name for pod in pods} |
+               {(pod.metadata.labels or {}).get('component') for pod in pods})
+    if not target_pod_names <= present:
+        return False
+    return all(pod.status.phase == 'Running' and pod.metadata.deletion_timestamp
+               is None and _get_pod_health_issues(pod) is None for pod in pods)
 
 
 def get_command_runners(

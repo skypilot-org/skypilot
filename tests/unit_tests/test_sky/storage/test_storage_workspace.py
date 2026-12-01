@@ -29,6 +29,7 @@ from sky.serve import serve_utils
 from sky.serve import service
 from sky.serve.server import impl as serve_impl
 from sky.skylet import constants
+from sky.utils import dag_utils
 from sky.utils import resource_checker
 from sky.utils import status_lib
 from sky.utils import status_lib as status_lib_mod
@@ -507,6 +508,80 @@ class TestOnTheController:
         assert global_user_state.get_storage_by_name('st-b') is None
 
 
+def _add_predating_workspaces(name: str) -> None:
+    """A row as the workspace migration left it: no creator, in default."""
+    _add(name, _ALICE, 'ws-a')
+    engine = global_user_state._db_manager.get_engine()
+    with engine.begin() as conn:
+        conn.execute(
+            sqlalchemy.text('UPDATE storage SET user_hash = NULL, '
+                            'workspace = :ws WHERE name = :name'), {
+                                'ws': constants.SKYPILOT_DEFAULT_WORKSPACE,
+                                'name': name
+                            })
+
+
+class TestPredatesWorkspaces:
+    """Storage from before workspaces is in default, so its owner may be
+    refused; the refusal says to ask an admin to move it."""
+
+    _IN_REQUEST = 'sky.data.storage.common_utils.is_in_request_context'
+    _ACCESS = 'sky.workspaces.core.get_workspace_access_sets'
+    _ACTIVE = 'sky.data.storage.skypilot_config.get_active_workspace'
+    _HINT = 'ask an admin to move it'
+
+    @pytest.fixture(autouse=True)
+    def _not_an_admin(self):
+        with mock.patch('sky.workspaces.core.get_readable_workspace_names',
+                        return_value=_ACCESS_SETS[0]):
+            yield
+
+    def _refusal(self, name, access_sets, in_request=True, active='ws-a'):
+        with mock.patch(self._IN_REQUEST, return_value=in_request), \
+             mock.patch(self._ACCESS, return_value=access_sets), \
+             mock.patch(self._ACTIVE, return_value=active):
+            with pytest.raises(exceptions.StorageSpecError) as info:
+                storage_lib._get_accessible_handle(name)
+        return str(info.value)
+
+    def test_unreadable(self, isolated_database):
+        _add_predating_workspaces('st')
+        message = self._refusal('st', _ACCESS_SETS)
+        assert self._HINT in message
+        assert 'Otherwise, choose another name.' in message
+        # The caller cannot read default, so it is not named.
+        assert constants.SKYPILOT_DEFAULT_WORKSPACE not in message
+
+    def test_read_only(self, isolated_database):
+        _add_predating_workspaces('st')
+        message = self._refusal(
+            'st', ({'ws-a', constants.SKYPILOT_DEFAULT_WORKSPACE}, {'ws-a'}))
+        assert 'read-only for you' in message
+        assert self._HINT in message
+
+    def test_on_the_controller(self, isolated_database):
+        _add_predating_workspaces('st')
+        message = self._refusal('st', _ACCESS_SETS, in_request=False)
+        assert "not found in workspace 'ws-a'" in message
+        assert self._HINT in message
+
+    def test_storage_with_a_creator_has_no_hint(self, isolated_database):
+        _add('st', _BOB, constants.SKYPILOT_DEFAULT_WORKSPACE)
+        message = self._refusal('st', _ACCESS_SETS)
+        assert self._HINT not in message
+        assert message.endswith('Choose another name.')
+
+    def test_moved_storage_has_no_hint(self, isolated_database):
+        """An admin moved it out of default: where it is now is right."""
+        _add_predating_workspaces('st')
+        engine = global_user_state._db_manager.get_engine()
+        with engine.begin() as conn:
+            conn.execute(
+                sqlalchemy.text("UPDATE storage SET workspace = 'ws-b'"))
+        message = self._refusal('st', _ACCESS_SETS)
+        assert self._HINT not in message
+
+
 class _Proceeded(Exception):
     """Raised by the first step after the storage check, to stop there."""
 
@@ -521,7 +596,7 @@ class TestJobsLaunch:
     _ACCESS = 'sky.workspaces.core.get_workspace_access_sets'
     _ACTIVE = 'sky.data.storage.skypilot_config.get_active_workspace'
     _NEXT_STEP = ('sky.jobs.server.core.clouds.Kubernetes.'
-                  'check_request_keeps_server_none')
+                  'check_request_keeps_server_identity')
 
     @staticmethod
     def _launch(storage_name=None, source=None, persistent=False):
@@ -532,6 +607,7 @@ class TestJobsLaunch:
                                          persistent=persistent)
         })
         return jobs_core._launch(task,
+                                 dag_utils.convert_entrypoint_to_dag(task), {},
                                  name=None,
                                  pool=None,
                                  num_jobs=None,
@@ -663,11 +739,17 @@ class TestServeUpdate:
     version included, in the active workspace."""
 
     _ACTIVE = 'sky.serve.server.impl.skypilot_config.get_active_workspace'
+    # The first step after the workspace check.
+    _NEXT_STEP = ('sky.serve.server.impl.clouds.Kubernetes.'
+                  'check_request_keeps_server_identity')
 
     @contextlib.contextmanager
-    def _env(self, record, active):
+    def _env(self, record, active, routed=None):
+        """``routed``: the workspace the policy routes the update to; the
+        active one is then not mocked, so the update really enters it."""
         task = mock.MagicMock()
-        task.validate.side_effect = _Proceeded
+        active_ctx = (mock.patch(self._ACTIVE, return_value=active)
+                      if routed is None else contextlib.nullcontext())
         with mock.patch('sky.serve.server.impl.controller_utils.'
                         'get_controller_for_pool'), \
              mock.patch('sky.serve.server.impl.backend_utils.'
@@ -680,37 +762,85 @@ class TestServeUpdate:
                             spec=backends.CloudVmRayBackend)), \
              mock.patch('sky.serve.server.impl._get_service_record',
                         return_value=record), \
-             mock.patch(self._ACTIVE, return_value=active):
-            yield task
+             mock.patch('sky.serve.server.impl.serve_utils.'
+                        'validate_service_task'), \
+             mock.patch('sky.serve.server.impl.admin_policy_utils.apply',
+                        side_effect=lambda t, **_: (mock.MagicMock(tasks=[t]), {
+                            'active_workspace': routed or active
+                        })) as apply, \
+             active_ctx, \
+             mock.patch(self._NEXT_STEP, side_effect=_Proceeded) as next_step:
+            yield task, next_step, apply
 
     def test_update_from_another_workspace_is_refused(self):
-        with self._env({'workspace': 'ws-a'}, active='default') as task:
+        with self._env({'workspace': 'ws-a'},
+                       active='default') as (task, next_step, _):
             with pytest.raises(ValueError,
                                match="'svc' runs in workspace 'ws-a' and the "
                                "active workspace is 'default'"):
                 serve_impl.update(task, 'svc')
-        task.validate.assert_not_called()
+        next_step.assert_not_called()
 
     def test_update_from_the_services_workspace_proceeds(self):
-        with self._env({'workspace': 'ws-a'}, active='ws-a') as task:
+        with self._env({'workspace': 'ws-a'}, active='ws-a') as (task, _, _):
             with pytest.raises(_Proceeded):
                 serve_impl.update(task, 'svc')
 
     def test_controller_that_reports_no_workspace_is_not_held(self):
         """An older controller, or one whose config a pod restart lost."""
         for record in ({}, {'workspace': None}):
-            with self._env(record, active='default') as task:
+            with self._env(record, active='default') as (task, _, _):
                 with pytest.raises(_Proceeded):
                     serve_impl.update(task, 'svc')
 
     def test_workspace_recorded_by_name_is_resolved(self):
-        with self._env({'workspace': 'Alpha'}, active='ws-a') as task, \
+        with self._env({'workspace': 'Alpha'}, active='ws-a') as (task, _, _), \
              mock.patch('sky.skypilot_config._loaded_workspaces',
                         return_value={'ws-a': {
                             'name': 'Alpha'
                         }}):
             with pytest.raises(_Proceeded):
                 serve_impl.update(task, 'svc')
+
+    def test_update_the_policy_routes_to_the_services_workspace_proceeds(self):
+        """The request is in default; the policy routes it to ws-a."""
+        with self._env({'workspace': 'ws-a'}, active='default',
+                       routed='ws-a') as (task, next_step, apply):
+            with pytest.raises(_Proceeded):
+                serve_impl.update(task, 'svc')
+        next_step.assert_called_once()
+        assert apply.call_args.kwargs['existing_resource'] == ("service 'svc'",
+                                                               'ws-a')
+
+    def test_workers_only_update_is_not_held(self):
+        """`jobs pool apply --workers N` loads the pool's own task, which
+        makes no storage."""
+        record = {
+            'workspace': 'ws-a',
+            'yaml_content': 'pool:\n  workers: 1\nrun: echo\n'
+        }
+        with self._env(record, active='default') as (_, next_step, _):
+            with pytest.raises(_Proceeded):
+                serve_impl.update(None, 'svc', workers=2, pool=True)
+        next_step.assert_called_once()
+
+    def test_workers_only_update_with_an_ambiguous_name_proceeds(self):
+        """A name two workspaces share stops an update with a task, not a
+        workers-only one."""
+        record = {
+            'workspace': 'Alpha',
+            'yaml_content': 'pool:\n  workers: 1\nrun: echo\n'
+        }
+        two_alphas = {'ws-a': {'name': 'Alpha'}, 'ws-b': {'name': 'Alpha'}}
+        with self._env(record, active='default') as (task, next_step, apply), \
+             mock.patch('sky.skypilot_config._loaded_workspaces',
+                        return_value=two_alphas):
+            with pytest.raises(ValueError, match='More than one workspace'):
+                serve_impl.update(task, 'svc', pool=True)
+            with pytest.raises(_Proceeded):
+                serve_impl.update(None, 'svc', workers=2, pool=True)
+        next_step.assert_called_once()
+        assert apply.call_args.kwargs['existing_resource'] is None
 
     def test_update_without_a_task_is_not_held(self):
         """`jobs pool apply --workers N` makes no storage. Stopped by the
@@ -758,13 +888,15 @@ class TestServeStorage:
              mock.patch('sky.serve.server.impl.dag_utils.'
                         'convert_entrypoint_to_dag', return_value=dag), \
              mock.patch('sky.serve.server.impl.admin_policy_utils.apply',
-                        return_value=(dag, {})), \
+                        return_value=(dag, {
+                            'active_workspace': active
+                        })), \
              mock.patch('sky.serve.server.impl.serve_utils.'
                         'validate_service_task'), \
              mock.patch('sky.serve.server.impl.clouds.Kubernetes.'
-                        'check_request_keeps_server_none'), \
+                        'check_request_keeps_server_identity'), \
              mock.patch('sky.serve.server.impl.clouds.Kubernetes.'
-                        'check_task_keeps_server_none'), \
+                        'check_task_keeps_server_identity'), \
              mock.patch('sky.serve.server.impl.controller_utils.'
                         'get_controller_for_pool'), \
              mock.patch('sky.serve.server.impl.backend_utils.'
@@ -808,8 +940,8 @@ class TestServeStorage:
 
 
 class TestServeStatusWorkspace:
-    """`status` lists every user's services; the workspace of one in a
-    workspace the caller cannot read is not shown."""
+    """`status` leaves out services in workspaces the caller cannot
+    read."""
 
     _READABLE = 'sky.workspaces.core.get_readable_workspace_names'
 
@@ -842,11 +974,11 @@ class TestServeStatusWorkspace:
         'load_balancer_port': None
     }]
 
-    def test_unreadable_workspaces_are_withheld(self):
+    def test_unreadable_workspaces_are_left_out(self):
         with self._env(self._RECORDS), \
              mock.patch(self._READABLE, return_value={'ws-a'}):
             records = serve_impl.status()
-        assert [r['workspace'] for r in records] == ['ws-a', None]
+        assert [r['workspace'] for r in records] == ['ws-a']
 
     def test_admin_sees_every_workspace(self):
         with self._env(self._RECORDS), \
@@ -907,7 +1039,7 @@ class TestWorkspaceDeletion:
 
     def test_storage_blocks_deletion(self, isolated_database):
         _add('st-a', _ALICE, 'ws-a')
-        with mock.patch(self._ACTIVE, return_value=([], [])):
+        with mock.patch(self._ACTIVE, return_value=([], [], [])):
             with pytest.raises(ValueError, match='st-a'):
                 resource_checker.check_no_active_resources_for_workspaces([
                     ('ws-a', 'delete')
@@ -915,7 +1047,7 @@ class TestWorkspaceDeletion:
 
     def test_update_and_other_workspaces_pass(self, isolated_database):
         _add('st-a', _ALICE, 'ws-a')
-        with mock.patch(self._ACTIVE, return_value=([], [])):
+        with mock.patch(self._ACTIVE, return_value=([], [], [])):
             resource_checker.check_no_active_resources_for_workspaces([
                 ('ws-a', 'update'), ('ws-b', 'delete')
             ])

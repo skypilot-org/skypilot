@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from sky import sky_logging
 from sky.adaptors import kubernetes
+from sky.provision.kubernetes import reads
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.utils import common_utils
 
@@ -254,10 +255,11 @@ def _read_configmap(context: Optional[str], namespaces: List[str],
     name = configmap_name(shape)
     for namespace in namespaces:
         try:
-            cm = kubernetes.core_api(context).read_namespaced_config_map(
-                name=name,
-                namespace=namespace,
-                _request_timeout=kubernetes.API_TIMEOUT)
+            cm = reads.core_api(
+                context, consistency=reads.FRESH).read_namespaced_config_map(
+                    name=name,
+                    namespace=namespace,
+                    _request_timeout=kubernetes.API_TIMEOUT)
         except kubernetes.api_exception() as e:
             if e.status in (403, 404):
                 continue
@@ -287,7 +289,8 @@ def candidate_shapes(context: Optional[str], k8s_acc_label_key: Optional[str],
         return set()
     node_selector = node_selector or {}
     shapes = set()
-    for node in kubernetes_utils.get_kubernetes_nodes(context=context):
+    for node in kubernetes_utils.get_kubernetes_nodes(context=context,
+                                                      consistency=reads.CACHED):
         labels = node.metadata.labels or {}
         if labels.get(k8s_acc_label_key) not in k8s_acc_label_values:
             continue

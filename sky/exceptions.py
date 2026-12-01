@@ -184,6 +184,14 @@ class ResourcesUnavailableError(Exception):
         return self
 
 
+class KubernetesResourceNotServedError(Exception):
+    """The Kubernetes API server does not serve a resource type.
+
+    For example, the CRD that defines it is not installed.
+    """
+    pass
+
+
 class KubeAPIUnreachableError(ResourcesUnavailableError):
     """Raised when the Kubernetes API is currently unreachable.
 
@@ -389,6 +397,11 @@ class NotSupportedError(Exception):
     pass
 
 
+class QueueCursorNotSupportedError(NotSupportedError):
+    """Raised when the managed jobs queue cannot be paged by `after_job_id`."""
+    pass
+
+
 class StorageError(Exception):
     pass
 
@@ -527,7 +540,7 @@ class WorkspaceAmbiguousError(SkyPilotExcludeArgsBaseException):
     `sky workspace use <name>` or `~/.sky/config.yaml`. The `--workspace`
     flag is listed as a footnote because it only exists on the launch
     commands (`sky launch` / `sky jobs launch`); listing it as a main
-    fix would mislead users running `sky status` / `sky queue` / etc.
+    fix would mislead users of the other commands that write.
 
     `note` is an optional drift explanation populated when the user has a
     saved preference that is no longer accessible — so the user understands
@@ -833,6 +846,11 @@ class StorageReadOnlyError(StorageSpecError, PermissionDeniedError):
     pass
 
 
+class QueueNotAllowedError(PermissionDeniedError):
+    """Raised when a job's queue is not in its workspace's allowed queues."""
+    pass
+
+
 class InfraTargetNotFoundError(ValueError):
     """Raised when a named Kubernetes context or Slurm cluster is not found.
 
@@ -910,6 +928,34 @@ class SkyletMethodNotImplementedError(Exception):
 class SkyletUnavailableError(Exception):
     """Raised when the Skylet gRPC server is unreachable."""
     pass
+
+
+class PoolRefusedError(Exception):
+    """The jobs controller refused a pool for the job's workspace.
+
+    Raised and handled on the API server, which words the error the user sees.
+    """
+
+    def __init__(self, exists: bool, workspace: Optional[str]) -> None:
+        # The workspace stays out of the message: it may be one the caller
+        # cannot read, and a chained exception's message reaches the client.
+        super().__init__('Pool refused by the jobs controller.')
+        self.exists = exists
+        self.workspace = workspace
+
+
+class UserIdConflictError(Exception):
+    """A user's id is already held by a user with a different name."""
+
+    def __init__(self, user_id: str, existing_name: Optional[str],
+                 incoming_name: str) -> None:
+        # The existing name stays out of the message: it is another user's
+        # identity, and callers may surface the message to the client.
+        super().__init__(f'User id {user_id} for {incoming_name!r} is already '
+                         'held by another user.')
+        self.user_id = user_id
+        self.existing_name = existing_name
+        self.incoming_name = incoming_name
 
 
 # Exception types that indicate gRPC failed and the caller should fall
