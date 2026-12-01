@@ -121,8 +121,7 @@ class TestEnabledCloudsWorkspacePermission:
         """Reporting a workspace's enabled clouds is a read.
 
         Checking at write level would deny a workspace the caller can
-        legitimately see (read-only visibility for non-members) and, via
-        `enabled_clouds_batch`, fail the whole fan-out.
+        legitimately see (read-only visibility for non-members).
         """
         mock_user = models.User(id='user-1', name='User1')
         with mock.patch('sky.core.common_utils.get_current_user',
