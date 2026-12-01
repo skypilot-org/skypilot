@@ -319,7 +319,7 @@ The roles themselves are left in place. A binding is kept when:
 - it was modified after SkyPilot created it (its role or subjects changed);
 - a jobs or serve controller in the namespace still runs as
   ``skypilot-service-account``: one started before v0.14.3, or one whose
-  ``remote_identity`` named ``skypilot-service-account`` before this release.
+  ``remote_identity`` named ``skypilot-service-account`` before v1.0.0.
   All four stay until that controller is torn down; recreated, it gets the
   controller account;
 - it is ``skypilot-service-account-role-binding`` and the namespace has no

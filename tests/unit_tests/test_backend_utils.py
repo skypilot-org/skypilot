@@ -1068,78 +1068,75 @@ def test_glob_does_not_report_hidden_managed_clusters_as_missing(
     assert not any('not found' in str(call) for call in info.call_args_list)
 
 
+def _k8s_cluster_yaml(account, bindings):
+    """A Kubernetes cluster yaml whose pods run as `account`."""
+    return yaml_utils.dump_yaml_str({
+        'cluster_name': 'c',
+        'provider': {
+            'type': 'external',
+            'namespace': 'ns',
+            'autoscaler_service_account': {
+                'metadata': {
+                    'name': account
+                }
+            },
+            **{
+                key: {
+                    'metadata': {
+                        'name': name
+                    }
+                } for key, name in bindings.items()
+            },
+        },
+        'available_node_types': {
+            'ray_head_default': {
+                'node_config': {
+                    'spec': {
+                        'serviceAccountName': account
+                    }
+                }
+            }
+        },
+    })
+
+
+_SA = 'skypilot-service-account'
+_OLD_RBAC = {
+    'autoscaler_role_binding': f'{_SA}-role-binding',
+    'autoscaler_cluster_role_binding': f'{_SA}-cluster-role-binding',
+}
+
+
 @pytest.mark.parametrize(
-    'from_new,expected_binding,expected_crb',
+    'cluster_name,new_account,expected',
     [
         # A workload relaunch renders the current RBAC, leaving out what the
         # current template leaves out.
-        (backend_utils._K8S_WORKLOAD_RBAC_KEYS_FROM_NEW_RENDER,
-         'skypilot-service-account-workload-role-binding', None),
+        ('my-cluster', _SA, {
+            'autoscaler_role_binding': f'{_SA}-workload-role-binding'
+        }),
         # A controller keeps what it was launched with.
-        ((), 'skypilot-service-account-role-binding',
-         'skypilot-service-account-cluster-role-binding'),
+        ('sky-jobs-controller-1a2b3c4d', _SA, _OLD_RBAC),
+        ('sky-serve-controller-1a2b3c4d', _SA, _OLD_RBAC),
+        # The pods keep the old account; RBAC rendered for another one would
+        # bind an account the cluster does not run as.
+        ('my-cluster', 'my-sa', _OLD_RBAC),
     ])
-def test_replace_yaml_dicts_takes_kubernetes_rbac_from_the_new_render(
-        from_new, expected_binding, expected_crb):
-    old = yaml_utils.dump_yaml_str({
-        'cluster_name': 'c',
-        'provider': {
-            'type': 'external',
-            'namespace': 'ns',
-            'autoscaler_role_binding': {
-                'metadata': {
-                    'name': 'skypilot-service-account-role-binding'
-                }
-            },
-            'autoscaler_cluster_role_binding': {
-                'metadata': {
-                    'name': 'skypilot-service-account-cluster-role-binding'
-                }
-            },
-        },
-        'available_node_types': {
-            'ray_head_default': {
-                'node_config': {
-                    'spec': {
-                        'serviceAccountName': 'old-sa'
-                    }
-                }
-            }
-        },
-    })
-    new = yaml_utils.dump_yaml_str({
-        'cluster_name': 'c',
-        'provider': {
-            'type': 'external',
-            'namespace': 'ns',
-            'autoscaler_role_binding': {
-                'metadata': {
-                    'name': 'skypilot-service-account-workload-role-binding'
-                }
-            },
-        },
-        'available_node_types': {
-            'ray_head_default': {
-                'node_config': {
-                    'spec': {
-                        'serviceAccountName': 'new-sa'
-                    }
-                }
-            }
-        },
-    })
+def test_relaunch_takes_kubernetes_rbac_from_the_new_render(
+        cluster_name, new_account, expected):
+    old = _k8s_cluster_yaml(_SA, _OLD_RBAC)
+    new = _k8s_cluster_yaml(
+        new_account,
+        {'autoscaler_role_binding': f'{new_account}-workload-role-binding'})
     out = yaml_utils.read_yaml_str(
-        backend_utils._replace_yaml_dicts(  # pylint: disable=protected-access
-            new,
-            old,
-            backend_utils._RAY_YAML_KEYS_TO_RESTORE_FOR_BACK_COMPATIBILITY,  # pylint: disable=protected-access
-            backend_utils._RAY_YAML_KEYS_TO_RESTORE_EXCEPTIONS,  # pylint: disable=protected-access
-            from_new))
+        backend_utils._restore_existing_cluster_yaml(  # pylint: disable=protected-access
+            cluster_name, new, old))
     provider = out['provider']
-    assert provider['autoscaler_role_binding']['metadata'][
-        'name'] == expected_binding
-    assert (provider.get('autoscaler_cluster_role_binding',
-                         {}).get('metadata', {}).get('name') == expected_crb)
+    assert {
+        key: provider[key]['metadata']['name']
+        for key in backend_utils._K8S_WORKLOAD_RBAC_KEYS_FROM_NEW_RENDER  # pylint: disable=protected-access
+        if key in provider
+    } == expected
     # The pod spec is still the old one.
     assert out['available_node_types']['ray_head_default']['node_config'][
-        'spec']['serviceAccountName'] == 'old-sa'
+        'spec']['serviceAccountName'] == _SA

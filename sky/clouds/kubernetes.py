@@ -1260,9 +1260,11 @@ class Kubernetes(clouds.Cloud):
                     requested != k8s_service_account_name):
                 logger.info(f'`remote_identity: {requested}` names one of '
                             'SkyPilot\'s own service accounts; cluster '
-                            f'{cluster_name.display_name!r} uses '
+                            f'{cluster_name.display_name!r} gets '
                             f'{k8s_service_account_name!r}, the one for its '
-                            'kind of cluster.')
+                            'kind of cluster, unless it already exists: an '
+                            'existing cluster keeps the account it was '
+                            'launched with.')
         else:
             # An operator-supplied account owns its own permissions; SkyPilot
             # creates and reconciles nothing for it, controller or not.

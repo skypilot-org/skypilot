@@ -6,7 +6,6 @@ import os
 from typing import (Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple,
                     Union)
 
-from sky import global_user_state
 from sky.adaptors import kubernetes
 from sky.provision import common
 from sky.provision import constants as provision_constants
@@ -58,6 +57,9 @@ def bootstrap_instances(
         # here.
         _configure_autoscaler_service_account(namespace, context,
                                               config.provider_config)
+        # Set when the workload Role could not be created: the legacy
+        # bindings are then all the pods have, so none is removed.
+        rbac_fallback = False
         try:
             _configure_autoscaler_role(namespace,
                                        context,
@@ -72,6 +74,7 @@ def bootstrap_instances(
             if not _workload_role_forbidden_with_legacy_binding(
                     e, namespace, context, config.provider_config):
                 raise
+            rbac_fallback = True
         _configure_autoscaler_cluster_role(namespace, context,
                                            config.provider_config)
         _configure_autoscaler_cluster_role_binding(namespace, context,
@@ -116,7 +119,8 @@ def bootstrap_instances(
         # Last: a relaunch restoring an older provider block re-creates
         # legacy bindings above. A controller (re)launched as the workload
         # account is itself a legacy controller and still needs them.
-        if not (requested_service_account
+        if not rbac_fallback and not (
+                requested_service_account
                 == kubernetes_utils.DEFAULT_SERVICE_ACCOUNT_NAME and
                 common_lib.is_controller_name(cluster_name)):
             remove_legacy_workload_bindings(namespace, context)
@@ -635,10 +639,10 @@ def find_legacy_controllers(namespace: str,
     """Controller pods and Deployments running as the workload account.
 
     Controllers started before v0.14.3, or whose remote_identity named
-    skypilot-service-account before it was mapped by cluster kind, run as that
-    account and get their permissions from the legacy bindings, which must
-    stay until such a controller is recreated. Reads FRESH: a cached list can
-    miss a just-created controller pod.
+    skypilot-service-account before v1.0.0, run as that account and get their
+    permissions from the legacy bindings, which must stay until such a
+    controller is recreated. Reads FRESH: a cached list can miss a
+    just-created controller pod.
 
     Returns:
         '<kind>/<name>' for each one found.
@@ -655,29 +659,20 @@ def find_legacy_controllers(namespace: str,
     deployments = reads.apps_api(
         context, consistency=reads.FRESH).list_namespaced_deployment(
             namespace, label_selector=label).items
-    candidates = []
+    found = []
     for kind, obj, spec in (
         [('pod', p, p.spec) for p in pods] +
         [('deployment', d, d.spec.template.spec) for d in deployments]):
         # The label is name_on_cloud. On Kubernetes its 42-character limit
         # leaves a controller's display name, and so its prefix, untruncated.
+        # A look-alike user cluster from before such names were refused
+        # (e.g. `sky_jobs_controller_x`) also counts: it only defers the
+        # cleanup until it is torn down.
         cluster = (obj.metadata.labels or {}).get(label, '')
         if (spec.service_account_name == account and
                 common_lib.is_controller_name(cluster)):
-            candidates.append((kind, obj.metadata.name, cluster))
-    if not candidates:
-        return []
-    # A look-alike user cluster (e.g. `sky_jobs_controller_x`, refused only
-    # since) gets the same prefix; trust the display name where it is known.
-    display_names = {}
-    for record in global_user_state.get_clusters():
-        if record['handle'] is not None:
-            display_names[record['handle'].cluster_name_on_cloud] = (
-                record['name'])
-    return [
-        f'{kind}/{name}' for kind, name, cluster in candidates
-        if common_lib.is_controller_name(display_names.get(cluster, cluster))
-    ]
+            found.append(f'{kind}/{obj.metadata.name}')
+    return found
 
 
 class _LegacyBinding(NamedTuple):

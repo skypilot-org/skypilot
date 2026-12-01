@@ -219,8 +219,6 @@ class _FakeRbacApi:
         self.deleted = []
         self.list_consistency = {}
         self.pod_field_selector = None
-        # global_user_state.get_clusters() records.
-        self.clusters = []
         self.unexpected = []
         self._consistency = None
 
@@ -306,8 +304,6 @@ def _fake_apis(fake, authentication_api=None):
          mock.patch.object(config.kubernetes, 'auth_api', fake.write_api), \
          mock.patch.object(config.kubernetes, 'authentication_api',
                            authentication_api or fake.write_api), \
-         mock.patch.object(config.global_user_state, 'get_clusters',
-                           lambda: fake.clusters), \
          mock.patch.object(config, 'logger') as logger:
         yield logger
     assert not fake.unexpected, fake.unexpected
@@ -385,30 +381,20 @@ def test_nothing_is_listed_once_no_legacy_binding_is_left(leftover):
     assert not fake.reviews
 
 
-def _record(display, on_cloud):
-    return {
-        'name': display,
-        'handle': types.SimpleNamespace(cluster_name_on_cloud=on_cloud)
-    }
-
-
-@pytest.mark.parametrize(
-    'display,blocks',
-    [
-        # A user cluster named before look-alikes were refused.
-        ('sky_jobs_controller_x', False),
-        ('Sky-Serve-Controller-x', False),
-        ('sky-jobs-controller-1a2b3c4d', True),
-    ])
-def test_known_cluster_is_judged_by_its_display_name(display, blocks):
+@pytest.mark.parametrize('display', [
+    'sky_jobs_controller_x',
+    'Sky-Serve-Controller-x',
+    'sky-jobs-controller-1a2b3c4d',
+])
+def test_controller_prefix_on_the_cloud_blocks_cleanup(display):
+    """A look-alike from before such names were refused counts too: it only
+    defers the cleanup until it is torn down."""
     on_cloud = common_utils.make_cluster_name_on_cloud(
         display, kubernetes_cloud.Kubernetes.max_cluster_name_length())
-    assert common_lib.is_controller_name(on_cloud)
     fake = _FakeRbacApi()
     fake.pods.append(_pod('p', on_cloud, _SA))
-    fake.clusters = [_record(display, on_cloud), {'name': 'x', 'handle': None}]
     _cleanup(fake)
-    assert bool(fake.deleted) is not blocks
+    assert not fake.deleted
 
 
 @pytest.mark.parametrize(
@@ -710,6 +696,12 @@ def test_relaunch_with_an_old_provider_leaves_no_legacy_binding():
     assert not set(fake.bindings) & {(v[0], v[1]) for v in _LEGACY.values()}
 
 
+def test_controller_on_its_own_account_runs_the_cleanup():
+    calls = _bootstrap_order('skypilot-controller-service-account',
+                             cluster_name='sky-jobs-controller-1a2b3c4d-1a2b')
+    assert ('remove_legacy_workload_bindings', None) in calls
+
+
 def test_controller_relaunched_as_the_workload_account_keeps_the_bindings():
     """Its restored node_config still names the workload account, and it gets
     its permissions from the legacy bindings."""
@@ -782,19 +774,20 @@ def _bootstrap_forbidden(fake,
 
 @pytest.mark.parametrize('fail_at',
                          ['autoscaler_role', 'autoscaler_role_binding'])
-def test_forbidden_workload_role_falls_back_to_the_legacy_binding(fail_at):
+# The new binding may exist while its Role does not.
+@pytest.mark.parametrize('new_binding', [True, False])
+def test_forbidden_workload_role_falls_back_and_removes_nothing(
+        fail_at, new_binding):
+    """The legacy bindings are then all the pods have."""
     fake = _FakeRbacApi()
-    # Never created: the provisioner could not.
-    del fake.bindings[_NEW_BINDING]
+    if not new_binding:
+        del fake.bindings[_NEW_BINDING]
     warnings = _bootstrap_forbidden(fake, fail_at)
     assert len(warnings) == 1
     assert 'skypilot-workload-role ' in warnings[0]
     assert 'skypilot-service-account-workload-role-binding' in warnings[0]
     assert f'namespace {_NS}' in warnings[0]
-    # Pods autodown through it; the rest still go.
-    assert _deleted_names(fake) == {
-        _legacy_name(k) for k in _LEGACY if k != 'namespaced'
-    }
+    assert not fake.deleted
 
 
 @pytest.mark.parametrize('legacy', ['absent', 'unreadable'])
