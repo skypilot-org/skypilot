@@ -4210,6 +4210,8 @@ def _down_or_stop_clusters(
 
     successes: List[str] = []
     failures: List[Tuple[str, str]] = []
+    # A permission error is not one `--purge` gets past, and it exits nonzero.
+    denied: List[str] = []
 
     def _down_or_stop(name: str):
         success_progress = False
@@ -4224,9 +4226,12 @@ def _down_or_stop_clusters(
                     server_constants.REQUEST_NAME_PREFIX + operation)
                 progress.start()
             except (exceptions.NotSupportedError, exceptions.ClusterNotUpError,
-                    exceptions.CloudError) as e:
+                    exceptions.CloudError,
+                    exceptions.PermissionDeniedError) as e:
                 message = str(e)
                 failures.append((name, str(e)))
+                if isinstance(e, exceptions.PermissionDeniedError):
+                    denied.append(name)
             else:  # no exception raised
                 success_progress = True
                 message = (f'{colorama.Fore.GREEN}{operation} '
@@ -4274,9 +4279,12 @@ def _down_or_stop_clusters(
                 failures.append((name, str(e)))
             except (exceptions.NotSupportedError,
                     exceptions.ClusterOwnerIdentityMismatchError,
-                    exceptions.CloudError) as e:
+                    exceptions.CloudError,
+                    exceptions.PermissionDeniedError) as e:
                 message = str(e)
                 failures.append((name, str(e)))
+                if isinstance(e, exceptions.PermissionDeniedError):
+                    denied.append(name)
             else:  # no exception raised
                 message = (
                     f'{colorama.Fore.GREEN}{operation} cluster {name}...done.'
@@ -4332,11 +4340,13 @@ def _down_or_stop_clusters(
 
     if failures:
         failure_str = 'Cluster(s) failed. See details above.'
-        if down:
+        if down and len(denied) < len(failures):
             failure_str += (
                 ' If you want to ignore the errors and remove the '
                 'cluster(s) from the status table, use `sky down --purge`.')
         click.echo(failure_str)
+    if denied:
+        sys.exit(1)
 
 
 @cli.command(cls=_DocumentedCodeCommand)
