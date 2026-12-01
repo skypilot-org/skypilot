@@ -1907,6 +1907,17 @@ async def _may_skip_workspace_check(auth_user: Optional[models.User]) -> bool:
         return False
 
 
+async def _stamp_request_body_async(request_body: payloads.RequestBody,
+                                    auth_user: Optional[models.User],
+                                    is_skypilot_system: bool,
+                                    active_workspace: Optional[str]) -> str:
+    """`stamp_request_body` for the scheduling paths: decides first, off the
+    event loop, whether the request may skip the workspace check."""
+    skip = await _may_skip_workspace_check(auth_user)
+    return stamp_request_body(request_body, auth_user, is_skypilot_system,
+                              active_workspace, skip)
+
+
 async def prepare_request_async(
     request_id: str,
     request_name: request_names.RequestName,
@@ -1923,9 +1934,9 @@ async def prepare_request_async(
     ``active_workspace``: see `schedule_request_async`.
     """
     caller_usage.mark_request_scheduled()
-    skip = await _may_skip_workspace_check(auth_user)
-    user_id = stamp_request_body(request_body, auth_user, is_skypilot_system,
-                                 active_workspace, skip)
+    user_id = await _stamp_request_body_async(request_body, auth_user,
+                                              is_skypilot_system,
+                                              active_workspace)
     return await _create_request_async(request_id, request_name, request_body,
                                        func, request_cluster_name,
                                        schedule_type, user_id)
@@ -2005,9 +2016,9 @@ async def schedule_request_async(
             workspace.
     """
     caller_usage.mark_request_scheduled()
-    skip = await _may_skip_workspace_check(auth_user)
-    user_id = stamp_request_body(request_body, auth_user, is_skypilot_system,
-                                 active_workspace, skip)
+    user_id = await _stamp_request_body_async(request_body, auth_user,
+                                              is_skypilot_system,
+                                              active_workspace)
     if (schedule_type == api_requests.ScheduleType.SHORT and
             heavy_requests.enabled() and
             heavy_requests.is_heavy(request_name, request_body)):

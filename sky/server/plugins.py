@@ -209,9 +209,9 @@ class RBACRule:
             (`sky.users.permission.register_permission_authorizer`) that says
             the caller holds this permission, and every other blocklist rule
             matching the request names a permission the caller holds too.
-            Only honored on plain plugin paths: under `/plugins/`, the first
-            two segments after it literal, and only letters, digits, `_`, `-`
-            plus the `:param` and `*` wildcards.
+            Only honored on plain plugin paths: under `/plugins/`, no
+            wildcard in the first two segments after it, and only letters,
+            digits, `_`, `-` plus the `:param` and `*` wildcards.
             Such an endpoint acts on infrastructure, not on a workspace: as
             for an admin, the request is not checked against the caller's
             active workspace. It runs in the workspace passed as

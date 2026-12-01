@@ -3773,3 +3773,55 @@ class TestMaySkipWorkspaceCheck:
         service.may_skip_workspace_check.side_effect = (
             lambda *args: time.sleep(0.2) or True)
         assert self._decide(self._ALICE) is False
+
+
+def test_stamp_request_body_async_decides_the_skip_then_stamps(monkeypatch):
+    """The skip decided off the event loop is what the stamp uses, together
+    with the scheduling code's workspace."""
+    decided = []
+
+    async def may_skip(auth_user):
+        decided.append(auth_user.id)
+        return True
+
+    monkeypatch.setattr(executor, '_may_skip_workspace_check', may_skip)
+    executor.workspace_access.set_request_endpoint('/plugins/api/x/op', 'POST')
+    alice = models.User(id='abcd1234', name='alice')
+    body = _client_body('someone-elses')
+    user_id = asyncio.run(
+        executor._stamp_request_body_async(body, alice, False, 'team-b'))  # pylint: disable=protected-access
+    assert user_id == 'abcd1234'
+    assert decided == ['abcd1234']
+    assert body.workspace_access == workspace_constants.WORKSPACE_ACTION_NONE
+    assert body.override_skypilot_config['active_workspace'] == 'team-b'
+
+
+class _Stamped(Exception):
+    pass
+
+
+@pytest.mark.parametrize('entry', ['prepare', 'schedule'])
+def test_both_scheduling_paths_stamp_through_the_skip_decision(
+        monkeypatch, entry):
+    """`prepare_request_async` and `schedule_request_async` both stamp via
+    `_stamp_request_body_async`, passing the caller and the workspace."""
+    seen = []
+
+    async def stamp(request_body, auth_user, is_skypilot_system,
+                    active_workspace):
+        seen.append((auth_user.id, is_skypilot_system, active_workspace))
+        raise _Stamped()
+
+    monkeypatch.setattr(executor, '_stamp_request_body_async', stamp)
+    alice = models.User(id='abcd1234', name='alice')
+    kwargs = dict(request_id='r',
+                  request_name='plugins.op',
+                  request_body=_client_body(),
+                  func=lambda: None,
+                  auth_user=alice,
+                  active_workspace='team-b')
+    call = (executor.prepare_request_async
+            if entry == 'prepare' else executor.schedule_request_async)
+    with pytest.raises(_Stamped):
+        asyncio.run(call(**kwargs))
+    assert seen == [('abcd1234', False, 'team-b')]
