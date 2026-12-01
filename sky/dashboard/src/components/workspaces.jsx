@@ -782,9 +782,10 @@ export function Workspaces() {
     setPage(1);
   }, [searchQuery, sortConfig]);
 
-  // The list can shrink under the current page, e.g. after a delete.
+  // The list can shrink under the current page, e.g. after a delete. An
+  // updater, so it sees the reset to page 1 queued by the effect above.
   useEffect(() => {
-    if (page > totalPages) setPage(totalPages);
+    setPage((p) => Math.min(p, totalPages));
   }, [page, totalPages]);
 
   const handlePageSizeChange = (event) => {

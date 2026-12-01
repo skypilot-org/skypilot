@@ -154,14 +154,14 @@ test('a search matches every page and returns to page 1', async () => {
     fireEvent.click(nextPage());
   });
   expect(screen.getByText('21 – 25 of 25')).toBeTruthy();
-  // ws-05 is on page 1, ws-15 on page 2.
+  // 12 matches on pages 1 to 3: two pages, fewer than the page we were on.
   await act(async () => {
     fireEvent.change(screen.getByPlaceholderText('Filter workspaces'), {
-      target: { value: '5' },
+      target: { value: '1' },
     });
   });
-  expect(rowNames()).toEqual(['ws-05', 'ws-15']);
-  expect(screen.getByText('1 – 2 of 2')).toBeTruthy();
+  expect(screen.getByText('1 – 10 of 12')).toBeTruthy();
+  expect(rowNames()).toEqual(['ws-01', ...names(20).slice(10, 19)]);
 });
 
 test('the page size is remembered', async () => {
