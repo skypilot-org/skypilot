@@ -448,59 +448,62 @@ export function Workspaces() {
   };
 
   // Fetch clusters independently and update state progressively
-  const fetchClustersData = useCallback(async (workspaceNames) => {
-    try {
-      const allClusters = await dashboardCache.get(getClusters);
+  const fetchClustersData = useCallback(
+    async (workspaceNames, enabledCloudsMap) => {
+      try {
+        const allClusters = await dashboardCache.get(getClusters);
 
-      // Calculate per-workspace cluster stats
-      const workspaceClusterStats = {};
-      let totalRunningClusters = 0;
+        // Calculate per-workspace cluster stats
+        const workspaceClusterStats = {};
+        let totalRunningClusters = 0;
 
-      workspaceNames.forEach((wsName) => {
-        workspaceClusterStats[wsName] = {
-          totalClusterCount: 0,
-          runningClusterCount: 0,
-        };
-      });
-
-      (allClusters || []).forEach((cluster) => {
-        const wsName = cluster.workspace || 'default';
-        if (!workspaceClusterStats[wsName]) {
+        workspaceNames.forEach((wsName) => {
           workspaceClusterStats[wsName] = {
             totalClusterCount: 0,
             runningClusterCount: 0,
           };
-        }
-        workspaceClusterStats[wsName].totalClusterCount++;
-        if (cluster.status === 'RUNNING' || cluster.status === 'LAUNCHING') {
-          workspaceClusterStats[wsName].runningClusterCount++;
-          totalRunningClusters++;
-        }
-      });
+        });
 
-      // Update workspaceDetails with cluster data
-      setWorkspaceDetails((prev) => {
-        return prev.map((ws) => ({
-          ...ws,
-          totalClusterCount:
-            workspaceClusterStats[ws.name]?.totalClusterCount || 0,
-          runningClusterCount:
-            workspaceClusterStats[ws.name]?.runningClusterCount || 0,
+        (allClusters || []).forEach((cluster) => {
+          const wsName = cluster.workspace || 'default';
+          if (!workspaceClusterStats[wsName]) {
+            workspaceClusterStats[wsName] = {
+              totalClusterCount: 0,
+              runningClusterCount: 0,
+            };
+          }
+          workspaceClusterStats[wsName].totalClusterCount++;
+          if (cluster.status === 'RUNNING' || cluster.status === 'LAUNCHING') {
+            workspaceClusterStats[wsName].runningClusterCount++;
+            totalRunningClusters++;
+          }
+        });
+
+        // Update workspaceDetails with cluster data
+        setWorkspaceDetails((prev) => {
+          return prev.map((ws) => ({
+            ...ws,
+            totalClusterCount:
+              workspaceClusterStats[ws.name]?.totalClusterCount || 0,
+            runningClusterCount:
+              workspaceClusterStats[ws.name]?.runningClusterCount || 0,
+          }));
+        });
+
+        // Update global stats for clusters
+        setGlobalStats((prev) => ({
+          ...prev,
+          runningClusters: totalRunningClusters,
+          totalClusters: (allClusters || []).length,
         }));
-      });
-
-      // Update global stats for clusters
-      setGlobalStats((prev) => ({
-        ...prev,
-        runningClusters: totalRunningClusters,
-        totalClusters: (allClusters || []).length,
-      }));
-    } catch (error) {
-      console.error('Error fetching clusters:', error);
-    } finally {
-      setClustersLoading(false);
-    }
-  }, []);
+      } catch (error) {
+        console.error('Error fetching clusters:', error);
+      } finally {
+        setClustersLoading(false);
+      }
+    },
+    []
+  );
 
   // Fetch jobs independently and update state progressively
   const fetchJobsData = useCallback(async (workspaceNames) => {
