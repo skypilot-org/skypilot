@@ -3392,7 +3392,7 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                          kubernetes_utils.tpu_vms_per_slice(launched_resources))
         tpu_slice_error = None
         for resource in task.resources:
-            slice_error = backends_utils.tpu_slice_fit_error(
+            slice_error = kubernetes_utils.tpu_slice_fit_error(
                 resource, handle.launched_task_nodes
                 if skip_num_nodes_check else task.num_nodes, launched_resources,
                 handle.launched_task_nodes)
