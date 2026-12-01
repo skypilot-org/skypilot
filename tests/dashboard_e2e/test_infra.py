@@ -81,6 +81,27 @@ def _expanded_batch(page: Page, since: int = 0) -> Dict[str, List[str]]:
     return _query(expanded[-1].url)
 
 
+def _expanded_batch_answer(page: Page,
+                           timeout_s: float = 30) -> Dict[str, List[str]]:
+    """What the expanded enabled-clouds batch returned to the page."""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        responses = list(page.recorder.responses)
+        rids = [
+            r.headers.get('x-skypilot-request-id')
+            for r in responses
+            if _path(r.url).endswith(BATCH) and
+            _query(r.url).get('expand') == ['true']
+        ]
+        for r in reversed(responses):
+            if (rids and _path(r.url).endswith('/api/get') and
+                    _query(r.url).get('request_id') == [rids[-1]] and
+                    r.status == 200):
+                return json.loads(r.json().get('return_value') or '{}')
+        page.wait_for_timeout(200)
+    raise AssertionError('the page got no result for the enabled-clouds batch')
+
+
 def _context_row(page: Page, context: str):
     return page.locator('tbody tr').filter(
         has=page.get_by_text(context, exact=True)).first
@@ -267,6 +288,13 @@ def _hide_button(text: str):
         new MutationObserver(hide).observe(document, {{ childList: true, subtree: true }});
       }})();
     """)
+
+
+def _only_default_answered(data: Dict[str, Any]) -> Dict[str, Any]:
+    """The batch answers for the default workspace only."""
+    value = json.loads(data.get('return_value') or '{}')
+    value = {ws: clouds for ws, clouds in value.items() if ws == 'default'}
+    return {**data, 'return_value': json.dumps(value)}
 
 
 def _is_expanded_batch(route: Route) -> bool:
@@ -468,6 +496,11 @@ def test_context_detail_page(make_user, open_as, infra_context, twist):
           'req',
           expect=r'the enabled-clouds batch must not list workspaces',
           apply=_rewrite_get(BATCH, _only_default_workspace)),
+    Twist('res-infra-batch-answers-only-default',
+          'res',
+          expect=r'the enabled-clouds batch must return every workspace',
+          apply=_rewrite_async_result(BATCH, _is_expanded_batch,
+                                      _only_default_answered)),
     Twist('res-infra-context-in-every-workspace',
           'res',
           expect=r'a workspace without Kubernetes must not list',
@@ -485,6 +518,10 @@ def test_workspace_selector_filters_contexts(make_user, open_as, infra_context,
     _wait_loaded(page)
 
     _assert_batch_names_no_workspace(_expanded_batch(page))
+    answered = _expanded_batch_answer(page)
+    assert {'default', ws_id} <= set(answered), (
+        'the enabled-clouds batch must return every workspace the viewer can '
+        f'see (default and {ws_id}), got {sorted(answered)}')
     expect(_context_row(page, context),
            'All Workspaces must list the default workspace\'s context'
           ).to_be_visible()
