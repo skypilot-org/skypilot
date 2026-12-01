@@ -322,9 +322,13 @@ The roles themselves are left in place. A binding is kept when:
   ``remote_identity`` named ``skypilot-service-account`` before v1.0.0.
   All four stay until that controller is torn down; recreated, it gets the
   controller account;
-- it is ``skypilot-service-account-role-binding`` and the namespace has no
-  ``skypilot-service-account-workload-role-binding`` yet, i.e. until the first
-  cluster launch there (a controller launch does not create it);
+- it is ``skypilot-service-account-role-binding`` and the namespace does not
+  have both ``skypilot-service-account-workload-role-binding`` and the Role
+  ``skypilot-workload-role`` yet, i.e. until the first cluster launch there (a
+  controller launch creates neither);
+- the launch could not create ``skypilot-workload-role`` or its binding and
+  fell back to ``skypilot-service-account-role-binding`` (see below). That
+  launch removes none of the four;
 - SkyPilot cannot check that the API server itself does not authenticate as
   ``skypilot-service-account``, or it does. This applies to all four: on
   Kubernetes older than 1.28 (no SelfSubjectReview API) or with a
@@ -340,8 +344,8 @@ launch from the upgraded API server removes it again.
 If the API server cannot create the Role ``skypilot-workload-role`` or the
 RoleBinding ``skypilot-service-account-workload-role-binding`` (e.g. it may not
 create Roles, or may not grant the rules above), and
-``skypilot-service-account-role-binding`` exists in the namespace, the launch
-continues with a warning and pods keep the permissions of the old binding. To
+``skypilot-service-account-role-binding`` exists in the namespace unchanged
+since SkyPilot created it, the launch continues with a warning and pods keep the permissions of the old binding. To
 move them to the narrower role, have an administrator create both in that
 namespace, with the rules shown above.
 

@@ -143,10 +143,16 @@ def _workload_role_forbidden_with_legacy_binding(
     """
     role_name = provider_config.get('autoscaler_role', {}).get('metadata',
                                                                {}).get('name')
-    if (e.status != 403 or role_name != kubernetes_utils.WORKLOAD_ROLE_NAME or
-            not _role_binding_exists(namespace, context, _LEGACY_ROLE_BINDING)):
+    if e.status != 403 or role_name != kubernetes_utils.WORKLOAD_ROLE_NAME:
         return False
-    logger.warning(
+    # Only SkyPilot's own binding for this namespace's account; one changed
+    # since may not grant pods what autodown needs.
+    legacy = _LegacyBinding(namespace, _LEGACY_ROLE_BINDING, 'Role',
+                            _LEGACY_ROLE)
+    if _read_legacy_binding(context, namespace, legacy) is None:
+        return False
+    _warn_once(
+        context, f'Role {namespace}/{kubernetes_utils.WORKLOAD_ROLE_NAME}',
         f'Cannot create Role {kubernetes_utils.WORKLOAD_ROLE_NAME} or '
         f'RoleBinding {kubernetes_utils.WORKLOAD_ROLE_BINDING_NAME} in '
         f'namespace {namespace} ({e.status} {e.reason}). Pods keep the '
@@ -747,10 +753,10 @@ def remove_legacy_workload_bindings(namespace: str,
         if binding is None:
             continue
         # Running workload pods autodown through the legacy binding until
-        # the new one exists, which a controller launch does not create.
-        if (spec.name == _LEGACY_ROLE_BINDING and not _role_binding_exists(
-                namespace, context,
-                kubernetes_utils.WORKLOAD_ROLE_BINDING_NAME)):
+        # the new binding and its Role exist; a controller launch creates
+        # neither.
+        if (spec.name == _LEGACY_ROLE_BINDING and
+                not _workload_rbac_exists(namespace, context)):
             continue
         found.append((spec, binding))
     if not found:
@@ -781,14 +787,16 @@ def remove_legacy_workload_bindings(namespace: str,
         _delete_legacy_binding(context, spec, binding)
 
 
-def _role_binding_exists(namespace: str, context: Optional[str],
-                         name: str) -> bool:
+def _workload_rbac_exists(namespace: str, context: Optional[str]) -> bool:
+    """Whether the workload RoleBinding and the Role it names both exist."""
+    api = reads.auth_api(context, consistency=reads.FRESH)
     try:
-        reads.auth_api(context,
-                       consistency=reads.FRESH).read_namespaced_role_binding(
-                           name, namespace)
+        api.read_namespaced_role_binding(
+            kubernetes_utils.WORKLOAD_ROLE_BINDING_NAME, namespace)
+        api.read_namespaced_role(kubernetes_utils.WORKLOAD_ROLE_NAME, namespace)
     except Exception as e:  # pylint: disable=broad-except
-        logger.debug(f'RoleBinding {namespace}/{name} not readable: {e}')
+        logger.debug(f'Keeping {namespace}/{_LEGACY_ROLE_BINDING}: workload '
+                     f'Role or RoleBinding not readable: {e}')
         return False
     return True
 

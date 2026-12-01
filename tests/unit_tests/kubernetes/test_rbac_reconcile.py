@@ -207,6 +207,9 @@ class _FakeRbacApi:
         for key, (ns, name, kind, role) in _LEGACY.items():
             del key
             self.bindings[(ns, name)] = _binding(ns, name, kind, role)
+        self.roles = {(_NS, 'skypilot-workload-role')}
+        # Configurers bootstrap_instances ran, for _bootstrap_forbidden.
+        self.configured = []
         self.bindings[_NEW_BINDING] = _binding(*_NEW_BINDING, 'Role',
                                                'skypilot-workload-role')
         self.pods = []
@@ -252,6 +255,12 @@ class _FakeRbacApi:
     def read_cluster_role_binding(self, name, **kwargs):
         del kwargs
         return self._read((None, name))
+
+    def read_namespaced_role(self, name, namespace, **kwargs):
+        del kwargs
+        if (namespace, name) not in self.roles:
+            raise _api_error(404)
+        return types.SimpleNamespace(metadata=types.SimpleNamespace(name=name))
 
     def _delete(self, key, body):
         if key in self.delete_errors:
@@ -529,11 +538,15 @@ def test_same_warning_is_debug_after_the_first_launch():
     assert first[0] in fake.debug
 
 
-def test_new_binding_missing_keeps_the_namespaced_legacy_binding():
-    """A controller launch does not create the workload binding; running
-    workload pods still autodown through the legacy one."""
+@pytest.mark.parametrize('missing', ['binding', 'role'])
+def test_new_rbac_missing_keeps_the_namespaced_legacy_binding(missing):
+    """A controller launch creates neither the workload binding nor its
+    Role; running workload pods still autodown through the legacy one."""
     fake = _FakeRbacApi()
-    del fake.bindings[_NEW_BINDING]
+    if missing == 'binding':
+        del fake.bindings[_NEW_BINDING]
+    else:
+        fake.roles.clear()
     _cleanup(fake)
     assert _deleted_names(fake) == {
         _legacy_name(k) for k in _LEGACY if k != 'namespaced'
@@ -742,6 +755,7 @@ def _bootstrap_forbidden(fake,
                     'name': role
                 }
             },
+            'fuse_device_required': True,
         },
         authentication_config={},
         docker_config={},
@@ -754,19 +768,24 @@ def _bootstrap_forbidden(fake,
         ports_to_open_on_launch=None,
     )
 
-    def configure(*args, resource_field=None, **kwargs):
-        del args, kwargs
-        if resource_field == fail_at:
-            raise _api_error(status)
+    def configure(name):
+
+        def fn(*args, resource_field=None, **kwargs):
+            del args, kwargs
+            if resource_field == fail_at:
+                raise _api_error(status)
+            fake.configured.append(name)
+
+        return fn
 
     names = ('_configure_services', '_configure_autoscaler_service_account',
              '_configure_autoscaler_role', '_configure_autoscaler_role_binding',
              '_configure_autoscaler_cluster_role',
              '_configure_autoscaler_cluster_role_binding',
-             '_configure_skypilot_system_namespace')
+             '_configure_skypilot_system_namespace', '_configure_fuse_mounting')
     with contextlib.ExitStack() as stack:
         for n in names:
-            stack.enter_context(mock.patch.object(config, n, configure))
+            stack.enter_context(mock.patch.object(config, n, configure(n)))
         logger = stack.enter_context(_fake_apis(fake))
         config.bootstrap_instances('kubernetes', cluster_name, cfg)
     return [c[0][0] for c in logger.warning.call_args_list]
@@ -787,6 +806,29 @@ def test_forbidden_workload_role_falls_back_and_removes_nothing(
     assert 'skypilot-workload-role ' in warnings[0]
     assert 'skypilot-service-account-workload-role-binding' in warnings[0]
     assert f'namespace {_NS}' in warnings[0]
+    assert not fake.deleted
+    # The rest of bootstrap still runs.
+    assert {
+        '_configure_autoscaler_cluster_role_binding',
+        '_configure_skypilot_system_namespace', '_configure_fuse_mounting'
+    } <= set(fake.configured)
+
+
+@pytest.mark.parametrize('change', ['subject', 'subject_namespace', 'role_ref'])
+def test_forbidden_workload_role_with_a_changed_legacy_binding_raises(change):
+    """Only SkyPilot's own binding for this namespace's account is trusted
+    to give pods what autodown needs."""
+    fake = _FakeRbacApi()
+    binding = fake.bindings[_LEGACY['namespaced'][:2]]
+    if change == 'subject':
+        binding.subjects[0].name = 'someone-else'
+    elif change == 'subject_namespace':
+        binding.subjects[0].namespace = 'team-b'
+    else:
+        binding.role_ref.name = 'operator-role'
+    with pytest.raises(config.kubernetes.api_exception()) as e:
+        _bootstrap_forbidden(fake)
+    assert e.value.status == 403
     assert not fake.deleted
 
 
