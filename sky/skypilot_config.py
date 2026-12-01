@@ -834,7 +834,7 @@ def overlay_skypilot_config(
     return config
 
 
-def safe_reload_config() -> None:
+def safe_reload_config(timeout: Optional[float] = None) -> None:
     """Reloads the config, safe to be called concurrently.
 
     Best-effort refresh with a bounded lock wait: a reload is a *read*, so on a
@@ -861,7 +861,8 @@ def safe_reload_config() -> None:
             _reload_config_as_server(cached_only=True)):
         return
     try:
-        with get_skypilot_config_lock(_CONFIG_RELOAD_LOCK_TIMEOUT_SECONDS,
+        with get_skypilot_config_lock(_CONFIG_RELOAD_LOCK_TIMEOUT_SECONDS
+                                      if timeout is None else timeout,
                                       shared_lock=True):
             reload_config()
     except locks.LockTimeout:

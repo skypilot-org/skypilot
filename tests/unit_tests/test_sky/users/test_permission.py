@@ -1189,15 +1189,17 @@ class TestSeedNewUserRole:
         # config, so runtime changes to either are honored. Reordering or
         # dropping the reload makes this fail.
         calls = []
-        monkeypatch.setattr(permission.skypilot_config, 'safe_reload_config',
-                            lambda: calls.append('reload'))
+        monkeypatch.setattr(permission.skypilot_config,
+                            'safe_reload_config',
+                            lambda timeout=None: calls.append('reload'))
         monkeypatch.setattr(permission.permission_service,
                             'add_user_if_not_exists',
-                            lambda user_id, role=None, bootstrap_admin=False:
-                            calls.append(f'add:{user_id}:{role}'))
-        monkeypatch.setattr(permission.permission_service,
-                            'resync_workspace_policies_for_new_user',
-                            lambda user_id: calls.append(f'resync:{user_id}'))
+                            lambda user_id, role=None, bootstrap_admin=False, **
+                            _: calls.append(f'add:{user_id}:{role}') or True)
+        monkeypatch.setattr(
+            permission.permission_service,
+            'resync_workspace_policies_for_new_user',
+            lambda user_id, **_: calls.append(f'resync:{user_id}'))
         monkeypatch.setattr(permission.global_user_state, 'get_user',
                             lambda user_id: None)
 
@@ -1216,16 +1218,17 @@ class TestSeedNewUserRole:
         # zero-accessible path in `resolve_workspace_for_user`. The role
         # seeding itself must have completed by then.
         calls = []
-        monkeypatch.setattr(permission.skypilot_config, 'safe_reload_config',
-                            lambda: calls.append('reload'))
+        monkeypatch.setattr(permission.skypilot_config,
+                            'safe_reload_config',
+                            lambda timeout=None: calls.append('reload'))
         monkeypatch.setattr(permission.permission_service,
                             'add_user_if_not_exists',
-                            lambda user_id, role=None, bootstrap_admin=False:
-                            calls.append(f'add:{user_id}:{role}'))
+                            lambda user_id, role=None, bootstrap_admin=False, **
+                            _: calls.append(f'add:{user_id}:{role}') or True)
         monkeypatch.setattr(permission.global_user_state, 'get_user',
                             lambda user_id: None)
 
-        def _boom(user_id):
+        def _boom(user_id, **_):
             raise RuntimeError('lock timeout')
 
         monkeypatch.setattr(permission.permission_service,
@@ -1251,8 +1254,9 @@ class TestSeedNewUserRole:
     def test_default_role_follows_user_type(self, monkeypatch, row, configured,
                                             expected):
         added = []
-        monkeypatch.setattr(permission.skypilot_config, 'safe_reload_config',
-                            lambda: None)
+        monkeypatch.setattr(permission.skypilot_config,
+                            'safe_reload_config',
+                            lambda timeout=None: None)
         monkeypatch.setattr(permission.rbac.skypilot_config,
                             'get_nested',
                             lambda keys, default_value=None: configured)
@@ -1261,11 +1265,11 @@ class TestSeedNewUserRole:
         monkeypatch.setattr(
             permission.permission_service,
             'add_user_if_not_exists',
-            lambda user_id, role=None, bootstrap_admin=False: added.append(
-                (role, bootstrap_admin)))
+            lambda user_id, role=None, bootstrap_admin=False, **_: added.append(
+                (role, bootstrap_admin)) or True)
         monkeypatch.setattr(permission.permission_service,
                             'resync_workspace_policies_for_new_user',
-                            lambda user_id: None)
+                            lambda user_id, **_: None)
 
         permission.seed_new_user_role('u', bootstrap_admin=True)
 
@@ -1273,16 +1277,17 @@ class TestSeedNewUserRole:
 
     def test_explicit_role_never_bootstraps(self, monkeypatch):
         added = []
-        monkeypatch.setattr(permission.skypilot_config, 'safe_reload_config',
-                            lambda: None)
+        monkeypatch.setattr(permission.skypilot_config,
+                            'safe_reload_config',
+                            lambda timeout=None: None)
         monkeypatch.setattr(
             permission.permission_service,
             'add_user_if_not_exists',
-            lambda user_id, role=None, bootstrap_admin=False: added.append(
-                (role, bootstrap_admin)))
+            lambda user_id, role=None, bootstrap_admin=False, **_: added.append(
+                (role, bootstrap_admin)) or True)
         monkeypatch.setattr(permission.permission_service,
                             'resync_workspace_policies_for_new_user',
-                            lambda user_id: None)
+                            lambda user_id, **_: None)
 
         permission.seed_new_user_role('sa', role='viewer', bootstrap_admin=True)
 
@@ -2534,7 +2539,7 @@ class TestScheduledRoleRepair:
             assert worker.check_endpoint_permission('ghost', '/users/export',
                                                     'GET')
             worker._repair_queue.join()
-        seed.assert_called_once_with('ghost')
+        seed.assert_called_once_with('ghost', existing_user_only=True)
 
     def test_a_failed_repair_is_swallowed(self, policy_db):
         """Nothing awaits it, and the next request tries again."""
