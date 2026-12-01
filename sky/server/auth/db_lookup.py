@@ -222,11 +222,7 @@ def _mark(request: Optional[fastapi.Request], reason: str) -> None:
 def _seed_login_role(user_id: str) -> None:
     # A login is the only seed that may make the first admin; a bulk
     # provisioner (SCIM) must not hand admin to whoever comes first.
-    # Bounded like the caller's deadline, so a timed-out login does not leave
-    # its thread parked on the policy lock.
-    permission.seed_new_user_role(user_id,
-                                  bootstrap_admin=True,
-                                  lock_timeout=AUTH_DB_TIMEOUT_SECONDS)
+    permission.seed_new_user_role(user_id, bootstrap_admin=True)
 
 
 async def ensure_role_for_authenticated_user(
@@ -260,8 +256,7 @@ async def ensure_role_for_authenticated_user(
         except exceptions.ConcurrentWorkerExhaustedError as e:
             logger.error(f'Concurrent worker exhausted seeding a role for '
                          f'{user_id}: {e}')
-            permission.permission_service.queue_role_repair(
-                user_id, bootstrap_admin=True)
+            permission.permission_service.queue_role_repair(user_id)
             return worker_exhausted_response(request=request)
         except asyncio.TimeoutError:
             # Separated from the clause below for the log, not the answer: the
@@ -272,21 +267,19 @@ async def ensure_role_for_authenticated_user(
             logger.error(f'Seeding a role for new user {user_id} did not '
                          f'finish within {AUTH_DB_TIMEOUT_SECONDS}s; queueing '
                          f'it off the request')
-            permission.permission_service.queue_role_repair(
-                user_id, bootstrap_admin=True)
+            permission.permission_service.queue_role_repair(user_id)
             return role_seed_unavailable_response(request=request)
         except Exception as e:  # pylint: disable=broad-except
             # Everything else, because an exception raised in a middleware
             # surfaces as a bare 500, which clients do not retry (see this
             # module's docstring). Note a contended policy lock arrives here
             # rather than above: `_policy_lock` converts its own timeout into a
-            # `PolicyLockTimeoutError`. That is the common case for this
-            # branch, and what the response's wording is written for.
+            # RuntimeError. That is the common case for this branch, and what
+            # the response's wording is written for.
             logger.error(f'Seeding a role for new user {user_id} failed; '
                          f'queueing it off the request: '
                          f'{common_utils.format_exception(e)}')
-            permission.permission_service.queue_role_repair(
-                user_id, bootstrap_admin=True)
+            permission.permission_service.queue_role_repair(user_id)
             return role_seed_unavailable_response(request=request)
         return None
     if not permission.permission_service.probably_has_role(user_id):

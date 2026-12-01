@@ -1141,17 +1141,14 @@ def test_role_repair_asks_for_an_existing_user(monkeypatch):
     service = permission.PermissionService()
     monkeypatch.setattr(service, 'role_seed_missing', lambda user_id: True)
     service._run_role_repair('alice')
-    seed.assert_called_once_with('alice',
-                                 bootstrap_admin=False,
-                                 existing_user_only=True)
+    seed.assert_called_once_with('alice', existing_user_only=True)
 
 
 @pytest.fixture
 def repairs(service, monkeypatch):
     """`service` as the module singleton; returns a wait for its repairs.
 
-    Bootstrap mode: no `rbac.default_role`, and admin counts as held by a human
-    once anyone has it. Every user exists and logs in.
+    Every user exists and logs in.
     """
     monkeypatch.setattr(permission, 'permission_service', service)
     monkeypatch.setattr(skypilot_config,
@@ -1159,27 +1156,9 @@ def repairs(service, monkeypatch):
                         lambda timeout=None: None)
     monkeypatch.setattr(permission.global_user_state, 'get_user',
                         lambda user_id: mock.Mock(user_type='sso'))
-    monkeypatch.setattr(permission.rbac, 'configured_default_role',
-                        lambda: None)
-    monkeypatch.setattr(
-        service, '_human_admin_exists_no_lock',
-        lambda: bool(service._ensure_enforcer().get_users_for_role('admin')))
     monkeypatch.setattr(service, 'role_seed_missing',
                         lambda user_id: not service.get_user_roles(user_id))
     return service._repair_queue.join
-
-
-def test_a_timed_out_first_login_keeps_its_admin_bootstrap(
-        service, repairs, monkeypatch):
-    monkeypatch.setattr(service, 'resync_workspace_policies_for_new_user',
-                        lambda *a, **k: None)
-    # alice's first-login seed timed out; the login queued it.
-    service.queue_role_repair('alice', bootstrap_admin=True)
-    repairs()
-    # bob logs in next.
-    permission.seed_new_user_role('bob', bootstrap_admin=True)
-    assert service.get_user_roles('alice') == ['admin']
-    assert service.get_user_roles('bob') == ['user']
 
 
 def test_a_grant_a_bounded_seed_ran_out_of_time_for_is_queued(
@@ -1212,36 +1191,6 @@ def test_an_unbounded_seed_does_not_queue_its_failed_grant(
     assert resync.call_count == 1
 
 
-def test_a_bootstrap_outlives_a_repair_that_failed(service, repairs,
-                                                   monkeypatch):
-    monkeypatch.setattr(service, 'resync_workspace_policies_for_new_user',
-                        lambda *a, **k: None)
-    real_seed = permission.seed_new_user_role
-    # The repair's own seed times out under the same contention.
-    monkeypatch.setattr(
-        permission, 'seed_new_user_role',
-        mock.Mock(side_effect=exceptions.PolicyLockTimeoutError('busy')))
-    service.queue_role_repair('alice', bootstrap_admin=True)
-    repairs()
-    assert service.get_user_roles('alice') == []
-    monkeypatch.setattr(permission, 'seed_new_user_role', real_seed)
-    # The gate denies her next request and queues a plain repair.
-    service.queue_role_repair('alice')
-    repairs()
-    assert service.get_user_roles('alice') == ['admin']
-
-
-def test_a_bootstrap_joins_a_repair_already_queued(service, repairs,
-                                                   monkeypatch):
-    monkeypatch.setattr(service, 'resync_workspace_policies_for_new_user',
-                        lambda *a, **k: None)
-    # Another of alice's requests was denied first.
-    service.queue_role_repair('alice')
-    service.queue_role_repair('alice', bootstrap_admin=True)
-    repairs()
-    assert service.get_user_roles('alice') == ['admin']
-
-
 def test_a_grant_asked_for_during_its_repair_gets_a_run(service, repairs,
                                                         monkeypatch):
     resync = mock.Mock()
@@ -1266,19 +1215,6 @@ def test_a_grant_asked_for_during_its_repair_gets_a_run(service, repairs,
     assert resync.call_count == 2
 
 
-def test_a_role_that_lands_elsewhere_drops_the_bootstrap(
-        service, repairs, monkeypatch):
-    # alice's repair failed, then her login's own seed finished late.
-    monkeypatch.setattr(
-        permission, 'seed_new_user_role',
-        mock.Mock(side_effect=exceptions.PolicyLockTimeoutError('busy')))
-    service.queue_role_repair('alice', bootstrap_admin=True)
-    repairs()
-    assert 'alice' in service._repair_bootstrap
-    service.remember_role_seen('alice')
-    assert 'alice' not in service._repair_bootstrap
-
-
 def test_a_grant_repair_does_not_spin_on_a_stubbed_body(service, repairs,
                                                         monkeypatch):
     monkeypatch.setattr(service, '_run_role_repair', mock.Mock())
@@ -1288,3 +1224,13 @@ def test_a_grant_repair_does_not_spin_on_a_stubbed_body(service, repairs,
     done.join(5)
     assert not done.is_alive()
     assert service._run_role_repair.call_count == 1
+
+
+def test_a_grant_turned_away_at_the_cap_waits_for_the_next_repair(
+        service, monkeypatch):
+    monkeypatch.setattr(
+        service, '_repair_in_flight',
+        {f'x{i}' for i in range(permission._REPAIR_MAX_IN_FLIGHT)})
+    service.queue_role_repair('carol', resync_grants=True)
+    assert service._repair_queue.empty()
+    assert 'carol' in service._repair_resync

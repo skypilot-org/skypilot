@@ -396,12 +396,8 @@ class TestAuthProxyRoleRepair:
                 mock.patch('sky.users.permission.permission_service'
                           ) as perm_service:
             await middleware.dispatch(mock_request, call_next_sentinel)
-        # A login seed is the one that may make the first admin. Its lock wait
-        # is bounded like the request, so a timed-out login frees its thread.
-        seed.assert_called_once_with(
-            'u-1',
-            bootstrap_admin=True,
-            lock_timeout=db_lookup.AUTH_DB_TIMEOUT_SECONDS)
+        # A login seed is the one that may make the first admin.
+        seed.assert_called_once_with('u-1', bootstrap_admin=True)
         perm_service.queue_role_repair.assert_not_called()
 
     @pytest.mark.asyncio
@@ -427,8 +423,7 @@ class TestAuthProxyRoleRepair:
             response = await middleware.dispatch(mock_request,
                                                  call_next_sentinel)
         assert response.status_code == 503
-        perm_service.queue_role_repair.assert_called_once_with(
-            'u-1', bootstrap_admin=True)
+        perm_service.queue_role_repair.assert_called_once_with('u-1')
 
 
 @pytest.mark.asyncio
@@ -488,8 +483,7 @@ class TestEnsureRoleForAuthenticatedUser:
             response = await db_lookup.ensure_role_for_authenticated_user(
                 'u-slow', True, request=request)
         assert response is not None and response.status_code == 503
-        perm.queue_role_repair.assert_called_once_with('u-slow',
-                                                       bootstrap_admin=True)
+        perm.queue_role_repair.assert_called_once_with('u-slow')
         # The 503 is attributed for the metrics layer: a middleware answering a
         # request itself is otherwise invisible to request counters.
         assert request.state.reject_reason == \
@@ -506,8 +500,7 @@ class TestEnsureRoleForAuthenticatedUser:
             response = await db_lookup.ensure_role_for_authenticated_user(
                 'u-busy', True, request=request)
         assert response is not None and response.status_code == 503
-        perm.queue_role_repair.assert_called_once_with('u-busy',
-                                                       bootstrap_admin=True)
+        perm.queue_role_repair.assert_called_once_with('u-busy')
         assert request.state.reject_reason == \
             middleware_utils.REJECT_REASON_AUTH_WORKER_EXHAUSTED
 
@@ -570,8 +563,7 @@ class TestEnsureRoleForAuthenticatedUser:
         # database, which is wrong for the reason this path usually fails:
         # contention on the policy lock, a healthy database doing its job.
         assert b'assigning roles' in response.body
-        perm.queue_role_repair.assert_called_once_with('u-broken',
-                                                       bootstrap_admin=True)
+        perm.queue_role_repair.assert_called_once_with('u-broken')
 
 
 class TestHelpersWithoutARequest:
@@ -611,8 +603,7 @@ class TestHelpersWithoutARequest:
             response = await db_lookup.ensure_role_for_authenticated_user(
                 'u-slow', True)
         assert response is not None and response.status_code == 503
-        perm.queue_role_repair.assert_called_once_with('u-slow',
-                                                       bootstrap_admin=True)
+        perm.queue_role_repair.assert_called_once_with('u-slow')
 
 
 class _PgError(Exception):

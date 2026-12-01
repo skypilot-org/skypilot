@@ -2314,10 +2314,7 @@ class TestScheduledRoleRepair:
         with mock.patch.object(worker, '_schedule_role_repair') as schedule:
             assert worker.check_endpoint_permission('ghost', '/users/export',
                                                     'GET')
-        # Never a bootstrap: only a brand-new login asks for that.
-        schedule.assert_called_once_with('ghost',
-                                         bootstrap_admin=False,
-                                         resync_grants=False)
+        schedule.assert_called_once_with('ghost', resync_grants=False)
 
     def test_the_repair_runs_off_the_request(self, policy_db):
         """Nothing blocking happens on the caller's thread."""
@@ -2540,9 +2537,7 @@ class TestScheduledRoleRepair:
             assert worker.check_endpoint_permission('ghost', '/users/export',
                                                     'GET')
             worker._repair_queue.join()
-        seed.assert_called_once_with('ghost',
-                                     bootstrap_admin=False,
-                                     existing_user_only=True)
+        seed.assert_called_once_with('ghost', existing_user_only=True)
 
     def test_a_failed_repair_is_swallowed(self, policy_db):
         """Nothing awaits it, and the next request tries again."""
