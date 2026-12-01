@@ -132,6 +132,10 @@ API_SERVER_CMD = '-m sky.server.server'
 API_SERVER_CLIENT_DIR = pathlib.Path(
     runtime_utils.runtime_tilde_path('~/.sky/api_server/clients'))
 RETRY_COUNT_ON_TIMEOUT = 3
+# The health check gives up quickly on a server it cannot connect to, but
+# waits longer for one that accepted the connection.
+HEALTH_CHECK_CONNECT_TIMEOUT_SECONDS = 2.5
+HEALTH_CHECK_READ_TIMEOUT_SECONDS = 10
 
 # The maximum time to wait for the API server to start, set to a conservative
 # value that unlikely to reach since the server might be just starting slowly
@@ -874,10 +878,12 @@ def get_api_server_status_response(
     server_url = endpoint if endpoint is not None else get_server_url()
     while time_out_try_count <= RETRY_COUNT_ON_TIMEOUT:
         try:
-            return make_authenticated_request('GET',
-                                              '/api/health',
-                                              server_url=server_url,
-                                              timeout=2.5)
+            return make_authenticated_request(
+                'GET',
+                '/api/health',
+                server_url=server_url,
+                timeout=(HEALTH_CHECK_CONNECT_TIMEOUT_SECONDS,
+                         HEALTH_CHECK_READ_TIMEOUT_SECONDS))
         except requests.exceptions.Timeout:
             if time_out_try_count == RETRY_COUNT_ON_TIMEOUT:
                 return None
