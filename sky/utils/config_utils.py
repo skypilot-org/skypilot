@@ -72,7 +72,7 @@ class Config(Dict[str, Any]):
         Returns:
             The value of the nested key, or 'default_value' if not found.
         """
-        config = copy.deepcopy(self)
+        config = _copy_for_lookup(self, keys, override_configs)
         if override_configs is not None:
             config = _recursive_update(config, override_configs,
                                        allowed_override_keys,
@@ -293,6 +293,33 @@ def _recursive_update(
         else:
             base_config[key] = value
     return base_config
+
+
+def _copy_for_lookup(config: Config, keys: Optional[Tuple[str, ...]],
+                     override: Any) -> Config:
+    """Copies only what a get_nested lookup returns or an override mutates.
+
+    `keys` is the rest of the lookup path, or None off the path. Nodes outside
+    both stay shared with `config`: a full deepcopy made every lookup
+    O(config size), i.e. O(number of workspaces).
+    """
+    if keys is not None and not keys:
+        return copy.deepcopy(config)
+    new = copy.copy(config)
+    touched = set(override) if isinstance(override, dict) else set()
+    if keys:
+        touched.add(keys[0])
+    for key in touched:
+        if key not in config:
+            continue
+        sub_keys = keys[1:] if keys and key == keys[0] else None
+        sub_override = override.get(key) if isinstance(override, dict) else None
+        if isinstance(config[key], dict) and (sub_keys is not None or
+                                              isinstance(sub_override, dict)):
+            new[key] = _copy_for_lookup(config[key], sub_keys, sub_override)
+        else:
+            new[key] = copy.deepcopy(config[key])
+    return new
 
 
 def _get_nested(configs: Optional[Dict[str, Any]],
