@@ -651,8 +651,9 @@ export function Workspaces() {
 
   useEffect(() => {
     const initializeData = async () => {
-      // Trigger cache preloading for workspaces page and background preload other pages
-      await cachePreloader.preloadForPage('workspaces');
+      // Not awaited: the rows need only /workspaces, and dashboardCache shares
+      // the preloader's in-flight requests with fetchData.
+      cachePreloader.preloadForPage('workspaces');
 
       await fetchData({ showLoadingIndicators: true });
       setLastFetchedTime(new Date());

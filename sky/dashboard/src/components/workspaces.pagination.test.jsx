@@ -62,6 +62,7 @@ jest.mock('@/plugins/PluginSlot', () => ({
 
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { Workspaces } from '@/components/workspaces';
+import cachePreloader from '@/lib/cache-preloader';
 
 const names = (n) =>
   Array.from({ length: n }, (_, i) => `ws-${String(i).padStart(2, '0')}`);
@@ -98,6 +99,12 @@ test('rows render while the enabled-clouds batch is still pending', async () => 
   expect(within(row).getAllByRole('progressbar').length).toBeGreaterThan(0);
   // Same args as the cache preloader, so its cached result is reused.
   expect(mockGetEnabledCloudsBatch).toHaveBeenCalledWith(names(65), false);
+});
+
+test('rows render without waiting for the page preload', async () => {
+  cachePreloader.preloadForPage.mockReturnValueOnce(new Promise(() => {}));
+  render(<Workspaces />);
+  expect(await screen.findByText('1 – 30 of 65')).toBeTruthy();
 });
 
 test('the Infra column fills in when the batch returns', async () => {
