@@ -1,5 +1,4 @@
 """SDK functions for cluster/job management."""
-import concurrent.futures
 import itertools
 import json
 import shlex
@@ -38,6 +37,7 @@ from sky.usage import usage_lib
 from sky.utils import admin_policy_utils
 from sky.utils import common
 from sky.utils import common_utils
+from sky.utils import context_utils
 from sky.utils import controller_utils
 from sky.utils import debug_utils
 from sky.utils import log_links
@@ -1905,7 +1905,8 @@ def enabled_clouds_batch(workspaces: List[str],
         sky_cloud.CloudCapability.COMPUTE, allowed)
     if not expand:
         return {ws: _enabled_infras(ws, cached[ws], False) for ws in allowed}
-    with concurrent.futures.ThreadPoolExecutor() as executor:
+    # Pool threads must see the request's config, not the server's.
+    with context_utils.ContextPropagatingThreadPool() as executor:
         futures = {
             ws: executor.submit(_enabled_infras, ws, cached[ws], True)
             for ws in allowed
