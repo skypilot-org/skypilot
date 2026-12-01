@@ -577,7 +577,10 @@ else
 fi
 
 # sky api login
-python3 "$SCRIPT_DIR/okta_auto_login.py" sky-api --endpoint "$ENDPOINT" --username "$OKTA_TEST_USERNAME" --password "$OKTA_TEST_PASSWORD" || (echo "❌ Failed: sky api login" && exit 1)
+# NOTE: the failure branches must use { ...; exit 1; }, not ( ... && exit 1 ):
+# the parentheses run the exit in a subshell, so a failure here used to be
+# printed but never failed the script (and hid a broken sky api login step).
+python3 "$SCRIPT_DIR/okta_auto_login.py" sky-api --endpoint "$ENDPOINT" --username "$OKTA_TEST_USERNAME" --password "$OKTA_TEST_PASSWORD" || { echo "❌ Failed: sky api login"; exit 1; }
 
 # run basic k8s ssh test
-pytest tests/smoke_tests/test_basic.py::test_kubernetes_slurm_ssh_proxy_connection --kubernetes || (echo "❌ Failed: basic k8s ssh test" && exit 1)
+pytest tests/smoke_tests/test_basic.py::test_kubernetes_slurm_ssh_proxy_connection --kubernetes || { echo "❌ Failed: basic k8s ssh test"; exit 1; }
