@@ -1828,7 +1828,8 @@ class StrategyExecutor:
                             refused = bool(e.failover_history) and all(
                                 isinstance(err, (
                                     exceptions.InvalidCloudConfigs,
-                                    exceptions.ProvisionUnsupportedError))
+                                    exceptions.ProvisionUnsupportedError,
+                                    exceptions.ProvisionPolicyError))
                                 for err in e.failover_history)
                             if raise_on_failure or (refused and not narrowed):
                                 raise exceptions.ProvisionPrechecksError(

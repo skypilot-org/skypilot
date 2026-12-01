@@ -246,6 +246,8 @@ _RAY_YAML_KEYS_TO_RESTORE_EXCEPTIONS = [
     ('available_node_types', 'ray.head.default', 'node_config', 'UserData'),
     ('available_node_types', 'ray.head.default', 'node_config',
      'azure_arm_parameters', 'cloudInitSetupCommands'),
+    # Apply current Nebius pricing to new nodes in an existing cluster.
+    ('available_node_types', 'ray_head_default', 'node_config', 'spot_pricing'),
     ('available_node_types', 'ray_head_default', 'node_config', 'pvc_spec'),
     ('available_node_types', 'ray_head_default', 'node_config',
      'deployment_spec'),

@@ -2018,6 +2018,48 @@ def _through_request_store(error):
         pickle.loads(pickle.dumps(exceptions.serialize_exception(error))))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('raise_on_failure', 'narrowed'),
+    [
+        (True, False),  # Initial launch.
+        (False, True),  # Recovery trying a subset of offers.
+        (False, False),  # Recovery trying all eligible offers.
+    ])
+@pytest.mark.parametrize('other_capacity_failure', [True, False])
+async def test_launch_with_policy_rejection(monkeypatch, raise_on_failure,
+                                            narrowed,
+                                            other_capacity_failure):
+    executor = _make_launch_executor()
+    patches = _patch_launch_environment(monkeypatch)
+    executor._refresh_priority_from_persisted_dag = mock.AsyncMock()
+    reasons = [exceptions.ProvisionPolicyError('policy cap below spot price')]
+    if other_capacity_failure:
+        reasons.append(exceptions.ResourcesUnavailableError('other offer full'))
+    failure = _through_request_store(
+        exceptions.ResourcesUnavailableError('eligible offers exhausted',
+                                             failover_history=reasons))
+    executor._await_launch_request = mock.AsyncMock(side_effect=[failure, None])
+
+    launch = executor._launch(max_retry=2,
+                              raise_on_failure=raise_on_failure,
+                              recovery=not raise_on_failure,
+                              narrowed=narrowed)
+    if other_capacity_failure:
+        assert await launch == 123.45
+        assert executor._await_launch_request.await_count == 2
+        return
+    if raise_on_failure or not narrowed:
+        with pytest.raises(exceptions.ProvisionPrechecksError) as error:
+            await launch
+        assert isinstance(error.value.reasons[0],
+                          exceptions.ProvisionPolicyError)
+    else:
+        assert await launch is None
+    executor._await_launch_request.assert_awaited_once()
+    patches.set_backoff_pending.assert_not_awaited()
+
+
 def _unreachable_infra_error():
     """The launch error for a request only unreachable infra might fit."""
     return _through_request_store(

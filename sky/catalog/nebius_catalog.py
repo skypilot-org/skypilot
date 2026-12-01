@@ -162,6 +162,20 @@ def get_vcpus_mem_from_instance_type(
                                                         instance_type)
 
 
+def _filter_spot_offers(
+    df: Union[pd.DataFrame, common.LazyDataFrame],
+    spot_policies: Optional[Dict[str, Dict[str, str]]],
+) -> Union[pd.DataFrame, common.LazyDataFrame]:
+    if spot_policies is None:
+        return df
+    platforms = df['InstanceType'].str.split('_', n=1).str[0]
+    covered = [
+        platform in spot_policies.get(region, {})
+        for region, platform in zip(df['Region'], platforms)
+    ]
+    return df.loc[covered].dropna(subset=['SpotPrice'])
+
+
 def get_default_instance_type(
         cpus: Optional[str] = None,
         memory: Optional[str] = None,
@@ -170,14 +184,16 @@ def get_default_instance_type(
         region: Optional[str] = None,
         zone: Optional[str] = None,
         use_spot: bool = False,
-        max_hourly_cost: Optional[float] = None) -> Optional[str]:
+        max_hourly_cost: Optional[float] = None,
+        spot_policies: Optional[Dict[str, Dict[str,
+                                               str]]] = None) -> Optional[str]:
     del local_disk  # unused
 
     def _filter_disk_type(instance_type: str) -> bool:
         valid, _ = Nebius.check_disk_tier(instance_type, disk_tier)
         return valid
 
-    df = _get_df()
+    df = _filter_spot_offers(_get_df(), spot_policies)
     df = df.loc[df['InstanceType'].apply(_filter_disk_type)]
     return common.get_instance_type_for_cpus_mem_impl(df, cpus, memory, region,
                                                       zone, use_spot,
@@ -281,7 +297,8 @@ def get_instance_type_for_accelerator(
     local_disk: Optional[str] = None,
     region: Optional[str] = None,
     zone: Optional[str] = None,
-    max_hourly_cost: Optional[float] = None
+    max_hourly_cost: Optional[float] = None,
+    spot_policies: Optional[Dict[str, Dict[str, str]]] = None,
 ) -> Tuple[Optional[List[str]], List[str]]:
     """Filter the instance types based on resource requirements.
 
@@ -293,7 +310,7 @@ def get_instance_type_for_accelerator(
         with ux_utils.print_exception_no_traceback():
             raise ValueError('Nebius does not support zones.')
     return common.get_instance_type_for_accelerator_impl(
-        df=_get_df(),
+        df=_filter_spot_offers(_get_df(), spot_policies),
         acc_name=acc_name,
         acc_count=acc_count,
         cpus=cpus,
@@ -308,11 +325,15 @@ def regions() -> List['cloud.Region']:
     return common.get_region_zones(_get_df(), use_spot=False)
 
 
-def get_region_zones_for_instance_type(instance_type: str,
-                                       use_spot: bool) -> List['cloud.Region']:
+def get_region_zones_for_instance_type(
+    instance_type: str,
+    use_spot: bool,
+    spot_policies: Optional[Dict[str, Dict[str, str]]] = None,
+) -> List['cloud.Region']:
     df = _get_df()
-    df = df[df['InstanceType'] == instance_type]
-    return common.get_region_zones(df, use_spot)
+    offers = df[df['InstanceType'] == instance_type]
+    return common.get_region_zones(_filter_spot_offers(offers, spot_policies),
+                                   use_spot)
 
 
 def list_accelerators(
