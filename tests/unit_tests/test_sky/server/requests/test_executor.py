@@ -94,7 +94,8 @@ def mock_global_user_state():
 
     def mock_add_or_update_user(user,
                                 allow_duplicate_name=True,
-                                return_user=False):
+                                return_user=False,
+                                allow_rename=False):
         if return_user:
             return True, mock_user
         return True
@@ -1832,6 +1833,35 @@ async def test_wrapper_releases_result_before_release_memory(
     ]
 
 
+@pytest.mark.asyncio
+async def test_wrapper_request_peak_rss_ignores_window_peak(
+        isolated_database, reset_sigterm_gate, monkeypatch):
+    """A request's recorded peak uses the latest RSS sample, not the worker's
+    30 s window peak, which can hold an earlier request's spike."""
+    req = requests_lib.Request(request_id='peak-isolated',
+                               name='test',
+                               entrypoint=_result_entrypoint,
+                               request_body=payloads.RequestBody(),
+                               status=requests_lib.RequestStatus.PENDING,
+                               created_at=0.0,
+                               user_id='test-user')
+    assert await requests_lib.create_if_not_exists_async(req) is True
+    # An earlier request left a 64 GB spike in this worker's window peak.
+    spike = 64 * 1024 * 1024 * 1024
+    monkeypatch.setattr(executor.metrics_lib, 'peak_rss_bytes', spike)
+    monkeypatch.setattr(executor.metrics_lib, 'latest_rss_bytes', 0)
+    recorded = []
+    monkeypatch.setattr(
+        executor, '_record_memory_metrics',
+        lambda *args, **_: recorded.append(args[3]))  # args[3] is peak_rss.
+
+    executor._request_execution_wrapper('peak-isolated',
+                                        ignore_return_value=False)
+
+    assert len(recorded) == 1
+    assert recorded[0] < spike
+
+
 _MB = 1024 * 1024
 
 
@@ -2633,6 +2663,50 @@ def test_stamp_overwrites_client_from_loopback():
     assert body.from_loopback is True
 
 
+def _body_with_server_env(monkeypatch) -> payloads.RequestBody:
+    """A body built on the server: env_vars captured from os.environ."""
+    monkeypatch.setenv('SKYPILOT_UT_ENV_CANARY', 'server-canary')
+    monkeypatch.setenv(constants.ENV_VAR_DB_POOL_CONNECTION_URI,
+                       'postgresql://pool-secret')
+    body = payloads.RequestBody()
+    assert body.env_vars['SKYPILOT_UT_ENV_CANARY'] == 'server-canary'
+    body.env_vars.update(_REMOTE_CLIENT_ENV_VARS)
+    body.env_vars['SKYPILOT_SERVICE_ACCOUNT_TOKEN'] = 'client-token'
+    return body
+
+
+def test_stamp_keeps_only_remote_env_for_remote_request(monkeypatch):
+    body = _body_with_server_env(monkeypatch)
+    executor.stamp_request_body(body,
+                                auth_user=models.User(id='abcd1234',
+                                                      name='alice'))
+    assert body.from_loopback is False
+    assert set(body.env_vars) <= executor._REMOTE_REQUEST_ENV_VARS
+    assert body.env_vars[constants.USER_ID_ENV_VAR] == 'abcd1234'
+    assert body.env_vars[constants.USER_ENV_VAR] == 'alice'
+    assert body.env_vars['SKYPILOT_CLIENT_TYPE'] == 'cli'
+    for value in ('server-canary', 'postgresql://pool-secret', 'client-token'):
+        assert value not in body.model_dump_json()
+
+
+@pytest.mark.parametrize('enforce_containment', [True, False])
+def test_stamp_keeps_loopback_env(monkeypatch, enforce_containment):
+    monkeypatch.setattr('sky.server.common.should_enforce_mount_containment',
+                        lambda: enforce_containment)
+    monkeypatch.setenv('KUBECONFIG', '/tmp/local-kubeconfig')
+    body = _body_with_server_env(monkeypatch)
+    token = loopback._request_from_loopback.set(True)
+    try:
+        executor.stamp_request_body(body, auth_user=None)
+    finally:
+        loopback._request_from_loopback.reset(token)
+    assert body.from_loopback is True
+    assert body.env_vars['SKYPILOT_UT_ENV_CANARY'] == 'server-canary'
+    assert body.env_vars['SKYPILOT_SERVICE_ACCOUNT_TOKEN'] == 'client-token'
+    assert constants.ENV_VAR_DB_POOL_CONNECTION_URI not in body.env_vars
+    assert ('KUBECONFIG' in body.env_vars) is (not enforce_containment)
+
+
 def test_to_kwargs_drops_from_loopback():
     body = payloads.RequestBody(env_vars={}, from_loopback=True)
     assert 'from_loopback' not in body.to_kwargs()
@@ -3053,6 +3127,38 @@ async def test_policy_handled_request_writes_no_row(in_process_env):
 
 
 @pytest.mark.asyncio
+async def test_policy_sees_sanitized_env(in_process_env, monkeypatch):
+    """The policy may answer the request itself, so the env must already be
+    reduced to what a remote caller may see."""
+    monkeypatch.setenv('SKYPILOT_UT_ENV_CANARY', 'server-canary')
+    seen = []
+
+    async def policy(request):
+        seen.append(dict(request.request_body.env_vars))
+        return executor.ExecutionMode.HANDLED
+
+    executor.set_execution_policy(policy)
+    body = _InProcessBody(value='v')
+    assert 'SKYPILOT_UT_ENV_CANARY' in body.env_vars
+    token = loopback._request_from_loopback.set(False)
+    try:
+        await executor.schedule_request_async(
+            request_id='policy-env',
+            request_name='test.in_process',
+            request_body=body,
+            func=_in_process_entrypoint,
+            schedule_type=requests_lib.ScheduleType.SHORT,
+            auth_user=models.User(id='abcd1234', name='alice'))
+    finally:
+        loopback._request_from_loopback.reset(token)
+
+    (env,) = seen
+    assert set(env) <= executor._REMOTE_REQUEST_ENV_VARS
+    assert env[constants.USER_ID_ENV_VAR] == 'abcd1234'
+    assert 'server-canary' not in env.values()
+
+
+@pytest.mark.asyncio
 async def test_policy_in_process_request_runs_in_process(
         in_process_env, monkeypatch):
     """IN_PROCESS from the policy records the request and runs it here."""
@@ -3197,8 +3303,7 @@ def counted_user_upsert(stub_override_request_env_deps, monkeypatch):
     upserts = []
 
     def fake_add_or_update_user(user, return_user=False, **kwargs):
-        del kwargs
-        upserts.append(user.id)
+        upserts.append((user.id, kwargs.get('allow_rename', False)))
         return (True, user) if return_user else True
 
     monkeypatch.setattr('sky.global_user_state.add_or_update_user',
@@ -3226,7 +3331,8 @@ def test_authenticated_request_skips_user_upsert(counted_user_upsert):
 
 def test_unauthenticated_request_upserts_user(counted_user_upsert):
     _run_override_as_user(authenticated=False)
-    assert counted_user_upsert == ['user-1']
+    # The client chose the id, so a new name for it is a rename, allowed.
+    assert counted_user_upsert == [('user-1', True)]
     executor._seed_role_if_missing.assert_called_once_with('user-1')
 
 
@@ -3236,8 +3342,8 @@ def test_authenticated_request_reads_user_for_resolver(counted_user_upsert,
                         lambda *args: True)
     resolved_for = []
 
-    def fake_resolve(user, action):
-        del action
+    def fake_resolve(user, action, pick_for_read):
+        del action, pick_for_read
         resolved_for.append(user.preferred_workspace)
         return mock.Mock(workspace=constants.SKYPILOT_DEFAULT_WORKSPACE,
                          source='explicit')
@@ -3364,3 +3470,98 @@ async def test_caller_usage_of_an_inline_request(in_process_env,
                           kind='sync') == 1
     assert _caller_sample(
         metrics_utils.SKY_APISERVER_CALLER_STORED_RESULT_BYTES_TOTAL) == 0
+
+
+@pytest.mark.parametrize(
+    'flag,db_uri,pool_hostport,expected',
+    [
+        (None, None, None, False),
+        ('0', None, None, False),
+        # SQLite: no database connections to run out of.
+        ('1', None, None, True),
+        ('true', None, None, True),
+        # Postgres without a pooler: workers start on demand.
+        ('1', 'postgresql://u:p@db:5432/sky', None, False),
+        # Postgres behind a pooler.
+        ('1', 'postgresql://u:p@db:5432/sky', '127.0.0.1:6432', True),
+        ('1', 'postgresql://u:p@db:5432/sky', 'uri', True),
+        ('0', 'postgresql://u:p@db:5432/sky', '127.0.0.1:6432', False),
+    ])
+def test_eager_workers_enabled(monkeypatch, flag, db_uri, pool_hostport,
+                               expected):
+    """Warm start needs the flag, and on Postgres also a connection pooler."""
+    env = {
+        'SKYPILOT_EAGER_EXECUTOR_WORKERS': flag,
+        constants.ENV_VAR_DB_CONNECTION_URI: db_uri,
+        # 'uri' sets the pooler connection URI instead of the host:port.
+        constants.ENV_VAR_DB_POOL_HOSTPORT:
+            (None if pool_hostport == 'uri' else pool_hostport),
+        constants.ENV_VAR_DB_POOL_CONNECTION_URI:
+            ('postgresql://u:p@pooler:6432/sky'
+             if pool_hostport == 'uri' else None),
+    }
+    for name, value in env.items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    executor.eager_workers_enabled.cache_clear()
+    try:
+        assert executor.eager_workers_enabled() is expected
+    finally:
+        executor.eager_workers_enabled.cache_clear()
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+def test_request_worker_passes_eager_workers_flag(monkeypatch, enabled):
+    """RequestWorker passes eager_workers_enabled() to its pool."""
+    monkeypatch.setattr(executor, 'eager_workers_enabled', lambda: enabled)
+    captured = {}
+
+    class FakeExecutor:
+
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def shutdown(self):
+            pass
+
+    monkeypatch.setattr(executor.process, 'BurstableExecutor', FakeExecutor)
+    monkeypatch.setattr(executor, '_get_queue',
+                        lambda schedule_type: mock.Mock())
+    worker = executor.RequestWorker(
+        schedule_type=requests_lib.ScheduleType.SHORT,
+        config=server_config.WorkerConfig(garanteed_parallelism=2,
+                                          burstable_parallelism=0,
+                                          num_db_connections_per_worker=0))
+    worker._cancel_event.set()
+    # Run off the main thread so run() leaves signal handlers and the
+    # process title alone.
+    thread = threading.Thread(target=worker.run)
+    thread.start()
+    thread.join(timeout=30)
+    assert not thread.is_alive()
+    assert captured['warm_start'] is enabled
+    assert captured['name'] == requests_lib.ScheduleType.SHORT.value
+
+
+@pytest.mark.parametrize('sizing,warns', [(None, True), ('1', False)])
+def test_eager_workers_warns_without_memory_aware_sizing(
+        monkeypatch, sizing, warns):
+    """Warm start stays on, but warns when memory-aware sizing is off, and
+    only then."""
+    monkeypatch.setenv('SKYPILOT_EAGER_EXECUTOR_WORKERS', '1')
+    if sizing is None:
+        monkeypatch.delenv('SKYPILOT_MEMORY_AWARE_WORKER_SIZING', raising=False)
+    else:
+        monkeypatch.setenv('SKYPILOT_MEMORY_AWARE_WORKER_SIZING', sizing)
+    monkeypatch.delenv(constants.ENV_VAR_DB_CONNECTION_URI, raising=False)
+    warnings = []
+    monkeypatch.setattr(executor.logger, 'warning', warnings.append)
+    executor.eager_workers_enabled.cache_clear()
+    try:
+        assert executor.eager_workers_enabled() is True
+        assert any('SKYPILOT_MEMORY_AWARE_WORKER_SIZING' in w
+                   for w in warnings) is warns
+    finally:
+        executor.eager_workers_enabled.cache_clear()

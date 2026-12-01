@@ -5,8 +5,8 @@ overwrite each other on every launch. Storing the name on the spot row
 (keyed by managed job id + task id) keeps each finished task's Grafana
 var-cluster correct after its own cluster is torn down.
 
-Revision ID: 032
-Revises: 031
+Revision ID: 034
+Revises: 033
 Create Date: 2026-11-16
 
 """
@@ -19,8 +19,8 @@ import sqlalchemy as sa
 from sky.utils.db import db_utils
 
 # revision identifiers, used by Alembic.
-revision: str = '032'
-down_revision: Union[str, Sequence[str], None] = '031'
+revision: str = '034'
+down_revision: Union[str, Sequence[str], None] = '033'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

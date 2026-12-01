@@ -2,5 +2,59 @@
 {{- include "skypilot.checkResources" . }}
 {{- end }}
 {{- include "skypilot.checkUpgradeConfig" . }}
+{{- include "skypilot.validateAuthBooleans" . }}
 {{- include "skypilot.validateOAuthConfig" . }}
 {{- include "skypilot.validateExternalProxyConfig" . }}
+{{- include "skypilot.validateExternalProxyUpstream" . }}
+{{- include "skypilot.validateAuthConfigured" . }}
+{{- if and (include "skypilot.upstreamAuthEnabled" . | trim | eq "true") (not (index .Values "ingress-nginx" "enabled")) }}
+NOTE: The API server only accepts requests that carry the ingress's shared
+secret header, which this chart adds through the ingress-nginx
+`configuration-snippet` annotation. You are using an ingress controller not
+installed by this chart: make sure it allows snippet annotations
+(controller.allowSnippetAnnotations=true, and on ingress-nginx >= 1.12 also
+controller.config.annotations-risk-level=Critical). Otherwise the Ingress is
+rejected, or every request through it fails with 401.
+{{- end }}
+{{- if and (eq (include "skypilot.isTrue" .Values.auth.externalProxy.enabled) "true") (ne (include "skypilot.externalProxyUpstreamEnabled" . | trim) "true") (ne (include "skypilot.upstreamAuthEnabled" . | trim) "true") (ne (include "skypilot.networkPolicyEnabled" . | trim) "true") }}
+WARNING: auth.externalProxy is enabled, but nothing stops a pod in the
+cluster from connecting to the API server directly, bypassing your proxy. It
+can send any identity header (or none, and be treated as an administrator).
+To close this, have your proxy send a shared secret
+(auth.externalProxy.upstreamSecretName) or restrict who can reach the API
+server (networkPolicy.enabled=true). New installs refuse this unless
+auth.externalProxy.requireDirectAccessProtection=false; set it to true to make
+upgrades refuse it too.
+{{- end }}
+{{- if include "skypilot.externalProxyUpstreamEnabled" . | trim | eq "true" }}
+NOTE: The API server only accepts requests that carry the shared secret in the
+X-SkyPilot-Proxy-Auth header. Configure the same value in your external proxy,
+otherwise every request through it fails with 401.
+{{- end }}
+{{- if and (eq (include "skypilot.ingressAuthEnabled" . | trim) "true") (ne (include "skypilot.upstreamAuthEnabled" . | trim) "true") (ne (include "skypilot.networkPolicyEnabled" . | trim) "true") }}
+WARNING: ingress.upstreamAuthEnabled=false: the API server accepts requests that
+bypass the authenticated ingress, so any pod in the cluster can connect to it
+directly and act as an administrator. Remove the setting, or restrict who can
+reach the API server with networkPolicy.enabled=true.
+{{- end }}
+{{- if and (eq (include "skypilot.isTrue" .Values.auth.providedExternally) "true") (ne (include "skypilot.isTrue" .Values.auth.allowUnauthenticated) "true") }}
+NOTE: auth.providedExternally=true: this chart assumes authentication is
+enforced outside of it (e.g. by an API server plugin).
+{{- end }}
+{{- if and (ne (include "skypilot.apiServerAuthConfigured" . | trim) "true") (eq (include "skypilot.isTrue" .Values.auth.allowUnauthenticated) "true") }}
+WARNING: auth.allowUnauthenticated=true and no authentication is configured.
+Anyone who can reach the API server (any pod in the cluster, or the internet
+if the ingress LoadBalancer is public) has full admin access.
+{{- end }}
+{{- $ingressNginx := index .Values "ingress-nginx" }}
+{{- if and $ingressNginx.enabled (kindIs "invalid" (index $ingressNginx.controller.config "use-http2")) }}
+
+WARNING: The bundled ingress-nginx controller has HTTP/2 on, which exposes it to
+CVE-2026-123007 and CVE-2026-123633 (nginx2root). Upgrades with --reuse-values keep
+the defaults of the chart version this release was first installed with, so they do
+not pick up the new default. Turn HTTP/2 off with:
+
+  helm upgrade -n {{ .Release.Namespace }} {{ .Release.Name }} skypilot/{{ .Chart.Name }} \
+    --version {{ .Chart.Version }} --reuse-values \
+    --set ingress-nginx.controller.config.use-http2=false
+{{- end }}
