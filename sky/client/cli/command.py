@@ -617,7 +617,9 @@ def _stdout_to_stderr() -> Generator[typing.TextIO, None, None]:
     hold the original sys.stdout object. Yields a stream to the original
     stdout.
     """
-    streams = [s for s in (sys.stdout, sys.__stdout__) if s is not None]
+    streams = [
+        s for s in (sys.stdout, sys.__stdout__, sys.stderr) if s is not None
+    ]
     for stream in streams:
         stream.flush()
     saved_stdout_fd = os.dup(1)
@@ -2938,14 +2940,8 @@ def queue(clusters: List[str],
                      if json_output else None)
     if not json_output:
         click.secho('Fetching and parsing job queue...', fg='cyan')
-    if not clusters:
-        cluster_records = _get_cluster_records_and_set_ssh_config(
-            None, all_users=all_users, output_stream=output_stream)
-        clusters = [cluster['name'] for cluster in cluster_records]
 
     unsupported_clusters = []
-    if not json_output:
-        logger.info(f'Fetching job queue for: {", ".join(clusters)}')
     job_tables = {}
     job_records: Dict[str, list] = {}
 
@@ -2973,7 +2969,16 @@ def queue(clusters: List[str],
         else:
             job_tables[cluster] = table_utils.format_job_queue(job_table)
 
-    subprocess_utils.run_in_parallel(_get_job_queue, clusters)
+    # SDK startup and local SSH setup also write progress outside the request
+    # stream. Route those diagnostics before starting any SDK calls.
+    with _stdout_to_stderr() if json_output else contextlib.nullcontext():
+        if not clusters:
+            cluster_records = _get_cluster_records_and_set_ssh_config(
+                None, all_users=all_users, output_stream=output_stream)
+            clusters = [cluster['name'] for cluster in cluster_records]
+        if not json_output:
+            logger.info(f'Fetching job queue for: {", ".join(clusters)}')
+        subprocess_utils.run_in_parallel(_get_job_queue, clusters)
 
     if json_output:
         click.echo(json.dumps(job_records, indent=2))

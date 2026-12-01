@@ -20,6 +20,8 @@ from sky.jobs import state as job_state
 from sky.schemas.api import responses
 from sky.server.requests import payloads
 from sky.skylet import job_lib
+from sky.utils import cluster_utils
+from sky.utils import common_utils
 from sky.utils import status_lib
 
 
@@ -724,6 +726,51 @@ class TestQueueJsonOutput:
         assert 'Cluster is stopped' in result.stderr
         if discover_clusters:
             assert 'Discovering clusters' in result.stderr
+
+    def test_json_output_keeps_wsl_ssh_notice_on_stderr(self, monkeypatch,
+                                                        tmp_path):
+        helper = cluster_utils.SSHConfigHelper
+        windows_home = tmp_path / 'windows-home'
+        key_path = tmp_path / 'test-key'
+        key_path.write_text('test key', encoding='utf-8')
+        monkeypatch.setattr(common_utils, 'is_wsl', lambda: True)
+        monkeypatch.setattr(cluster_utils, 'get_wsl_windows_home',
+                            lambda: str(windows_home))
+        monkeypatch.setattr(helper, '_windows_ssh_setup_warned', False)
+        monkeypatch.setattr(helper, 'ssh_conf_path',
+                            str(tmp_path / 'ssh' / 'config'))
+        monkeypatch.setattr(helper, 'ssh_cluster_path',
+                            str(tmp_path / 'sky-ssh' / '{}'))
+
+        handle = mock.Mock(cluster_name='mycluster',
+                           cluster_name_on_cloud='mycluster',
+                           launched_resources=mock.Mock(cloud=None),
+                           cached_external_ips=['192.0.2.1'],
+                           cached_external_ssh_ports=[22],
+                           docker_user=None,
+                           ssh_user='alice')
+        status = [{
+            'name': 'mycluster',
+            'handle': handle,
+            'credentials': {
+                'ssh_user': 'alice',
+                'ssh_private_key': str(key_path),
+            }
+        }]
+        monkeypatch.setattr(sdk, 'status', lambda *args, **kwargs: 'status')
+        monkeypatch.setattr(sdk, 'queue', lambda *args, **kwargs: 'queue')
+        monkeypatch.setattr(
+            sdk, 'stream_and_get', lambda request_id, **kwargs: status
+            if request_id == 'status' else [])
+
+        result = cli_testing.CliRunner(mix_stderr=False).invoke(
+            command.queue, ['-o', 'json'])
+
+        assert result.exit_code == 0, result.exception
+        assert json.loads(result.stdout) == {'mycluster': []}
+        assert 'WSL detected: SSH config also added to Windows' in result.stderr
+        windows_config = windows_home / '.sky' / 'ssh' / 'mycluster'
+        assert 'Host mycluster' in windows_config.read_text(encoding='utf-8')
 
 
 class TestCostReportJsonOutput:
