@@ -3565,3 +3565,60 @@ def test_eager_workers_warns_without_memory_aware_sizing(
                    for w in warnings) is warns
     finally:
         executor.eager_workers_enabled.cache_clear()
+
+
+def test_workspace_independent_request_skips_the_workspace_step(
+        stub_override_request_env_deps, monkeypatch):
+    """Delegated infrastructure work is not checked against the caller's
+    workspaces, and runs in the default workspace even when the client names
+    another one."""
+    from sky import skypilot_config
+    from sky.workspaces import constants as workspace_constants
+    checks = []
+    monkeypatch.setattr(
+        'sky.workspaces.core.reject_request_for_unauthorized_workspace',
+        lambda *args, **kwargs: checks.append('check'))
+    monkeypatch.setattr('sky.workspaces.core.resolve_workspace_for_user',
+                        lambda *args, **kwargs: checks.append('resolve'))
+    # The server defines a workspace the caller is not in.
+    real_get_nested = skypilot_config.get_nested
+
+    def get_nested(keys, default_value, override_configs=None):
+        if keys == ('workspaces',):
+            return {'someone-elses': {'private': True}}
+        return real_get_nested(keys, default_value, override_configs)
+
+    monkeypatch.setattr(skypilot_config, 'get_nested', get_nested)
+    body = payloads.RequestBody(
+        env_vars={
+            constants.USER_ID_ENV_VAR: 'client-user-id',
+            constants.USER_ENV_VAR: 'client-user',
+        },
+        override_skypilot_config={'active_workspace': 'someone-elses'})
+    body.workspace_access = workspace_constants.WORKSPACE_ACTION_NONE
+    with executor.override_request_env_and_config(
+            body,
+            request_id='not-a-daemon-uuid',
+            request_name='plugins.node_cordon'):
+        active = skypilot_config.get_active_workspace()
+    assert checks == []
+    assert active == constants.SKYPILOT_DEFAULT_WORKSPACE
+
+
+def test_other_requests_still_get_the_workspace_check(
+        stub_override_request_env_deps, monkeypatch):
+    from sky.workspaces import constants as workspace_constants
+    checks = []
+    monkeypatch.setattr(
+        'sky.workspaces.core.reject_request_for_unauthorized_workspace',
+        lambda *args, **kwargs: checks.append(args[1]))
+    body = payloads.RequestBody(
+        env_vars={
+            constants.USER_ID_ENV_VAR: 'client-user-id',
+            constants.USER_ENV_VAR: 'client-user',
+        })
+    body.workspace_access = workspace_constants.WORKSPACE_ACTION_WRITE
+    with executor.override_request_env_and_config(
+            body, request_id='not-a-daemon-uuid', request_name='sky.launch'):
+        pass
+    assert checks == [workspace_constants.WORKSPACE_ACTION_WRITE]

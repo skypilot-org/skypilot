@@ -1127,6 +1127,18 @@ def override_request_env_and_config(
                 logger.debug(f'{request_id} skipping workspace check for '
                              f'{request_name}')
                 yield
+            elif (getattr(request_body, 'workspace_access',
+                          None) == workspace_constants.WORKSPACE_ACTION_NONE):
+                # Infrastructure work an admin delegated through a permission
+                # (see `workspace_access`): like an admin's request, it is not
+                # checked against the caller's workspaces. It runs in the
+                # default workspace whatever the client asked for, so a client
+                # cannot pick a workspace's settings it has no access to.
+                logger.debug(f'{request_id} {request_name} is workspace-'
+                             'independent; skipping workspace check')
+                with skypilot_config.local_active_workspace_ctx(
+                        constants.SKYPILOT_DEFAULT_WORKSPACE):
+                    yield
             else:
                 # If the client did not explicitly set active_workspace,
                 # resolve it from the user's memberships (preferred ->

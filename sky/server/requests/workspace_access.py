@@ -21,10 +21,13 @@ The level is derived from the **endpoint**, in two ordered rules:
 1. Otherwise: an endpoint declared read-only for the strictly-read-only
    ``viewer`` role (`sky/users/rbac.py::_DEFAULT_VIEWER_ALLOWLIST`,
    ``BasePlugin.viewer_allowlist``, and the operator's
-   ``rbac.roles.viewer.permissions.allowlist``) needs only ``read``. So does
-   a route opened by a permission (every user-role blocklist rule matching it
-   names one, ``RBACRule.permission``): it acts outside the caller's active
-   workspace. Anything else needs ``write``.
+   ``rbac.roles.viewer.permissions.allowlist``) needs only ``read``; anything
+   else needs ``write``.
+
+Before both: an admin-only route an admin may delegate (every user-role
+blocklist rule matching it names a permission, ``RBACRule.permission``) acts on
+infrastructure, not on a workspace, and needs ``none``: like an admin's
+request, it is not checked against the active workspace.
 
 Mutating an *existing* resource is deliberately not what this classifies:
 that must be gated on the resource's own workspace (see
@@ -68,7 +71,8 @@ def for_current_request() -> str:
     cannot see the ContextVar — can enforce it.
 
     Returns:
-        `WORKSPACE_ACTION_READ` or `WORKSPACE_ACTION_WRITE`.
+        `WORKSPACE_ACTION_NONE`, `WORKSPACE_ACTION_READ` or
+        `WORKSPACE_ACTION_WRITE`.
     """
     endpoint = get_request_endpoint()
     if endpoint is None:
@@ -78,6 +82,9 @@ def for_current_request() -> str:
         return workspace_constants.WORKSPACE_ACTION_WRITE
     path, method = endpoint
     try:
+        if permission.permission_service.is_workspace_independent_endpoint(
+                path, method):
+            return workspace_constants.WORKSPACE_ACTION_NONE
         read_only = permission.permission_service.is_read_only_endpoint(
             path, method)
     except Exception as e:  # pylint: disable=broad-except

@@ -444,6 +444,8 @@ class PermissionService:
         # every request in the main event loop. Cleared whenever the allowlist
         # is rebuilt (`_build_viewer_allowlist_no_lock`).
         self._read_only_endpoint_cache: Dict[Tuple[str, str], bool] = {}
+        # Per-(path, method) memo for `is_workspace_independent_endpoint`.
+        self._workspace_independent_cache: Dict[Tuple[str, str], bool] = {}
         # Every declared user-role blocklist rule as (path pattern, method,
         # permission or None), for workspace classification. Materialised at
         # boot. See `_declared_route_permissions`.
@@ -693,6 +695,7 @@ class PermissionService:
                                          plugin_allowlist=plugin_viewer_allow)]
         self._build_user_block_rules()
         self._read_only_endpoint_cache = {}
+        self._workspace_independent_cache = {}
         logger.debug(f'Viewer allowlist has {len(self._viewer_allowlist)} '
                      f'entries, read-only endpoints '
                      f'{len(self._read_only_endpoints)}')
@@ -1565,10 +1568,6 @@ class PermissionService:
         classified by the declaration plugins already maintain for the viewer
         role.
 
-        Routes opened by a permission (every matching user-role blocklist rule
-        names one, see `RBACRule.permission`) are read-only here too: they act
-        outside the caller's active workspace.
-
         First checks `rbac.is_always_write_endpoint`: an always-write (create)
         endpoint returns False here regardless of the read-only declaration —
         this is what makes a wildcard viewer entry unable to relax a create
@@ -1590,20 +1589,40 @@ class PermissionService:
         if rbac.is_always_write_endpoint(path, method):
             result = False
         else:
-            # A route opened by a permission acts outside the caller's active
-            # workspace (`RBACRule.permission`), so it needs only read there.
-            # Only while an authorizer can open it; otherwise only admins
-            # reach it, as before.
-            result = (
-                self._matches_endpoint(self._read_only_endpoints, path, method)
-                or (_permission_authorizer is not None and
-                    self._declared_route_permissions(path, method) is not None))
+            result = self._matches_endpoint(self._read_only_endpoints, path,
+                                            method)
         # Bound the cache: the key includes dynamic path segments, so drop the
         # whole cache (rather than grow unbounded) once it gets too large. The
         # replacement is atomic under the GIL, so concurrent readers are safe.
         if len(self._read_only_endpoint_cache) >= _READ_ONLY_ENDPOINT_CACHE_MAX:
             self._read_only_endpoint_cache = {}
         self._read_only_endpoint_cache[key] = result
+        return result
+
+    def is_workspace_independent_endpoint(self, path: str, method: str) -> bool:
+        """Whether this endpoint acts on infrastructure, not on a workspace.
+
+        True for an admin-only route that an admin may delegate: every
+        user-role blocklist rule matching it names a permission
+        (`RBACRule.permission`) and a permission authorizer is registered.
+        Only admins and holders of the permission get past the RBAC check to
+        such a route, so, as for an admin, the request is not checked against
+        the caller's active workspace (`workspace_access`). Always-write
+        endpoints never qualify.
+        """
+        if _permission_authorizer is None:
+            return False
+        self._lazy_initialize()
+        key = (path, method)
+        cached = self._workspace_independent_cache.get(key)
+        if cached is not None:
+            return cached
+        result = (not rbac.is_always_write_endpoint(path, method) and
+                  self._declared_route_permissions(path, method) is not None)
+        if (len(self._workspace_independent_cache) >=
+                _READ_ONLY_ENDPOINT_CACHE_MAX):
+            self._workspace_independent_cache = {}
+        self._workspace_independent_cache[key] = result
         return result
 
     @staticmethod
@@ -2249,8 +2268,8 @@ def register_permission_authorizer(
     """
     global _permission_authorizer
     _permission_authorizer = authorizer
-    # Workspace classification of permission-tagged routes depends on it.
-    permission_service._read_only_endpoint_cache = {}  # pylint: disable=protected-access
+    # Which routes are workspace-independent depends on it.
+    permission_service._workspace_independent_cache = {}  # pylint: disable=protected-access
 
 
 permission_service = PermissionService()

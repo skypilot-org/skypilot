@@ -212,8 +212,9 @@ class RBACRule:
             Only honored on plain plugin paths: under `/plugins/`, the first
             two segments after it literal, and only letters, digits, `_`, `-`
             plus the `:param` and `*` wildcards.
-            An endpoint opened this way acts outside the caller's active
-            workspace, so it needs only read access there.
+            Such an endpoint acts on infrastructure, not on a workspace: as
+            for an admin, the request is not checked against the caller's
+            active workspace, and it runs in the default workspace.
     """
     path: str
     method: str

@@ -560,3 +560,29 @@ class TestEveryExecutorEndpointIsClassified:
         assert not wrong, ('workspace access level changed for '
                            f'(method, path, request, expected, actual): '
                            f'{wrong}')
+
+
+class TestWorkspaceIndependentEndpoints:
+    """A delegated admin route needs no workspace access at all."""
+
+    def test_stamped_none(self, monkeypatch):
+        service = permission.permission_service
+        monkeypatch.setattr(service, 'is_workspace_independent_endpoint',
+                            lambda path, method: path == '/plugins/api/x/op')
+        monkeypatch.setattr(service, 'is_read_only_endpoint',
+                            lambda path, method: False)
+        workspace_access.set_request_endpoint('/plugins/api/x/op', 'POST')
+        assert (workspace_access.for_current_request() ==
+                workspace_constants.WORKSPACE_ACTION_NONE)
+        workspace_access.set_request_endpoint('/plugins/api/x/other', 'POST')
+        assert workspace_access.for_current_request() == WRITE
+
+    def test_a_classification_failure_is_write(self, monkeypatch):
+
+        def boom(path, method):
+            raise RuntimeError('broken')
+
+        monkeypatch.setattr(permission.permission_service,
+                            'is_workspace_independent_endpoint', boom)
+        workspace_access.set_request_endpoint('/plugins/api/x/op', 'POST')
+        assert workspace_access.for_current_request() == WRITE

@@ -51,6 +51,13 @@ READ_ACCESS_ALL = 'all'
 # Write implies read.
 WORKSPACE_ACTION_READ = 'read'
 WORKSPACE_ACTION_WRITE = 'write'
+# 'none' means the request acts on infrastructure, not on any workspace: a
+# route an admin may delegate by naming a permission on its RBAC rule
+# (`RBACRule.permission`). Like an admin's request, it is not checked against
+# the caller's active workspace, and it runs in the default workspace whatever
+# the client asked for. A server that does not know this value treats it as
+# 'write'.
+WORKSPACE_ACTION_NONE = 'none'
 
 # The `error` a 404 carries when it hides an infra target (a Kubernetes context
 # or a Slurm cluster) outside the caller's workspaces. The client keys on it to

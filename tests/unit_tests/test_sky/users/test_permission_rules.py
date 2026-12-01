@@ -269,37 +269,41 @@ class TestPathCheck:
 
 
 class TestWorkspaceClassification:
+    """Delegated admin routes act on infrastructure, not on a workspace."""
 
-    def test_opened_route_needs_only_read(self, engine, monkeypatch, grants):
+    def test_opened_route_is_workspace_independent(self, engine, monkeypatch,
+                                                   grants):
         service = _service(engine, monkeypatch,
                            [(CORDON, 'POST', 'node.cordon'),
                             (DRAIN, 'POST', None)])
-        assert service.is_read_only_endpoint('/plugins/api/nodes/n1/cordon',
-                                             'POST')
-        assert not service.is_read_only_endpoint('/plugins/api/nodes/n1/drain',
-                                                 'POST')
+        independent = service.is_workspace_independent_endpoint
+        assert independent('/plugins/api/nodes/n1/cordon', 'POST')
+        assert not independent('/plugins/api/nodes/n1/drain', 'POST')
+        assert not independent('/plugins/api/nodes/n1/cordon', 'DELETE')
+        # It is not a read: the viewer-based read classification is unchanged.
         assert not service.is_read_only_endpoint('/plugins/api/nodes/n1/cordon',
-                                                 'DELETE')
+                                                 'POST')
 
     def test_without_an_authorizer_nothing_changes(self, engine, monkeypatch):
         monkeypatch.setattr(permission, '_permission_authorizer', None)
         service = _service(engine, monkeypatch,
                            [(CORDON, 'POST', 'node.cordon')])
-        assert not service.is_read_only_endpoint('/plugins/api/nodes/n1/cordon',
-                                                 'POST')
+        assert not service.is_workspace_independent_endpoint(
+            '/plugins/api/nodes/n1/cordon', 'POST')
 
-    def test_partly_tagged_route_needs_write(self, engine, monkeypatch, grants):
+    def test_partly_tagged_route_is_workspace_work(self, engine, monkeypatch,
+                                                   grants):
         service = _service(engine, monkeypatch,
                            [(CORDON, 'POST', 'node.cordon'),
                             ('/plugins/api/nodes/*', 'POST', None)])
-        assert not service.is_read_only_endpoint('/plugins/api/nodes/n1/cordon',
-                                                 'POST')
+        assert not service.is_workspace_independent_endpoint(
+            '/plugins/api/nodes/n1/cordon', 'POST')
 
-    def test_always_write_endpoints_stay_write(self, engine, monkeypatch,
-                                               grants):
+    def test_always_write_endpoints_never_qualify(self, engine, monkeypatch,
+                                                  grants):
         service = _service(engine, monkeypatch,
                            [('/plugins/x|/launch', 'POST', 'x.any')])
-        assert not service.is_read_only_endpoint('/launch', 'POST')
+        assert not service.is_workspace_independent_endpoint('/launch', 'POST')
 
 
 class TestBlockRules:
@@ -381,11 +385,11 @@ class TestBlockRules:
 
 def test_registering_clears_the_classification_cache(monkeypatch):
     monkeypatch.setattr(permission.permission_service,
-                        '_read_only_endpoint_cache', {('/x', 'POST'): False})
+                        '_workspace_independent_cache', {('/x', 'POST'): False})
     monkeypatch.setattr(permission, '_permission_authorizer', None)
     permission.register_permission_authorizer(lambda user_id, name: True)
     try:
-        assert permission.permission_service._read_only_endpoint_cache == {}  # pylint: disable=protected-access
+        assert permission.permission_service._workspace_independent_cache == {}  # pylint: disable=protected-access
     finally:
         permission.register_permission_authorizer(None)
 
@@ -456,7 +460,7 @@ def test_a_fresh_worker_opens_the_route_for_a_holder(engine, monkeypatch,
         assert service.check_endpoint_permission(
             'u2', '/plugins/api/nodes/n1/cordon', 'POST')
         assert plugins.plugin_rbac_rules_complete()
-        assert service.is_read_only_endpoint('/plugins/api/nodes/n1/cordon',
-                                             'POST')
+        assert service.is_workspace_independent_endpoint(
+            '/plugins/api/nodes/n1/cordon', 'POST')
     finally:
         permission.register_permission_authorizer(None)
