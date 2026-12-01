@@ -543,8 +543,14 @@ def test_a_delegated_request_from_dispatch_to_execution(engine, monkeypatch,
     monkeypatch.setattr(skypilot_config, 'get_nested', get_nested)
 
     def dispatch_and_run(user_id):
-        workspace_access.set_request_endpoint('/plugins/api/nodes/n1/cordon',
-                                              'POST')
+        token = workspace_access._request_endpoint.set(  # pylint: disable=protected-access
+            ('/plugins/api/nodes/n1/cordon', 'POST'))
+        try:
+            return run_as(user_id)
+        finally:
+            workspace_access._request_endpoint.reset(token)  # pylint: disable=protected-access
+
+    def run_as(user_id):
         caller = models.User(id=user_id, name=user_id)
         skip = asyncio.run(executor._may_skip_workspace_check(caller))  # pylint: disable=protected-access
         body = payloads.RequestBody(env_vars={

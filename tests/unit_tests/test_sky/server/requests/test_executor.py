@@ -3713,6 +3713,16 @@ def test_stamp_never_lets_an_unauthenticated_caller_skip(monkeypatch):
     assert body.override_skypilot_config['active_workspace'] == 'someone-elses'
 
 
+@pytest.fixture
+def plugin_endpoint():
+    """Records a plugin endpoint for one test and restores the previous value
+    afterwards, so later tests on the same worker never see it."""
+    token = executor.workspace_access._request_endpoint.set(  # pylint: disable=protected-access
+        ('/plugins/api/x/op', 'POST'))
+    yield
+    executor.workspace_access._request_endpoint.reset(token)  # pylint: disable=protected-access
+
+
 class TestMaySkipWorkspaceCheck:
     """The skip decision runs on the auth executor under the auth deadline,
     only for delegated endpoints, and fails closed."""
@@ -3720,15 +3730,13 @@ class TestMaySkipWorkspaceCheck:
     _ALICE = models.User(id='abcd1234', name='alice')
 
     @pytest.fixture
-    def service(self, monkeypatch):
+    def service(self, monkeypatch, plugin_endpoint):
+        del plugin_endpoint
         service = mock.Mock()
         service.is_workspace_independent_endpoint.return_value = True
         service.may_skip_workspace_check.return_value = True
         monkeypatch.setattr(executor.permission, 'permission_service', service)
-        executor.workspace_access.set_request_endpoint('/plugins/api/x/op',
-                                                       'POST')
-        yield service
-        executor.workspace_access._request_endpoint.set(None)  # pylint: disable=protected-access
+        return service
 
     def _decide(self, auth_user):
         return asyncio.run(executor._may_skip_workspace_check(auth_user))  # pylint: disable=protected-access
@@ -3775,7 +3783,8 @@ class TestMaySkipWorkspaceCheck:
         assert self._decide(self._ALICE) is False
 
 
-def test_stamp_request_body_async_decides_the_skip_then_stamps(monkeypatch):
+def test_stamp_request_body_async_decides_the_skip_then_stamps(
+        monkeypatch, plugin_endpoint):
     """The skip decided off the event loop is what the stamp uses, together
     with the scheduling code's workspace."""
     decided = []
@@ -3784,8 +3793,8 @@ def test_stamp_request_body_async_decides_the_skip_then_stamps(monkeypatch):
         decided.append(auth_user.id)
         return True
 
+    del plugin_endpoint
     monkeypatch.setattr(executor, '_may_skip_workspace_check', may_skip)
-    executor.workspace_access.set_request_endpoint('/plugins/api/x/op', 'POST')
     alice = models.User(id='abcd1234', name='alice')
     body = _client_body('someone-elses')
     user_id = asyncio.run(
