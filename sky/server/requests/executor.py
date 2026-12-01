@@ -1136,8 +1136,8 @@ def override_request_env_and_config(
         workspace = (_independent_workspace(request_body)
                      if independent else None)
         if independent:
-            # The server wrote this workspace when it stamped the request; if
-            # it has since been deleted, run in the default rather than fail.
+            # The workspace the server wrote at stamping, or the default if it
+            # has since been deleted.
             override_config = dict(override_config or {})
             override_config['active_workspace'] = workspace
         with skypilot_config.override_skypilot_config(
@@ -1152,12 +1152,8 @@ def override_request_env_and_config(
                              f'{request_name}')
                 yield
             elif independent:
-                # Infrastructure work an admin delegated through a permission
-                # (see `workspace_access`): like an admin's request, it is not
-                # checked against the caller's workspaces. It runs in the
-                # workspace the server chose for its target, or the default,
-                # whatever the client asked for, so a client cannot pick a
-                # workspace's settings.
+                # Delegated admin work (see `workspace_access`): no workspace
+                # check, and it runs in the workspace the server wrote.
                 logger.debug(f'{request_id} {request_name} is workspace-'
                              f'independent; running in {workspace}')
                 assert workspace is not None

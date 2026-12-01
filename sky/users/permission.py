@@ -2295,10 +2295,9 @@ def register_permission_authorizer(
     permission of every blocklist rule matching the request. Without an
     authorizer those routes stay blocked, as before.
 
-    The check knows only the route, not the resource a request acts on, so
-    the authorizer answers whether the user holds the permission anywhere.
-    When permissions can be granted on specific resources, the endpoint then
-    checks the resource it acts on.
+    The check sees only the route, not the resource a request acts on, so
+    the authorizer answers whether the user holds the permission at all. An
+    endpoint that needs a per-resource answer checks that resource itself.
 
     The authorizer runs on the request path inside the RBAC check (on the
     auth thread executor, under its deadline), so it must be thread-safe and
