@@ -58,15 +58,20 @@ def bootstrap_instances(
         # here.
         _configure_autoscaler_service_account(namespace, context,
                                               config.provider_config)
-        _configure_autoscaler_role(namespace,
-                                   context,
-                                   config.provider_config,
-                                   resource_field='autoscaler_role')
-        _configure_autoscaler_role_binding(
-            namespace,
-            context,
-            config.provider_config,
-            resource_field='autoscaler_role_binding')
+        try:
+            _configure_autoscaler_role(namespace,
+                                       context,
+                                       config.provider_config,
+                                       resource_field='autoscaler_role')
+            _configure_autoscaler_role_binding(
+                namespace,
+                context,
+                config.provider_config,
+                resource_field='autoscaler_role_binding')
+        except kubernetes.api_exception() as e:
+            if not _workload_role_forbidden_with_legacy_binding(
+                    e, namespace, context, config.provider_config):
+                raise
         _configure_autoscaler_cluster_role(namespace, context,
                                            config.provider_config)
         _configure_autoscaler_cluster_role_binding(namespace, context,
@@ -122,6 +127,30 @@ def bootstrap_instances(
     if config.provider_config.get('fuse_device_required', False):
         _configure_fuse_mounting(config.provider_config)
     return config
+
+
+def _workload_role_forbidden_with_legacy_binding(
+        e: Any, namespace: str, context: Optional[str],
+        provider_config: Dict[str, Any]) -> bool:
+    """Whether a 403 on the workload Role may fall back to the legacy binding.
+
+    A provisioner that cannot create Roles used to launch by reusing the
+    legacy Role and binding an administrator pre-created; keep that working.
+    """
+    role_name = provider_config.get('autoscaler_role', {}).get('metadata',
+                                                               {}).get('name')
+    if (e.status != 403 or role_name != kubernetes_utils.WORKLOAD_ROLE_NAME or
+            not _role_binding_exists(namespace, context, _LEGACY_ROLE_BINDING)):
+        return False
+    logger.warning(
+        f'Cannot create Role {kubernetes_utils.WORKLOAD_ROLE_NAME} or '
+        f'RoleBinding {kubernetes_utils.WORKLOAD_ROLE_BINDING_NAME} in '
+        f'namespace {namespace} ({e.status} {e.reason}). Pods keep the '
+        f'permissions of the legacy RoleBinding {_LEGACY_ROLE_BINDING} until '
+        'an administrator creates both. See https://docs.skypilot.co/en/latest/'
+        'cloud-setup/cloud-permissions/kubernetes.html'
+        '#k8s-workload-sa-permissions')
+    return True
 
 
 class InvalidNamespaceError(ValueError):
@@ -695,8 +724,9 @@ def remove_legacy_workload_bindings(namespace: str,
     Best-effort and never raises: a binding is deleted only if it still has
     the roleRef and the single subject SkyPilot gave it, and nothing is
     deleted while a controller in the namespace still runs as the workload
-    account. Anything left behind is reported with the command to remove it.
-    Once none are left, this costs one read per binding.
+    account, or while the provisioner may be that account itself. Anything
+    left behind is reported with the command to remove it. Once none are
+    left, this costs one read per binding.
     """
     legacy = [
         _LegacyBinding(namespace, _LEGACY_ROLE_BINDING, 'Role', _LEGACY_ROLE),
@@ -723,8 +753,9 @@ def remove_legacy_workload_bindings(namespace: str,
             continue
         # Running workload pods autodown through the legacy binding until
         # the new one exists, which a controller launch does not create.
-        if (spec.name == _LEGACY_ROLE_BINDING and
-                not _workload_binding_exists(namespace, context)):
+        if (spec.name == _LEGACY_ROLE_BINDING and not _role_binding_exists(
+                namespace, context,
+                kubernetes_utils.WORKLOAD_ROLE_BINDING_NAME)):
             continue
         found.append((spec, binding))
     if not found:
@@ -748,36 +779,37 @@ def remove_legacy_workload_bindings(namespace: str,
             'recreated: tear it down (sky down <controller>) when idle.')
         return
 
+    if not _provisioner_is_not_the_workload_account(
+            context, namespace, [spec for spec, _ in found]):
+        return
     for spec, binding in found:
-        if spec.namespace is None and not _crb_is_not_the_provisioners(
-                context, namespace, spec):
-            continue
         _delete_legacy_binding(context, spec, binding)
 
 
-def _workload_binding_exists(namespace: str, context: Optional[str]) -> bool:
+def _role_binding_exists(namespace: str, context: Optional[str],
+                         name: str) -> bool:
     try:
         reads.auth_api(context,
                        consistency=reads.FRESH).read_namespaced_role_binding(
-                           kubernetes_utils.WORKLOAD_ROLE_BINDING_NAME,
-                           namespace)
+                           name, namespace)
     except Exception as e:  # pylint: disable=broad-except
-        logger.debug(f'Keeping {namespace}/{_LEGACY_ROLE_BINDING}: '
-                     f'{kubernetes_utils.WORKLOAD_ROLE_BINDING_NAME} '
-                     f'not readable: {e}')
+        logger.debug(f'RoleBinding {namespace}/{name} not readable: {e}')
         return False
     return True
 
 
-def _crb_is_not_the_provisioners(context: Optional[str], namespace: str,
-                                 spec: _LegacyBinding) -> bool:
-    """Whether the legacy ClusterRoleBinding may go, warning if not.
+def _provisioner_is_not_the_workload_account(
+        context: Optional[str], namespace: str,
+        specs: List[_LegacyBinding]) -> bool:
+    """Whether the legacy bindings may go, warning once if not.
 
-    generate_kubeconfig.sh creates one with the same name, roleRef and subject
-    for an operator who provisions as skypilot-service-account; that one must
-    stay. Unless SelfSubjectReview says otherwise, it is kept.
+    A provisioner authenticating as skypilot-service-account (e.g. via
+    generate_kubeconfig.sh) relies on them; deleting them revokes its own
+    access mid-launch. Unless SelfSubjectReview says otherwise, all are kept.
     """
-    desc, cmd = spec.describe(context)
+    descs, cmds = zip(*(spec.describe(context) for spec in specs))
+    desc = ', '.join(descs)
+    cmd = '; '.join(cmds)
     workload = (f'system:serviceaccount:{namespace}:'
                 f'{kubernetes_utils.DEFAULT_SERVICE_ACCOUNT_NAME}')
     problem = None
@@ -813,8 +845,8 @@ def _crb_is_not_the_provisioners(context: Optional[str], namespace: str,
     if problem is not None:
         _warn_once(
             context, desc, f'Not removing legacy {desc}: cannot check who the '
-            f'provisioner is: {problem}. If pods should not hold it and the '
-            f'provisioner is not {workload}, remove it with: {cmd}')
+            f'provisioner is: {problem}. If pods should not hold them and the '
+            f'provisioner is not {workload}, remove them with: {cmd}')
         return False
     return True
 

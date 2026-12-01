@@ -215,6 +215,7 @@ class _FakeRbacApi:
         self.delete_errors = {}
         # A username, an HTTP status, an exception, or a raw review.
         self.whoami = 'system:serviceaccount:skypilot:skypilot-api-sa'
+        self.reviews = 0
         self.deleted = []
         self.list_consistency = {}
         self.pod_field_selector = None
@@ -286,6 +287,7 @@ class _FakeRbacApi:
 
     def create_self_subject_review(self, body, **kwargs):
         del body, kwargs
+        self.reviews += 1
         if isinstance(self.whoami, int):
             raise _api_error(self.whoami)
         if isinstance(self.whoami, Exception):
@@ -331,6 +333,8 @@ def test_standard_legacy_bindings_are_deleted_with_preconditions():
     fake = _FakeRbacApi()
     warnings = _cleanup(fake)
     assert not warnings
+    # One identity check for the whole set.
+    assert fake.reviews == 1
     assert _deleted_names(fake) == {_legacy_name(k) for k in _LEGACY}
     for (_, name), uid, rv in fake.deleted:
         assert (uid, rv) == (f'uid-{name}', '7')
@@ -378,6 +382,7 @@ def test_nothing_is_listed_once_no_legacy_binding_is_left(leftover):
     assert not _cleanup(fake)
     assert not fake.list_consistency
     assert not fake.deleted
+    assert not fake.reviews
 
 
 def _record(display, on_cloud):
@@ -549,15 +554,15 @@ def test_new_binding_missing_keeps_the_namespaced_legacy_binding():
     }
 
 
-def test_provisioner_running_as_the_workload_account_keeps_its_crb():
-    """generate_kubeconfig.sh makes a same-named ClusterRoleBinding for a
-    provisioner that is skypilot-service-account itself."""
+def test_provisioner_running_as_the_workload_account_keeps_every_binding():
+    """A provisioner that is skypilot-service-account itself (e.g. a
+    generate_kubeconfig.sh kubeconfig) gets its own access from them."""
     fake = _FakeRbacApi()
     fake.whoami = f'system:serviceaccount:{_NS}:{_SA}'
     warnings = _cleanup(fake)
-    assert _legacy_name('cluster') not in _deleted_names(fake)
+    assert not fake.deleted
     assert len(warnings) == 1 and 'provisioner itself' in warnings[0]
-    # Deleting it would remove the provisioner's own permissions.
+    # Deleting them would remove the provisioner's own permissions.
     assert 'kubectl delete' not in warnings[0]
 
 
@@ -565,11 +570,11 @@ def test_provisioner_running_as_the_workload_account_keeps_its_crb():
     (404, 'API unavailable'),
     (403, '403'),
 ])
-def test_unknown_provisioner_keeps_the_crb(status, expected):
+def test_unknown_provisioner_keeps_every_binding(status, expected):
     fake = _FakeRbacApi()
     fake.whoami = status
     warnings = _cleanup(fake)
-    assert _legacy_name('cluster') not in _deleted_names(fake)
+    assert not fake.deleted
     assert len(warnings) == 1 and expected in warnings[0]
     if status == 403:
         assert 'unavailable' not in warnings[0]
@@ -582,23 +587,22 @@ def test_unknown_provisioner_keeps_the_crb(status, expected):
      'no user'),
     (types.SimpleNamespace(status=None), 'no user'),
 ])
-def test_identity_check_failure_keeps_the_crb_and_never_raises(
+def test_identity_check_failure_keeps_every_binding_and_never_raises(
         review, expected):
     fake = _FakeRbacApi()
     fake.whoami = review
     warnings = _cleanup(fake)
-    assert _deleted_names(fake) == {
-        _legacy_name(k) for k in _LEGACY if k != 'cluster'
-    }
+    assert not fake.deleted
     assert len(warnings) == 1 and expected in warnings[0]
     assert 'kubectl delete clusterrolebinding' in warnings[0]
+    assert 'kubectl delete rolebinding' in warnings[0]
 
 
-def test_client_without_self_subject_review_keeps_the_crb():
+def test_client_without_self_subject_review_keeps_every_binding():
     """kubernetes clients before 28.1 lack the API; dependencies allow 20+."""
     fake = _FakeRbacApi()
     warnings = _cleanup(fake, authentication_api=lambda context=None: object())
-    assert _legacy_name('cluster') not in _deleted_names(fake)
+    assert not fake.deleted
     assert len(warnings) == 1 and 'API unavailable' in warnings[0]
 
 
@@ -725,6 +729,103 @@ def test_none_and_custom_accounts_touch_no_binding(service_account, extra):
     assert 'remove_legacy_workload_bindings' not in calls
     assert '_configure_autoscaler_role_binding' not in calls
     assert '_configure_autoscaler_cluster_role_binding' not in calls
+
+
+# --- A provisioner that cannot create the workload Role. ---
+
+
+def _bootstrap_forbidden(fake,
+                         fail_at='autoscaler_role',
+                         status=403,
+                         account=_SA,
+                         role='skypilot-workload-role',
+                         cluster_name='c'):
+    """bootstrap_instances with one workload RBAC configurer failing."""
+    cfg = provision_common.ProvisionConfig(
+        provider_config={
+            'namespace': _NS,
+            'context': 'ctx',
+            'autoscaler_role': {
+                'metadata': {
+                    'name': role
+                }
+            },
+        },
+        authentication_config={},
+        docker_config={},
+        node_config={'spec': {
+            'serviceAccountName': account
+        }},
+        count=1,
+        tags={},
+        resume_stopped_nodes=False,
+        ports_to_open_on_launch=None,
+    )
+
+    def configure(*args, resource_field=None, **kwargs):
+        del args, kwargs
+        if resource_field == fail_at:
+            raise _api_error(status)
+
+    names = ('_configure_services', '_configure_autoscaler_service_account',
+             '_configure_autoscaler_role', '_configure_autoscaler_role_binding',
+             '_configure_autoscaler_cluster_role',
+             '_configure_autoscaler_cluster_role_binding',
+             '_configure_skypilot_system_namespace')
+    with contextlib.ExitStack() as stack:
+        for n in names:
+            stack.enter_context(mock.patch.object(config, n, configure))
+        logger = stack.enter_context(_fake_apis(fake))
+        config.bootstrap_instances('kubernetes', cluster_name, cfg)
+    return [c[0][0] for c in logger.warning.call_args_list]
+
+
+@pytest.mark.parametrize('fail_at',
+                         ['autoscaler_role', 'autoscaler_role_binding'])
+def test_forbidden_workload_role_falls_back_to_the_legacy_binding(fail_at):
+    fake = _FakeRbacApi()
+    # Never created: the provisioner could not.
+    del fake.bindings[_NEW_BINDING]
+    warnings = _bootstrap_forbidden(fake, fail_at)
+    assert len(warnings) == 1
+    assert 'skypilot-workload-role ' in warnings[0]
+    assert 'skypilot-service-account-workload-role-binding' in warnings[0]
+    assert f'namespace {_NS}' in warnings[0]
+    # Pods autodown through it; the rest still go.
+    assert _deleted_names(fake) == {
+        _legacy_name(k) for k in _LEGACY if k != 'namespaced'
+    }
+
+
+@pytest.mark.parametrize('legacy', ['absent', 'unreadable'])
+def test_forbidden_workload_role_without_the_legacy_binding_raises(legacy):
+    fake = _FakeRbacApi()
+    del fake.bindings[_NEW_BINDING]
+    if legacy == 'absent':
+        del fake.bindings[_LEGACY['namespaced'][:2]]
+    else:
+        fake.read_errors[_LEGACY['namespaced'][:2]] = 403
+    with pytest.raises(config.kubernetes.api_exception()) as e:
+        _bootstrap_forbidden(fake)
+    assert e.value.status == 403
+    assert not fake.deleted
+
+
+def test_forbidden_controller_role_raises():
+    fake = _FakeRbacApi()
+    with pytest.raises(config.kubernetes.api_exception()) as e:
+        _bootstrap_forbidden(fake,
+                             account='skypilot-controller-service-account',
+                             role='skypilot-service-account-role')
+    assert e.value.status == 403
+
+
+@pytest.mark.parametrize('status', [401, 404, 500])
+def test_other_workload_role_errors_raise(status):
+    fake = _FakeRbacApi()
+    with pytest.raises(config.kubernetes.api_exception()) as e:
+        _bootstrap_forbidden(fake, status=status)
+    assert e.value.status == status
 
 
 # --- The workload Role covers every call autodown makes. ---
