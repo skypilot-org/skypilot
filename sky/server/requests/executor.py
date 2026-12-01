@@ -1026,6 +1026,17 @@ def _sanitize_request_env_vars(env_vars: Dict[str, str],
     return sanitized
 
 
+def _workspace_to_run_in(request_body: payloads.RequestBody) -> str:
+    """The workspace a workspace-independent request runs under: the one the
+    server chose for its target (`run_workspace`), if it still exists, else
+    the default."""
+    chosen = getattr(request_body, 'run_workspace', None)
+    if chosen and chosen in (skypilot_config.get_nested(
+        ('workspaces',), default_value={}) or {}):
+        return chosen
+    return constants.SKYPILOT_DEFAULT_WORKSPACE
+
+
 @contextlib.contextmanager
 def override_request_env_and_config(
         request_body: payloads.RequestBody,
@@ -1117,15 +1128,18 @@ def override_request_env_and_config(
         # A new request: forget any workspace left on this (reused) thread.
         skypilot_config.clear_active_workspace()
         override_config = request_body.override_skypilot_config
-        if (getattr(request_body, 'workspace_access',
-                    None) == workspace_constants.WORKSPACE_ACTION_NONE and
-                override_config and 'active_workspace' in override_config):
-            # A workspace-independent request runs in the default workspace;
-            # the client's workspace (which may no longer exist) must not
-            # fail it before that is chosen.
+        independent = (getattr(
+            request_body, 'workspace_access',
+            None) == workspace_constants.WORKSPACE_ACTION_NONE)
+        run_workspace = (_workspace_to_run_in(request_body)
+                         if independent else None)
+        if (independent and override_config and
+                'active_workspace' in override_config):
+            # A workspace-independent request runs in the workspace the server
+            # chose; the client's workspace (which may no longer exist) must
+            # not fail it before that is applied.
             override_config = dict(override_config)
-            override_config['active_workspace'] = (
-                constants.SKYPILOT_DEFAULT_WORKSPACE)
+            override_config['active_workspace'] = run_workspace
         with skypilot_config.override_skypilot_config(
                 override_config,
                 request_body.override_skypilot_config_path,
@@ -1137,17 +1151,17 @@ def override_request_env_and_config(
                 logger.debug(f'{request_id} skipping workspace check for '
                              f'{request_name}')
                 yield
-            elif (getattr(request_body, 'workspace_access',
-                          None) == workspace_constants.WORKSPACE_ACTION_NONE):
+            elif independent:
                 # Infrastructure work an admin delegated through a permission
                 # (see `workspace_access`): like an admin's request, it is not
                 # checked against the caller's workspaces. It runs in the
-                # default workspace whatever the client asked for, so a client
-                # cannot pick a workspace's settings it has no access to.
+                # workspace the server chose for its target, or the default,
+                # whatever the client asked for, so a client cannot pick a
+                # workspace's settings.
                 logger.debug(f'{request_id} {request_name} is workspace-'
-                             'independent; skipping workspace check')
-                with skypilot_config.local_active_workspace_ctx(
-                        constants.SKYPILOT_DEFAULT_WORKSPACE):
+                             f'independent; running in {run_workspace}')
+                assert run_workspace is not None
+                with skypilot_config.local_active_workspace_ctx(run_workspace):
                     yield
             else:
                 # If the client did not explicitly set active_workspace,
@@ -1781,7 +1795,8 @@ async def _execute_request_coroutine(
 
 def stamp_request_body(request_body: payloads.RequestBody,
                        auth_user: Optional[models.User],
-                       is_skypilot_system: bool = False) -> str:
+                       is_skypilot_system: bool = False,
+                       run_workspace: Optional[str] = None) -> str:
     """Stamps the caller's identity, client API version and workspace access
     onto the request body. Returns the id of the user the request runs as."""
     if auth_user is not None:
@@ -1836,6 +1851,11 @@ def stamp_request_body(request_body: payloads.RequestBody,
     # client-asserted id never does.
     request_body.workspace_access = workspace_access.for_current_request(
         auth_user.id if auth_user is not None else None)
+    # Only a workspace-independent request runs under a server-chosen
+    # workspace; a client-sent value never survives.
+    request_body.run_workspace = (run_workspace if request_body.workspace_access
+                                  == workspace_constants.WORKSPACE_ACTION_NONE
+                                  else None)
     # Same again for whether the request came from loopback; it decides which
     # client env vars and config overrides the worker honors.
     request_body.from_loopback = loopback.get_request_from_loopback()
@@ -1858,10 +1878,15 @@ async def prepare_request_async(
     schedule_type: api_requests.ScheduleType = (api_requests.ScheduleType.LONG),
     is_skypilot_system: bool = False,
     auth_user: Optional[models.User] = None,
+    run_workspace: Optional[str] = None,
 ) -> api_requests.Request:
-    """Prepare a request for execution."""
+    """Prepare a request for execution.
+
+    ``run_workspace``: see `schedule_request_async`.
+    """
     caller_usage.mark_request_scheduled()
-    user_id = stamp_request_body(request_body, auth_user, is_skypilot_system)
+    user_id = stamp_request_body(request_body, auth_user, is_skypilot_system,
+                                 run_workspace)
     return await _create_request_async(request_id, request_name, request_body,
                                        func, request_cluster_name,
                                        schedule_type, user_id)
@@ -1896,19 +1921,20 @@ async def _create_request_async(request_id: str,
     return request
 
 
-async def schedule_request_async(
-        request_id: str,
-        request_name: request_names.RequestName,
-        request_body: payloads.RequestBody,
-        func: Callable[P, Any],
-        request_cluster_name: Optional[str] = None,
-        ignore_return_value: bool = False,
-        schedule_type: api_requests.ScheduleType = (
-            api_requests.ScheduleType.LONG),
-        is_skypilot_system: bool = False,
-        precondition: Optional[preconditions.Precondition] = None,
-        retryable: bool = False,
-        auth_user: Optional[models.User] = None) -> None:
+async def schedule_request_async(request_id: str,
+                                 request_name: request_names.RequestName,
+                                 request_body: payloads.RequestBody,
+                                 func: Callable[P, Any],
+                                 request_cluster_name: Optional[str] = None,
+                                 ignore_return_value: bool = False,
+                                 schedule_type: api_requests.ScheduleType = (
+                                     api_requests.ScheduleType.LONG),
+                                 is_skypilot_system: bool = False,
+                                 precondition: Optional[
+                                     preconditions.Precondition] = None,
+                                 retryable: bool = False,
+                                 auth_user: Optional[models.User] = None,
+                                 run_workspace: Optional[str] = None) -> None:
     """Schedule a request for execution.
 
     The request is queued for a worker process unless the execution policy
@@ -1931,9 +1957,15 @@ async def schedule_request_async(
             scheduled for execution when the precondition is met (returns True).
             The precondition is waited asynchronously and does not block the
             caller.
+        run_workspace: For a workspace-independent request (admin work on
+            infrastructure, see `workspace_access`), the workspace to run it
+            under: one that allows the infrastructure it acts on, e.g. from
+            `sky.workspaces.visibility.workspace_allowing`. Ignored for any
+            other request; None runs it in the default workspace.
     """
     caller_usage.mark_request_scheduled()
-    user_id = stamp_request_body(request_body, auth_user, is_skypilot_system)
+    user_id = stamp_request_body(request_body, auth_user, is_skypilot_system,
+                                 run_workspace)
     if (schedule_type == api_requests.ScheduleType.SHORT and
             heavy_requests.enabled() and
             heavy_requests.is_heavy(request_name, request_body)):

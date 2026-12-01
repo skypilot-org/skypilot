@@ -208,6 +208,12 @@ class RequestBody(BasePayload):
     # `stamp_request_body`; a client-sent value is overwritten. Relies on every
     # middleware that sets `request.state.auth_user` ensuring both first.
     authenticated: bool = False
+    # For a workspace-independent request (`workspace_access` is 'none'), the
+    # workspace it runs under: one that allows the infrastructure it acts on,
+    # chosen by the server code that scheduled it. Set server-side in
+    # `stamp_request_body`; a client-sent value is overwritten. `None` runs it
+    # in the default workspace.
+    run_workspace: Optional[str] = None
 
     def __init__(self, **data):
         data['env_vars'] = data.get('env_vars', request_body_env_vars())
@@ -247,6 +253,7 @@ class RequestBody(BasePayload):
         kwargs.pop('authenticated', None)
         kwargs.pop('impersonator_id', None)
         kwargs.pop('impersonator_name', None)
+        kwargs.pop('run_workspace', None)
         return kwargs
 
     @property
