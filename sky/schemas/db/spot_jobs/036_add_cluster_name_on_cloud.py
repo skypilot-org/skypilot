@@ -6,7 +6,7 @@ Telemetry section. Persisting the name (same pattern as cloud/region/zone)
 lets the UI keep filtering Grafana with var-cluster for the job's
 start_at→end_at window while Prometheus retention still holds the series.
 
-Revision ID: 033
+Revision ID: 036
 Revises: 032
 Create Date: 2026-11-13
 
@@ -20,7 +20,7 @@ import sqlalchemy as sa
 from sky.utils.db import db_utils
 
 # revision identifiers, used by Alembic.
-revision: str = '033'
+revision: str = '036'
 down_revision: Union[str, Sequence[str], None] = '032'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None

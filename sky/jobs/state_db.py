@@ -149,7 +149,7 @@ spot_table = sqlalchemy.Table(
     # Launched accelerators dict for the task (same shape as
     # Resources.accelerators). Persisted so finished GPU jobs keep GPU
     # Telemetry panels after the live handle is gone; NULL means unset /
-    # unknown (pre-035 or never launched), {} means known CPU-only.
+    # unknown (pre-038 or never launched), {} means known CPU-only.
     sqlalchemy.Column('accelerators', sqlalchemy.JSON, server_default=None),
     # When this task could first have started, as epoch seconds. The origin the
     # startup breakdown is measured from.
