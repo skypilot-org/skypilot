@@ -24,7 +24,12 @@ import {
   EmptyTableState,
 } from '@/components/ui/table';
 import { EmptyState } from '@/components/elements/EmptyState';
-import { isForceEmpty } from '@/lib/utils';
+import {
+  getPersistedPageSize,
+  isForceEmpty,
+  persistPageSize,
+} from '@/lib/utils';
+import { PaginationControls } from '@/components/elements/PaginationControls';
 import { Button } from '@/components/ui/button';
 import { CircularProgress } from '@mui/material';
 import yaml from 'js-yaml';
@@ -288,6 +293,8 @@ const StatsSummary = ({
 );
 
 const REFRESH_INTERVAL = REFRESH_INTERVALS.REFRESH_INTERVAL;
+const WORKSPACES_PAGE_SIZE_OPTIONS = [10, 30, 50, 100, 200];
+const WORKSPACES_PAGE_SIZE_STORAGE_KEY = 'skypilot-workspaces-page-size';
 
 export function Workspaces() {
   const [workspaceDetails, setWorkspaceDetails] = useState([]);
@@ -298,6 +305,15 @@ export function Workspaces() {
   });
   const [clustersLoading, setClustersLoading] = useState(true);
   const [jobsLoading, setJobsLoading] = useState(true);
+  const [cloudsLoading, setCloudsLoading] = useState(true);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(() =>
+    getPersistedPageSize(
+      WORKSPACES_PAGE_SIZE_STORAGE_KEY,
+      WORKSPACES_PAGE_SIZE_OPTIONS,
+      30
+    )
+  );
   const [rawWorkspacesData, setRawWorkspacesData] = useState(null);
   const [lastFetchedTime, setLastFetchedTime] = useState(null);
 
@@ -432,62 +448,59 @@ export function Workspaces() {
   };
 
   // Fetch clusters independently and update state progressively
-  const fetchClustersData = useCallback(
-    async (workspaceNames, enabledCloudsMap) => {
-      try {
-        const allClusters = await dashboardCache.get(getClusters);
+  const fetchClustersData = useCallback(async (workspaceNames) => {
+    try {
+      const allClusters = await dashboardCache.get(getClusters);
 
-        // Calculate per-workspace cluster stats
-        const workspaceClusterStats = {};
-        let totalRunningClusters = 0;
+      // Calculate per-workspace cluster stats
+      const workspaceClusterStats = {};
+      let totalRunningClusters = 0;
 
-        workspaceNames.forEach((wsName) => {
+      workspaceNames.forEach((wsName) => {
+        workspaceClusterStats[wsName] = {
+          totalClusterCount: 0,
+          runningClusterCount: 0,
+        };
+      });
+
+      (allClusters || []).forEach((cluster) => {
+        const wsName = cluster.workspace || 'default';
+        if (!workspaceClusterStats[wsName]) {
           workspaceClusterStats[wsName] = {
             totalClusterCount: 0,
             runningClusterCount: 0,
           };
-        });
+        }
+        workspaceClusterStats[wsName].totalClusterCount++;
+        if (cluster.status === 'RUNNING' || cluster.status === 'LAUNCHING') {
+          workspaceClusterStats[wsName].runningClusterCount++;
+          totalRunningClusters++;
+        }
+      });
 
-        (allClusters || []).forEach((cluster) => {
-          const wsName = cluster.workspace || 'default';
-          if (!workspaceClusterStats[wsName]) {
-            workspaceClusterStats[wsName] = {
-              totalClusterCount: 0,
-              runningClusterCount: 0,
-            };
-          }
-          workspaceClusterStats[wsName].totalClusterCount++;
-          if (cluster.status === 'RUNNING' || cluster.status === 'LAUNCHING') {
-            workspaceClusterStats[wsName].runningClusterCount++;
-            totalRunningClusters++;
-          }
-        });
-
-        // Update workspaceDetails with cluster data
-        setWorkspaceDetails((prev) => {
-          return prev.map((ws) => ({
-            ...ws,
-            totalClusterCount:
-              workspaceClusterStats[ws.name]?.totalClusterCount || 0,
-            runningClusterCount:
-              workspaceClusterStats[ws.name]?.runningClusterCount || 0,
-          }));
-        });
-
-        // Update global stats for clusters
-        setGlobalStats((prev) => ({
-          ...prev,
-          runningClusters: totalRunningClusters,
-          totalClusters: (allClusters || []).length,
+      // Update workspaceDetails with cluster data
+      setWorkspaceDetails((prev) => {
+        return prev.map((ws) => ({
+          ...ws,
+          totalClusterCount:
+            workspaceClusterStats[ws.name]?.totalClusterCount || 0,
+          runningClusterCount:
+            workspaceClusterStats[ws.name]?.runningClusterCount || 0,
         }));
-      } catch (error) {
-        console.error('Error fetching clusters:', error);
-      } finally {
-        setClustersLoading(false);
-      }
-    },
-    []
-  );
+      });
+
+      // Update global stats for clusters
+      setGlobalStats((prev) => ({
+        ...prev,
+        runningClusters: totalRunningClusters,
+        totalClusters: (allClusters || []).length,
+      }));
+    } catch (error) {
+      console.error('Error fetching clusters:', error);
+    } finally {
+      setClustersLoading(false);
+    }
+  }, []);
 
   // Fetch jobs independently and update state progressively
   const fetchJobsData = useCallback(async (workspaceNames) => {
@@ -537,11 +550,35 @@ export function Workspaces() {
     }
   }, []);
 
+  // Fetch the enabled clouds of every workspace in one batch request. Same
+  // args as the cache preloader, so a preloaded result is reused.
+  const fetchCloudsData = useCallback(async (workspaceNames) => {
+    try {
+      const enabledCloudsMap = await dashboardCache.get(getEnabledCloudsBatch, [
+        workspaceNames,
+        false,
+      ]);
+      setWorkspaceDetails((prev) =>
+        prev.map((ws) => ({
+          ...ws,
+          clouds: Array.isArray(enabledCloudsMap?.[ws.name])
+            ? enabledCloudsMap[ws.name]
+            : [],
+        }))
+      );
+    } catch (error) {
+      console.error('Error fetching enabled clouds batch:', error);
+    } finally {
+      setCloudsLoading(false);
+    }
+  }, []);
+
   const fetchData = useCallback(
     async (options = { showLoadingIndicators: true }) => {
       const { showLoadingIndicators = true } = options;
 
       if (showLoadingIndicators) {
+        setCloudsLoading(true);
         setClustersLoading(true);
         setJobsLoading(true);
       }
@@ -552,49 +589,39 @@ export function Workspaces() {
         setRawWorkspacesData(fetchedWorkspacesConfig);
         const configuredWorkspaceNames = Object.keys(fetchedWorkspacesConfig);
 
-        // Fetch enabledClouds for all workspaces in a single batch request
-        let enabledCloudsMap = {};
-        try {
-          enabledCloudsMap = await dashboardCache.get(getEnabledCloudsBatch, [
-            configuredWorkspaceNames,
-          ]);
-        } catch (error) {
-          console.error('Error fetching enabled clouds batch:', error);
-        }
-
-        // Initialize workspace details with zeros - UI will show spinners for counts
-        const initialWorkspaceDetails = configuredWorkspaceNames
-          .map((wsName) => ({
-            // `name` is the workspace id (links, stats, API calls);
-            // `displayName` is what users see.
-            name: wsName,
-            displayName: getWorkspaceName(fetchedWorkspacesConfig, wsName),
-            totalClusterCount: 0,
-            runningClusterCount: 0,
-            managedJobsCount: 0,
-            clouds: Array.isArray(enabledCloudsMap[wsName])
-              ? enabledCloudsMap[wsName]
-              : [],
-          }))
-          .sort((a, b) => a.displayName.localeCompare(b.displayName));
-
-        setWorkspaceDetails(initialWorkspaceDetails);
+        // Rows render now; the Infra column and the counts fill in as their
+        // fetches finish. A refresh keeps each row's last known clouds.
+        setWorkspaceDetails((prev) => {
+          const prevClouds = Object.fromEntries(
+            prev.map((ws) => [ws.name, ws.clouds])
+          );
+          return configuredWorkspaceNames
+            .map((wsName) => ({
+              // `name` is the workspace id (links, stats, API calls);
+              // `displayName` is what users see.
+              name: wsName,
+              displayName: getWorkspaceName(fetchedWorkspacesConfig, wsName),
+              totalClusterCount: 0,
+              runningClusterCount: 0,
+              managedJobsCount: 0,
+              clouds: prevClouds[wsName] || [],
+            }))
+            .sort((a, b) => a.displayName.localeCompare(b.displayName));
+        });
 
         // Mark initial loading as complete so the table renders
         if (isInitialLoad && showLoadingIndicators) {
           setIsInitialLoad(false);
         }
 
-        // Launch clusters and jobs fetches in parallel
+        // Launch the clouds, clusters and jobs fetches in parallel
         // Each function updates its data immediately when done and sets its loading state to false
-        const clustersPromise = fetchClustersData(
-          configuredWorkspaceNames,
-          enabledCloudsMap
-        );
+        const cloudsPromise = fetchCloudsData(configuredWorkspaceNames);
+        const clustersPromise = fetchClustersData(configuredWorkspaceNames);
         const jobsPromise = fetchJobsData(configuredWorkspaceNames);
 
-        // Wait for both to complete (errors are handled inside each function)
-        await Promise.all([clustersPromise, jobsPromise]);
+        // Wait for all to complete (errors are handled inside each function)
+        await Promise.all([cloudsPromise, clustersPromise, jobsPromise]);
       } catch (error) {
         console.error('Error fetching workspace data:', error);
         // Don't clear data on error during refresh - keep showing stale data
@@ -607,6 +634,7 @@ export function Workspaces() {
           });
         }
         if (showLoadingIndicators) {
+          setCloudsLoading(false);
           setClustersLoading(false);
           setJobsLoading(false);
         }
@@ -615,7 +643,7 @@ export function Workspaces() {
         }
       }
     },
-    [isInitialLoad, fetchClustersData, fetchJobsData]
+    [isInitialLoad, fetchCloudsData, fetchClustersData, fetchJobsData]
   );
 
   useEffect(() => {
@@ -642,6 +670,7 @@ export function Workspaces() {
   const handleRefresh = useCallback(async () => {
     trackWorkspaceAction('refresh');
     // Set loading states immediately for responsive UI
+    setCloudsLoading(true);
     setClustersLoading(true);
     setJobsLoading(true);
 
@@ -660,6 +689,7 @@ export function Workspaces() {
     } catch (error) {
       console.error('Error during sky check refresh:', error);
     } finally {
+      setCloudsLoading(false);
       setClustersLoading(false);
       setJobsLoading(false);
     }
@@ -735,6 +765,31 @@ export function Workspaces() {
     // Then apply sorting
     return sortData(filtered, sortConfig.key, sortConfig.direction);
   }, [workspaceDetails, sortConfig, searchQuery, rawWorkspacesData]);
+
+  // Client-side paging: every workspace name is already loaded, and search
+  // and sort above run on the full list.
+  const totalPages = Math.max(1, Math.ceil(sortedWorkspaces.length / pageSize));
+  const startIndex = (page - 1) * pageSize;
+  const pagedWorkspaces = sortedWorkspaces.slice(
+    startIndex,
+    startIndex + pageSize
+  );
+
+  useEffect(() => {
+    setPage(1);
+  }, [searchQuery, sortConfig]);
+
+  // The list can shrink under the current page, e.g. after a delete.
+  useEffect(() => {
+    if (page > totalPages) setPage(totalPages);
+  }, [page, totalPages]);
+
+  const handlePageSizeChange = (event) => {
+    const newSize = parseInt(event.target.value, 10);
+    setPageSize(newSize);
+    setPage(1);
+    persistPageSize(WORKSPACES_PAGE_SIZE_STORAGE_KEY, newSize);
+  };
 
   const handleDeleteWorkspace = (workspaceName) => {
     trackWorkspaceAction('delete');
@@ -899,7 +954,7 @@ export function Workspaces() {
           <span className="text-content leading-none">Workspaces</span>
         </div>
         <div className="flex items-center">
-          {(clustersLoading || jobsLoading) && (
+          {(cloudsLoading || clustersLoading || jobsLoading) && (
             <div className="flex items-center mr-2">
               <CircularProgress size={15} className="mt-0" />
               <span className="ml-2 text-content-tertiary text-xs">
@@ -907,15 +962,18 @@ export function Workspaces() {
               </span>
             </div>
           )}
-          {!clustersLoading && !jobsLoading && lastFetchedTime && (
-            <LastUpdatedTimestamp
-              timestamp={lastFetchedTime}
-              className="mr-2"
-            />
-          )}
+          {!cloudsLoading &&
+            !clustersLoading &&
+            !jobsLoading &&
+            lastFetchedTime && (
+              <LastUpdatedTimestamp
+                timestamp={lastFetchedTime}
+                className="mr-2"
+              />
+            )}
           <button
             onClick={handleRefresh}
-            disabled={clustersLoading || jobsLoading}
+            disabled={cloudsLoading || clustersLoading || jobsLoading}
             className="text-brand hover:text-brand-bright flex items-center"
           >
             <RotateCwIcon className="h-4 w-4 mr-1.5" />
@@ -1031,7 +1089,7 @@ export function Workspaces() {
                     </TableCell>
                   </TableRow>
                 ) : sortedWorkspaces.length > 0 ? (
-                  sortedWorkspaces.map((workspace) => {
+                  pagedWorkspaces.map((workspace) => {
                     // Get the workspace configuration to check if it's private
                     const workspaceConfig =
                       rawWorkspacesData?.[workspace.name] || {};
@@ -1107,7 +1165,9 @@ export function Workspaces() {
                           </button>
                         </TableCell>
                         <TableCell>
-                          {workspace.clouds.length > 0 ? (
+                          {cloudsLoading && workspace.clouds.length === 0 ? (
+                            <CircularProgress size={12} />
+                          ) : workspace.clouds.length > 0 ? (
                             [...workspace.clouds].sort().map((cloud, index) => {
                               const canonicalCloudName =
                                 CLOUD_CANONICALIZATIONS[cloud.toLowerCase()] ||
@@ -1173,6 +1233,23 @@ export function Workspaces() {
               </TableBody>
             </Table>
           </div>
+          {sortedWorkspaces.length > 0 && (
+            <PaginationControls
+              currentPage={page}
+              totalPages={totalPages}
+              totalCount={sortedWorkspaces.length}
+              startIndex={startIndex}
+              endIndex={startIndex + pageSize}
+              onPageChange={setPage}
+              onPreviousPage={() => setPage((p) => Math.max(1, p - 1))}
+              onNextPage={() => setPage((p) => Math.min(totalPages, p + 1))}
+              isPrevDisabled={page === 1}
+              isNextDisabled={page === totalPages}
+              pageSize={pageSize}
+              onPageSizeChange={handlePageSizeChange}
+              pageSizeOptions={WORKSPACES_PAGE_SIZE_OPTIONS}
+            />
+          )}
         </Card>
       )}
 
