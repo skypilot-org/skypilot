@@ -595,9 +595,8 @@ export function Workspaces() {
         // Rows render now; the Infra column and the counts fill in as their
         // fetches finish. A refresh keeps each row's last known clouds.
         setWorkspaceDetails((prev) => {
-          const prevClouds = Object.fromEntries(
-            prev.map((ws) => [ws.name, ws.clouds])
-          );
+          // A Map: a plain object would hand `constructor` its prototype's.
+          const prevClouds = new Map(prev.map((ws) => [ws.name, ws.clouds]));
           return configuredWorkspaceNames
             .map((wsName) => ({
               // `name` is the workspace id (links, stats, API calls);
@@ -607,7 +606,7 @@ export function Workspaces() {
               totalClusterCount: 0,
               runningClusterCount: 0,
               managedJobsCount: 0,
-              clouds: prevClouds[wsName] || [],
+              clouds: prevClouds.get(wsName) || [],
             }))
             .sort((a, b) => a.displayName.localeCompare(b.displayName));
         });

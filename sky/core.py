@@ -1898,9 +1898,9 @@ def enabled_clouds_batch(workspaces: List[str],
         workspaces_core.workspaces_for_user(
             common_utils.get_current_user().id).keys())
     allowed = [ws for ws in workspaces if ws in accessible]
-    # `accessible` is the same READ check `enabled_clouds` runs per
-    # workspace; repeating it, and its per-call config copies, made the batch
-    # O(N^2) in the number of workspaces.
+    # `accessible` covers the READ check `enabled_clouds` runs per workspace
+    # (it may be narrower: it does not follow casbin role links). Repeating
+    # that check, and its per-call config copies, made the batch O(N^2).
     cached = global_user_state.get_cached_enabled_clouds_batch(
         sky_cloud.CloudCapability.COMPUTE, allowed)
     if not expand:

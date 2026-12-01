@@ -107,6 +107,14 @@ test('rows render without waiting for the page preload', async () => {
   expect(await screen.findByText('1 – 30 of 65')).toBeTruthy();
 });
 
+test('a workspace named constructor renders while the batch is pending', async () => {
+  mockGetWorkspaces.mockResolvedValue({ constructor: { private: false } });
+  mockGetEnabledCloudsBatch.mockReturnValue(new Promise(() => {}));
+  render(<Workspaces />);
+  expect(await screen.findByText('1 – 1 of 1')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'constructor' })).toBeTruthy();
+});
+
 test('the Infra column fills in when the batch returns', async () => {
   mockGetEnabledCloudsBatch.mockResolvedValue(
     Object.fromEntries(names(65).map((n) => [n, ['AWS']]))

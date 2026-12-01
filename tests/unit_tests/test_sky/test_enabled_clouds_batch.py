@@ -13,6 +13,7 @@ from sky import global_user_state
 from sky import models
 from sky import skypilot_config
 from sky.clouds import cloud as sky_cloud
+from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.skylet import constants
 from sky.usage import usage_lib
 from sky.users import permission
@@ -85,7 +86,10 @@ def server(tmp_path, monkeypatch):
                       ('ws-b', ['gcp']), ('ws-ro', ['aws']),
                       ('ws-pub', ['gcp', 'local'])]:
         global_user_state.set_enabled_clouds(names, _COMPUTE, ws)
-    return path
+    yield path
+    # Put back the process-global config the tests loaded.
+    monkeypatch.undo()
+    skypilot_config.reload_config()
 
 
 def _as(monkeypatch, user_id):
@@ -113,7 +117,7 @@ def _one_by_one(workspaces, expand):
 def test_same_result_as_one_by_one(server, monkeypatch, user_id, readable,
                                    expand):
     _as(monkeypatch, user_id)
-    batch = core.enabled_clouds_batch(_ALL, expand=expand)
+    batch = core.enabled_clouds_batch(_ALL + ['not-a-workspace'], expand=expand)
     assert set(batch) == readable
     assert batch == _one_by_one(_ALL, expand)
 
@@ -135,6 +139,32 @@ def test_expand_threads_see_the_request_config(server, monkeypatch):
             return core.enabled_clouds_batch(['ws-a'], expand=True)
 
     assert contextvars.Context().run(request) == {'ws-a': 7}
+
+
+def test_expand_uses_each_workspace_allowed_contexts(server, monkeypatch):
+    workspaces = {
+        'ws-a': {
+            'kubernetes': {
+                'allowed_contexts': ['ctx-a']
+            }
+        },
+        'ws-b': {
+            'kubernetes': {
+                'allowed_contexts': ['ctx-b']
+            }
+        },
+    }
+    _write_config(server, workspaces)
+    skypilot_config.reload_config()
+    monkeypatch.setattr(kubernetes_utils, 'get_all_kube_context_names',
+                        lambda: ['ctx-a', 'ctx-b'])
+    for ws in workspaces:
+        global_user_state.set_enabled_clouds(['kubernetes'], _COMPUTE, ws)
+    _as(monkeypatch, 'admin')
+    assert core.enabled_clouds_batch(list(workspaces), expand=True) == {
+        'ws-a': ['kubernetes/ctx-a'],
+        'ws-b': ['kubernetes/ctx-b'],
+    }
 
 
 def test_cached_clouds_batch_matches_single_reads(server, monkeypatch):
