@@ -100,6 +100,13 @@ def _role_says_admin(data, _body):
     return {**data, 'role': 'admin'}
 
 
+def _viewer_says_user(data, _body):
+    """res twist: /users/role answers user for a viewer."""
+    if isinstance(data, dict) and data.get('role') == 'viewer':
+        return {**data, 'role': 'user'}
+    return data
+
+
 # --- Users tab ---------------------------------------------------------------
 
 
@@ -914,8 +921,12 @@ def test_users_page_controls_by_role(make_user, make_basic_user, open_as, uid,
 @with_twists(
     Twist('res-viewer-reported-admin',
           'res',
-          expect=r'the viewer must not be badged Admin',
+          expect=r'the (user|viewer) must not be badged Admin',
           apply=rewrite_response('/users/role', _role_says_admin)),
+    Twist('res-viewer-reported-user',
+          'res',
+          expect=r'the viewer must be badged Viewer',
+          apply=rewrite_response('/users/role', _viewer_says_user)),
     Twist('dom-no-user-menu',
           'dom',
           expect=r'the user menu must be offered',
@@ -923,9 +934,10 @@ def test_users_page_controls_by_role(make_user, make_basic_user, open_as, uid,
 )
 def test_user_menu_shows_name_and_role(make_user, open_as, twist):
     admin = make_user('admin', role='admin')
+    user = make_user('user', role='user')
     viewer = make_user('viewer', role='viewer')
 
-    for ident, badge in ((admin, 'Admin'), (viewer, 'User')):
+    for ident, badge in ((admin, 'Admin'), (user, 'User'), (viewer, 'Viewer')):
         page = open_as(ident, '/dashboard/clusters')
         menu_button = page.locator('button[title="User Profile"]')
         expect(menu_button, 'the user menu must be offered').to_be_visible()
@@ -937,11 +949,11 @@ def test_user_menu_shows_name_and_role(make_user, open_as, twist):
             expect(menu.get_by_text('Admin', exact=True),
                    'an admin must be badged Admin').to_be_visible()
         else:
-            # Non-admin roles share one "User" badge.
-            expect(menu.get_by_text('Admin', exact=True),
-                   'the viewer must not be badged Admin').to_have_count(0)
+            expect(
+                menu.get_by_text('Admin', exact=True),
+                f'the {ident.role} must not be badged Admin').to_have_count(0)
             expect(menu.get_by_text(badge, exact=True),
-                   'the viewer must be badged User').to_be_visible()
+                   f'the {ident.role} must be badged {badge}').to_be_visible()
 
 
 # --- authentication ----------------------------------------------------------

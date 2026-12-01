@@ -28,6 +28,9 @@ import {
 } from '@/components/elements/icons';
 import { Settings, User, Clock, FileCode, Activity } from 'lucide-react';
 
+// Badge text for the user menu; unknown roles show their raw name.
+const ROLE_LABELS = { user: 'User', viewer: 'Viewer' };
+
 // Map icon names to icon components for plugin nav links
 const ICON_MAP = {
   key: KeyIcon,
@@ -766,7 +769,7 @@ export function TopBar() {
                               ) : (
                                 <span className="inline-flex items-center text-content-secondary">
                                   <User className="w-3 h-3 mr-1" />
-                                  User
+                                  {ROLE_LABELS[userRole] || userRole}
                                 </span>
                               )}
                             </div>
