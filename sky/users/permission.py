@@ -1177,7 +1177,8 @@ class PermissionService:
                 logger.warning('The role repair worker died; replacing it.')
                 self._start_repair_worker()
             # Recorded even if not queued below: the next repair of this
-            # principal takes it, whoever queues that.
+            # principal takes it, whoever queues that. If none comes (they
+            # have a role), the grant waits for the next workspace sync.
             if resync_grants:
                 self._repair_resync.add(user_id)
             # Already queued before the cap: otherwise a principal that is
@@ -1245,7 +1246,7 @@ class PermissionService:
                 # leave the principal marked as queued forever.
                 with self._repair_lock:
                     if user_id in self._repair_resync:
-                        # Asked for after this run took its flags.
+                        # Asked for after this run took its flag.
                         self._repair_queue.put(user_id)
                     else:
                         self._repair_in_flight.discard(user_id)
