@@ -6,9 +6,11 @@ only if every blocklist rule matching the request names a permission the user
 holds. Such routes are admin work on infrastructure: a request from an admin
 or a holder skips the active-workspace check.
 """
+import asyncio
 import os
 import sys
 import types
+from unittest import mock
 
 import casbin
 import pytest
@@ -16,7 +18,13 @@ import sqlalchemy
 import sqlalchemy_adapter
 import yaml
 
+from sky import models
+from sky import skypilot_config
 from sky.server import plugins
+from sky.server.requests import executor
+from sky.server.requests import payloads
+from sky.server.requests import workspace_access
+from sky.skylet import constants
 from sky.users import permission
 from sky.users import rbac
 from sky.utils.db import migration_utils
@@ -502,3 +510,61 @@ def test_a_fresh_worker_opens_the_route_for_a_holder(engine, monkeypatch,
             '/plugins/api/nodes/n1/cordon', 'POST')
     finally:
         permission.register_permission_authorizer(None)
+
+
+def test_a_delegated_request_from_dispatch_to_execution(engine, monkeypatch,
+                                                        grants):
+    """The whole chain with the real permission service and a registered
+    authorizer: the skip decision (off the event loop), the stamp, and the
+    executor, which runs the holder's request without a workspace check, in
+    the workspace the scheduling code chose. A user without the permission
+    keeps the check."""
+    held, _ = grants
+    held['u1'] = {'node.cordon'}
+    service = _service(engine, monkeypatch, [(CORDON, 'POST', 'node.cordon')])
+    monkeypatch.setattr(executor.permission, 'permission_service', service)
+    monkeypatch.setattr('sky.server.common.reload_for_new_request', mock.Mock())
+    monkeypatch.setattr('sky.global_user_state.add_or_update_user',
+                        lambda user, return_user=False, **kwargs: (True, user)
+                        if return_user else True)
+    checks = []
+    monkeypatch.setattr(
+        'sky.workspaces.core.reject_request_for_unauthorized_workspace',
+        lambda *args, **kwargs: checks.append(args[1]))
+    real_get_nested = skypilot_config.get_nested
+
+    def get_nested(keys, default_value, override_configs=None):
+        if keys == ('workspaces',):
+            return {'team-b': {}}
+        if override_configs is None:
+            return real_get_nested(keys, default_value)
+        return real_get_nested(keys, default_value, override_configs)
+
+    monkeypatch.setattr(skypilot_config, 'get_nested', get_nested)
+
+    def dispatch_and_run(user_id):
+        workspace_access.set_request_endpoint('/plugins/api/nodes/n1/cordon',
+                                              'POST')
+        caller = models.User(id=user_id, name=user_id)
+        skip = asyncio.run(executor._may_skip_workspace_check(caller))  # pylint: disable=protected-access
+        body = payloads.RequestBody(env_vars={
+            constants.USER_ID_ENV_VAR: user_id,
+            constants.USER_ENV_VAR: user_id,
+        })
+        executor.stamp_request_body(body,
+                                    auth_user=caller,
+                                    active_workspace='team-b',
+                                    skip_workspace_check=skip)
+        with executor.override_request_env_and_config(
+                body,
+                request_id='not-a-daemon-uuid',
+                request_name='plugins.node_cordon'):
+            return body.workspace_access, skypilot_config.get_active_workspace()
+
+    access, workspace = dispatch_and_run('u1')
+    assert access == 'none'
+    assert workspace == 'team-b'
+    assert not checks
+    access, _ = dispatch_and_run('u2')
+    assert access == 'write'
+    assert checks == ['write']

@@ -64,7 +64,7 @@ def get_request_endpoint() -> Optional[Tuple[str, str]]:
     return _request_endpoint.get()
 
 
-def for_current_request(user_id: Optional[str] = None) -> str:
+def for_current_request(skip_workspace_check: bool = False) -> str:
     """The access level this request needs on the caller's active workspace.
 
     Must be called in the FastAPI dispatch context (where the endpoint
@@ -73,9 +73,10 @@ def for_current_request(user_id: Optional[str] = None) -> str:
     cannot see the ContextVar — can enforce it.
 
     Args:
-        user_id: The caller. ``none`` (no workspace check) is only ever given
-            to an admin, or to a user the permission authorizer confirms holds
-            the permission naming the route.
+        skip_workspace_check: Decided by the caller off the event loop
+            (`executor._may_skip_workspace_check`): an authenticated admin, or
+            a user the permission authorizer confirms holds the permission
+            naming this delegated route. Only then is the result ``none``.
 
     Returns:
         `WORKSPACE_ACTION_NONE`, `WORKSPACE_ACTION_READ` or
@@ -87,12 +88,10 @@ def for_current_request(user_id: Optional[str] = None) -> str:
         # direct callers. Daemons run as the system user, which passes either
         # level; fail safe for anything else.
         return workspace_constants.WORKSPACE_ACTION_WRITE
+    if skip_workspace_check:
+        return workspace_constants.WORKSPACE_ACTION_NONE
     path, method = endpoint
     try:
-        if (user_id is not None and
-                permission.permission_service.may_skip_workspace_check(
-                    user_id, path, method)):
-            return workspace_constants.WORKSPACE_ACTION_NONE
         read_only = permission.permission_service.is_read_only_endpoint(
             path, method)
     except Exception as e:  # pylint: disable=broad-except

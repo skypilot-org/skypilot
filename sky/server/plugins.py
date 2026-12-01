@@ -214,7 +214,8 @@ class RBACRule:
             plus the `:param` and `*` wildcards.
             Such an endpoint acts on infrastructure, not on a workspace: as
             for an admin, the request is not checked against the caller's
-            active workspace, and it runs in the default workspace.
+            active workspace. It runs in the workspace passed as
+            `active_workspace` when it is scheduled, or the default.
     """
     path: str
     method: str

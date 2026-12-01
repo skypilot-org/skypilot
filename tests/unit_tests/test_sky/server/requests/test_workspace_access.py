@@ -563,35 +563,25 @@ class TestEveryExecutorEndpointIsClassified:
 
 
 class TestWorkspaceIndependentEndpoints:
-    """A delegated admin route skips the workspace check only for an admin or
-    a confirmed holder of the permission."""
+    """`none` is given only when the caller decided, off the event loop, that
+    this request may skip the workspace check."""
 
     @pytest.fixture
-    def delegated(self, monkeypatch):
-        service = permission.permission_service
-        monkeypatch.setattr(
-            service, 'may_skip_workspace_check', lambda user_id, path, method:
-            user_id == 'holder' and path == '/plugins/api/x/op')
-        monkeypatch.setattr(service, 'is_read_only_endpoint',
-                            lambda path, method: False)
-
-    def test_holder_is_stamped_none(self, delegated):
+    def delegated_route(self, monkeypatch):
+        monkeypatch.setattr(permission.permission_service,
+                            'is_read_only_endpoint', lambda path, method: False)
         workspace_access.set_request_endpoint('/plugins/api/x/op', 'POST')
-        assert (workspace_access.for_current_request('holder') ==
+
+    def test_skip_decided_is_stamped_none(self, delegated_route):
+        del delegated_route
+        assert (workspace_access.for_current_request(True) ==
                 workspace_constants.WORKSPACE_ACTION_NONE)
 
-    @pytest.mark.parametrize('user_id', ['someone-else', None])
-    def test_others_and_unauthenticated_keep_the_check(self, delegated,
-                                                       user_id):
-        workspace_access.set_request_endpoint('/plugins/api/x/op', 'POST')
-        assert workspace_access.for_current_request(user_id) == WRITE
+    def test_otherwise_the_usual_classification(self, delegated_route):
+        del delegated_route
+        assert workspace_access.for_current_request(False) == WRITE
+        assert workspace_access.for_current_request() == WRITE
 
-    def test_a_classification_failure_is_write(self, monkeypatch):
-
-        def boom(*args):
-            raise RuntimeError('broken')
-
-        monkeypatch.setattr(permission.permission_service,
-                            'may_skip_workspace_check', boom)
-        workspace_access.set_request_endpoint('/plugins/api/x/op', 'POST')
-        assert workspace_access.for_current_request('holder') == WRITE
+    def test_never_none_outside_an_endpoint(self):
+        workspace_access._request_endpoint.set(None)  # pylint: disable=protected-access
+        assert workspace_access.for_current_request(True) == WRITE

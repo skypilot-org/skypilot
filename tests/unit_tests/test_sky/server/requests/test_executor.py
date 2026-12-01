@@ -3601,7 +3601,7 @@ def test_stamp_writes_active_workspace_for_workspace_independent_requests(
     access = {'value': workspace_constants.WORKSPACE_ACTION_WRITE}
     monkeypatch.setattr(executor.workspace_access,
                         'for_current_request',
-                        lambda user_id=None: access['value'])
+                        lambda skip_workspace_check=False: access['value'])
 
     body = _client_body('someone-elses')
     executor.stamp_request_body(body,
@@ -3639,10 +3639,10 @@ def test_workspace_independent_request_skips_the_workspace_step(
         lambda *args, **kwargs: checks.append('check'))
     monkeypatch.setattr('sky.workspaces.core.resolve_workspace_for_user',
                         lambda *args, **kwargs: checks.append('resolve'))
-    monkeypatch.setattr(
-        executor.workspace_access,
-        'for_current_request',
-        lambda user_id=None: workspace_constants.WORKSPACE_ACTION_NONE)
+    monkeypatch.setattr(executor.workspace_access,
+                        'for_current_request',
+                        lambda skip_workspace_check=False: workspace_constants.
+                        WORKSPACE_ACTION_NONE)
     body = _client_body('someone-elses')
     executor.stamp_request_body(body,
                                 auth_user=models.User(id='abcd1234',
@@ -3689,3 +3689,87 @@ def test_other_requests_naming_a_deleted_workspace_still_fail(
                 body, request_id='not-a-daemon-uuid',
                 request_name='sky.launch'):
             pass
+
+
+def test_stamp_never_lets_an_unauthenticated_caller_skip(monkeypatch):
+    """A client-asserted user id (no authenticated user) never skips the
+    workspace check, even if a skip was computed, and its workspace stays."""
+    seen = []
+
+    def classify(skip_workspace_check=False):
+        seen.append(skip_workspace_check)
+        return workspace_constants.WORKSPACE_ACTION_WRITE
+
+    monkeypatch.setattr(executor.workspace_access, 'for_current_request',
+                        classify)
+    body = _client_body('someone-elses')
+    body.env_vars[constants.USER_ID_ENV_VAR] = 'abcd1234'
+    executor.stamp_request_body(body,
+                                auth_user=None,
+                                active_workspace='team-b',
+                                skip_workspace_check=True)
+    assert seen == [False]
+    assert body.workspace_access == workspace_constants.WORKSPACE_ACTION_WRITE
+    assert body.override_skypilot_config['active_workspace'] == 'someone-elses'
+
+
+class TestMaySkipWorkspaceCheck:
+    """The skip decision runs on the auth executor under the auth deadline,
+    only for delegated endpoints, and fails closed."""
+
+    _ALICE = models.User(id='abcd1234', name='alice')
+
+    @pytest.fixture
+    def service(self, monkeypatch):
+        service = mock.Mock()
+        service.is_workspace_independent_endpoint.return_value = True
+        service.may_skip_workspace_check.return_value = True
+        monkeypatch.setattr(executor.permission, 'permission_service', service)
+        executor.workspace_access.set_request_endpoint('/plugins/api/x/op',
+                                                       'POST')
+        yield service
+        executor.workspace_access._request_endpoint.set(None)  # pylint: disable=protected-access
+
+    def _decide(self, auth_user):
+        return asyncio.run(executor._may_skip_workspace_check(auth_user))  # pylint: disable=protected-access
+
+    def test_holder_skips_and_the_check_runs_off_the_event_loop(self, service):
+        threads = []
+
+        def may_skip(user_id, path, method):
+            threads.append(threading.current_thread())
+            return (user_id, path, method) == ('abcd1234', '/plugins/api/x/op',
+                                               'POST')
+
+        service.may_skip_workspace_check.side_effect = may_skip
+        assert self._decide(self._ALICE) is True
+        assert threads and threads[0] is not threading.main_thread()
+
+    def test_unauthenticated_never_asks(self, service):
+        assert self._decide(None) is False
+        service.may_skip_workspace_check.assert_not_called()
+
+    def test_other_endpoints_never_ask(self, service):
+        service.is_workspace_independent_endpoint.return_value = False
+        assert self._decide(self._ALICE) is False
+        service.may_skip_workspace_check.assert_not_called()
+
+    def test_outside_an_endpoint_never_asks(self, service):
+        executor.workspace_access._request_endpoint.set(None)  # pylint: disable=protected-access
+        assert self._decide(self._ALICE) is False
+        service.may_skip_workspace_check.assert_not_called()
+
+    @pytest.mark.parametrize('answer', [False, 'yes', RuntimeError('down')])
+    def test_anything_but_true_keeps_the_check(self, service, answer):
+        if isinstance(answer, Exception):
+            service.may_skip_workspace_check.side_effect = answer
+        else:
+            service.may_skip_workspace_check.return_value = answer
+        assert self._decide(self._ALICE) is False
+
+    def test_a_slow_answer_keeps_the_check(self, service, monkeypatch):
+        monkeypatch.setattr(executor.db_utils, 'get_auth_db_timeout_seconds',
+                            lambda: 0.01)
+        service.may_skip_workspace_check.side_effect = (
+            lambda *args: time.sleep(0.2) or True)
+        assert self._decide(self._ALICE) is False

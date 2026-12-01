@@ -55,8 +55,10 @@ WORKSPACE_ACTION_WRITE = 'write'
 # route an admin may delegate by naming a permission on its RBAC rule
 # (`RBACRule.permission`), called by an admin or by a holder of that
 # permission. Like an admin's request, it is not checked against the caller's
-# active workspace, and it runs in the default workspace whatever the client
-# asked for. A server that does not know this value treats it as 'write'.
+# active workspace. It runs in the workspace the server chose for its target
+# (written as the request's `active_workspace`), or the default; never one the
+# client asked for. A server that does not know this value treats it as
+# 'write'.
 WORKSPACE_ACTION_NONE = 'none'
 
 # The `error` a 404 carries when it hides an infra target (a Kubernetes context

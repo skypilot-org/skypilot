@@ -632,6 +632,9 @@ class PermissionService:
         workers re-import `sky.server.plugins` and start with an empty cache.
         """
         try:
+            # Imported here, like the other plugin lookups in this class: the
+            # plugins module exists only on the API server (ImportError
+            # elsewhere).
             # pylint: disable=import-outside-toplevel
             from sky.server import plugins as server_plugins
             cached = server_plugins.get_plugin_user_rules()
@@ -664,11 +667,17 @@ class PermissionService:
         rules: List[Tuple[str, str, Optional[str]]] = []
         for (path, method), names in declared.items():
             name = next(iter(names)) if len(names) == 1 else None
-            if name is None and len(names) > 1:
+            if name is None and None not in names:
+                listed = sorted(str(n) for n in names)
+                logger.warning(f'RBAC rule {method} {path} is declared with '
+                               f'different permissions {listed}; it stays '
+                               'blocked for the user role.')
+            elif name is None and len(names) > 1:
                 logger.warning(
-                    f'RBAC rule {method} {path} is declared with '
-                    f'different permissions {sorted(map(str, names))}'
-                    '; it stays blocked for the user role.')
+                    f'RBAC rule {method} {path} names a permission, but '
+                    'another rule (built-in, configured or from a plugin) '
+                    'blocks it without one; it stays blocked for the user '
+                    'role.')
             rules.append((path, method, name))
         self._user_block_rules = rules
         self._rule_permissions = {(path, method): name
@@ -1536,12 +1545,12 @@ class PermissionService:
         authorizer = _permission_authorizer
         if authorizer is None:
             return False
-        # Some plugin's rules were not read in this process, so a stored row
-        # may belong to a rule whose permission is unknown here.
         # Cheap refusal first: most blocked requests hit routes no permission
         # opens, and the stored rows include one per workspace member.
         if self._declared_route_permissions(path, method) is None:
             return False
+        # Some plugin's rules were not read in this process, so a stored row
+        # may belong to a rule whose permission is unknown here.
         if not self._plugin_rbac_rules_complete():
             return False
         names = self._stored_route_permissions(user_id, roles, path, method)
@@ -2270,7 +2279,6 @@ def _policy_lock() -> Generator[None, None, None]:
                            'updating the policy. Please try again.') from e
 
 
-# Singleton instance of PermissionService for other modules to use.
 # Decides whether a user holds a named permission; see
 # `register_permission_authorizer`.
 PermissionAuthorizer = Callable[[str, str], bool]
@@ -2303,6 +2311,7 @@ def register_permission_authorizer(
     permission_service._workspace_independent_cache = {}  # pylint: disable=protected-access
 
 
+# Singleton instance of PermissionService for other modules to use.
 permission_service = PermissionService()
 
 
