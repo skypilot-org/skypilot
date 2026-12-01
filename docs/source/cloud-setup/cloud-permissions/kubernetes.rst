@@ -366,9 +366,10 @@ the upgrade still run there: they autodown through it.
     NAMESPACE=default
     kubectl get pods,deployments -n $NAMESPACE -l skypilot-cluster-name \
       -o custom-columns=NAME:.metadata.name,SA:.spec.serviceAccountName,DEPLOYMENT_SA:.spec.template.spec.serviceAccountName
-    # Only once the new binding exists; until then, running clusters autodown
-    # through the old one.
-    kubectl get rolebinding skypilot-service-account-workload-role-binding -n $NAMESPACE \
+    # Only once the new Role and binding exist; until then, running clusters
+    # autodown through the old one.
+    kubectl get role skypilot-workload-role -n $NAMESPACE \
+      && kubectl get rolebinding skypilot-service-account-workload-role-binding -n $NAMESPACE \
       && kubectl delete rolebinding skypilot-service-account-role-binding -n $NAMESPACE
     kubectl delete rolebinding skypilot-system-service-account-role-binding-$NAMESPACE -n skypilot-system
     # These two have fixed names shared by all namespaces: delete them only if
