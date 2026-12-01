@@ -3,6 +3,10 @@ suite: ingress_nginx_test
 templates:
   - charts/ingress-nginx/templates/controller-configmap.yaml
   - templates/NOTES.txt
+# The chart refuses to render without authentication; opt out so these tests
+# exercise only the ingress-nginx HTTP/2 settings.
+set:
+  auth.allowUnauthenticated: true
 tests:
   - it: should disable HTTP/2 on the bundled controller by default
     template: charts/ingress-nginx/templates/controller-configmap.yaml

@@ -40,6 +40,7 @@ from sky.utils import admin_policy_utils
 from sky.utils import command_runner
 from sky.utils import common
 from sky.utils import common_utils
+from sky.utils import config_utils
 from sky.utils import controller_utils
 from sky.utils import dag_utils
 from sky.utils import rich_utils
@@ -628,6 +629,23 @@ def up(
     # and get the mutated config.
     dag, mutated_user_config = admin_policy_utils.apply(
         dag, request_name=request_names.AdminPolicyRequestName.SERVE_UP)
+    # The rest of `up` runs in the workspace the policy routed it to; only the
+    # controller snapshot gets the rest of the mutated config.
+    with admin_policy_utils.use_policy_workspace(
+            mutated_user_config['active_workspace']):
+        return _up(dag, mutated_user_config, service_name, pool,
+                   file_mounts_blob_id)
+
+
+def _up(
+    dag: 'dag_utils.dag_lib.Dag',
+    mutated_user_config: config_utils.Config,
+    service_name: str,
+    pool: bool,
+    file_mounts_blob_id: Optional[str],
+) -> Tuple[str, str]:
+    """``up`` after the admin policy is applied."""
+    noun = 'pool' if pool else 'service'
     clouds.Kubernetes.check_request_keeps_server_identity()
     clouds.Kubernetes.check_task_keeps_server_identity(dag.tasks[0])
     dag.resolve_and_validate_volumes()
@@ -979,6 +997,7 @@ def update(
     """Updates an existing service or pool."""
     noun = 'pool' if pool else 'service'
     capnoun = noun.capitalize()
+    task_given = task is not None
 
     controller_type = controller_utils.get_controller_for_pool(pool)
     handle = backend_utils.is_controller_accessible(
@@ -1006,25 +1025,17 @@ def update(
                                f'{cmd}{ux_utils.RESET_BOLD}')
     _check_service_ownership([service_record], pool)
 
-    # An update with a task records its storage, the new version's file
-    # mounts bucket included, in the active workspace, and the controller
-    # tears down only the storage of the workspace it was launched in. A
-    # controller that cannot say which (an older one, or its config lost
-    # to a pod restart) is not held to this.
     service_workspace = service_record.get('workspace')
-    if task is not None and service_workspace is not None:
-        service_workspace = skypilot_config.resolve_workspace_ref(
-            service_workspace)
-        active_workspace = skypilot_config.get_active_workspace()
-        if service_workspace != active_workspace:
-            with ux_utils.print_exception_no_traceback():
-                raise ValueError(
-                    f'{capnoun} {service_name!r} runs in workspace '
-                    f'{skypilot_config.get_workspace_name(service_workspace)!r}'
-                    ' and the active workspace is '
-                    f'{skypilot_config.get_workspace_name(active_workspace)!r}'
-                    f'. The {noun} reuses and tears down the storage of its '
-                    'own workspace only, so update it from that workspace.')
+    if service_workspace is not None:
+        try:
+            service_workspace = skypilot_config.resolve_workspace_ref(
+                service_workspace)
+        except ValueError:
+            # A workers-only update is not checked against the workspace, so
+            # an ambiguous stored name leaves it where it is.
+            if task_given:
+                raise
+            service_workspace = None
 
     # If task is None and workers is specified, load existing configuration
     # and update replica count.
@@ -1063,9 +1074,47 @@ def update(
     # and get the mutated config.
     # TODO(cblmemo,zhwu): If a user sets a new skypilot_config, the update
     # will not apply the config.
-    dag, _ = admin_policy_utils.apply(
-        task, request_name=request_names.AdminPolicyRequestName.SERVE_UPDATE)
-    task = dag.tasks[0]
+    dag, mutated_user_config = admin_policy_utils.apply(
+        task,
+        request_name=request_names.AdminPolicyRequestName.SERVE_UPDATE,
+        existing_resource=((f'{noun} {service_name!r}', service_workspace)
+                           if service_workspace is not None else None))
+    # The rest of the update runs in the workspace the policy routed it to:
+    # the service's, or the request's own.
+    with admin_policy_utils.use_policy_workspace(
+            mutated_user_config['active_workspace']):
+        # An update with a task records its storage, the new version's file
+        # mounts bucket included, in the active workspace, and the controller
+        # tears down only the storage of the workspace it was launched in. A
+        # controller that cannot say which (an older one, or its config lost
+        # to a pod restart) is not held to this.
+        active_workspace = skypilot_config.get_active_workspace()
+        if (task_given and service_workspace is not None and
+                service_workspace != active_workspace):
+            with ux_utils.print_exception_no_traceback():
+                raise ValueError(
+                    f'{capnoun} {service_name!r} runs in workspace '
+                    f'{skypilot_config.get_workspace_name(service_workspace)!r}'
+                    ' and the active workspace is '
+                    f'{skypilot_config.get_workspace_name(active_workspace)!r}'
+                    f'. The {noun} reuses and tears down the storage of its '
+                    'own workspace only, so update it from that workspace.')
+        _update(dag.tasks[0], service_name, mode, pool, handle, backend,
+                service_record)
+
+
+def _update(
+    task: 'task_lib.Task',
+    service_name: str,
+    mode: serve_utils.UpdateMode,
+    pool: bool,
+    handle: backends.CloudVmRayResourceHandle,
+    backend: backends.CloudVmRayBackend,
+    service_record: Dict[str, Any],
+) -> None:
+    """``update`` after the admin policy is applied."""
+    noun = 'pool' if pool else 'service'
+    capnoun = noun.capitalize()
     clouds.Kubernetes.check_request_keeps_server_identity()
     clouds.Kubernetes.check_task_keeps_server_identity(task)
     if pool:

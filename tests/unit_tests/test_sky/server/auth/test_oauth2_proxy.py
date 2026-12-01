@@ -10,6 +10,7 @@ import fastapi
 import pytest
 from starlette.datastructures import Headers
 
+from sky import exceptions
 from sky import models
 from sky.server.auth import db_lookup
 from sky.server.auth.oauth2_proxy import OAuth2ProxyMiddleware
@@ -578,6 +579,23 @@ class TestOAuth2ProxyUserUpsert:
         assert bounded.await_args[0][0].__name__ == 'add_or_update_user'
 
     @pytest.mark.asyncio
+    async def test_an_authenticated_request_is_tagged_oauth2_proxy(self):
+        middleware = self._middleware()
+        request = _authenticated_request()
+        user = models.User(id='u-1', name='tester')
+        with mock.patch.object(middleware, 'get_auth_user',
+                               return_value=user), \
+                mock.patch.object(db_lookup,
+                                  'call_with_deadline',
+                                  new=mock.AsyncMock(return_value=False)), \
+                mock.patch.object(db_lookup,
+                                  'ensure_role_for_authenticated_user',
+                                  new=mock.AsyncMock(return_value=None)):
+            await middleware._authenticate(request, _AcceptedSession())
+        assert request.state.auth_user is user
+        assert request.state.auth_source == 'oauth2_proxy'
+
+    @pytest.mark.asyncio
     async def test_a_slow_upsert_answers_503_without_authenticating(self):
         middleware = self._middleware()
         request = _authenticated_request()
@@ -591,4 +609,22 @@ class TestOAuth2ProxyUserUpsert:
             response = await middleware._authenticate(request,
                                                       _AcceptedSession())
         assert response.status_code == 503
+        assert request.state.auth_user is not user
+
+    @pytest.mark.asyncio
+    async def test_a_colliding_user_answers_409_without_authenticating(self):
+        middleware = self._middleware()
+        request = _authenticated_request()
+        user = models.User(id='u-1', name='mallory')
+        conflict = exceptions.UserIdConflictError('u-1', 'alice', 'mallory')
+        with mock.patch.object(middleware, 'get_auth_user',
+                               return_value=user), \
+                mock.patch('sky.users.permission.permission_service'), \
+                mock.patch.object(db_lookup,
+                                  'call_with_deadline',
+                                  side_effect=conflict):
+            response = await middleware._authenticate(request,
+                                                      _AcceptedSession())
+        assert response.status_code == 409
+        assert b'alice' not in response.body
         assert request.state.auth_user is not user
