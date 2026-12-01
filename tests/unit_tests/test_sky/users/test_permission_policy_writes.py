@@ -1264,3 +1264,27 @@ def test_a_grant_asked_for_during_its_repair_gets_a_run(service, repairs,
     release.set()
     service._repair_queue.join()
     assert resync.call_count == 2
+
+
+def test_a_role_that_lands_elsewhere_drops_the_bootstrap(
+        service, repairs, monkeypatch):
+    # alice's repair failed, then her login's own seed finished late.
+    monkeypatch.setattr(
+        permission, 'seed_new_user_role',
+        mock.Mock(side_effect=exceptions.PolicyLockTimeoutError('busy')))
+    service.queue_role_repair('alice', bootstrap_admin=True)
+    repairs()
+    assert 'alice' in service._repair_bootstrap
+    service.remember_role_seen('alice')
+    assert 'alice' not in service._repair_bootstrap
+
+
+def test_a_grant_repair_does_not_spin_on_a_stubbed_body(service, repairs,
+                                                        monkeypatch):
+    monkeypatch.setattr(service, '_run_role_repair', mock.Mock())
+    service.queue_role_repair('carol', resync_grants=True)
+    done = threading.Thread(target=repairs, daemon=True)
+    done.start()
+    done.join(5)
+    assert not done.is_alive()
+    assert service._run_role_repair.call_count == 1

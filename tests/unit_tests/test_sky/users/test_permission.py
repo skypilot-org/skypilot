@@ -2324,7 +2324,8 @@ class TestScheduledRoleRepair:
         worker = policy_db()
         worker.enforcer.load_policy()
         submitted = []
-        with mock.patch.object(worker, '_run_role_repair', submitted.append):
+        with mock.patch.object(worker, '_run_role_repair',
+                               lambda user_id, *_: submitted.append(user_id)):
             worker._schedule_role_repair('ghost')
             worker._repair_queue.join()
         assert submitted == ['ghost']
@@ -2354,7 +2355,7 @@ class TestScheduledRoleRepair:
         # Hold the worker on the first repair so the queue cannot drain while
         # the burst is being measured.
         with mock.patch.object(worker, '_run_role_repair',
-                               lambda _: release.wait(10)):
+                               lambda *_: release.wait(10)):
             try:
                 for i in range(permission._REPAIR_MAX_IN_FLIGHT + 10):
                     worker._schedule_role_repair(f'ghost{i}')
@@ -2497,7 +2498,7 @@ class TestScheduledRoleRepair:
         with mock.patch.object(worker, '_run_role_repair') as run:
             worker.queue_role_repair('ghost')
             worker._repair_queue.join()
-        run.assert_called_once_with('ghost')
+        run.assert_called_once_with('ghost', False)
 
     def test_the_gate_survives_a_queueing_failure(self, policy_db):
         """The gate runs inside the RBAC middleware, where an exception is a

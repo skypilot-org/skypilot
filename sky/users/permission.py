@@ -1233,8 +1233,9 @@ class PermissionService:
         self._repair_resync.discard(user_id)
 
     def _clear_bootstrap(self, user_id: str) -> None:
-        with self._repair_lock:
-            self._repair_bootstrap.discard(user_id)
+        if self._repair_bootstrap:  # Lock-free fast path; almost always empty.
+            with self._repair_lock:
+                self._repair_bootstrap.discard(user_id)
 
     def _start_repair_worker(self) -> None:
         """Attach a drain thread. The caller holds `_repair_lock`."""
@@ -1254,8 +1255,11 @@ class PermissionService:
         """
         while True:
             user_id = self._repair_queue.get()
+            with self._repair_lock:
+                resync_grants = user_id in self._repair_resync
+                self._repair_resync.discard(user_id)
             try:
-                self._run_role_repair(user_id)
+                self._run_role_repair(user_id, resync_grants)
             finally:
                 # The queue owns the in-flight bookkeeping, not the repair
                 # itself: a caller that stubs the repair body would otherwise
@@ -1268,12 +1272,12 @@ class PermissionService:
                         self._repair_in_flight.discard(user_id)
                 self._repair_queue.task_done()
 
-    def _run_role_repair(self, user_id: str) -> None:
+    def _run_role_repair(self,
+                         user_id: str,
+                         resync_grants: bool = False) -> None:
         """Body of a queued repair. Never raises: nothing awaits it."""
         with self._repair_lock:
             bootstrap_admin = user_id in self._repair_bootstrap
-            resync_grants = user_id in self._repair_resync
-            self._repair_resync.discard(user_id)
         try:
             if not self.role_seed_missing(user_id):
                 self._clear_bootstrap(user_id)
@@ -1289,8 +1293,8 @@ class PermissionService:
                                existing_user_only=True)
             self._clear_bootstrap(user_id)
         except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f'Queued role repair for {user_id} failed; a later '
-                           f'request retries: '
+            logger.warning(f'Queued repair for {user_id} failed; a later '
+                           f'request may retry it: '
                            f'{common_utils.format_exception(e)}')
 
     def _log_denied_principal(self, user_id: str, path: str,
@@ -1330,6 +1334,8 @@ class PermissionService:
             for stale in list(self._role_seen)[:_NO_ROLE_PROBE_CACHE_MAX // 2]:
                 self._role_seen.discard(stale)
         self._role_seen.add(user_id)
+        # A role landed some other way (the login's own seed finished late).
+        self._clear_bootstrap(user_id)
 
     def role_seed_missing(self, user_id: str) -> bool:
         """Whether the policy holds no role for this principal, so one is owed.
