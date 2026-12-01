@@ -1112,6 +1112,10 @@ class Kubernetes(clouds.Cloud):
             return image_id
 
         image_id = _get_image_id(resources)
+        if resources.docker_login_config is not None:
+            # Same as on VM clouds: the image may be given without its
+            # registry when SKYPILOT_DOCKER_SERVER names it.
+            image_id = resources.docker_login_config.format_image(image_id)
 
         # Set environment variables for the pod. Note that SkyPilot env vars
         # are set separately when the task is run. These env vars are

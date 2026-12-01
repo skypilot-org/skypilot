@@ -189,6 +189,9 @@ def _resolve_managed_secrets(dag: 'sky.Dag') -> None:
         # Merge resolved env vars into the task.
         if resolved.env_vars:
             task.update_envs(resolved.env_vars)
+        # Values the provider wants kept secret, e.g. a registry login.
+        if resolved.secrets:
+            task.update_secrets(resolved.secrets)
 
         # Write resolved file mounts to temp files and add to task.
         # Uses tempstore so files are cleaned up when the request ends.
