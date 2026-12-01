@@ -168,6 +168,22 @@ else
     echo "nginx ingress admission webhook not found, skipping deletion"
 fi
 
+# The chart passes a shared secret from the ingress to the API server through
+# the configuration-snippet annotation; without it the server answers 401.
+# The controller from 'sky local up' rejects snippet annotations by default
+# (and on ingress-nginx >= 1.12 also needs the Critical risk level), so allow
+# them here, as the chart's own ingress-nginx subchart does.
+echo "Allowing snippet annotations on the nginx ingress controller..."
+kubectl patch configmap ingress-nginx-controller -n ingress-nginx --type merge -p '{
+    "data": {
+        "allow-snippet-annotations": "true",
+        "annotations-risk-level": "Critical"
+    }
+}'
+kubectl rollout restart deployment ingress-nginx-controller -n ingress-nginx
+kubectl rollout status deployment ingress-nginx-controller -n ingress-nginx --timeout=300s
+echo "✅ snippet annotations allowed"
+
 # Patch the nginx ingress controller service to use NodePort $NODEPORT
 echo "Configuring nginx ingress controller to use NodePort $NODEPORT..."
 kubectl patch svc ingress-nginx-controller -n ingress-nginx -p '{
@@ -405,14 +421,14 @@ deploy_and_login() {
     }'
 
     if [[ "$mode" == "legacy" ]]; then
-        # Add oauth2-proxy annotations to main ingress
+        # Point the main ingress at the in-cluster oauth2-proxy. Keep the
+        # chart's auth-snippet and configuration-snippet: the latter carries
+        # the shared secret header the API server requires.
         kubectl patch ingress skypilot-ingress -n $NAMESPACE --type='merge' -p='{
           "metadata": {
             "annotations": {
               "nginx.ingress.kubernetes.io/auth-url": "http://skypilot-oauth2-proxy.'$NAMESPACE'.svc.cluster.local:4180/oauth2/auth",
-              "nginx.ingress.kubernetes.io/auth-signin": "http://$host:'$NODEPORT'/oauth2/start?rd=$escaped_request_uri",
-              "nginx.ingress.kubernetes.io/auth-snippet": null,
-              "nginx.ingress.kubernetes.io/configuration-snippet": null
+              "nginx.ingress.kubernetes.io/auth-signin": "http://$host:'$NODEPORT'/oauth2/start?rd=$escaped_request_uri"
             }
           }
         }'
