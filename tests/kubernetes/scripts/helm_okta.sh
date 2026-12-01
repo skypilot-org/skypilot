@@ -180,7 +180,12 @@ fi
 # when auth is enforced at the ingress, so without this every authenticated
 # request is rejected with 401.
 echo "Enabling snippet annotations on the ingress-nginx controller..."
-kubectl patch configmap ingress-nginx-controller -n ingress-nginx -p '{"data":{"allow-snippet-annotations":"true"}}'
+kubectl patch configmap ingress-nginx-controller -n ingress-nginx --type merge -p '{
+    "data": {
+        "allow-snippet-annotations": "true",
+        "annotations-risk-level": "Critical"
+    }
+}'
 if kubectl get deployment ingress-nginx-controller -n ingress-nginx >/dev/null 2>&1; then
     kubectl -n ingress-nginx rollout restart deployment ingress-nginx-controller
     kubectl -n ingress-nginx rollout status deployment ingress-nginx-controller --timeout=180s
@@ -512,6 +517,8 @@ deploy_and_login() {
         echo "Last HTTP code: $HTTP_CODE"
         echo "Debugging info:"
         kubectl get ingress -n $NAMESPACE -o yaml 2>&1 | head -60
+        echo "=== Ingress controller logs (last 50 lines) ==="
+        kubectl logs -n ingress-nginx deployment/ingress-nginx-controller --tail=50 2>&1
         exit 1
     fi
 
