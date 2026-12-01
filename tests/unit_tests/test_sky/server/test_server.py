@@ -32,6 +32,7 @@ from sky.server.requests import executor
 from sky.server.requests import payloads
 from sky.skylet import constants
 from sky.users import token_service
+from sky.utils import common as common_lib
 from sky.utils import common_utils
 from sky.utils import config_utils
 
@@ -2542,3 +2543,66 @@ def test_a_configured_store_cap_is_read_as_bytes(monkeypatch):
     monkeypatch.setenv(server_constants.MAX_STORED_FILE_MOUNTS_BYTES_ENV_VAR,
                        '12345')
     assert server._max_stored_file_mounts_bytes() == 12345
+
+
+def _agent_name_check(name):
+    return name.startswith('agent-')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fields', [
+    {
+        'cluster_name': 'agent-1'
+    },
+    {
+        'cluster_name': 'sky-jobs-controller-abc'
+    },
+    {
+        'cluster_name': 'mine',
+        'clone_disk_from': 'sky-jobs-controller-abc'
+    },
+    {
+        'cluster_name': 'mine',
+        'clone_disk_from': 'agent-1'
+    },
+])
+@pytest.mark.parametrize('admin', [False, True])
+async def test_launch_server_owned_cluster_is_admin_only(fields, admin):
+    request = _launch_request('10.0.0.5')
+    request.state.auth_user = models.User(id='u1', name='alice')
+    launch_body = payloads.LaunchBody(task='t', **fields)
+    with mock.patch.object(common_lib, '_SERVER_OWNED_CLUSTER_CHECKS',
+                           [_agent_name_check]), \
+            mock.patch('sky.users.permission.is_admin',
+                       return_value=admin) as mock_is_admin, \
+            mock.patch('sky.server.server.executor.schedule_request_async',
+                       new_callable=mock.AsyncMock) as mock_schedule:
+        if admin:
+            await server.launch(launch_body, request)
+        else:
+            with pytest.raises(fastapi.HTTPException) as exc_info:
+                await server.launch(launch_body, request)
+            assert exc_info.value.status_code == 403
+            assert 'managed by the API server' in exc_info.value.detail
+    mock_is_admin.assert_called_with('u1')
+    assert mock_schedule.await_count == (1 if admin else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('auth_user,cluster_name', [
+    (None, 'agent-1'),
+    (models.User(id='u1', name='alice'), 'mine'),
+])
+async def test_launch_server_owned_check_skips(auth_user, cluster_name):
+    """No auth_user (loopback/auth off), or a plain name: no role lookup."""
+    request = _launch_request('10.0.0.5')
+    request.state.auth_user = auth_user
+    launch_body = payloads.LaunchBody(task='t', cluster_name=cluster_name)
+    with mock.patch.object(common_lib, '_SERVER_OWNED_CLUSTER_CHECKS',
+                           [_agent_name_check]), \
+            mock.patch('sky.users.permission.is_admin') as mock_is_admin, \
+            mock.patch('sky.server.server.executor.schedule_request_async',
+                       new_callable=mock.AsyncMock) as mock_schedule:
+        await server.launch(launch_body, request)
+    mock_is_admin.assert_not_called()
+    mock_schedule.assert_awaited_once()

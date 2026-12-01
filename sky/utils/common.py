@@ -3,7 +3,7 @@
 import contextlib
 import enum
 import os
-from typing import Generator
+from typing import Callable, Generator, List
 
 from sky import models
 from sky.skylet import constants
@@ -23,6 +23,30 @@ def is_controller_name(cluster_name: str) -> bool:
     """
     return cluster_name.startswith(
         (SKY_SERVE_CONTROLLER_PREFIX, JOB_CONTROLLER_PREFIX))
+
+
+_SERVER_OWNED_CLUSTER_CHECKS: List[Callable[[str], bool]] = []
+
+
+def register_server_owned_cluster_check(fn: Callable[[str], bool]) -> None:
+    """Register a check for cluster names the API server owns, e.g. a plugin's.
+
+    Called during server startup (plugin loading, single-threaded). ``fn``
+    must be pure, cheap and non-raising: it runs on every cluster write
+    request. Registering the same function again is a no-op.
+    """
+    if fn not in _SERVER_OWNED_CLUSTER_CHECKS:
+        _SERVER_OWNED_CLUSTER_CHECKS.append(fn)
+
+
+def is_server_owned_cluster(cluster_name: str) -> bool:
+    """Whether a cluster's display name is reserved for the API server.
+
+    Covers the controllers and names registered by plugins. Plugin checks are
+    only registered in API server processes, so use this on the request path.
+    """
+    return is_controller_name(cluster_name) or any(
+        fn(cluster_name) for fn in _SERVER_OWNED_CLUSTER_CHECKS)
 
 
 # We use the user hash (machine-specific) for the controller name. It will be

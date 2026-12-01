@@ -616,7 +616,7 @@ SkyPilot RBAC
 SkyPilot provides basic RBAC (role-based access control) support. Two roles are supported:
 
 - **User**: Use SkyPilot as usual to launch and manage resources (clusters, jobs, etc.).
-- **Admin**: Manage SkyPilot API server settings, users, and workspaces.
+- **Admin**: Manage SkyPilot API server settings, users, and workspaces. Only admins can operate on clusters the API server owns, such as the managed jobs and serve controllers (for example, SSH into or tear them down).
 
 RBAC support is enabled only when :ref:`SSO authentication <api-server-oauth>` is used (not when using :ref:`basic auth <api-server-basic-auth>`).
 
