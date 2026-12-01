@@ -190,7 +190,8 @@ def get_current_user_role(request: fastapi.Request):
     return {
         'id': auth_user.id,
         'name': auth_user.name,
-        'role': user_roles[0] if user_roles else ''
+        # The order of user_roles is not stable; never report the first.
+        'role': rbac.least_privileged_role(user_roles) if user_roles else ''
     }
 
 
