@@ -28,7 +28,7 @@ import {
 } from '@/components/elements/icons';
 import { Settings, User, Clock, FileCode, Activity } from 'lucide-react';
 
-// Badge text for the user menu; unknown roles show their raw name.
+// Badge text for non-admin roles in the user menu.
 const ROLE_LABELS = { user: 'User', viewer: 'Viewer' };
 
 // Map icon names to icon components for plugin nav links
@@ -103,15 +103,15 @@ export function SidebarProvider({ children }) {
               // Fall back to the least-privileged role if the payload has no
               // role, so admin-gated views (e.g. the Config page) never hang
               // waiting on a null role.
-              setUserRole(roleData.role || 'viewer');
+              setUserRole(roleData.role || 'user');
             } else {
-              setUserRole('viewer');
+              setUserRole('user');
             }
           } catch (error) {
             // On any failure, resolve to the least-privileged role rather
             // than leaving it null (which would hang admin-gated views).
             console.log('Could not fetch user role:', error);
-            setUserRole('viewer');
+            setUserRole('user');
           }
         };
 
@@ -121,7 +121,7 @@ export function SidebarProvider({ children }) {
         console.error('Error fetching user data:', error);
         // User-data fetch failed entirely; resolve the role to the
         // least-privileged value so admin-gated views don't hang on null.
-        setUserRole('viewer');
+        setUserRole('user');
       });
   }, [fullEndpoint]);
 
