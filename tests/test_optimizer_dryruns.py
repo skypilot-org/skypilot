@@ -1,4 +1,5 @@
 import io
+import re
 import sys
 import tempfile
 import textwrap
@@ -14,6 +15,7 @@ from sky import clouds
 from sky import exceptions
 from sky import optimizer
 from sky import skypilot_config
+from sky.catalog import common as catalog_common
 from sky.client.cli import command
 from sky.utils import registry
 from sky.utils import resources_utils
@@ -289,8 +291,6 @@ def _cheapest_lambda_instance_types(min_cpus: float,
     catalog keeps the test checking that the optimizer picks the cheapest
     feasible Lambda instance without pinning a name that can vanish.
     """
-    # pylint: disable=import-outside-toplevel
-    from sky.catalog import common as catalog_common
     df = catalog_common.read_catalog('lambda/vms.csv')
     df = df[(df['vCPUs'] >= min_cpus) & (df['MemoryGiB'] >= min_memory_gb)]
     df = df.dropna(subset=['Price'])
@@ -305,8 +305,12 @@ def _assert_lambda_choice(stdout: str, min_cpus: float,
     if not expected:
         # Nothing in the current Lambda catalog satisfies the request.
         return
-    assert any(instance_type in stdout for instance_type in expected), (
-        f'Expected one of the cheapest Lambda instance types {expected} with '
+    # Match whole instance names so e.g. 'gpu_1x_a100' does not match
+    # 'gpu_1x_a100_sxm4'.
+    assert any(
+        re.search(rf'(?<![\w.-]){re.escape(instance_type)}(?![\w.-])', stdout)
+        for instance_type in expected
+    ), (f'Expected one of the cheapest Lambda instance types {expected} with '
         f'>= {min_cpus} vCPUs and >= {min_memory_gb} GB memory in:\n{stdout}')
 
 
