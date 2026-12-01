@@ -1121,7 +1121,7 @@ def check_server_owned_cluster_permission(user: models.User,
             not permission.is_admin(user.id)):
         raise exceptions.PermissionDeniedError(
             f'Cluster {cluster_name!r} is managed by the API server; only '
-            'admins can operate on it. Ask an API server admin.')
+            'admins can operate on it.')
 
 
 def check_volume_write_permission(user: models.User, volume_name: str) -> None:
