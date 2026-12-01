@@ -1289,15 +1289,13 @@ def run_cloud_cmd_on_cluster(test_cluster_name: str,
         return cmd
     else:
         # Group `cmd` so that a failure here cannot fall through to any `||`
-        # branches in `cmd`.
-        cmd = (f'{_USE_OWN_K8S_CONTEXT} && '
-               f'{{ {cmd.rstrip().rstrip(";")}; }}')
+        # branches in `cmd`. The closing brace goes on its own line so a
+        # trailing heredoc delimiter in `cmd` still ends its line.
+        cmd = f'{_USE_OWN_K8S_CONTEXT} && {{ {cmd.rstrip()}\n}}'
         if setup_cmd is not None:
             # Group `cmd` so that a setup failure fails the whole command
             # instead of falling through to any `||` branches in `cmd`.
-            # Strip trailing semicolons from `cmd` first: `;;` inside the
-            # group is a bash syntax error.
-            cmd = f'{setup_cmd} && {{ {cmd.rstrip().rstrip(";")}; }}'
+            cmd = f'{setup_cmd} && {{ {cmd}\n}}'
         cmd = f'{constants.ACTIVATE_SKY_REMOTE_PYTHON_ENV} && {cmd}'
         wait_for_cluster_up = get_cmd_wait_until_cluster_status_contains(
             cluster_name=cluster_name,

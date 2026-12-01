@@ -367,12 +367,16 @@ the upgrade still run there: they autodown through it.
     kubectl get rolebinding skypilot-service-account-workload-role-binding -n $NAMESPACE \
       && kubectl delete rolebinding skypilot-service-account-role-binding -n $NAMESPACE
     kubectl delete rolebinding skypilot-system-service-account-role-binding-$NAMESPACE -n skypilot-system
-    kubectl delete rolebinding skypilot-service-account-ingress-role-binding -n ingress-nginx
-    # Only if this binding's subject is skypilot-service-account in $NAMESPACE,
-    # and nothing you run authenticates as that account (e.g. a kubeconfig
-    # made by generate_kubeconfig.sh):
-    kubectl get clusterrolebinding skypilot-service-account-cluster-role-binding -o yaml
-    kubectl delete clusterrolebinding skypilot-service-account-cluster-role-binding
+    # These two have fixed names shared by all namespaces: delete them only if
+    # they bind skypilot-service-account of $NAMESPACE.
+    kubectl get rolebinding skypilot-service-account-ingress-role-binding -n ingress-nginx \
+      -o jsonpath='{.subjects[0].namespace}' | grep -qx "$NAMESPACE" \
+      && kubectl delete rolebinding skypilot-service-account-ingress-role-binding -n ingress-nginx
+    # Also only if nothing you run authenticates as that account (e.g. a
+    # kubeconfig made by generate_kubeconfig.sh):
+    kubectl get clusterrolebinding skypilot-service-account-cluster-role-binding \
+      -o jsonpath='{.subjects[0].namespace}' | grep -qx "$NAMESPACE" \
+      && kubectl delete clusterrolebinding skypilot-service-account-cluster-role-binding
 
 .. _kubernetes-remote-identity-none:
 
