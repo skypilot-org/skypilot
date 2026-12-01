@@ -100,6 +100,13 @@ def _role_says_admin(data, _body):
     return {**data, 'role': 'admin'}
 
 
+def _viewer_says_admin(data, _body):
+    """res twist: /users/role answers admin for a viewer."""
+    if isinstance(data, dict) and data.get('role') == 'viewer':
+        return {**data, 'role': 'admin'}
+    return data
+
+
 def _viewer_says_user(data, _body):
     """res twist: /users/role answers user for a viewer."""
     if isinstance(data, dict) and data.get('role') == 'viewer':
@@ -921,8 +928,8 @@ def test_users_page_controls_by_role(make_user, make_basic_user, open_as, uid,
 @with_twists(
     Twist('res-viewer-reported-admin',
           'res',
-          expect=r'the (user|viewer) must not be badged Admin',
-          apply=rewrite_response('/users/role', _role_says_admin)),
+          expect=r'the viewer must not be badged Admin',
+          apply=rewrite_response('/users/role', _viewer_says_admin)),
     Twist('res-viewer-reported-user',
           'res',
           expect=r'the viewer must be badged Viewer',

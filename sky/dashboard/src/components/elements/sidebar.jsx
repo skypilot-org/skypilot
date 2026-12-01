@@ -103,15 +103,15 @@ export function SidebarProvider({ children }) {
               // Fall back to the least-privileged role if the payload has no
               // role, so admin-gated views (e.g. the Config page) never hang
               // waiting on a null role.
-              setUserRole(roleData.role || 'user');
+              setUserRole(roleData.role || 'viewer');
             } else {
-              setUserRole('user');
+              setUserRole('viewer');
             }
           } catch (error) {
             // On any failure, resolve to the least-privileged role rather
             // than leaving it null (which would hang admin-gated views).
             console.log('Could not fetch user role:', error);
-            setUserRole('user');
+            setUserRole('viewer');
           }
         };
 
@@ -121,7 +121,7 @@ export function SidebarProvider({ children }) {
         console.error('Error fetching user data:', error);
         // User-data fetch failed entirely; resolve the role to the
         // least-privileged value so admin-gated views don't hang on null.
-        setUserRole('user');
+        setUserRole('viewer');
       });
   }, [fullEndpoint]);
 
