@@ -12,7 +12,7 @@ import {
   VersionDisplay,
   NewVersionAvailable,
 } from '@/components/elements/version-display';
-import { apiClient } from '@/data/connectors/client';
+import { getUserRole } from '@/data/connectors/client';
 import { checkGrafanaAvailability, getGrafanaUrl } from '@/utils/grafana';
 import { trackSettingsAction } from '@/lib/analytics';
 import { PluginSlot } from '@/plugins/PluginSlot';
@@ -96,13 +96,10 @@ export function Config() {
     }
 
     try {
-      // Check user role first
-      const response = await apiClient.get(`/users/role`);
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.detail || 'Failed to get user role');
-      }
-      const data = await response.json();
+      // Check user role first. Shared session cache in client.js — the
+      // server still authorizes the actual save, so a stale cached role
+      // only changes which error message the user sees.
+      const data = await getUserRole();
       const currentUserRole = data.role;
 
       if (currentUserRole != 'admin') {

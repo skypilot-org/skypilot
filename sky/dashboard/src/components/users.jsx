@@ -61,7 +61,11 @@ import { Layout } from '@/components/elements/layout';
 import { useMobile } from '@/hooks/useMobile';
 import { useSidebar } from '@/components/elements/sidebar';
 import { Card } from '@/components/ui/card';
-import { apiClient } from '@/data/connectors/client';
+import {
+  apiClient,
+  getUserRole as fetchUserRole,
+  invalidateCurrentUserRole,
+} from '@/data/connectors/client';
 import {
   Dialog,
   DialogContent,
@@ -272,9 +276,7 @@ const REFRESH_INTERVAL = REFRESH_INTERVALS.REFRESH_INTERVAL;
 
 async function checkIsAdmin() {
   try {
-    const response = await apiClient.get('/users/role');
-    if (!response.ok) return false;
-    const data = await response.json();
+    const data = await fetchUserRole();
     return data.role === 'admin';
   } catch {
     return false;
@@ -492,18 +494,12 @@ export function Users() {
   }, []);
 
   const getUserRole = useCallback(async () => {
-    if (userRoleCache && Date.now() - userRoleCache.timestamp < 5 * 60 * 1000) {
-      return userRoleCache;
-    }
-
     setRoleLoading(true);
     try {
-      const response = await apiClient.get(`/users/role`);
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.detail || 'Failed to get user role');
-      }
-      const data = await response.json();
+      // The network lookup, its TTL and its retry behavior live in the
+      // shared cache in client.js (fetchUserRole); this wrapper only
+      // mirrors the result into page state for rendering.
+      const data = await fetchUserRole();
       const roleData = {
         role: data.role,
         name: data.name,
@@ -517,7 +513,7 @@ export function Users() {
       setRoleLoading(false);
       throw error;
     }
-  }, [userRoleCache]);
+  }, []);
 
   useEffect(() => {
     getUserRole().catch(() => {
@@ -2163,6 +2159,9 @@ function UsersTable({
       }
       // Invalidate cache before fetching new data
       dashboardCache.invalidate(getUsers);
+      // A role update can target the viewer's own account — drop the shared
+      // role cache so subsequent lookups re-read it from the server.
+      invalidateCurrentUserRole();
       await fetchDataAndProcess(true); // Refresh data
       handleCancelEdit(); // Exit edit mode
     } catch (error) {

@@ -346,21 +346,13 @@ export function Workspaces() {
   const isMobile = useMobile();
   const workspaceOpenChecks = usePluginAccessChecks('workspaces.detail.open');
 
-  // Function to get user role with caching
+  // Function to get user role. The network lookup, its TTL and its retry
+  // behavior live in the shared cache in client.js (fetchUserRole); this
+  // wrapper only mirrors the result into page state for rendering.
   const getUserRole = async () => {
-    // Return cached result if available and less than 5 minutes old
-    if (userRoleCache && Date.now() - userRoleCache.timestamp < 5 * 60 * 1000) {
-      return userRoleCache;
-    }
-
     setRoleLoading(true);
     try {
-      const response = await apiClient.get(`/users/role`);
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.detail || 'Failed to get user role');
-      }
-      const data = await response.json();
+      const data = await fetchUserRole();
       const roleData = {
         role: data.role,
         name: data.name,
