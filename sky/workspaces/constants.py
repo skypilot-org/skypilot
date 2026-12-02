@@ -51,11 +51,12 @@ READ_ACCESS_ALL = 'all'
 # Write implies read.
 WORKSPACE_ACTION_READ = 'read'
 WORKSPACE_ACTION_WRITE = 'write'
-# 'none': admin work on infrastructure that an admin delegated by naming a
-# permission on its RBAC rule (`RBACRule.permission`), called by an admin or a
-# holder of that permission. It is not checked against the caller's active
-# workspace and runs in the workspace the server chose, or the default. A
-# server that does not know this value treats it as 'write'.
+# 'none': admin work on infrastructure that an admin delegated by naming
+# permissions on its RBAC rule and marking it workspace-independent
+# (`RBACRule.permission`, `RBACRule.workspace_independent`), called by an admin
+# or a holder of every permission it names. It is not checked against the
+# caller's active workspace and runs in the workspace the server chose, or the
+# default. A server that does not know this value treats it as 'write'.
 WORKSPACE_ACTION_NONE = 'none'
 
 # The `error` a 404 carries when it hides an infra target (a Kubernetes context

@@ -585,9 +585,11 @@ def test_load_plugin_rbac_rules(monkeypatch, tmp_path):
 
 
 def test_load_plugin_rbac_rules_keeps_rule_permissions(monkeypatch, tmp_path):
-    """User-role rules keep the permission they name; a permission on another
-    role's rule, or one that is not a non-empty string, is ignored and the
-    rule still blocks."""
+    """User-role rules keep the permissions they name, as a sorted list of
+    names that are all required; a permission on another role's rule, or one
+    that is not a non-empty string or a non-empty list of them, is ignored
+    and the rule still blocks. `workspace_independent` is kept only on a rule
+    whose permission is kept."""
     module_name = 'sky_test_rbac_permission_plugin'
 
     class PermissionPlugin(plugins.BasePlugin):
@@ -598,10 +600,12 @@ def test_load_plugin_rbac_rules_keeps_rule_permissions(monkeypatch, tmp_path):
                 ('user',
                  plugins.RBACRule(path='/plugins/api/nodes/:name/cordon',
                                   method='POST',
-                                  permission='node.cordon')),
+                                  permission='node.cordon',
+                                  workspace_independent=True)),
                 ('user',
                  plugins.RBACRule(path='/plugins/api/nodes/:name/drain',
-                                  method='POST')),
+                                  method='POST',
+                                  workspace_independent=True)),
                 ('user',
                  plugins.RBACRule(path='/plugins/api/nodes/:name/taint',
                                   method='POST',
@@ -614,6 +618,22 @@ def test_load_plugin_rbac_rules_keeps_rule_permissions(monkeypatch, tmp_path):
                  plugins.RBACRule(path='/plugins/api/nodes/:name/label',
                                   method='POST',
                                   permission=123)),
+                # Several permissions, all required.
+                ('user',
+                 plugins.RBACRule(
+                     path='/plugins/api/nodes/:name/evict',
+                     method='POST',
+                     permission=['node.drain', 'node.cordon', 'node.cordon'],
+                     workspace_independent=True)),
+                ('user',
+                 plugins.RBACRule(path='/plugins/api/nodes/:name/reboot',
+                                  method='POST',
+                                  permission=[])),
+                ('user',
+                 plugins.RBACRule(path='/plugins/api/nodes/:name/reset',
+                                  method='POST',
+                                  permission=['node.reset', ''],
+                                  workspace_independent=True)),
                 # Paths a permission may not open: outside /plugins/, regex
                 # characters, or a wildcard over a whole plugin namespace.
                 ('user',
@@ -654,30 +674,54 @@ def test_load_plugin_rbac_rules_keeps_rule_permissions(monkeypatch, tmp_path):
     result = plugins.load_plugin_rbac_rules()
 
     # The Casbin rules are unchanged: every rule still blocks.
-    assert len(result['user']) == 8
+    assert len(result['user']) == 11
     assert all(set(rule) == {'path', 'method'} for rule in result['user'])
     user_rules = plugins.get_plugin_user_rules()
-    assert [r['permission'] for r in user_rules[4:]] == [None] * 4
+    assert [r['permission'] for r in user_rules[7:]] == [None] * 4
+    assert user_rules[4:7] == [
+        {
+            'path': '/plugins/api/nodes/:name/evict',
+            'method': 'POST',
+            'permission': ['node.cordon', 'node.drain'],
+            'workspace_independent': True
+        },
+        {
+            'path': '/plugins/api/nodes/:name/reboot',
+            'method': 'POST',
+            'permission': None,
+            'workspace_independent': False
+        },
+        {
+            'path': '/plugins/api/nodes/:name/reset',
+            'method': 'POST',
+            'permission': None,
+            'workspace_independent': False
+        },
+    ]
     assert user_rules[:4] == [
         {
             'path': '/plugins/api/nodes/:name/cordon',
             'method': 'POST',
-            'permission': 'node.cordon'
+            'permission': ['node.cordon'],
+            'workspace_independent': True
         },
         {
             'path': '/plugins/api/nodes/:name/drain',
             'method': 'POST',
-            'permission': None
+            'permission': None,
+            'workspace_independent': False
         },
         {
             'path': '/plugins/api/nodes/:name/taint',
             'method': 'POST',
-            'permission': None
+            'permission': None,
+            'workspace_independent': False
         },
         {
             'path': '/plugins/api/nodes/:name/label',
             'method': 'POST',
-            'permission': None
+            'permission': None,
+            'workspace_independent': False
         },
     ]
 

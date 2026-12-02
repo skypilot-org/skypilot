@@ -24,12 +24,13 @@ The level is derived from the **endpoint**, in two ordered rules:
    ``rbac.roles.viewer.permissions.allowlist``) needs only ``read``; anything
    else needs ``write``.
 
-Before both: an admin-only route an admin may delegate (every user-role
-blocklist rule matching it names a permission, ``RBACRule.permission``) acts on
-infrastructure, not on a workspace. Called by an admin, or by a user the
-permission authorizer confirms holds that permission, it needs ``none``: like
-an admin's request, it is not checked against the active workspace. Anyone
-else who reaches it keeps the classification below.
+Before both: an admin-only route an admin delegated and marked as acting on
+infrastructure, not on a workspace (every user-role blocklist rule matching it
+names a permission and sets ``RBACRule.workspace_independent``). Called by an
+admin, or by a user the permission authorizer confirms holds every permission
+it names, it needs ``none``: it is not checked against the active workspace.
+Anyone else who reaches it, and any delegated route not so marked, keeps the
+classification below.
 
 Mutating an *existing* resource is deliberately not what this classifies:
 that must be gated on the resource's own workspace (see

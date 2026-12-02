@@ -1,10 +1,12 @@
 """Blocklist rules that name a permission (`RBACRule.permission`).
 
-A user-role blocklist rule may name a permission. A plugin-registered
-authorizer decides whether a user holds it; a route is let through for a user
-only if every blocklist rule matching the request names a permission the user
-holds. Such routes are admin work on infrastructure: a request from an admin
-or a holder skips the active-workspace check.
+A user-role blocklist rule may name a permission, or several that are all
+required. A plugin-registered authorizer decides whether a user holds each; a
+route is let through for a user only if every blocklist rule matching the
+request names permissions and the user holds all of them. A route whose
+rules also set `workspace_independent` is admin work on infrastructure: a
+request from an admin or a holder skips the active-workspace check. A route
+that names a permission without it keeps the check.
 """
 import asyncio
 import os
@@ -77,7 +79,9 @@ def _service(engine,
              undeclared_rows=(),
              complete=True):
     """A service over a real enforcer whose stored policy matches
-    `plugin_rules` (list of (path, method, permission)), like startup does.
+    `plugin_rules` (list of (path, method, permission) or
+    (path, method, permission, workspace_independent)), like startup does.
+    `permission` is one name, a list of names all required, or None.
 
     `undeclared_rows` are (path, method) blocklist rows stored but not
     declared by any plugin this process loaded (a plugin that failed to load
@@ -89,7 +93,7 @@ def _service(engine,
                                    db_class=sqlalchemy_adapter.CasbinRule))
     builtin = rbac.get_role_permissions()['user']['permissions']['blocklist']
     rows = [('user', r['path'], r['method']) for r in builtin]
-    rows += [('user', path, method) for path, method, _ in plugin_rules]
+    rows += [('user', rule[0], rule[1]) for rule in plugin_rules]
     rows += [('user', path, method) for path, method in undeclared_rows]
     for row in dict.fromkeys(rows):
         service.enforcer.add_policy(*row)
@@ -98,10 +102,11 @@ def _service(engine,
         service.enforcer.add_grouping_policy(user_id, role)
     monkeypatch.setattr(
         service, '_get_plugin_user_rules', lambda: [{
-            'path': path,
-            'method': method,
-            'permission': name
-        } for path, method, name in plugin_rules])
+            'path': rule[0],
+            'method': rule[1],
+            'permission': rule[2],
+            'workspace_independent': len(rule) > 3 and rule[3],
+        } for rule in plugin_rules])
     monkeypatch.setattr(service, '_get_plugin_viewer_allowlist', lambda: [])
     monkeypatch.setattr(service, '_plugin_rbac_rules_complete',
                         lambda: complete)
@@ -206,6 +211,48 @@ class TestPathCheck:
         held['u1'] = {'node.cordon', 'node.manage'}
         assert not _blocked(service, 'u1', '/plugins/api/nodes/n1/cordon')
 
+    def test_a_rule_naming_several_needs_all_of_them(self, engine, monkeypatch,
+                                                     grants):
+        held, calls = grants
+        service = _service(engine, monkeypatch,
+                           [(DRAIN, 'POST', ['node.cordon', 'node.drain'])])
+        held['u1'] = {'node.cordon'}
+        assert _blocked(service, 'u1', '/plugins/api/nodes/n1/drain')
+        held['u1'] = {'node.drain'}
+        assert _blocked(service, 'u1', '/plugins/api/nodes/n1/drain')
+        held['u1'] = {'node.cordon', 'node.drain'}
+        calls.clear()
+        assert not _blocked(service, 'u1', '/plugins/api/nodes/n1/drain')
+        assert sorted(calls) == [('u1', 'node.cordon'), ('u1', 'node.drain')]
+
+    def test_the_same_set_declared_twice_opens_it(self, engine, monkeypatch,
+                                                  grants):
+        held, _ = grants
+        held['u1'] = {'node.cordon', 'node.drain'}
+        service = _service(engine, monkeypatch,
+                           [(DRAIN, 'POST', ['node.cordon', 'node.drain']),
+                            (DRAIN, 'POST', ['node.drain', 'node.cordon'])])
+        assert not _blocked(service, 'u1', '/plugins/api/nodes/n1/drain')
+
+    def test_a_different_set_on_the_same_route_keeps_it_blocked(
+            self, engine, monkeypatch, grants):
+        held, _ = grants
+        held['u1'] = {'node.cordon', 'node.drain'}
+        service = _service(engine, monkeypatch,
+                           [(DRAIN, 'POST', ['node.cordon', 'node.drain']),
+                            (DRAIN, 'POST', 'node.drain')])
+        assert _blocked(service, 'u1', '/plugins/api/nodes/n1/drain')
+
+    @pytest.mark.parametrize('malformed',
+                             [[], ['node.drain', ''], ['node.drain', 7], 7])
+    def test_a_malformed_permission_keeps_it_blocked(self, engine, monkeypatch,
+                                                     grants, malformed):
+        held, calls = grants
+        held['u1'] = {'node.drain'}
+        service = _service(engine, monkeypatch, [(DRAIN, 'POST', malformed)])
+        assert _blocked(service, 'u1', '/plugins/api/nodes/n1/drain')
+        assert not calls
+
     def test_a_tag_cannot_open_a_built_in_rule(self, engine, monkeypatch,
                                                grants):
         """keyMatch2 builds an unescaped regex, so `|` matches more routes;
@@ -287,7 +334,7 @@ class TestWorkspaceClassification:
     def test_opened_route_is_workspace_independent(self, engine, monkeypatch,
                                                    grants):
         service = _service(engine, monkeypatch,
-                           [(CORDON, 'POST', 'node.cordon'),
+                           [(CORDON, 'POST', 'node.cordon', True),
                             (DRAIN, 'POST', None)])
         independent = service.is_workspace_independent_endpoint
         assert independent('/plugins/api/nodes/n1/cordon', 'POST')
@@ -297,17 +344,48 @@ class TestWorkspaceClassification:
         assert not service.is_read_only_endpoint('/plugins/api/nodes/n1/cordon',
                                                  'POST')
 
+    def test_a_route_that_acts_in_a_workspace_keeps_the_check(
+            self, engine, monkeypatch, grants):
+        """Naming a permission alone does not make a route
+        workspace-independent: holders and admins keep the workspace check."""
+        held, _ = grants
+        held['u1'] = {'node.cordon'}
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon')])
+        path = '/plugins/api/nodes/n1/cordon'
+        assert not _blocked(service, 'u1', path)
+        assert not service.is_workspace_independent_endpoint(path, 'POST')
+        assert not service.may_skip_workspace_check('u1', path, 'POST')
+        assert not service.may_skip_workspace_check('adm', path, 'POST')
+
+    def test_every_matching_rule_must_mark_the_route(self, engine, monkeypatch,
+                                                     grants):
+        service = _service(
+            engine, monkeypatch,
+            [(CORDON, 'POST', 'node.cordon', True),
+             ('/plugins/api/nodes/*/cordon', 'POST', 'node.cordon', False)])
+        assert not service.is_workspace_independent_endpoint(
+            '/plugins/api/nodes/n1/cordon', 'POST')
+
+    def test_one_route_declared_twice_must_be_marked_twice(
+            self, engine, monkeypatch, grants):
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon', True),
+                            (CORDON, 'POST', 'node.cordon', False)])
+        assert not service.is_workspace_independent_endpoint(
+            '/plugins/api/nodes/n1/cordon', 'POST')
+
     def test_without_an_authorizer_nothing_changes(self, engine, monkeypatch):
         monkeypatch.setattr(permission, '_permission_authorizer', None)
         service = _service(engine, monkeypatch,
-                           [(CORDON, 'POST', 'node.cordon')])
+                           [(CORDON, 'POST', 'node.cordon', True)])
         assert not service.is_workspace_independent_endpoint(
             '/plugins/api/nodes/n1/cordon', 'POST')
 
     def test_partly_tagged_route_is_workspace_work(self, engine, monkeypatch,
                                                    grants):
         service = _service(engine, monkeypatch,
-                           [(CORDON, 'POST', 'node.cordon'),
+                           [(CORDON, 'POST', 'node.cordon', True),
                             ('/plugins/api/nodes/*', 'POST', None)])
         assert not service.is_workspace_independent_endpoint(
             '/plugins/api/nodes/n1/cordon', 'POST')
@@ -315,7 +393,7 @@ class TestWorkspaceClassification:
     def test_always_write_endpoints_never_qualify(self, engine, monkeypatch,
                                                   grants):
         service = _service(engine, monkeypatch,
-                           [('/plugins/x|/launch', 'POST', 'x.any')])
+                           [('/plugins/x|/launch', 'POST', 'x.any', True)])
         assert not service.is_workspace_independent_endpoint('/launch', 'POST')
 
 
@@ -326,7 +404,7 @@ class TestMaySkipWorkspaceCheck:
         held, _ = grants
         held['u1'] = {'node.cordon'}
         service = _service(engine, monkeypatch,
-                           [(CORDON, 'POST', 'node.cordon')])
+                           [(CORDON, 'POST', 'node.cordon', True)])
         skip = service.may_skip_workspace_check
         assert skip('u1', '/plugins/api/nodes/n1/cordon', 'POST')
         assert skip('adm', '/plugins/api/nodes/n1/cordon', 'POST')
@@ -334,17 +412,29 @@ class TestMaySkipWorkspaceCheck:
     def test_others_keep_the_check(self, engine, monkeypatch, grants):
         del grants
         service = _service(engine, monkeypatch,
-                           [(CORDON, 'POST', 'node.cordon')])
+                           [(CORDON, 'POST', 'node.cordon', True)])
         skip = service.may_skip_workspace_check
         assert not skip('u2', '/plugins/api/nodes/n1/cordon', 'POST')
         assert not skip('v1', '/plugins/api/nodes/n1/cordon', 'POST')
+
+    def test_a_holder_of_only_some_keeps_the_check(self, engine, monkeypatch,
+                                                   grants):
+        held, _ = grants
+        service = _service(
+            engine, monkeypatch,
+            [(DRAIN, 'POST', ['node.cordon', 'node.drain'], True)])
+        skip = service.may_skip_workspace_check
+        held['u1'] = {'node.cordon'}
+        assert not skip('u1', '/plugins/api/nodes/n1/drain', 'POST')
+        held['u1'] = {'node.cordon', 'node.drain'}
+        assert skip('u1', '/plugins/api/nodes/n1/drain', 'POST')
 
     def test_a_viewer_allowlisted_route_never_skips(self, engine, monkeypatch,
                                                     grants):
         held, _ = grants
         held['u1'] = {'node.cordon'}
         service = _service(engine, monkeypatch,
-                           [(CORDON, 'POST', 'node.cordon')])
+                           [(CORDON, 'POST', 'node.cordon', True)])
         service._viewer_allowlist = [(CORDON, 'POST')]  # pylint: disable=protected-access
         service._workspace_independent_cache = {}  # pylint: disable=protected-access
         assert not service.is_workspace_independent_endpoint(
@@ -359,7 +449,7 @@ class TestMaySkipWorkspaceCheck:
 
         monkeypatch.setattr(permission, '_permission_authorizer', broken)
         service = _service(engine, monkeypatch,
-                           [(CORDON, 'POST', 'node.cordon')])
+                           [(CORDON, 'POST', 'node.cordon', True)])
         assert not service.may_skip_workspace_check(
             'u1', '/plugins/api/nodes/n1/cordon', 'POST')
 
@@ -371,6 +461,16 @@ class TestBlockRules:
         rules = service._user_block_rules  # pylint: disable=protected-access
         assert ('/workspaces/create', 'POST', None) in rules
         assert all(name is None for _, _, name in rules)
+
+    def test_a_rule_keeps_the_set_of_permissions_it_names(
+            self, engine, monkeypatch):
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon'),
+                            (DRAIN, 'POST', ['node.drain', 'node.cordon'])])
+        rules = service._rule_permissions  # pylint: disable=protected-access
+        assert rules[(CORDON, 'POST')] == frozenset({'node.cordon'})
+        assert rules[(DRAIN,
+                      'POST')] == frozenset({'node.cordon', 'node.drain'})
 
     def test_plugin_rules_load_lazily_in_workers(self, monkeypatch):
         """Uvicorn workers start with an empty plugin cache."""
@@ -461,7 +561,8 @@ def test_a_fresh_worker_opens_the_route_for_a_holder(engine, monkeypatch,
             return [('user',
                      plugins.RBACRule(path=CORDON,
                                       method='POST',
-                                      permission='node.cordon'))]
+                                      permission='node.cordon',
+                                      workspace_independent=True))]
 
         def install(self, extension_context):
             pass
@@ -521,7 +622,8 @@ def test_a_delegated_request_from_dispatch_to_execution(engine, monkeypatch,
     keeps the check."""
     held, _ = grants
     held['u1'] = {'node.cordon'}
-    service = _service(engine, monkeypatch, [(CORDON, 'POST', 'node.cordon')])
+    service = _service(engine, monkeypatch,
+                       [(CORDON, 'POST', 'node.cordon', True)])
     monkeypatch.setattr(executor.permission, 'permission_service', service)
     monkeypatch.setattr('sky.server.common.reload_for_new_request', mock.Mock())
     monkeypatch.setattr('sky.global_user_state.add_or_update_user',
