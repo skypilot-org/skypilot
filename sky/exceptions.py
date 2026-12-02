@@ -302,7 +302,11 @@ class ProvisionPolicyError(Exception):
 
     Other requested offers may still succeed.
     """
-    pass
+
+    def __reduce__(self):
+        # Older clients can still read the message when this error is pickled
+        # inside a launch's failover history.
+        return deserialize_exception, (serialize_exception(self),)
 
 
 class SkyPilotExcludeArgsBaseException(Exception):
