@@ -72,7 +72,7 @@ If the `sky` client cannot be installed or run here (no Python or pip, a locked-
 Ask the user:
 > Do you have an existing SkyPilot API server to connect to, or should I start one locally?
 
-- **Connect to existing server:** `sky api login -e <API_SERVER_URL> --no-browser` — get the URL from the user. Always pass `-e` (without it the command waits for interactive input) and `--no-browser` (the user may be on another device). If the server needs SSO login, the command prints an authorize URL and waits up to 5 minutes for the user to open it and click **Authorize**: run it in the background, show the URL to the user right away, then wait for the command to exit. If it times out, run it again. If it instead prints a `/token` URL and asks to paste a token (older servers), ask the user to open that URL and send you the token, then run `echo <TOKEN> | sky api login -e <API_SERVER_URL> --no-browser`.
+- **Connect to existing server:** `sky api login -e <API_SERVER_URL> --no-browser` — get the URL from the user. Always pass `-e` (without it the command waits for interactive input) and `--no-browser` (the user may be on another device). If the server needs SSO login, the command prints an authorize URL and waits up to 5 minutes for the user to open it and click **Authorize**: run it in the background, show the URL to the user right away, then wait for the command to exit. If it times out, run it again. If it instead prints a `/token` URL and asks to paste a token (older servers), ask the user to open that URL and run `sky api login -e <API_SERVER_URL>` themselves, pasting the token there rather than into the conversation.
 - **Start locally:** `sky api start`
 
 After either path, re-run `sky api info` to confirm the server is reachable.
@@ -85,7 +85,7 @@ This shows which clouds are enabled or disabled. If the user's target cloud is n
 
 ## Calling the REST API
 
-When neither the `sky` CLI nor the Python SDK can be used, call the API server's REST API. Get the endpoint (and, on a server with authentication, a service account token) from the user, then read `GET <endpoint>/api-reference/guide.md` from that server before the first call: it lists the headers to send, how background requests return results through `/api/get`, and the retry rules. `/api-reference/openapi.json` has every operation and schema. See [REST API](references/rest-api.md) for the request pattern and pitfalls.
+When neither the `sky` CLI nor the Python SDK can be used, call the API server's REST API. Get the endpoint from the user (on a server with authentication, also a service account token, which the user provides as the `TOKEN` environment variable rather than pasting it into the conversation), then read `GET <endpoint>/api-reference/guide.md` from that server before the first call: it lists the headers to send, how background requests return results through `/api/get`, and the retry rules. `/api-reference/openapi.json` has every operation and schema. See [REST API](references/rest-api.md) for the request pattern and pitfalls.
 
 ## Essential Commands
 
