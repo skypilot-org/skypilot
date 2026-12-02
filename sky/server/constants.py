@@ -11,7 +11,7 @@ from sky.skylet import runtime_utils
 # based on version info is needed.
 # For more details and code guidelines, refer to:
 # https://docs.skypilot.co/en/latest/developers/CONTRIBUTING.html#backward-compatibility-guidelines
-API_VERSION = 75  # remove the jobs restart endpoint (JobsRestartBody)
+API_VERSION = 76  # enabled_clouds/batch: omitted `workspaces` = all visible
 
 # The minimum peer API version that the code should still work with.
 # Notes (dev):

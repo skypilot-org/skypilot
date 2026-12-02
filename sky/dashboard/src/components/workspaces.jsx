@@ -556,10 +556,9 @@ export function Workspaces() {
 
   // Fetch the enabled clouds of every workspace in one batch request. Same
   // args as the cache preloader, so a preloaded result is reused.
-  const fetchCloudsData = useCallback(async (workspaceNames) => {
+  const fetchCloudsData = useCallback(async () => {
     try {
       const enabledCloudsMap = await dashboardCache.get(getEnabledCloudsBatch, [
-        workspaceNames,
         false,
       ]);
       setWorkspaceDetails((prev) =>
@@ -619,7 +618,7 @@ export function Workspaces() {
 
         // Launch the clouds, clusters and jobs fetches in parallel
         // Each function updates its data immediately when done and sets its loading state to false
-        const cloudsPromise = fetchCloudsData(configuredWorkspaceNames);
+        const cloudsPromise = fetchCloudsData();
         const clustersPromise = fetchClustersData(configuredWorkspaceNames);
         const jobsPromise = fetchJobsData(configuredWorkspaceNames);
 

@@ -98,7 +98,7 @@ test('rows render while the enabled-clouds batch is still pending', async () => 
   const row = screen.getByRole('button', { name: rowNames()[0] }).closest('tr');
   expect(within(row).getAllByRole('progressbar').length).toBeGreaterThan(0);
   // Same args as the cache preloader, so its cached result is reused.
-  expect(mockGetEnabledCloudsBatch).toHaveBeenCalledWith(names(25), false);
+  expect(mockGetEnabledCloudsBatch).toHaveBeenCalledWith(false);
 });
 
 test('rows render without waiting for the page preload', async () => {

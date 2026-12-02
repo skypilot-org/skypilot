@@ -120,6 +120,7 @@ def test_same_result_as_one_by_one(server, monkeypatch, user_id, readable,
     batch = core.enabled_clouds_batch(_ALL + ['not-a-workspace'], expand=expand)
     assert set(batch) == readable
     assert batch == _one_by_one(_ALL, expand)
+    assert core.enabled_clouds_batch(None, expand=expand) == batch
 
 
 def test_expand_threads_see_the_request_config(server, monkeypatch):

@@ -1882,12 +1882,13 @@ def enabled_clouds_for_request(workspace: Optional[str] = None,
 
 
 @usage_lib.entrypoint
-def enabled_clouds_batch(workspaces: List[str],
+def enabled_clouds_batch(workspaces: Optional[List[str]] = None,
                          expand: bool = False) -> Dict[str, List[str]]:
     """Returns enabled clouds for multiple workspaces in a single call.
 
     Args:
-        workspaces: List of workspace names to query.
+        workspaces: List of workspace names to query. None queries every
+            workspace visible to the caller.
         expand: Whether to expand Kubernetes and SSH to list of resource pools.
 
     Returns:
@@ -1897,7 +1898,10 @@ def enabled_clouds_batch(workspaces: List[str],
     accessible = set(
         workspaces_core.workspaces_for_user(
             common_utils.get_current_user().id).keys())
-    allowed = [ws for ws in workspaces if ws in accessible]
+    if workspaces is None:
+        allowed = list(accessible)
+    else:
+        allowed = [ws for ws in workspaces if ws in accessible]
     # `accessible` covers the READ check `enabled_clouds` runs per workspace
     # (it may be narrower: it does not follow casbin role links). Repeating
     # that check, and its per-call config copies, made the batch O(N^2).
