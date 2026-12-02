@@ -332,6 +332,9 @@ spec:
           # (dropping the oldest output when full) while its own thread
           # creates the per-pod dir and appends to the mirror file. Neither
           # this script nor the server's output path then touches the volume.
+          # Output the copier has not appended when the server exits is in the
+          # container's log only: tini exits with the server, and the copier
+          # is killed with the rest of the container.
           # Resolve mirror sink first so both the serveServerLog=true and the
           # =false branch can use it. The sink is what tee writes: the mirror
           # file, or the FIFO in front of the copier.
