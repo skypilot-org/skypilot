@@ -6793,7 +6793,16 @@ class TestCreatePodWebhookUnavailable:
 
     @staticmethod
     def _create():
-        pod_spec = {'metadata': {'name': 'c-head'}, 'spec': {}}
+        pod_spec = {
+            'metadata': {
+                'name': 'c-head'
+            },
+            'spec': {
+                'containers': [{
+                    'name': 'main'
+                }]
+            }
+        }
         return instance._create_namespaced_pod_with_retries(
             'default', pod_spec, 'ctx-a')
 
@@ -6907,7 +6916,11 @@ class TestCreatePodWebhookUnavailable:
                     f'{k8s_constants.RAY_NODE_CONTAINER_NAME}': 'unconfined'
                 },
             },
-            'spec': {},
+            'spec': {
+                'containers': [{
+                    'name': 'main'
+                }]
+            },
         }
 
         assert instance._create_namespaced_pod_with_retries(
@@ -7017,7 +7030,11 @@ class TestCreatePodInvalidSpec:
                 'name': 'c-head',
                 'annotations': {}
             },
-            'spec': {}
+            'spec': {
+                'containers': [{
+                    'name': 'main'
+                }]
+            }
         }
         return instance._create_namespaced_pod_with_retries(
             'default', pod_spec, 'ctx-a')
@@ -7086,7 +7103,11 @@ class TestCreatePodInvalidSpec:
                     f'{instance.k8s_constants.RAY_NODE_CONTAINER_NAME}': 'unconfined'
                 }
             },
-            'spec': {}
+            'spec': {
+                'containers': [{
+                    'name': 'main'
+                }]
+            }
         }
 
         assert instance._create_namespaced_pod_with_retries(
@@ -7109,7 +7130,11 @@ class TestCreatePodInvalidSpec:
                     f'{instance.k8s_constants.RAY_NODE_CONTAINER_NAME}': 'unconfined'
                 }
             },
-            'spec': {}
+            'spec': {
+                'containers': [{
+                    'name': 'main'
+                }]
+            }
         }
 
         with pytest.raises(sky_exceptions.ProvisionUnsupportedError):

@@ -696,7 +696,18 @@ def test_read_api_lists_every_namespace_and_cluster_scope(api, read, path):
 
 
 def test_read_api_reads_one_object(api):
-    client = api({'metadata': {'name': 'd', 'resourceVersion': '3'}})
+    # v37 client models require a Deployment's spec, which the API server
+    # always returns.
+    client = api({
+        'metadata': {
+            'name': 'd',
+            'resourceVersion': '3'
+        },
+        'spec': {
+            'selector': {},
+            'template': {}
+        }
+    })
 
     deployment = reads.apps_api(
         'ctx', consistency=reads.FRESH).read_namespaced_deployment_status(

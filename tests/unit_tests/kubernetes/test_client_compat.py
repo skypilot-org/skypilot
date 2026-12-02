@@ -13,6 +13,7 @@ import pytest
 
 from sky.adaptors import kubernetes
 from sky.provision.kubernetes import network_utils
+from sky.provision.kubernetes import reads
 from sky.provision.kubernetes import utils
 
 
@@ -114,8 +115,7 @@ def test_pod_validator_type_formats(monkeypatch: pytest.MonkeyPatch,
 ])
 def test_dict_to_k8s_object(model_name: str, manifest: Dict[str, Any]) -> None:
     original = copy.deepcopy(manifest)
-    with client.ApiClient() as api_client, mock.patch.object(
-            kubernetes, 'api_client', return_value=api_client):
+    with client.ApiClient() as api_client:
         obj = utils.dict_to_k8s_object(manifest, model_name)
         assert isinstance(obj, getattr(client, model_name))
         assert api_client.sanitize_for_serialization(obj) == manifest
@@ -153,7 +153,7 @@ def test_ingress_external_ip_names(attribute: str, ips: Optional[list],
     if attribute == 'external_ips':
         # An existing modern attribute wins even if its value is None or [].
         service.spec.external_i_ps = ['192.0.2.99']
-    with mock.patch.object(kubernetes, 'core_api') as core_api:
+    with mock.patch.object(reads, 'core_api') as core_api:
         core_api.return_value.list_namespaced_service.return_value.items = [
             service
         ]
@@ -171,7 +171,7 @@ def test_ingress_external_ip_missing_attributes() -> None:
             SimpleNamespace(name='https', node_port=30443),
         ]),
         status=SimpleNamespace(load_balancer=SimpleNamespace(ingress=None)))
-    with mock.patch.object(kubernetes, 'core_api') as core_api:
+    with mock.patch.object(reads, 'core_api') as core_api:
         core_api.return_value.list_namespaced_service.return_value.items = [
             service
         ]
@@ -180,30 +180,28 @@ def test_ingress_external_ip_missing_attributes() -> None:
 
 
 def test_ingress_external_ip_installed_client() -> None:
-    with client.ApiClient() as api_client, mock.patch.object(
-            kubernetes, 'api_client', return_value=api_client):
-        service = utils.dict_to_k8s_object(
-            {
-                'metadata': {
-                    'name': 'ingress-nginx-controller'
-                },
-                'spec': {
-                    'externalIPs': ['192.0.2.1'],
-                    'ports': [{
-                        'name': 'http',
-                        'port': 80,
-                        'nodePort': 30080
-                    }, {
-                        'name': 'https',
-                        'port': 443,
-                        'nodePort': 30443
-                    }]
-                },
-                'status': {
-                    'loadBalancer': {}
-                },
-            }, 'V1Service')
-    with mock.patch.object(kubernetes, 'core_api') as core_api:
+    service = utils.dict_to_k8s_object(
+        {
+            'metadata': {
+                'name': 'ingress-nginx-controller'
+            },
+            'spec': {
+                'externalIPs': ['192.0.2.1'],
+                'ports': [{
+                    'name': 'http',
+                    'port': 80,
+                    'nodePort': 30080
+                }, {
+                    'name': 'https',
+                    'port': 443,
+                    'nodePort': 30443
+                }]
+            },
+            'status': {
+                'loadBalancer': {}
+            },
+        }, 'V1Service')
+    with mock.patch.object(reads, 'core_api') as core_api:
         core_api.return_value.list_namespaced_service.return_value.items = [
             service
         ]
