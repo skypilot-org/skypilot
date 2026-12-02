@@ -24,7 +24,12 @@ import {
   EmptyTableState,
 } from '@/components/ui/table';
 import { EmptyState } from '@/components/elements/EmptyState';
-import { isForceEmpty } from '@/lib/utils';
+import {
+  getPersistedPageSize,
+  isForceEmpty,
+  persistPageSize,
+} from '@/lib/utils';
+import { PaginationControls } from '@/components/elements/PaginationControls';
 import { Button } from '@/components/ui/button';
 import { CircularProgress } from '@mui/material';
 import yaml from 'js-yaml';
@@ -64,6 +69,7 @@ import {
   anyAccessCheckAllows,
   usePluginAccessChecks,
 } from '@/plugins/PluginProvider';
+import { PluginSlot } from '@/plugins/PluginSlot';
 import {
   CLOUD_CANONICALIZATIONS,
   CLUSTER_NOT_UP_ERROR,
@@ -288,6 +294,8 @@ const StatsSummary = ({
 );
 
 const REFRESH_INTERVAL = REFRESH_INTERVALS.REFRESH_INTERVAL;
+const WORKSPACES_PAGE_SIZE_OPTIONS = [10, 30, 50, 100, 200];
+const WORKSPACES_PAGE_SIZE_STORAGE_KEY = 'skypilot-workspaces-page-size';
 
 export function Workspaces() {
   const [workspaceDetails, setWorkspaceDetails] = useState([]);
@@ -298,6 +306,15 @@ export function Workspaces() {
   });
   const [clustersLoading, setClustersLoading] = useState(true);
   const [jobsLoading, setJobsLoading] = useState(true);
+  const [cloudsLoading, setCloudsLoading] = useState(true);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(() =>
+    getPersistedPageSize(
+      WORKSPACES_PAGE_SIZE_STORAGE_KEY,
+      WORKSPACES_PAGE_SIZE_OPTIONS,
+      10
+    )
+  );
   const [rawWorkspacesData, setRawWorkspacesData] = useState(null);
   const [lastFetchedTime, setLastFetchedTime] = useState(null);
 
@@ -307,7 +324,7 @@ export function Workspaces() {
   // Sorting state
   const [sortConfig, setSortConfig] = useState({
     key: 'displayName',
-    direction: 'asc',
+    direction: 'ascending',
   });
 
   // Search state
@@ -537,11 +554,34 @@ export function Workspaces() {
     }
   }, []);
 
+  // Fetch the enabled clouds of every workspace in one batch request. Same
+  // args as the cache preloader, so a preloaded result is reused.
+  const fetchCloudsData = useCallback(async () => {
+    try {
+      const enabledCloudsMap = await dashboardCache.get(getEnabledCloudsBatch, [
+        false,
+      ]);
+      setWorkspaceDetails((prev) =>
+        prev.map((ws) => ({
+          ...ws,
+          clouds: Array.isArray(enabledCloudsMap?.[ws.name])
+            ? enabledCloudsMap[ws.name]
+            : [],
+        }))
+      );
+    } catch (error) {
+      console.error('Error fetching enabled clouds batch:', error);
+    } finally {
+      setCloudsLoading(false);
+    }
+  }, []);
+
   const fetchData = useCallback(
     async (options = { showLoadingIndicators: true }) => {
       const { showLoadingIndicators = true } = options;
 
       if (showLoadingIndicators) {
+        setCloudsLoading(true);
         setClustersLoading(true);
         setJobsLoading(true);
       }
@@ -552,49 +592,38 @@ export function Workspaces() {
         setRawWorkspacesData(fetchedWorkspacesConfig);
         const configuredWorkspaceNames = Object.keys(fetchedWorkspacesConfig);
 
-        // Fetch enabledClouds for all workspaces in a single batch request
-        let enabledCloudsMap = {};
-        try {
-          enabledCloudsMap = await dashboardCache.get(getEnabledCloudsBatch, [
-            false,
-          ]);
-        } catch (error) {
-          console.error('Error fetching enabled clouds batch:', error);
-        }
-
-        // Initialize workspace details with zeros - UI will show spinners for counts
-        const initialWorkspaceDetails = configuredWorkspaceNames
-          .map((wsName) => ({
-            // `name` is the workspace id (links, stats, API calls);
-            // `displayName` is what users see.
-            name: wsName,
-            displayName: getWorkspaceName(fetchedWorkspacesConfig, wsName),
-            totalClusterCount: 0,
-            runningClusterCount: 0,
-            managedJobsCount: 0,
-            clouds: Array.isArray(enabledCloudsMap[wsName])
-              ? enabledCloudsMap[wsName]
-              : [],
-          }))
-          .sort((a, b) => a.displayName.localeCompare(b.displayName));
-
-        setWorkspaceDetails(initialWorkspaceDetails);
+        // Rows render now; the Infra column and the counts fill in as their
+        // fetches finish. A refresh keeps each row's last known clouds.
+        setWorkspaceDetails((prev) => {
+          // A Map: a plain object would hand `constructor` its prototype's.
+          const prevClouds = new Map(prev.map((ws) => [ws.name, ws.clouds]));
+          return configuredWorkspaceNames
+            .map((wsName) => ({
+              // `name` is the workspace id (links, stats, API calls);
+              // `displayName` is what users see.
+              name: wsName,
+              displayName: getWorkspaceName(fetchedWorkspacesConfig, wsName),
+              totalClusterCount: 0,
+              runningClusterCount: 0,
+              managedJobsCount: 0,
+              clouds: prevClouds.get(wsName) || [],
+            }))
+            .sort((a, b) => a.displayName.localeCompare(b.displayName));
+        });
 
         // Mark initial loading as complete so the table renders
         if (isInitialLoad && showLoadingIndicators) {
           setIsInitialLoad(false);
         }
 
-        // Launch clusters and jobs fetches in parallel
+        // Launch the clouds, clusters and jobs fetches in parallel
         // Each function updates its data immediately when done and sets its loading state to false
-        const clustersPromise = fetchClustersData(
-          configuredWorkspaceNames,
-          enabledCloudsMap
-        );
+        const cloudsPromise = fetchCloudsData();
+        const clustersPromise = fetchClustersData(configuredWorkspaceNames);
         const jobsPromise = fetchJobsData(configuredWorkspaceNames);
 
-        // Wait for both to complete (errors are handled inside each function)
-        await Promise.all([clustersPromise, jobsPromise]);
+        // Wait for all to complete (errors are handled inside each function)
+        await Promise.all([cloudsPromise, clustersPromise, jobsPromise]);
       } catch (error) {
         console.error('Error fetching workspace data:', error);
         // Don't clear data on error during refresh - keep showing stale data
@@ -607,6 +636,7 @@ export function Workspaces() {
           });
         }
         if (showLoadingIndicators) {
+          setCloudsLoading(false);
           setClustersLoading(false);
           setJobsLoading(false);
         }
@@ -615,13 +645,14 @@ export function Workspaces() {
         }
       }
     },
-    [isInitialLoad, fetchClustersData, fetchJobsData]
+    [isInitialLoad, fetchCloudsData, fetchClustersData, fetchJobsData]
   );
 
   useEffect(() => {
     const initializeData = async () => {
-      // Trigger cache preloading for workspaces page and background preload other pages
-      await cachePreloader.preloadForPage('workspaces');
+      // Not awaited: the rows need only /workspaces, and dashboardCache shares
+      // the preloader's in-flight requests with fetchData.
+      cachePreloader.preloadForPage('workspaces');
 
       await fetchData({ showLoadingIndicators: true });
       setLastFetchedTime(new Date());
@@ -642,6 +673,7 @@ export function Workspaces() {
   const handleRefresh = useCallback(async () => {
     trackWorkspaceAction('refresh');
     // Set loading states immediately for responsive UI
+    setCloudsLoading(true);
     setClustersLoading(true);
     setJobsLoading(true);
 
@@ -660,6 +692,7 @@ export function Workspaces() {
     } catch (error) {
       console.error('Error during sky check refresh:', error);
     } finally {
+      setCloudsLoading(false);
       setClustersLoading(false);
       setJobsLoading(false);
     }
@@ -679,16 +712,16 @@ export function Workspaces() {
 
   // Sorting functionality
   const handleSort = (key) => {
-    let direction = 'asc';
-    if (sortConfig.key === key && sortConfig.direction === 'asc') {
-      direction = 'desc';
+    let direction = 'ascending';
+    if (sortConfig.key === key && sortConfig.direction === 'ascending') {
+      direction = 'descending';
     }
     setSortConfig({ key, direction });
   };
 
   const getSortDirection = (key) => {
     if (sortConfig.key === key) {
-      return sortConfig.direction === 'asc' ? ' ↑' : ' ↓';
+      return sortConfig.direction === 'ascending' ? ' ↑' : ' ↓';
     }
     return '';
   };
@@ -735,6 +768,32 @@ export function Workspaces() {
     // Then apply sorting
     return sortData(filtered, sortConfig.key, sortConfig.direction);
   }, [workspaceDetails, sortConfig, searchQuery, rawWorkspacesData]);
+
+  // Client-side paging: every workspace name is already loaded, and search
+  // and sort above run on the full list.
+  const totalPages = Math.max(1, Math.ceil(sortedWorkspaces.length / pageSize));
+  const startIndex = (page - 1) * pageSize;
+  const pagedWorkspaces = sortedWorkspaces.slice(
+    startIndex,
+    startIndex + pageSize
+  );
+
+  useEffect(() => {
+    setPage(1);
+  }, [searchQuery, sortConfig]);
+
+  // The list can shrink under the current page, e.g. after a delete. An
+  // updater, so it sees the reset to page 1 queued by the effect above.
+  useEffect(() => {
+    setPage((p) => Math.min(p, totalPages));
+  }, [page, totalPages]);
+
+  const handlePageSizeChange = (event) => {
+    const newSize = parseInt(event.target.value, 10);
+    setPageSize(newSize);
+    setPage(1);
+    persistPageSize(WORKSPACES_PAGE_SIZE_STORAGE_KEY, newSize);
+  };
 
   const handleDeleteWorkspace = (workspaceName) => {
     trackWorkspaceAction('delete');
@@ -836,6 +895,39 @@ export function Workspaces() {
     );
   }
 
+  const workspaceSearchInput = (
+    <div className="relative flex-1 sm:flex-none">
+      <input
+        type="text"
+        placeholder="Filter workspaces"
+        value={searchQuery}
+        onChange={(e) => setSearchQuery(e.target.value)}
+        className="h-8 w-full sm:w-96 px-3 pr-8 text-sm border border-line-strong rounded-md focus:ring-0 focus:outline-none"
+      />
+      {searchQuery && (
+        <button
+          onClick={() => setSearchQuery('')}
+          className="absolute right-2 top-1/2 transform -translate-y-1/2 text-content-faint hover:text-content-secondary"
+          title="Clear search"
+        >
+          <svg
+            className="h-4 w-4"
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+          >
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeWidth={2}
+              d="M6 18L18 6M6 6l12 12"
+            />
+          </svg>
+        </button>
+      )}
+    </div>
+  );
+
   return (
     <div>
       {/* Error/Success messages positioned at top right, below navigation bar */}
@@ -899,7 +991,7 @@ export function Workspaces() {
           <span className="text-content leading-none">Workspaces</span>
         </div>
         <div className="flex items-center">
-          {(clustersLoading || jobsLoading) && (
+          {(cloudsLoading || clustersLoading || jobsLoading) && (
             <div className="flex items-center mr-2">
               <CircularProgress size={15} className="mt-0" />
               <span className="ml-2 text-content-tertiary text-xs">
@@ -907,15 +999,18 @@ export function Workspaces() {
               </span>
             </div>
           )}
-          {!clustersLoading && !jobsLoading && lastFetchedTime && (
-            <LastUpdatedTimestamp
-              timestamp={lastFetchedTime}
-              className="mr-2"
-            />
-          )}
+          {!cloudsLoading &&
+            !clustersLoading &&
+            !jobsLoading &&
+            lastFetchedTime && (
+              <LastUpdatedTimestamp
+                timestamp={lastFetchedTime}
+                className="mr-2"
+              />
+            )}
           <button
             onClick={handleRefresh}
-            disabled={clustersLoading || jobsLoading}
+            disabled={cloudsLoading || clustersLoading || jobsLoading}
             className="text-brand hover:text-brand-bright flex items-center"
           >
             <RotateCwIcon className="h-4 w-4 mr-1.5" />
@@ -926,36 +1021,18 @@ export function Workspaces() {
 
       {/* Search and Create Workspace Row */}
       <div className="flex items-center justify-between mb-4">
-        <div className="relative flex-1 sm:flex-none">
-          <input
-            type="text"
-            placeholder="Filter workspaces"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="h-8 w-full sm:w-96 px-3 pr-8 text-sm border border-line-strong rounded-md focus:ring-0 focus:outline-none"
-          />
-          {searchQuery && (
-            <button
-              onClick={() => setSearchQuery('')}
-              className="absolute right-2 top-1/2 transform -translate-y-1/2 text-content-faint hover:text-content-secondary"
-              title="Clear search"
-            >
-              <svg
-                className="h-4 w-4"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M6 18L18 6M6 6l12 12"
-                />
-              </svg>
-            </button>
-          )}
-        </div>
+        <PluginSlot
+          name="workspaces.filters.input"
+          context={{
+            searchQuery,
+            setSearchQuery,
+            workspaceNames: workspaceDetails.map((w) => w.displayName),
+            placeholder: 'Filter workspaces',
+            defaultContent: workspaceSearchInput,
+          }}
+          wrapperClassName="w-full sm:w-auto max-w-xl"
+          fallback={workspaceSearchInput}
+        />
 
         {/* Create Workspace Button */}
         <button
@@ -1031,7 +1108,7 @@ export function Workspaces() {
                     </TableCell>
                   </TableRow>
                 ) : sortedWorkspaces.length > 0 ? (
-                  sortedWorkspaces.map((workspace) => {
+                  pagedWorkspaces.map((workspace) => {
                     // Get the workspace configuration to check if it's private
                     const workspaceConfig =
                       rawWorkspacesData?.[workspace.name] || {};
@@ -1107,7 +1184,9 @@ export function Workspaces() {
                           </button>
                         </TableCell>
                         <TableCell>
-                          {workspace.clouds.length > 0 ? (
+                          {cloudsLoading && workspace.clouds.length === 0 ? (
+                            <CircularProgress size={12} />
+                          ) : workspace.clouds.length > 0 ? (
                             [...workspace.clouds].sort().map((cloud, index) => {
                               const canonicalCloudName =
                                 CLOUD_CANONICALIZATIONS[cloud.toLowerCase()] ||
@@ -1173,6 +1252,23 @@ export function Workspaces() {
               </TableBody>
             </Table>
           </div>
+          {sortedWorkspaces.length > 0 && (
+            <PaginationControls
+              currentPage={page}
+              totalPages={totalPages}
+              totalCount={sortedWorkspaces.length}
+              startIndex={startIndex}
+              endIndex={startIndex + pageSize}
+              onPageChange={setPage}
+              onPreviousPage={() => setPage((p) => Math.max(1, p - 1))}
+              onNextPage={() => setPage((p) => Math.min(totalPages, p + 1))}
+              isPrevDisabled={page === 1}
+              isNextDisabled={page === totalPages}
+              pageSize={pageSize}
+              onPageSizeChange={handlePageSizeChange}
+              pageSizeOptions={WORKSPACES_PAGE_SIZE_OPTIONS}
+            />
+          )}
         </Card>
       )}
 

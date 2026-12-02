@@ -121,8 +121,7 @@ class TestEnabledCloudsWorkspacePermission:
         """Reporting a workspace's enabled clouds is a read.
 
         Checking at write level would deny a workspace the caller can
-        legitimately see (read-only visibility for non-members) and, via
-        `enabled_clouds_batch`, fail the whole fan-out.
+        legitimately see (read-only visibility for non-members).
         """
         mock_user = models.User(id='user-1', name='User1')
         with mock.patch('sky.core.common_utils.get_current_user',
@@ -145,8 +144,10 @@ class TestEnabledCloudsWorkspacePermission:
         mock_check.assert_not_called()
 
 
-@mock.patch('sky.core.enabled_clouds',
-            side_effect=lambda workspace, expand: [f'{workspace}-cloud'])
+@mock.patch('sky.core._enabled_infras',
+            side_effect=lambda ws, cached_clouds, expand: [f'{ws}-cloud'])
+@mock.patch('sky.core.global_user_state.get_cached_enabled_clouds_batch',
+            side_effect=lambda capability, names: {n: [] for n in names})
 @mock.patch('sky.core.workspaces_core.workspaces_for_user',
             return_value={
                 'ws-a': {},
