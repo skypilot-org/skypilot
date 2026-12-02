@@ -891,6 +891,41 @@ async def test_request_worker_retry_execution_retryable_error(
     )
 
 
+def test_dispatcher_leaves_requests_queued_until_a_slot_frees(monkeypatch):
+    worker = executor.RequestWorker(
+        schedule_type=requests_lib.ScheduleType.SHORT,
+        config=server_config.WorkerConfig(garanteed_parallelism=1,
+                                          burstable_parallelism=0,
+                                          num_db_connections_per_worker=0))
+    first = concurrent.futures.Future()
+    second = concurrent.futures.Future()
+    pool = mock.Mock(spec=process.BurstableExecutor)
+    pool.submit_until_success.side_effect = [first, second]
+    request_queue = mock.Mock(spec=executor.RequestQueue)
+    request_queue.get.side_effect = [('first', False, False),
+                                     ('second', False, False)]
+    monkeypatch.setattr(
+        requests_lib, 'get_request',
+        mock.Mock(return_value=mock.Mock(
+            status=requests_lib.RequestStatus.PENDING)))
+    monkeypatch.setattr(metrics_utils, 'METRICS_ENABLED', False)
+
+    try:
+        worker.process_request(pool, request_queue)
+        worker.process_request(pool, request_queue)
+        assert request_queue.get.call_count == 1
+        assert pool.submit_until_success.call_count == 1
+
+        first.set_result(None)
+        worker.process_request(pool, request_queue)
+        assert request_queue.get.call_count == 2
+        assert pool.submit_until_success.call_count == 2
+    finally:
+        for future in (first, second):
+            if not future.done():
+                future.set_result(None)
+
+
 class _PauseHarness:
     """Bundles the worker, queue, and request id for pause/watch tests."""
 

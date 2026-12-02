@@ -326,22 +326,12 @@ def validate_explicit_worker_counts() -> None:
                                    minimum=1)
     heavy_worker_count()
     if short is not None:
-        floor = _min_pinned_short_workers()
+        floor = _get_min_short_workers()
         if short < floor:
             raise ValueError(
                 f'{constants.ENV_VAR_SERVER_SHORT_WORKERS}={short} must be at '
                 f'least {floor}: one idle worker plus one per internal request '
                 'daemon, enabled or not.')
-
-
-def _min_pinned_short_workers() -> int:
-    """Floor for an explicit short pool: one idle worker plus every daemon.
-
-    Counts daemons whether or not they are enabled now. A uvicorn worker
-    restart schedules any daemon the live config has enabled since startup,
-    and a pinned pool does not grow to make room for it.
-    """
-    return _MIN_IDLE_SHORT_WORKERS + len(daemons.INTERNAL_REQUEST_DAEMONS)
 
 
 def _sizing_source(explicit: Optional[int], env_var: str) -> str:
@@ -374,12 +364,12 @@ def _max_long_worker_parallism(cpu_count: int,
 
 
 def _get_min_short_workers() -> int:
-    """Min number of short workers."""
-    daemon_count = 0
-    for daemon in daemons.INTERNAL_REQUEST_DAEMONS:
-        if not daemon.should_skip():
-            daemon_count += 1
-    return _MIN_IDLE_SHORT_WORKERS + daemon_count
+    """Reserve one idle short worker plus one for every registered daemon.
+
+    A daemon disabled at startup can be enabled later by live config. The
+    process pool is sized once and cannot grow to make room for it.
+    """
+    return _MIN_IDLE_SHORT_WORKERS + len(daemons.INTERNAL_REQUEST_DAEMONS)
 
 
 def _max_short_worker_parallism(mem_size_gb: float,
