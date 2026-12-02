@@ -194,6 +194,7 @@ async def test_path_marked_anonymous_by_auth_middleware_passes(explicit_proxy):
 
 
 def test_gate_is_innermost():
-    # Inside every auth middleware, including those plugins append.
+    # Innermost, inside every core auth middleware. (No plugins load here, so
+    # this does not check that it is appended after them.)
     assert server.app.user_middleware[-1].cls is (
         server.AnonymousRequestMiddleware)
