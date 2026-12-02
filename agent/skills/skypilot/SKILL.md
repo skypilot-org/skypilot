@@ -85,7 +85,7 @@ This shows which clouds are enabled or disabled. If the user's target cloud is n
 
 ## Calling the REST API
 
-When neither the `sky` CLI nor the Python SDK can be used, call the API server's REST API. Get the endpoint (and, on a server with authentication, a service account token) from the user, then read `GET <endpoint>/api-reference/guide.md` from that server before the first call: it lists the headers to send, how background requests return results through `/api/get`, and the retry rules. `/api-reference/openapi.json` has every operation and schema. See [REST API](references/rest-api.md) for the request pattern and pitfalls.
+When neither the `sky` CLI nor the Python SDK can be used, call the API server's REST API. Get the endpoint from the user (on a server with authentication, also a service account token, which the user exports as an environment variable rather than pasting it into the conversation), then read `GET <endpoint>/api-reference/guide.md` from that server before the first call: it lists the headers to send, how background requests return results through `/api/get`, and the retry rules. `/api-reference/openapi.json` has every operation and schema. See [REST API](references/rest-api.md) for the request pattern and pitfalls.
 
 ## Essential Commands
 
