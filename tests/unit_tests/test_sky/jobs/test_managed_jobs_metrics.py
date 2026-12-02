@@ -187,34 +187,29 @@ def _pending_event(conn, job_id, task_id, code):
                                                         code=code))
 
 
-def test_controller_wait_counts(admission_db):
+def test_schedule_state_counts_jobs_once_per_workspace_and_user(admission_db):
     db = admission_db
-    _job(db, 1, 'LAUNCHING', user_hash='a')
-    _task(db, 1, 0, 'STARTING', submitted_at=1)
-    _job(db, 2, 'WAITING', user_hash='a')
-    _task(db, 2, 0, 'PENDING')
-    _task(db, 2, 1, 'PENDING')  # One claim for both tasks.
-    _job(db, 3, 'WAITING', user_hash='a')
-    _task(db, 3, 0, 'RUNNING', submitted_at=1)  # Controller restart.
-    _job(db, 4, 'WAITING', user_hash='a')
-    _job(db, 5, 'DONE', user_hash='b')
-    _job(db, 6, 'WAITING', user_hash='b')
-    for child, parent in [(4, 1), (4, 2), (6, 5)]:
-        db.execute(state.job_dependencies_table.insert().values(
-            spot_job_id=child, depends_on_job_id=parent))
-    _job(db, 7, 'INACTIVE')
-    _job(db, 8, None)
-    _job(db, 9, 'ALIVE', pool='p', is_batch=True)
-    _job(db, 10, 'WAITING', pool='p', is_batch=True, user_hash='b')
+    for job_id, value in enumerate(state.ManagedJobScheduleState, start=100):
+        _job(db, job_id, value.value, workspace='ws', user_hash='a')
+    _job(db, 10, 'WAITING', workspace='ws', user_hash='a')
+    _task(db, 10, 0, 'PENDING')
+    _task(db, 10, 1, 'PENDING')
+    _job(db, 11, 'WAITING', workspace='ws', user_hash='b')
+    _job(db, 12, 'WAITING', workspace='another-ws', user_hash='a')
+    _job(db, 13, None)
+    _job(db, 14, 'unrecognized')
     db.commit()
 
-    assert set(state.get_controller_wait_counts(1)) == {
-        (None, 'b', 'batch_pool', 1), (None, 'a', 'dependency', 1),
-        (None, 'a', 'user_limit', 1), (None, 'a', 'reattachment', 1),
-        (None, 'b', 'controller_claim', 1)
-    }
-    assert (None, 'a', 'controller_claim',
-            1) in (state.get_controller_wait_counts(None))
+    expected = {('ws', 'a', s.value, 1)
+                for s in state.ManagedJobScheduleState
+                if s != state.ManagedJobScheduleState.WAITING}
+    expected.update({
+        ('ws', 'a', 'WAITING', 2),
+        ('ws', 'b', 'WAITING', 1),
+        ('another-ws', 'a', 'WAITING', 1),
+        (None, None, 'UNKNOWN', 2),
+    })
+    assert set(state.get_schedule_state_counts()) == expected
 
 
 def test_launch_stages_are_per_active_task(admission_db):
@@ -254,22 +249,21 @@ def test_launch_stages_are_per_active_task(admission_db):
     }
 
 
-def test_admission_scrape_drops_drained_accounts_and_reports_zero(admission_db):
+def test_admission_scrape_updates_states_and_reports_zero(admission_db):
     db = admission_db
     _job(db, 1, 'WAITING', workspace='default', user_hash='a')
     _job(db, 2, 'WAITING', user_hash='a')
     db.commit()
     collector = metrics.ManagedJobAdmissionCollector()
-    waiting, launching = collector.collect()
+    scheduled, launching = collector.collect()
     assert [f.name for f in collector.describe()] == [
-        'sky_managed_jobs_waiting_for_controller',
-        'sky_managed_job_tasks_launching'
+        'sky_managed_jobs_by_schedule_state', 'sky_managed_job_tasks_launching'
     ]
-    sample, = [s for s in waiting.samples if s.value]
+    sample, = [s for s in scheduled.samples if s.value]
     assert sample.labels == {
         'workspace': 'default',
         'user': 'a',
-        'reason': 'controller_claim'
+        'schedule_state': 'WAITING'
     }
     assert sample.value == 2
     assert len(launching.samples) == 6
@@ -277,6 +271,21 @@ def test_admission_scrape_drops_drained_accounts_and_reports_zero(admission_db):
 
     db.execute(state.job_info_table.update().values(schedule_state='DONE'))
     db.commit()
-    waiting, _ = collector.collect()
-    assert len(waiting.samples) == 5
-    assert all(s.value == 0 and s.labels['user'] == '' for s in waiting.samples)
+    scheduled, _ = collector.collect()
+    samples = {s.labels['schedule_state']: s for s in scheduled.samples}
+    expected_states = {s.value for s in state.ManagedJobScheduleState}
+    assert set(samples) == expected_states | {'UNKNOWN'}
+    done = samples.pop('DONE')
+    assert done.value == 2
+    assert done.labels == {
+        'workspace': 'default',
+        'user': 'a',
+        'schedule_state': 'DONE'
+    }
+    for key, sample in samples.items():
+        assert sample.value == 0
+        assert sample.labels == {
+            'workspace': '',
+            'user': '',
+            'schedule_state': key
+        }

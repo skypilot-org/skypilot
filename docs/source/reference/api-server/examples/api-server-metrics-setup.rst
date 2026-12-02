@@ -103,16 +103,17 @@ replica exports counts from the same jobs database.
 
 .. code-block:: promql
 
-   sum by (reason, user) (sky_managed_jobs_waiting_for_controller{instance="$instance"})
+   sum by (schedule_state) (sky_managed_jobs_by_schedule_state{instance="$instance"})
+   sum by (workspace, user) (sky_managed_jobs_by_schedule_state{instance="$instance", schedule_state="WAITING"})
    sum by (stage, user) (sky_managed_job_tasks_launching{instance="$instance"})
 
-The first gauge counts each job in the controller queue once, regardless of
-its task count. ``dependency`` means an upstream job is unfinished.
-``batch_pool`` means a batch coordinator is waiting behind another in its pool.
-``reattachment`` means a controller needs to reclaim a job with a previously
-launched live task. ``user_limit`` means the per-user launch cap holds the job.
-``controller_claim`` is the remaining queue from which the controller claims jobs
-in priority order.
+The first gauge counts each job once in its recorded schedule state, regardless
+of its task count. Filter to ``WAITING`` for jobs awaiting a controller claim.
+This includes jobs with unfinished dependencies, jobs held by a limit, and jobs
+waiting to be reclaimed after a controller restart. ``LAUNCHING`` means the
+job has been claimed. A parked launch can remain in that state.
+``DONE`` counts terminal jobs retained in the database. ``UNKNOWN`` includes
+rows with a missing or unrecognized schedule state.
 
 The second gauge counts individual tasks on claimed jobs. ``starting`` and
 ``recovering`` cover startup and recovery. ``reported_queue`` means a launch
@@ -123,8 +124,9 @@ reported reason until a launch slot opens and the attempt resumes.
 ``unknown_pending`` includes tasks whose latest pending event has no
 recognized code or has expired. Future serial pipeline steps are excluded.
 
-Both gauges use the existing workspace and user labels. An empty stage emits
-zero with empty workspace and user labels. Check
+Each workspace and user pair can have one series per schedule state (including
+``UNKNOWN``) and up to six task-stage series. A state or stage with no matching
+rows emits zero with empty workspace and user labels. Check
 ``sky_apiserver_metrics_collector_active{collector="ManagedJobAdmissionCollector"}``
 for snapshot freshness.
 

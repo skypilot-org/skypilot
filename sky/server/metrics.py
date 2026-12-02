@@ -1099,13 +1099,13 @@ _EMERGENCY_ATTEMPTS_HELP = (
 
 
 class ManagedJobAdmissionCollector:
-    """Current queue depth. Each replica sees the same managed jobs DB."""
+    """Job schedule states and task launch stages from the shared jobs DB."""
 
     def describe(self):
         yield prom_core.GaugeMetricFamily(
-            'sky_managed_jobs_waiting_for_controller',
-            'Jobs awaiting a controller claim, grouped by the recorded gate.',
-            labels=['workspace', 'user', 'reason'])
+            'sky_managed_jobs_by_schedule_state',
+            'Jobs by scheduler state, including retained terminal jobs.',
+            labels=['workspace', 'user', 'schedule_state'])
         yield prom_core.GaugeMetricFamily(
             'sky_managed_job_tasks_launching',
             'Tasks on claimed jobs by recorded launch stage. reported_queue '
@@ -1115,33 +1115,29 @@ class ManagedJobAdmissionCollector:
     def collect(self):
         # pylint: disable=import-outside-toplevel
         from sky.jobs import state
-        from sky.jobs import utils as job_utils
 
-        waiting, launching = self.describe()
-        for metric, rows, stages in (
-            (waiting,
-             state.get_controller_wait_counts(
-                 job_utils.get_max_launching_jobs_per_user()),
-             ('dependency', 'batch_pool', 'reattachment', 'user_limit',
-              'controller_claim')),
+        schedule_states, launching = self.describe()
+        for metric, rows, buckets in (
+            (schedule_states, state.get_schedule_state_counts(),
+             [s.value for s in state.ManagedJobScheduleState] + ['UNKNOWN']),
             (launching, state.get_launch_stage_counts(),
              ('starting', 'reported_queue', 'parked', 'retry_pending',
               'recovering', 'unknown_pending')),
         ):
             # Fold legacy NULL and empty labels into the same buckets as the
             # raw status gauge. A successful scan reports an explicit zero
-            # for each empty stage without retaining inactive users.
+            # for each state or stage absent from the snapshot.
             counts: collections.Counter = collections.Counter()
             observed = set()
-            for workspace, user, stage, count in rows:
+            for workspace, user, bucket, count in rows:
                 counts[(_label_or_default(workspace, _NULL_WORKSPACE_LABEL),
-                        _label_or_default(user, _NULL_LABEL), stage)] += count
-                observed.add(stage)
+                        _label_or_default(user, _NULL_LABEL), bucket)] += count
+                observed.add(bucket)
             for labels, count in counts.items():
                 metric.add_metric(labels, count)
-            for stage in stages:
-                if stage not in observed:
-                    metric.add_metric(['', '', stage], 0)
+            for bucket in buckets:
+                if bucket not in observed:
+                    metric.add_metric(['', '', bucket], 0)
             yield metric
 
 

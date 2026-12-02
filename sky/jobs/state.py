@@ -2179,48 +2179,24 @@ def get_status_counts_by_workspace_user_cloud(
     return [(row[0], row[1], row[2], str(row[3]), int(row[4])) for row in rows]
 
 
-def _batch_pool_available() -> sqlalchemy.sql.elements.ColumnElement:
-    """Batch coordinators run one at a time in each pool."""
-    info = job_info_table.c
-    busy_pools = sqlalchemy.select(info.pool).where(
-        info.pool.is_not(None),
-        info.is_batch.is_(True),
-        info.schedule_state.in_(_claimed_schedule_states()),
-    ).correlate(None)
-    return sqlalchemy.or_(info.is_batch.isnot(True), ~info.pool.in_(busy_pools))
-
-
-def _claimed_schedule_states() -> List[str]:
-    return [
-        state.value for state in (ManagedJobScheduleState.LAUNCHING,
-                                  ManagedJobScheduleState.ALIVE,
-                                  ManagedJobScheduleState.ALIVE_WAITING,
-                                  ManagedJobScheduleState.ALIVE_BACKOFF)
-    ]
-
-
-def get_controller_wait_counts(
-    max_launching_jobs_per_user: Optional[int],
+def get_schedule_state_counts(
 ) -> List[Tuple[Optional[str], Optional[str], str, int]]:
-    """Count WAITING jobs once each, including those awaiting reattachment."""
-    reason = sqlalchemy.case(
-        (_unfinished_dependency_exists(), 'dependency'),
-        (_batch_pool_available().is_not(True), 'batch_pool'),
-        (_has_live_task(), 'reattachment'),
-        (~_not_held_by_launch_limit(max_launching_jobs_per_user), 'user_limit'),
-        else_='controller_claim').label('reason')
+    """Count each job once, including terminal jobs and legacy records."""
     info = job_info_table.c
+    known_states = [state.value for state in ManagedJobScheduleState]
+    # Group missing legacy states and unrecognized values under one label.
+    schedule_state = sqlalchemy.case(
+        (info.schedule_state.in_(known_states), info.schedule_state),
+        else_='UNKNOWN').label('state_bucket')
     query = sqlalchemy.select(
         info.workspace,
         info.user_hash,
-        reason,
+        schedule_state,
         sqlalchemy.func.count(),  # pylint: disable=not-callable
-    ).where(
-        info.schedule_state == ManagedJobScheduleState.WAITING.value).group_by(
-            info.workspace, info.user_hash, 'reason')
+    ).group_by(info.workspace, info.user_hash, 'state_bucket')
     with orm.Session(_db_manager.get_engine()) as session:
-        return [(ws, user, why, count)
-                for ws, user, why, count in session.execute(query)]
+        return [(ws, user, state, count)
+                for ws, user, state, count in session.execute(query)]
 
 
 def get_launch_stage_counts(
@@ -2241,6 +2217,12 @@ def get_launch_stage_counts(
                                  task.eligible_at.is_not(None),
                                  task.submitted_at.is_not(None),
                                  task.status != pending)
+    claimed_states = [
+        ManagedJobScheduleState.LAUNCHING.value,
+        ManagedJobScheduleState.ALIVE.value,
+        ManagedJobScheduleState.ALIVE_WAITING.value,
+        ManagedJobScheduleState.ALIVE_BACKOFF.value,
+    ]
     active = sqlalchemy.select(
         info.workspace,
         info.user_hash,
@@ -2251,7 +2233,7 @@ def get_launch_stage_counts(
         task.status_override,
         task.submitted_at,
     ).select_from(jobs_and_tasks).where(
-        info.schedule_state.in_(_claimed_schedule_states()),
+        info.schedule_state.in_(claimed_states),
         task.end_at.is_(None),
         task.status.in_([pending, starting, recovering]),
         active_step,
@@ -3434,6 +3416,24 @@ async def get_waiting_job_async(
     """
     engine = await _db_manager.get_async_engine()
     async with sql_async.AsyncSession(engine) as session:
+        # Subquery: pools that already have an active *batch* job.
+        # Batch coordinator jobs (ds.map()) are serialized one-at-a-time
+        # per pool, so we skip WAITING batch jobs whose pool already has
+        # another active batch job.  Regular (non-batch) pool jobs are
+        # unaffected — they can run concurrently on the same pool.
+        active_batch_states = [
+            ManagedJobScheduleState.LAUNCHING.value,
+            ManagedJobScheduleState.ALIVE.value,
+            ManagedJobScheduleState.ALIVE_WAITING.value,
+            ManagedJobScheduleState.ALIVE_BACKOFF.value,
+        ]
+        busy_batch_pools_subq = sqlalchemy.select(job_info_table.c.pool,).where(
+            sqlalchemy.and_(
+                job_info_table.c.pool.isnot(None),
+                job_info_table.c.is_batch.is_(True),
+                job_info_table.c.schedule_state.in_(active_batch_states),
+            )).correlate(None).scalar_subquery()
+
         # Select the highest priority waiting job for update (locks the row).
         # Batch jobs are skipped when their pool already has an active batch
         # job; non-batch jobs (including regular pool jobs) are always eligible.
@@ -3446,7 +3446,12 @@ async def get_waiting_job_async(
                 job_info_table.c.schedule_state.in_([
                     ManagedJobScheduleState.WAITING.value,
                 ]),
-                _batch_pool_available(),
+                sqlalchemy.or_(
+                    # Non-batch jobs: always eligible.
+                    job_info_table.c.is_batch.isnot(True),
+                    # Batch jobs: only if pool has no active batch job.
+                    ~job_info_table.c.pool.in_(busy_batch_pools_subq),
+                ),
                 # A job waits until every job it depends on is DONE.
                 ~_unfinished_dependency_exists(),
                 _not_held_by_launch_limit(max_launching_jobs_per_user),
