@@ -5,12 +5,18 @@ from types import SimpleNamespace
 
 import pytest
 
+from sky import dag as dag_lib
+from sky import execution
+from sky import resources as resources_lib
 from sky import task as task_lib
 from sky.provision import common
+from sky.provision import docker_utils
 from sky.provision.kubernetes import config as config_lib
 from sky.provision.kubernetes import instance
 from sky.provision.kubernetes import registry_secret
+from sky.server import plugins
 from sky.skylet import constants
+from tests.unit_tests.kubernetes import test_remote_identity_none
 
 CONTEXT = 'ctx'
 NAMESPACE = 'ns'
@@ -34,6 +40,8 @@ class FakeCoreApi:
 
     def __init__(self):
         self.secrets = {}
+        # Service account name -> names of its image pull secrets.
+        self.service_accounts = {}
         self.calls = []
         # Verbs that are refused with 403.
         self.forbidden = set()
@@ -54,6 +62,15 @@ class FakeCoreApi:
         self._check('replace')
         self.secrets[(namespace, name)] = body
 
+    def read_namespaced_service_account(self, name, namespace):
+        del namespace
+        self._check('read_service_account')
+        if name not in self.service_accounts:
+            raise FakeApiException(404)
+        return SimpleNamespace(image_pull_secrets=[
+            SimpleNamespace(name=n) for n in self.service_accounts[name]
+        ])
+
     def delete_namespaced_secret(self, name, namespace, **kwargs):
         del kwargs
         self._check('delete')
@@ -69,6 +86,10 @@ def api(monkeypatch):
         registry_secret, 'kubernetes',
         SimpleNamespace(core_api=lambda context: fake,
                         api_exception=lambda: FakeApiException))
+    monkeypatch.setattr(
+        registry_secret, 'reads',
+        SimpleNamespace(core_api=lambda context, consistency: fake,
+                        FRESH=object()))
     return fake
 
 
@@ -148,27 +169,107 @@ def test_missing_permission_names_what_to_grant(api):
 
 
 def test_pull_secret_stacks_with_the_administrators(api):
-    del api
     pod_spec = {'spec': {'imagePullSecrets': [{'name': 'common'}]}}
 
-    registry_secret.add_to_pod_spec(pod_spec, SECRET)
+    registry_secret.add_to_pod_spec(pod_spec, SECRET, CONTEXT, NAMESPACE)
     # A relaunch runs this again on the same spec.
-    registry_secret.add_to_pod_spec(pod_spec, SECRET)
+    registry_secret.add_to_pod_spec(pod_spec, SECRET, CONTEXT, NAMESPACE)
 
     assert pod_spec['spec']['imagePullSecrets'] == [{
         'name': 'common'
     }, {
         'name': SECRET
     }]
+    # The pod already lists its own, so it inherits none to carry over.
+    assert 'read_service_account' not in api.calls
 
 
 def test_pull_secret_is_added_to_a_pod_without_any(api):
     del api
     pod_spec = {'spec': {}}
 
-    registry_secret.add_to_pod_spec(pod_spec, SECRET)
+    registry_secret.add_to_pod_spec(pod_spec, SECRET, CONTEXT, NAMESPACE)
 
     assert pod_spec['spec']['imagePullSecrets'] == [{'name': SECRET}]
+
+
+@pytest.mark.parametrize('pod_service_account,account',
+                         [('workload', 'workload'), (None, 'default')])
+def test_pull_secrets_of_the_service_account_are_kept(api, pod_service_account,
+                                                      account):
+    # Kubernetes only hands a pod its service account's pull secrets when the
+    # pod lists none, so listing ours must not lose them.
+    api.service_accounts[account] = ['sidecars']
+    pod_spec = {'spec': {}}
+    if pod_service_account is not None:
+        pod_spec['spec']['serviceAccountName'] = pod_service_account
+
+    registry_secret.add_to_pod_spec(pod_spec, SECRET, CONTEXT, NAMESPACE)
+
+    assert pod_spec['spec']['imagePullSecrets'] == [{
+        'name': 'sidecars'
+    }, {
+        'name': SECRET
+    }]
+
+
+def test_unreadable_service_account_still_gets_the_pull_secret(api):
+    api.forbidden.add('read_service_account')
+    pod_spec = {'spec': {'serviceAccountName': 'workload'}}
+
+    registry_secret.add_to_pod_spec(pod_spec, SECRET, CONTEXT, NAMESPACE)
+
+    assert pod_spec['spec']['imagePullSecrets'] == [{'name': SECRET}]
+
+
+@pytest.mark.parametrize(
+    'image,server,expected',
+    [
+        # The registry is added when the image leaves it out, as on VMs.
+        ('team/image:v1', 'registry.example.com',
+         'registry.example.com/team/image:v1'),
+        ('registry.example.com/team/image:v1', 'registry.example.com',
+         'registry.example.com/team/image:v1'),
+        # A login URL is not part of an image reference.
+        ('team/image:v1', 'https://registry.example.com/v2/',
+         'registry.example.com/team/image:v1'),
+        # Docker Hub images need no registry, whichever way it is named.
+        ('team/private:v1', 'https://index.docker.io/v1/', 'team/private:v1'),
+        ('team/private:v1', 'docker.io', 'team/private:v1'),
+        ('docker.io/team/private:v1', 'docker.io', 'docker.io/team/private:v1'),
+    ])
+def test_image_reference_for_a_login_server(image, server, expected):
+    assert registry_secret.format_image(image, server) == expected
+
+
+@pytest.mark.parametrize(
+    'image_id,expected',
+    [
+        ('docker:team/image:v1', 'registry.example.com/team/image:v1'),
+        # The `docker` key of image_id is the image to run, too.
+        ({
+            'docker': 'team/image:v1'
+        }, 'registry.example.com/team/image:v1'),
+    ])
+def test_pod_image_is_the_requested_one_at_the_login_server(
+        monkeypatch, image_id, expected):
+    monkeypatch.setattr(
+        test_remote_identity_none, '_resources',
+        lambda *args, **kwargs: _launchable(
+            resources_lib.Resources(infra=f'kubernetes/{CONTEXT}',
+                                    instance_type='2CPU--4GB',
+                                    image_id=image_id,
+                                    _docker_login_config=docker_utils.
+                                    DockerLoginConfig(**LOGIN))))
+
+    deploy_vars = test_remote_identity_none._deploy_vars()  # pylint: disable=protected-access
+
+    assert deploy_vars['image_id'] == expected
+
+
+def _launchable(resources):
+    resources.assert_launchable = lambda: resources
+    return resources
 
 
 def test_cleanup_deletes_the_secret(api, monkeypatch):
@@ -229,10 +330,6 @@ def test_password_is_redacted_from_the_logged_provision_config():
 
 
 def test_managed_secrets_given_as_secrets_become_the_docker_login(monkeypatch):
-    # pylint: disable=import-outside-toplevel
-    from sky import dag as dag_lib
-    from sky import execution
-    from sky.server import plugins
 
     class Provider(plugins.ManagedSecretsProvider):
 

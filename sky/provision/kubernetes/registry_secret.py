@@ -13,6 +13,7 @@ from sky import sky_logging
 from sky.adaptors import kubernetes
 from sky.provision import constants as provision_constants
 from sky.provision.kubernetes import config as config_lib
+from sky.provision.kubernetes import reads
 
 logger = sky_logging.init_logger(__name__)
 
@@ -29,6 +30,27 @@ def secret_name(cluster_name_on_cloud: str) -> str:
     return f'{cluster_name_on_cloud}{_SECRET_NAME_SUFFIX}'
 
 
+def _registry_host(server: str) -> str:
+    """The registry host of a login server, which may be given as a URL."""
+    return server.strip().split('://', 1)[-1].split('/', 1)[0]
+
+
+def format_image(image: str, server: str) -> str:
+    """Returns the image reference to pull, given the login server.
+
+    As on VM clouds, an image given without its registry gets the login
+    server's. The server may be a URL (Docker Hub's legacy login server is
+    https://index.docker.io/v1/), of which an image reference only takes the
+    host. Docker Hub images are left as given: they need no registry.
+    """
+    host = _registry_host(server)
+    if not host or host in _DOCKER_HUB_SERVERS:
+        return image
+    if image.startswith(f'{host}/'):
+        return image
+    return f'{host}/{image}'
+
+
 def _docker_config_json(login_config: Dict[str, str]) -> str:
     username = login_config['username']
     password = login_config['password']
@@ -36,7 +58,7 @@ def _docker_config_json(login_config: Dict[str, str]) -> str:
     auth = base64.b64encode(f'{username}:{password}'.encode('utf-8')).decode()
     entry = {'username': username, 'password': password, 'auth': auth}
     auths = {server: entry}
-    host = server.split('://', 1)[-1].split('/', 1)[0]
+    host = _registry_host(server)
     if host in _DOCKER_HUB_SERVERS:
         auths[_DOCKER_HUB_AUTH_KEY] = entry
     return json.dumps({'auths': auths})
@@ -107,9 +129,39 @@ def ensure(context: Optional[str], namespace: str, cluster_name_on_cloud: str,
     return name
 
 
-def add_to_pod_spec(pod_spec: Dict[str, Any], name: str) -> None:
-    """Lists the Secret in the pod's imagePullSecrets, keeping existing ones."""
-    pull_secrets = pod_spec['spec'].setdefault('imagePullSecrets', [])
+def _service_account_pull_secrets(context: Optional[str], namespace: str,
+                                  pod_spec: Dict[str, Any]) -> list:
+    """The pull secrets the pod would inherit from its service account."""
+    service_account = pod_spec['spec'].get('serviceAccountName') or 'default'
+    try:
+        account = reads.core_api(
+            context, consistency=reads.FRESH).read_namespaced_service_account(
+                service_account, namespace)
+    except Exception as e:  # pylint: disable=broad-except
+        # Not allowed to read it, or it does not exist yet. The task's own
+        # image can still be pulled with its credential.
+        logger.debug('Could not read the image pull secrets of service '
+                     f'account {service_account!r} in namespace '
+                     f'{namespace!r}: {e}')
+        return []
+    return [{
+        'name': secret.name
+    } for secret in account.image_pull_secrets or [] if secret.name]
+
+
+def add_to_pod_spec(pod_spec: Dict[str, Any], name: str, context: Optional[str],
+                    namespace: str) -> None:
+    """Lists the Secret in the pod's imagePullSecrets, keeping existing ones.
+
+    Kubernetes gives a pod its service account's pull secrets only when the
+    pod lists none. Listing ours would end that, so a pod without any gets
+    its service account's written out first.
+    """
+    pull_secrets = pod_spec['spec'].get('imagePullSecrets')
+    if not pull_secrets:
+        pull_secrets = _service_account_pull_secrets(context, namespace,
+                                                     pod_spec)
+        pod_spec['spec']['imagePullSecrets'] = pull_secrets
     if not any(s.get('name') == name for s in pull_secrets):
         pull_secrets.append({'name': name})
 

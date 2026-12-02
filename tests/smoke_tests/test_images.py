@@ -767,6 +767,11 @@ def private_docker_registry_setup(request):
     docker_server = request.param['docker_server']
     full_image_name = request.param['full_image_name']
 
+    if not docker_server:
+        # The test skips itself too, but this fixture runs first.
+        pytest.skip('Skipping test as docker registry environment variables '
+                    'are not set')
+
     # Dynamically get passwords for cloud providers
     if 'ecr' in docker_server:
         # Get ECR login password

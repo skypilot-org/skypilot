@@ -2545,7 +2545,8 @@ def _create_pods(region: str, cluster_name: str, cluster_name_on_cloud: str,
                                               cluster_name_on_cloud,
                                               provider_config)
     if pull_secret_name is not None:
-        registry_secret.add_to_pod_spec(pod_spec, pull_secret_name)
+        registry_secret.add_to_pod_spec(pod_spec, pull_secret_name, context,
+                                        namespace)
 
     ephemeral_volumes = provider_config.get('ephemeral_volume_infos')
     if ephemeral_volumes:

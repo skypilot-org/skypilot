@@ -100,11 +100,11 @@ class ResolvedFileMount:
 class ResolvedSecrets:
     """Result of resolving managed secret references."""
     env_vars: Dict[str, str] = dataclasses.field(default_factory=dict)
-    # Like env_vars, but applied as task secrets: redacted wherever the task
-    # is shown or stored.
-    secrets: Dict[str, str] = dataclasses.field(default_factory=dict)
     file_mounts: List[ResolvedFileMount] = dataclasses.field(
         default_factory=list)
+    # Like env_vars, but applied as task secrets: redacted wherever the task
+    # is shown or stored. Last, so positional construction keeps its meaning.
+    secrets: Dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 class ExtensionContext:
