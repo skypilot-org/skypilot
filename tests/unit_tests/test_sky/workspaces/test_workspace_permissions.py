@@ -7,6 +7,7 @@ from unittest import mock
 
 import sky
 from sky import models
+from sky.utils import config_utils
 from sky.workspaces import constants as workspace_constants
 from sky.workspaces import core as workspaces_core
 from sky.workspaces import utils as workspaces_utils
@@ -277,6 +278,8 @@ class TestReadOnlyWorkspaceQueries(unittest.TestCase):
         def _get_nested(keys, default_value=None):
             if keys == ('workspaces',):
                 return workspaces
+            if len(keys) == 2 and keys[0] == 'workspaces':
+                return workspaces.get(keys[1], default_value)
             if keys == ('workspace_config', 'read_access'):
                 return global_default
             return default_value
@@ -325,6 +328,48 @@ class TestReadOnlyWorkspaceQueries(unittest.TestCase):
                          {'w-priv'})
         self.assertTrue(workspaces_utils.is_read_only_workspace('w-priv'))
         self.assertFalse(workspaces_utils.is_read_only_workspace('w-none'))
+
+
+class _NoDeepcopy:
+
+    def __deepcopy__(self, memo):
+        raise AssertionError('another workspace was deep-copied')
+
+
+class TestIsReadOnlyWorkspaceReadsOneWorkspace(unittest.TestCase):
+    """is_read_only_workspace must not copy other workspaces' config.
+
+    It runs once per workspace in a batch read, so copying every workspace
+    on each call makes the batch quadratic.
+    """
+
+    def _check(self, workspace_config, expected):
+        config = config_utils.Config({
+            'workspace_config': {
+                'read_access': 'all'
+            },
+            'workspaces': {
+                'mine': workspace_config,
+                'other': {
+                    'private': True,
+                    'kubernetes': _NoDeepcopy()
+                },
+            },
+        })
+        with mock.patch('sky.skypilot_config._get_loaded_config',
+                        return_value=config):
+            self.assertEqual(workspaces_utils.is_read_only_workspace('mine'),
+                             expected)
+
+    def test_read_access_set(self):
+        self._check({'private': True, 'read_access': 'all'}, True)
+        self._check({'private': True, 'read_access': 'allowed_users'}, False)
+
+    def test_read_access_falls_back_to_org_default(self):
+        self._check({'private': True}, True)
+
+    def test_open_workspace(self):
+        self._check({'private': False, 'read_access': 'all'}, False)
 
 
 class TestWorkspacesForUserReadOnlyFlag(unittest.TestCase):
