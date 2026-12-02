@@ -11,7 +11,7 @@ from sky.skylet import runtime_utils
 # based on version info is needed.
 # For more details and code guidelines, refer to:
 # https://docs.skypilot.co/en/latest/developers/CONTRIBUTING.html#backward-compatibility-guidelines
-API_VERSION = 75  # enabled_clouds/batch: omitted `workspaces` = all visible
+API_VERSION = 76  # enabled_clouds/batch: omitted `workspaces` = all visible
 
 # The minimum peer API version that the code should still work with.
 # Notes (dev):
@@ -78,6 +78,11 @@ MIN_LIST_CURSOR_API_VERSION = 72
 # what one call for all of it does.
 MIN_JOBS_QUEUE_INCLUDE_COUNTS_API_VERSION = 74
 
+# The HTTP header carrying the API server's internal auth token. Only the
+# server's own process tree has the token, and it sends the header only to the
+# server's own loopback port. See sky.server.auth.loopback.is_internal_request.
+INTERNAL_AUTH_HEADER = 'X-SkyPilot-Internal-Auth'
+
 # The HTTP header naming the user an admin service account acts as.
 IMPERSONATE_USER_HEADER = 'X-SkyPilot-Impersonate-User'
 # Minimum server API version that honors IMPERSONATE_USER_HEADER. An older
@@ -130,11 +135,6 @@ MIN_JOBS_SUBMITTED_AT_FILTER_API_VERSION = 54
 # clients don't know the value and would crash parsing it, so the server
 # downgrades WAITING to RUNNING on the wire for clients below this version.
 MIN_WAITING_STATUS_API_VERSION = 55
-
-# Minimum server API version that can re-submit a finished managed job from
-# its stored spec (`sky jobs launch --restart` and the dashboard Re-run
-# button). Older servers don't have the endpoint.
-MIN_JOBS_RESTART_API_VERSION = 73
 
 # Prefix for API request names.
 REQUEST_NAME_PREFIX = 'sky.'
