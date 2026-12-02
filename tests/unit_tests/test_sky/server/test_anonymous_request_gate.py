@@ -175,3 +175,9 @@ async def test_path_marked_anonymous_by_auth_middleware_passes(explicit_proxy):
     request.state.anonymous_user = False
     response = await middleware.on_request(request)
     assert response.status_code == 401
+
+
+def test_gate_is_innermost():
+    # Inside every auth middleware, including those plugins append.
+    assert server.app.user_middleware[-1].cls is (
+        server.AnonymousRequestMiddleware)

@@ -1331,7 +1331,7 @@ Default: ``'sub'``
 ``auth.externalProxy.upstreamSecretName``
 '''''''''''''''''''''''''''''''''''''''''
 
-Name of a Secret in the release namespace that holds a shared secret in its ``secret`` key. Your external authenticating proxy must send the same value in the ``X-SkyPilot-Proxy-Auth`` header on every request. When this is set, the API server rejects requests that do not carry it. Without it, a pod in the cluster can connect to the API server's ClusterIP Service directly, bypassing your proxy, and send any identity header (or none, which is treated as an administrator).
+Name of a Secret in the release namespace that holds a shared secret in its ``secret`` key. Your external authenticating proxy must send the same value in the ``X-SkyPilot-Proxy-Auth`` header on every request. When this is set, the API server rejects requests that do not carry it. Without it, a pod in the cluster can connect to the API server's ClusterIP Service directly, bypassing your proxy, and send any identity header.
 
 With ``auth.externalProxy`` enabled and neither ``upstreamSecretName``, :ref:`upstreamSecret <helm-values-auth-externalProxy-upstreamSecret>` nor :ref:`networkPolicy.enabled <helm-values-networkPolicy-enabled>` set, a new install is refused and an upgrade of an existing release prints a warning; see :ref:`requireDirectAccessProtection <helm-values-auth-externalProxy-requireDirectAccessProtection>`. The chart's own ingress never sends this secret in external-proxy mode, because it does not authenticate users; only your proxy does. If your proxy cannot add a custom header, restrict access to the API server with :ref:`networkPolicy <helm-values-networkPolicy>` instead (on EKS behind an AWS ALB, see the caveat there: Security Groups for Pods are usually the only way).
 
@@ -1377,7 +1377,7 @@ Default: ``null``
 ``auth.externalProxy.requireDirectAccessProtection``
 ''''''''''''''''''''''''''''''''''''''''''''''''''''
 
-Whether the chart refuses to deploy :ref:`auth.externalProxy <helm-values-auth-externalProxy>` unless something stops other pods from bypassing your proxy: a shared secret (:ref:`upstreamSecretName <helm-values-auth-externalProxy-upstreamSecretName>` or :ref:`upstreamSecret <helm-values-auth-externalProxy-upstreamSecret>`) or :ref:`networkPolicy.enabled <helm-values-networkPolicy-enabled>`. Without either, nothing stops a pod in the cluster from connecting to the API server's ClusterIP Service directly and bypassing your proxy. Such a pod can send any identity header (or none, and be treated as an administrator).
+Whether the chart refuses to deploy :ref:`auth.externalProxy <helm-values-auth-externalProxy>` unless something stops other pods from bypassing your proxy: a shared secret (:ref:`upstreamSecretName <helm-values-auth-externalProxy-upstreamSecretName>` or :ref:`upstreamSecret <helm-values-auth-externalProxy-upstreamSecret>`) or :ref:`networkPolicy.enabled <helm-values-networkPolicy-enabled>`. Without either, nothing stops a pod in the cluster from connecting to the API server's ClusterIP Service directly and bypassing your proxy. Such a pod can send any identity header.
 
 - Unset (the default): a new install (``helm install``, or ``helm upgrade --install`` of a release that does not exist yet) is refused, and an upgrade of an existing release only prints a warning, so existing deployments keep upgrading unchanged.
 - ``true``: upgrades are refused too. We recommend this once the deployment is protected, so that a configuration change cannot silently drop the protection.
