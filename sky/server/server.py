@@ -40,6 +40,7 @@ from fastapi.middleware import cors
 import jwt as pyjwt
 import starlette.background
 import starlette.datastructures
+import starlette.middleware
 import starlette.requests
 import starlette.types
 import uvloop
@@ -87,6 +88,7 @@ from sky.server import versions
 from sky.server import websocket_utils
 from sky.server.api_reference import routes as api_reference_rest
 from sky.server.api_reference import urls as api_reference_urls
+from sky.server.auth import anonymous
 from sky.server.auth import db_lookup
 from sky.server.auth import impersonation
 from sky.server.auth import loopback
@@ -358,6 +360,47 @@ class RBACMiddleware(middleware_utils.ASGIMiddleware):
                 status_code=403, content={'detail': 'Forbidden'})
         middleware_utils.mark_rbac_allowed(request, auth_user.id)
 
+        return None
+
+
+@middleware_utils.websocket_aware
+class AnonymousRoleMiddleware(middleware_utils.ASGIMiddleware):
+    """Holds identity-less requests to the anonymous role (external proxy).
+
+    Innermost, so the auth middlewares of plugins have run before it and an
+    identity any of them set is seen. See sky.server.auth.anonymous.
+    """
+
+    async def on_request(self, request: fastapi.Request):
+        role = None
+        if (request.state.auth_user is None and
+                anonymous.external_proxy_mode() and
+                not loopback.is_trusted_local_request(request)):
+            role = rbac.get_default_role()
+        # Set on every request: the handler's context may outlive one.
+        request.state.anonymous_role = role
+        anonymous.set_request_anonymous_role(role)
+        if (role is None or request.url.path.startswith('/dashboard/') or
+                request.url.path.startswith('/api/')):
+            return None
+        # As in RBACMiddleware: off the loop, under a deadline, fail closed.
+        try:
+            blocked = await db_lookup.call_with_deadline(
+                permission.permission_service.check_endpoint_permission,
+                anonymous.ANONYMOUS_USER.id, request.url.path, request.method)
+        except asyncio.TimeoutError:
+            logger.error(f'Anonymous RBAC check timed out, path: '
+                         f'{request.url.path}')
+            return db_lookup.db_timeout_response(request)
+        except exceptions.ConcurrentWorkerExhaustedError as e:
+            logger.error(f'Concurrent worker exhausted during anonymous RBAC '
+                         f'check: {e}')
+            return db_lookup.worker_exhausted_response(request)
+        if blocked:
+            middleware_utils.mark_rejection(
+                request, middleware_utils.REJECT_REASON_FORBIDDEN)
+            return fastapi.responses.JSONResponse(
+                status_code=403, content={'detail': 'Forbidden'})
         return None
 
 
@@ -1615,6 +1658,10 @@ if __name__ == 'sky.server.server':
     plugins.load_plugins(
         plugins.ExtensionContext(context=plugins.PluginContext.UVICORN,
                                  app=app))
+# Appended, not added: innermost, inside every plugin middleware appended above,
+# so it sees the identity plugin authentication sets.
+app.user_middleware.append(
+    starlette.middleware.Middleware(AnonymousRoleMiddleware))
 
 # The metrics middleware must be the OUTERMOST middleware, so it is added
 # after every core and plugin middleware: it counts the response the client
@@ -1860,7 +1907,7 @@ async def enabled_clouds_batch(request: fastapi.Request,
     ]
     # API-layer authorization: filter out workspaces the caller cannot access
     # before the request reaches the core function (defense-in-depth).
-    auth_user = request.state.auth_user
+    auth_user = anonymous.principal(request)
     if auth_user is not None and workspace_list:
         # Visibility, not usability: reporting a workspace's enabled clouds is a
         # read, so a read-only-visible workspace must survive this filter.
@@ -1901,7 +1948,7 @@ async def _require_visible_kubernetes_context(
     a missing context means the server's current-context, which is resolved
     and checked rather than left for the worker to fall back to.
     """
-    auth_user = request.state.auth_user
+    auth_user = anonymous.principal(request)
     if auth_user is None or (k8s_context is None and not resolve_current):
         return k8s_context
     scope, current = await context_utils.to_thread_with_executor(
@@ -1919,7 +1966,7 @@ async def _require_visible_kubernetes_context(
 async def _require_visible_slurm_cluster(request: fastapi.Request,
                                          cluster: Optional[str]) -> None:
     """404s unless the caller may read the named Slurm ``cluster``."""
-    auth_user = request.state.auth_user
+    auth_user = anonymous.principal(request)
     if auth_user is None or cluster is None:
         return
     scope = await context_utils.to_thread_with_executor(None,
@@ -1939,7 +1986,7 @@ async def _scope_accelerator_listing(
     and a region to every other cloud, so each infra cloud is checked against
     its own set. 404 only when nothing the caller named is left.
     """
-    auth_user = request.state.auth_user
+    auth_user = anonymous.principal(request)
     if auth_user is None or body.region_filter is None:
         return
     # Both endpoints dispatch to the catalog's `list_accelerators`.
@@ -2053,8 +2100,9 @@ async def slurm_cluster_names(request: fastapi.Request) -> None:
         request_body=payloads.RequestBody(),
         # Without an authenticated user nothing is scoped: keep listing the
         # active workspace's clusters.
-        func=(slurm_utils.slurm_cluster_names if request.state.auth_user is None
-              else visibility.slurm_cluster_names),
+        func=(slurm_utils.slurm_cluster_names
+              if anonymous.principal(request) is None else
+              visibility.slurm_cluster_names),
         schedule_type=requests_lib.ScheduleType.SHORT,
         auth_user=request.state.auth_user,
     )
@@ -2789,7 +2837,7 @@ async def _reject_cluster_write_for_unauthorized(
     requests are gated while internal ``core.*`` callers (controllers,
     recovery, daemons) are untouched.
     """
-    auth_user = request.state.auth_user
+    auth_user = anonymous.principal(request)
     if auth_user is None or cluster_name is None:
         return
     try:
@@ -2843,7 +2891,7 @@ async def _reject_cluster_read_for_unauthorized(request: fastapi.Request,
     endpoints report a missing cluster through the request, not as an HTTP
     error, so there is no not-found response to match and a denial is a 403.
     """
-    auth_user = request.state.auth_user
+    auth_user = anonymous.principal(request)
     if auth_user is None:
         return
     try:
@@ -3187,7 +3235,7 @@ def provision_logs(request: fastapi.Request,
     log_path = None
     cluster_name = provision_logs_body.cluster_name
     worker = provision_logs_body.worker
-    auth_user = request.state.auth_user
+    auth_user = anonymous.principal(request)
 
     def _not_found_unless_readable(workspace: Optional[str],
                                    detail: str) -> None:
@@ -3532,7 +3580,7 @@ async def stream(
 
     scope_user_id = role_filter.request_owner_scope(request)
 
-    if log_path is not None and scope_user_id is not None:
+    if log_path is not None and not role_filter.caller_is_admin(request):
         # log_path streaming targets arbitrary files under the shared
         # ~/sky_logs tree and the multi-tenant API server log. A non-admin
         # has no supported use for it, so gate it to admins/no-auth.
@@ -3882,7 +3930,7 @@ async def dashboard_config(request: fastapi.Request) -> Dict[str, Any]:
         # keep it off the event loop. Failures must not break the rest of
         # the dashboard config.
         dashboard_settings['local_contexts'] = await asyncio.to_thread(
-            _get_local_contexts, request.state.auth_user)
+            _get_local_contexts, anonymous.principal(request))
     except Exception as e:  # pylint: disable=broad-except
         logger.warning('Failed to determine local Kubernetes contexts for '
                        f'the dashboard: {common_utils.format_exception(e)}')
@@ -4089,7 +4137,7 @@ async def _check_ssh_proxy_ws_permission(websocket: fastapi.WebSocket,
     redirect hook. A missing auth_user (loopback / local CLI) is trusted.
     Returns False if the websocket was closed.
     """
-    auth_user = getattr(websocket.state, 'auth_user', None)
+    auth_user = anonymous.principal(websocket)
     if auth_user is None:
         return True
     try:
@@ -4608,7 +4656,7 @@ async def all_contexts(request: fastapi.Request) -> None:
         request_name=request_names.RequestName.ALL_CONTEXTS,
         request_body=payloads.RequestBody(),
         # Without an authenticated user nothing is scoped.
-        func=(core.get_all_contexts if request.state.auth_user is None else
+        func=(core.get_all_contexts if anonymous.principal(request) is None else
               core.get_workspace_contexts),
         schedule_type=requests_lib.ScheduleType.SHORT,
         auth_user=request.state.auth_user,
@@ -4695,7 +4743,7 @@ def _readable_cluster_names_start_with(auth_user: Optional[models.User],
 async def complete_cluster_name(request: fastapi.Request,
                                 incomplete: str) -> List[str]:
     return await asyncio.to_thread(_readable_cluster_names_start_with,
-                                   request.state.auth_user, incomplete)
+                                   anonymous.principal(request), incomplete)
 
 
 @app.get('/api/completion/storage_name')
@@ -4705,7 +4753,7 @@ async def complete_storage_name(request: fastapi.Request,
     # Without an authenticated user the server has no identity to scope to
     # (a single-user server, or auth terminated upstream), as for
     # `role_filter.request_owner_scope`.
-    auth_user = request.state.auth_user
+    auth_user = anonymous.principal(request)
 
     def _complete() -> List[str]:
         workspaces_filter = None
@@ -4732,7 +4780,7 @@ def _readable_volume_names_start_with(auth_user: Optional[models.User],
 async def complete_volume_name(request: fastapi.Request,
                                incomplete: str) -> List[str]:
     return await asyncio.to_thread(_readable_volume_names_start_with,
-                                   request.state.auth_user, incomplete)
+                                   anonymous.principal(request), incomplete)
 
 
 @app.get('/api/completion/api_request')

@@ -26,6 +26,7 @@ from sky.server import caller_usage
 from sky.server import config as server_config
 from sky.server import constants as server_constants
 from sky.server import daemons as server_daemons
+from sky.server.auth import anonymous
 from sky.server.auth import loopback
 from sky.server.requests import continue_condition as continue_condition_lib
 from sky.server.requests import executor
@@ -36,6 +37,7 @@ from sky.server.requests import requests as requests_lib
 from sky.server.requests import threads
 from sky.skylet import constants
 from sky.usage import constants as usage_constants
+from sky.utils import common_utils
 from sky.utils import context
 from sky.utils import context_utils
 from sky.utils import timeline
@@ -2408,7 +2410,7 @@ def test_seed_role_if_missing(missing, claimed, seeded):
                               'seed_new_user_role') as seed_new_user_role:
         executor._seed_role_if_missing('user1')
     if seeded:
-        seed_new_user_role.assert_called_once_with('user1')
+        seed_new_user_role.assert_called_once_with('user1', role=None)
     else:
         seed_new_user_role.assert_not_called()
 
@@ -2439,7 +2441,8 @@ def test_override_env_seeds_role_before_workspace_check(
     monkeypatch.setattr(service, 'claim_role_seed_attempt',
                         lambda user_id: True)
 
-    def fake_seed(user_id):
+    def fake_seed(user_id, role=None):
+        del role
         calls.append(('seed', user_id))
         if seed_error is not None:
             raise seed_error
@@ -3333,7 +3336,7 @@ def test_unauthenticated_request_upserts_user(counted_user_upsert):
     _run_override_as_user(authenticated=False)
     # The client chose the id, so a new name for it is a rename, allowed.
     assert counted_user_upsert == [('user-1', True)]
-    executor._seed_role_if_missing.assert_called_once_with('user-1')
+    executor._seed_role_if_missing.assert_called_once_with('user-1', None)
 
 
 def test_authenticated_request_reads_user_for_resolver(counted_user_upsert,
@@ -3380,6 +3383,103 @@ def test_stamp_sets_authenticated_from_auth_user():
 def test_to_kwargs_drops_authenticated():
     body = payloads.RequestBody(env_vars={}, authenticated=True)
     assert 'authenticated' not in body.to_kwargs()
+
+
+def _client_body(**kwargs):
+    return payloads.RequestBody(env_vars={
+        constants.USER_ID_ENV_VAR: 'abcd1234',
+        constants.USER_ENV_VAR: 'client-user',
+    },
+                                **kwargs)
+
+
+@pytest.mark.parametrize('dispatch_role,auth_user,expected', [
+    (None, None, None),
+    ('user', None, 'user'),
+    ('user', models.User(id='abcd1234', name='alice'), None),
+])
+def test_stamp_sets_anonymous_role_from_dispatch_context(
+        dispatch_role, auth_user, expected):
+    """A client cannot pick its own anonymous role."""
+    body = _client_body(anonymous_role='admin')
+    token = anonymous._request_anonymous_role.set(dispatch_role)
+    try:
+        executor.stamp_request_body(body, auth_user=auth_user)
+    finally:
+        anonymous._request_anonymous_role.reset(token)
+    assert body.anonymous_role == expected
+
+
+def test_stamp_system_request_is_not_anonymous(monkeypatch):
+    monkeypatch.setattr(executor.global_user_state, 'add_or_update_user',
+                        lambda *args, **kwargs: None)
+    body = _client_body()
+    token = anonymous._request_anonymous_role.set('user')
+    try:
+        executor.stamp_request_body(body,
+                                    auth_user=None,
+                                    is_skypilot_system=True)
+    finally:
+        anonymous._request_anonymous_role.reset(token)
+    assert body.anonymous_role is None
+
+
+def test_to_kwargs_drops_anonymous_role():
+    assert 'anonymous_role' not in _client_body(
+        anonymous_role='user').to_kwargs()
+
+
+def test_seed_role_if_missing_seeds_the_anonymous_role():
+    service = executor.permission.permission_service
+    with mock.patch.object(service, 'role_seed_missing', return_value=True), \
+            mock.patch.object(service, 'claim_role_seed_attempt',
+                              return_value=True), \
+            mock.patch.object(executor.permission,
+                              'seed_new_user_role') as seed_new_user_role:
+        executor._seed_role_if_missing('user1', 'user')
+    seed_new_user_role.assert_called_once_with('user1', role='user')
+
+
+@pytest.mark.parametrize('anonymous_role', [None, 'user'])
+def test_override_caps_anonymous_request(counted_user_upsert, monkeypatch,
+                                         anonymous_role):
+    """The cap holds for the request's user, and only during the request."""
+
+    def fake_reload(user, request_id, anonymous_role=None, **kwargs):
+        del kwargs
+        common_utils.set_request_context(client_entrypoint=None,
+                                         client_command=None,
+                                         using_remote_api_server=True,
+                                         user=user,
+                                         request_id=request_id,
+                                         anonymous_role=anonymous_role)
+
+    monkeypatch.setattr('sky.server.common.reload_for_new_request', fake_reload)
+    body = payloads.RequestBody(env_vars={
+        constants.USER_ID_ENV_VAR: 'user-1',
+        constants.USER_ENV_VAR: 'alice',
+    },
+                                anonymous_role=anonymous_role)
+    with executor.override_request_env_and_config(
+            body, request_id='not-a-daemon-uuid', request_name='sky.status'):
+        cap = common_utils.get_role_cap()
+    # A new id gets the anonymous role, not the unauthenticated default.
+    executor._seed_role_if_missing.assert_called_once_with(
+        'user-1', anonymous_role)
+    assert cap == (None if anonymous_role is None else ('user-1', 'user'))
+    assert common_utils.get_role_cap() is None
+
+
+def test_override_daemon_request_is_never_capped(
+        stub_override_request_env_deps):
+    body = _client_body(anonymous_role='user')
+    daemon_id = server_daemons.INTERNAL_REQUEST_DAEMONS[0].id
+    with executor.override_request_env_and_config(body,
+                                                  request_id=daemon_id,
+                                                  request_name='daemon'):
+        pass
+    reload = executor.server_common.reload_for_new_request
+    assert reload.call_args.kwargs['anonymous_role'] is None
 
 
 _CALLER_COUNTERS = (

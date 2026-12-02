@@ -36,11 +36,12 @@ _POOLS = {
 }
 
 
-def _request(user_id):
+def _request(user_id, anonymous_role=None):
     request = mock.MagicMock(spec=fastapi.Request)
     request.state = mock.MagicMock()
     request.state.auth_user = (models.User(id=user_id, name=user_id)
                                if user_id is not None else None)
+    request.state.anonymous_role = anonymous_role
     return request
 
 
@@ -73,11 +74,12 @@ def _scoped(roles, visible_pools):
     return stop
 
 
-def _get(user_id, roles, visible_pools=('prod',)):
+def _get(user_id, roles, visible_pools=('prod',), anonymous_role=None):
     stop = _scoped(roles, visible_pools)
     try:
         with mock.patch.object(core, 'get_all_pools', return_value=_POOLS):
-            return pools_server.get_ssh_node_pools(_request(user_id))
+            return pools_server.get_ssh_node_pools(
+                _request(user_id, anonymous_role))
     finally:
         stop()
 
@@ -141,6 +143,13 @@ def test_admin_with_extra_role_is_scoped():
 def test_unauthenticated_read_keeps_secrets():
     # No auth configured: no role to distinguish, same as the RBAC middleware.
     assert _secrets(_get(None, [])) == _ALL_SECRETS
+
+
+def test_anonymous_read_has_no_secrets():
+    # External proxy mode without an identity header: held to its role.
+    pools = _get(None, ['user'], anonymous_role='user')
+    assert _secrets(pools) == []
+    assert set(pools) == {'prod'}
 
 
 def test_update_pools_leaves_other_pools_alone(tmp_path, monkeypatch):

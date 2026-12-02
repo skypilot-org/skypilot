@@ -1744,7 +1744,8 @@ def reload_for_new_request(client_entrypoint: Optional[str],
                            using_remote_api_server: bool,
                            user: 'models.User',
                            request_id: str,
-                           sync_refresh: bool = False) -> None:
+                           sync_refresh: bool = False,
+                           anonymous_role: Optional[str] = None) -> None:
     """Reload modules, global variables, and usage message for a new request.
 
     Must be called within the request's context.
@@ -1752,6 +1753,8 @@ def reload_for_new_request(client_entrypoint: Optional[str],
     Args:
         sync_refresh: Passed to annotations.clear_request_level_cache; True
             when the request shares its process with concurrent requests.
+        anonymous_role: The role an identity-less request is capped to; see
+            `common_utils.get_role_cap`.
     """
     # This should be called first to make sure the logger is up-to-date. A
     # process shared with concurrent requests keeps its one handler, whose
@@ -1772,6 +1775,7 @@ def reload_for_new_request(client_entrypoint: Optional[str],
         using_remote_api_server=using_remote_api_server,
         user=user,
         request_id=request_id,
+        anonymous_role=anonymous_role,
     )
 
     # Clear cache should be called before reload_logger and usage reset,

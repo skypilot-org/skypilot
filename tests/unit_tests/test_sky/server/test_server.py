@@ -1852,6 +1852,8 @@ def _scope_as(monkeypatch, scope):
     """Force request_owner_scope (the single chokepoint) to a given value."""
     monkeypatch.setattr(server.role_filter, 'request_owner_scope',
                         lambda request: scope)
+    monkeypatch.setattr(server.role_filter, 'caller_is_admin',
+                        lambda request: scope is None)
 
 
 def test_api_get_blocks_other_users_request(_request_authz_env, monkeypatch):

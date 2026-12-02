@@ -5,6 +5,7 @@ from typing import Any, Dict, List
 import fastapi
 
 from sky import skypilot_config
+from sky.server.auth import anonymous
 from sky.server.requests import executor
 from sky.server.requests import payloads
 from sky.server.requests import request_names
@@ -17,8 +18,8 @@ router = fastapi.APIRouter()
 
 
 def _scope(request: fastapi.Request) -> visibility.InfraScope:
-    # Unscoped for admins and for requests with no authenticated user.
-    return visibility.scope_for(request.state.auth_user, need_slurm=False)
+    # Unscoped for admins and for unscoped callers.
+    return visibility.scope_for(anonymous.principal(request), need_slurm=False)
 
 
 @router.get('')

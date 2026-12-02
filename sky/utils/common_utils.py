@@ -389,16 +389,23 @@ _CLIENT_ENTRYPOINT_KEY = 'client_entrypoint'
 _USING_REMOTE_API_SERVER_KEY = 'using_remote_api_server'
 _USER_KEY = 'user'
 _REQUEST_ID_KEY = 'request_id'
+_ROLE_CAP_KEY = 'role_cap'
 
 
 def set_request_context(client_entrypoint: Optional[str],
                         client_command: Optional[str],
                         using_remote_api_server: bool,
-                        user: Optional['models.User'], request_id: str) -> None:
+                        user: Optional['models.User'],
+                        request_id: str,
+                        anonymous_role: Optional[str] = None) -> None:
     """Override the current client entrypoint and command.
 
     This is useful when we are on the SkyPilot API server side and we have a
     client entrypoint and command from the client.
+
+    Args:
+        anonymous_role: Caps `user` to this role for the request; see
+            `get_role_cap`.
     """
     # This function will be called in process executor and coroutine executor.
     # context.set_context_var ensures the context is safe in both cases.
@@ -408,6 +415,24 @@ def set_request_context(client_entrypoint: Optional[str],
                             using_remote_api_server)
     context.set_context_var(_USER_KEY, user)
     context.set_context_var(_REQUEST_ID_KEY, request_id)
+    # Set on every request, next to the user, so the cap can neither outlive
+    # its request nor apply to another user.
+    context.set_context_var(
+        _ROLE_CAP_KEY, (user.id, anonymous_role) if
+        (user is not None and anonymous_role is not None) else None)
+
+
+def get_role_cap() -> Optional[Tuple[str, str]]:
+    """(user id, role) when the current request runs without an identity.
+
+    Its user id is the one the client declared, so the request is held to
+    `role` and that id's own role and memberships do not apply.
+    """
+    return context.get_context_var(_ROLE_CAP_KEY)
+
+
+def clear_role_cap() -> None:
+    context.set_context_var(_ROLE_CAP_KEY, None)
 
 
 def get_current_request_id() -> str:

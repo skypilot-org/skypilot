@@ -17,6 +17,7 @@ from sky import models
 from sky import skypilot_config
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.provision.slurm import utils as slurm_utils
+from sky.server.auth import anonymous
 from sky.skylet import constants
 from sky.users import permission
 from sky.utils import common_utils
@@ -155,6 +156,34 @@ def test_workspace_without_its_own_value_uses_the_global_one(config_path):
 def test_admin_and_unauthenticated_are_unscoped(config_path):
     assert visibility.scope_for(None) == visibility.UNSCOPED
     assert visibility.scope_for(_user('admin')) == visibility.UNSCOPED
+
+
+def test_anonymous_sees_public_workspaces_only(config_path):
+    # External proxy mode without an identity header: role `user`, no
+    # memberships, whichever user id its requests declare. In the worker, a
+    # claimed member id of ws-a loses ws-a.
+    common_utils.set_request_context(client_entrypoint=None,
+                                     client_command=None,
+                                     using_remote_api_server=True,
+                                     user=_user('alice'),
+                                     request_id='req')
+    assert visibility.slurm_cluster_names() == ['sc-a']
+    common_utils.set_request_context(client_entrypoint=None,
+                                     client_command=None,
+                                     using_remote_api_server=True,
+                                     user=_user('alice'),
+                                     request_id='req',
+                                     anonymous_role='user')
+    try:
+        assert visibility.slurm_cluster_names() == []
+    finally:
+        common_utils.clear_role_cap()
+    # In the API process: public workspaces only.
+    assert visibility.scope_for(anonymous.ANONYMOUS_USER).slurm == set()
+    permission.permission_service.enforcer.add_policy('*', 'ws-g', '*')
+    scope = visibility.scope_for(anonymous.ANONYMOUS_USER)
+    assert scope.kubernetes == {'ctx-g', 'ssh-pool-a', 'ssh-pool-b'}
+    assert scope.slurm == {'sc-a', 'sc-b'}
 
 
 def test_member_of_nothing_sees_nothing(config_path):

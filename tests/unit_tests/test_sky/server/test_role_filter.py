@@ -172,6 +172,20 @@ def test_request_owner_scope_admin_unscoped(mock_svc):
 def test_request_owner_scope_no_auth_unscoped():
     # No authentication configured -> ownership is unenforceable, unscoped.
     assert role_filter.request_owner_scope(_anonymous_request()) is None
+    assert role_filter.caller_is_admin(_anonymous_request())
+
+
+@mock.patch.object(role_filter.permission, 'permission_service')
+def test_anonymous_role_caller_is_not_admin(mock_svc):
+    # External proxy mode without an identity header: held to its role.
+    _roles_returning(mock_svc, [rbac.RoleName.USER.value])
+    request = _anonymous_request()
+    request.state.anonymous_role = rbac.RoleName.USER.value
+    assert not role_filter.caller_is_admin(request)
+    mock_svc.roles_in_memory.assert_called_with(rbac.ANONYMOUS_SUBJECT)
+    every_user = payloads.RequestCancelBody(request_ids=None, user_id=None)
+    with pytest.raises(fastapi.HTTPException):
+        role_filter.force_caller_scope_cancel_body(request, every_user)
 
 
 @mock.patch.object(role_filter.permission, 'permission_service')

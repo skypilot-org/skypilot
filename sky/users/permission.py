@@ -227,6 +227,34 @@ def _system_role(user_id: str) -> Optional[str]:
     return _system_user_roles().get(user_id)
 
 
+def _capped_role(user_id: str) -> Optional[str]:
+    """The role of a principal held to the anonymous role, or None.
+
+    The anonymous subject itself, or the id the current identity-less request
+    declared (see `common_utils.get_role_cap`): that id's own role and
+    memberships must not apply. Not for seeding, which reads the stored role.
+    """
+    if user_id == rbac.ANONYMOUS_SUBJECT:
+        return rbac.get_default_role()
+    cap = common_utils.get_role_cap()
+    if cap is not None and cap[0] == user_id:
+        return cap[1]
+    return None
+
+
+def _fixed_role(user_id: str) -> Optional[str]:
+    """The role this principal has regardless of the policy, or None."""
+    capped = _capped_role(user_id)
+    return capped if capped is not None else _system_role(user_id)
+
+
+def _member_subject(user_id: str) -> str:
+    """The policy subject whose workspace grants `user_id` holds."""
+    if _capped_role(user_id) is not None:
+        return rbac.ANONYMOUS_SUBJECT
+    return user_id
+
+
 # TODO(hailong): Remove in the release after this one. Older servers cache
 # workspace member checks under this prefix for an hour and rely on writers
 # to clear them, so a rolling update or a rollback would otherwise serve them
@@ -926,7 +954,7 @@ class PermissionService:
         Returns:
             A list of role names that the user has.
         """
-        system_role = _system_role(user_id)
+        system_role = _fixed_role(user_id)
         if system_role is not None:
             # Skips the reload as well, which the server's own identities would
             # otherwise pay on every internal call.
@@ -943,7 +971,7 @@ class PermissionService:
         a caller that reads this cannot reach a different conclusion about a
         principal than one that reads `get_user_roles`.
         """
-        system_role = _system_role(user_id)
+        system_role = _fixed_role(user_id)
         if system_role is not None:
             return [system_role]
         return self._ensure_enforcer().get_roles_for_user(user_id)
@@ -1038,7 +1066,8 @@ class PermissionService:
         roles = self.get_user_roles(user_id)
         if rbac.RoleName.ADMIN.value in roles:
             return None
-        return self._writable(self._workspace_members(workspace_names), user_id)
+        return self._writable(self._workspace_members(workspace_names),
+                              _member_subject(user_id))
 
     def readable_workspace_members_in_memory(
             self, user_id: str,
@@ -1054,7 +1083,7 @@ class PermissionService:
         reload first, and must handle admins itself.
         """
         members = self._workspace_members(workspace_names)
-        readable = (self._writable(members, user_id) |
+        readable = (self._writable(members, _member_subject(user_id)) |
                     self._read_only_visible(workspace_names))
         result = {user_id}
         for workspace_name in readable:
@@ -1355,7 +1384,7 @@ class PermissionService:
         # this process within a few seconds of the database
         # (`start_policy_watcher`).
         enforcer = self._ensure_enforcer()
-        system_role = _system_role(user_id)
+        system_role = _fixed_role(user_id)
         if system_role is not None:
             # Judged by the role the identity carries, so the server can
             # authorize its own calls whatever the policy holds. Evaluated
@@ -1743,7 +1772,8 @@ class PermissionService:
             # no wildcard). The member policies use the '*' action, which grants
             # write (and, implicitly, read).
             enforcer = self._ensure_enforcer()
-            result = enforcer.enforce(user_id, workspace_name, '*')
+            result = enforcer.enforce(_member_subject(user_id), workspace_name,
+                                      '*')
 
         logger.debug(f'Workspace member check: user={user_id}, '
                      f'workspace={workspace_name}, result={result}')

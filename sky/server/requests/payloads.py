@@ -208,6 +208,10 @@ class RequestBody(BasePayload):
     # `stamp_request_body`; a client-sent value is overwritten. Relies on every
     # middleware that sets `request.state.auth_user` ensuring both first.
     authenticated: bool = False
+    # The role a request without an identity is held to in external proxy
+    # mode, None otherwise (see sky.server.auth.anonymous). Set server-side in
+    # `stamp_request_body`; a client-sent value is overwritten.
+    anonymous_role: Optional[str] = None
 
     def __init__(self, **data):
         data['env_vars'] = data.get('env_vars', request_body_env_vars())
@@ -245,6 +249,7 @@ class RequestBody(BasePayload):
         kwargs.pop('workspace_access', None)
         kwargs.pop('from_loopback', None)
         kwargs.pop('authenticated', None)
+        kwargs.pop('anonymous_role', None)
         kwargs.pop('impersonator_id', None)
         kwargs.pop('impersonator_name', None)
         return kwargs

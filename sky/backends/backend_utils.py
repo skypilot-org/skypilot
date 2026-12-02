@@ -303,11 +303,8 @@ def _caller_is_viewer() -> bool:
     if not user_id:
         return False
     try:
-        enforcer = permission.permission_service._ensure_enforcer()  # pylint: disable=protected-access
-    except Exception:  # pylint: disable=broad-except
-        return False
-    try:
-        roles = enforcer.get_roles_for_user(user_id)
+        # In memory, and capped for a request without an identity.
+        roles = permission.permission_service.roles_in_memory(user_id)
     except Exception:  # pylint: disable=broad-except
         return False
     # Admin wins over viewer when both roles are present.

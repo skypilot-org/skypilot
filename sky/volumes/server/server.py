@@ -11,6 +11,7 @@ from sky import exceptions
 from sky import global_user_state
 from sky import models
 from sky import sky_logging
+from sky.server.auth import anonymous
 from sky.server.requests import executor
 from sky.server.requests import payloads
 from sky.server.requests import request_names
@@ -100,7 +101,7 @@ async def volume_delete(request: fastapi.Request,
     """Deletes a volume."""
     # Gated by each volume's own workspace, not the caller's active one, as
     # for clusters. In-process callers do their own checks.
-    auth_user = request.state.auth_user
+    auth_user = anonymous.principal(request)
     if auth_user is not None:
         try:
             await context_utils.to_thread_with_executor(
@@ -159,7 +160,7 @@ async def volume_validate(
     # A 400, not a 403: the SDK only surfaces a synchronous 400 from here.
     with _volume_errors_as_400():
         await context_utils.to_thread_with_executor(
-            None, _check_hostpath_registrable, request.state.auth_user,
+            None, _check_hostpath_registrable, anonymous.principal(request),
             volume_validate_body.volume_type)
     volume_config = {
         'name': volume_validate_body.name,
@@ -201,7 +202,7 @@ async def volume_apply(request: fastapi.Request,
     """Creates or registers a volume."""
     with _volume_errors_as_400():
         await context_utils.to_thread_with_executor(
-            None, _check_hostpath_registrable, request.state.auth_user,
+            None, _check_hostpath_registrable, anonymous.principal(request),
             volume_apply_body.volume_type)
     volume_cloud = volume_apply_body.cloud
     volume_type = volume_apply_body.volume_type

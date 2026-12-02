@@ -55,6 +55,7 @@ from sky.server import daemons
 from sky.server import metrics as metrics_lib
 from sky.server import plugins
 from sky.server import versions
+from sky.server.auth import anonymous
 from sky.server.auth import loopback
 from sky.server.requests import event_loop
 from sky.server.requests import heavy_requests
@@ -1055,6 +1056,7 @@ def override_request_env_and_config(
     original_env = os.environ.copy()
     # Auth already holds the user's row and role; see stamp_request_body.
     authenticated = getattr(request_body, 'authenticated', False)
+    anonymous_role = getattr(request_body, 'anonymous_role', None)
     try:
         if is_daemon:
             # The SkyPilot system user is already upserted at scheduling
@@ -1098,7 +1100,7 @@ def override_request_env_and_config(
                 # created; a logged-in user's row keeps its name.
                 _, user = global_user_state.add_or_update_user(
                     user, return_user=True, allow_rename=True)
-                _seed_role_if_missing(user.id)
+                _seed_role_if_missing(user.id, anonymous_role)
             using_remote_api_server = request_body.using_remote_api_server
 
         # Force color to be enabled.
@@ -1109,7 +1111,8 @@ def override_request_env_and_config(
             using_remote_api_server=using_remote_api_server,
             user=user,
             request_id=request_id,
-            sync_refresh=sync_refresh)
+            sync_refresh=sync_refresh,
+            anonymous_role=None if is_daemon else anonymous_role)
         logger.debug(
             f'override path: {request_body.override_skypilot_config_path}')
         # A new request: forget any workspace left on this (reused) thread.
@@ -1213,6 +1216,7 @@ def override_request_env_and_config(
         # We need to call the save_timeline() since atexit will not be
         # triggered as multiple requests can be sharing the same process.
         timeline.save_timeline()
+        common_utils.clear_role_cap()
         # Restore the original environment variables, so that a new request
         # won't be affected by the previous request, e.g. SKYPILOT_DEBUG
         # setting, etc. This is necessary as our executor is reusing the
@@ -1272,8 +1276,12 @@ def _maybe_observe_request_pending(request: api_requests.Request) -> None:
                                           time.time() - request.created_at)
 
 
-def _seed_role_if_missing(user_id: str) -> None:
+def _seed_role_if_missing(user_id: str,
+                          anonymous_role: Optional[str] = None) -> None:
     """Give the request's user a role if they do not have one yet.
+
+    A new id declared by a request held to `anonymous_role` gets that role,
+    not the admin an unauthenticated id gets by default.
 
     The auth middlewares seed a role when they first see a user, but a request
     that reaches the server without authentication creates the user here. One
@@ -1292,7 +1300,7 @@ def _seed_role_if_missing(user_id: str) -> None:
             service.claim_role_seed_attempt(user_id)):
         return
     try:
-        permission.seed_new_user_role(user_id)
+        permission.seed_new_user_role(user_id, role=anonymous_role)
     except Exception as e:  # pylint: disable=broad-except
         logger.warning(f'Failed to seed a role for user {user_id}: '
                        f'{common_utils.format_exception(e)}')
@@ -1770,8 +1778,11 @@ def stamp_request_body(request_body: payloads.RequestBody,
         request_body.env_vars[constants.USER_ENV_VAR] = auth_user.name
         # The middleware that set `auth_user` ensured its users row and role.
         request_body.authenticated = True
+        request_body.anonymous_role = None
     else:
         request_body.authenticated = False
+        request_body.anonymous_role = (None if is_skypilot_system else
+                                       anonymous.get_request_anonymous_role())
         # Fallback to legacy environment variable based identity if no
         # authentication is set.
         user_id = request_body.env_vars.get(constants.USER_ID_ENV_VAR, '')

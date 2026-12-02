@@ -256,7 +256,7 @@ def _update_workspaces_config(
             # This request may have read the workspaces before the write (e.g.
             # a permission check); the create-time `sky check` must see them.
             _load_workspaces.cache_clear()
-            workspaces_for_user.cache_clear()
+            _workspaces_for_user.cache_clear()
 
             return current_workspaces
     except locks.LockTimeout as e:
@@ -1502,7 +1502,6 @@ def batch_remove_users_from_workspaces(
     return {'succeeded': succeeded, 'failed': failed}
 
 
-@annotations.lru_cache(scope='request', maxsize=1)
 def workspaces_for_user(user_id: str) -> Dict[str, Any]:
     """Returns the workspaces that the user has access to.
 
@@ -1515,6 +1514,15 @@ def workspaces_for_user(user_id: str) -> Dict[str, Any]:
     Returns:
         A map from workspace name to workspace configuration.
     """
+    # The cap changes the answer for the same id, and concurrent requests in
+    # one process share the cache.
+    return _workspaces_for_user(user_id, common_utils.get_role_cap())
+
+
+@annotations.lru_cache(scope='request', maxsize=1)
+def _workspaces_for_user(user_id: str,
+                         role_cap: Optional[Tuple[str, str]]) -> Dict[str, Any]:
+    del role_cap  # Part of the cache key only.
     workspaces = _load_workspaces()
     # Visibility, not usability: this endpoint must also return the workspaces
     # that are only read-only-visible to a non-member, so the dashboard can

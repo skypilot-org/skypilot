@@ -27,6 +27,7 @@ from sky import models
 from sky.metrics import utils as metrics_utils
 from sky.server import constants as server_constants
 from sky.server import server
+from sky.server.auth import anonymous
 from sky.workspaces import core as workspaces_core
 
 
@@ -264,6 +265,20 @@ async def test_local_caller_without_auth_user_is_trusted():
     check.assert_not_called()
     hook.assert_awaited_once()
     lookup.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_anonymous_caller_is_checked_as_anonymous_principal():
+    # External proxy mode: no identity header is not a trusted local caller.
+    websocket = _handler_websocket(None)
+    websocket.state.anonymous_role = 'user'
+    with _proxy_mocks(check_side_effect=_denied,
+                      hook=False) as (check, _, lookup, _):
+        await server.kubernetes_pod_ssh_proxy(websocket,
+                                              'c-a',
+                                              client_version=_REDIRECT_VERSION)
+    check.assert_called_once_with(anonymous.ANONYMOUS_USER, 'c-a')
+    _assert_denied(websocket, lookup)
 
 
 @pytest.mark.asyncio

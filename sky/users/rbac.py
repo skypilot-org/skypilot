@@ -10,6 +10,13 @@ from sky.workspaces import utils as workspaces_utils
 
 logger = sky_logging.init_logger(__name__)
 
+# Policy subject for a request without an identity that runs with the role of
+# `get_default_role()` (see sky.server.auth.anonymous). It holds no casbin
+# grant, so it is a member of public workspaces only. It must stay unclaimable
+# (it fails `common_utils.is_valid_user_hash`), and is never seeded, resynced
+# or written to the users table, so it never shows up in user listings.
+ANONYMOUS_SUBJECT = '_anonymous'
+
 # Default user blocklist for user role.
 # Cannot access workspace/user CUD operations, debug dumps, label GPU nodes (a
 # cluster-admin operation that runs jobs on the cluster), or SSH Node Pool

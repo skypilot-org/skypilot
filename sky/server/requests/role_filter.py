@@ -25,6 +25,7 @@ from typing import Optional
 
 import fastapi
 
+from sky.server.auth import anonymous
 from sky.server.requests import payloads
 from sky.users import permission
 from sky.users import rbac
@@ -43,18 +44,29 @@ def request_owner_scope(request: fastapi.Request) -> Optional[str]:
     Otherwise returns the caller's own user id, so a non-admin only ever
     sees or acts on their own requests.
 
+    A request held to a non-admin anonymous role is not scoped either: the
+    requests it owns are those of the user id each of its bodies declares,
+    and a GET carries none. Use `caller_is_admin` for admin-only actions.
+
     This is the single place that decides request-object visibility; every
     ``/api/{get,stream,status,cancel,completion}`` handler routes its scope
     through here.
     """
-    auth_user = getattr(request.state, 'auth_user', None)
-    if auth_user is None:
+    if caller_is_admin(request):
         return None
+    principal = anonymous.principal(request)
+    assert principal is not None  # unscoped callers count as admin
+    return None if principal is anonymous.ANONYMOUS_USER else principal.id
+
+
+def caller_is_admin(request: fastapi.Request) -> bool:
+    """Whether the caller is an admin, or unscoped (no per-user identity)."""
+    principal = anonymous.principal(request)
+    if principal is None:
+        return True
     # In-memory lookup (no DB roundtrip), matching `_is_viewer`.
-    roles = permission.permission_service.roles_in_memory(auth_user.id)
-    if rbac.RoleName.ADMIN.value in roles:
-        return None
-    return auth_user.id
+    roles = permission.permission_service.roles_in_memory(principal.id)
+    return rbac.RoleName.ADMIN.value in roles
 
 
 def force_caller_scope_cancel_body(
@@ -79,6 +91,14 @@ def force_caller_scope_cancel_body(
     scope = request_owner_scope(request)
     if scope is not None:
         request_cancel_body.user_id = scope
+    elif not caller_is_admin(request):
+        # Anonymous: by id, or the user id it declares, never every user's.
+        if request_cancel_body.request_ids is not None:
+            request_cancel_body.user_id = None
+        elif request_cancel_body.user_id is None:
+            raise fastapi.HTTPException(
+                status_code=403,
+                detail='Only an admin can cancel all requests.')
     elif request_cancel_body.request_ids is not None:
         request_cancel_body.user_id = None
     elif (request_cancel_body.user_id is not None and
@@ -94,12 +114,12 @@ def _is_viewer(request: fastapi.Request) -> bool:
     matching the perf pattern in
     `PermissionService.check_endpoint_permission`.
     """
-    auth_user = getattr(request.state, 'auth_user', None)
-    if auth_user is None:
+    principal = anonymous.principal(request)
+    if principal is None:
         return False
     # Trust the in-memory grouping policy; same source the middleware
     # already consulted to gate this request to here.
-    roles = permission.permission_service.roles_in_memory(auth_user.id)
+    roles = permission.permission_service.roles_in_memory(principal.id)
     # Admin wins over viewer when both roles are present.
     return (rbac.RoleName.VIEWER.value in roles and
             rbac.RoleName.ADMIN.value not in roles)

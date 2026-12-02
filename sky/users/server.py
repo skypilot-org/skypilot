@@ -17,6 +17,7 @@ from sky import models
 from sky import sky_logging
 from sky import skypilot_config
 from sky.server import common as server_common
+from sky.server.auth import anonymous
 from sky.server.requests import payloads
 from sky.skylet import constants
 from sky.users import permission
@@ -138,8 +139,8 @@ def users(request: fastapi.Request) -> List[Dict[str, Any]]:
     workspaces they can read, plus themselves.
 
     The readable workspaces are the ones that decide which clusters and jobs
-    the caller sees. A public one makes every user visible. No authenticated
-    user is treated as admin, as in `GET /users/role`.
+    the caller sees. A public one makes every user visible. An unscoped caller
+    is treated as admin, as in `GET /users/role`.
     """
     all_users = []
     user_list = global_user_state.get_all_users()
@@ -150,7 +151,7 @@ def users(request: fastapi.Request) -> List[Dict[str, Any]]:
         for user_id in user_ids:
             users_to_role[user_id] = role
 
-    auth_user = request.state.auth_user
+    auth_user = anonymous.principal(request)
     # The loop above has just reloaded the policy.
     if auth_user is not None and not _is_admin(
             permission.permission_service.roles_in_memory(auth_user.id)):
@@ -185,7 +186,8 @@ def get_current_user_role(request: fastapi.Request):
     # hash for the request without 'X-Auth-Request-Email' header?
     auth_user = request.state.auth_user
     if auth_user is None:
-        return {'id': '', 'name': '', 'role': rbac.RoleName.ADMIN.value}
+        role = (anonymous.anonymous_role(request) or rbac.RoleName.ADMIN.value)
+        return {'id': '', 'name': '', 'role': role}
     user_roles = permission.permission_service.get_user_roles(auth_user.id)
     return {
         'id': auth_user.id,
@@ -481,7 +483,7 @@ def user_update(request: fastapi.Request,
     target_user_roles = permission.permission_service.get_user_roles(user_id)
     need_update_role = role and (not target_user_roles or
                                  (role != target_user_roles[0]))
-    current_user = request.state.auth_user
+    current_user = anonymous.principal(request)
     if current_user is not None:
         # This is a sync FastAPI handler, so it doesn't go through the
         # executor's reload_for_new_request pipeline that normally
@@ -568,7 +570,7 @@ def user_batch_update(request: fastapi.Request,
                                     detail='user_ids must not be empty')
 
     # Only admin can run a batch role update.
-    current_user = request.state.auth_user
+    current_user = anonymous.principal(request)
     if current_user is not None:
         # Sync FastAPI handler -- see comment in user_update for why we
         # have to set the per-request user context here ourselves.
@@ -719,7 +721,7 @@ def _delete_user(user_id: str) -> None:
 @context.contextual
 def user_delete(request: fastapi.Request,
                 user_delete_body: payloads.UserDeleteBody) -> None:
-    current_user = request.state.auth_user
+    current_user = anonymous.principal(request)
     if current_user is not None:
         # Sync FastAPI handler -- see comment in user_update for why we
         # have to set the per-request user context here ourselves.

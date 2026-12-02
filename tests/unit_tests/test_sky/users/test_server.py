@@ -347,6 +347,41 @@ class TestUsersEndpoints:
             'role': rbac.RoleName.ADMIN.value
         }
 
+    @pytest.mark.parametrize('role', ['user', 'viewer'])
+    def test_get_current_user_role_anonymous(self, mock_request, role):
+        # External proxy mode without an identity header: its role, not admin.
+        mock_request.state.auth_user = None
+        mock_request.state.anonymous_role = role
+        assert server.get_current_user_role(mock_request) == {
+            'id': '',
+            'name': '',
+            'role': role
+        }
+
+    @mock.patch('sky.users.rbac.get_supported_roles')
+    @mock.patch('sky.users.permission.permission_service.get_user_roles')
+    @mock.patch('sky.users.permission.permission_service.update_role')
+    @pytest.mark.parametrize('kwargs', [{
+        'role': 'admin'
+    }, {
+        'password': 'new-password'
+    }])
+    def test_user_update_denied_for_anonymous(self, mock_update_role,
+                                              mock_get_user_roles,
+                                              mock_get_supported_roles,
+                                              mock_request, kwargs):
+        mock_get_supported_roles.return_value = ['admin', 'user']
+        mock_get_user_roles.side_effect = lambda user_id: ['user']
+        mock_request.state.auth_user = None
+        mock_request.state.anonymous_role = 'user'
+        with pytest.raises(fastapi.HTTPException) as exc_info:
+            server.user_update(
+                mock_request,
+                payloads.UserUpdateBody(user_id='test_user', **kwargs))
+        assert exc_info.value.status_code == 403
+        mock_get_user_roles.assert_any_call(rbac.ANONYMOUS_SUBJECT)
+        mock_update_role.assert_not_called()
+
     @mock.patch('sky.users.rbac.get_supported_roles')
     @mock.patch('sky.global_user_state.get_user')
     @mock.patch('sky.global_user_state.set_user_password')
