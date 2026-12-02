@@ -1043,6 +1043,35 @@ tests:
       - matchRegex:
           path: spec.template.spec.containers[0].args[2]
           pattern: "SKYPILOT_LOG_MIRROR_PER_POD_DIR"
+      - matchRegex:
+          path: spec.template.spec.containers[0].args[2]
+          pattern: 'SKYPILOT_LOG_MIRROR_FILE="\$\{SKYPILOT_LOG_MIRROR_PER_POD_DIR\}/server-\$\(date -u \+%Y%m%dT%H%M%SZ\)\.log"'
+
+  - it: should copy to the log mirror from a background process, off the server's output path
+    asserts:
+      # The copier script from files/server_log_mirror.py is written by the
+      # start script and started before tee.
+      - matchRegex:
+          path: spec.template.spec.containers[0].args[2]
+          pattern: "cat > /tmp/server_log_mirror.py <<'SKYPILOT_LOG_MIRROR_PY'\\n\"\"\"Copies the API server's output from a FIFO to a log mirror file\\."
+      - matchRegex:
+          path: spec.template.spec.containers[0].args[2]
+          pattern: "\\n    main\\(\\)\\nSKYPILOT_LOG_MIRROR_PY\\n"
+      - matchRegex:
+          path: spec.template.spec.containers[0].args[2]
+          pattern: 'mkfifo /tmp/skylog-mirror\n(.*\n)*\s*if ! python3 -I -S /tmp/server_log_mirror.py /tmp/skylog-mirror "\$SKYPILOT_LOG_MIRROR_FILE"; then'
+      # tee writes the FIFO, never the mirror file, and keeps running when
+      # the copier exits.
+      - matchRegex:
+          path: spec.template.spec.containers[0].args[2]
+          pattern: 'tee --output-error=warn -a /root/.sky/api_server/server.log /tmp/skylog-mirror < /tmp/skylog &'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[2]
+          pattern: 'tee [^\n]*SKYPILOT_LOG_MIRROR_FILE'
+      # Container start does not touch the mirror volume.
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[2]
+          pattern: 'mkdir -p "\$SKYPILOT_LOG_MIRROR_PER_POD_DIR"'
 
   - it: should resolve mirror sink when serveServerLog is false
     set:
@@ -1051,11 +1080,17 @@ tests:
       - matchRegex:
           path: spec.template.spec.containers[0].args[2]
           pattern: 'if \[ -n "\$\{SKYPILOT_SERVER_LOG_MIRROR_DIR'
+      - matchRegex:
+          path: spec.template.spec.containers[0].args[2]
+          pattern: 'if ! python3 -I -S /tmp/server_log_mirror.py /tmp/skylog-mirror "\$SKYPILOT_LOG_MIRROR_FILE"; then'
       # Mirror-only branch must still set up the FIFO + tee fan-out (gated
       # at runtime by $SKYPILOT_LOG_MIRROR_FILE being non-empty).
       - matchRegex:
           path: spec.template.spec.containers[0].args[2]
-          pattern: 'tee -a "\$SKYPILOT_LOG_MIRROR_FILE" < /tmp/skylog'
+          pattern: 'tee --output-error=warn /tmp/skylog-mirror < /tmp/skylog &'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[2]
+          pattern: 'tee [^\n]*SKYPILOT_LOG_MIRROR_FILE'
       - matchRegex:
           path: spec.template.spec.containers[0].args[2]
           pattern: "exec sky api start .* --foreground"

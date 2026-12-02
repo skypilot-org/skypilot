@@ -320,18 +320,33 @@ spec:
           # <dir>/<HOSTNAME>/server-<UTC_ISO>.log. Survives local logrotate
           # (copytruncate) and pod restarts; placing $HOSTNAME in the path
           # keeps pods from clobbering each other when the dir is shared
-          # (RWX) storage. Mirroring is opportunistic — if directory creation
-          # fails (RO mount, permissions, NFS blip) we log a warning and
-          # carry on rather than crash-loop the API server pod.
+          # (RWX) storage. Mirroring is opportunistic: when the mirror cannot
+          # start or cannot write (RO mount, permissions, NFS outage) it logs
+          # a warning and the API server runs on.
+          #
+          # The mirror dir is usually on a network volume, which can block
+          # for minutes. Neither this script nor the server's output path
+          # touches it: tee writes only local outputs and the FIFO
+          # /tmp/skylog-mirror, and server_log_mirror.py drains that FIFO
+          # into a bounded buffer (dropping the oldest output when full)
+          # while its own thread creates the per-pod dir and appends to the
+          # mirror file.
           # Resolve mirror sink first so both the serveServerLog=true and the
           # =false branch can use it.
           SKYPILOT_LOG_MIRROR_FILE=""
           if [ -n "${SKYPILOT_SERVER_LOG_MIRROR_DIR:-}" ]; then
             SKYPILOT_LOG_MIRROR_PER_POD_DIR="${SKYPILOT_SERVER_LOG_MIRROR_DIR}/${HOSTNAME:-unknown}"
-            if mkdir -p "$SKYPILOT_LOG_MIRROR_PER_POD_DIR"; then
-              SKYPILOT_LOG_MIRROR_FILE="${SKYPILOT_LOG_MIRROR_PER_POD_DIR}/server-$(date -u +%Y%m%dT%H%M%SZ).log"
-            else
-              echo "warning: failed to create log mirror directory $SKYPILOT_LOG_MIRROR_PER_POD_DIR; mirroring disabled" >&2
+            SKYPILOT_LOG_MIRROR_FILE="${SKYPILOT_LOG_MIRROR_PER_POD_DIR}/server-$(date -u +%Y%m%dT%H%M%SZ).log"
+            cat > /tmp/server_log_mirror.py <<'SKYPILOT_LOG_MIRROR_PY'
+          {{- .Files.Get "files/server_log_mirror.py" | trimSuffix "\n" | nindent 10 }}
+          SKYPILOT_LOG_MIRROR_PY
+            rm -f /tmp/skylog-mirror && mkfifo /tmp/skylog-mirror
+            # Returns once the copier holds the FIFO's read end, so tee's
+            # open of the FIFO below does not block; the copier runs on in a
+            # forked child.
+            if ! python3 -I -S /tmp/server_log_mirror.py /tmp/skylog-mirror "$SKYPILOT_LOG_MIRROR_FILE"; then
+              echo "warning: failed to start the server log mirror; mirroring disabled" >&2
+              SKYPILOT_LOG_MIRROR_FILE=""
             fi
           fi
           {{- if .Values.apiService.serveServerLog }}
@@ -340,7 +355,9 @@ spec:
           # allowing tini to send SIGTERM directly to the API server process
           rm -f /tmp/skylog && mkfifo /tmp/skylog
           if [ -n "$SKYPILOT_LOG_MIRROR_FILE" ]; then
-            tee -a /root/.sky/api_server/server.log "$SKYPILOT_LOG_MIRROR_FILE" < /tmp/skylog &
+            # --output-error=warn: if the copier exits, tee reports the broken
+            # FIFO once, drops it and keeps writing server.log and stdout.
+            tee --output-error=warn -a /root/.sky/api_server/server.log /tmp/skylog-mirror < /tmp/skylog &
           else
             tee -a /root/.sky/api_server/server.log < /tmp/skylog &
           fi
@@ -350,8 +367,10 @@ spec:
             # Mirror without local server.log. Still route through a FIFO so
             # tee can fan out; tee's stdout inherits the container's stdout,
             # so k8s pod logs continue to work just like the no-mirror case.
+            # --output-error=warn: if the copier exits, tee reports the broken
+            # FIFO once, drops it and keeps writing stdout.
             rm -f /tmp/skylog && mkfifo /tmp/skylog
-            tee -a "$SKYPILOT_LOG_MIRROR_FILE" < /tmp/skylog &
+            tee --output-error=warn /tmp/skylog-mirror < /tmp/skylog &
             exec sky api start {{ include "skypilot.apiArgs" . }} --foreground > /tmp/skylog 2>&1
           else
             exec sky api start {{ include "skypilot.apiArgs" . }} --foreground
