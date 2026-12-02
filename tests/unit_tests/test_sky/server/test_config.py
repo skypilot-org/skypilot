@@ -121,7 +121,7 @@ def _permanent_worker_memory_gb(c: 'config.ServerConfig') -> float:
     """Memory the permanent processes of a ServerConfig are budgeted to use."""
     # +1 for the parent process running the main event loop.
     return (
-        (c.num_server_workers + 1) * config.SERVER_WORKER_MEM_GB +
+        (c.num_server_workers + 1) * config.server_worker_mem_gb() +
         c.long_worker_config.garanteed_parallelism * config.LONG_WORKER_MEM_GB +
         c.short_worker_config.garanteed_parallelism *
         config.SHORT_WORKER_MEM_GB)
@@ -854,7 +854,7 @@ class TestExtractIdentityFromJwt:
         token = pyjwt.encode(payload, 'secret', algorithm='HS256')
 
         result = _extract_identity_from_jwt(token, 'email')
-        assert result == 'test@example.com'
+        assert result == ('test@example.com', None)
 
     def test_extract_sub_from_valid_jwt(self):
         """Test extracting sub claim from a valid JWT."""
@@ -864,31 +864,31 @@ class TestExtractIdentityFromJwt:
         token = pyjwt.encode(payload, 'secret', algorithm='HS256')
 
         result = _extract_identity_from_jwt(token, 'sub')
-        assert result == '12345'
+        assert result == ('12345', None)
 
     def test_extract_missing_claim_returns_none(self):
-        """Test extracting a missing claim returns None."""
+        """A missing claim gives no identity, with the claim-missing reason."""
         from sky.server.server import _extract_identity_from_jwt
 
         payload = {'sub': '12345'}
         token = pyjwt.encode(payload, 'secret', algorithm='HS256')
 
         result = _extract_identity_from_jwt(token, 'email')
-        assert result is None
+        assert result == (None, 'jwt_claim_missing')
 
     def test_invalid_jwt_returns_none(self):
         """Test that an invalid JWT returns None."""
         from sky.server.server import _extract_identity_from_jwt
 
         result = _extract_identity_from_jwt('not-a-valid-jwt', 'email')
-        assert result is None
+        assert result == (None, 'jwt_decode_error')
 
     def test_empty_jwt_returns_none(self):
         """Test that an empty JWT returns None."""
         from sky.server.server import _extract_identity_from_jwt
 
         result = _extract_identity_from_jwt('', 'email')
-        assert result is None
+        assert result == (None, 'jwt_decode_error')
 
     def test_padded_alb_style_jwt(self):
         """Segments padded with '=' (as the AWS ALB emits) still decode.
@@ -906,8 +906,9 @@ class TestExtractIdentityFromJwt:
         # The fixture must carry the shape that trips strict decoders.
         assert token.rsplit('.', maxsplit=1)[-1].endswith('==')
 
-        assert _extract_identity_from_jwt(token, 'email') == 'test@example.com'
-        assert _extract_identity_from_jwt(token, 'sub') == '12345'
+        assert _extract_identity_from_jwt(token,
+                                          'email') == ('test@example.com', None)
+        assert _extract_identity_from_jwt(token, 'sub') == ('12345', None)
 
     def test_strip_jwt_padding_keeps_compact_tokens(self):
         """Stripping is a no-op on compact tokens and maps padded to compact."""
@@ -924,7 +925,7 @@ class TestExtractIdentityFromJwt:
 
         with _capture_sky_logs(caplog, server.logger.name, logging.WARNING):
             assert server._extract_identity_from_jwt(  # pylint: disable=protected-access
-                'not-a-valid-jwt', 'email') is None
+                'not-a-valid-jwt', 'email') == (None, 'jwt_decode_error')
         assert any('Failed to decode JWT from header' in record.getMessage()
                    for record in caplog.records)
 
@@ -1050,3 +1051,29 @@ class TestExtractUserFromHeader:
         assert user is not None
         assert user.name == 'jwt-user@example.com'
         assert user.id == hashlib.md5(b'jwt-user@example.com').hexdigest()[:8]
+
+
+@mock.patch('sky.utils.common_utils.get_mem_size_gb', return_value=48)
+@mock.patch('sky.utils.common_utils.get_cpu_count', return_value=12)
+def test_memory_aware_sizing_uses_server_worker_mem_override(
+        cpu_count, mem_size_gb):
+    """A larger server worker estimate leaves less memory for short workers."""
+    with _memory_aware_sizing(), mock.patch.dict(
+            os.environ,
+        {skylet_constants.ENV_VAR_SERVER_UVICORN_WORKER_MEM_GB: '0.7'}):
+        c = config.compute_server_config(deploy=True, quiet=True)
+        committed_gb = _permanent_worker_memory_gb(c)
+    # 13 resident server processes at 0.7GB = 9.1GB, less the 2GB min-avail
+    # reserve, comes off the top.
+    assert c.long_worker_config.garanteed_parallelism == 24
+    assert c.short_worker_config.garanteed_parallelism == 97
+    assert committed_gb <= 48
+
+
+@pytest.mark.parametrize('raw', ['abc', '0', '-1', 'nan', 'inf'])
+def test_server_worker_mem_override_rejects_invalid(raw):
+    with mock.patch.dict(
+            os.environ,
+        {skylet_constants.ENV_VAR_SERVER_UVICORN_WORKER_MEM_GB: raw}):
+        with pytest.raises(ValueError, match='UVICORN_WORKER_MEM_GB'):
+            config.server_worker_mem_gb()

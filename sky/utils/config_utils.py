@@ -8,6 +8,8 @@ from sky.utils import yaml_utils
 
 logger = sky_logging.init_logger(__name__)
 
+_MISSING = object()
+
 _REGION_CONFIG_CLOUDS = ['nebius', 'oci']
 
 # Kubernetes API use list to represent dictionary fields with patch strategy
@@ -72,11 +74,14 @@ class Config(Dict[str, Any]):
         Returns:
             The value of the nested key, or 'default_value' if not found.
         """
-        config = copy.deepcopy(self)
-        if override_configs is not None:
-            config = _recursive_update(config, override_configs,
-                                       allowed_override_keys,
-                                       disallowed_override_keys)
+        if override_configs is None:
+            # Nothing is merged, so only the result needs copying.
+            value = _get_nested(self, keys, _MISSING)
+            return default_value if value is _MISSING else copy.deepcopy(value)
+        config = _copy_for_lookup(self, keys, override_configs)
+        config = _recursive_update(config, override_configs,
+                                   allowed_override_keys,
+                                   disallowed_override_keys)
         return _get_nested(config, keys, default_value, pop=False)
 
     def set_nested(self, keys: Tuple[str, ...], value: Any) -> None:
@@ -251,7 +256,11 @@ def _recursive_update(
         allowed_override_keys: Optional[List[Tuple[str, ...]]] = None,
         disallowed_override_keys: Optional[List[Tuple[str,
                                                       ...]]] = None) -> Config:
-    """Recursively updates base configuration with override configuration"""
+    """Recursively updates base configuration with override configuration
+
+    Writes only to keys the override names, or inside lists: get_nested's
+    partial copy (_copy_for_lookup) relies on this.
+    """
 
     def _update_k8s_config(
         base_config: Config,
@@ -293,6 +302,31 @@ def _recursive_update(
         else:
             base_config[key] = value
     return base_config
+
+
+def _copy_for_lookup(config: Config, keys: Tuple[str, ...],
+                     override: Any) -> Config:
+    """Copies only what a get_nested lookup returns or an override mutates.
+
+    Deep-copies the looked-up subtree and every off-path key the override
+    names; the rest stays shared with `config`, since a full deepcopy made
+    every lookup O(number of workspaces). Dicts on the path are shallow-copied.
+    """
+    if not keys:
+        return copy.deepcopy(config)
+    new = copy.copy(config)
+    touched = set(override) if isinstance(override, dict) else set()
+    touched.add(keys[0])
+    for key in touched:
+        if key not in config:
+            continue
+        if key == keys[0] and isinstance(config[key], dict):
+            sub_override = (override.get(key)
+                            if isinstance(override, dict) else None)
+            new[key] = _copy_for_lookup(config[key], keys[1:], sub_override)
+        else:
+            new[key] = copy.deepcopy(config[key])
+    return new
 
 
 def _get_nested(configs: Optional[Dict[str, Any]],
@@ -371,6 +405,9 @@ def merge_k8s_configs(
     container in the override does not have a 'name' field, it is merged
     into the first container in the base config (legacy behavior). If the
     container has a 'name' field, patch merge by name is used.
+
+    Writes only to keys the override names, or inside lists: get_nested's
+    partial copy (_copy_for_lookup) relies on this.
     """
     for key, value in override_config.items():
         (next_allowed_override_keys, next_disallowed_override_keys
@@ -389,7 +426,7 @@ def merge_k8s_configs(
                 patch_merge_key = _PATCH_MERGE_KEYS[key]
                 if patch_merge_key is None:
                     # Atomic list field (e.g., args, command) - replace entirely
-                    base_config[key] = value
+                    base_config[key] = copy.deepcopy(value)
                 else:
                     for override_item in value:
                         override_item_name = override_item.get(patch_merge_key)
@@ -400,10 +437,14 @@ def merge_k8s_configs(
                                  if v.get(patch_merge_key) == override_item_name
                                 ), None)
                             if existing_base_item is not None:
+                                if key == 'env':
+                                    _drop_replaced_env_source(
+                                        existing_base_item, override_item)
                                 merge_k8s_configs(existing_base_item,
                                                   override_item)
                             else:
-                                base_config[key].append(override_item)
+                                base_config[key].append(
+                                    copy.deepcopy(override_item))
                         elif key == 'containers' and base_config[key]:
                             # Backward compatibility for containers: if no name
                             # is specified, merge into the first container
@@ -412,11 +453,41 @@ def merge_k8s_configs(
                                               next_allowed_override_keys,
                                               next_disallowed_override_keys)
                         else:
-                            base_config[key].append(override_item)
+                            base_config[key].append(
+                                copy.deepcopy(override_item))
             else:
-                base_config[key].extend(value)
+                base_config[key].extend(copy.deepcopy(value))
         else:
-            base_config[key] = value
+            # Copies keep a later layer's merge (which may drop keys) from
+            # changing the caller's override in place.
+            base_config[key] = copy.deepcopy(value)
+
+
+def _drop_replaced_env_source(base_item: Dict[str, Any],
+                              override_item: Dict[str, Any]) -> None:
+    """Drops the base env var's source when the override sets another one.
+
+    An env var takes exactly one source, so merging a literal over a
+    valueFrom (or a fieldRef over a configMapKeyRef) would yield one that
+    Kubernetes rejects. A valueFrom of the same kind still deep-merges, e.g.
+    adding `optional: true` to an existing secretKeyRef.
+    """
+    override_value = override_item.get('value')
+    override_from = override_item.get('valueFrom')
+    # Malformed or empty sources fall through to the plain merge, which
+    # rejects a non-dict valueFrom and treats {} as a no-op, as before.
+    sets_value = (override_value is not None and
+                  not isinstance(override_value, (dict, list)))
+    sets_from = isinstance(override_from, dict) and bool(override_from)
+    if not (sets_value or sets_from):
+        return
+    base_item.pop('value', None)
+    base_from = base_item.get('valueFrom')
+    same_kind = (not sets_value and isinstance(base_from, dict) and
+                 isinstance(override_from, dict) and
+                 set(base_from) == set(override_from))
+    if not same_kind:
+        base_item.pop('valueFrom', None)
 
 
 def get_cloud_config_value_from_dict(dict_config: Dict[str, Any],

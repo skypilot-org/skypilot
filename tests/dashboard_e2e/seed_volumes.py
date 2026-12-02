@@ -236,12 +236,12 @@ def _api_result(admin_api: requests.Session, resp: requests.Response) -> Any:
 
 @pytest.fixture
 def make_workspace(admin_api: requests.Session,
-                   uid: str) -> Iterator[Callable[[str], str]]:
-    """Create a public workspace named ``<uid>-<label>`` through the API;
-    returns its id. Deleted afterwards."""
+                   uid: str) -> Iterator[Callable[..., str]]:
+    """Create a workspace named ``<uid>-<label>`` through the API, public
+    unless ``config`` says otherwise; returns its id. Deleted afterwards."""
     created: List[str] = []
 
-    def make(label: str) -> str:
+    def make(label: str, **config: Any) -> str:
         name = f'{uid}-{label}'
         result = _api_result(
             admin_api,
@@ -249,7 +249,7 @@ def make_workspace(admin_api: requests.Session,
                 f'{admin_api.base_url}/workspaces/create',  # type: ignore[attr-defined]
                 json={
                     'workspace_name': name,
-                    'config': {}
+                    'config': config
                 },
                 timeout=60))
         ids = [k for k, v in (result or {}).items() if v.get('name') == name]

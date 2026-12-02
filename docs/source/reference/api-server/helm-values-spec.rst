@@ -84,6 +84,8 @@ Below is the available helm value keys and the default value of each key:
     :ref:`imagePullPolicy <helm-values-apiService-imagePullPolicy>`: Always
 
   :ref:`auth <helm-values-auth>`:
+    :ref:`allowUnauthenticated <helm-values-auth-allowUnauthenticated>`: false
+    :ref:`providedExternally <helm-values-auth-providedExternally>`: false
     :ref:`oauth <helm-values-auth-oauth>`:
       :ref:`enabled <helm-values-auth-oauth-enabled>`: false
       :ref:`oidc-issuer-url <helm-values-auth-oauth-oidc-issuer-url>`: null
@@ -103,6 +105,9 @@ Below is the available helm value keys and the default value of each key:
       :ref:`headerName <helm-values-auth-externalProxy-headerName>`: 'X-Auth-Request-Email'
       :ref:`headerFormat <helm-values-auth-externalProxy-headerFormat>`: 'plaintext'
       :ref:`jwtIdentityClaim <helm-values-auth-externalProxy-jwtIdentityClaim>`: 'sub'
+      :ref:`upstreamSecretName <helm-values-auth-externalProxy-upstreamSecretName>`: null
+      :ref:`upstreamSecret <helm-values-auth-externalProxy-upstreamSecret>`: null
+      :ref:`requireDirectAccessProtection <helm-values-auth-externalProxy-requireDirectAccessProtection>`: null
 
   :ref:`storage <helm-values-storage>`:
     :ref:`enabled <helm-values-storage-enabled>`: true
@@ -118,6 +123,8 @@ Below is the available helm value keys and the default value of each key:
     :ref:`unified <helm-values-ingress-unified>`: false
     :ref:`authSecret <helm-values-ingress-authSecret>`: null
     :ref:`authCredentials <helm-values-ingress-authCredentials>`: null
+    :ref:`upstreamAuthEnabled <helm-values-ingress-upstreamAuthEnabled>`: true
+    :ref:`upstreamSecret <helm-values-ingress-upstreamSecret>`: null
     :ref:`host <helm-values-ingress-host>`: null
     :ref:`path <helm-values-ingress-path>`: '/'
     :ref:`ingressClassName <helm-values-ingress-ingressClassName>`: nginx
@@ -138,6 +145,13 @@ Below is the available helm value keys and the default value of each key:
       :ref:`cookie-expire <helm-values-ingress-oauth2-proxy-cookie-expire>`: null
     :ref:`tls <helm-values-ingress-tls>`:
       :ref:`enabled <helm-values-ingress-tls-enabled>`: false
+
+  :ref:`networkPolicy <helm-values-networkPolicy>`:
+    :ref:`enabled <helm-values-networkPolicy-enabled>`: false
+    :ref:`ingressController <helm-values-networkPolicy-ingressController>`:
+      :ref:`namespaceSelector <helm-values-networkPolicy-ingressController-namespaceSelector>`: null
+      :ref:`podSelector <helm-values-networkPolicy-ingressController-podSelector>`: null
+    :ref:`extraFrom <helm-values-networkPolicy-extraFrom>`: []
 
   :ref:`ingress-nginx <helm-values-ingress-nginx>`:
     :ref:`enabled <helm-values-ingress-nginx-enabled>`: true
@@ -541,6 +555,10 @@ Default: ``null``
 Custom header name for user authentication with auth proxies. This overrides the default ``X-Auth-Request-Email`` header.
 
 This setting is useful when integrating with auth proxies that use different header names for user identification, such as ``X-Remote-User``, ``X-Auth-User``, or custom headers specific to your organization's auth infrastructure.
+
+.. note::
+
+  With basic auth on the ingress (:ref:`ingress.authCredentials <helm-values-ingress-authcredentials>` or :ref:`ingress.authSecret <helm-values-ingress-authsecret>`), the chart strips this header from incoming requests and the API server ignores it, since basic auth carries no per-user identity. If an identity-aware proxy sits in front of the ingress, configure it with :ref:`auth.externalProxy <helm-values-auth-externalProxy>`.
 
 Default: ``null`` (uses ``X-Auth-Request-Email``)
 
@@ -956,6 +974,46 @@ Default: ``10M``
 :ref:`Authentication configuration <api-server-auth>` for the API server.
 
 
+.. _helm-values-auth-allowUnauthenticated:
+
+``auth.allowUnauthenticated``
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Allow deploying the API server with no authentication configured. By default, the chart refuses to install or upgrade unless one of these is set:
+
+- :ref:`ingress.authCredentials <helm-values-ingress-authcredentials>` or :ref:`ingress.authSecret <helm-values-ingress-authsecret>` (basic auth on the ingress)
+- :ref:`ingress.oauth2-proxy.enabled <helm-values-ingress-oauth2-proxy-enabled>` (OAuth2 Proxy on the ingress)
+- :ref:`auth.oauth.enabled <helm-values-auth-oauth-enabled>` (OAuth on the API server)
+- :ref:`auth.externalProxy.enabled <helm-values-auth-externalProxy-enabled>` (an external authenticating proxy)
+- :ref:`auth.providedExternally <helm-values-auth-providedExternally>` (authentication enforced outside this chart, e.g. by an API server plugin)
+
+Without authentication, anyone who can reach the API server has full admin access: any pod in the cluster through the API server Service, and anyone on the internet when the ingress LoadBalancer has a public IP (the default on most managed Kubernetes services). Set this to ``true`` only for deployments that untrusted parties cannot reach.
+
+Default: ``false``
+
+.. code-block:: yaml
+
+  auth:
+    allowUnauthenticated: false
+
+
+.. _helm-values-auth-providedExternally:
+
+``auth.providedExternally``
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Declare that authentication for the API server is enforced by something outside this chart, for example an API server plugin. This satisfies the chart's "no authentication configured" check (see :ref:`auth.allowUnauthenticated <helm-values-auth-allowUnauthenticated>`) without the unauthenticated-access warning.
+
+Setting this does not enable any authentication by itself: only set it when the external mechanism rejects unauthenticated requests.
+
+Default: ``false``
+
+.. code-block:: yaml
+
+  auth:
+    providedExternally: true
+
+
 .. _helm-values-auth-oauth:
 
 ``auth.oauth``
@@ -1268,6 +1326,76 @@ Default: ``'sub'``
       jwtIdentityClaim: 'email'
 
 
+.. _helm-values-auth-externalProxy-upstreamSecretName:
+
+``auth.externalProxy.upstreamSecretName``
+'''''''''''''''''''''''''''''''''''''''''
+
+Name of a Secret in the release namespace that holds a shared secret in its ``secret`` key. Your external authenticating proxy must send the same value in the ``X-SkyPilot-Proxy-Auth`` header on every request. When this is set, the API server rejects requests that do not carry it. Without it, a pod in the cluster can connect to the API server's ClusterIP Service directly, bypassing your proxy, and send any identity header (or none, which is treated as an administrator).
+
+With ``auth.externalProxy`` enabled and neither ``upstreamSecretName``, :ref:`upstreamSecret <helm-values-auth-externalProxy-upstreamSecret>` nor :ref:`networkPolicy.enabled <helm-values-networkPolicy-enabled>` set, a new install is refused and an upgrade of an existing release prints a warning; see :ref:`requireDirectAccessProtection <helm-values-auth-externalProxy-requireDirectAccessProtection>`. The chart's own ingress never sends this secret in external-proxy mode, because it does not authenticate users; only your proxy does. If your proxy cannot add a custom header, restrict access to the API server with :ref:`networkPolicy <helm-values-networkPolicy>` instead (on EKS behind an AWS ALB, see the caveat there: Security Groups for Pods are usually the only way).
+
+The Secret must exist before the API server starts: a missing Secret or ``secret`` key keeps the pod from starting, rather than silently turning the check off. Restart the API server after rotating the value, and update your proxy at the same time; requests fail with ``401`` in between. Treat the value like an administrator password: anyone who can read the Secret or your proxy configuration can act as an administrator.
+
+Default: ``null``
+
+.. code-block:: bash
+
+  kubectl -n skypilot create secret generic my-gateway-secret \
+    --from-literal=secret=$(openssl rand -hex 16)
+
+.. code-block:: yaml
+
+  auth:
+    externalProxy:
+      enabled: true
+      upstreamSecretName: my-gateway-secret
+
+Then configure the same value in your proxy, for example in nginx (``proxy_set_header X-SkyPilot-Proxy-Auth "<value>";``) or an Istio ``VirtualService`` (``headers.request.set``). Read it back with ``kubectl -n skypilot get secret my-gateway-secret -o jsonpath='{.data.secret}' | base64 -d``.
+
+To roll this out without downtime, first add the header in your proxy (the API server ignores it until the check is on), then set ``upstreamSecretName``.
+
+.. _helm-values-auth-externalProxy-upstreamSecret:
+
+``auth.externalProxy.upstreamSecret``
+'''''''''''''''''''''''''''''''''''''
+
+The shared secret as a literal value, instead of a Secret you manage. It must be at least 32 letters and digits (``[A-Za-z0-9]``). The chart stores it in the ``<release>-upstream-secret`` Secret and restarts the API server when it changes. Prefer :ref:`upstreamSecretName <helm-values-auth-externalProxy-upstreamSecretName>` so the value stays out of your values files. Set only one of the two.
+
+Default: ``null``
+
+.. code-block:: yaml
+
+  auth:
+    externalProxy:
+      enabled: true
+      upstreamSecret: "<a long random string>"
+
+
+.. _helm-values-auth-externalProxy-requireDirectAccessProtection:
+
+``auth.externalProxy.requireDirectAccessProtection``
+''''''''''''''''''''''''''''''''''''''''''''''''''''
+
+Whether the chart refuses to deploy :ref:`auth.externalProxy <helm-values-auth-externalProxy>` unless something stops other pods from bypassing your proxy: a shared secret (:ref:`upstreamSecretName <helm-values-auth-externalProxy-upstreamSecretName>` or :ref:`upstreamSecret <helm-values-auth-externalProxy-upstreamSecret>`) or :ref:`networkPolicy.enabled <helm-values-networkPolicy-enabled>`. Without either, nothing stops a pod in the cluster from connecting to the API server's ClusterIP Service directly and bypassing your proxy. Such a pod can send any identity header (or none, and be treated as an administrator).
+
+- Unset (the default): a new install (``helm install``, or ``helm upgrade --install`` of a release that does not exist yet) is refused, and an upgrade of an existing release only prints a warning, so existing deployments keep upgrading unchanged.
+- ``true``: upgrades are refused too. We recommend this once the deployment is protected, so that a configuration change cannot silently drop the protection.
+- ``false``: only print a warning, on install and upgrade. Use it if the deployment has clients that reach the API server without going through your proxy by design (for example automation through another gateway), since both the shared secret and a proxy-only NetworkPolicy would block them, and you accept the risk.
+
+Argo CD and ``helm template`` render the chart as a new install on every sync, so an existing deployment managed that way is refused until it adds protection or sets this to ``false``. For proxies that cannot add a header on EKS (AWS ALB), see the note under :ref:`networkPolicy <helm-values-networkPolicy>`.
+
+Default: ``null``
+
+.. code-block:: yaml
+
+  auth:
+    externalProxy:
+      enabled: true
+      upstreamSecretName: my-gateway-secret
+      requireDirectAccessProtection: true
+
+
 .. _helm-values-storage:
 
 ``storage``
@@ -1465,6 +1593,46 @@ Default: ``null``
 
   ingress:
     authCredentials: "username:$apr1$encrypted_password"
+
+.. _helm-values-ingress-upstreamAuthEnabled:
+
+``ingress.upstreamAuthEnabled``
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Whether the ingress proves itself to the API server with a shared secret. Only takes effect when authentication is enforced at the ingress (:ref:`basic auth <helm-values-ingress-authCredentials>` or :ref:`OAuth2 Proxy on ingress <helm-values-ingress-oauth2-proxy>`).
+
+When enabled, the chart adds the shared secret to every request the ingress forwards, and the API server rejects requests that do not carry it, such as a pod in the cluster reaching the API server's ClusterIP Service directly instead of through the ingress. Without it, such requests bypass the ingress authentication and are treated as an admin. In basic auth mode, the ingress also drops any client-supplied ``X-Auth-Request-Email`` header, so an authenticated user cannot impersonate another user.
+
+Clients need no changes. Requests the API server makes to itself and ``/api/health`` are unaffected. In-cluster clients should reach the API server through the ingress.
+
+This requires an ingress controller that allows the ``configuration-snippet`` annotation; the ingress-nginx controller installed by this chart does. Set it to ``false`` only if your ingress controller rejects snippets.
+
+Default: ``true``
+
+.. code-block:: yaml
+
+  ingress:
+    upstreamAuthEnabled: true
+
+.. _helm-values-ingress-upstreamSecret:
+
+``ingress.upstreamSecret``
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The shared secret used by :ref:`ingress.upstreamAuthEnabled <helm-values-ingress-upstreamAuthEnabled>`. It must be at least 32 letters and digits (``[A-Za-z0-9]``), since it is embedded in the ingress nginx configuration.
+
+If not set and the OAuth2 Proxy client ID and secret are in your values, it is derived from them, so every render produces the same value, including renders by GitOps tools such as Argo CD or Flux. Otherwise (basic auth via :ref:`ingress.authCredentials <helm-values-ingress-authcredentials>` or :ref:`ingress.authSecret <helm-values-ingress-authsecret>`, or OAuth2 Proxy ``client-details-from-secret``), a random secret is generated on first install, stored in the ``<release>-upstream-secret`` Secret, and reused on later ``helm upgrade``. GitOps tools cannot read that stored value back, so in this setup set ``ingress.upstreamSecret`` explicitly; otherwise every sync generates a new value and restarts the API server.
+
+The secret is never derived from ``ingress.authCredentials``: the htpasswd hash is often treated as low-sensitivity, and deriving from it would let anyone holding the hash reach the API server directly as admin without cracking the password.
+
+To rotate the secret, change it and run ``helm upgrade``, which updates the ingress and restarts the API server together; requests may briefly fail with 401 while the new pods roll out. Anyone who can read the SkyPilot Ingress object can read this value, so treat read access to that Ingress like admin access to the API server.
+
+Default: ``null``
+
+.. code-block:: yaml
+
+  ingress:
+    upstreamSecret: "<a long random string>"
 
 .. _helm-values-ingress-path:
 
@@ -1761,6 +1929,97 @@ Example with TLS enabled using `cert-manager <https://cert-manager.io/docs/>`_:
 
 Enable TLS for the ingress. When enabled, either cert-manager annotation should be provided or a TLS secret with name ``<release-name>-tls-secrets`` should be created in the namespace.
 
+.. _helm-values-networkPolicy:
+
+``networkPolicy``
+~~~~~~~~~~~~~~~~~
+
+Optionally restrict which pods can open connections to the API server.
+
+Authentication enforced at the ingress does not stop a pod inside the cluster from connecting to the API server's ClusterIP Service directly. The shared secret (:ref:`ingress.upstreamAuthEnabled <helm-values-ingress-upstreamAuthEnabled>`) rejects such requests, but it is also stored in the Ingress object, so anyone who can read Ingress objects (the built-in ``view`` ClusterRole can) can read it. With a NetworkPolicy, only the ingress controller and the sources you list can reach the API server port, so a leaked secret is useless from other pods. It also protects deployments that use :ref:`auth.externalProxy <helm-values-auth-externalProxy>`, where no shared secret is involved unless you configure one.
+
+**Recommended on shared clusters**, and wherever people who are not SkyPilot administrators can create pods or read objects in the namespace. It is off by default for two reasons:
+
+- It needs a CNI plugin that enforces NetworkPolicy (for example Calico, Cilium or Azure NPM). On other clusters the policy is accepted but silently not enforced.
+- It blocks every other in-cluster client of the API server. List such clients in :ref:`networkPolicy.extraFrom <helm-values-networkPolicy-extraFrom>`. Prometheus scraping of the metrics port by pods in the same namespace is allowed.
+
+.. note::
+
+  **Amazon EKS behind an AWS Application Load Balancer**: a NetworkPolicy usually cannot let the ALB in while keeping other pods out.
+
+  - With ALB target type ``ip``, the ALB's addresses come from the VPC subnets, and with the Amazon VPC CNI the pods' addresses come from the same subnets. An ``ipBlock`` that admits the ALB therefore admits every pod in those subnets, unless the ALB has dedicated subnets that no pod uses.
+  - EKS enforces NetworkPolicy only after the VPC CNI network policy agent is turned on (``enableNetworkPolicy``); otherwise the policy is accepted but has no effect.
+
+  On EKS, restrict who can reach the API server pods with `Security Groups for Pods <https://docs.aws.amazon.com/eks/latest/userguide/security-groups-for-pods.html>`_ instead: allow the ALB's security group, and the node security group so that kubelet health probes still reach the pods. Security Groups for Pods need Nitro-based instances with ENI trunking enabled (``ENABLE_POD_ENI``). The chart does not manage those; with them in place, the NetworkPolicy is not needed.
+
+.. _helm-values-networkPolicy-enabled:
+
+``networkPolicy.enabled``
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Create the NetworkPolicy.
+
+Default: ``false``
+
+.. code-block:: yaml
+
+  networkPolicy:
+    enabled: true
+
+.. _helm-values-networkPolicy-ingressController:
+
+``networkPolicy.ingressController``
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Which pods count as the ingress controller (or, with :ref:`auth.externalProxy <helm-values-auth-externalProxy>`, your proxy). By default this is the ingress-nginx controller installed by this chart. When ``ingress-nginx.enabled`` is ``false``, set ``namespaceSelector`` (and optionally ``podSelector``) to select your controller or proxy; the chart refuses to render if it cannot tell where it runs, because the policy would block every client.
+
+With :ref:`auth.externalProxy <helm-values-auth-externalProxy>` and no shared secret, the controller installed by this chart is **not** allowed by default, even when ``ingress-nginx.enabled`` is ``true``: it does not authenticate anyone (your proxy does) and may be reachable from outside the cluster, so allowing it would leave the API server open through it. Select your proxy here or in :ref:`networkPolicy.extraFrom <helm-values-networkPolicy-extraFrom>`; the chart refuses to render if you name none.
+
+.. _helm-values-networkPolicy-ingressController-namespaceSelector:
+
+``networkPolicy.ingressController.namespaceSelector``
+'''''''''''''''''''''''''''''''''''''''''''''''''''''
+
+A Kubernetes label selector for the namespace of the controller.
+
+Default: ``null``
+
+.. code-block:: yaml
+
+  networkPolicy:
+    enabled: true
+    ingressController:
+      namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ingress-nginx
+
+.. _helm-values-networkPolicy-ingressController-podSelector:
+
+``networkPolicy.ingressController.podSelector``
+'''''''''''''''''''''''''''''''''''''''''''''''
+
+A Kubernetes label selector for the controller's pods. Combined with ``namespaceSelector`` when both are set.
+
+Default: ``null``
+
+.. _helm-values-networkPolicy-extraFrom:
+
+``networkPolicy.extraFrom``
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Additional allowed sources, as standard NetworkPolicy ``from`` entries (``podSelector``, ``namespaceSelector`` or ``ipBlock``). Use it for anything else that must reach the API server directly, such as an external load balancer or an in-cluster client. An ``ipBlock`` admits every source in that range, pods included: check that the range does not also hold pod addresses (see the EKS note under :ref:`networkPolicy <helm-values-networkPolicy>`).
+
+Default: ``[]``
+
+.. code-block:: yaml
+
+  networkPolicy:
+    enabled: true
+    extraFrom:
+      - ipBlock:
+          cidr: 10.0.0.0/8
+
+
 .. _helm-values-ingress-nginx:
 
 ``ingress-nginx``
@@ -1807,6 +2066,8 @@ Default: see the yaml below.
         use-gzip: "true"
         gzip-level: 5
         gzip-min-length: 1000
+        # Disable HTTP/2, which CVE-2026-123007 and CVE-2026-123633 (nginx2root) require.
+        use-http2: "false"
         # Custom HTTP snippet to inject into the ingress-nginx configuration.
         http-snippet: |
           map $http_upgrade $connection_upgrade {

@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import datetime
 import hashlib
+import hmac
 import html
 import json
 import multiprocessing
@@ -15,6 +16,7 @@ import pathlib
 import posixpath
 import re
 import resource
+import secrets
 import shlex
 import shutil
 import socket
@@ -65,6 +67,7 @@ from sky.recipes import server as recipes_rest
 from sky.schemas.api import responses
 from sky.serve import serve_state
 from sky.serve.server import server as serve_rest
+from sky.server import caller_usage
 from sky.server import clean_env as clean_env_module
 from sky.server import common
 from sky.server import config as server_config
@@ -82,7 +85,10 @@ from sky.server import stream_utils
 from sky.server import version_check
 from sky.server import versions
 from sky.server import websocket_utils
+from sky.server.api_reference import routes as api_reference_rest
+from sky.server.api_reference import urls as api_reference_urls
 from sky.server.auth import db_lookup
+from sky.server.auth import impersonation
 from sky.server.auth import loopback
 from sky.server.auth import oauth2_proxy
 from sky.server.auth import sa_token_cache
@@ -95,6 +101,7 @@ from sky.server.requests import preconditions
 from sky.server.requests import request_names
 from sky.server.requests import requests as requests_lib
 from sky.server.requests import role_filter
+from sky.server.requests import threads
 from sky.server.requests import workspace_access
 from sky.skylet import constants
 from sky.skylet import runtime_utils
@@ -122,6 +129,7 @@ from sky.utils import status_lib
 from sky.utils import subprocess_utils
 from sky.utils import ux_utils
 from sky.utils.db import db_utils
+from sky.utils.db import sqlalchemy_deps
 from sky.utils.kubernetes import exec_auth_cache
 from sky.utils.kubernetes import gpu_labeler
 from sky.volumes.server import server as volumes_rest
@@ -142,6 +150,7 @@ else:
 P = ParamSpec('P')
 
 _SERVER_USER_HASH_KEY = 'server_user_hash'
+_INTERNAL_AUTH_TOKEN_DB_KEY = 'internal_auth_token'
 
 logger = sky_logging.init_logger(__name__)
 
@@ -210,6 +219,58 @@ def _bearer_auth_401_response(request: fastapi.Request,
         content=content)
 
 
+def _trusted_proxy_secret() -> Optional[bytes]:
+    """The shared front-proxy secret, or None when enforcement is off.
+
+    Set (by the Helm chart) only when authentication is enforced at the
+    ingress. Unset for local servers, deployments exposed without auth, and
+    deployments using the API server's built-in auth, which all keep the
+    legacy behavior.
+    """
+    secret = os.environ.get(server_constants.TRUSTED_PROXY_SECRET_ENV_VAR, '')
+    if not secret:
+        return None
+    return secret.encode('utf-8')
+
+
+def _is_trusted_proxy_request(request: fastapi.Request) -> bool:
+    """Whether the request is proven to originate from the front proxy.
+
+    True when enforcement is off. When on, only requests presenting the shared
+    secret in the proxy auth header — or the server's own internal requests —
+    are trusted; everything else reached the API server without passing the
+    front proxy, so identity headers it may carry are attacker-controlled.
+    """
+    secret = _trusted_proxy_secret()
+    if secret is None:
+        return True
+    if loopback.is_trusted_local_request(request):
+        return True
+    provided = request.headers.get(server_constants.TRUSTED_PROXY_AUTH_HEADER,
+                                   '')
+    if not provided:
+        return False
+    return hmac.compare_digest(provided.encode('utf-8'), secret)
+
+
+def _trusted_proxy_401_response(request: fastapi.Request):
+    """Return a 401 response for requests that bypassed the front proxy."""
+    middleware_utils.mark_rejection(request,
+                                    middleware_utils.REJECT_REASON_UNAUTHORIZED)
+    middleware_utils.mark_auth_rejection(
+        request, 'Request did not come through the authenticated front proxy.')
+    return fastapi.responses.JSONResponse(
+        status_code=401,
+        headers={
+            'Cache-Control': 'no-store',
+        },
+        content={
+            'detail': ('Authentication required: this API server only accepts '
+                       'requests through its authenticated ingress (or with a '
+                       'service account token / API server credentials).')
+        })
+
+
 def _find_basic_auth_user(username: str,
                           password: str) -> Optional[models.User]:
     """Look up and verify a basic-auth user. Sync: DB query + bcrypt verify.
@@ -255,6 +316,7 @@ async def _try_set_basic_auth_user(request: fastapi.Request):
         return
     if user is not None:
         request.state.auth_user = user
+        request.state.auth_source = metrics_utils.AUTH_SOURCE_BASIC
 
 
 @middleware_utils.websocket_aware
@@ -327,7 +389,8 @@ def _strip_jwt_padding(jwt_token: str) -> str:
         segment.rstrip('=') for segment in jwt_token.strip().split('.'))
 
 
-def _extract_identity_from_jwt(jwt_token: str, claim: str) -> Optional[str]:
+def _extract_identity_from_jwt(
+        jwt_token: str, claim: str) -> Tuple[Optional[str], Optional[str]]:
     """Extract identity claim from a JWT token without verification.
 
     This is for trusted proxy scenarios where the external proxy has already
@@ -338,7 +401,8 @@ def _extract_identity_from_jwt(jwt_token: str, claim: str) -> Optional[str]:
         claim: The claim name to extract (e.g., 'email', 'sub').
 
     Returns:
-        The claim value if found, None otherwise.
+        (claim value, None) if found, otherwise (None, the reason the token
+        is unusable, one of the metrics_utils.AUTH_PROXY_HEADER_* values).
     """
     try:
         # Trusted proxy scenario - skip all verification since the proxy
@@ -349,38 +413,54 @@ def _extract_identity_from_jwt(jwt_token: str, claim: str) -> Optional[str]:
                                    'verify_exp': False,
                                    'verify_aud': False,
                                })
-        return payload.get(claim)
     except pyjwt.exceptions.DecodeError as e:
         # The proxy set the header but it cannot be parsed, so the request
         # proceeds without an identity. That must not be silent.
         logger.warning(f'Failed to decode JWT from header: {e}')
-        return None
+        return None, metrics_utils.AUTH_PROXY_HEADER_JWT_DECODE_ERROR
     except Exception as e:  # pylint: disable=broad-except
         logger.warning(f'Unexpected error decoding JWT: {e}')
-        return None
+        return None, metrics_utils.AUTH_PROXY_HEADER_JWT_DECODE_ERROR
+    identity = payload.get(claim)
+    if not identity:
+        logger.warning(f'JWT from header has no usable {claim!r} claim')
+        return None, metrics_utils.AUTH_PROXY_HEADER_JWT_CLAIM_MISSING
+    return identity, None
 
 
 def _extract_user_from_header(
     request: fastapi.Request,
     proxy_config: server_config.ExternalProxyConfig,
+    count_unusable: bool = False,
 ) -> Optional[models.User]:
     """Extract user identity from request header.
 
     Supports both plaintext headers (e.g., X-Auth-Request-Email) and
-    JWT-encoded headers.
+    JWT-encoded headers. With count_unusable, a header that is present but
+    yields no identity is counted in the unusable-header metric.
     """
     if proxy_config.header_name not in request.headers:
         return None
 
     header_value = request.headers[proxy_config.header_name]
 
-    if proxy_config.header_format == 'jwt':
-        user_name = _extract_identity_from_jwt(header_value,
-                                               proxy_config.jwt_identity_claim)
+    user_name: Optional[str]
+    unusable_reason: Optional[str]
+    if not header_value:
+        user_name, unusable_reason = None, metrics_utils.AUTH_PROXY_HEADER_EMPTY
+    elif proxy_config.header_format == 'jwt':
+        user_name, unusable_reason = _extract_identity_from_jwt(
+            header_value, proxy_config.jwt_identity_claim)
     else:
-        user_name = header_value
+        user_name, unusable_reason = header_value, None
 
     if not user_name:
+        if count_unusable:
+            middleware_utils.record_safely(
+                'an unusable auth proxy header',
+                middleware_utils.increment,
+                metrics_utils.SKY_APISERVER_AUTH_PROXY_HEADER_UNUSABLE_TOTAL,
+                reason=unusable_reason)
         return None
 
     # MD5 only derives a stable user id from the (non-secret) user name;
@@ -428,11 +508,17 @@ def _generate_auth_token(request: fastapi.Request) -> str:
 
 @middleware_utils.websocket_aware
 class InitializeRequestAuthUserMiddleware(middleware_utils.ASGIMiddleware):
+    """Resets the per-request auth state the auth middlewares fill in."""
 
     async def on_request(self, request: fastapi.Request):
         # Make sure that request.state.auth_user is set. Otherwise, we may get a
         # KeyError while trying to read it.
         request.state.auth_user = None
+        # The service account behind an impersonated request, see
+        # ImpersonationMiddleware.
+        request.state.impersonator = None
+        # Which middleware set auth_user, for SKY_APISERVER_REQUEST_AUTH_TOTAL.
+        request.state.auth_source = None
         return None
 
 
@@ -445,7 +531,7 @@ class BasicAuthMiddleware(middleware_utils.ASGIMiddleware):
         if request.state.auth_user is not None:
             return None
 
-        if loopback.is_loopback_request(request):
+        if loopback.is_trusted_local_request(request):
             return None
 
         if request.url.path.startswith('/api/health'):
@@ -490,6 +576,7 @@ class BasicAuthMiddleware(middleware_utils.ASGIMiddleware):
         if user is None:
             return _basic_auth_401_response(request, 'Invalid credentials')
         request.state.auth_user = user
+        request.state.auth_source = metrics_utils.AUTH_SOURCE_BASIC
 
         return None
 
@@ -504,6 +591,15 @@ class BasicAuthMiddleware(middleware_utils.ASGIMiddleware):
 # field, so interval granularity is sufficient; each server process writes at
 # most once per interval per token.
 _SA_LAST_USED_UPDATE_INTERVAL_SECONDS = 60
+
+
+async def _update_token_last_used(token_id: str) -> None:
+    try:
+        await db_lookup.call_with_deadline(
+            global_user_state.update_service_account_token_last_used, token_id,
+            _SA_LAST_USED_UPDATE_INTERVAL_SECONDS)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.debug(f'Failed to update token last used time: {e}')
 
 
 @middleware_utils.websocket_aware
@@ -677,19 +773,14 @@ class BearerTokenMiddleware(middleware_utils.ASGIMiddleware):
                     _SA_LAST_USED_UPDATE_INTERVAL_SECONDS):
                 # The row may be cached: later hits must see it as fresh.
                 token_row['last_used_at'] = int(now)
-                try:
-                    await db_lookup.call_with_deadline(
-                        global_user_state.
-                        update_service_account_token_last_used,
-                        token_row['token_id'],
-                        _SA_LAST_USED_UPDATE_INTERVAL_SECONDS)
-                except Exception as e:  # pylint: disable=broad-except
-                    logger.debug(f'Failed to update token last used time: {e}')
+                asyncio_utils.run_in_background(
+                    _update_token_last_used(token_row['token_id']))
 
             # Set the authenticated user
             auth_user = models.User(id=user_id,
                                     name=user_name or user_info.name)
             request.state.auth_user = auth_user
+            request.state.auth_source = metrics_utils.AUTH_SOURCE_BEARER
 
             logger.debug(f'Authenticated service account: {user_id}')
 
@@ -724,6 +815,104 @@ class BearerTokenMiddleware(middleware_utils.ASGIMiddleware):
 
 
 @middleware_utils.websocket_aware
+class ImpersonationMiddleware(middleware_utils.ASGIMiddleware):
+    """Lets a caller act as another user, as `impersonation.check` allows.
+
+    A request carrying the impersonation header runs as the named user: the
+    user owns what the request creates, and RBAC and workspace checks apply to
+    the user. Every impersonated request is logged with the caller behind it,
+    which stays on `request.state.impersonator`. A refused impersonation is a
+    403 whose detail says why.
+    """
+
+    async def on_request(self, request: fastapi.Request):
+        target = request.headers.get(server_constants.IMPERSONATE_USER_HEADER)
+        if target is None:
+            return None
+        # Clients run a health check before each call; a refusal there would
+        # read as an unreachable server instead of the reason.
+        if request.url.path.startswith('/api/health'):
+            return None
+        caller = request.state.auth_user
+        # Also unset for session cookies, which plugin middleware reads later.
+        if caller is None:
+            return self._reject(
+                request, 'Impersonation requires a service account token.')
+        # Before taking an auth worker, which the other refusals need.
+        try:
+            impersonation.precheck(caller, request.url.path, request.method)
+        except impersonation.Refused as e:
+            return self._reject(request, e.detail)
+        try:
+            user = await db_lookup.call_with_deadline(impersonation.check,
+                                                      caller, target.strip(),
+                                                      request.url.path,
+                                                      request.method)
+        except impersonation.Refused as e:
+            return self._reject(request, e.detail)
+        except asyncio.TimeoutError:
+            logger.error('Impersonation DB lookup timed out')
+            return db_lookup.db_timeout_response(request)
+        except exceptions.ConcurrentWorkerExhaustedError as e:
+            logger.error(
+                f'Concurrent worker exhausted during impersonation: {e}')
+            return db_lookup.worker_exhausted_response(request)
+
+        request_id = getattr(request.state, 'request_id', None)
+        logger.info(f'{caller.name!r} ({caller.id}) is acting as user '
+                    f'{user.name!r} ({user.id}): {request.method} '
+                    f'{request.url.path} (request ID: {request_id})')
+        request.state.impersonator = caller
+        caller_usage.set_impersonator(caller)
+        request.state.auth_user = models.User(id=user.id, name=user.name)
+        return None
+
+    @staticmethod
+    def _reject(request: fastapi.Request,
+                detail: str) -> fastapi.responses.JSONResponse:
+        middleware_utils.mark_rejection(
+            request, middleware_utils.REJECT_REASON_FORBIDDEN)
+        return fastapi.responses.JSONResponse(status_code=403,
+                                              content={'detail': detail})
+
+
+@middleware_utils.websocket_aware
+class TrustedProxyAuthMiddleware(middleware_utils.ASGIMiddleware):
+    """Reject anonymous requests that did not pass the front proxy.
+
+    Only active when the trusted-proxy secret is configured (the Helm chart
+    sets it when authentication is enforced at the ingress). In that mode an
+    anonymous request that lacks the proxy secret bypassed the ingress (e.g.,
+    a pod in the cluster reaching the ClusterIP Service directly), where the
+    legacy behavior would treat it as admin. It is rejected here instead.
+
+    Unaffected: requests authenticated by a service account token or the
+    built-in auth (auth_user is set by then — this middleware runs after all
+    auth middlewares), requests carrying the proxy secret (they passed the
+    ingress, which authenticated them), the server's own internal requests,
+    and /api/health, which stays reachable anonymously for probes.
+
+    With the secret unset (local servers, no-auth deployments, built-in
+    server auth) this middleware passes everything through, preserving the
+    legacy behavior exactly.
+    """
+
+    async def on_request(self, request: fastapi.Request):
+        if _trusted_proxy_secret() is None:
+            return None
+        if request.state.auth_user is not None:
+            # Authenticated by a bearer token, built-in auth, or a verified
+            # proxy identity header.
+            return None
+        if _is_trusted_proxy_request(request):
+            # Passed the front proxy (verified secret) or internal.
+            return None
+        if request.url.path.startswith('/api/health'):
+            return None
+        return _trusted_proxy_401_response(request)
+
+
+@middleware_utils.websocket_aware
 class AuthProxyMiddleware(middleware_utils.ASGIMiddleware):
     """Middleware to handle external auth proxy.
 
@@ -746,7 +935,20 @@ class AuthProxyMiddleware(middleware_utils.ASGIMiddleware):
         if not self.config.enabled:
             return None
 
-        auth_user = _extract_user_from_header(request, self.config)
+        # With the trusted-proxy secret configured, the identity header is
+        # only honored on requests proven to come from the front proxy (or
+        # internal): a request that reached the API server directly could
+        # carry a spoofed header and must not mint an identity.
+        if (_trusted_proxy_secret() is not None and
+                not _is_trusted_proxy_request(request)):
+            return None
+
+        # A header next to an already-authenticated identity is ignored
+        # below, so it is not an unusable one.
+        auth_user = _extract_user_from_header(
+            request,
+            self.config,
+            count_unusable=request.state.auth_user is None)
 
         if request.state.auth_user is not None:
             # Previous middleware is trusted more than this middleware.  For
@@ -777,6 +979,8 @@ class AuthProxyMiddleware(middleware_utils.ASGIMiddleware):
                 logger.error(f'Concurrent worker exhausted during auth proxy '
                              f'user upsert: {e}')
                 return db_lookup.worker_exhausted_response(request)
+            except exceptions.UserIdConflictError as e:
+                return db_lookup.user_id_conflict_response(e, request)
             # Same deadline as the upsert above; see the helper for why a new
             # user's seed is awaited while a returning one's repair is queued.
             failed = await db_lookup.ensure_role_for_authenticated_user(
@@ -787,6 +991,7 @@ class AuthProxyMiddleware(middleware_utils.ASGIMiddleware):
         # Store user info in request.state for access by GET endpoints
         if auth_user is not None:
             request.state.auth_user = auth_user
+            request.state.auth_source = metrics_utils.AUTH_SOURCE_PROXY_HEADER
 
         return None
 
@@ -1086,6 +1291,9 @@ async def lifespan(app: fastapi.FastAPI):  # pylint: disable=redefined-outer-nam
     # Unused: the middleware-order check that used to live here runs at
     # import instead, right after the metrics middleware registration.
     del app
+    threads.count_thread_starts()
+    threads.keep_anyio_worker_threads()
+    await asyncio.to_thread(executor.warm_thread_executors)
     # Startup: Run background tasks. Delete any persisted daemon rows whose
     # ids are no longer in INTERNAL_REQUEST_DAEMONS first (daemon renamed /
     # removed in code), then submit each current daemon.
@@ -1099,6 +1307,7 @@ async def lifespan(app: fastapi.FastAPI):  # pylint: disable=redefined-outer-nam
     asyncio.create_task(cleanup_upload_ids())
     # Start periodic version check task (runs daily)
     asyncio.create_task(version_check.check_versions_periodically())
+    permission.permission_service.start_policy_watcher()
     # Attribute event loop stalls to the code that caused them. Not gated on
     # METRICS_ENABLED: its primary output is a log line, which is the only
     # thing available when debugging a deployment after the fact.
@@ -1292,7 +1501,7 @@ class APIVersionMiddleware(middleware_utils.ASGIMiddleware):
     async def on_request(self, request: fastapi.Request):
         workspace_access.set_request_endpoint(request.url.path, request.method)
         loopback.set_request_from_loopback(
-            loopback.is_loopback_request(request))
+            loopback.is_trusted_local_request(request))
         version_info = versions.check_compatibility_at_server(request.headers)
         # Bypass version handling for backward compatibility with clients prior
         # to v0.11.0, the client will check the version in the body of
@@ -1324,7 +1533,11 @@ class APIVersionMiddleware(middleware_utils.ASGIMiddleware):
             versions.get_local_readable_version())
 
 
-app = fastapi.FastAPI(debug=True, lifespan=lifespan)
+# api_reference serves the documentation pages instead of FastAPI's own.
+app = fastapi.FastAPI(debug=True,
+                      lifespan=lifespan,
+                      docs_url=None,
+                      redoc_url=None)
 # Middleware wraps in the order defined here. E.g., given
 #   app.add_middleware(Middleware1)
 #   app.add_middleware(Middleware2)
@@ -1343,6 +1556,15 @@ app.add_middleware(APIVersionMiddleware)
 # RBACMiddleware must precede all the auth middleware, so it can access
 # request.state.auth_user.
 app.add_middleware(RBACMiddleware)
+# TrustedProxyAuthMiddleware wraps RBACMiddleware: added after it, it runs on
+# the request path after every auth middleware has had its chance to set
+# auth_user (they are all added later), and can reject anonymous requests
+# that bypassed the front proxy before RBAC sees them.
+app.add_middleware(TrustedProxyAuthMiddleware)
+# ImpersonationMiddleware sits between RBACMiddleware and all the auth
+# middleware: it needs the authenticated caller, and RBAC must check the
+# impersonated user.
+app.add_middleware(ImpersonationMiddleware)
 app.add_middleware(InternalDashboardPrefixMiddleware)
 app.add_middleware(GracefulShutdownMiddleware)
 app.add_middleware(PathCleanMiddleware)
@@ -1424,6 +1646,7 @@ app.include_router(ssh_node_pools_rest.router,
                    prefix='/ssh_node_pools',
                    tags=['ssh_node_pools'])
 app.include_router(recipes_rest.router, prefix='/recipes', tags=['recipes'])
+app.include_router(api_reference_rest.router)
 # increase the resource limit for the server
 soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
 resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
@@ -1514,7 +1737,8 @@ async def poll_auth_token(
         raise fastapi.HTTPException(status_code=400,
                                     detail='code_verifier is required')
 
-    auth_token = auth_sessions.auth_session_store.poll_session(code_verifier)
+    auth_token = await asyncio.to_thread(
+        auth_sessions.auth_session_store.poll_session, code_verifier)
 
     if auth_token is None:
         raise fastapi.HTTPException(status_code=404, detail='Session not found')
@@ -1555,7 +1779,8 @@ async def authorize_auth_session(
     auth_token = _generate_auth_token(request)
 
     # Create the session with the token
-    auth_sessions.auth_session_store.create_session(code_challenge, auth_token)
+    await asyncio.to_thread(auth_sessions.auth_session_store.create_session,
+                            code_challenge, auth_token)
 
     return fastapi.responses.JSONResponse(content={'status': 'authorized'},
                                           headers={'Cache-Control': 'no-store'})
@@ -1623,23 +1848,28 @@ async def enabled_clouds(request: fastapi.Request,
 
 @app.get('/enabled_clouds/batch')
 async def enabled_clouds_batch(request: fastapi.Request,
-                               workspaces: str = '',
+                               workspaces: Optional[str] = None,
                                expand: bool = False) -> None:
-    """Gets enabled clouds for multiple workspaces in a single request."""
-    workspace_list = [w.strip() for w in workspaces.split(',') if w.strip()]
+    """Gets enabled clouds for multiple workspaces in a single request.
+
+    Omitting `workspaces` means every workspace visible to the caller, so the
+    URL does not grow with the number of workspaces.
+    """
+    workspace_list = None if workspaces is None else [
+        w.strip() for w in workspaces.split(',') if w.strip()
+    ]
     # API-layer authorization: filter out workspaces the caller cannot access
     # before the request reaches the core function (defense-in-depth).
     auth_user = request.state.auth_user
     if auth_user is not None and workspace_list:
         # Visibility, not usability: reporting a workspace's enabled clouds is a
-        # read, so a read-only-visible workspace must survive this filter (the
-        # dashboard asks for every workspace it can see at once, and dropping
-        # one would fail the whole batch).
-        workspace_list = list(
-            permission.permission_service.get_accessible_workspace_names(
-                auth_user.id,
-                set(workspace_list),
-                action=workspace_constants.WORKSPACE_ACTION_READ))
+        # read, so a read-only-visible workspace must survive this filter.
+        workspace_list = list(await context_utils.to_thread_with_executor(
+            None,
+            permission.permission_service.get_accessible_workspace_names,
+            auth_user.id,
+            set(workspace_list),
+            action=workspace_constants.WORKSPACE_ACTION_READ))
     await executor.schedule_request_async(
         request_id=request.state.request_id,
         request_name=request_names.RequestName.ENABLED_CLOUDS_BATCH,
@@ -1930,9 +2160,16 @@ async def validate(validate_body: payloads.ValidateBody,
         # Apply the client's env and config and resolve the active workspace
         # as for a scheduled request. Load the DAG inside, so that nothing
         # reads the client's env vars before they are sanitized.
+        # This thread belongs to the API server process, which other requests
+        # share: sync_refresh keeps the process-wide log handler instead of
+        # rebuilding it at this client's log level, which would otherwise
+        # leak a debug level into every later request served in this process
+        # (e.g. the server's own debug lines at the top of `sky jobs logs`).
         with executor.override_request_env_and_config(
-                validate_body, request.state.request_id,
-                request_names.AdminPolicyRequestName.VALIDATE.value):
+                validate_body,
+                request.state.request_id,
+                request_names.AdminPolicyRequestName.VALIDATE.value,
+                sync_refresh=True):
             dag = dag_utils.load_dag_from_yaml_str(validate_body.dag)
             with admin_policy_utils.apply_and_use_config_in_current_request(
                     dag,
@@ -2507,16 +2744,16 @@ async def launch(launch_body: payloads.LaunchBody,
     """Launches a cluster or task."""
     request_id = request.state.request_id
     # Only the jobs and serve controllers set these, and they always call a
-    # co-located server over loopback. From anyone else they would let the
-    # caller pick the admin policy request name and the provisioning path.
+    # co-located server. From anyone else they would let the caller pick the
+    # admin policy request name and the provisioning path.
     if ((launch_body.is_launched_by_jobs_controller or
          launch_body.is_launched_by_sky_serve_controller or
          launch_body.extra_launch_context) and
-            not loopback.is_loopback_request(request)):
+            not loopback.is_trusted_local_request(request)):
         peer = request.client.host if request.client else None
         logger.warning(f'Rejected launch request {request_id} for cluster '
                        f'{launch_body.cluster_name!r} from {peer}: '
-                       'controller-only fields set by a non-loopback caller.')
+                       'controller-only fields set by a non-local caller.')
         raise fastapi.HTTPException(
             status_code=403,
             detail='Controller-only launch fields are not accepted from '
@@ -2546,8 +2783,7 @@ async def _reject_cluster_write_for_unauthorized(
 
     This helper only covers the HTTP endpoints. SSH/VSCode go over a websocket,
     which does not pass through here; that path calls the same
-    ``check_cluster_write_permission`` inline in
-    ``_validate_cluster_for_ssh_proxy_ws``.
+    ``check_cluster_write_permission`` in ``_check_ssh_proxy_ws_permission``.
 
     Runs at the API boundary (before a worker is scheduled) so external
     requests are gated while internal ``core.*`` callers (controllers,
@@ -3095,12 +3331,15 @@ async def cluster_events(
 
 
 @app.get('/storage/ls')
-async def storage_ls(request: fastapi.Request) -> None:
-    """Gets the storages."""
+async def storage_ls(request: fastapi.Request,
+                     limit: Optional[int] = None,
+                     after_name: Optional[str] = None) -> None:
+    """Gets the storages; with `limit`, a page by name after `after_name`."""
     await executor.schedule_request_async(
         request_id=request.state.request_id,
         request_name=request_names.RequestName.STORAGE_LS,
-        request_body=payloads.RequestBody(),
+        request_body=payloads.StorageListBody(limit=limit,
+                                              after_name=after_name),
         func=core.storage_ls,
         schedule_type=requests_lib.ScheduleType.SHORT,
         auth_user=request.state.auth_user,
@@ -3218,8 +3457,9 @@ async def api_get(request: fastapi.Request,
     # would make the client retry /api/get itself forever.
     request_error = request_task.get_error()
     if request_error is not None:
-        raise fastapi.HTTPException(status_code=500,
-                                    detail=request_task.encode().model_dump())
+        raise fastapi.HTTPException(
+            status_code=500,
+            detail=request_task.encode_for_client().model_dump())
     if request_task.should_retry:
         # Interrupted by a server version that recorded no error object —
         # including the very rolling update that ships this code, whose
@@ -3231,9 +3471,12 @@ async def api_get(request: fastapi.Request,
                 f'Request {request_id!r} was interrupted by an API server '
                 'restart and will not be resumed. Please re-submit the '
                 'original request.'))
-        raise fastapi.HTTPException(status_code=500,
-                                    detail=request_task.encode().model_dump())
-    return request_task.encode()
+        raise fastapi.HTTPException(
+            status_code=500,
+            detail=request_task.encode_for_client().model_dump())
+    if request_task.has_stored_result:
+        return await asyncio.to_thread(request_task.encode_for_client)
+    return request_task.encode_for_client()
 
 
 @app.get('/api/stream')
@@ -3473,7 +3716,7 @@ async def api_cancel(
     )
 
 
-@app.get('/api/status')
+@app.get('/api/status', response_model=List[payloads.RequestPayload])
 async def api_status(
     request: fastapi.Request,
     request_ids: Optional[List[str]] = fastapi.Query(
@@ -3485,15 +3728,12 @@ async def api_status(
     fields: Optional[List[str]] = fastapi.Query(
         None,
         description=('Fields to get. If None, get all fields except '
-                     'return_value and error. Ignored if request_ids is set.')),
+                     'return_value, error and request_body. Ignored if '
+                     'request_ids is set.')),
     cluster_name: Optional[str] = fastapi.Query(
         None, description='Filter requests by cluster name.'),
-) -> List[payloads.RequestPayload]:
+) -> Union[List[payloads.RequestPayload], fastapi.Response]:
     """Gets the list of requests."""
-    # Scope the request body to the caller: the owner sees it, others get null
-    # (see _request_body_for_display).
-    auth_user = request.state.auth_user
-    caller_user_id = auth_user.id if auth_user is not None else None
     # `fields` is caller-supplied and ends up in the SQL column list. Reject an
     # unknown column here so the client gets a 400 instead of a 500 from the
     # query layer.
@@ -3508,23 +3748,23 @@ async def api_status(
         statuses = None
         if not all_status:
             statuses = requests_lib.RequestStatus.active_statuses()
-        request_tasks = await requests_lib.get_request_tasks_async(
-            req_filter=requests_lib.RequestTaskFilter(
-                status=statuses,
-                cluster_names=[cluster_name] if cluster_name else None,
-                user_id=scope_user_id,
-                exclude_request_names=[
-                    server_constants.REQUEST_NAME_PREFIX + d.value
-                    for d in daemons.HIDDEN_REQUEST_NAMES
-                ],
-                limit=limit,
-                fields=fields or requests_lib.DISPLAY_COLUMNS,
-                sort=True,
-            ))
-        return requests_lib.encode_requests(request_tasks,
-                                            caller_user_id=caller_user_id)
+        req_filter = requests_lib.RequestTaskFilter(
+            status=statuses,
+            cluster_names=[cluster_name] if cluster_name else None,
+            user_id=scope_user_id,
+            exclude_request_names=[
+                server_constants.REQUEST_NAME_PREFIX + d.value
+                for d in daemons.HIDDEN_REQUEST_NAMES
+            ],
+            limit=limit,
+            fields=fields or requests_lib.DISPLAY_COLUMNS,
+            sort=True,
+        )
+        content = await asyncio.to_thread(requests_lib.list_requests_json,
+                                          req_filter)
+        return fastapi.Response(content=content, media_type='application/json')
     else:
-        encoded_request_tasks = []
+        matched_request_tasks = []
         for request_id in request_ids:
             request_tasks = await requests_lib.get_requests_async_with_prefix(
                 request_id, requests_lib.DISPLAY_COLUMNS)
@@ -3535,23 +3775,34 @@ async def api_status(
                 if (scope_user_id is not None and
                         request_task.user_id != scope_user_id):
                     continue
-                encoded_request_tasks.append(
-                    request_task.readable_encode(caller_user_id=caller_user_id))
-        return encoded_request_tasks
+                matched_request_tasks.append(request_task)
+        # Encoding looks up each task's user in the DB.
+        return await asyncio.to_thread(
+            lambda: [task.readable_encode() for task in matched_request_tasks])
 
 
-def _get_local_contexts() -> List[str]:
+def _get_local_contexts(user: Optional[models.User]) -> List[str]:
     """Kubeconfig contexts that point at the API server's own cluster.
 
     Uses the same detection as the metrics federation routes, so the
     dashboard and the federation always agree on which contexts are
     local (their series are queried with cluster="" instead of a
-    context name). Non-blocking: verdicts come from the detection cache,
-    so this never stalls the event loop on a slow context.
+    context name). Verdicts come from the detection cache, so a slow context
+    never stalls it, but listing every workspace's contexts parses the
+    kubeconfig: call it off the event loop. For a non-admin ``user``, only the
+    contexts of the workspaces that user reads are returned.
     """
+    # This worker does not get the executor's per-request config reload; the
+    # federation reloads on every refresh, so match it.
+    common.refresh_workspace_state_for_sync_handler()
     local_contexts, _ = metrics_utils.split_local_remote_contexts(
-        core.get_all_contexts())
-    return local_contexts
+        core.get_every_workspace_contexts())
+    if user is None or permission.is_admin(user.id):
+        return local_contexts
+    workspaces = list(workspaces_core.workspaces_for_user(user.id))
+    readable = (visibility.visible_for_workspaces(workspaces, 'kubernetes') |
+                visibility.visible_for_workspaces(workspaces, 'ssh'))
+    return [c for c in local_contexts if c in readable]
 
 
 @app.get('/kubernetes/allowed_nodes')
@@ -3580,7 +3831,7 @@ async def kubernetes_allowed_nodes(k8s_context: str) -> Dict[str, Any]:
 
 
 @app.get('/dashboard_config')
-async def dashboard_config() -> Dict[str, Any]:
+async def dashboard_config(request: fastapi.Request) -> Dict[str, Any]:
     """Returns admin-configured dashboard settings consumed by the UI.
 
     Exposes the optional `external_links` entries: `regex` entries that
@@ -3592,8 +3843,8 @@ async def dashboard_config() -> Dict[str, Any]:
     render the link; entries without a scope appear on all pages. Also
     exposes `local_contexts` (contexts pointing at the API server's own
     cluster); the field is omitted when detection raises, so the
-    dashboard falls back to its ['in-cluster'] default instead of
-    treating an error as "no local contexts".
+    dashboard keeps its last known list (or its ['in-cluster'] default
+    on first load) instead of treating an error as "no local contexts".
     """
     external_links = skypilot_config.get_nested(('dashboard', 'external_links'),
                                                 [])
@@ -3631,7 +3882,7 @@ async def dashboard_config() -> Dict[str, Any]:
         # keep it off the event loop. Failures must not break the rest of
         # the dashboard config.
         dashboard_settings['local_contexts'] = await asyncio.to_thread(
-            _get_local_contexts)
+            _get_local_contexts, request.state.auth_user)
     except Exception as e:  # pylint: disable=broad-except
         logger.warning('Failed to determine local Kubernetes contexts for '
                        f'the dashboard: {common_utils.format_exception(e)}')
@@ -3662,12 +3913,15 @@ async def list_plugins() -> Dict[str, List[Dict[str, Any]]]:
     # response_model_exclude_unset omits unset fields
     # in the response JSON.
     response_model_exclude_unset=True)
-async def health(request: fastapi.Request) -> responses.APIHealthResponse:
+async def health(request: fastapi.Request,
+                 response: fastapi.Response) -> responses.APIHealthResponse:
     """Checks the health of the API server.
 
     Returns:
         responses.APIHealthResponse: The health response.
     """
+    response.headers.append('Link',
+                            api_reference_urls.catalog_link('/api/health'))
     user = request.state.auth_user
     server_status = common.ApiServerStatus.HEALTHY
     if getattr(request.state, 'anonymous_user', False):
@@ -3740,6 +3994,7 @@ async def health(request: fastapi.Request) -> responses.APIHealthResponse:
         # Whether GET /workspaces/config is restricted to admins (so the
         # dashboard can hide the config UI for non-admins when enabled)
         restrict_config_to_admins=rbac.restrict_config_to_admins(),
+        sync_call_max_limit=executor.get_sync_call_max_limit(),
     )
 
 
@@ -3759,7 +4014,7 @@ def _get_cluster_records_for_ssh(
     # simple cluster validation. This keeps per-call overhead low enough to
     # handle 20+ concurrent WebSocket SSH connections without timeout.
     # core.status runs as the server user, which can read every workspace;
-    # _validate_cluster_for_ssh_proxy_ws checks the caller's access first.
+    # _check_ssh_proxy_ws_permission checks the caller's access first.
     records = core.status(cluster_name, all_users=True, summary_response=True)
     if records:
         return records
@@ -3800,14 +4055,11 @@ async def _get_cluster_and_validate(
     return handle
 
 
-async def _validate_cluster_for_ssh_proxy_ws(
-    websocket: fastapi.WebSocket,
-    cluster_name: str,
-    cloud_type: Type[clouds.Cloud],
-) -> Optional['backends.CloudVmRayResourceHandle']:
-    """Validate the cluster for an already-accepted SSH proxy websocket.
+async def _close_ssh_proxy_ws(websocket: fastapi.WebSocket, cluster_name: str,
+                              detail: str) -> None:
+    """Closes an already-accepted SSH proxy websocket with the error detail.
 
-    The websocket is accepted before this call, so a raised HTTPException
+    The websocket is accepted before the checks run, so a raised HTTPException
     cannot be turned into an HTTP response: Starlette would emit
     ``websocket.http.response.start``, which uvicorn rejects with a
     ``RuntimeError``. On a websocket connection that error is unhandled and
@@ -3815,36 +4067,56 @@ async def _validate_cluster_for_ssh_proxy_ws(
     logs, and the connection is dropped abnormally rather than closed
     cleanly. This is easy to trigger, e.g. a client repeatedly reconnecting
     to a deleted cluster spams the logs with tracebacks. Instead, close the
-    websocket with the error detail as the close reason and return None so
-    the caller can bail out cleanly.
+    websocket with the error detail as the close reason.
+    """
+    logger.info(f'Closing SSH proxy websocket for cluster '
+                f'{cluster_name}: {detail}')
+    # 1008 (policy violation) signals the client that the connection
+    # cannot proceed; the reason carries the human-readable detail. A
+    # websocket close frame payload is capped at 125 bytes (RFC 6455) and
+    # 2 bytes go to the status code, so truncate the reason to 123 bytes
+    # to avoid a serialization error on long details (e.g. long cluster
+    # names) that would itself surface as the same unhandled RuntimeError.
+    reason = detail.encode('utf-8')[:123].decode('utf-8', 'ignore')
+    await websocket.close(code=1008, reason=reason)
+
+
+async def _check_ssh_proxy_ws_permission(websocket: fastapi.WebSocket,
+                                         cluster_name: str) -> bool:
+    """Checks write access to the cluster's own workspace; closes if denied.
+
+    Must run before anything else acts on the cluster, including the SSH
+    redirect hook. A missing auth_user (loopback / local CLI) is trusted.
+    Returns False if the websocket was closed.
+    """
+    auth_user = getattr(websocket.state, 'auth_user', None)
+    if auth_user is None:
+        return True
+    try:
+        await context_utils.to_thread_with_executor(
+            None, workspaces_core.check_cluster_write_permission, auth_user,
+            cluster_name)
+    except exceptions.PermissionDeniedError as e:
+        await _close_ssh_proxy_ws(websocket, cluster_name, str(e))
+        return False
+    return True
+
+
+async def _validate_cluster_for_ssh_proxy_ws(
+    websocket: fastapi.WebSocket,
+    cluster_name: str,
+    cloud_type: Type[clouds.Cloud],
+) -> Optional['backends.CloudVmRayResourceHandle']:
+    """Validate the cluster for an already-accepted SSH proxy websocket.
+
+    Callers must run ``_check_ssh_proxy_ws_permission`` first. On a lookup
+    or validation error, closes the websocket (see ``_close_ssh_proxy_ws``)
+    and returns None so the caller can bail out cleanly.
     """
     try:
-        # SSH into an existing cluster is a write (it grants an interactive
-        # shell / arbitrary code execution), so gate it by the cluster's own
-        # workspace, not the caller's active workspace. auth_user is set on
-        # the connection scope by the websocket-aware auth middleware; a
-        # missing one (loopback / local CLI) is trusted.
-        auth_user = getattr(websocket.state, 'auth_user', None)
-        if auth_user is not None:
-            try:
-                await context_utils.to_thread_with_executor(
-                    None, workspaces_core.check_cluster_write_permission,
-                    auth_user, cluster_name)
-            except exceptions.PermissionDeniedError as e:
-                raise fastapi.HTTPException(status_code=403,
-                                            detail=str(e)) from e
         return await _get_cluster_and_validate(cluster_name, cloud_type)
     except fastapi.HTTPException as e:
-        logger.info(f'Closing SSH proxy websocket for cluster '
-                    f'{cluster_name}: {e.detail}')
-        # 1008 (policy violation) signals the client that the connection
-        # cannot proceed; the reason carries the human-readable detail. A
-        # websocket close frame payload is capped at 125 bytes (RFC 6455) and
-        # 2 bytes go to the status code, so truncate the reason to 123 bytes
-        # to avoid a serialization error on long details (e.g. long cluster
-        # names) that would itself surface as the same unhandled RuntimeError.
-        reason = str(e.detail).encode('utf-8')[:123].decode('utf-8', 'ignore')
-        await websocket.close(code=1008, reason=reason)
+        await _close_ssh_proxy_ws(websocket, cluster_name, str(e.detail))
         return None
 
 
@@ -3860,6 +4132,9 @@ async def kubernetes_pod_ssh_proxy(websocket: fastapi.WebSocket,
     timestamps_supported = client_version is not None and client_version > 21
     logger.info(f'Websocket timestamps supported: {timestamps_supported}, \
         client_version = {client_version}')
+
+    if not await _check_ssh_proxy_ws_permission(websocket, cluster_name):
+        return
 
     # Check if there is a hook wants to redirect this connection.
     if (no_redirect != 1 and websocket_utils.ssh_redirect_hook is not None and
@@ -4062,6 +4337,8 @@ async def slurm_job_ssh_proxy(websocket: fastapi.WebSocket,
     logger.info(f'Websocket timestamps supported: {timestamps_supported}, \
         client_version = {client_version}')
 
+    if not await _check_ssh_proxy_ws_permission(websocket, cluster_name):
+        return
     handle = await _validate_cluster_for_ssh_proxy_ws(websocket, cluster_name,
                                                       clouds.Slurm)
     if handle is None:
@@ -4324,13 +4601,15 @@ async def ssh_interactive_auth(websocket: fastapi.WebSocket,
 
 @app.get('/all_contexts')
 async def all_contexts(request: fastapi.Request) -> None:
-    """Gets all Kubernetes and SSH node pool contexts."""
+    """Gets the Kubernetes and SSH node pool contexts the caller can read."""
 
     await executor.schedule_request_async(
         request_id=request.state.request_id,
         request_name=request_names.RequestName.ALL_CONTEXTS,
         request_body=payloads.RequestBody(),
-        func=core.get_all_contexts,
+        # Without an authenticated user nothing is scoped.
+        func=(core.get_all_contexts if request.state.auth_user is None else
+              core.get_workspace_contexts),
         schedule_type=requests_lib.ScheduleType.SHORT,
         auth_user=request.state.auth_user,
     )
@@ -4385,22 +4664,75 @@ async def download_debug_dump(
 
 
 # === Internal APIs ===
+def _completion_workspaces_filter(
+        auth_user: Optional[models.User]) -> Optional[Set[str]]:
+    """Workspaces whose names `sky status` / `sky volumes ls` would show.
+
+    None (no authenticated user) means every workspace.
+    """
+    if auth_user is None:
+        return None
+    # Read-only visibility comes from the workspace config, which this
+    # process does not reload per request.
+    common.refresh_workspace_state_for_sync_handler()
+    workspaces = set(
+        skypilot_config.get_nested(('workspaces',), default_value={}))
+    workspaces.add(constants.SKYPILOT_DEFAULT_WORKSPACE)
+    return permission.permission_service.get_accessible_workspace_names(
+        auth_user.id,
+        workspaces,
+        action=workspace_constants.WORKSPACE_ACTION_READ)
+
+
+def _readable_cluster_names_start_with(auth_user: Optional[models.User],
+                                       incomplete: str) -> List[str]:
+    """Cluster names to complete: only those `sky status -u` would show."""
+    return global_user_state.get_cluster_names_start_with(
+        incomplete, workspaces_filter=_completion_workspaces_filter(auth_user))
+
+
 @app.get('/api/completion/cluster_name')
-async def complete_cluster_name(incomplete: str,) -> List[str]:
-    return await asyncio.to_thread(
-        global_user_state.get_cluster_names_start_with, incomplete)
+async def complete_cluster_name(request: fastapi.Request,
+                                incomplete: str) -> List[str]:
+    return await asyncio.to_thread(_readable_cluster_names_start_with,
+                                   request.state.auth_user, incomplete)
 
 
 @app.get('/api/completion/storage_name')
-async def complete_storage_name(incomplete: str,) -> List[str]:
-    return await asyncio.to_thread(
-        global_user_state.get_storage_names_start_with, incomplete)
+async def complete_storage_name(request: fastapi.Request,
+                                incomplete: str) -> List[str]:
+    # Completion is a listing: it shows only what `sky storage ls` would.
+    # Without an authenticated user the server has no identity to scope to
+    # (a single-user server, or auth terminated upstream), as for
+    # `role_filter.request_owner_scope`.
+    auth_user = request.state.auth_user
+
+    def _complete() -> List[str]:
+        workspaces_filter = None
+        if auth_user is not None:
+            # This process does not get the executor's per-request config
+            # reload; without it a workspace created after boot is missing.
+            common.refresh_workspace_state_for_sync_handler()
+            workspaces_filter = (
+                workspaces_core.readable_workspace_names_for_user(auth_user.id))
+        return global_user_state.get_storage_names_start_with(
+            incomplete, workspaces_filter)
+
+    return await asyncio.to_thread(_complete)
+
+
+def _readable_volume_names_start_with(auth_user: Optional[models.User],
+                                      incomplete: str) -> List[str]:
+    """Volume names to complete: only those `sky volumes ls` would show."""
+    return global_user_state.get_volume_names_start_with(
+        incomplete, workspaces_filter=_completion_workspaces_filter(auth_user))
 
 
 @app.get('/api/completion/volume_name')
-async def complete_volume_name(incomplete: str,) -> List[str]:
-    return await asyncio.to_thread(
-        global_user_state.get_volume_names_start_with, incomplete)
+async def complete_volume_name(request: fastapi.Request,
+                               incomplete: str) -> List[str]:
+    return await asyncio.to_thread(_readable_volume_names_start_with,
+                                   request.state.auth_user, incomplete)
 
 
 @app.get('/api/completion/api_request')
@@ -4629,6 +4961,22 @@ def _bootstrap_jwt_secret() -> None:
             exc_info=True)
 
 
+def _init_internal_auth(deploy: bool, host: str, port: int) -> None:
+    """Export the internal auth token, its port and whether the server is
+    local-only.
+
+    The token is stored in the database once and reused, so controllers that
+    outlive a server restart keep a valid one, and replicas sharing a database
+    agree on it.
+    """
+    internal_token = global_user_state.get_or_set_system_config(
+        _INTERNAL_AUTH_TOKEN_DB_KEY, secrets.token_urlsafe(32))
+    os.environ[constants.ENV_VAR_INTERNAL_AUTH_TOKEN] = internal_token
+    os.environ[constants.ENV_VAR_INTERNAL_AUTH_PORT] = str(port)
+    local_only = not common.mount_containment_enforced(deploy, host)
+    os.environ[constants.ENV_VAR_SERVER_LOCAL_ONLY] = '1' if local_only else '0'
+
+
 if __name__ == '__main__':
     # Raise the websockets library header limits before importing uvicorn.
     # The env vars are read by websockets.http11 and websockets.legacy.http
@@ -4680,6 +5028,17 @@ if __name__ == '__main__':
     # capture_clean_server_env().
     exec_auth_cache.install()
 
+    # Initialize global user state db
+    db_utils.set_max_connections(1)
+    # Fail with install hint before ORM init (not TypeError on missing SA).
+    sqlalchemy_deps.require_server_dependencies()
+    logger.info('Initializing database engine')
+    global_user_state.initialize_and_get_db()
+    logger.info('Database engine initialized')
+    # Before plugins load, so processes they spawn (plugin daemons) inherit it
+    # too, and before any worker, controller or capture_clean_server_env().
+    _init_internal_auth(cmd_args.deploy, cmd_args.host, cmd_args.port)
+
     # Always load plugin in main process, an edge case is that the main process
     # will also run uvicorn server when num_worker=1 and then the plugins will
     # be installed twice in main process (second time with the uvicorn app).
@@ -4691,11 +5050,6 @@ if __name__ == '__main__':
     # that it is shown only when the API server is started.
     usage_lib.maybe_show_privacy_policy()
 
-    # Initialize global user state db
-    db_utils.set_max_connections(1)
-    logger.info('Initializing database engine')
-    global_user_state.initialize_and_get_db()
-    logger.info('Database engine initialized')
     # Initialize request db
     requests_lib.reset_db_and_logs()
     # Restore the server user hash
@@ -4818,6 +5172,9 @@ if __name__ == '__main__':
         clean_env_module.capture_clean_server_env()
 
         queue_server, workers = executor.start(config)
+        # Before uvicorn spawns its workers: they find the poller's output
+        # through the environment.
+        permission.permission_service.start_policy_version_poller()
 
         logger.info(f'Starting SkyPilot API server, workers={num_workers}')
         # We don't support reload for now, since it may cause leakage of request
