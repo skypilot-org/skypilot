@@ -158,7 +158,7 @@ import sys
 import requests
 
 base, count = sys.argv[1], int(sys.argv[2])
-# Loopback callers get no implicit trust, so authenticate as the admin.
+# A --deploy server does not trust loopback callers; authenticate as the admin.
 auth = (sys.argv[3], sys.argv[4])
 
 
