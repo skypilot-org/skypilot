@@ -1136,7 +1136,7 @@ async def test_middleware_user_metrics_with_basic_auth(
     with patch('sky.global_user_state.get_user_by_name',
                return_value=[mock_user]), \
          patch('sky.server.common.crypt_ctx.verify', return_value=True), \
-         patch('sky.server.auth.loopback.is_loopback_request',
+         patch('sky.server.auth.loopback.is_trusted_local_request',
                return_value=False), \
          patch('sky.jobs.utils.is_consolidation_mode', return_value=False):
 
@@ -1174,7 +1174,7 @@ async def test_middleware_user_metrics_with_basic_auth_rejection(
     async def basic_auth_call_next(req):
         return await basic_auth_middleware.dispatch(req, final_handler)
 
-    with patch('sky.server.auth.loopback.is_loopback_request',
+    with patch('sky.server.auth.loopback.is_trusted_local_request',
                return_value=False), \
          patch('sky.jobs.utils.is_consolidation_mode', return_value=False):
         response = await _dispatch(prometheus_middleware_user, request,

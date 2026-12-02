@@ -1204,13 +1204,14 @@ def override_skypilot_config(
     """Overrides the user configurations.
 
     Args:
-        from_loopback: Whether the overrides come from a loopback client. The
-            default (True) layers every key, which is correct for the common
-            case of composing the user's own config (client-side, in-process,
-            a local server, or a controller). A caller that applies a REMOTE
-            client's config to the server -- i.e. handling an untrusted request
-            -- MUST pass the request's own from_loopback, so that on a remote
-            request the REMOTE_SKIPPED_CLIENT_OVERRIDE_KEYS are ignored too.
+        from_loopback: Whether the overrides come from a trusted local
+            request. The default (True) layers every key, which is correct
+            for the common case of composing the user's own config
+            (client-side, in-process, a local server, or a controller). A
+            caller that applies a REMOTE client's config to the server --
+            i.e. handling an untrusted request -- MUST pass the request's own
+            from_loopback, so that on a remote request the
+            REMOTE_SKIPPED_CLIENT_OVERRIDE_KEYS are ignored too.
             Keyword-only, so this is a deliberate choice at every such site.
 
     Keeps this thread's active workspace unless the override names one, so a

@@ -1603,7 +1603,7 @@ Whether the ingress proves itself to the API server with a shared secret. Only t
 
 When enabled, the chart adds the shared secret to every request the ingress forwards, and the API server rejects requests that do not carry it, such as a pod in the cluster reaching the API server's ClusterIP Service directly instead of through the ingress. Without it, such requests bypass the ingress authentication and are treated as an admin. In basic auth mode, the ingress also drops any client-supplied ``X-Auth-Request-Email`` header, so an authenticated user cannot impersonate another user.
 
-Clients need no changes. Requests from inside the API server pod (e.g., sidecars on ``127.0.0.1``) and ``/api/health`` are unaffected. In-cluster clients should reach the API server through the ingress.
+Clients need no changes. Requests the API server makes to itself and ``/api/health`` are unaffected. In-cluster clients should reach the API server through the ingress.
 
 This requires an ingress controller that allows the ``configuration-snippet`` annotation; the ingress-nginx controller installed by this chart does. Set it to ``false`` only if your ingress controller rejects snippets.
 

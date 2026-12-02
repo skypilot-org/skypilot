@@ -19,6 +19,7 @@ import prometheus_client as prom
 import pytest
 import sqlalchemy
 from sqlalchemy.ext import asyncio as sqlalchemy_asyncio
+from starlette import datastructures as starlette_datastructures
 import uvicorn
 
 from sky import core
@@ -617,17 +618,33 @@ _CONTROLLER_FIELDS = [
     },
 ]
 
+_INTERNAL_TOKEN = 'internal-token'
+
+
+@pytest.fixture
+def deployed_server(monkeypatch):
+    monkeypatch.setenv(constants.ENV_VAR_INTERNAL_AUTH_TOKEN, _INTERNAL_TOKEN)
+    monkeypatch.setenv(constants.ENV_VAR_SERVER_LOCAL_ONLY, '0')
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('fields', _CONTROLLER_FIELDS)
-@pytest.mark.parametrize('client_host,headers', [
-    ('10.0.0.5', None),
-    ('127.0.0.1', {
-        'X-Forwarded-For': '203.0.113.7'
-    }),
-])
+@pytest.mark.parametrize(
+    'client_host,headers',
+    [
+        ('10.0.0.5', None),
+        ('127.0.0.1', {
+            'X-Forwarded-For': '203.0.113.7'
+        }),
+        # A same-host proxy, port-forward or sidecar on a deployed server.
+        ('127.0.0.1', None),
+        ('127.0.0.1', {
+            server_constants.INTERNAL_AUTH_HEADER: 'wrong'
+        }),
+    ])
 async def test_launch_rejects_controller_fields_from_remote(
-        fields, client_host, headers):
+        deployed_server, fields, client_host, headers):
+    del deployed_server  # Used for its env.
     launch_body = payloads.LaunchBody(task='t', cluster_name='c', **fields)
     with mock.patch('sky.server.server.executor.schedule_request_async',
                     new_callable=mock.AsyncMock) as mock_schedule:
@@ -638,8 +655,7 @@ async def test_launch_rejects_controller_fields_from_remote(
     mock_schedule.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_launch_accepts_controller_fields_from_loopback():
+async def _launch_with_controller_fields(request):
     launch_body = payloads.LaunchBody(task='t',
                                       cluster_name='c',
                                       is_launched_by_jobs_controller=True,
@@ -647,11 +663,31 @@ async def test_launch_accepts_controller_fields_from_loopback():
                                       extra_launch_context={'k': 'v'})
     with mock.patch('sky.server.server.executor.schedule_request_async',
                     new_callable=mock.AsyncMock) as mock_schedule:
-        await server.launch(launch_body, _launch_request('127.0.0.1'))
+        await server.launch(launch_body, request)
     body = mock_schedule.call_args.kwargs['request_body']
     assert body.is_launched_by_jobs_controller
     assert body.is_launched_by_sky_serve_controller
     assert body.extra_launch_context == {'k': 'v'}
+
+
+@pytest.mark.asyncio
+async def test_launch_accepts_controller_fields_from_internal_caller(
+        deployed_server):
+    """Consolidation-mode controllers send the server's own token."""
+    del deployed_server  # Used for its env.
+    await _launch_with_controller_fields(
+        _launch_request(
+            '127.0.0.1',
+            {server_constants.INTERNAL_AUTH_HEADER: _INTERNAL_TOKEN}))
+
+
+@pytest.mark.asyncio
+async def test_launch_accepts_controller_fields_from_loopback_on_local_server(
+        monkeypatch):
+    """A controller's own local server (no --deploy, loopback bind) keeps
+    trusting loopback callers, which send no token."""
+    monkeypatch.setenv(constants.ENV_VAR_SERVER_LOCAL_ONLY, '1')
+    await _launch_with_controller_fields(_launch_request('127.0.0.1'))
 
 
 @pytest.mark.asyncio
@@ -2542,3 +2578,94 @@ def test_a_configured_store_cap_is_read_as_bytes(monkeypatch):
     monkeypatch.setenv(server_constants.MAX_STORED_FILE_MOUNTS_BYTES_ENV_VAR,
                        '12345')
     assert server._max_stored_file_mounts_bytes() == 12345
+
+
+# --- Tests for the internal auth token ---
+
+
+def test_init_internal_auth_reuses_the_stored_token(monkeypatch):
+    for var in (constants.ENV_VAR_INTERNAL_AUTH_TOKEN,
+                constants.ENV_VAR_INTERNAL_AUTH_PORT,
+                constants.ENV_VAR_SERVER_LOCAL_ONLY):
+        # Registers the var so monkeypatch restores it after the test.
+        monkeypatch.setenv(var, '')
+    stored = {}
+
+    def fake_get_or_set(key, value):
+        return stored.setdefault(key, value)
+
+    monkeypatch.setattr(server.global_user_state, 'get_or_set_system_config',
+                        fake_get_or_set)
+    server._init_internal_auth(deploy=True, host='0.0.0.0', port=46580)
+    first = os.environ[constants.ENV_VAR_INTERNAL_AUTH_TOKEN]
+    assert len(first) >= 32
+    assert os.environ[constants.ENV_VAR_INTERNAL_AUTH_PORT] == '46580'
+    assert os.environ[constants.ENV_VAR_SERVER_LOCAL_ONLY] == '0'
+
+    # A restart keeps the token, so controllers that outlived it still work.
+    server._init_internal_auth(deploy=False, host='127.0.0.1', port=46581)
+    assert os.environ[constants.ENV_VAR_INTERNAL_AUTH_TOKEN] == first
+    assert os.environ[constants.ENV_VAR_SERVER_LOCAL_ONLY] == '1'
+
+
+def test_init_internal_auth_runs_before_anything_is_spawned():
+    """Workers, serve controllers and HA respawns get the env snapshot taken by
+    capture_clean_server_env() or inherit it at spawn, and plugins start daemon
+    processes while they load; the token must be in os.environ before all."""
+    source = pathlib.Path(server.__file__).read_text(encoding='utf-8')
+    init = source.index(
+        '_init_internal_auth(cmd_args.deploy, cmd_args.host, cmd_args.port)')
+    assert source.index('global_user_state.initialize_and_get_db()') < init
+    assert init < source.index(
+        'plugins.ExtensionContext(context=plugins.PluginContext.MAIN)')
+    assert init < source.index('clean_env_module.capture_clean_server_env()')
+    assert init < source.index('executor.start(config)')
+    assert init < source.index('skyuvicorn.run(')
+
+
+def _basic_auth_request(host, headers=None):
+    request = mock.Mock(spec=fastapi.Request)
+    request.client = mock.Mock()
+    request.client.host = host
+    request.headers = starlette_datastructures.Headers(headers or {})
+    request.url = mock.Mock()
+    request.url.path = '/users/role'
+    request.state = mock.Mock()
+    request.state.auth_user = None
+    return request
+
+
+@pytest.mark.asyncio
+async def test_basic_auth_requires_credentials_from_loopback(monkeypatch):
+    """On a deployed server a same-host proxy, port-forward or sidecar
+    connects from loopback; that alone must not skip basic auth."""
+    monkeypatch.setenv(constants.ENV_VAR_INTERNAL_AUTH_TOKEN, _INTERNAL_TOKEN)
+    monkeypatch.setenv(constants.ENV_VAR_SERVER_LOCAL_ONLY, '0')
+    on_request = server.BasicAuthMiddleware(
+        app=mock.Mock()).middleware.on_request
+
+    response = await on_request(_basic_auth_request('127.0.0.1'))
+    assert response.status_code == 401
+
+    response = await on_request(
+        _basic_auth_request('127.0.0.1',
+                            {server_constants.INTERNAL_AUTH_HEADER: 'wrong'}))
+    assert response.status_code == 401
+
+    assert await on_request(
+        _basic_auth_request(
+            '127.0.0.1',
+            {server_constants.INTERNAL_AUTH_HEADER: _INTERNAL_TOKEN})) is None
+
+
+@pytest.mark.asyncio
+async def test_basic_auth_skipped_from_loopback_on_local_only_server(
+        monkeypatch):
+    """A laptop `sky api start` with basic auth keeps serving its own CLI."""
+    monkeypatch.setenv(constants.ENV_VAR_SERVER_LOCAL_ONLY, '1')
+    on_request = server.BasicAuthMiddleware(
+        app=mock.Mock()).middleware.on_request
+
+    assert await on_request(_basic_auth_request('127.0.0.1')) is None
+    response = await on_request(_basic_auth_request('10.0.0.5'))
+    assert response.status_code == 401

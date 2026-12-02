@@ -174,7 +174,7 @@ class TestBasicAuthDeadline:
         middleware = server.BasicAuthMiddleware(app=mock.Mock())
 
         with mock.patch.object(server.loopback,
-                               'is_loopback_request',
+                               'is_trusted_local_request',
                                return_value=False), \
                 mock.patch('sky.global_user_state.get_user_by_name',
                            _slow([])):
@@ -195,7 +195,7 @@ class TestBasicAuthDeadline:
         middleware = server.BasicAuthMiddleware(app=mock.Mock())
 
         with mock.patch.object(server.loopback,
-                               'is_loopback_request',
+                               'is_trusted_local_request',
                                return_value=False), \
                 mock.patch('sky.global_user_state.get_user_by_name',
                            _slow([])):
@@ -1020,7 +1020,7 @@ class TestHealthProbeTimeoutIsOnlyVisibleHere:
         middleware = server.BasicAuthMiddleware(app=mock.Mock())
 
         with mock.patch.object(server.loopback,
-                               'is_loopback_request',
+                               'is_trusted_local_request',
                                return_value=False), \
                 mock.patch('sky.global_user_state.get_user_by_name',
                            _slow([])):

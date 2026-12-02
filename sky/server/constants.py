@@ -78,6 +78,11 @@ MIN_LIST_CURSOR_API_VERSION = 72
 # what one call for all of it does.
 MIN_JOBS_QUEUE_INCLUDE_COUNTS_API_VERSION = 74
 
+# The HTTP header carrying the API server's internal auth token. Only the
+# server's own process tree has the token, and it sends the header only to the
+# server's own loopback port. See sky.server.auth.loopback.is_internal_request.
+INTERNAL_AUTH_HEADER = 'X-SkyPilot-Internal-Auth'
+
 # The HTTP header naming the user an admin service account acts as.
 IMPERSONATE_USER_HEADER = 'X-SkyPilot-Impersonate-User'
 # Minimum server API version that honors IMPERSONATE_USER_HEADER. An older

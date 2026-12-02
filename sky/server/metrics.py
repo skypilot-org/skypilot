@@ -2239,7 +2239,7 @@ def _get_auth_source_label(request: fastapi.Request) -> str:
         return source
     if getattr(request.state, 'auth_user', None) is not None:
         return metrics_utils.AUTH_SOURCE_OTHER
-    if loopback.is_loopback_request(request):
+    if loopback.is_trusted_local_request(request):
         return metrics_utils.AUTH_SOURCE_LOOPBACK
     return metrics_utils.AUTH_SOURCE_NONE
 

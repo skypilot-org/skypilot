@@ -8,8 +8,8 @@ whenever authentication is enforced at the ingress), the API server must:
 - ignore identity headers (X-Auth-Request-Email) on those requests, so they
   cannot mint an identity;
 - keep every other path unchanged: anonymous requests presenting the shared
-  secret (they passed the ingress, which authenticated them), loopback
-  requests from the same pod, /api/health, and deployments without the env
+  secret (they passed the ingress, which authenticated them), the server's
+  own internal requests, /api/health, and deployments without the env
   var (local servers, built-in auth).
 """
 
@@ -21,8 +21,10 @@ import starlette.websockets
 
 from sky.server import constants as server_constants
 from sky.server import server
+from sky.skylet import constants as skylet_constants
 
 _SECRET = 'a' * 32
+_INTERNAL_TOKEN = 'b' * 32
 
 
 def _async_return(value):
@@ -92,14 +94,35 @@ class TestTrustedProxyAuth:
         response = client.get('/api/health')
         assert response.status_code == 200
 
-    def test_loopback_requests_allowed(self, client, monkeypatch):
-        """Same-pod callers (sidecars, local client) keep legacy behavior."""
+    @staticmethod
+    def _loopback_client(monkeypatch):
+        monkeypatch.setenv(skylet_constants.ENV_VAR_INTERNAL_AUTH_TOKEN,
+                           _INTERNAL_TOKEN)
+        monkeypatch.delenv(skylet_constants.ENV_VAR_SERVER_LOCAL_ONLY,
+                           raising=False)
+        return fastapi.testclient.TestClient(server.app,
+                                             client=('127.0.0.1', 50000))
+
+    def test_internal_requests_allowed(self, monkeypatch):
+        """The server's own internal requests keep legacy behavior."""
         self._enable_trusted_proxy(monkeypatch)
-        monkeypatch.setattr(server.loopback, 'is_loopback_request',
-                            lambda request: True)
-        response = self._role(client)
+        client = self._loopback_client(monkeypatch)
+        response = self._role(
+            client,
+            headers={server_constants.INTERNAL_AUTH_HEADER: _INTERNAL_TOKEN})
         assert response.status_code == 200
         assert response.json()['role'] == 'admin'
+
+    def test_loopback_without_internal_token_rejected(self, monkeypatch):
+        """A loopback peer without the internal token (kubectl port-forward,
+        a sidecar) is not trusted: no anonymous access, and its identity
+        header does not mint a user."""
+        self._enable_trusted_proxy(monkeypatch)
+        client = self._loopback_client(monkeypatch)
+        assert self._role(client).status_code == 401
+        response = self._role(client,
+                              headers={'X-Auth-Request-Email': 'bob@x.test'})
+        assert response.status_code == 401
 
     def test_proxy_verified_identity_header_mints_user(self, client,
                                                        monkeypatch):

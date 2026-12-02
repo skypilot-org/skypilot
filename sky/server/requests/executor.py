@@ -954,7 +954,7 @@ _REQUEST_ENV_VARS_DENYLIST = frozenset({
     kubernetes_adaptor.IN_CLUSTER_CONTEXT_NAME_ENV_VAR,
 })
 
-# The only env vars honored from a request that did not come from loopback:
+# The only env vars honored from a request that is not a trusted local one:
 # identity, usage attribution and this request's own logging. Every other var
 # configures the server itself and must come from the server.
 _REMOTE_REQUEST_ENV_VARS = frozenset({
@@ -994,8 +994,8 @@ def _sanitize_request_env_vars(env_vars: Dict[str, str],
       deployed or network-reachable server they are dropped.
     - Everything else is dropped.
 
-    That is for a request from loopback (the local API server, or a
-    controller calling its own server). A request from anywhere else keeps
+    That is for a trusted local request: the server's own process tree, or a
+    loopback caller of a local-only server. Any other request keeps
     only _REMOTE_REQUEST_ENV_VARS: config paths such as SKYPILOT_CONFIG and
     any other server setting must come from the server, not from a client.
     """
@@ -1809,7 +1809,7 @@ def stamp_request_body(request_body: payloads.RequestBody,
     # visible, and stamp it so the worker can enforce it. Overwrite
     # unconditionally — a client-supplied value must never be trusted.
     request_body.workspace_access = workspace_access.for_current_request()
-    # Same again for whether the request came from loopback; it decides which
+    # Same again for whether this is a trusted local request; it decides which
     # client env vars and config overrides the worker honors.
     request_body.from_loopback = loopback.get_request_from_loopback()
     impersonator = caller_usage.impersonator()

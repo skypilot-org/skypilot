@@ -701,6 +701,8 @@ AUTH_SOURCE_BEARER = 'bearer'
 AUTH_SOURCE_BASIC = 'basic'
 # Set by a middleware that does not tag itself, e.g. a plugin's.
 AUTH_SOURCE_OTHER = 'other'
+# The server's own internal requests, or any loopback caller on a local-only
+# server; see loopback.is_trusted_local_request.
 AUTH_SOURCE_LOOPBACK = 'loopback'
 AUTH_SOURCE_NONE = 'none'
 _AUTH_SOURCES = (AUTH_SOURCE_PROXY_HEADER, AUTH_SOURCE_OAUTH2_PROXY,

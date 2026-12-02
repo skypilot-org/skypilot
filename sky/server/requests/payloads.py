@@ -188,8 +188,8 @@ class RequestBody(BasePayload):
     # worker-side gate then requires 'write'. See
     # `sky.server.requests.workspace_access`.
     workspace_access: Optional[str] = None
-    # Whether the request came from loopback, i.e. the local API server or a
-    # controller calling its own server. Set server-side in
+    # Whether the request is trusted as local: the server's own process tree,
+    # or a loopback caller of a local-only server. Set server-side in
     # `stamp_request_body`, like `workspace_access`; a client-sent value is
     # overwritten. The default is False, so a body that is constructed but
     # never stamped (a future code path) is treated as remote (fail closed). A

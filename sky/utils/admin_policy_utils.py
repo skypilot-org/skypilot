@@ -51,7 +51,7 @@ _VOLUME_CHECK_EXEMPT_REQUESTS = frozenset({
 
 # Requests a controller issues for resources it already placed; they keep
 # their workspace. The names are trustworthy: server.py rejects the
-# controller-only LaunchBody fields from non-loopback callers, and the
+# controller-only LaunchBody fields from untrusted callers, and the
 # *_controller requests are in-process only.
 _CONTROLLER_REQUEST_NAMES = frozenset({
     request_names.AdminPolicyRequestName.JOBS_LAUNCH_CONTROLLER,

@@ -74,6 +74,9 @@ class OAuth2ProxyMiddleware(middleware_utils.ASGIMiddleware):
         async with aiohttp.ClientSession() as session:
             try:
                 forwarded_headers = dict(request.headers)
+                # Never hand the internal auth token to another service.
+                forwarded_headers.pop(
+                    server_constants.INTERNAL_AUTH_HEADER.lower(), None)
                 async with session.request(
                         method=request.method,
                         url=target_url,
@@ -123,7 +126,7 @@ class OAuth2ProxyMiddleware(middleware_utils.ASGIMiddleware):
             # Already authenticated
             return None
 
-        if loopback.is_loopback_request(request):
+        if loopback.is_trusted_local_request(request):
             return None
 
         async with aiohttp.ClientSession() as session:
