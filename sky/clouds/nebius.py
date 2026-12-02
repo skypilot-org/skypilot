@@ -210,6 +210,30 @@ class Nebius(clouds.Cloud):
     def _max_cluster_name_length(cls) -> Optional[int]:
         return cls._MAX_CLUSTER_NAME_LEN_LIMIT
 
+    @staticmethod
+    def spot_resources_for_resize(
+        launched: 'resources_lib.LaunchableResources',
+        requested: 'resources_lib.Resources',
+        needs_new_vms: bool,
+    ) -> 'resources_lib.LaunchableResources':
+        overrides = requested.cluster_config_overrides.get('nebius', {})
+        if 'spot_pricing' in overrides:
+            launched = launched.copy(_cluster_config_overrides={
+                'nebius': {
+                    'spot_pricing': overrides['spot_pricing']
+                }
+            })
+        if needs_new_vms:
+            assert launched.region is not None, launched
+            policies = _required_spot_policies(launched)
+            platform = launched.instance_type.split('_', 1)[0]
+            if (policies is not None and
+                    platform not in policies.get(launched.region, {})):
+                raise exceptions.ResourcesMismatchError(
+                    f'No Nebius spot pricing policy for {platform} in '
+                    f'{launched.region}. Cannot resize with fallback: skip.')
+        return launched
+
     @classmethod
     def regions_with_offering(
         cls,

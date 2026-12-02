@@ -10,14 +10,17 @@ import pandas as pd
 import pytest
 
 from sky import clouds
+from sky import exceptions
 from sky import resources as resources_lib
 from sky import skypilot_config
 from sky import task
+from sky.backends import cloud_vm_ray_backend
 from sky.catalog import nebius_catalog
 from sky.provision.nebius import utils
 from sky.utils import config_utils
 from sky.utils import resources_utils
 from sky.utils import schemas
+from sky.utils import status_lib
 
 
 def _catalog(price: float) -> pd.DataFrame:
@@ -315,3 +318,65 @@ def test_task_spot_pricing_overrides(spot_catalog):
             'policy_id': expected_id,
             'fallback': 'price_taker'
         }
+
+
+@pytest.mark.parametrize('previous_id,new_id', [(None, 'new'), ('old', 'new'),
+                                                ('old', None), (None, None)])
+def test_resize_uses_requested_spot_policy(spot_catalog, monkeypatch,
+                                           previous_id, new_id):
+
+    def resources(policy_id):
+        overrides = {}
+        if policy_id:
+            overrides = {
+                'nebius': {
+                    'spot_pricing': {
+                        'policies': {
+                            'west': {
+                                'gpu-h100-sxm': policy_id
+                            }
+                        }
+                    }
+                }
+            }
+        return resources_lib.Resources(cloud=clouds.Nebius(),
+                                       use_spot=True,
+                                       region='west',
+                                       instance_type='gpu-h100-sxm_small',
+                                       _cluster_config_overrides=overrides)
+
+    launched = resources(previous_id)
+    handle = mock.Mock(launched_resources=launched, launched_nodes=1)
+    record = dict(handle=handle,
+                  status=status_lib.ClusterStatus.UP,
+                  cluster_ever_up=True,
+                  config_hash=None)
+    backend = cloud_vm_ray_backend.CloudVmRayBackend()
+    monkeypatch.setattr(cloud_vm_ray_backend.global_user_state,
+                        'get_cluster_from_name', lambda *a, **kw: record)
+    monkeypatch.setattr(cloud_vm_ray_backend.global_user_state,
+                        'get_cluster_yaml_str', lambda *a: None)
+    monkeypatch.setattr(cloud_vm_ray_backend.backend_utils,
+                        'refresh_cluster_record', lambda *a, **kw: record)
+    resize = mock.Mock()
+    monkeypatch.setattr(backend, 'check_resources_fit_cluster', mock.Mock())
+    monkeypatch.setattr(backend, '_handle_resize_pre_provision', resize)
+    workload = task.Task(num_nodes=2, resources=resources(new_id))
+    expected_id = new_id or previous_id
+    if expected_id is None:
+        with pytest.raises(exceptions.ResourcesMismatchError,
+                           match='fallback: skip'):
+            backend._check_existing_cluster(workload,
+                                            None,
+                                            'cluster',
+                                            resize=True)
+        resize.assert_not_called()
+        return
+    plan = backend._check_existing_cluster(workload,
+                                           None,
+                                           'cluster',
+                                           resize=True)
+    variables = plan.resources.cloud.make_deploy_resources_variables(
+        plan.resources, resources_utils.ClusterName('cluster', 'cluster'),
+        clouds.Region('west'), None, 2)
+    assert variables['spot_pricing']['policy_id'] == expected_id
