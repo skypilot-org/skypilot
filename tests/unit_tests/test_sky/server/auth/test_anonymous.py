@@ -584,6 +584,16 @@ def test_api_status_listing(request_db, mode):
                } <= {r['request_id'] for r in response.json()}
 
 
+def test_api_status_listing_admin_anonymous_role(request_db, server_yaml,
+                                                 service, monkeypatch):
+    del service
+    server_yaml(_MODES['anonymous'])
+    monkeypatch.setattr(rbac, 'configured_default_role', lambda: 'admin')
+    response = _get('/api/status', all_status=True)
+    assert response.status_code == 200
+    assert {_ALICE_REQ, _BOB_REQ} <= {r['request_id'] for r in response.json()}
+
+
 def test_api_status_by_id(request_db, mode):
     response = _get('/api/status',
                     request_ids=[_BOB_REQ, _ALICE_REQ[:8]],

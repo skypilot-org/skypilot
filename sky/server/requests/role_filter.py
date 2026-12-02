@@ -66,8 +66,10 @@ def full_request_ids_only(request: fastapi.Request) -> bool:
     An anonymous caller owns no requests (each body declares its own user id),
     so a request id is its capability: it gets no listing, prefix match,
     completion or "latest request", only the requests whose ids it holds.
+    An anonymous role of admin keeps the admin view.
     """
-    return anonymous.principal(request) is anonymous.ANONYMOUS_USER
+    return (anonymous.principal(request) is anonymous.ANONYMOUS_USER and
+            not caller_is_admin(request))
 
 
 def may_name_request(request: fastapi.Request, request_id: str) -> bool:
