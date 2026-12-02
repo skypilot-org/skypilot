@@ -1216,7 +1216,6 @@ def override_request_env_and_config(
         # We need to call the save_timeline() since atexit will not be
         # triggered as multiple requests can be sharing the same process.
         timeline.save_timeline()
-        common_utils.clear_role_cap()
         # Restore the original environment variables, so that a new request
         # won't be affected by the previous request, e.g. SKYPILOT_DEBUG
         # setting, etc. This is necessary as our executor is reusing the

@@ -174,10 +174,12 @@ def test_anonymous_sees_public_workspaces_only(config_path):
                                      user=_user('alice'),
                                      request_id='req',
                                      anonymous_role='user')
-    try:
-        assert visibility.slurm_cluster_names() == []
-    finally:
-        common_utils.clear_role_cap()
+    assert visibility.slurm_cluster_names() == []
+    common_utils.set_request_context(client_entrypoint=None,
+                                     client_command=None,
+                                     using_remote_api_server=True,
+                                     user=_user('alice'),
+                                     request_id='req')
     # In the API process: public workspaces only.
     assert visibility.scope_for(anonymous.ANONYMOUS_USER).slurm == set()
     permission.permission_service.enforcer.add_policy('*', 'ws-g', '*')

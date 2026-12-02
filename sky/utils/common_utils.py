@@ -415,8 +415,8 @@ def set_request_context(client_entrypoint: Optional[str],
                             using_remote_api_server)
     context.set_context_var(_USER_KEY, user)
     context.set_context_var(_REQUEST_ID_KEY, request_id)
-    # Set on every request, next to the user, so the cap can neither outlive
-    # its request nor apply to another user.
+    # Set on every request, next to the user, and never cleared apart from it:
+    # the cap stays with the user it was set for.
     context.set_context_var(
         _ROLE_CAP_KEY, (user.id, anonymous_role) if
         (user is not None and anonymous_role is not None) else None)
@@ -429,10 +429,6 @@ def get_role_cap() -> Optional[Tuple[str, str]]:
     `role` and that id's own role and memberships do not apply.
     """
     return context.get_context_var(_ROLE_CAP_KEY)
-
-
-def clear_role_cap() -> None:
-    context.set_context_var(_ROLE_CAP_KEY, None)
 
 
 def get_current_request_id() -> str:

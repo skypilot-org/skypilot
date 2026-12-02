@@ -16,6 +16,7 @@ import fastapi
 
 from sky import models
 from sky.server import config as server_config
+from sky.server.auth import loopback
 from sky.users import rbac
 
 # Recorded by the middleware that decides it, and stamped onto the request body
@@ -37,6 +38,21 @@ def external_proxy_mode() -> bool:
     """
     return server_config.load_server_config().get_nested(
         ('auth', 'external_proxy', 'enabled'), None) is True
+
+
+def role_for(
+        request: Union[fastapi.Request, fastapi.WebSocket]) -> Optional[str]:
+    """The role an identity-less request is held to, or None if it is not one.
+
+    `server.AnonymousRoleMiddleware` decides with this. A plugin middleware
+    that runs outside it (e.g. installed late) and must tell an anonymous
+    caller from an unscoped one calls this instead of re-deriving the mode.
+    """
+    if (getattr(request.state, 'auth_user', None) is None and
+            external_proxy_mode() and
+            not loopback.is_trusted_local_request(request)):
+        return rbac.get_default_role()
+    return None
 
 
 def set_request_anonymous_role(role: Optional[str]) -> None:

@@ -4,6 +4,7 @@ Covers the mode detection, the middleware that flags such requests, the role
 and membership cap in the permission service, and the API-process handlers
 that scope by the anonymous principal.
 """
+import asyncio
 import contextlib
 import os
 import unittest.mock as mock
@@ -13,16 +14,19 @@ import fastapi
 from fastapi import testclient
 import pytest
 import starlette.middleware
+import starlette.websockets
 
 from sky import exceptions
 from sky import models
 from sky.backends import backend_utils
 from sky.server import constants as server_constants
+from sky.server import download_utils
 from sky.server import middleware_utils
 from sky.server import server
 from sky.server.auth import anonymous
 from sky.server.requests import executor
 from sky.server.requests import payloads
+from sky.server.requests import requests as requests_lib
 from sky.server.requests import role_filter
 from sky.skylet import constants
 from sky.users import permission
@@ -32,6 +36,8 @@ from sky.utils import common_utils
 from sky.utils import config_utils
 
 _MODEL_PATH = os.path.join(os.path.dirname(permission.__file__), 'model.conf')
+_ALICE_REQ = 'a1111111-1111-4111-8111-111111111111'
+_BOB_REQ = 'b2222222-2222-4222-8222-222222222222'
 
 # --- Mode detection ---------------------------------------------------------
 
@@ -108,8 +114,7 @@ def service(monkeypatch):
                         'get_read_only_workspace_names', set)
     # The anonymous role when `rbac.default_role` is unset.
     monkeypatch.setattr(rbac, 'configured_default_role', lambda: None)
-    yield svc
-    common_utils.clear_role_cap()
+    return svc
 
 
 def _cap(user_id, role):
@@ -147,9 +152,12 @@ def test_claimed_admin_id_is_capped(service):
     assert service.roles_in_memory(claimed) == ['user']
     assert not permission.caller_is_admin()
     assert service.check_endpoint_permission(claimed, '/users/create', 'POST')
-    # Another principal in the same request is not capped.
-    assert service.get_user_roles('bob') == ['user']
-    common_utils.clear_role_cap()
+    # Another admin in the same request is not capped.
+    service.enforcer.add_grouping_policy('other-admin', 'admin')
+    assert service.get_user_roles('other-admin') == ['admin']
+    assert permission.is_admin('other-admin')
+    # The next request, not held to a role, is not capped.
+    _cap(claimed, None)
     assert permission.caller_is_admin()
 
 
@@ -351,13 +359,17 @@ def test_role_filter_for_anonymous(service):
     assert not role_filter.caller_is_admin(request)
     # Its requests belong to the ids its bodies declare: not scoped by id.
     assert role_filter.request_owner_scope(request) is None
-    every_user = payloads.RequestCancelBody(request_ids=None, user_id=None)
-    with pytest.raises(fastapi.HTTPException) as e:
-        role_filter.force_caller_scope_cancel_body(request, every_user)
-    assert e.value.status_code == 403
-    by_id = payloads.RequestCancelBody(request_ids=['abc'], user_id='bob')
-    assert role_filter.force_caller_scope_cancel_body(request,
-                                                      by_id).user_id is None
+    # Without ids, neither every user's requests nor a declared user's.
+    for user_id in (None, 'bob'):
+        body = payloads.RequestCancelBody(request_ids=None, user_id=user_id)
+        with pytest.raises(fastapi.HTTPException) as e:
+            role_filter.force_caller_scope_cancel_body(request, body)
+        assert e.value.status_code == 403
+    by_id = payloads.RequestCancelBody(request_ids=['abc', _BOB_REQ],
+                                       user_id='bob')
+    by_id = role_filter.force_caller_scope_cancel_body(request, by_id)
+    assert by_id.request_ids == [_BOB_REQ]
+    assert by_id.user_id is None
 
 
 def test_role_filter_admin_anonymous_role(service, monkeypatch):
@@ -422,3 +434,264 @@ async def test_validate_runs_capped(service, monkeypatch, dispatch_role,
             await server.validate(body, request)
     finally:
         anonymous._request_anonymous_role.reset(token)
+
+
+# --- The decision, for middlewares outside AnonymousRoleMiddleware ----------
+
+
+@pytest.mark.parametrize('section,auth_user,internal,expected', [
+    ({
+        'enabled': True
+    }, None, False, 'user'),
+    ({
+        'enabled': True
+    }, models.User(id='bob', name='bob'), False, None),
+    ({
+        'enabled': True
+    }, None, True, None),
+    ({
+        'enabled': False
+    }, None, False, None),
+    (None, None, False, None),
+])
+def test_role_for(server_yaml, monkeypatch, section, auth_user, internal,
+                  expected):
+    monkeypatch.setattr(rbac, 'configured_default_role', lambda: None)
+    monkeypatch.setenv(constants.ENV_VAR_INTERNAL_AUTH_TOKEN, 'tok')
+    server_yaml(section)
+    headers = [(server_constants.INTERNAL_AUTH_HEADER.lower().encode(),
+                b'tok')] if internal else []
+    request = fastapi.Request({
+        'type': 'http',
+        'method': 'GET',
+        'path': '/users',
+        'headers': headers,
+        'query_string': b'',
+        'client': ('127.0.0.1', 1234),
+        'state': {
+            'auth_user': auth_user
+        },
+    })
+    assert anonymous.role_for(request) == expected
+
+
+@pytest.mark.asyncio
+async def test_middleware_decides_with_role_for(service, monkeypatch):
+    monkeypatch.setattr(anonymous, 'role_for', lambda request: 'viewer')
+    request = _request('/api/get')
+    await _dispatch(request)
+    assert request.state.anonymous_role == 'viewer'
+
+
+# --- WebSocket handshakes go through the middleware -------------------------
+
+
+def test_websocket_handshake_is_held_to_the_role(service, proxy_mode):
+    service.enforcer.add_policy('user', '/blocked-ws', 'GET')
+    app = fastapi.FastAPI()
+
+    async def report(websocket: fastapi.WebSocket):
+        await websocket.accept()
+        await websocket.send_json({
+            'role': anonymous.anonymous_role(websocket),
+            'anonymous': anonymous.principal(websocket) is
+                         anonymous.ANONYMOUS_USER,
+        })
+        await websocket.close()
+
+    app.add_api_websocket_route('/ws', report)
+    app.add_api_websocket_route('/blocked-ws', report)
+    app.add_middleware(server.InitializeRequestAuthUserMiddleware)
+    app.user_middleware.append(
+        starlette.middleware.Middleware(server.AnonymousRoleMiddleware))
+    client = testclient.TestClient(app)
+    with client.websocket_connect('/ws') as websocket:
+        assert websocket.receive_json() == {'role': 'user', 'anonymous': True}
+    with pytest.raises(starlette.websockets.WebSocketDisconnect):
+        with client.websocket_connect('/blocked-ws') as websocket:
+            websocket.receive_json()
+
+
+# --- Request objects: a capability for anonymous, unchanged otherwise -------
+
+# server.yaml per arm: anonymous, and the two baselines that stay unscoped.
+_MODES = {
+    'anonymous': {
+        'enabled': True
+    },
+    'no_server_yaml': None,
+    'ingress_basic_auth': {
+        'enabled': False
+    },
+}
+
+
+@pytest.fixture(params=list(_MODES))
+def mode(request, server_yaml, service):
+    del service  # The anonymous role's permissions, in memory.
+    server_yaml(_MODES[request.param])
+    return request.param
+
+
+def _entrypoint():
+    pass
+
+
+@pytest.fixture
+def request_db(tmp_path, monkeypatch):
+    """alice's running request, then bob's finished one with a result."""
+    logs = tmp_path / 'logs'
+    logs.mkdir()
+    monkeypatch.setattr('sky.server.constants.API_SERVER_REQUEST_DB_PATH',
+                        str(tmp_path / 'requests.db'))
+    monkeypatch.setattr('sky.server.constants.REQUEST_LOG_PATH_PREFIX',
+                        str(logs))
+    requests_lib._DB = None
+
+    def _row(request_id, user_id, status, created_at):
+        return requests_lib.Request(request_id=request_id,
+                                    name='sky.test',
+                                    entrypoint=_entrypoint,
+                                    request_body=payloads.RequestBody(),
+                                    status=status,
+                                    created_at=created_at,
+                                    user_id=user_id)
+
+    bob = _row(_BOB_REQ, 'bob', requests_lib.RequestStatus.SUCCEEDED, 2.0)
+    bob.set_return_value('bob-secret')
+
+    async def _seed():
+        await requests_lib.create_if_not_exists_async(
+            _row(_ALICE_REQ, 'alice', requests_lib.RequestStatus.RUNNING, 1.0))
+        await requests_lib.create_if_not_exists_async(bob)
+
+    asyncio.new_event_loop().run_until_complete(_seed())
+    yield
+    requests_lib._DB = None
+
+
+def _get(path, **params):
+    return testclient.TestClient(server.app).get(path, params=params)
+
+
+def test_api_status_listing(request_db, mode):
+    response = _get('/api/status', all_status=True)
+    assert response.status_code == 200
+    if mode == 'anonymous':
+        assert response.json() == []
+    else:
+        assert {_ALICE_REQ, _BOB_REQ
+               } <= {r['request_id'] for r in response.json()}
+
+
+def test_api_status_by_id(request_db, mode):
+    response = _get('/api/status',
+                    request_ids=[_BOB_REQ, _ALICE_REQ[:8]],
+                    all_status=True,
+                    fields=['request_id', 'return_value'])
+    assert response.status_code == 200
+    ids = [r['request_id'] for r in response.json()]
+    assert ids == ([_BOB_REQ]
+                   if mode == 'anonymous' else [_BOB_REQ, _ALICE_REQ])
+    # Display columns only, whatever `fields` asks for.
+    assert 'bob-secret' not in response.text
+
+
+def test_api_get(request_db, mode):
+    # Whoever holds the full id gets the result.
+    response = _get('/api/get', request_id=_BOB_REQ)
+    assert response.status_code == 200
+    assert 'bob-secret' in response.text
+    prefix = _get('/api/get', request_id=_BOB_REQ[:8])
+    assert prefix.status_code == (404 if mode == 'anonymous' else 200)
+
+
+def test_api_stream(request_db, mode, monkeypatch):
+
+    class _Logs:
+
+        def log_stream(self, request_id, **kwargs):
+            del kwargs
+
+            async def _stream():
+                yield f'logs of {request_id}'
+
+            return _stream()
+
+    monkeypatch.setattr(server.log_provider, 'get_log_provider', _Logs)
+    header = server_constants.STREAM_REQUEST_HEADER
+    latest = _get('/api/stream', format='plain')
+    if mode == 'anonymous':
+        assert latest.status_code == 404
+    else:
+        assert latest.status_code == 200
+        assert latest.headers[header] == _BOB_REQ
+    prefix = _get('/api/stream', request_id=_ALICE_REQ[:8], format='plain')
+    if mode == 'anonymous':
+        assert prefix.status_code == 404
+    else:
+        assert prefix.text == f'logs of {_ALICE_REQ}'
+    full = _get('/api/stream', request_id=_ALICE_REQ, format='plain')
+    assert full.text == f'logs of {_ALICE_REQ}'
+
+
+def test_api_request_completion(request_db, mode):
+    response = _get('/api/completion/api_request', incomplete='')
+    assert response.status_code == 200
+    if mode == 'anonymous':
+        assert response.json() == []
+    else:
+        assert {_ALICE_REQ, _BOB_REQ} <= set(response.json())
+
+
+def _decided_request():
+    """A request with the flag AnonymousRoleMiddleware would set."""
+    request = _request(state={'auth_user': None})
+    request.state.anonymous_role = anonymous.role_for(request)
+    return request
+
+
+def test_api_cancel_body(mode):
+    request = _decided_request()
+    body = role_filter.force_caller_scope_cancel_body(
+        request,
+        payloads.RequestCancelBody(request_ids=[_BOB_REQ, _ALICE_REQ[:8]],
+                                   user_id='alice'))
+    assert body.user_id is None
+    assert body.request_ids == ([_BOB_REQ] if mode == 'anonymous' else
+                                [_BOB_REQ, _ALICE_REQ[:8]])
+    every_user = payloads.RequestCancelBody(request_ids=None, user_id=None)
+    if mode == 'anonymous':
+        with pytest.raises(fastapi.HTTPException) as e:
+            role_filter.force_caller_scope_cancel_body(request, every_user)
+        assert e.value.status_code == 403
+    else:
+        assert role_filter.force_caller_scope_cancel_body(
+            request, every_user).user_id is None
+
+
+# --- Per-user upload/download dirs -------------------------------------------
+
+
+@pytest.mark.parametrize('user_type', [t.value for t in models.UserType])
+def test_owner_user_id_refuses_authenticated_users(mode, monkeypatch,
+                                                   user_type):
+    rows = {
+        'alice': models.User(id='alice', name='alice', user_type=user_type),
+        'cli-hash': models.User(id='cli-hash', name='cli'),
+    }
+    monkeypatch.setattr(download_utils.global_user_state, 'get_user', rows.get)
+    request = _decided_request()
+
+    def owner(user_hash):
+        return asyncio.run(download_utils.owner_user_id(request, user_hash))
+
+    # Ids that no authenticated user owns keep working.
+    assert owner('cli-hash') == 'cli-hash'
+    assert owner('unknown') == 'unknown'
+    if mode == 'anonymous':
+        with pytest.raises(fastapi.HTTPException) as e:
+            owner('alice')
+        assert e.value.status_code == 403
+    else:
+        assert owner('alice') == 'alice'

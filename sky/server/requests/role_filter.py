@@ -22,6 +22,7 @@ in-place; standard Starlette middlewares run before body parsing.
 """
 
 from typing import Optional
+import uuid
 
 import fastapi
 
@@ -44,19 +45,40 @@ def request_owner_scope(request: fastapi.Request) -> Optional[str]:
     Otherwise returns the caller's own user id, so a non-admin only ever
     sees or acts on their own requests.
 
-    A request held to a non-admin anonymous role is not scoped either: the
-    requests it owns are those of the user id each of its bodies declares,
-    and a GET carries none. Use `caller_is_admin` for admin-only actions.
+    A request held to the anonymous role is not scoped by user id: it reaches
+    request objects only by full id, see `full_request_ids_only`. Use
+    `caller_is_admin` for admin-only actions.
 
     This is the single place that decides request-object visibility; every
     ``/api/{get,stream,status,cancel,completion}`` handler routes its scope
-    through here.
+    through here and through `full_request_ids_only`/`may_name_request`.
     """
     if caller_is_admin(request):
         return None
     principal = anonymous.principal(request)
     assert principal is not None  # unscoped callers count as admin
     return None if principal is anonymous.ANONYMOUS_USER else principal.id
+
+
+def full_request_ids_only(request: fastapi.Request) -> bool:
+    """Whether the caller reaches request objects only by their full ids.
+
+    An anonymous caller owns no requests (each body declares its own user id),
+    so a request id is its capability: it gets no listing, prefix match,
+    completion or "latest request", only the requests whose ids it holds.
+    """
+    return anonymous.principal(request) is anonymous.ANONYMOUS_USER
+
+
+def may_name_request(request: fastapi.Request, request_id: str) -> bool:
+    """Whether the caller may name a request by `request_id`."""
+    if not full_request_ids_only(request):
+        return True
+    # Request ids are canonical UUIDs; one matches its own row only.
+    try:
+        return str(uuid.UUID(request_id)) == request_id
+    except ValueError:
+        return False
 
 
 def caller_is_admin(request: fastapi.Request) -> bool:
@@ -83,22 +105,27 @@ def force_caller_scope_cancel_body(
     value, so ``--all-users`` (``user_id=None`` => every request) and
     ``--all`` (their own) still work. An impersonated caller's own requests
     are the impersonated user's, not those of the client machine's user hash.
-    The strictly-read-only viewer role may not cancel anything at all.
+    The strictly-read-only viewer role may not cancel anything at all. An
+    anonymous caller may cancel only the requests it names by full id.
     """
     if _is_viewer(request):
         raise fastapi.HTTPException(
             status_code=403, detail='The viewer role cannot cancel requests.')
+    if full_request_ids_only(request):
+        if request_cancel_body.request_ids is None:
+            raise fastapi.HTTPException(
+                status_code=403,
+                detail='Requests can only be cancelled by their full ids.')
+        # Any other id is treated as not found, as a miss is.
+        request_cancel_body.request_ids = [
+            request_id for request_id in request_cancel_body.request_ids
+            if may_name_request(request, request_id)
+        ]
+        request_cancel_body.user_id = None
+        return request_cancel_body
     scope = request_owner_scope(request)
     if scope is not None:
         request_cancel_body.user_id = scope
-    elif not caller_is_admin(request):
-        # Anonymous: by id, or the user id it declares, never every user's.
-        if request_cancel_body.request_ids is not None:
-            request_cancel_body.user_id = None
-        elif request_cancel_body.user_id is None:
-            raise fastapi.HTTPException(
-                status_code=403,
-                detail='Only an admin can cancel all requests.')
     elif request_cancel_body.request_ids is not None:
         request_cancel_body.user_id = None
     elif (request_cancel_body.user_id is not None and

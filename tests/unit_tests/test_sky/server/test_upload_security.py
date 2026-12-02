@@ -74,20 +74,22 @@ def test_is_single_path_component():
 
 
 def test_owner_user_id_anonymous_uses_user_hash():
-    assert server.download_utils.owner_user_id(_request(), 'alice') == 'alice'
+    assert asyncio.run(server.download_utils.owner_user_id(_request(),
+                                                           'alice')) == 'alice'
 
 
 def test_owner_user_id_auth_wins_over_user_hash():
     auth = models.User(id='alice', name='Alice')
     # Even a malicious user_hash is ignored when authenticated.
-    assert server.download_utils.owner_user_id(_request(auth),
-                                               '../evil') == 'alice'
+    assert asyncio.run(
+        server.download_utils.owner_user_id(_request(auth),
+                                            '../evil')) == 'alice'
 
 
 @pytest.mark.parametrize('bad', ESCAPES)
 def test_owner_user_id_rejects_escape(bad):
     with pytest.raises(fastapi.HTTPException) as exc:
-        server.download_utils.owner_user_id(_request(), bad)
+        asyncio.run(server.download_utils.owner_user_id(_request(), bad))
     assert exc.value.status_code == 400
 
 

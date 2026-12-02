@@ -217,7 +217,7 @@ class TestJobsConsolidationMode:
         monkeypatch.setattr(jobs_server.stream_utils,
                             'stream_response_for_long_request', mock.Mock())
         monkeypatch.setattr(jobs_server.download_utils, 'owner_user_id',
-                            lambda *_: 'alice')
+                            mock.AsyncMock(return_value='alice'))
         monkeypatch.setattr(
             jobs_server.bs, 'get_blob_storage', lambda: mock.Mock(
                 download_tmp_dir=lambda _: str(tmp_path / 'logs')))

@@ -3443,7 +3443,7 @@ def test_seed_role_if_missing_seeds_the_anonymous_role():
 @pytest.mark.parametrize('anonymous_role', [None, 'user'])
 def test_override_caps_anonymous_request(counted_user_upsert, monkeypatch,
                                          anonymous_role):
-    """The cap holds for the request's user, and only during the request."""
+    """The cap holds for the request's user, and stays with that user."""
 
     def fake_reload(user, request_id, anonymous_role=None, **kwargs):
         del kwargs
@@ -3467,7 +3467,9 @@ def test_override_caps_anonymous_request(counted_user_upsert, monkeypatch,
     executor._seed_role_if_missing.assert_called_once_with(
         'user-1', anonymous_role)
     assert cap == (None if anonymous_role is None else ('user-1', 'user'))
-    assert common_utils.get_role_cap() is None
+    # The user stays in the context after the request; so does its cap.
+    assert common_utils.get_current_user().id == 'user-1'
+    assert common_utils.get_role_cap() == cap
 
 
 def test_override_daemon_request_is_never_capped(

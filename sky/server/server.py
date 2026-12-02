@@ -372,11 +372,7 @@ class AnonymousRoleMiddleware(middleware_utils.ASGIMiddleware):
     """
 
     async def on_request(self, request: fastapi.Request):
-        role = None
-        if (request.state.auth_user is None and
-                anonymous.external_proxy_mode() and
-                not loopback.is_trusted_local_request(request)):
-            role = rbac.get_default_role()
+        role = anonymous.role_for(request)
         # Set on every request: the handler's context may outlive one.
         request.state.anonymous_role = role
         anonymous.set_request_anonymous_role(role)
@@ -2590,7 +2586,7 @@ async def upload_zip_file(request: fastapi.Request, user_hash: str,
         raise fastapi.HTTPException(status_code=400,
                                     detail=f'Invalid upload_id: {upload_id}')
 
-    user_id = download_utils.owner_user_id(request, user_hash)
+    user_id = await download_utils.owner_user_id(request, user_hash)
     # Register cleanup under the validated owner id, i.e. the dir actually
     # written, so cleanup deletes exactly that dir and nothing else.
     upload_ids_to_cleanup[(upload_id,
@@ -2625,7 +2621,7 @@ async def check_blob_exists(
     if not re.fullmatch(r'[0-9a-f]{64}', blob_id):
         raise fastapi.HTTPException(status_code=400,
                                     detail=f'Invalid blob_id: {blob_id}')
-    user_id = download_utils.owner_user_id(request, user_hash)
+    user_id = await download_utils.owner_user_id(request, user_hash)
     exists = await bs.get_blob_storage().blob_exists(user_id, blob_id)
     if metrics_utils.METRICS_ENABLED and size_bytes is not None:
         metrics_utils.SKY_APISERVER_BLOB_CHECK_SIZE_BYTES.labels(
@@ -2647,7 +2643,7 @@ async def upload_blob(request: fastapi.Request, user_hash: str, upload_id: str,
         raise fastapi.HTTPException(
             status_code=400, detail=f'Invalid upload_id for v2: {upload_id}')
 
-    user_id = download_utils.owner_user_id(request, user_hash)
+    user_id = await download_utils.owner_user_id(request, user_hash)
 
     storage = bs.get_blob_storage()
 
@@ -3135,8 +3131,8 @@ async def download_logs(
     """Downloads the logs of a job."""
     await _reject_cluster_read_for_unauthorized(request,
                                                 cluster_jobs_body.cluster_name)
-    user_hash = download_utils.owner_user_id(request,
-                                             cluster_jobs_body.user_hash)
+    user_hash = await download_utils.owner_user_id(request,
+                                                   cluster_jobs_body.user_hash)
     logs_dir_on_api_server = pathlib.Path(
         bs.get_blob_storage().download_tmp_dir(user_hash))
     logs_dir_on_api_server.expanduser().mkdir(parents=True, exist_ok=True)
@@ -3158,7 +3154,8 @@ async def download_logs(
 async def download(download_body: payloads.DownloadBody,
                    request: fastapi.Request) -> None:
     """Downloads a folder from the cluster to the local machine."""
-    user_hash = download_utils.owner_user_id(request, download_body.user_hash)
+    user_hash = await download_utils.owner_user_id(request,
+                                                   download_body.user_hash)
     logs_dir_on_api_server = common.api_server_user_logs_dir_prefix(user_hash)
     download_tmp = bs.get_blob_storage().download_tmp_dir(user_hash)
     allowed_roots = [
@@ -3468,6 +3465,9 @@ async def get_expanded_request_id(request_id: str,
 async def api_get(request: fastapi.Request,
                   request_id: str) -> payloads.RequestPayload:
     """Gets a request with a given request ID prefix."""
+    if not role_filter.may_name_request(request, request_id):
+        raise fastapi.HTTPException(status_code=404,
+                                    detail=f'Request {request_id!r} not found')
     # Validate request_id prefix matches a single request, scoped to the
     # caller so a non-admin cannot read another user's request.
     request_id = await get_expanded_request_id(
@@ -3589,11 +3589,16 @@ async def stream(
             detail='Streaming logs by log_path is restricted to admins.')
 
     if request_id is not None:
+        if not role_filter.may_name_request(request, request_id):
+            raise fastapi.HTTPException(
+                status_code=404, detail=f'Request {request_id!r} not found')
         request_id = await get_expanded_request_id(request_id,
                                                    scope_user_id=scope_user_id)
 
     if request_id is None and log_path is None:
-        if scope_user_id is None:
+        if role_filter.full_request_ids_only(request):
+            request_id = None  # It owns no "latest request".
+        elif scope_user_id is None:
             request_id = await requests_lib.get_latest_request_id_async()
         else:
             # Scope "latest request" to the caller instead of leaking the
@@ -3793,6 +3798,8 @@ async def api_status(
     # (admin / no-auth) means unscoped, i.e. every user's requests.
     scope_user_id = role_filter.request_owner_scope(request)
     if request_ids is None:
+        if role_filter.full_request_ids_only(request):
+            return []
         statuses = None
         if not all_status:
             statuses = requests_lib.RequestStatus.active_statuses()
@@ -3814,6 +3821,8 @@ async def api_status(
     else:
         matched_request_tasks = []
         for request_id in request_ids:
+            if not role_filter.may_name_request(request, request_id):
+                continue
             request_tasks = await requests_lib.get_requests_async_with_prefix(
                 request_id, requests_lib.DISPLAY_COLUMNS)
             if request_tasks is None:
@@ -4786,6 +4795,8 @@ async def complete_volume_name(request: fastapi.Request,
 @app.get('/api/completion/api_request')
 async def complete_api_request(request: fastapi.Request,
                                incomplete: str) -> List[str]:
+    if role_filter.full_request_ids_only(request):
+        return []
     scope_user_id = role_filter.request_owner_scope(request)
     if scope_user_id is None:
         return await requests_lib.get_api_request_ids_start_with(incomplete)
