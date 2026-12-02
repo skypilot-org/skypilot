@@ -150,16 +150,18 @@ echo "# server healthy after $(( $(date +%s) - START ))s" >&2
 # its table and time out. Send a burst of jobs-queue requests, one per test
 # worker, and wait for every result before handing the server to the tests.
 WARM=$(date +%s)
-python - "http://127.0.0.1:$PORT" "${E2E_WARMUP_REQUESTS:-${E2E_WORKERS:-8}}" \
-  "$ADMIN_USER" "$ADMIN_PW" <<'PY'
+E2E_ADMIN_USER="$ADMIN_USER" E2E_ADMIN_PW="$ADMIN_PW" \
+  python - "http://127.0.0.1:$PORT" "${E2E_WARMUP_REQUESTS:-${E2E_WORKERS:-8}}" <<'PY'
 import concurrent.futures
+import os
 import sys
 
 import requests
 
 base, count = sys.argv[1], int(sys.argv[2])
 # A --deploy server does not trust loopback callers; authenticate as the admin.
-auth = (sys.argv[3], sys.argv[4])
+# Via the environment, not argv, so the password stays out of `ps`.
+auth = (os.environ['E2E_ADMIN_USER'], os.environ['E2E_ADMIN_PW'])
 
 
 def warm(_):
