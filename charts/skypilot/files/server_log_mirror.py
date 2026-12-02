@@ -13,7 +13,9 @@ FIFO never waits on the volume. When more than BUFFER_LIMIT bytes are queued,
 the oldest output is dropped, up to a line break so that MIRROR_FILE keeps
 whole lines, and the writer puts a line saying how many bytes were dropped
 into MIRROR_FILE at the gap. Errors from the volume are retried with backoff,
-so mirroring resumes when the volume recovers.
+so mirroring resumes when the volume recovers. A writer thread that ends on any
+other error is replaced, and the new one continues with the first byte that
+was not written.
 
 Only the standard library is used: the chart runs this with the image's
 Python, without site-packages.
@@ -35,8 +37,12 @@ EXIT_FLUSH_SECONDS = 2
 
 
 def _info(message):
-    sys.stderr.write(f'server log mirror: {message}\n')
-    sys.stderr.flush()
+    # A message that cannot be written must not end the thread that reports.
+    try:
+        sys.stderr.write(f'server log mirror: {message}\n')
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
 
 
 def _warn(message):
@@ -124,53 +130,119 @@ class MirrorQueue:
         return b''.join(parts), dropped
 
 
-def write_loop(queue, path):
-    fd = -1
-    at_line_start = True
-    failing = False
-    retry_seconds = 1
-    while True:
-        item = queue.take()
-        if item is None:
-            return
-        data, dropped = item
-        if dropped:
-            note = (f'{_utc_now()} server log mirror: dropped {dropped} bytes '
-                    'of server output while the mirror was not accepting '
-                    'writes\n').encode()
-            data = (b'' if at_line_start else b'\n') + note + data
-        while data:
+class MirrorWriter:
+    """Appends the output MirrorQueue holds to MIRROR_FILE.
+
+    run() is the body of the writer thread. What it holds between two writes
+    is kept on the object, so that when a writer thread has died, a new thread
+    calling run() continues with the first byte that was not written.
+    """
+
+    def __init__(self, queue, path):
+        self.queue = queue
+        self.path = path
+        self.fd = -1
+        # Taken from the queue and not written yet.
+        self.pending = b''
+        # Bytes the queue dropped just before pending.
+        self.pending_dropped = 0
+        self.at_line_start = True
+        self.failing = False
+        self.retry_seconds = 1
+        # run() returned because the queue was closed and empty.
+        self.finished = False
+
+    def run(self):
+        while True:
+            if not self.pending:
+                item = self.queue.take()
+                if item is None:
+                    self.finished = True
+                    return
+                data, dropped = item
+                if dropped:
+                    note = (f'{_utc_now()} server log mirror: dropped '
+                            f'{dropped} bytes of server output while the '
+                            'mirror was not accepting writes\n').encode()
+                    data = (b'' if self.at_line_start else b'\n') + note + data
+                self.pending_dropped = dropped
+                self.pending = data
+            self._write_pending()
+            if self.pending_dropped:
+                _info('the mirror is accepting writes again; dropped '
+                      f'{self.pending_dropped} bytes')
+                self.pending_dropped = 0
+
+    def _write_pending(self):
+        while self.pending:
             try:
-                if fd < 0:
-                    os.makedirs(os.path.dirname(path), exist_ok=True)
-                    fd = os.open(
-                        path,
+                if self.fd < 0:
+                    os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                    self.fd = os.open(
+                        self.path,
                         os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC,
                         0o666)
-                written = os.write(fd, data)
+                written = os.write(self.fd, self.pending)
             except OSError as e:
-                if not failing:
-                    _warn(f'cannot write {path}: {e}; retrying')
-                    failing = True
-                if fd >= 0:
+                if not self.failing:
+                    _warn(f'cannot write {self.path}: {e}; retrying')
+                    self.failing = True
+                if self.fd >= 0:
                     try:
-                        os.close(fd)
+                        os.close(self.fd)
                     except OSError:
                         pass
-                    fd = -1
-                time.sleep(retry_seconds)
-                retry_seconds = min(retry_seconds * 2, RETRY_MAX_SECONDS)
+                    self.fd = -1
+                time.sleep(self.retry_seconds)
+                self.retry_seconds = min(self.retry_seconds * 2,
+                                         RETRY_MAX_SECONDS)
                 continue
             if written:
-                at_line_start = data[written - 1] == ord('\n')
-                data = data[written:]
-            retry_seconds = 1
-            if failing:
-                _info(f'writing {path} again')
-                failing = False
-        if dropped:
-            _info(f'the mirror is accepting writes again; dropped {dropped} '
-                  'bytes')
+                self.at_line_start = self.pending[written - 1] == ord('\n')
+                self.pending = self.pending[written:]
+            self.retry_seconds = 1
+            if self.failing:
+                _info(f'writing {self.path} again')
+                self.failing = False
+
+
+class WriterSupervisor:
+    """Keeps a thread running MirrorWriter.run().
+
+    Errors from the volume are retried inside the writer, so a writer thread
+    ends early only on an error nothing expected. The reader calls
+    ensure_running() after each read. A dead thread is then replaced, at once
+    the first time and after a wait that doubles up to RETRY_MAX_SECONDS while
+    new threads keep dying.
+    """
+
+    def __init__(self, writer):
+        self.writer = writer
+        self.restart_seconds = 1
+        self.restart_not_before = 0.0
+        self._start()
+
+    def _start(self):
+        self.thread = threading.Thread(target=self.writer.run, daemon=True)
+        self.started_at = time.monotonic()
+        self.thread.start()
+
+    def ensure_running(self, wait=True):
+        if self.thread.is_alive() or self.writer.finished:
+            return
+        now = time.monotonic()
+        if wait and now < self.restart_not_before:
+            return
+        if now - self.started_at >= RETRY_MAX_SECONDS:
+            self.restart_seconds = 1
+        else:
+            self.restart_seconds = min(self.restart_seconds * 2,
+                                       RETRY_MAX_SECONDS)
+        self.restart_not_before = now + self.restart_seconds
+        _warn('the writer thread ended on an unexpected error; starting a '
+              f'new one, with {len(self.writer.pending)} bytes taken and not '
+              'written yet')
+        self._start()
 
 
 def main():
@@ -187,21 +259,20 @@ def main():
     signal.signal(signal.SIGTERM, _raise_stop)
 
     queue = MirrorQueue()
-    writer = threading.Thread(target=write_loop,
-                              args=(queue, path),
-                              daemon=True)
-    writer.start()
+    supervisor = WriterSupervisor(MirrorWriter(queue, path))
     try:
         while True:
             data = os.read(fd, CHUNK_SIZE)
             if not data:
                 break
             queue.put(data)
+            supervisor.ensure_running()
     except _Stop:
         pass
     queue.close()
-    writer.join(EXIT_FLUSH_SECONDS)
-    if writer.is_alive():
+    supervisor.ensure_running(wait=False)
+    supervisor.thread.join(EXIT_FLUSH_SECONDS)
+    if supervisor.thread.is_alive():
         _warn(f'exiting while a write to {path} is still blocked, with '
               f'{queue.queued_bytes} more bytes queued')
     # The writer may be blocked on the volume; do not wait for it.
