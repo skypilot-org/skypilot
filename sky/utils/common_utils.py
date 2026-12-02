@@ -519,7 +519,13 @@ def set_current_user(user: 'models.User', anonymous_role: Optional[str] = None):
             `set_request_context` does; see `get_role_cap`. Without it an
             existing cap is kept: restoring the same user (e.g.
             `common.with_server_user`) must not lift it.
+
+    Raises:
+        RuntimeError: `anonymous_role` given outside a request context, where
+            the cap would be process-global and outlive the request.
     """
+    if anonymous_role is not None and context.get() is None:
+        raise RuntimeError('A role cap needs a request context.')
     context.set_context_var('user', user)
     if anonymous_role is not None:
         context.set_context_var(_ROLE_CAP_KEY, (user.id, anonymous_role))

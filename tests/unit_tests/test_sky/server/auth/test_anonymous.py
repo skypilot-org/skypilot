@@ -184,6 +184,20 @@ def test_set_current_user_caps_the_claimed_id(service):
     assert common_utils.get_role_cap() == before
 
 
+def test_set_current_user_refuses_a_global_cap():
+    """Without a request context the cap would be process-global."""
+    before = common_utils.get_role_cap()
+
+    def run():
+        assert context.get() is None
+        claimed = models.User(id='admin-id', name='admin-id')
+        with pytest.raises(RuntimeError):
+            common_utils.set_current_user(claimed, anonymous_role='user')
+        assert common_utils.get_role_cap() == before
+
+    contextvars.copy_context().run(run)
+
+
 def test_claimed_member_id_loses_private_workspace(service):
     assert service.check_workspace_permission('bob', 'private-ws')
     _cap('bob', 'user')
