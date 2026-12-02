@@ -1601,7 +1601,7 @@ Default: ``null``
 
 Whether the ingress proves itself to the API server with a shared secret. Only takes effect when authentication is enforced at the ingress (:ref:`basic auth <helm-values-ingress-authCredentials>` or :ref:`OAuth2 Proxy on ingress <helm-values-ingress-oauth2-proxy>`).
 
-When enabled, the chart adds the shared secret to every request the ingress forwards, and the API server rejects requests that do not carry it, such as a pod in the cluster reaching the API server's ClusterIP Service directly instead of through the ingress. Without it, such requests bypass the ingress authentication and are treated as an admin. In basic auth mode, the ingress also drops any client-supplied ``X-Auth-Request-Email`` header, so an authenticated user cannot impersonate another user.
+When enabled, the chart adds the shared secret to every request the ingress forwards, and the API server rejects requests that do not carry it, such as a pod in the cluster reaching the API server's ClusterIP Service directly instead of through the ingress. Without it, such requests bypass the ingress authentication: with basic auth they are treated as an admin, and with OAuth2 Proxy they can send any identity header. In basic auth mode, the ingress also drops any client-supplied ``X-Auth-Request-Email`` header, so an authenticated user cannot impersonate another user.
 
 Clients need no changes. Requests the API server makes to itself and ``/api/health`` are unaffected. In-cluster clients should reach the API server through the ingress.
 

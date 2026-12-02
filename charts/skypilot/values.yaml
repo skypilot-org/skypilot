@@ -472,7 +472,8 @@ ingress:
   # (added as a proxy header by this chart). When auth is enforced at the
   # ingress (basic auth or oauth2-proxy), this makes the API server reject
   # requests that bypass the ingress, e.g., a pod in the cluster reaching the
-  # ClusterIP Service directly, which would otherwise be treated as an admin.
+  # ClusterIP Service directly, which would otherwise be treated as an admin
+  # with basic auth, or could send any identity header with oauth2-proxy.
   # Requires an ingress controller that allows the configuration-snippet
   # annotation (the ingress-nginx installed by this chart does).
   # @schema type: [boolean]
