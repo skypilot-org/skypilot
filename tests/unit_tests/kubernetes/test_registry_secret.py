@@ -2,6 +2,7 @@
 import base64
 import json
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -9,14 +10,16 @@ from sky import dag as dag_lib
 from sky import execution
 from sky import resources as resources_lib
 from sky import task as task_lib
+from sky.clouds import kubernetes as kubernetes_cloud
 from sky.provision import common
 from sky.provision import docker_utils
 from sky.provision.kubernetes import config as config_lib
 from sky.provision.kubernetes import instance
 from sky.provision.kubernetes import registry_secret
+from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.server import plugins
 from sky.skylet import constants
-from tests.unit_tests.kubernetes import test_remote_identity_none
+from sky.utils import resources_utils
 
 CONTEXT = 'ctx'
 NAMESPACE = 'ns'
@@ -259,25 +262,47 @@ def test_image_reference_for_a_login_server(image, server, expected):
             'docker': 'team/image:v1'
         }, 'registry.example.com/team/image:v1'),
     ])
-def test_pod_image_is_the_requested_one_at_the_login_server(
-        monkeypatch, image_id, expected):
-    monkeypatch.setattr(
-        test_remote_identity_none, '_resources',
-        lambda *args, **kwargs: _launchable(
-            resources_lib.Resources(infra=f'kubernetes/{CONTEXT}',
-                                    instance_type='2CPU--4GB',
-                                    image_id=image_id,
-                                    _docker_login_config=docker_utils.
-                                    DockerLoginConfig(**LOGIN))))
-
-    deploy_vars = test_remote_identity_none._deploy_vars()  # pylint: disable=protected-access
+def test_pod_image_is_the_requested_one_at_the_login_server(image_id, expected):
+    resources = resources_lib.Resources(
+        infra=f'kubernetes/{CONTEXT}',
+        instance_type='2CPU--4GB',
+        image_id=image_id,
+        _docker_login_config=docker_utils.DockerLoginConfig(**LOGIN))
+    resources.assert_launchable = lambda: resources
+    region = mock.MagicMock()
+    region.name = CONTEXT
+    port_mode = mock.MagicMock()
+    port_mode.value = 'portforward'
+    net = kubernetes_utils.KubernetesHighPerformanceNetworkType.NONE
+    # Only cluster and network introspection is mocked.
+    with mock.patch.object(kubernetes_utils, 'get_kubernetes_nodes',
+                           return_value=[]), \
+            mock.patch.object(kubernetes_utils,
+                              'get_current_kube_config_context_name',
+                              return_value=CONTEXT), \
+            mock.patch.object(kubernetes_utils,
+                              'get_kube_config_context_namespace',
+                              return_value='default'), \
+            mock.patch.object(kubernetes_utils, 'get_accelerator_label_keys',
+                              return_value=[]), \
+            mock.patch.object(kubernetes_utils, 'is_kubeconfig_exec_auth',
+                              return_value=(False, None)), \
+            mock.patch('sky.provision.kubernetes.network_utils.get_port_mode',
+                       return_value=port_mode), \
+            mock.patch.object(kubernetes_cloud.Kubernetes,
+                              '_detect_network_type',
+                              return_value=(net, None)):
+        deploy_vars = kubernetes_cloud.Kubernetes(
+        ).make_deploy_resources_variables(
+            resources=resources,
+            cluster_name=resources_utils.ClusterName(display_name='c',
+                                                     name_on_cloud='c-1'),
+            region=region,
+            zones=None,
+            num_nodes=1,
+            dryrun=False)
 
     assert deploy_vars['image_id'] == expected
-
-
-def _launchable(resources):
-    resources.assert_launchable = lambda: resources
-    return resources
 
 
 def test_cleanup_deletes_the_secret(api, monkeypatch):
