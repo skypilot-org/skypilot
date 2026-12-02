@@ -11,7 +11,7 @@ from sky.skylet import runtime_utils
 # based on version info is needed.
 # For more details and code guidelines, refer to:
 # https://docs.skypilot.co/en/latest/developers/CONTRIBUTING.html#backward-compatibility-guidelines
-API_VERSION = 74  # managed jobs queue `include_counts`
+API_VERSION = 75  # remove the jobs restart endpoint (JobsRestartBody)
 
 # The minimum peer API version that the code should still work with.
 # Notes (dev):
@@ -130,11 +130,6 @@ MIN_JOBS_SUBMITTED_AT_FILTER_API_VERSION = 54
 # clients don't know the value and would crash parsing it, so the server
 # downgrades WAITING to RUNNING on the wire for clients below this version.
 MIN_WAITING_STATUS_API_VERSION = 55
-
-# Minimum server API version that can re-submit a finished managed job from
-# its stored spec (`sky jobs launch --restart` and the dashboard Re-run
-# button). Older servers don't have the endpoint.
-MIN_JOBS_RESTART_API_VERSION = 73
 
 # Prefix for API request names.
 REQUEST_NAME_PREFIX = 'sky.'
