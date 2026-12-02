@@ -131,11 +131,6 @@ MIN_JOBS_SUBMITTED_AT_FILTER_API_VERSION = 54
 # downgrades WAITING to RUNNING on the wire for clients below this version.
 MIN_WAITING_STATUS_API_VERSION = 55
 
-# Minimum server API version that can re-submit a finished managed job from
-# its stored spec (`sky jobs launch --restart` and the dashboard Re-run
-# button). Older servers don't have the endpoint.
-MIN_JOBS_RESTART_API_VERSION = 73
-
 # Prefix for API request names.
 REQUEST_NAME_PREFIX = 'sky.'
 # The memory (GB) that SkyPilot tries to not use to prevent OOM.
