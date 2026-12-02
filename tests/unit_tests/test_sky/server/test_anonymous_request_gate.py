@@ -103,16 +103,32 @@ def test_env_other_value_still_rejects(client, monkeypatch, explicit_proxy):
     assert _role(client).status_code == 401
 
 
-def test_identity_header_passes(client, monkeypatch, explicit_proxy):
-    monkeypatch.setattr(server.db_lookup, 'call_with_deadline',
-                        _async_return(False))
-    monkeypatch.setattr(server.db_lookup, 'ensure_role_for_authenticated_user',
-                        _async_return(None))
+def test_authenticated_request_passes(client, monkeypatch, explicit_proxy):
+    # A service account token: unlike the proxy header, its middleware keeps
+    # no config from when the shared app's stack was first built.
+    monkeypatch.setenv(server.constants.ENV_VAR_ENABLE_SERVICE_ACCOUNTS, 'true')
+    service = server.token_service.token_service
+    monkeypatch.setattr(service, 'secret_loaded', lambda: True)
+    monkeypatch.setattr(
+        service, 'verify_token', lambda token: {
+            'sub': 'sa-123',
+            'name': 'ci-bot',
+            'token_id': 'tok-1'
+        })
+    monkeypatch.setattr(
+        server.sa_token_cache, 'get', lambda token_hash: ({
+            'token_id': 'tok-1',
+            'expires_at': None,
+            'last_used_at': 2**40,
+        }, server.models.User(id='sa-123', name='ci-bot')))
     monkeypatch.setattr(server.permission.permission_service, 'get_user_roles',
                         lambda user_id: ['user'])
-    response = _role(client, headers={'X-Auth-Request-Email': 'bob@x.test'})
+    monkeypatch.setattr(server.permission.permission_service,
+                        'check_endpoint_permission',
+                        lambda *args, **kwargs: False)
+    response = _role(client, headers={'Authorization': 'Bearer sky_token'})
     assert response.status_code == 200, response.text
-    assert response.json()['name'] == 'bob@x.test'
+    assert response.json()['id'] == 'sa-123'
 
 
 def test_health_hints_login(client, explicit_proxy):
