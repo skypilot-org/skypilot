@@ -233,10 +233,14 @@ def test_unreadable_service_account_still_gets_the_pull_secret(api):
         # A login URL is not part of an image reference.
         ('team/image:v1', 'https://registry.example.com/v2/',
          'registry.example.com/team/image:v1'),
-        # Docker Hub images need no registry, whichever way it is named.
-        ('team/private:v1', 'https://index.docker.io/v1/', 'team/private:v1'),
-        ('team/private:v1', 'docker.io', 'team/private:v1'),
+        # Docker Hub is docker.io in an image, whichever way the login
+        # names it, and an image that already names it is left alone.
+        ('team/private:v1', 'https://index.docker.io/v1/',
+         'docker.io/team/private:v1'),
+        ('team/private:v1', 'docker.io', 'docker.io/team/private:v1'),
         ('docker.io/team/private:v1', 'docker.io', 'docker.io/team/private:v1'),
+        ('index.docker.io/team/private:v1', 'docker.io',
+         'index.docker.io/team/private:v1'),
     ])
 def test_image_reference_for_a_login_server(image, server, expected):
     assert registry_secret.format_image(image, server) == expected

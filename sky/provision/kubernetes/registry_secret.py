@@ -24,6 +24,7 @@ _SECRET_NAME_SUFFIX = '-registry-cred'
 # Hub images under the legacy index URL, so that key is always written too.
 _DOCKER_HUB_SERVERS = ('docker.io', 'index.docker.io', 'registry-1.docker.io')
 _DOCKER_HUB_AUTH_KEY = 'https://index.docker.io/v1/'
+_DOCKER_HUB_IMAGE_REGISTRY = 'docker.io'
 
 
 def secret_name(cluster_name_on_cloud: str) -> str:
@@ -41,11 +42,16 @@ def format_image(image: str, server: str) -> str:
     As on VM clouds, an image given without its registry gets the login
     server's. The server may be a URL (Docker Hub's legacy login server is
     https://index.docker.io/v1/), of which an image reference only takes the
-    host. Docker Hub images are left as given: they need no registry.
+    host. Every name of Docker Hub becomes docker.io, so that a node set up to
+    look for short image names elsewhere still pulls from Docker Hub.
     """
     host = _registry_host(server)
-    if not host or host in _DOCKER_HUB_SERVERS:
+    if not host:
         return image
+    if host in _DOCKER_HUB_SERVERS:
+        if any(image.startswith(f'{hub}/') for hub in _DOCKER_HUB_SERVERS):
+            return image
+        host = _DOCKER_HUB_IMAGE_REGISTRY
     if image.startswith(f'{host}/'):
         return image
     return f'{host}/{image}'
