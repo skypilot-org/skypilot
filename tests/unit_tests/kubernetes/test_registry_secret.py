@@ -241,6 +241,10 @@ def test_unreadable_service_account_still_gets_the_pull_secret(api):
         ('docker.io/team/private:v1', 'docker.io', 'docker.io/team/private:v1'),
         ('index.docker.io/team/private:v1', 'docker.io',
          'index.docker.io/team/private:v1'),
+        ('ubuntu:22.04', 'docker.io', 'docker.io/ubuntu:22.04'),
+        # An image at another registry is not moved to Docker Hub.
+        ('ghcr.io/team/image:v1', 'docker.io', 'ghcr.io/team/image:v1'),
+        ('localhost:5000/image', 'docker.io', 'localhost:5000/image'),
     ])
 def test_image_reference_for_a_login_server(image, server, expected):
     assert registry_secret.format_image(image, server) == expected

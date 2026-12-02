@@ -36,6 +36,17 @@ def _registry_host(server: str) -> str:
     return server.strip().split('://', 1)[-1].split('/', 1)[0]
 
 
+def _names_a_registry(image: str) -> bool:
+    """Whether an image reference starts with a registry host.
+
+    The rule container runtimes use: the part before the first slash is a
+    host if it has a dot or a port, or is localhost.
+    """
+    first, slash, _ = image.partition('/')
+    return bool(slash) and ('.' in first or ':' in first or
+                            first == 'localhost')
+
+
 def format_image(image: str, server: str) -> str:
     """Returns the image reference to pull, given the login server.
 
@@ -49,7 +60,9 @@ def format_image(image: str, server: str) -> str:
     if not host:
         return image
     if host in _DOCKER_HUB_SERVERS:
-        if any(image.startswith(f'{hub}/') for hub in _DOCKER_HUB_SERVERS):
+        if _names_a_registry(image):
+            # Docker Hub under one of its names, or another registry: Docker
+            # Hub has no path that would hold another registry's images.
             return image
         host = _DOCKER_HUB_IMAGE_REGISTRY
     if image.startswith(f'{host}/'):
