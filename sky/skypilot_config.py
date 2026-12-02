@@ -512,7 +512,7 @@ def get_effective_region_config(cloud: str,
 
 def _loaded_workspaces() -> Dict[str, Any]:
     """The loaded `workspaces:` section, not copied (`get_nested` deep-copies
-    the whole config): name lookups run per record and only read it."""
+    every workspace): name lookups run per record and only read it."""
     workspaces = _get_loaded_config().get('workspaces')
     return workspaces if isinstance(workspaces, dict) else {}
 
@@ -597,7 +597,7 @@ def get_workspace_cloud(cloud: str,
             workspace_cloud = ws
 
     # Deep-merge workspace cloud config on top of global cloud config.
-    # get_nested internally does deepcopy + _recursive_update.
+    # get_nested merges into a copy, so the loaded config is not modified.
     merged = _get_loaded_config().get_nested(
         keys=(cloud.lower(),),
         default_value=config_utils.Config(),

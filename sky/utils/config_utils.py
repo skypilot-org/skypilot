@@ -251,7 +251,11 @@ def _recursive_update(
         allowed_override_keys: Optional[List[Tuple[str, ...]]] = None,
         disallowed_override_keys: Optional[List[Tuple[str,
                                                       ...]]] = None) -> Config:
-    """Recursively updates base configuration with override configuration"""
+    """Recursively updates base configuration with override configuration
+
+    Writes only to keys the override names, or inside lists: get_nested's
+    partial copy (_copy_for_lookup) relies on this.
+    """
 
     def _update_k8s_config(
         base_config: Config,
@@ -295,28 +299,27 @@ def _recursive_update(
     return base_config
 
 
-def _copy_for_lookup(config: Config, keys: Optional[Tuple[str, ...]],
+def _copy_for_lookup(config: Config, keys: Tuple[str, ...],
                      override: Any) -> Config:
     """Copies only what a get_nested lookup returns or an override mutates.
 
-    `keys` is the rest of the lookup path, or None off the path. Nodes outside
-    both stay shared with `config`: a full deepcopy made every lookup
-    O(config size), i.e. O(number of workspaces).
+    Deep-copies the looked-up subtree and every key the override names; the
+    rest stays shared with `config`, since a full deepcopy made every lookup
+    O(number of workspaces). Dicts on the path are still shallow-copied:
+    O(their keys), about 0.5 s per Infra page batch at 10k workspaces.
     """
-    if keys is not None and not keys:
+    if not keys:
         return copy.deepcopy(config)
     new = copy.copy(config)
     touched = set(override) if isinstance(override, dict) else set()
-    if keys:
-        touched.add(keys[0])
+    touched.add(keys[0])
     for key in touched:
         if key not in config:
             continue
-        sub_keys = keys[1:] if keys and key == keys[0] else None
-        sub_override = override.get(key) if isinstance(override, dict) else None
-        if isinstance(config[key], dict) and (sub_keys is not None or
-                                              isinstance(sub_override, dict)):
-            new[key] = _copy_for_lookup(config[key], sub_keys, sub_override)
+        if key == keys[0] and isinstance(config[key], dict):
+            sub_override = (override.get(key)
+                            if isinstance(override, dict) else None)
+            new[key] = _copy_for_lookup(config[key], keys[1:], sub_override)
         else:
             new[key] = copy.deepcopy(config[key])
     return new
@@ -398,6 +401,9 @@ def merge_k8s_configs(
     container in the override does not have a 'name' field, it is merged
     into the first container in the base config (legacy behavior). If the
     container has a 'name' field, patch merge by name is used.
+
+    Writes only to keys the override names, or inside lists: get_nested's
+    partial copy (_copy_for_lookup) relies on this.
     """
     for key, value in override_config.items():
         (next_allowed_override_keys, next_disallowed_override_keys

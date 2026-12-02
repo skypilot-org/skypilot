@@ -1671,7 +1671,8 @@ def test_get_nested_matches_full_deepcopy_semantics():
     """get_nested gives what the full-deepcopy version gave, on random input.
 
     Also checks that neither the lookup nor a mutation of its result changes
-    the config.
+    the config. Configs here never share objects; YAML anchors are pinned
+    separately.
     """
     rng = random.Random(0)
     sentinel = object()
@@ -1797,7 +1798,8 @@ def test_get_nested_k8s_merge_under_workspace_keeps_config():
         }]
     }]
     assert config == snapshot
-    # The override is still merged when the lookup is elsewhere.
+    # A lookup elsewhere still merges the override; the merge never reaches
+    # the config.
     assert config.get_nested(('aws',), None, copy.deepcopy(override)) == {
         'labels': {
             'a': 'b'
@@ -1901,7 +1903,8 @@ def test_get_nested_returns_default_by_identity():
 
 
 def test_get_nested_override_does_not_leak_through_yaml_anchor():
-    # A YAML anchor makes both 'kubernetes' blocks the same dict object.
+    # A YAML anchor makes both 'kubernetes' blocks the same dict object. A
+    # lookup that returns both blocks (their parent) still shares them.
     config = config_utils.Config(
         yaml_utils.safe_load('''
 kubernetes: &k8s
