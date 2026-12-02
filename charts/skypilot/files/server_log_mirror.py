@@ -27,7 +27,9 @@ import sys
 import threading
 import time
 
-# Most output queued while the mirror is not accepting writes.
+# Most output queued while the mirror is not accepting writes: about 13 minutes
+# of it at 20 KiB/s. The queue is in the API server's container and counts
+# against its memory limit.
 BUFFER_LIMIT = 16 * 1024 * 1024
 # Largest read from FIFO and largest batch written to MIRROR_FILE.
 CHUNK_SIZE = 1024 * 1024
