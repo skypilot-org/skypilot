@@ -1315,9 +1315,9 @@ class StrategyExecutor:
             raise_on_failure: Whether to raise an exception if the launch fails.
             reattach_only: Only re-attach to a live launch request; return
                 None instead of submitting a new one. See reattach_launch().
-            fail_on_policy_rejection: End recovery if every offer was rejected
-                by a provisioning policy. Set only when trying the task's full
-                set of resources.
+            fail_on_policy_rejection: End recovery when a provisioning policy
+                rejected an offer and no offer failed for lack of capacity.
+                Set only when trying the task's full set of resources.
 
         Returns:
             The job's submit timestamp, or None if failed to submit the job
@@ -1812,7 +1812,7 @@ class StrategyExecutor:
                                 'Failure happened before provisioning. '
                                 f'Failover reasons: {reasons_str}')
                             if raise_on_failure or (
-                                    fail_on_policy_rejection and all(
+                                    fail_on_policy_rejection and any(
                                         isinstance(
                                             err,
                                             exceptions.ProvisionPolicyError)

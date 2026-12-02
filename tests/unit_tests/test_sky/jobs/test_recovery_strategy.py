@@ -1949,16 +1949,20 @@ def _through_request_store(error):
         (False, False),  # Recovery trying a subset of offers.
         (False, True),  # Recovery trying all eligible offers.
     ])
-@pytest.mark.parametrize('other_capacity_failure', [True, False])
+@pytest.mark.parametrize('other_error', [
+    None,
+    exceptions.ResourcesUnavailableError('other offer full'),
+    exceptions.ProvisionUnsupportedError('other offer unsupported'),
+])
 async def test_launch_with_policy_rejection(monkeypatch, raise_on_failure,
                                             fail_on_policy_rejection,
-                                            other_capacity_failure):
+                                            other_error):
     executor = _make_launch_executor()
     patches = _patch_launch_environment(monkeypatch)
     executor._refresh_priority_from_persisted_dag = mock.AsyncMock()
     reasons = [exceptions.ProvisionPolicyError('policy cap below spot price')]
-    if other_capacity_failure:
-        reasons.append(exceptions.ResourcesUnavailableError('other offer full'))
+    if other_error is not None:
+        reasons.append(other_error)
     failure = _through_request_store(
         exceptions.ResourcesUnavailableError('eligible offers exhausted',
                                              failover_history=reasons))
@@ -1968,7 +1972,7 @@ async def test_launch_with_policy_rejection(monkeypatch, raise_on_failure,
                               raise_on_failure=raise_on_failure,
                               recovery=not raise_on_failure,
                               fail_on_policy_rejection=fail_on_policy_rejection)
-    if other_capacity_failure:
+    if isinstance(other_error, exceptions.ResourcesUnavailableError):
         assert await launch == 123.45
         assert executor._await_launch_request.await_count == 2
         return
