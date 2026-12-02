@@ -351,6 +351,15 @@
                         "enabled": {
                             "type": "boolean"
                         },
+                        "extra-args": {
+                            "type": [
+                                "array",
+                                "null"
+                            ],
+                            "items": {
+                                "type": "string"
+                            }
+                        },
                         "oidc-issuer-url": {
                             "type": [
                                 "string",
