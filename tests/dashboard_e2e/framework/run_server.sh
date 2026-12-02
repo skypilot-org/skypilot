@@ -150,22 +150,27 @@ echo "# server healthy after $(( $(date +%s) - START ))s" >&2
 # its table and time out. Send a burst of jobs-queue requests, one per test
 # worker, and wait for every result before handing the server to the tests.
 WARM=$(date +%s)
-python - "http://127.0.0.1:$PORT" "${E2E_WARMUP_REQUESTS:-${E2E_WORKERS:-8}}" <<'PY'
+python - "http://127.0.0.1:$PORT" "${E2E_WARMUP_REQUESTS:-${E2E_WORKERS:-8}}" \
+  "$ADMIN_USER" "$ADMIN_PW" <<'PY'
 import concurrent.futures
 import sys
 
 import requests
 
 base, count = sys.argv[1], int(sys.argv[2])
+# Loopback callers get no implicit trust, so authenticate as the admin.
+auth = (sys.argv[3], sys.argv[4])
 
 
 def warm(_):
     r = requests.post(f'{base}/jobs/queue/v2',
                       json={'all_users': True, 'skip_finished': False},
+                      auth=auth,
                       timeout=60)
     r.raise_for_status()
     request_id = r.headers['X-Skypilot-Request-ID']
     requests.get(f'{base}/api/get', params={'request_id': request_id},
+                 auth=auth,
                  timeout=120).raise_for_status()
 
 
