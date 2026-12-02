@@ -212,6 +212,15 @@ OAUTH2_PROXY_ENABLED_ENV_VAR = 'SKYPILOT_AUTH_OAUTH2_PROXY_ENABLED'
 TRUSTED_PROXY_SECRET_ENV_VAR = 'SKYPILOT_SERVER_TRUSTED_PROXY_SECRET'
 TRUSTED_PROXY_AUTH_HEADER = 'X-SkyPilot-Proxy-Auth'
 
+# With server.yaml `auth.external_proxy.enabled: true`, a request with no
+# identity (no proxy identity header, token or other credentials) gets 401.
+# Setting this to true keeps the legacy behavior, where such a request is
+# unscoped (admin). An env var, not a server.yaml key, so it can be set before
+# upgrading: an older server rejects unknown server.yaml keys.
+# Server-only (SKYPILOT_SERVER_ prefix): never taken from a client's env.
+EXTERNAL_PROXY_ALLOW_ANONYMOUS_ENV_VAR = (
+    'SKYPILOT_SERVER_EXTERNAL_PROXY_ALLOW_ANONYMOUS')
+
 # The websockets library (used by uvicorn for WebSocket upgrades) defaults to
 # MAX_LINE_LENGTH=8192 bytes per header line. Large auth cookies from an auth
 # proxy (e.g. oauth2-proxy) can exceed 8KB, causing WebSocket
