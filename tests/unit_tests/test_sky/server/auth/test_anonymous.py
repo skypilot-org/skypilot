@@ -6,6 +6,7 @@ that scope by the anonymous principal.
 """
 import asyncio
 import contextlib
+import contextvars
 import os
 import unittest.mock as mock
 
@@ -34,6 +35,7 @@ from sky.users import rbac
 from sky.users import server as users_server
 from sky.utils import common_utils
 from sky.utils import config_utils
+from sky.utils import context
 
 _MODEL_PATH = os.path.join(os.path.dirname(permission.__file__), 'model.conf')
 _ALICE_REQ = 'a1111111-1111-4111-8111-111111111111'
@@ -159,6 +161,27 @@ def test_claimed_admin_id_is_capped(service):
     # The next request, not held to a role, is not capped.
     _cap(claimed, None)
     assert permission.caller_is_admin()
+
+
+def test_set_current_user_caps_the_claimed_id(service):
+    """For sync handlers, which set the user without a request context."""
+    before = common_utils.get_role_cap()
+
+    def run():
+        context.initialize()
+        claimed = models.User(id='admin-id', name='admin-id')
+        common_utils.set_current_user(claimed, anonymous_role='user')
+        assert service.get_user_roles('admin-id') == ['user']
+        # Restoring the same user (e.g. `common.with_server_user`) keeps it.
+        common_utils.set_current_user(claimed)
+        assert service.get_user_roles('admin-id') == ['user']
+        assert not permission.caller_is_admin()
+        # Another id is not capped.
+        service.enforcer.add_grouping_policy('other-admin', 'admin')
+        assert service.get_user_roles('other-admin') == ['admin']
+
+    contextvars.copy_context().run(run)
+    assert common_utils.get_role_cap() == before
 
 
 def test_claimed_member_id_loses_private_workspace(service):

@@ -511,9 +511,18 @@ def get_local_user_name() -> str:
     return name
 
 
-def set_current_user(user: 'models.User'):
-    """Sets the current user."""
+def set_current_user(user: 'models.User', anonymous_role: Optional[str] = None):
+    """Sets the current user.
+
+    Args:
+        anonymous_role: Caps `user` to this role for the request, as
+            `set_request_context` does; see `get_role_cap`. Without it an
+            existing cap is kept: restoring the same user (e.g.
+            `common.with_server_user`) must not lift it.
+    """
     context.set_context_var('user', user)
+    if anonymous_role is not None:
+        context.set_context_var(_ROLE_CAP_KEY, (user.id, anonymous_role))
 
 
 def get_current_client_entrypoint(server_entrypoint: str) -> str:
