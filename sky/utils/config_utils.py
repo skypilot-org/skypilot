@@ -303,10 +303,11 @@ def _copy_for_lookup(config: Config, keys: Tuple[str, ...],
                      override: Any) -> Config:
     """Copies only what a get_nested lookup returns or an override mutates.
 
-    Deep-copies the looked-up subtree and every key the override names; the
-    rest stays shared with `config`, since a full deepcopy made every lookup
-    O(number of workspaces). Dicts on the path are still shallow-copied:
-    O(their keys), about 0.5 s per Infra page batch at 10k workspaces.
+    Deep-copies the looked-up subtree and every off-path key the override
+    names; the rest stays shared with `config`, since a full deepcopy made
+    every lookup O(number of workspaces). Dicts on the path are still
+    shallow-copied: O(their keys), about 0.5 s per Infra page batch at 10k
+    workspaces.
     """
     if not keys:
         return copy.deepcopy(config)
