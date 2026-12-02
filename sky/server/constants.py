@@ -11,7 +11,7 @@ from sky.skylet import runtime_utils
 # based on version info is needed.
 # For more details and code guidelines, refer to:
 # https://docs.skypilot.co/en/latest/developers/CONTRIBUTING.html#backward-compatibility-guidelines
-API_VERSION = 70  # no_cleanup for volume delete
+API_VERSION = 76  # enabled_clouds/batch: omitted `workspaces` = all visible
 
 # The minimum peer API version that the code should still work with.
 # Notes (dev):
@@ -65,6 +65,23 @@ MIN_JOBS_DEPENDS_ON_API_VERSION = 64
 # Minimum server API version that accepts the task's `job:` section
 # (`job.wait_for_scheduling_timeout`).
 MIN_JOBS_WAIT_FOR_SCHEDULING_TIMEOUT_API_VERSION = 66
+# Minimum server API version whose managed-jobs queue takes `after_job_id`
+# (a cursor: the page after this top-level job, in job id order). An older
+# server ignores the field and returns the first page again.
+MIN_JOBS_QUEUE_CURSOR_API_VERSION = 71
+# Minimum server API version whose `status`, `volume_list`, `storage_ls` and
+# recipe list take `limit` and a cursor. An older server ignores them and
+# returns the whole list.
+MIN_LIST_CURSOR_API_VERSION = 72
+# Minimum server API version whose managed-jobs queue takes `include_counts`
+# and selects a page from an index, so fetching the queue in pages costs about
+# what one call for all of it does.
+MIN_JOBS_QUEUE_INCLUDE_COUNTS_API_VERSION = 74
+
+# The HTTP header carrying the API server's internal auth token. Only the
+# server's own process tree has the token, and it sends the header only to the
+# server's own loopback port. See sky.server.auth.loopback.is_internal_request.
+INTERNAL_AUTH_HEADER = 'X-SkyPilot-Internal-Auth'
 
 # The HTTP header naming the user an admin service account acts as.
 IMPERSONATE_USER_HEADER = 'X-SkyPilot-Impersonate-User'
@@ -182,6 +199,18 @@ EMPTY_PICKLED_VALUE = 'gAROLg=='
 # confusing to users.
 OAUTH2_PROXY_BASE_URL_ENV_VAR = 'SKYPILOT_AUTH_OAUTH2_PROXY_BASE_URL'
 OAUTH2_PROXY_ENABLED_ENV_VAR = 'SKYPILOT_AUTH_OAUTH2_PROXY_ENABLED'
+
+# Shared secret between the front proxy (e.g., the ingress) and the API
+# server. When set (the Helm chart sets it whenever authentication is enforced
+# at the ingress), identity headers (e.g., X-Auth-Request-Email) are only
+# honored on requests that present this secret in TRUSTED_PROXY_AUTH_HEADER,
+# and anonymous requests that did not come through the proxy are rejected.
+# Set by the Helm chart via the api-deployment env; unset for local servers
+# and deployments using the API server's built-in auth, leaving the legacy
+# behavior unchanged.
+# Server-only (SKYPILOT_SERVER_ prefix): never taken from a client's env.
+TRUSTED_PROXY_SECRET_ENV_VAR = 'SKYPILOT_SERVER_TRUSTED_PROXY_SECRET'
+TRUSTED_PROXY_AUTH_HEADER = 'X-SkyPilot-Proxy-Auth'
 
 # The websockets library (used by uvicorn for WebSocket upgrades) defaults to
 # MAX_LINE_LENGTH=8192 bytes per header line. Large auth cookies from an auth

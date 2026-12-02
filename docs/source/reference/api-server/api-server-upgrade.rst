@@ -277,6 +277,23 @@ Upgrade API server deployed with Helm
 
 With :ref:`Helm deployement <sky-api-server-deploy>`, it is possible to :ref:`upgrade the SkyPilot API server gracefully<sky-api-server-graceful-upgrade>` without causing client-side error with the steps below.
 
+.. warning::
+
+  **Breaking change: the chart now requires authentication.** Starting with this chart version, ``helm install``, ``helm upgrade`` (including ``--reuse-values``) and ``helm template`` fail with ``No authentication is configured for the SkyPilot API server`` when none of these is set: ``ingress.authCredentials`` / ``ingress.authSecret``, ``ingress.oauth2-proxy.enabled``, ``auth.oauth.enabled``, ``auth.externalProxy.enabled`` or ``auth.providedExternally``. This also fails GitOps syncs (Argo CD, Flux) and CI pipelines that render the chart.
+
+  Before upgrading a deployment without any of these, either configure authentication, set ``auth.providedExternally=true`` if authentication is enforced outside the chart (e.g., by an API server plugin), or set ``auth.allowUnauthenticated=true`` to keep running without authentication. Without authentication, anyone who can reach the API server has full admin access. See :ref:`auth.allowUnauthenticated <helm-values-auth-allowUnauthenticated>`.
+
+  With basic auth on the ingress and a GitOps tool that renders the chart without cluster access, also set :ref:`ingress.upstreamSecret <helm-values-ingress-upstreamSecret>`; otherwise every sync generates a new value and restarts the API server.
+
+.. note::
+
+  **Other changes in this chart version** (only the first changes a deployment unless you opt in; the third only adds a warning to upgrades):
+
+  - With ``ingress.unified=true``, Grafana (and the OAuth2 Proxy) are now served from a second Ingress object, ``<release>-ingress-aux``, that carries the same authentication annotations but not the shared secret header. A single Ingress would send the API server's shared secret to those backends, and anyone who controls one of them could use it as an administrator. Your ``ingress.annotations`` apply to both Ingress objects, except ``cert-manager.io/*`` and ``acme.cert-manager.io/*`` annotations, which stay on the main one so that two Ingress objects do not both ask cert-manager for the same TLS secret.
+  - We recommend enabling :ref:`networkPolicy.enabled <helm-values-networkPolicy-enabled>` on shared clusters. The shared secret is stored in the Ingress object, so anyone who can read Ingress objects in the namespace (the built-in ``view`` role can) can read it; a NetworkPolicy keeps other pods from using it. It is off by default and needs a CNI that enforces NetworkPolicy.
+  - If you use :ref:`auth.externalProxy <helm-values-auth-externalProxy>`, nothing stops a pod in the cluster from connecting to the API server directly and sending any identity header (or none, and be treated as an administrator). Upgrading an existing release now prints a warning in that case and otherwise keeps working unchanged; a new install is refused unless you add protection or set :ref:`auth.externalProxy.requireDirectAccessProtection=false <helm-values-auth-externalProxy-requireDirectAccessProtection>`. Argo CD and ``helm template`` render every sync as a new install, so existing deployments managed that way must do one of the two before upgrading. We recommend closing the gap with a shared secret your proxy sends (:ref:`auth.externalProxy.upstreamSecretName <helm-values-auth-externalProxy-upstreamSecretName>`) or :ref:`networkPolicy.enabled <helm-values-networkPolicy-enabled>`, then setting :ref:`auth.externalProxy.requireDirectAccessProtection=true <helm-values-auth-externalProxy-requireDirectAccessProtection>` so upgrades are refused too if the protection is ever removed. To roll a shared secret out without downtime, first make your proxy send the ``X-SkyPilot-Proxy-Auth`` header (the API server ignores it until the check is on), then set :ref:`auth.externalProxy.upstreamSecretName <helm-values-auth-externalProxy-upstreamSecretName>`.
+  - Unrelated to this chart version: the default image is ``berkeleyskypilot/skypilot-nightly:latest``. Installing from the chart sources (a git checkout or ``chartGitRef``) without setting ``apiService.image`` can give you a server older than the chart, which ignores the shared secret. Set ``apiService.image`` to a current version.
+
 Step 1: Prepare an upgrade
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -535,7 +552,7 @@ The SkyPilot helm chart automatically configures the ingress resource to achieve
 API compatibility
 -----------------
 
-Starting from ``0.10.0``, SkyPilot guarantees API compatibility between adjacent minor versions, which makes graceful upgrades across minor versions possible. 
+Starting from ``0.10.0``, SkyPilot guarantees API compatibility between adjacent minor versions, which makes graceful upgrades across minor versions possible.
 
 For example, assuming ``0.11.0`` is released, the following table shows one possible upgrade sequence that can upgrade the API server and clients from ``0.10.0`` to ``0.11.0`` without breaking API compatibility:
 

@@ -4,6 +4,7 @@ import asyncio
 import types
 from unittest import mock
 
+import fastapi
 import pytest
 
 from sky import exceptions
@@ -204,7 +205,7 @@ class TestCapability:
             state=types.SimpleNamespace(auth_user=None, anonymous_user=False))
         executor.set_sync_calls(max_limit)
         try:
-            response = asyncio.run(server.health(request))
+            response = asyncio.run(server.health(request, fastapi.Response()))
         finally:
             executor.set_sync_calls(None)
         assert response.sync_call_max_limit == max_limit

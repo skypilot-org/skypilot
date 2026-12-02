@@ -289,3 +289,60 @@ class TestImpersonation:
                                                      server_url='https://api')
         mock_probe.assert_not_called()
         mock_request.assert_called_once()
+
+
+class TestInternalAuthHeader:
+    """The internal token goes only to the API server this process runs in."""
+
+    @pytest.fixture(autouse=True)
+    def _in_server_tree(self, monkeypatch):
+        monkeypatch.delenv(constants.SERVICE_ACCOUNT_TOKEN_ENV_VAR,
+                           raising=False)
+        monkeypatch.setattr(service_account_auth, '_get_service_account_token',
+                            lambda: None)
+        monkeypatch.setenv(constants.ENV_VAR_INTERNAL_AUTH_TOKEN, 'tok')
+        monkeypatch.setenv(constants.ENV_VAR_INTERNAL_AUTH_PORT, '46580')
+
+    @pytest.mark.parametrize('url', [
+        'http://127.0.0.1:46580',
+        'http://localhost:46580',
+        'http://[::1]:46580',
+        'ws://127.0.0.1:46580/kubernetes-pod-ssh-proxy?cluster_name=c',
+    ])
+    def test_sent_to_own_server(self, url):
+        headers = service_account_auth.get_service_account_headers(url)
+        assert headers[server_constants.INTERNAL_AUTH_HEADER] == 'tok'
+
+    @pytest.mark.parametrize(
+        'url',
+        [
+            None,
+            # Another listener on loopback, e.g. a port-forward of a remote
+            # server.
+            'http://127.0.0.1:46581',
+            'http://10.0.0.5:46580',
+            'https://skypilot.example.com',
+            'http://skypilot.example.com:46580',
+            'not a url',
+        ])
+    def test_not_sent_elsewhere(self, url):
+        headers = service_account_auth.get_service_account_headers(url)
+        assert server_constants.INTERNAL_AUTH_HEADER not in headers
+
+    @pytest.mark.parametrize('var', [
+        constants.ENV_VAR_INTERNAL_AUTH_TOKEN,
+        constants.ENV_VAR_INTERNAL_AUTH_PORT,
+    ])
+    def test_not_sent_outside_the_server_tree(self, monkeypatch, var):
+        monkeypatch.delenv(var)
+        headers = service_account_auth.get_service_account_headers(
+            'http://127.0.0.1:46580')
+        assert server_constants.INTERNAL_AUTH_HEADER not in headers
+
+    def test_authenticated_requests_carry_it(self):
+        _, kwargs = server_common._prepare_authenticated_request_params(
+            '/api/health', server_url='http://127.0.0.1:46580')
+        assert kwargs['headers'][server_constants.INTERNAL_AUTH_HEADER] == 'tok'
+        _, kwargs = server_common._prepare_authenticated_request_params(
+            '/api/health', server_url='https://skypilot.example.com')
+        assert server_constants.INTERNAL_AUTH_HEADER not in kwargs['headers']

@@ -60,7 +60,9 @@ def test_update_preserves_installed_tls(encrypted, submitted_tls):
         stack.enter_context(
             mock.patch.object(impl.admin_policy_utils,
                               'apply',
-                              return_value=(mock.Mock(tasks=[task]), None)))
+                              return_value=(mock.Mock(tasks=[task]), {
+                                  'active_workspace': 'default'
+                              })))
         stack.enter_context(
             mock.patch.object(impl.controller_utils,
                               'maybe_translate_local_file_mounts_and_sync_up'))

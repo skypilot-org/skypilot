@@ -122,6 +122,43 @@ _READ_ERROR = 'error'
 _SUPPORTED_ROLES = frozenset(rbac.get_supported_roles())
 
 
+def _env_true(name: str) -> bool:
+    return os.environ.get(name, 'false').lower() == 'true'
+
+
+def _can_log_in_without_token(user: models.User) -> bool:
+    """Whether `user` can still log in as a person, by proxy or password."""
+    if user.user_type in (models.UserType.SSO.value,
+                          models.UserType.LEGACY.value):
+        return True
+    # A row from before user types existed has no type; a password shows it
+    # was a basic-auth user.
+    if (user.user_type == models.UserType.BASIC.value or
+            user.user_type is None and user.password is not None):
+        # Off once the deployment moved to SSO, which leaves these unusable.
+        # (Disabling only the middleware hands basic auth to a plugin.)
+        return _env_true(constants.ENV_VAR_ENABLE_BASIC_AUTH)
+    return False
+
+
+def _is_service_account(user: models.User) -> bool:
+    # An untyped `sa-` row alone proves nothing (a client without
+    # authentication picks its own id); the caller also requires a token.
+    return (user.user_type == models.UserType.SA.value or
+            user.user_type is None and user.is_service_account())
+
+
+def _service_accounts_with_live_tokens() -> Set[str]:
+    if not _env_true(constants.ENV_VAR_ENABLE_SERVICE_ACCOUNTS):
+        return set()
+    now = int(time.time())
+    return {
+        token['service_account_user_id']
+        for token in global_user_state.get_all_service_account_tokens()
+        if token['expires_at'] is None or token['expires_at'] >= now
+    }
+
+
 def _take_ttl_permit(cache: Dict[str, float], key: str, ttl: float,
                      cap: int) -> bool:
     """Take `key`'s permit for the work behind it, if the last one has expired.
@@ -668,10 +705,12 @@ class PermissionService:
 
         system_roles = _system_user_roles()
         for system_user_id in system_roles:
-            global_user_state.add_or_update_user(
-                models.User(id=system_user_id,
-                            name=system_user_id,
-                            user_type=models.UserType.SYSTEM.value))
+            system_user = models.User(id=system_user_id,
+                                      name=system_user_id,
+                                      user_type=models.UserType.SYSTEM.value)
+            # allow_rename: unauthenticated requests rename the SERVER_ID row
+            # to the caller's name; the server owns these rows and resets it.
+            global_user_state.add_or_update_user(system_user, allow_rename=True)
         all_users = global_user_state.get_all_users()
 
         # Read from storage under the policy lock, so nothing another process
@@ -705,7 +744,8 @@ class PermissionService:
             # A system user's explicit role is seeded below. Letting the default
             # land first would win, because the seed only fills a gap.
             seeds = {
-                str(user.id): rbac.get_default_role()
+                str(user.id):
+                rbac.get_default_role(authenticated=user.user_type is not None)
                 for user in all_users
                 if user.id not in system_roles and
                 str(user.id) not in users_with_roles
@@ -720,19 +760,28 @@ class PermissionService:
 
     def add_user_if_not_exists(self,
                                user_id: str,
-                               role: Optional[str] = None) -> None:
-        """Add user role relationship. `role` overrides the default role."""
+                               role: Optional[str] = None,
+                               bootstrap_admin: bool = False) -> None:
+        """Add user role relationship. `role` overrides the default role.
+
+        With `bootstrap_admin` and `rbac.default_role` unset, the user gets
+        admin instead while no human holds admin, so a deployment with no
+        initial admin does not lock everyone out. A configured default is
+        never overridden.
+        """
         self._lazy_initialize()
         with _policy_lock():
             # Refresh before deciding: the callee reads this process's
             # in-memory model, which may predate another worker's write, and
-            # would then add a *second* role for a user who already has one.
+            # would then add a *second* role for a user who already has one,
+            # or a second bootstrap admin.
             self._load_policy_no_lock()
-            self._add_user_if_not_exists_no_lock(user_id, role)
+            self._add_user_if_not_exists_no_lock(user_id, role, bootstrap_admin)
 
     def _add_user_if_not_exists_no_lock(self,
                                         user_id: str,
-                                        role: Optional[str] = None) -> bool:
+                                        role: Optional[str] = None,
+                                        bootstrap_admin: bool = False) -> bool:
         """Add user role relationship without lock.
 
         Returns:
@@ -741,12 +790,34 @@ class PermissionService:
         enforcer = self._ensure_enforcer()
         user_roles = enforcer.get_roles_for_user(user_id)
         if not user_roles:
+            role = role or rbac.get_default_role()
+            if (bootstrap_admin and rbac.configured_default_role() is None and
+                    not self._human_admin_exists_no_lock()):
+                logger.warning(f'No authenticated admin exists: user '
+                               f'{user_id} becomes the first admin.')
+                role = rbac.RoleName.ADMIN.value
             with self._local_write():
-                enforcer.add_grouping_policy(user_id, role or
-                                             rbac.get_default_role())
+                enforcer.add_grouping_policy(user_id, role)
             _clear_legacy_member_cache()
             return True
         return False
+
+    def _human_admin_exists_no_lock(self) -> bool:
+        """Whether a person or service account that can still log in is admin.
+
+        System users (the server's own identities) hold admin by design, and
+        untyped rows without a password were never authenticated, so neither
+        counts. Nor does an admin that can no longer authenticate (basic auth
+        turned off, every token expired), or no one could manage roles.
+        """
+        admin_ids = set(self._ensure_enforcer().get_users_for_role(
+            rbac.RoleName.ADMIN.value))
+        admins = global_user_state.get_users(admin_ids).values()
+        if any(_can_log_in_without_token(user) for user in admins):
+            return True
+        sa_admins = {user.id for user in admins if _is_service_account(user)}
+        return bool(sa_admins and
+                    sa_admins & _service_accounts_with_live_tokens())
 
     def delete_user(self, user_id: str) -> None:
         """Remove every policy naming a user: their role and workspace grants.
@@ -1462,6 +1533,14 @@ class PermissionService:
         with _policy_lock():
             self._load_policy_no_lock()
 
+    def refresh_policy(self) -> None:
+        """Bring this process's policy up to the stored version, no lock.
+
+        For a batch of `roles_in_memory` reads: one version read instead of
+        one per `get_user_roles` call.
+        """
+        self._load_policy_no_lock()
+
     def start_policy_version_poller(self) -> None:
         """Publish the stored policy version for this server's workers.
 
@@ -1781,6 +1860,14 @@ class PermissionService:
     def resync_workspace_policies_for_new_user(self, user_id: str) -> None:
         """Grant a newly-created user any workspace access owed by config.
 
+        See `resync_workspace_policies_for_new_users`.
+        """
+        self.resync_workspace_policies_for_new_users([user_id])
+
+    def resync_workspace_policies_for_new_users(self,
+                                                user_ids: List[str]) -> None:
+        """Grant newly-created users any workspace access owed by config.
+
         Private workspaces list their members in ``allowed_users`` (a mix
         of user_ids and usernames). Those entries are resolved to casbin
         policies at server startup and on workspace-config updates, but an
@@ -1789,11 +1876,13 @@ class PermissionService:
         ``allowed_users`` before that user has ever logged in therefore
         produces an entry that resolves to nothing at sync time.
 
-        This method re-resolves the config from the perspective of a single
-        newly-created user: for each private workspace whose
-        ``allowed_users`` names this user (by id or unique username), it
+        This method re-resolves the config from the perspective of the given
+        newly-created users: for each private workspace whose
+        ``allowed_users`` names one of them (by id or unique username), it
         adds the missing ``(user_id, workspace_name, '*')`` policy. It is
-        scoped to this one user and does not rebuild all policies.
+        scoped to these users and does not rebuild all policies. A batch
+        takes each lock once, so a bulk import does not pay one lock and
+        policy write per user.
 
         Idempotent and concurrency-safe: policy writes are guarded by the
         distributed policy lock and only missing grants are added, so
@@ -1805,14 +1894,14 @@ class PermissionService:
         — config lock (shared, we only read) first, then the policy lock —
         so the two paths cannot deadlock, and holding the config lock
         across the policy write means the matches can never be computed
-        from a config snapshot that predates an admin's removal of this
+        from a config snapshot that predates an admin's removal of a
         user: whichever side takes the config lock second sees the other's
         result. On a config-lock timeout the grant is SKIPPED (never
         computed from a stale config); the zero-accessible retry in
         `workspaces.core.resolve_workspace_for_user` picks it up later.
         The pre-lock computation is only a cheap early exit so user
         creation skips the distributed locks entirely when no private
-        workspace names the user.
+        workspace names the users.
         """
         if os.getenv(constants.ENV_VAR_IS_SKYPILOT_SERVER) is None:
             return
@@ -1822,7 +1911,8 @@ class PermissionService:
         # pylint: disable=import-outside-toplevel
         from sky.users import resolver as user_resolver
 
-        def _matching_workspaces() -> List[str]:
+        def _matching_grants() -> List[Tuple[str, str]]:
+            """(user_id, workspace_name) pairs the config owes these users."""
             workspaces = skypilot_config.get_nested(('workspaces',),
                                                     default_value={})
             private_workspaces = {
@@ -1836,16 +1926,20 @@ class PermissionService:
                 # when there is nothing to match against.
                 return []
             resolver = user_resolver.UserResolver()
-            # Every form of this user that could appear in an allowed_users
-            # list: the user_id itself plus the unique username, if any.
-            user_entries = set(resolver.entries_for(user_id))
-            return [
-                workspace_name for workspace_name, workspace_config in
-                private_workspaces.items() if user_entries.intersection(
-                    workspace_config.get('allowed_users', []))
-            ]
+            grants: List[Tuple[str, str]] = []
+            for user_id in dict.fromkeys(user_ids):
+                # Every form of this user that could appear in an
+                # allowed_users list: the user_id itself plus the username,
+                # if an entry of it means this user.
+                user_entries = set(resolver.entries_for(user_id))
+                grants.extend((user_id, workspace_name)
+                              for workspace_name, workspace_config in
+                              private_workspaces.items()
+                              if user_entries.intersection(
+                                  workspace_config.get('allowed_users', [])))
+            return grants
 
-        if not _matching_workspaces():
+        if not _matching_grants():
             return
 
         try:
@@ -1855,24 +1949,26 @@ class PermissionService:
                 # reload_config directly: safe_reload_config would try to
                 # re-acquire the (non-reentrant) config lock we now hold.
                 skypilot_config.reload_config()
-                matching_workspaces = _matching_workspaces()
-                if not matching_workspaces:
+                matching_grants = _matching_grants()
+                if not matching_grants:
                     return
                 with _policy_lock():
                     with self._policy_transaction() as rows:
-                        granted = {
-                            workspace_name
-                            for _, workspace_name, _ in rows.select(
-                                'p', rows.c.v0 == user_id, rows.c.v2 == '*')
-                        }
-                        added = [
-                            workspace_name
-                            for workspace_name in matching_workspaces
-                            if workspace_name not in granted
-                        ]
-                        rows.insert('p', [(user_id, workspace_name, '*')
-                                          for workspace_name in added])
-                for workspace_name in added:
+                        # Filter on workspace, not user: a batch can hold more
+                        # users than a database allows bind parameters.
+                        granted = set(
+                            rows.select(
+                                'p', rows.c.v2 == '*',
+                                rows.c.v1.in_({
+                                    workspace_name
+                                    for _, workspace_name in matching_grants
+                                })))
+                        added = [(user_id, workspace_name, '*')
+                                 for user_id, workspace_name in matching_grants
+                                 if (user_id, workspace_name,
+                                     '*') not in granted]
+                        rows.insert('p', added)
+                for user_id, workspace_name, _ in added:
                     label = skypilot_config.workspace_label(workspace_name)
                     logger.info(f'Granting user {user_id} access to private '
                                 f'workspace {label} on user creation '
@@ -1881,8 +1977,9 @@ class PermissionService:
         except locks.LockTimeout:
             logger.warning(
                 f'Timed out acquiring the config lock; skipping the '
-                f'workspace policy re-sync for user {user_id}. It will be '
-                'retried on their next workspace resolution.')
+                f'workspace policy re-sync for {len(user_ids)} user(s) '
+                f'(first: {user_ids[0]}). It will be retried on their next '
+                'workspace resolution.')
 
     def remove_workspace_policy(self, workspace_name: str) -> None:
         """Remove workspace policy."""
@@ -2006,13 +2103,16 @@ def caller_is_admin() -> bool:
     return is_admin(common_utils.get_current_user().id)
 
 
-def seed_new_user_role(user_id: str, role: Optional[str] = None) -> None:
+def seed_new_user_role(user_id: str,
+                       role: Optional[str] = None,
+                       bootstrap_admin: bool = False) -> None:
     """Reload config, then set up policies for a newly-created user.
 
-    Assigns `role` (the default role when omitted) and grants any
-    private-workspace access that the config's `allowed_users` lists owe this
-    user (see `resync_workspace_policies_for_new_user` for why this can only
-    happen once the user record exists).
+    Assigns `role` (when omitted, the default role for the user's type; see
+    `rbac.get_default_role`) and grants any private-workspace access that the
+    config's `allowed_users` lists owe this user (see
+    `resync_workspace_policies_for_new_user` for why this can only happen once
+    the user record exists).
 
     Refreshes the in-memory config first so a runtime change to
     `rbac.default_role` or `workspaces` is honored without a server restart:
@@ -2020,11 +2120,23 @@ def seed_new_user_role(user_id: str, role: Optional[str] = None) -> None:
     executor's per-request config reload. `add_user_if_not_exists` is a no-op if
     the user already has a role.
 
+    `bootstrap_admin` (only with the default role, and only while
+    `rbac.default_role` is unset) makes the user admin when no human admin
+    exists yet; see `add_user_if_not_exists`.
+
     Blocking (config file/DB read + policy lock). Async callers MUST offload it
     via `asyncio.to_thread` so it does not block the event loop.
     """
     skypilot_config.safe_reload_config()
-    permission_service.add_user_if_not_exists(user_id, role)
+    if role is None:
+        # Only the executor's unauthenticated path writes a user without a
+        # type; a missing row takes the stricter, authenticated default.
+        user = global_user_state.get_user(user_id)
+        role = rbac.get_default_role(
+            authenticated=user is None or user.user_type is not None)
+    else:
+        bootstrap_admin = False
+    permission_service.add_user_if_not_exists(user_id, role, bootstrap_admin)
     # This worker just gave them a role; the loop-side guard should not have to
     # learn that from a repair.
     permission_service.remember_role_seen(user_id)

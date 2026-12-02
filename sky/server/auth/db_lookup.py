@@ -219,6 +219,12 @@ def _mark(request: Optional[fastapi.Request], reason: str) -> None:
         middleware_utils.mark_rejection(request, reason)
 
 
+def _seed_login_role(user_id: str) -> None:
+    # A login is the only seed that may make the first admin; a bulk
+    # provisioner (SCIM) must not hand admin to whoever comes first.
+    permission.seed_new_user_role(user_id, bootstrap_admin=True)
+
+
 async def ensure_role_for_authenticated_user(
     user_id: str,
     newly_added: bool,
@@ -246,7 +252,7 @@ async def ensure_role_for_authenticated_user(
     """
     if newly_added:
         try:
-            await _call_on_request_pool(permission.seed_new_user_role, user_id)
+            await _call_on_request_pool(_seed_login_role, user_id)
         except exceptions.ConcurrentWorkerExhaustedError as e:
             logger.error(f'Concurrent worker exhausted seeding a role for '
                          f'{user_id}: {e}')
@@ -341,6 +347,22 @@ def jwt_secret_unavailable_response(
                        'unavailable: the token signing secret could not be '
                        'read from the server database. Your token is still '
                        'valid -- please try again.')
+        })
+
+
+def user_id_conflict_response(
+    e: exceptions.UserIdConflictError,
+    request: Optional[fastapi.Request] = None
+) -> fastapi.responses.JSONResponse:
+    """409 for a login whose user id is held by another user."""
+    logger.error(f'Refusing login of {e.incoming_name!r}: its user id '
+                 f'{e.user_id} belongs to {e.existing_name!r}.')
+    _mark(request, middleware_utils.REJECT_REASON_USER_ID_CONFLICT)
+    return fastapi.responses.JSONResponse(
+        status_code=409,
+        content={
+            'detail': (f'User id for {e.incoming_name} collides with an '
+                       'existing user. Contact your administrator.')
         })
 
 

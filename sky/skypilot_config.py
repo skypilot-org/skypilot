@@ -512,7 +512,7 @@ def get_effective_region_config(cloud: str,
 
 def _loaded_workspaces() -> Dict[str, Any]:
     """The loaded `workspaces:` section, not copied (`get_nested` deep-copies
-    the whole config): name lookups run per record and only read it."""
+    every workspace): name lookups run per record and only read it."""
     workspaces = _get_loaded_config().get('workspaces')
     return workspaces if isinstance(workspaces, dict) else {}
 
@@ -597,7 +597,7 @@ def get_workspace_cloud(cloud: str,
             workspace_cloud = ws
 
     # Deep-merge workspace cloud config on top of global cloud config.
-    # get_nested internally does deepcopy + _recursive_update.
+    # get_nested merges into a copy, so the loaded config is not modified.
     merged = _get_loaded_config().get_nested(
         keys=(cloud.lower(),),
         default_value=config_utils.Config(),
@@ -1059,8 +1059,8 @@ def _reload_config_as_server(cached_only: bool = False) -> bool:
     # `_set_loaded_config` at the end. Do NOT blank the loaded config up front:
     # `get_nested` reads without the config lock (hot path), so a transient
     # empty config would be observable by a concurrent reader and e.g. make
-    # `rbac.get_default_role()` fall back to admin. On any exception below the
-    # previously-loaded config is left in place (stale is safer than empty).
+    # `rbac.get_default_role()` ignore a configured role. On any exception below
+    # the previously-loaded config is left in place (stale is safer than empty).
     server_config_path = _resolve_server_config_path()
     # Validation turns strict once plugins load, so a parse from before then
     # must not be reused after.
@@ -1204,13 +1204,14 @@ def override_skypilot_config(
     """Overrides the user configurations.
 
     Args:
-        from_loopback: Whether the overrides come from a loopback client. The
-            default (True) layers every key, which is correct for the common
-            case of composing the user's own config (client-side, in-process,
-            a local server, or a controller). A caller that applies a REMOTE
-            client's config to the server -- i.e. handling an untrusted request
-            -- MUST pass the request's own from_loopback, so that on a remote
-            request the REMOTE_SKIPPED_CLIENT_OVERRIDE_KEYS are ignored too.
+        from_loopback: Whether the overrides come from a trusted local
+            request. The default (True) layers every key, which is correct
+            for the common case of composing the user's own config
+            (client-side, in-process, a local server, or a controller). A
+            caller that applies a REMOTE client's config to the server --
+            i.e. handling an untrusted request -- MUST pass the request's own
+            from_loopback, so that on a remote request the
+            REMOTE_SKIPPED_CLIENT_OVERRIDE_KEYS are ignored too.
             Keyword-only, so this is a deliberate choice at every such site.
 
     Keeps this thread's active workspace unless the override names one, so a
@@ -1664,6 +1665,44 @@ def get_effective_queue_name(cloud: str,
                                               partition=partition)
 
 
+def check_queue_allowed(workspace: str,
+                        workspace_config: Dict[str, Any],
+                        cloud: str,
+                        queue: Optional[str],
+                        is_default: bool = False) -> None:
+    """Checks that `queue` is one of the workspace's allowed queues."""
+    allowed = ((workspace_config.get(cloud) or {}).get('quota') or
+               {}).get('allowed_queues')
+    if allowed is None or (queue is None and not is_default):
+        return
+    name = workspace_config.get('name') or workspace
+    if queue is None:
+        raise ValueError(
+            f'Workspace {name!r} has allowed queues {allowed} but no default '
+            'queue. Set a default queue from the allowed queues.')
+    # A queue read back from rendered YAML can be a number.
+    queue = str(queue)
+    # Slurm takes a comma-separated list of QoS names.
+    queues = queue.split(',') if cloud == 'slurm' else [queue]
+    if all(q in allowed for q in queues):
+        return
+    if is_default:
+        raise ValueError(
+            f'Default queue {queue!r} of workspace {name!r} is not in its '
+            f'allowed queues: {allowed}. Add it to the allowed queues, or '
+            'change the default queue first.')
+    raise ValueError(f'Queue {queue!r} is not allowed in workspace {name!r}. '
+                     f'Allowed queues: {allowed}')
+
+
+def check_active_workspace_queue(cloud: str, queue: Optional[str]) -> None:
+    """Checks that `queue` is allowed in the active workspace."""
+    workspace = get_active_workspace()
+    workspace_config = get_nested(
+        ('workspaces', workspace), default_value=None) or {}
+    check_queue_allowed(workspace, workspace_config, cloud, queue)
+
+
 def get_effective_slurm_account(
         cluster: Optional[str] = None,
         partition: Optional[str] = None,
@@ -1908,6 +1947,18 @@ def update_api_server_config_no_lock(config: config_utils.Config) -> None:
     if not is_running_pytest() and os.environ.get(
             constants.ENV_VAR_IS_SKYPILOT_SERVER) is None:
         raise ValueError('This function can only be called by the API Server.')
+
+    # A workspace's default queue must be one of its allowed queues.
+    for workspace, workspace_config in (config.get('workspaces') or {}).items():
+        workspace_config = workspace_config or {}
+        for cloud in ('kubernetes', 'slurm'):
+            default_queue = ((workspace_config.get(cloud) or {}).get('quota') or
+                             {}).get('queue')
+            check_queue_allowed(workspace,
+                                workspace_config,
+                                cloud,
+                                default_queue,
+                                is_default=True)
 
     # Capture the currently persisted config before it is overwritten, for
     # save validators and post-save hooks (to_dict() returns a fresh copy).

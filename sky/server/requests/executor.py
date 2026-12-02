@@ -365,6 +365,34 @@ class RequestQueue:
 _queue_factory: Optional[queue_base.QueueBackendFactory] = None
 
 
+@functools.lru_cache(maxsize=1)
+def eager_workers_enabled() -> bool:
+    """Whether executor pools start all their workers at boot (warm start).
+
+    True when SKYPILOT_EAGER_EXECUTOR_WORKERS is set, unless the state DB is
+    Postgres without a connection pooler: then every started worker keeps its
+    own DB connections, which could exhaust the database. Cached per process.
+    """
+    if not env_options.Options.EAGER_EXECUTOR_WORKERS.get():
+        return False
+    if (os.environ.get(constants.ENV_VAR_DB_CONNECTION_URI) and
+            not db_utils.pooler_configured()):
+        logger.warning(
+            f'{env_options.Options.EAGER_EXECUTOR_WORKERS.env_key} is set, '
+            'but the Postgres state DB is not behind a connection pooler '
+            f'({constants.ENV_VAR_DB_POOL_HOSTPORT} or '
+            f'{constants.ENV_VAR_DB_POOL_CONNECTION_URI}); executor workers '
+            'will start on demand.')
+        return False
+    if not env_options.Options.MEMORY_AWARE_WORKER_SIZING.get():
+        logger.warning(
+            f'{env_options.Options.EAGER_EXECUTOR_WORKERS.env_key} starts '
+            'every executor worker, but '
+            f'{env_options.Options.MEMORY_AWARE_WORKER_SIZING.env_key} is off, '
+            'so the pools may not fit in memory once all workers are up.')
+    return True
+
+
 def executor_initializer(proc_group: str,
                          clean_env: Optional[Dict[str, str]] = None):
     setproctitle.setproctitle(f'SkyPilot:executor:{proc_group}:'
@@ -806,6 +834,8 @@ class RequestWorker:
             executor = process.BurstableExecutor(
                 garanteed_workers=self.garanteed_parallelism,
                 burst_workers=self.burstable_parallelism,
+                warm_start=eager_workers_enabled(),
+                name=proc_group,
                 initializer=executor_initializer,
                 initargs=(proc_group, clean_env_module.get_clean_server_env()))
             # Initialize the appropriate gauge for the number of free executors
@@ -924,7 +954,7 @@ _REQUEST_ENV_VARS_DENYLIST = frozenset({
     kubernetes_adaptor.IN_CLUSTER_CONTEXT_NAME_ENV_VAR,
 })
 
-# The only env vars honored from a request that did not come from loopback:
+# The only env vars honored from a request that is not a trusted local one:
 # identity, usage attribution and this request's own logging. Every other var
 # configures the server itself and must come from the server.
 _REMOTE_REQUEST_ENV_VARS = frozenset({
@@ -964,8 +994,8 @@ def _sanitize_request_env_vars(env_vars: Dict[str, str],
       deployed or network-reachable server they are dropped.
     - Everything else is dropped.
 
-    That is for a request from loopback (the local API server, or a
-    controller calling its own server). A request from anywhere else keeps
+    That is for a trusted local request: the server's own process tree, or a
+    loopback caller of a local-only server. Any other request keeps
     only _REMOTE_REQUEST_ENV_VARS: config paths such as SKYPILOT_CONFIG and
     any other server setting must come from the server, not from a client.
     """
@@ -1058,12 +1088,16 @@ def override_request_env_and_config(
             # TODO(zhwu): we need to make the entire request a context
             # available to the entire request execution, so that we can
             # access info like user through the execution.
+            # No user_type: this is the only writer of a type-NULL user, which
+            # `permission.seed_new_user_role` reads as never authenticated.
             user = models.User(
                 id=request_body.env_vars[constants.USER_ID_ENV_VAR],
                 name=request_body.env_vars[constants.USER_ENV_VAR])
             if not authenticated:
-                _, user = global_user_state.add_or_update_user(user,
-                                                               return_user=True)
+                # Client-asserted identity: it may rename only rows no login
+                # created; a logged-in user's row keeps its name.
+                _, user = global_user_state.add_or_update_user(
+                    user, return_user=True, allow_rename=True)
                 _seed_role_if_missing(user.id)
             using_remote_api_server = request_body.using_remote_api_server
 
@@ -1443,7 +1477,7 @@ def _request_execution_wrapper(request_id: str,
         try:
             # Capture the peak RSS while the request's result is still
             # referenced.
-            peak_rss = max(proc.memory_info().rss, metrics_lib.peak_rss_bytes)
+            peak_rss = max(proc.memory_info().rss, metrics_lib.latest_rss_bytes)
             # Unreference the request's payload and result before
             # release_memory() so that their memory can be returned too.
             return_value = request_task = None
@@ -1756,10 +1790,10 @@ def stamp_request_body(request_body: payloads.RequestBody,
                 f'Invalid user id: {user_id!r}.')
     if is_skypilot_system:
         user_id = constants.SKYPILOT_SYSTEM_USER_ID
-        global_user_state.add_or_update_user(
-            models.User(id=user_id,
-                        name=user_id,
-                        user_type=models.UserType.SYSTEM.value))
+        system_user = models.User(id=user_id,
+                                  name=user_id,
+                                  user_type=models.UserType.SYSTEM.value)
+        global_user_state.add_or_update_user(system_user, allow_rename=True)
     # Capture the client's API version from the FastAPI dispatch context
     # into the request body so it survives the process boundary into the
     # worker that runs the request. APIVersionMiddleware set the
@@ -1775,7 +1809,7 @@ def stamp_request_body(request_body: payloads.RequestBody,
     # visible, and stamp it so the worker can enforce it. Overwrite
     # unconditionally — a client-supplied value must never be trusted.
     request_body.workspace_access = workspace_access.for_current_request()
-    # Same again for whether the request came from loopback; it decides which
+    # Same again for whether this is a trusted local request; it decides which
     # client env vars and config overrides the worker honors.
     request_body.from_loopback = loopback.get_request_from_loopback()
     impersonator = caller_usage.impersonator()
