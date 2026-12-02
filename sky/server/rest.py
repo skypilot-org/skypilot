@@ -127,7 +127,8 @@ def get_retry_context() -> Optional[RetryContext]:
 
 def retry_transient_errors(max_retries: int = 3,
                            initial_backoff=1,
-                           max_backoff_factor=5):
+                           max_backoff_factor=5,
+                           reattaches: bool = False):
     """Decorator that retries a function when a transient error is caught.
 
     This decorator is mainly used to decorate idempotent SDK functions to make
@@ -137,6 +138,11 @@ def retry_transient_errors(max_retries: int = 3,
         max_retries: Maximum number of retries
         initial_backoff: Initial backoff time in seconds
         max_backoff_factor: Maximum backoff factor for exponential backoff
+        reattaches: Whether a retry of the function re-attaches to a request
+            that already exists, rather than submitting a new one. Such a
+            function cannot recover from RequestNotResumedError, so it is
+            raised instead of retried. A function that submits its request
+            again on each call recovers from it like from any interruption.
     """
 
     def is_transient_error(e: Exception) -> bool:
@@ -181,16 +187,18 @@ def retry_transient_errors(max_retries: int = 3,
                 while consecutive_failed_count < max_retries:
                     try:
                         return func(*args, **kwargs)
-                    except exceptions.RequestNotResumedError:
-                        # The request itself was cancelled by a server restart
-                        # and will not run again. A retry would re-attach to it
-                        # and get the same error: with the replayed log counted
-                        # as progress, that never stops.
-                        raise
                     # Occurs when the server proactively interrupts the request
                     # during rolling update, we can retry immediately on the
                     # new server.
-                    except exceptions.RequestInterruptedError:
+                    except exceptions.RequestInterruptedError as e:
+                        if reattaches and isinstance(
+                                e, exceptions.RequestNotResumedError):
+                            # The request itself was cancelled by a server
+                            # restart and will not run again. A retry would
+                            # re-attach to it and get the same error: with the
+                            # replayed log counted as progress, that never
+                            # stops.
+                            raise
                         _handle_exception()
                         if consecutive_failed_count >= max_retries:
                             # Retries exhausted: surface the interruption

@@ -16,6 +16,7 @@ import requests
 from sky import exceptions
 from sky import skypilot_config
 from sky.client import sdk as client_sdk
+from sky.jobs.client import sdk as jobs_sdk
 from sky.server import common as server_common
 from sky.server import constants as server_constants
 from sky.server import rest as server_rest
@@ -1767,6 +1768,59 @@ def test_get_raises_an_interrupted_request_by_should_retry(
 
     assert type(e.value) is expected  # pylint: disable=unidiomatic-typecheck
     assert str(e.value) == _INTERRUPTED
+
+
+def test_pool_tail_logs_resubmits_a_request_a_restart_cancelled():
+    """A call that submits its request again recovers from a restart.
+
+    A graceful restart marks only some log tails for retry, so it cancels a
+    pool log tail with ``should_retry`` False, and ``get`` raises
+    ``RequestNotResumedError``. ``pool_tail_logs`` retries by POSTing a new
+    log request, which a live server runs, so that error must not end it.
+    """
+    cancelled = _request_payload(
+        requests_lib.RequestStatus.CANCELLED,
+        should_retry=False,
+        error=exceptions.RequestInterruptedError(_INTERRUPTED))
+    done = _request_payload(requests_lib.RequestStatus.SUCCEEDED)
+    posts = 0
+    gets = 0
+
+    def request(method, path, **kwargs):
+        nonlocal posts, gets
+        del kwargs
+        response = mock.MagicMock()
+        if path.startswith('/api/get'):
+            gets += 1
+            if gets == 1:
+                response.status_code = 500
+                response.json.return_value = {'detail': cancelled}
+            else:
+                response.status_code = 200
+                response.json.return_value = done
+            return response
+        assert (method, path) == ('POST', '/jobs/pool_logs')
+        # Fail instead of hanging if the client never stops re-submitting.
+        assert posts < 5, 'the client kept re-submitting the request'
+        posts += 1
+        response.status_code = 200
+        response.headers = {'X-Skypilot-Request-ID': 'test-request-id'}
+        response.iter_content.return_value = [_REPLAYED_LOG.encode('utf-8')]
+        return response
+
+    with mock.patch('sky.server.common.check_server_healthy_or_start_fn'), \
+            mock.patch('sky.server.common.make_authenticated_request',
+                       side_effect=request), \
+            mock.patch('sky.server.versions.get_remote_api_version',
+                       return_value=server_constants.API_VERSION), \
+            mock.patch('time.sleep'):
+        jobs_sdk.pool_tail_logs('my-pool',
+                                'worker',
+                                worker_id=1,
+                                output_stream=io.StringIO())
+
+    assert posts == 2
+    assert gets == 2
 
 
 def test_stream_response_no_request_id():

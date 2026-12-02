@@ -555,8 +555,8 @@ def request_result(request_id: str, status_code: int, body: Any,
                 not request_task.should_retry):
             # The server cancelled this request while shutting down and said
             # a retry cannot help (`should_retry` is False): it will not run
-            # the request again. Raise the error as the one subclass that
-            # `rest.retry_transient_errors` does not retry.
+            # the request again. Raise the error as the subclass that
+            # `rest.retry_transient_errors(reattaches=True)` does not retry.
             error_obj = exceptions.RequestNotResumedError(str(error_obj))
         raise_exception_object_on_client(error_obj)
     if request_task.status == requests_lib.RequestStatus.CANCELLED:

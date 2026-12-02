@@ -229,7 +229,7 @@ class TestRetryTransientErrorsDecorator:
         """RequestNotResumedError is raised at once, even after progress."""
         call_count = 0
 
-        @rest.retry_transient_errors(max_retries=3)
+        @rest.retry_transient_errors(max_retries=3, reattaches=True)
         def not_resumed():
             nonlocal call_count
             call_count += 1
@@ -242,6 +242,21 @@ class TestRetryTransientErrorsDecorator:
         with pytest.raises(exceptions.RequestNotResumedError):
             not_resumed()
         assert call_count == 1
+
+    def test_request_not_resumed_is_retried_by_a_resubmitting_call(self):
+        """A call that submits its request again recovers by retrying."""
+        call_count = 0
+
+        @rest.retry_transient_errors(max_retries=3)
+        def resubmits():
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise exceptions.RequestNotResumedError('re-submit it')
+            return 'resubmitted'
+
+        assert resubmits() == 'resubmitted'
+        assert call_count == 2
 
     def test_decorator_preserves_function_metadata(self):
         """Test that decorator preserves original function metadata."""
