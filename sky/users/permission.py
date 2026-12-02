@@ -1947,8 +1947,8 @@ class PermissionService:
         across the policy write means the matches can never be computed
         from a config snapshot that predates an admin's removal of a
         user: whichever side takes the config lock second sees the other's
-        result. On a config-lock timeout the grant is SKIPPED (never
-        computed from a stale config); the zero-accessible retry in
+        result. On a config-lock timeout an unbounded call SKIPS the grant
+        (never computed from a stale config); the zero-accessible retry in
         `workspaces.core.resolve_workspace_for_user` picks it up later.
         The pre-lock computation is only a cheap early exit so user
         creation skips the distributed locks entirely when no private

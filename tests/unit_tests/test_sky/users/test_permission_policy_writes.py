@@ -1190,14 +1190,14 @@ def test_a_grant_a_bounded_seed_lost_on_the_config_lock_is_queued(
             'allowed_users': ['carol']
         }})
     monkeypatch.setattr(skypilot_config, 'reload_config', lambda: None)
-    config_locks = iter([locks.LockTimeout('held'), contextlib.nullcontext()])
+    waits = []
 
-    def config_lock(*args, **kwargs):
-        del args, kwargs
-        lock = next(config_locks)
-        if isinstance(lock, Exception):
-            raise lock
-        return lock
+    def config_lock(wait, **kwargs):
+        del kwargs
+        waits.append(wait)
+        if len(waits) == 1:
+            raise locks.LockTimeout('held')
+        return contextlib.nullcontext()
 
     monkeypatch.setattr(skypilot_config, 'get_skypilot_config_lock',
                         config_lock)
@@ -1207,6 +1207,9 @@ def test_a_grant_a_bounded_seed_lost_on_the_config_lock_is_queued(
         permission.seed_new_user_role('carol', lock_timeout=5)
         repairs()
     assert ('carol', 'ws-a', '*') in _rows(engine, 'p')
+    # The repair retries with the default wait, not what the seed had left.
+    assert waits[0] <= 5
+    assert waits[1:] == [permission.POLICY_UPDATE_LOCK_TIMEOUT_SECONDS]
 
 
 def test_an_unbounded_seed_does_not_queue_its_failed_grant(
