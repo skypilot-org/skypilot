@@ -2013,7 +2013,7 @@ class RetryingVmProvisioner(object):
                 blocks = _format_provision_failure_blocks(resource_exceptions)
                 raise exceptions.ResourcesUnavailableError(
                     _RESOURCES_UNAVAILABLE_LOG + '\n' + blocks,
-                    failover_history=failover_history)
+                    failover_history=failover_history + e.failover_history)
             best_resources = task.best_resources
             assert task in self._dag.tasks, 'Internal logic error.'
             assert best_resources is not None, task
