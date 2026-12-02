@@ -8,6 +8,8 @@ from sky.utils import yaml_utils
 
 logger = sky_logging.init_logger(__name__)
 
+_MISSING = object()
+
 _REGION_CONFIG_CLOUDS = ['nebius', 'oci']
 
 # Kubernetes API use list to represent dictionary fields with patch strategy
@@ -72,11 +74,14 @@ class Config(Dict[str, Any]):
         Returns:
             The value of the nested key, or 'default_value' if not found.
         """
+        if override_configs is None:
+            # Nothing is merged, so only the result needs copying.
+            value = _get_nested(self, keys, _MISSING)
+            return default_value if value is _MISSING else copy.deepcopy(value)
         config = _copy_for_lookup(self, keys, override_configs)
-        if override_configs is not None:
-            config = _recursive_update(config, override_configs,
-                                       allowed_override_keys,
-                                       disallowed_override_keys)
+        config = _recursive_update(config, override_configs,
+                                   allowed_override_keys,
+                                   disallowed_override_keys)
         return _get_nested(config, keys, default_value, pop=False)
 
     def set_nested(self, keys: Tuple[str, ...], value: Any) -> None:
@@ -305,9 +310,7 @@ def _copy_for_lookup(config: Config, keys: Tuple[str, ...],
 
     Deep-copies the looked-up subtree and every off-path key the override
     names; the rest stays shared with `config`, since a full deepcopy made
-    every lookup O(number of workspaces). Dicts on the path are still
-    shallow-copied: O(their keys), about 0.5 s per Infra page batch at 10k
-    workspaces.
+    every lookup O(number of workspaces). Dicts on the path are shallow-copied.
     """
     if not keys:
         return copy.deepcopy(config)

@@ -1648,6 +1648,18 @@ def _random_key_list(rng):
     ]
 
 
+def _random_path(rng, config):
+    """A key path that exists in `config`, 0-3 levels deep."""
+    keys = []
+    node = config
+    for _ in range(rng.randint(0, 3)):
+        if not isinstance(node, dict) or not node:
+            break
+        keys.append(rng.choice(sorted(node)))
+        node = node[keys[-1]]
+    return tuple(keys)
+
+
 def _mutate_everywhere(value):
     if isinstance(value, dict):
         for v in list(value.values()):
@@ -1682,7 +1694,10 @@ def test_get_nested_matches_full_deepcopy_semantics():
         config = config_utils.Config(
             value if isinstance(value, dict) else {'kubernetes': value})
         snapshot = copy.deepcopy(config)
-        keys = tuple(rng.choice(_KEYS) for _ in range(rng.randint(0, 3)))
+        if rng.random() < 0.5:
+            keys = _random_path(rng, snapshot)
+        else:
+            keys = tuple(rng.choice(_KEYS) for _ in range(rng.randint(0, 3)))
         default = rng.choice([None, sentinel, {}, 'd'])
         override = None
         if rng.random() > 0.3:
