@@ -1180,6 +1180,35 @@ def test_a_grant_a_bounded_seed_ran_out_of_time_for_is_queued(
     assert service.get_user_roles('carol') == ['user']
 
 
+def test_a_grant_a_bounded_seed_lost_on_the_config_lock_is_queued(
+        service, engine, repairs, monkeypatch):
+    monkeypatch.setenv('IS_SKYPILOT_SERVER', '1')
+    monkeypatch.setattr(
+        skypilot_config, 'get_nested',
+        lambda *a, **k: {'ws-a': {
+            'private': True,
+            'allowed_users': ['carol']
+        }})
+    monkeypatch.setattr(skypilot_config, 'reload_config', lambda: None)
+    config_locks = iter([locks.LockTimeout('held'), contextlib.nullcontext()])
+
+    def config_lock(*args, **kwargs):
+        del args, kwargs
+        lock = next(config_locks)
+        if isinstance(lock, Exception):
+            raise lock
+        return lock
+
+    monkeypatch.setattr(skypilot_config, 'get_skypilot_config_lock',
+                        config_lock)
+    resolver = mock.Mock()
+    resolver.entries_for.return_value = ['carol']
+    with mock.patch('sky.users.resolver.UserResolver', return_value=resolver):
+        permission.seed_new_user_role('carol', lock_timeout=5)
+        repairs()
+    assert ('carol', 'ws-a', '*') in _rows(engine, 'p')
+
+
 def test_an_unbounded_seed_does_not_queue_its_failed_grant(
         service, repairs, monkeypatch):
     # The repair itself seeds unbounded; queueing here would loop.

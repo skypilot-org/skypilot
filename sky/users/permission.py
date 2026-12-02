@@ -1954,7 +1954,8 @@ class PermissionService:
         creation skips the distributed locks entirely when no private
         workspace names the users.
 
-        `lock_timeout`, when set, bounds both lock waits together.
+        `lock_timeout`, when set, bounds both lock waits together, and a
+        config-lock timeout raises `locks.LockTimeout` instead of skipping.
         """
         if os.getenv(constants.ENV_VAR_IS_SKYPILOT_SERVER) is None:
             return
@@ -2032,6 +2033,9 @@ class PermissionService:
                                 '(matched allowed_users after the user record '
                                 'was created).')
         except locks.LockTimeout:
+            if lock_timeout is not None:
+                # A bounded caller queues the grant itself.
+                raise
             logger.warning(
                 f'Timed out acquiring the config lock; skipping the '
                 f'workspace policy re-sync for {len(user_ids)} user(s) '
