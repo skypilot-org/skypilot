@@ -524,6 +524,85 @@ class TestQueryInstancesHealthIntegration:
         assert result['head'][1] is None
         assert result['worker-0'][1] is None
 
+    @staticmethod
+    def _being_deleted(pod):
+        """Mark a pod as being deleted after a Kueue preemption."""
+        started = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+        pod.metadata.deletion_timestamp = started + datetime.timedelta(
+            minutes=5)
+        pod.status.start_time = started
+        pod.status.reason = None
+        preempted = _make_condition(
+            'TerminationTarget',
+            'True',
+            reason='StoppedByKueue',
+            message='Preempted to accommodate a workload')
+        for condition in pod.status.conditions + [preempted]:
+            condition.last_transition_time = started + datetime.timedelta(
+                minutes=5)
+        pod.status.conditions = pod.status.conditions + [preempted]
+        return pod
+
+    @mock.patch('sky.provision.kubernetes.instance._get_pod_events',
+                return_value=[])
+    @mock.patch('sky.provision.kubernetes.instance.list_namespaced_pod')
+    def test_running_pod_being_deleted_is_not_up(self, mock_list_pods,
+                                                 mock_events, monkeypatch):
+        """A pod being deleted still reports Running, but is not UP.
+
+        A pod preempted or evicted keeps phase Running through its
+        termination grace period. Reading it as UP made the jobs controller
+        treat a job killed by the preemption as a user program failure.
+        """
+        del mock_events  # unused
+        monkeypatch.setattr(k8s_instance.global_user_state, 'add_cluster_event',
+                            lambda *a, **k: None)
+        mock_list_pods.return_value = [
+            self._being_deleted(
+                _make_full_pod('head', 'Running', 'node-1', ready=True)),
+            _make_full_pod('worker-0', 'Running', 'node-2', ready=True),
+        ]
+
+        result = k8s_instance.query_instances(
+            cluster_name='test-cluster',
+            cluster_name_on_cloud='test-cluster',
+            provider_config={
+                'namespace': 'default',
+                'context': 'test-ctx',
+                'services': [],
+            },
+        )
+        head_status, head_reason = result['head']
+        assert head_status == k8s_instance.status_lib.ClusterStatus.INIT
+        assert 'Preempted by Kueue' in head_reason
+        # A pod that is not being deleted is unaffected.
+        assert result['worker-0'] == (k8s_instance.status_lib.ClusterStatus.UP,
+                                      None)
+
+    @mock.patch('sky.provision.kubernetes.instance._get_pod_events',
+                return_value=[])
+    @mock.patch('sky.provision.kubernetes.instance.list_namespaced_pod')
+    def test_pending_pod_being_deleted_stays_init(self, mock_list_pods,
+                                                  mock_events, monkeypatch):
+        del mock_events  # unused
+        monkeypatch.setattr(k8s_instance.global_user_state, 'add_cluster_event',
+                            lambda *a, **k: None)
+        mock_list_pods.return_value = [
+            self._being_deleted(
+                _make_full_pod('head', 'Pending', 'node-1', ready=False)),
+        ]
+
+        result = k8s_instance.query_instances(
+            cluster_name='test-cluster',
+            cluster_name_on_cloud='test-cluster',
+            provider_config={
+                'namespace': 'default',
+                'context': 'test-ctx',
+                'services': [],
+            },
+        )
+        assert result['head'][0] == k8s_instance.status_lib.ClusterStatus.INIT
+
 
 class TestGetPodTerminationReason:
     """Tests for _get_pod_termination_reason (Failed-phase path)."""

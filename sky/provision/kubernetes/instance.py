@@ -5439,6 +5439,16 @@ def query_instances(
         phase = pod.status.phase
         is_terminating = pod.metadata.deletion_timestamp is not None
         pod_status = status_map[phase]
+        if is_terminating and pod_status == status_lib.ClusterStatus.UP:
+            # A pod that is being deleted (preempted by a higher-priority
+            # workload, evicted, or deleted by hand) keeps phase Running
+            # through its termination grace period, while its containers are
+            # being stopped. It is not a healthy node: reporting it UP makes a
+            # job whose program was just killed by the deletion look like a
+            # failure of the user program, so the jobs controller fails the job
+            # instead of recovering it. Report it INIT, as _all_pods_up already
+            # treats it.
+            pod_status = status_lib.ClusterStatus.INIT
         reason = None
         if phase in ('Failed', 'Unknown') or is_terminating:
             reason = _get_pod_termination_reason(pod, cluster_name)
