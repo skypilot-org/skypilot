@@ -1,8 +1,8 @@
 """UpCloud service catalog.
 
-Loads the catalog through the shared catalog mechanism. A catalog at
-~/.sky/catalogs/<version>/upcloud/vms.csv takes precedence, e.g. one
-regenerated with sky/catalog/data_fetchers/fetch_upcloud.py.
+Loads the catalog through the shared catalog mechanism. Refreshes stale
+downloaded catalogs and keeps local overrides, such as a catalog regenerated
+with sky/catalog/data_fetchers/fetch_upcloud.py.
 """
 
 import typing
@@ -15,7 +15,12 @@ from sky.utils import ux_utils
 if typing.TYPE_CHECKING:
     from sky.clouds import cloud
 
-_df = common.read_catalog('upcloud/vms.csv')
+# Match the planned schedule in
+# skypilot-catalog/.github/workflows/update-upcloud-catalog.yml.
+_PULL_FREQUENCY_HOURS = 7
+
+_df = common.read_catalog('upcloud/vms.csv',
+                          pull_frequency_hours=_PULL_FREQUENCY_HOURS)
 
 
 def instance_type_exists(instance_type: str) -> bool:
