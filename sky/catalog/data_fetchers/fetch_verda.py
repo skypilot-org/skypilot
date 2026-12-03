@@ -193,14 +193,12 @@ def create_catalog(output_path: str) -> None:
                 # location_prices describes the stable type-region offerings
                 # and prices. Current free capacity is intentionally not used
                 # for catalog generation; Verda checks it when provisioning.
-                location_prices = instance.get('location_prices', [])
-                if not location_prices:
-                    logger.warning('No location prices found for instance type '
-                                   f'{instance_type_id}; skipping.')
-                    continue
+                location_prices = instance['location_prices']
+                if not isinstance(location_prices, list) or not location_prices:
+                    raise ValueError(
+                        'Expected a non-empty location_prices list')
 
                 for location_price in location_prices:
-                    spot_price = location_price.get('spot_price')
                     writer.writerow([
                         instance_type_id,
                         instance_type_id,
@@ -211,7 +209,7 @@ def create_catalog(output_path: str) -> None:
                         gpu_info,
                         location_price['location_code'],
                         float(location_price['price_per_hour']),
-                        float(spot_price) if spot_price is not None else '',
+                        float(location_price['spot_price']),
                     ])
                     catalog_rows += 1
             except Exception as e:  # pylint: disable=broad-except

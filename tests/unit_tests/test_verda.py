@@ -389,25 +389,62 @@ def test_fetch_verda_uses_stable_location_offerings(monkeypatch, tmp_path):
             ]
 
 
-@pytest.mark.parametrize(('instance_types', 'error'),
-                         [([{
-                             'instance_type': 'unavailable'
-                         }], 'no catalog offerings'),
-                          ([{
-                              'instance_type': 'CPU.4V.16G',
-                              'location_prices': [{
-                                  'location_code': 'FIN-01',
-                                  'price_per_hour': 'invalid',
-                                  'spot_price': '0.024',
-                              }],
-                          }], 'Failed to process')])
-def test_fetch_verda_keeps_existing_catalog_on_invalid_response(
-        monkeypatch, tmp_path, instance_types, error):
+def test_fetch_verda_keeps_existing_catalog_on_empty_response(
+        monkeypatch, tmp_path):
     path = tmp_path / 'vms.csv'
     path.write_text('existing catalog', encoding='utf-8')
-    monkeypatch.setattr(fetch_verda, '_fetch_instance_types',
-                        lambda *_: instance_types)
+    monkeypatch.setattr(fetch_verda, '_fetch_instance_types', lambda *_: [])
 
-    with pytest.raises(RuntimeError, match=error):
+    with pytest.raises(RuntimeError, match='no catalog offerings'):
+        fetch_verda.create_catalog(str(path))
+    assert path.read_text(encoding='utf-8') == 'existing catalog'
+
+
+@pytest.mark.parametrize('invalid_fields', [
+    {},
+    {
+        'location_prices': None
+    },
+    {
+        'location_prices': []
+    },
+    {
+        'location_prices': [{
+            'location_code': 'FIN-01',
+            'price_per_hour': '2.19'
+        }]
+    },
+    {
+        'location_prices': [{
+            'location_code': 'FIN-01',
+            'price_per_hour': '2.19',
+            'spot_price': None
+        }]
+    },
+    {
+        'location_prices': [{
+            'location_code': 'FIN-01',
+            'price_per_hour': 'invalid',
+            'spot_price': '1.095'
+        }]
+    },
+])
+def test_fetch_verda_rejects_partially_invalid_response(monkeypatch, tmp_path,
+                                                        invalid_fields):
+    path = tmp_path / 'vms.csv'
+    path.write_text('existing catalog', encoding='utf-8')
+    valid = {
+        'instance_type': 'CPU.4V.16G',
+        'location_prices': [{
+            'location_code': 'FIN-01',
+            'price_per_hour': '0.048',
+            'spot_price': '0.024',
+        }],
+    }
+    invalid = {'instance_type': '1H100.80S.30V', **invalid_fields}
+    monkeypatch.setattr(fetch_verda, '_fetch_instance_types',
+                        lambda *_: [valid, invalid])
+
+    with pytest.raises(RuntimeError, match='Failed to process'):
         fetch_verda.create_catalog(str(path))
     assert path.read_text(encoding='utf-8') == 'existing catalog'
