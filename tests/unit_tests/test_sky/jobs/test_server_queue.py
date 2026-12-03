@@ -1620,9 +1620,14 @@ class TestQueueV2RejectsUnboundedFullListing:
         return schedule
 
     @pytest.mark.parametrize('skip_finished', [False, True])
-    def test_rejects_all_users_no_fields_no_ids_no_limit(self, skip_finished):
+    # An empty field list returns every column too.
+    @pytest.mark.parametrize('fields', [None, []])
+    def test_rejects_all_users_no_fields_no_ids_no_limit(
+            self, skip_finished, fields):
         with pytest.raises(fastapi.HTTPException) as e:
-            self._call(all_users=True, fields=None, skip_finished=skip_finished)
+            self._call(all_users=True,
+                       fields=fields,
+                       skip_finished=skip_finished)
         assert e.value.status_code == 400
 
     @pytest.mark.parametrize(
