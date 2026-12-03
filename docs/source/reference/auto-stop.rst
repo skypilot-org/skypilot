@@ -174,6 +174,9 @@ utilization over the last few seconds:
          timeout: 30  # Seconds; default 10, at most 60.
 
 The check runs only on the head node and is skipped with ``wait_for: none``.
+When it times out, SkyPilot kills the command's process group. A command
+that leaves that group, such as one started with ``setsid`` or run under GNU
+``timeout``, keeps running, so give it a time limit of its own.
 It is kept by ``sky autostop`` and ``sky start``. Like
 :ref:`lifecycle hooks <lifecycle-hooks>`, it follows the latest launch: a
 ``sky launch`` on the cluster that sets autostop (in YAML or with ``-i``)

@@ -53,6 +53,9 @@ _HOOKS_CONFIG_KEY = 'lifecycle_hooks'
 _ACTIVITY_CHECK_CONFIG_KEY = 'autostop_activity_check'
 
 DEFAULT_ACTIVITY_CHECK_TIMEOUT_SECONDS = 10
+# How long to wait for a killed check to exit. One stuck in the kernel, such
+# as on a hung network mount, does not die until the kernel lets it go.
+_ACTIVITY_CHECK_REAP_SECONDS = 5
 
 # This key-value is stored inside the 'configs' sqlite3 database, because both
 # user-issued commands (this module) and the Skylet process running the
@@ -381,6 +384,15 @@ def set_activity_check(check: Optional[Dict[str, Any]]) -> None:
                        json.dumps(check) if check else '')
 
 
+def activity_check_to_protobuf(
+        check: Dict[str, Any]) -> 'autostopv1_pb2.ActivityCheck':
+    return autostopv1_pb2.ActivityCheck(
+        run=check['run'],
+        # The schema's `integer` accepts 30.0, which an int32 field rejects.
+        timeout=int(check.get('timeout',
+                              DEFAULT_ACTIVITY_CHECK_TIMEOUT_SECONDS)))
+
+
 def get_activity_check() -> Optional[Dict[str, Any]]:
     raw = configs.get_config(_ACTIVITY_CHECK_CONFIG_KEY)
     return json.loads(raw) if raw else None
@@ -418,7 +430,10 @@ def activity_check_reports_active() -> bool:
     except ProcessLookupError:
         pass
     if returncode is None:
-        proc.wait()
+        try:
+            proc.wait(timeout=_ACTIVITY_CHECK_REAP_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
         logger.warning(f'Autostop activity check timed out after {timeout}s; '
                        'treating the cluster as active.')
         return True

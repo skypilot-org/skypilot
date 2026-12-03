@@ -89,6 +89,22 @@ class TestActivityCheckReportsActive:
         time.sleep(4)
         assert not marker.exists()
 
+    def test_check_that_cannot_be_killed_does_not_block_the_skylet(
+            self, skylet_db, monkeypatch):
+
+        class Unkillable:
+            pid = 2**22 + 1
+
+            def wait(self, timeout=None):
+                assert timeout is not None, 'waited without a deadline'
+                raise subprocess.TimeoutExpired('check', timeout)
+
+        monkeypatch.setattr(autostop_lib.subprocess, 'Popen',
+                            lambda *args, **kwargs: Unkillable())
+        monkeypatch.setattr(autostop_lib, '_ACTIVITY_CHECK_REAP_SECONDS', 0.01)
+        autostop_lib.set_activity_check({'run': 'x', 'timeout': 1})
+        assert autostop_lib.activity_check_reports_active() is True
+
     def test_backgrounded_child_does_not_hide_idle(self, skylet_db):
         autostop_lib.set_activity_check({
             'run': 'sleep 5 & exit 1',
@@ -241,6 +257,35 @@ class TestSetAutostopRpc:
         }
         self._call(self._request(clear_activity_check=True))
         assert autostop_lib.get_activity_check() is None
+
+
+class TestActivityCheckToProtobuf:
+
+    @pytest.mark.parametrize('timeout', [30, 30.0])
+    def test_whole_number_timeout_is_sent_as_an_integer(self, timeout):
+        # The schema's `integer` accepts 30.0; an int32 field does not.
+        message = autostop_lib.activity_check_to_protobuf({
+            'run': 'exit 1',
+            'timeout': timeout
+        })
+        assert (message.run, message.timeout) == ('exit 1', 30)
+
+    def test_missing_timeout_uses_the_default(self):
+        message = autostop_lib.activity_check_to_protobuf({'run': 'exit 1'})
+        assert message.timeout == (
+            autostop_lib.DEFAULT_ACTIVITY_CHECK_TIMEOUT_SECONDS)
+
+    def test_schema_accepts_a_whole_number_float(self):
+        common_utils.validate_schema(
+            {
+                'autostop': {
+                    'idle_minutes': 1,
+                    'activity_check': {
+                        'run': 'exit 1',
+                        'timeout': 30.0
+                    }
+                }
+            }, schemas.get_resources_schema(), '')
 
 
 class TestCodegen:

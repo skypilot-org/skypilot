@@ -6189,10 +6189,8 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                 elif not activity_check:
                     request.clear_activity_check = True
                 else:
-                    request.activity_check.run = activity_check['run']
-                    request.activity_check.timeout = activity_check.get(
-                        'timeout',
-                        autostop_lib.DEFAULT_ACTIVITY_CHECK_TIMEOUT_SECONDS)
+                    request.activity_check.CopyFrom(
+                        autostop_lib.activity_check_to_protobuf(activity_check))
                 backend_utils.invoke_skylet_with_retries(lambda: SkyletClient(
                     handle.get_grpc_channel()).set_autostop(request))
             else:
