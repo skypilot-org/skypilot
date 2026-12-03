@@ -325,9 +325,9 @@ class TokenService:
 # Singleton instance
 token_service = TokenService()
 
-# Cycles cannot be built (a creator exists before what it creates); this only
-# bounds the walk over corrupt rows.
-_MAX_CHAIN_DEPTH = 8
+# Cycles cannot be built (a creator exists before what it creates), so this
+# bounds the walk over corrupt rows; creating past it is refused.
+MAX_CHAIN_DEPTH = 8
 # Rows are stamped by whichever replica wrote them; tolerate clock skew.
 _CLOCK_SKEW_SECONDS = 60
 
@@ -345,9 +345,9 @@ def load_creator_chain(principal_id: str) -> Optional[List[str]]:
     creators: List[str] = []
     user_id = principal_id
     while models.User(id=user_id).is_service_account():
-        if len(creators) >= _MAX_CHAIN_DEPTH:
+        if len(creators) >= MAX_CHAIN_DEPTH:
             logger.warning(f'Service account chain above {principal_id} is '
-                           f'deeper than {_MAX_CHAIN_DEPTH}')
+                           f'deeper than {MAX_CHAIN_DEPTH}')
             return None
         token_row = global_user_state.get_defining_service_account_token(
             user_id)
@@ -393,17 +393,17 @@ def exceeded_creator_role(role: str,
     return None
 
 
-def role_refusal(principal_id: str,
-                 creators: List[str],
-                 reload: bool = False) -> Optional[str]:
+def role_refusal(principal_id: str, creators: List[str]) -> Optional[str]:
     """Why the principal's role exceeds a creator's current role, or None.
 
-    See `exceeded_creator_role` for `reload`.
+    A principal with no recognized role in this process is read from the
+    database first (bounded per principal and per worker), since RBAC would
+    grant the role it finds there. Otherwise never blocks once the policy is
+    loaded.
     """
     service = permission.permission_service
-    if reload:
-        service.refresh_policy()
-    role = rbac.least_privileged_role(service.roles_in_memory(principal_id))
+    role = rbac.least_privileged_role(
+        service.roles_probing_unknown(principal_id))
     creator_role = exceeded_creator_role(role, creators)
     if creator_role is None:
         return None

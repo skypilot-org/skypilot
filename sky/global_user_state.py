@@ -3914,6 +3914,7 @@ def get_defining_service_account_token(
 
     Other rows can carry the same service account id: the tokens of managed
     jobs the service account launched, whose creator is the account itself.
+    Every writer mints a fresh id per account, so there is one such row.
     """
     engine = _db_manager.get_engine()
     with orm.Session(engine) as session:
@@ -3921,7 +3922,8 @@ def get_defining_service_account_token(
             service_account_token_table.c.service_account_user_id ==
             service_account_user_id,
             service_account_token_table.c.creator_user_hash !=
-            service_account_user_id).first()
+            service_account_user_id).order_by(
+                service_account_token_table.c.created_at).first()
     if row is None:
         return None
     return {

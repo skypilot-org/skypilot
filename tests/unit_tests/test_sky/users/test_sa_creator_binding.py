@@ -4,6 +4,7 @@ A token is refused while its role outranks any creator above it, and dies
 with them. Real SQLite, real casbin policy and the server's auth middlewares.
 """
 # pylint: disable=protected-access,redefined-outer-name
+import asyncio
 import base64
 from typing import List
 
@@ -392,17 +393,83 @@ def test_update_role_of_orphaned_token_refused(client):
     assert 'no longer exists' in r.json()['detail']
 
 
-def test_role_change_on_another_process_is_seen(client, monkeypatch):
+def test_refusal_does_not_reload_the_policy(client, monkeypatch):
+    # A client retrying a refused token must not cost a reload per request.
     _create_alice(client)
     token = _mint(client, _basic(ALICE, ALICE_PW), 'ci')['token']
-    alice_id = _alice_id()
+    _set_alice_role(client, 'user')
+
+    def _no_reload():
+        raise AssertionError('reloaded on the request path')
+
+    monkeypatch.setattr(permission.permission_service, 'refresh_policy',
+                        _no_reload)
+    # A miss, then a hit.
+    assert _admin_call(client, token) == 403
+    assert _admin_call(client, token) == 403
+
+
+@pytest.mark.parametrize('cached', [False, True])
+def test_principal_unknown_to_this_process_is_read_first(
+        client, monkeypatch, cached):
+    _create_alice(client)
+    sa = _mint(client, _basic(ALICE, ALICE_PW), 'ci')
+    if cached:
+        assert _admin_call(client, sa['token']) == 200
+    _set_alice_role(client, 'user')
+    # This process missed the write that gave the account its role: only a
+    # reload finds 'admin', and RBAC's own reload would then allow it.
     service = permission.permission_service
-    in_memory = service.roles_in_memory
-    # This process still sees alice as demoted until it reloads the policy.
-    stale = {'on': True}
-    monkeypatch.setattr(
-        service, 'roles_in_memory', lambda user_id: ['user']
-        if stale['on'] and user_id == alice_id else in_memory(user_id))
-    monkeypatch.setattr(service, 'refresh_policy',
-                        lambda: stale.update(on=False))
-    assert _admin_call(client, token) == 200
+    service._ensure_enforcer().get_model().remove_policy(
+        'g', 'g', [sa['service_account_user_id'], 'admin'])
+    service._ensure_enforcer().build_role_links()
+    monkeypatch.setattr(service._policy_version, 'loaded', None)
+    assert not service.knows_role(sa['service_account_user_id'])
+
+    # The reload must not run on the event loop.
+    probe, on_loop = service._probe_unknown_principal, []
+
+    def _probe(user_id):
+        try:
+            asyncio.get_running_loop()
+            on_loop.append(user_id)
+        except RuntimeError:
+            pass
+        return probe(user_id)
+
+    monkeypatch.setattr(service, '_probe_unknown_principal', _probe)
+    assert _admin_call(client, sa['token']) == 403
+    assert not on_loop, on_loop
+
+
+def test_token_row_of_a_deleted_account_can_be_deleted(client):
+    _create_alice(client)
+    sa = _mint(client, _basic(ALICE, ALICE_PW), 'ci')
+    # E.g. deleted through /users/delete before deletes took tokens.
+    permission.permission_service.delete_user_and_record(
+        sa['service_account_user_id'])
+    r = client.post('/users/service-account-tokens/delete',
+                    json={'token_id': sa['token_id']},
+                    headers=_basic(ALICE, ALICE_PW))
+    assert r.status_code == 200, r.text
+    assert _tokens_of(_alice_id()) == []
+
+
+def test_chain_too_deep_to_check_is_not_created(client):
+    _create_alice(client)
+    headers = _basic(ALICE, ALICE_PW)
+    for depth in range(1, token_service.MAX_CHAIN_DEPTH + 1):
+        token = _mint(client, headers, f'sa{depth}')['token']
+        headers = _bearer(token)
+    # The deepest account the walk accepts still works...
+    assert _user_call(client, token) == 200
+    # ...and cannot create one it would refuse.
+    r = client.post('/users/service-account-tokens',
+                    json={
+                        'token_name': 'too_deep',
+                        'expires_in_days': 0,
+                        'role': 'admin'
+                    },
+                    headers=headers)
+    assert r.status_code == 400, r.text
+    assert global_user_state.get_user_by_name('too_deep') == []

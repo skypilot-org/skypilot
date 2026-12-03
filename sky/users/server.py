@@ -1088,6 +1088,16 @@ def create_service_account_token(
     # API-server process, which has no per-request config reload, so a runtime
     # `rbac.default_role` change would otherwise be missed.
     skypilot_config.safe_reload_config()
+    if models.User(id=auth_user.id).is_service_account():
+        creators = token_service.load_creator_chain(auth_user.id)
+        if creators is None:
+            raise fastapi.HTTPException(status_code=401,
+                                        detail=token_service.REVOKED_DETAIL)
+        # The new account's chain is this one plus the caller.
+        if len(creators) >= token_service.MAX_CHAIN_DEPTH:
+            raise fastapi.HTTPException(status_code=400,
+                                        detail='Service account chain too deep')
+
     seed_role = token_body.role
     if seed_role is not None:
         _check_role_grantable(seed_role, auth_user.id)
@@ -1187,7 +1197,8 @@ def delete_service_account_token(
     # own creator (a managed job's) is just a row: deleting it must not
     # delete that user.
     service_account_user_id = token_info['service_account_user_id']
-    if _is_service_account_row(token_info):
+    if (_is_service_account_row(token_info) and
+            global_user_state.get_user(service_account_user_id) is not None):
         _delete_user(service_account_user_id)
 
     # Delete the token

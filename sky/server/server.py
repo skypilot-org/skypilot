@@ -763,19 +763,18 @@ class BearerTokenMiddleware(middleware_utils.ASGIMiddleware):
                     request, {'detail': token_service.REVOKED_DETAIL},
                     subject=user_id)
             # A person's own tokens (managed jobs) have no creators to check.
-            # An entry is cached only after the policy was read for it, and a
-            # reload only swaps the policy under the lock, so a hit reads it
-            # on the loop; a miss may still have to load it.
+            # A reload only swaps the policy under the lock, so once it is
+            # loaded (an entry is cached only after that) and holds the
+            # principal's role, a hit reads it on the loop; otherwise reading
+            # may block. A role changed on another process is seen once the
+            # policy watcher reloads.
             refusal = None
-            if creators and cached is not None:
+            if (creators and cached is not None and
+                    permission.permission_service.knows_role(user_id)):
                 refusal = token_service.role_refusal(user_id, creators)
             elif creators:
                 refusal = await db_lookup.call_with_deadline(
                     token_service.role_refusal, user_id, creators)
-            if refusal is not None:
-                # This process's policy can lag a role change made on another.
-                refusal = await db_lookup.call_with_deadline(
-                    token_service.role_refusal, user_id, creators, True)
             if cached is None:
                 sa_token_cache.put(incoming_hash,
                                    (token_row, user_info, creators))
