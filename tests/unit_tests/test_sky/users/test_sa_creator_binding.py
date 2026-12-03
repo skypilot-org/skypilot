@@ -56,9 +56,6 @@ class _LoopPerThreadPolicy(asyncio.DefaultEventLoopPolicy):
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
-    if sys.version_info < (3, 10):
-        previous_policy = asyncio.get_event_loop_policy()
-        asyncio.set_event_loop_policy(_LoopPerThreadPolicy())
     url = f'sqlite:///{tmp_path}/state.db'
     migration_utils.safe_alembic_upgrade(
         sqlalchemy.create_engine(url),
@@ -94,10 +91,14 @@ def client(tmp_path, monkeypatch):
     app.add_middleware(server.BearerTokenMiddleware)
     app.add_middleware(server.InitializeRequestAuthUserMiddleware)
     app.add_middleware(server.RequestIDMiddleware)
-    yield testclient.TestClient(app)
-    engine.dispose()
+    previous_policy = asyncio.get_event_loop_policy()
     if sys.version_info < (3, 10):
+        asyncio.set_event_loop_policy(_LoopPerThreadPolicy())
+    try:
+        yield testclient.TestClient(app)
+    finally:
         asyncio.set_event_loop_policy(previous_policy)
+        engine.dispose()
 
 
 def _alice_id() -> str:
