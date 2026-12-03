@@ -21,6 +21,7 @@
 
 import os
 import pathlib
+import secrets
 import shlex
 import tempfile
 import textwrap
@@ -1005,8 +1006,11 @@ def test_multi_echo(generic_cloud: str):
         # TODO(aylei): also test local API server after we have rate limit in local mode
         # Use deploy mode to avoid ulimited concurrency requests exhausts the CPU.
         # A --deploy server with auth on admits loopback callers only with
-        # credentials, so bootstrap a basic-auth admin and send them.
-        user, password = 'multiecho', 'multi-echo-smoke'
+        # credentials, so bootstrap a basic-auth admin and send them. Random
+        # per run: the server binds 0.0.0.0 and the account outlives the test,
+        # and the bootstrap skips a user name that already exists.
+        user = f'multiecho-{secrets.token_hex(4)}'
+        password = secrets.token_hex(16)
         # Low rounds: the server verifies the hash on every request.
         pw_hash = passlib_context.CryptContext(['bcrypt'],
                                                bcrypt__rounds=4).hash(password)
