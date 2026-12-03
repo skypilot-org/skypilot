@@ -1324,7 +1324,7 @@ class MockRetryContext:
     def __init__(self, line_processed: int = 0, progress_count: int = 0):
         self.line_processed = line_processed
         self.progress_count = progress_count
-        self.furthest_line = 0
+        self.furthest_line = -1
 
 
 def test_stream_response_non_resumable():
@@ -1648,6 +1648,26 @@ def test_stream_response_replay_of_finished_request_is_not_progress(resumable):
     # A non-resumable stream prints its whole log on every attempt.
     assert output_stream.getvalue() == 'Line 1\nLine 2\n' * (1 if resumable else
                                                              4)
+
+
+def test_stream_response_first_clean_end_without_lines_is_progress():
+    """A first stream that ends on its own with only heartbeats is not a
+    replay: its progress must stand, as it did before replays stopped
+    counting."""
+    retry_context = MockRetryContext()
+
+    with mock.patch('sky.utils.rich_utils.decode_rich_status',
+                    return_value=[None, None]):
+        with mock.patch('sky.server.rest.get_retry_context',
+                        return_value=retry_context):
+            with mock.patch('sky.client.sdk.get', return_value='ok'):
+                assert client_sdk.stream_response(
+                    request_id='test_request_id',
+                    response=mock.MagicMock(),
+                    output_stream=io.StringIO()) == 'ok'
+
+    assert retry_context.progress_count == 2
+    assert retry_context.furthest_line == 0
 
 
 def test_stream_response_no_request_id():
