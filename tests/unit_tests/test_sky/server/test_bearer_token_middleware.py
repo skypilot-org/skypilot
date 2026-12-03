@@ -261,6 +261,7 @@ class TestBearerTokenMiddleware:
                                                  mock_call_next)
 
             assert response.status_code == 503
+            assert b'Authentication lookup timed out' in response.body
 
     @pytest.mark.asyncio
     async def test_token_expired_per_db(self, middleware, base_mock_request,

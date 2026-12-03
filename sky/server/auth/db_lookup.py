@@ -222,7 +222,8 @@ async def call_with_deadline(func: Callable[..., Any], *args: Any) -> Any:
 
     Raises ``asyncio.TimeoutError`` when the deadline elapses, including
     time spent waiting for a free thread (or when the database cut the call
-    off at its own, aligned timeout -- see `_SERVER_TIMEOUT_PGCODES`), and
+    off at its own, aligned timeout -- see `_SERVER_TIMEOUT_PGCODES`) or when
+    the database could not be reached (`AuthDBUnavailableError`), and
     ``ConcurrentWorkerExhaustedError`` when the executor and its queue are
     full.
     """
@@ -291,6 +292,10 @@ async def ensure_role_for_authenticated_user(
                          f'{user_id}: {e}')
             permission.permission_service.queue_role_repair(user_id)
             return worker_exhausted_response(request=request)
+        except AuthDBUnavailableError:
+            # Already failed, and `_run_with_deadline` logged why.
+            permission.permission_service.queue_role_repair(user_id)
+            return role_seed_unavailable_response(request=request)
         except asyncio.TimeoutError:
             # Separated from the clause below for the log, not the answer: the
             # deadline elapsed but the seed is still running in its thread and
