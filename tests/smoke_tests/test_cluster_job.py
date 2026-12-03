@@ -21,12 +21,14 @@
 
 import os
 import pathlib
+import secrets
 import shlex
 import tempfile
 import textwrap
 from typing import Dict, List, Optional
 
 import jinja2
+from passlib import context as passlib_context
 import pytest
 from smoke_tests import smoke_tests_utils
 from smoke_tests.docker import docker_utils
@@ -998,13 +1000,28 @@ def test_multi_echo(generic_cloud: str):
                 cluster_name=name)
 
     # Build commands list - skip API server restart for remote server tests
-    commands = []
+    restart = []
+    auth_prefix = ''
     if not is_remote:
         # TODO(aylei): also test local API server after we have rate limit in local mode
-        # Use deploy mode to avoid ulimited concurrency requests exhausts the CPU
-        commands.append('sky api stop && sky api start --deploy')
+        # Use deploy mode to avoid ulimited concurrency requests exhausts the CPU.
+        # A --deploy server with auth on admits loopback callers only with
+        # credentials, so bootstrap a basic-auth admin and send them. Random
+        # per run: the server binds 0.0.0.0 and the account outlives the test,
+        # and the bootstrap skips a user name that already exists.
+        user = f'multiecho-{secrets.token_hex(4)}'
+        password = secrets.token_hex(16)
+        # Low rounds: the server verifies the hash on every request.
+        pw_hash = passlib_context.CryptContext(['bcrypt'],
+                                               bcrypt__rounds=4).hash(password)
+        restart.append(
+            f'export {constants.ENV_VAR_ENABLE_BASIC_AUTH}=true && '
+            f'export {constants.SKYPILOT_INITIAL_BASIC_AUTH}=\'{user}:{pw_hash}\' && '
+            'sky api stop && sky api start --deploy')
+        auth_prefix = (f'export {constants.SKY_API_SERVER_URL_ENV_VAR}='
+                       f'http://{user}:{password}@127.0.0.1:46580; ')
 
-    commands.extend([
+    commands = [
         f'python examples/multi_echo.py {name} {generic_cloud} {int(use_spot)} {accelerator}',
         wait_for_no_failures,
         # Make sure that our job scheduler is fast enough to have at least
@@ -1014,26 +1031,26 @@ def test_multi_echo(generic_cloud: str):
         f's=$(sky queue {name}); echo "$s"; echo; echo; echo "$s" | grep "FAILED" && exit 1 || true',
         # This is to make sure we can finish job 32 before the test timeout.
         f'until sky logs {name} 32 --status; do echo "Waiting for job 32 to finish..."; sleep 10; done',
-    ])
+    ] + [
+        # Ensure jobs succeeded.
+        smoke_tests_utils.
+        get_cmd_wait_until_job_status_contains_matching_job_id(
+            cluster_name=name,
+            job_id=i + 1,
+            job_status=[sky.JobStatus.SUCCEEDED],
+            timeout=120) for i in range(32)
+    ] + [
+        # ssh record will only be created on cli command like sky status on client side.
+        f'sky status {name}',
+        # Ensure monitor/autoscaler didn't crash on the 'assert not
+        # unfulfilled' error.  If process not found, grep->ssh returns 1.
+        f'ssh {name} \'ps aux | grep "[/]"monitor.py\''
+    ]
 
     test = smoke_tests_utils.Test(
         'multi_echo',
-        commands +
-        # Ensure jobs succeeded.
-        [
-            smoke_tests_utils.
-            get_cmd_wait_until_job_status_contains_matching_job_id(
-                cluster_name=name,
-                job_id=i + 1,
-                job_status=[sky.JobStatus.SUCCEEDED],
-                timeout=120) for i in range(32)
-        ] + [
-            # ssh record will only be created on cli command like sky status on client side.
-            f'sky status {name}',
-            # Ensure monitor/autoscaler didn't crash on the 'assert not
-            # unfulfilled' error.  If process not found, grep->ssh returns 1.
-            f'ssh {name} \'ps aux | grep "[/]"monitor.py\''
-        ],
+        restart + [auth_prefix + cmd for cmd in commands],
+        # The teardown restarts a local-only server, which needs no credentials.
         (f'sky down -y {name}' if is_remote else
          f'{skypilot_config.ENV_VAR_GLOBAL_CONFIG}=${skypilot_config.ENV_VAR_GLOBAL_CONFIG}_ORIGINAL sky api stop && '
          f'{skypilot_config.ENV_VAR_GLOBAL_CONFIG}=${skypilot_config.ENV_VAR_GLOBAL_CONFIG}_ORIGINAL sky api start; '
