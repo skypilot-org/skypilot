@@ -6,6 +6,7 @@ with them. Real SQLite, real casbin policy and the server's auth middlewares.
 # pylint: disable=protected-access,redefined-outer-name
 import asyncio
 import base64
+import sys
 from typing import List
 
 import fastapi
@@ -39,8 +40,25 @@ def _bearer(token: str) -> dict:
     return {'Authorization': f'Bearer {token}'}
 
 
+class _LoopPerThreadPolicy(asyncio.DefaultEventLoopPolicy):
+    """On Python 3.9, `asyncio.Event()` needs a loop in the thread it is made
+    in; the sync handlers' `@context.contextual` makes one in the test client's
+    worker threads."""
+
+    def get_event_loop(self):
+        try:
+            return super().get_event_loop()
+        except RuntimeError:
+            loop = self.new_event_loop()
+            self.set_event_loop(loop)
+            return loop
+
+
 @pytest.fixture
 def client(tmp_path, monkeypatch):
+    if sys.version_info < (3, 10):
+        previous_policy = asyncio.get_event_loop_policy()
+        asyncio.set_event_loop_policy(_LoopPerThreadPolicy())
     url = f'sqlite:///{tmp_path}/state.db'
     migration_utils.safe_alembic_upgrade(
         sqlalchemy.create_engine(url),
@@ -78,6 +96,8 @@ def client(tmp_path, monkeypatch):
     app.add_middleware(server.RequestIDMiddleware)
     yield testclient.TestClient(app)
     engine.dispose()
+    if sys.version_info < (3, 10):
+        asyncio.set_event_loop_policy(previous_policy)
 
 
 def _alice_id() -> str:
