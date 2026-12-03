@@ -1358,6 +1358,740 @@
       ],
       "title": "CPU Utilization",
       "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "uid": "$datasource"
+      },
+      "description": "Fraction of time each GPU spent throttled by constraint type (rate of DCGM violation microseconds divided by 1e6).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 18,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 2,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMax": 0.1
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green"
+              }
+            ]
+          },
+          "unit": "percentunit",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 40
+      },
+      "id": 23,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "12.0.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "avg by (node, gpu, cluster) (rate(DCGM_FI_DEV_POWER_VIOLATION{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[5m]) / 1e6)",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{node}} GPU {{gpu}} power",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "avg by (node, gpu, cluster) (rate(DCGM_FI_DEV_THERMAL_VIOLATION{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[5m]) / 1e6)",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{node}} GPU {{gpu}} thermal",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "avg by (node, gpu, cluster) (rate(DCGM_FI_DEV_BOARD_LIMIT_VIOLATION{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[5m]) / 1e6)",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{node}} GPU {{gpu}} board limit",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "avg by (node, gpu, cluster) (rate(DCGM_FI_DEV_RELIABILITY_VIOLATION{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[5m]) / 1e6)",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{node}} GPU {{gpu}} reliability",
+          "range": true,
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "avg by (node, gpu, cluster) (rate(DCGM_FI_DEV_SYNC_BOOST_VIOLATION{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[5m]) / 1e6)",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{node}} GPU {{gpu}} sync boost",
+          "range": true,
+          "refId": "E"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "avg by (node, gpu, cluster) (rate(DCGM_FI_DEV_LOW_UTIL_VIOLATION{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[5m]) / 1e6)",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{node}} GPU {{gpu}} low util",
+          "range": true,
+          "refId": "F"
+        }
+      ],
+      "title": "GPU Throttling",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "uid": "$datasource"
+      },
+      "description": "GPU performance state (P0 = 0 is highest performance) and active DCGM clock throttle reason bitmask (0 = not throttled).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 18,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 1,
+            "pointSize": 2,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green"
+              }
+            ]
+          },
+          "unit": "none",
+          "min": 0,
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 40
+      },
+      "id": 24,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "12.0.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "avg by (node, gpu, cluster) (DCGM_FI_DEV_PSTATE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"})",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{node}} GPU {{gpu}} P-state",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "max by (node, gpu, cluster) (DCGM_FI_DEV_CLOCKS_EVENT_REASONS{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} or DCGM_FI_DEV_CLOCK_THROTTLE_REASONS{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"})",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{node}} GPU {{gpu}} throttle mask",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "GPU P-State & Clock Event Reasons",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "uid": "$datasource"
+      },
+      "description": "Per-GPU NVLink receive (above zero) and transmit (below zero) throughput in bytes/sec from DCGM profiling counters.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 18,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 2,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green"
+              }
+            ]
+          },
+          "unit": "Bps"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "A"
+            },
+            "properties": [
+              {
+                "id": "custom.transform",
+                "value": "negative-Y"
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 48
+      },
+      "id": 25,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "12.0.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "avg by (node, gpu, cluster) (DCGM_FI_PROF_NVLINK_TX_BYTES{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"})",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{node}} GPU {{gpu}} tx (transmit)",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "avg by (node, gpu, cluster) (DCGM_FI_PROF_NVLINK_RX_BYTES{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"})",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{node}} GPU {{gpu}} rx (receive)",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "NVLink Throughput",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "uid": "$datasource"
+      },
+      "description": "Per-interval NVLink CRC flit, CRC data, replay, and recovery error increments per GPU. All NVLink errors reads 0 when healthy and is absent where the counters are not collected.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 2,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "axisSoftMax": 1
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green"
+              }
+            ]
+          },
+          "unit": "short",
+          "min": 0,
+          "decimals": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "All NVLink errors"
+            },
+            "properties": [
+              {
+                "id": "custom.drawStyle",
+                "value": "line"
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 0
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.showPoints",
+                "value": "never"
+              },
+              {
+                "id": "custom.stacking",
+                "value": {
+                  "group": "A",
+                  "mode": "none"
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "text",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 48
+      },
+      "id": 26,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum"
+          ],
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "12.0.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "avg by (node, gpu, cluster) (clamp_min(\n  (DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} - DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} offset $__interval)\n  or\n  (DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} - min_over_time(DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__interval])),\n  0\n)) > 0",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{node}} GPU {{gpu}} CRC flit",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "avg by (node, gpu, cluster) (clamp_min(\n  (DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} - DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} offset $__interval)\n  or\n  (DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} - min_over_time(DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__interval])),\n  0\n)) > 0",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{node}} GPU {{gpu}} CRC data",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "avg by (node, gpu, cluster) (clamp_min(\n  (DCGM_FI_DEV_NVLINK_REPLAY_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} - DCGM_FI_DEV_NVLINK_REPLAY_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} offset $__interval)\n  or\n  (DCGM_FI_DEV_NVLINK_REPLAY_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} - min_over_time(DCGM_FI_DEV_NVLINK_REPLAY_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__interval])),\n  0\n)) > 0",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{node}} GPU {{gpu}} replay",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "avg by (node, gpu, cluster) (clamp_min(\n  (DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} - DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} offset $__interval)\n  or\n  (DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} - min_over_time(DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__interval])),\n  0\n)) > 0",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{node}} GPU {{gpu}} recovery",
+          "range": true,
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum(avg by (node, gpu, cluster) (clamp_min(\n  (DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} - DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} offset $__interval)\n  or\n  (DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} - min_over_time(DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__interval])),\n  0\n)))\n+\nsum(avg by (node, gpu, cluster) (clamp_min(\n  (DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} - DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} offset $__interval)\n  or\n  (DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} - min_over_time(DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__interval])),\n  0\n)))\n+\nsum(avg by (node, gpu, cluster) (clamp_min(\n  (DCGM_FI_DEV_NVLINK_REPLAY_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} - DCGM_FI_DEV_NVLINK_REPLAY_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} offset $__interval)\n  or\n  (DCGM_FI_DEV_NVLINK_REPLAY_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} - min_over_time(DCGM_FI_DEV_NVLINK_REPLAY_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__interval])),\n  0\n)))\n+\nsum(avg by (node, gpu, cluster) (clamp_min(\n  (DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} - DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} offset $__interval)\n  or\n  (DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} - min_over_time(DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_COUNT_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__interval])),\n  0\n)))",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "All NVLink errors",
+          "range": true,
+          "refId": "E"
+        }
+      ],
+      "title": "NVLink Errors",
+      "type": "timeseries",
+      "interval": "5m"
+    },
+    {
+      "datasource": {
+        "uid": "$datasource"
+      },
+      "description": "GPUs with non-zero volatile ECC errors or remapped rows during the selected time range.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          },
+          "decimals": 0,
+          "noValue": "No ECC or row-remap errors"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 56
+      },
+      "id": 27,
+      "options": {
+        "showHeader": true
+      },
+      "pluginVersion": "12.0.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])))\nand on(cluster, node, gpu)\n(\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_ECC_SBE_VOL_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_UNCORRECTABLE_REMAPPED_ROWS{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_CORRECTABLE_REMAPPED_ROWS{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_ROW_REMAP_FAILURE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\n)",
+          "hide": false,
+          "instant": true,
+          "range": false,
+          "refId": "A",
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_ECC_SBE_VOL_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])))\nand on(cluster, node, gpu)\n(\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_ECC_SBE_VOL_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_UNCORRECTABLE_REMAPPED_ROWS{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_CORRECTABLE_REMAPPED_ROWS{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_ROW_REMAP_FAILURE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\n)",
+          "hide": false,
+          "instant": true,
+          "range": false,
+          "refId": "B",
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_UNCORRECTABLE_REMAPPED_ROWS{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])))\nand on(cluster, node, gpu)\n(\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_ECC_SBE_VOL_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_UNCORRECTABLE_REMAPPED_ROWS{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_CORRECTABLE_REMAPPED_ROWS{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_ROW_REMAP_FAILURE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\n)",
+          "hide": false,
+          "instant": true,
+          "range": false,
+          "refId": "C",
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_CORRECTABLE_REMAPPED_ROWS{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])))\nand on(cluster, node, gpu)\n(\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_ECC_SBE_VOL_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_UNCORRECTABLE_REMAPPED_ROWS{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_CORRECTABLE_REMAPPED_ROWS{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_ROW_REMAP_FAILURE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\n)",
+          "hide": false,
+          "instant": true,
+          "range": false,
+          "refId": "D",
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_ROW_REMAP_FAILURE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])))\nand on(cluster, node, gpu)\n(\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_ECC_SBE_VOL_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_UNCORRECTABLE_REMAPPED_ROWS{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_CORRECTABLE_REMAPPED_ROWS{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\nor\n(max by (cluster, node, gpu) (last_over_time(DCGM_FI_DEV_ROW_REMAP_FAILURE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[$__range])) > 0)\n)",
+          "hide": false,
+          "instant": true,
+          "range": false,
+          "refId": "E",
+          "format": "table"
+        }
+      ],
+      "title": "GPU ECC & Remapped Rows",
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "node": 0,
+              "gpu": 1,
+              "Value #A": 2,
+              "Value #B": 3,
+              "Value #C": 4,
+              "Value #D": 5,
+              "Value #E": 6,
+              "cluster": 7
+            },
+            "renameByName": {
+              "node": "Node",
+              "gpu": "GPU",
+              "cluster": "Kubernetes cluster",
+              "Value #A": "Volatile DBE",
+              "Value #B": "Volatile SBE",
+              "Value #C": "Uncorrectable remapped rows",
+              "Value #D": "Correctable remapped rows",
+              "Value #E": "Row remap failure"
+            }
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": [
+            {
+              "desc": true,
+              "field": "Volatile DBE"
+            }
+          ]
+        }
+      ],
+      "type": "table"
     }
   ],
   "preload": false,
