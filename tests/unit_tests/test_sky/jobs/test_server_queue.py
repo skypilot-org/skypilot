@@ -1,8 +1,10 @@
 """Unit tests for the jobs server queue."""
+import asyncio
 import time
 from typing import Any, Dict, List, Optional
 from unittest import mock
 
+import fastapi
 import pytest
 
 from sky import exceptions
@@ -11,6 +13,7 @@ from sky.jobs import state as managed_job_state
 from sky.jobs import utils as jobs_utils
 # Target under test
 from sky.jobs.server import core as jobs_core
+from sky.jobs.server import server as jobs_server
 from sky.server.requests import payloads
 from sky.skylet import constants as skylet_constants
 from sky.workspaces import constants as workspace_constants
@@ -1598,3 +1601,42 @@ def test_workspace_filter_matches_names_not_ids(monkeypatch):
     # No match never reaches the controller: old ones read an empty list as
     # no filter and would return every job.
     assert narrowed('zz-no-such') is None
+
+
+class TestQueueV2RejectsUnboundedFullListing:
+    """/jobs/queue/v2 refuses every column of every user's jobs at once."""
+
+    @staticmethod
+    def _call(**body_kwargs):
+        request = mock.MagicMock()
+        body = payloads.JobsQueueV2Body(**body_kwargs)
+        with mock.patch.object(jobs_server.executor,
+                               'schedule_request_async',
+                               new=mock.AsyncMock()) as schedule, \
+                mock.patch.object(jobs_server,
+                                  '_is_consolidation_mode',
+                                  new=mock.AsyncMock(return_value=True)):
+            asyncio.run(jobs_server.queue_v2(request, jobs_queue_body_v2=body))
+        return schedule
+
+    @pytest.mark.parametrize('skip_finished', [False, True])
+    def test_rejects_all_users_no_fields_no_ids_no_limit(self, skip_finished):
+        with pytest.raises(fastapi.HTTPException) as e:
+            self._call(all_users=True, fields=None, skip_finished=skip_finished)
+        assert e.value.status_code == 400
+
+    @pytest.mark.parametrize(
+        'body_kwargs',
+        [
+            # A field list, as current clients send for listings.
+            dict(all_users=True, fields=['job_id', 'status']),
+            # Every field of named jobs, as `sky jobs describe` asks.
+            dict(all_users=True, fields=None, job_ids=[7]),
+            # Every field of a bounded page.
+            dict(all_users=True, fields=None, limit=50),
+            # Every field of the caller's own jobs.
+            dict(all_users=False, fields=None),
+        ])
+    def test_schedules_other_shapes(self, body_kwargs):
+        schedule = self._call(**body_kwargs)
+        schedule.assert_awaited_once()
