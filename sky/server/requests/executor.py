@@ -1844,9 +1844,9 @@ def stamp_request_body(request_body: payloads.RequestBody,
     # caller's active workspace here, while the dispatched endpoint is still
     # visible, and stamp it so the worker can enforce it. Overwrite
     # unconditionally — a client-supplied value must never be trusted.
-    # Whether the caller may skip the workspace check is decided before, off
-    # the event loop (`_may_skip_workspace_check`); a client-asserted id never
-    # may.
+    # Whether the caller may skip the workspace check is decided before
+    # (`_may_skip_workspace_check`, the caller check on the auth executor); a
+    # client-asserted id never may.
     request_body.workspace_access = workspace_access.for_current_request(
         skip_workspace_check and auth_user is not None)
     # A workspace-independent request runs in the workspace the scheduling
@@ -1877,10 +1877,13 @@ async def _may_skip_workspace_check(auth_user: Optional[models.User]) -> bool:
     caller is an admin or holds the permission naming it
     (`PermissionService.may_skip_workspace_check`).
 
-    The check reads roles under the enforcer lock and asks the plugin
-    authorizer, so, like the RBAC check, it runs on the auth executor under
-    the auth deadline, never on the event loop. Only delegated endpoints get
-    that far. Anything but a timely True keeps the workspace check.
+    Whether the endpoint is delegated is decided on the event loop from a
+    per-route cache (the RBAC middleware has already initialized the
+    permission service, so this does no database work). Only for delegated
+    endpoints is the caller then checked: that reads roles under the enforcer
+    lock and asks the plugin authorizer, so, like the RBAC check, it runs on
+    the auth executor under the auth deadline. Anything but a timely True
+    keeps the workspace check.
     """
     if auth_user is None:
         return False
