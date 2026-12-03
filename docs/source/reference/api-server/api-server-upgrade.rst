@@ -295,7 +295,7 @@ With :ref:`Helm deployement <sky-api-server-deploy>`, it is possible to :ref:`up
 
   **Behavior change: service account tokens follow their creator.** A service account token is refused with ``403`` while its role is higher than its creator's current role, for example an ``admin`` token whose creator is now a ``user``. Tokens whose creator was deleted before the upgrade are refused with ``401``. Deleting a user now also deletes the service accounts they created, and fails if one of those still owns active clusters or managed jobs. See :ref:`service-accounts`.
 
-  Before upgrading, check **Users > Service Accounts**. Replace any token whose creator shows as ``Unknown`` with one created by an admin. For any token whose creator no longer holds the token's role, lower the token's role or have an admin create a replacement.
+  Before upgrading, check **Users > Service Accounts**. Replace any token whose creator, or a service account above it, shows as ``Unknown`` with one created by an admin. For any token whose creator, or a service account above it, no longer holds the token's role, lower the token's role or have an admin create a replacement.
 
 .. note::
 

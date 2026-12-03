@@ -711,7 +711,7 @@ def _delete_user(user_id: str) -> None:
         row['service_account_user_id']
         for row in token_rows
         if models.User(id=row['service_account_user_id']).is_service_account()
-    }
+    } - {user_id}
 
     # Check for active clusters and managed jobs owned by the user, or by a
     # service account that goes with them.
@@ -749,7 +749,8 @@ def _service_account_tokens_below(user_id: str) -> List[Dict[str, Any]]:
                 pending.pop()):
             rows.append(row)
             service_account_id = row['service_account_user_id']
-            if service_account_id not in seen:
+            if (models.User(id=service_account_id).is_service_account() and
+                    service_account_id not in seen):
                 seen.add(service_account_id)
                 pending.append(service_account_id)
     return rows

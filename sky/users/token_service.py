@@ -376,8 +376,8 @@ def load_creator_chain(principal_id: str) -> Optional[List[str]]:
 def role_refusal(principal_id: str, creators: List[str]) -> Optional[str]:
     """Why the principal's role exceeds a creator's current role, or None.
 
-    Reads this process's in-memory policy, so it can block on a concurrent
-    reload: call it off the event loop.
+    Reads this process's in-memory policy. The first read in a process loads
+    it from the database, so call it off the event loop until then.
     """
     roles = permission.permission_service.roles_in_memory
     role = rbac.least_privileged_role(roles(principal_id))
