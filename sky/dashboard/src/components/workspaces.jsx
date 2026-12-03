@@ -24,7 +24,12 @@ import {
   EmptyTableState,
 } from '@/components/ui/table';
 import { EmptyState } from '@/components/elements/EmptyState';
-import { isForceEmpty } from '@/lib/utils';
+import {
+  getPersistedPageSize,
+  isForceEmpty,
+  persistPageSize,
+} from '@/lib/utils';
+import { PaginationControls } from '@/components/elements/PaginationControls';
 import { Button } from '@/components/ui/button';
 import { CircularProgress } from '@mui/material';
 import yaml from 'js-yaml';
@@ -49,6 +54,10 @@ import {
   NonCapitalizedTooltip,
 } from '@/components/utils';
 import { useMobile } from '@/hooks/useMobile';
+import {
+  getWorkspaceName,
+  invalidateWorkspaceCaches,
+} from '@/hooks/useWorkspacesConfig';
 import { statusGroups } from './jobs';
 import dashboardCache from '@/lib/cache';
 import { REFRESH_INTERVALS } from '@/lib/config';
@@ -57,12 +66,22 @@ import { apiClient } from '@/data/connectors/client';
 import { sortData } from '@/data/utils';
 import { trackWorkspaceAction } from '@/lib/analytics';
 import {
+  anyAccessCheckAllows,
+  usePluginAccessChecks,
+} from '@/plugins/PluginProvider';
+import { PluginSlot } from '@/plugins/PluginSlot';
+import {
   CLOUD_CANONICALIZATIONS,
   CLUSTER_NOT_UP_ERROR,
   MANAGED_JOBS_SUMMARY_ARGS,
 } from '@/data/connectors/constants';
 import { getClusters } from '@/data/connectors/clusters';
 import { getManagedJobs } from '@/data/connectors/jobs';
+import { getUserRole as fetchUserRole } from '@/data/connectors/users';
+import {
+  RenameWorkspaceButton,
+  RenameWorkspaceDialog,
+} from '@/components/elements/RenameWorkspaceDialog';
 import Link from 'next/link';
 
 // Workspace-aware API functions - use cached global data and filter by workspace
@@ -116,7 +135,7 @@ const WorkspaceConfigDescription = ({ workspaceName, config }) => {
 
   if (isDefault && isEmptyConfig) {
     return (
-      <div className="text-sm text-gray-500 mb-3 italic p-3 bg-sky-50 rounded border border-sky-200">
+      <div className="text-sm text-content-tertiary mb-3 italic p-3 bg-sky-tint rounded border border-sky-line">
         Workspace &apos;default&apos; can use all accessible infrastructure.
       </div>
     );
@@ -166,11 +185,11 @@ const WorkspaceConfigDescription = ({ workspaceName, config }) => {
 
   if (finalDescriptions.length > 0) {
     return (
-      <div className="text-sm text-gray-700 mb-3 p-3 bg-sky-50 rounded border border-sky-200">
+      <div className="text-sm text-content mb-3 p-3 bg-sky-tint rounded border border-sky-line">
         {finalDescriptions}
-        <p className="mt-2 text-gray-500">
+        <p className="mt-2 text-content-tertiary">
           Other accessible infrastructure are enabled. See{' '}
-          <code className="text-sky-blue">Enabled Infra</code>.
+          <code className="text-brand">Enabled Infra</code>.
         </p>
       </div>
     );
@@ -178,7 +197,7 @@ const WorkspaceConfigDescription = ({ workspaceName, config }) => {
 
   if (!isDefault && isEmptyConfig) {
     return (
-      <div className="text-sm text-gray-500 mb-3 italic p-3 bg-sky-50 rounded border border-sky-200">
+      <div className="text-sm text-content-tertiary mb-3 italic p-3 bg-sky-tint rounded border border-sky-line">
         This workspace has no specific cloud resource configurations and can use
         all accessible infrastructure.
       </div>
@@ -197,12 +216,14 @@ const WorkspaceBadge = ({ isPrivate, readOnly = false }) => {
   return (
     <span className="inline-flex items-center gap-1">
       {isPrivate ? (
-        <span className={`${base} bg-gray-100 text-gray-700 border-gray-300`}>
+        <span
+          className={`${base} bg-surface-muted text-content border-line-strong`}
+        >
           Private
         </span>
       ) : (
         <span
-          className={`${base} bg-green-100 text-green-700 border-green-300`}
+          className={`${base} bg-green-tint-strong text-green-fg-strong border-green-line-strong`}
         >
           Public
         </span>
@@ -213,7 +234,7 @@ const WorkspaceBadge = ({ isPrivate, readOnly = false }) => {
           className="text-sm text-muted-foreground"
         >
           <span
-            className={`${base} whitespace-nowrap bg-blue-100 text-blue-700 border-blue-300`}
+            className={`${base} whitespace-nowrap bg-blue-tint-strong text-blue-fg-strong border-blue-line-strong`}
           >
             Read-only
           </span>
@@ -231,26 +252,26 @@ const StatsSummary = ({
   managedJobs,
   router,
 }) => (
-  <div className="bg-sky-50 p-4 rounded-lg shadow mb-6">
+  <div className="bg-sky-tint p-4 rounded-lg shadow mb-6">
     <div className="flex flex-col sm:flex-row justify-around items-center">
       <div className="p-2">
         <div className="flex items-center">
-          <BookDocIcon className="w-5 h-5 mr-2 text-sky-600" />
-          <span className="text-sm text-gray-600">Workspaces:</span>
-          <span className="ml-1 text-xl font-semibold text-sky-700">
+          <BookDocIcon className="w-5 h-5 mr-2 text-sky-fg" />
+          <span className="text-sm text-content-secondary">Workspaces:</span>
+          <span className="ml-1 text-xl font-semibold text-sky-fg-strong">
             {workspaceCount}
           </span>
         </div>
       </div>
       <div className="p-2">
         <div className="flex items-center">
-          <ServerIcon className="w-5 h-5 mr-2 text-sky-600" />
-          <span className="text-sm text-gray-600">
+          <ServerIcon className="w-5 h-5 mr-2 text-sky-fg" />
+          <span className="text-sm text-content-secondary">
             Clusters (Running / Total):
           </span>
           <button
             onClick={() => router.push('/clusters')}
-            className="ml-1 text-xl font-semibold text-blue-600 hover:text-blue-800 hover:underline cursor-pointer"
+            className="ml-1 text-xl font-semibold text-blue-fg hover:text-blue-fg-stronger hover:underline cursor-pointer"
           >
             {runningClusters} / {totalClusters}
           </button>
@@ -258,11 +279,11 @@ const StatsSummary = ({
       </div>
       <div className="p-2">
         <div className="flex items-center">
-          <BriefcaseIcon className="w-5 h-5 mr-2 text-sky-600" />
-          <span className="text-sm text-gray-600">Managed Jobs:</span>
+          <BriefcaseIcon className="w-5 h-5 mr-2 text-sky-fg" />
+          <span className="text-sm text-content-secondary">Managed Jobs:</span>
           <button
             onClick={() => router.push('/jobs')}
-            className="ml-1 text-xl font-semibold text-blue-600 hover:text-blue-800 hover:underline cursor-pointer"
+            className="ml-1 text-xl font-semibold text-blue-fg hover:text-blue-fg-stronger hover:underline cursor-pointer"
           >
             {managedJobs}
           </button>
@@ -273,6 +294,8 @@ const StatsSummary = ({
 );
 
 const REFRESH_INTERVAL = REFRESH_INTERVALS.REFRESH_INTERVAL;
+const WORKSPACES_PAGE_SIZE_OPTIONS = [10, 30, 50, 100, 200];
+const WORKSPACES_PAGE_SIZE_STORAGE_KEY = 'skypilot-workspaces-page-size';
 
 export function Workspaces() {
   const [workspaceDetails, setWorkspaceDetails] = useState([]);
@@ -283,6 +306,15 @@ export function Workspaces() {
   });
   const [clustersLoading, setClustersLoading] = useState(true);
   const [jobsLoading, setJobsLoading] = useState(true);
+  const [cloudsLoading, setCloudsLoading] = useState(true);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(() =>
+    getPersistedPageSize(
+      WORKSPACES_PAGE_SIZE_STORAGE_KEY,
+      WORKSPACES_PAGE_SIZE_OPTIONS,
+      10
+    )
+  );
   const [rawWorkspacesData, setRawWorkspacesData] = useState(null);
   const [lastFetchedTime, setLastFetchedTime] = useState(null);
 
@@ -291,8 +323,8 @@ export function Workspaces() {
 
   // Sorting state
   const [sortConfig, setSortConfig] = useState({
-    key: 'name',
-    direction: 'asc',
+    key: 'displayName',
+    direction: 'ascending',
   });
 
   // Search state
@@ -320,6 +352,8 @@ export function Workspaces() {
   // User role cache
   const [userRoleCache, setUserRoleCache] = useState(null);
   const [roleLoading, setRoleLoading] = useState(false);
+  // Id of the workspace being renamed, or null.
+  const [renameTarget, setRenameTarget] = useState(null);
 
   // Top-level error and success states
   const [topLevelError, setTopLevelError] = useState(null);
@@ -327,6 +361,7 @@ export function Workspaces() {
 
   const router = useRouter();
   const isMobile = useMobile();
+  const workspaceOpenChecks = usePluginAccessChecks('workspaces.detail.open');
 
   // Function to get user role with caching
   const getUserRole = async () => {
@@ -357,12 +392,41 @@ export function Workspaces() {
     }
   };
 
+  // Known up front (not only on click) so admin-only controls can render.
+  // Seeds the same cache; a failure leaves them hidden.
+  useEffect(() => {
+    let cancelled = false;
+    fetchUserRole()
+      .then((data) => {
+        if (!cancelled) {
+          setUserRoleCache({
+            role: data?.role,
+            name: data?.name,
+            timestamp: Date.now(),
+          });
+        }
+      })
+      .catch((err) => console.error('Failed to fetch user role:', err));
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  const isAdmin = userRoleCache?.role === 'admin';
+
   // Function to handle permission check with smooth UX
-  const checkPermissionAndAct = async (action, actionCallback) => {
+  // `allowNonAdmin`: optional async predicate that can let a non-admin through.
+  const checkPermissionAndAct = async (
+    action,
+    actionCallback,
+    allowNonAdmin = null
+  ) => {
     try {
       const roleData = await getUserRole();
 
-      if (roleData.role !== 'admin') {
+      if (
+        roleData.role !== 'admin' &&
+        !(allowNonAdmin && (await allowNonAdmin()))
+      ) {
         setPermissionDenialState({
           open: true,
           message: action,
@@ -490,11 +554,34 @@ export function Workspaces() {
     }
   }, []);
 
+  // Fetch the enabled clouds of every workspace in one batch request. Same
+  // args as the cache preloader, so a preloaded result is reused.
+  const fetchCloudsData = useCallback(async () => {
+    try {
+      const enabledCloudsMap = await dashboardCache.get(getEnabledCloudsBatch, [
+        false,
+      ]);
+      setWorkspaceDetails((prev) =>
+        prev.map((ws) => ({
+          ...ws,
+          clouds: Array.isArray(enabledCloudsMap?.[ws.name])
+            ? enabledCloudsMap[ws.name]
+            : [],
+        }))
+      );
+    } catch (error) {
+      console.error('Error fetching enabled clouds batch:', error);
+    } finally {
+      setCloudsLoading(false);
+    }
+  }, []);
+
   const fetchData = useCallback(
     async (options = { showLoadingIndicators: true }) => {
       const { showLoadingIndicators = true } = options;
 
       if (showLoadingIndicators) {
+        setCloudsLoading(true);
         setClustersLoading(true);
         setJobsLoading(true);
       }
@@ -505,46 +592,38 @@ export function Workspaces() {
         setRawWorkspacesData(fetchedWorkspacesConfig);
         const configuredWorkspaceNames = Object.keys(fetchedWorkspacesConfig);
 
-        // Fetch enabledClouds for all workspaces in a single batch request
-        let enabledCloudsMap = {};
-        try {
-          enabledCloudsMap = await dashboardCache.get(getEnabledCloudsBatch, [
-            configuredWorkspaceNames,
-          ]);
-        } catch (error) {
-          console.error('Error fetching enabled clouds batch:', error);
-        }
-
-        // Initialize workspace details with zeros - UI will show spinners for counts
-        const initialWorkspaceDetails = configuredWorkspaceNames
-          .map((wsName) => ({
-            name: wsName,
-            totalClusterCount: 0,
-            runningClusterCount: 0,
-            managedJobsCount: 0,
-            clouds: Array.isArray(enabledCloudsMap[wsName])
-              ? enabledCloudsMap[wsName]
-              : [],
-          }))
-          .sort((a, b) => a.name.localeCompare(b.name));
-
-        setWorkspaceDetails(initialWorkspaceDetails);
+        // Rows render now; the Infra column and the counts fill in as their
+        // fetches finish. A refresh keeps each row's last known clouds.
+        setWorkspaceDetails((prev) => {
+          // A Map: a plain object would hand `constructor` its prototype's.
+          const prevClouds = new Map(prev.map((ws) => [ws.name, ws.clouds]));
+          return configuredWorkspaceNames
+            .map((wsName) => ({
+              // `name` is the workspace id (links, stats, API calls);
+              // `displayName` is what users see.
+              name: wsName,
+              displayName: getWorkspaceName(fetchedWorkspacesConfig, wsName),
+              totalClusterCount: 0,
+              runningClusterCount: 0,
+              managedJobsCount: 0,
+              clouds: prevClouds.get(wsName) || [],
+            }))
+            .sort((a, b) => a.displayName.localeCompare(b.displayName));
+        });
 
         // Mark initial loading as complete so the table renders
         if (isInitialLoad && showLoadingIndicators) {
           setIsInitialLoad(false);
         }
 
-        // Launch clusters and jobs fetches in parallel
+        // Launch the clouds, clusters and jobs fetches in parallel
         // Each function updates its data immediately when done and sets its loading state to false
-        const clustersPromise = fetchClustersData(
-          configuredWorkspaceNames,
-          enabledCloudsMap
-        );
+        const cloudsPromise = fetchCloudsData();
+        const clustersPromise = fetchClustersData(configuredWorkspaceNames);
         const jobsPromise = fetchJobsData(configuredWorkspaceNames);
 
-        // Wait for both to complete (errors are handled inside each function)
-        await Promise.all([clustersPromise, jobsPromise]);
+        // Wait for all to complete (errors are handled inside each function)
+        await Promise.all([cloudsPromise, clustersPromise, jobsPromise]);
       } catch (error) {
         console.error('Error fetching workspace data:', error);
         // Don't clear data on error during refresh - keep showing stale data
@@ -557,6 +636,7 @@ export function Workspaces() {
           });
         }
         if (showLoadingIndicators) {
+          setCloudsLoading(false);
           setClustersLoading(false);
           setJobsLoading(false);
         }
@@ -565,13 +645,14 @@ export function Workspaces() {
         }
       }
     },
-    [isInitialLoad, fetchClustersData, fetchJobsData]
+    [isInitialLoad, fetchCloudsData, fetchClustersData, fetchJobsData]
   );
 
   useEffect(() => {
     const initializeData = async () => {
-      // Trigger cache preloading for workspaces page and background preload other pages
-      await cachePreloader.preloadForPage('workspaces');
+      // Not awaited: the rows need only /workspaces, and dashboardCache shares
+      // the preloader's in-flight requests with fetchData.
+      cachePreloader.preloadForPage('workspaces');
 
       await fetchData({ showLoadingIndicators: true });
       setLastFetchedTime(new Date());
@@ -592,6 +673,7 @@ export function Workspaces() {
   const handleRefresh = useCallback(async () => {
     trackWorkspaceAction('refresh');
     // Set loading states immediately for responsive UI
+    setCloudsLoading(true);
     setClustersLoading(true);
     setJobsLoading(true);
 
@@ -610,6 +692,7 @@ export function Workspaces() {
     } catch (error) {
       console.error('Error during sky check refresh:', error);
     } finally {
+      setCloudsLoading(false);
       setClustersLoading(false);
       setJobsLoading(false);
     }
@@ -629,16 +712,16 @@ export function Workspaces() {
 
   // Sorting functionality
   const handleSort = (key) => {
-    let direction = 'asc';
-    if (sortConfig.key === key && sortConfig.direction === 'asc') {
-      direction = 'desc';
+    let direction = 'ascending';
+    if (sortConfig.key === key && sortConfig.direction === 'ascending') {
+      direction = 'descending';
     }
     setSortConfig({ key, direction });
   };
 
   const getSortDirection = (key) => {
     if (sortConfig.key === key) {
-      return sortConfig.direction === 'asc' ? ' ↑' : ' ↓';
+      return sortConfig.direction === 'ascending' ? ' ↑' : ' ↓';
     }
     return '';
   };
@@ -652,7 +735,7 @@ export function Workspaces() {
       const searchLower = searchQuery.toLowerCase().trim();
       filtered = workspaceDetails.filter((workspace) => {
         // Check workspace name
-        if (workspace.name.toLowerCase().includes(searchLower)) {
+        if (workspace.displayName.toLowerCase().includes(searchLower)) {
           return true;
         }
 
@@ -686,6 +769,32 @@ export function Workspaces() {
     return sortData(filtered, sortConfig.key, sortConfig.direction);
   }, [workspaceDetails, sortConfig, searchQuery, rawWorkspacesData]);
 
+  // Client-side paging: every workspace name is already loaded, and search
+  // and sort above run on the full list.
+  const totalPages = Math.max(1, Math.ceil(sortedWorkspaces.length / pageSize));
+  const startIndex = (page - 1) * pageSize;
+  const pagedWorkspaces = sortedWorkspaces.slice(
+    startIndex,
+    startIndex + pageSize
+  );
+
+  useEffect(() => {
+    setPage(1);
+  }, [searchQuery, sortConfig]);
+
+  // The list can shrink under the current page, e.g. after a delete. An
+  // updater, so it sees the reset to page 1 queued by the effect above.
+  useEffect(() => {
+    setPage((p) => Math.min(p, totalPages));
+  }, [page, totalPages]);
+
+  const handlePageSizeChange = (event) => {
+    const newSize = parseInt(event.target.value, 10);
+    setPageSize(newSize);
+    setPage(1);
+    persistPageSize(WORKSPACES_PAGE_SIZE_STORAGE_KEY, newSize);
+  };
+
   const handleDeleteWorkspace = (workspaceName) => {
     trackWorkspaceAction('delete');
     checkPermissionAndAct('cannot delete workspace', () => {
@@ -707,7 +816,7 @@ export function Workspaces() {
 
       // Show success message at top level
       setTopLevelSuccess(
-        `Workspace "${deleteState.workspaceToDelete}" deleted successfully!`
+        `Workspace "${getWorkspaceName(rawWorkspacesData, deleteState.workspaceToDelete)}" deleted successfully!`
       );
 
       setDeleteState({
@@ -718,8 +827,8 @@ export function Workspaces() {
       });
 
       // Invalidate cache to ensure fresh data is fetched (same as manual refresh)
-      dashboardCache.invalidate(getWorkspaces);
-      dashboardCache.invalidate(getClusters);
+      invalidateWorkspaceCaches();
+      dashboardCache.invalidateFunction(getClusters);
       dashboardCache.invalidateFunction(getManagedJobs);
 
       await fetchData({ showLoadingIndicators: true });
@@ -752,15 +861,21 @@ export function Workspaces() {
     });
   };
 
+  // Admins can open any workspace's page. A plugin can let others open one
+  // (the page is then read-only apart from what the plugin adds to it).
   const handleEditWorkspace = (workspaceName) => {
     trackWorkspaceAction('edit');
-    checkPermissionAndAct('cannot edit workspace', () => {
-      router.push(`/workspaces/${workspaceName}`);
-    });
+    checkPermissionAndAct(
+      'cannot edit workspace',
+      () => {
+        router.push(`/workspaces/${workspaceName}`);
+      },
+      () => anyAccessCheckAllows(workspaceOpenChecks, { workspaceName })
+    );
   };
 
   const preStyle = {
-    backgroundColor: '#f5f5f5',
+    backgroundColor: 'hsl(var(--surface-code))',
     padding: '16px',
     borderRadius: '8px',
     overflowX: 'auto',
@@ -773,22 +888,57 @@ export function Workspaces() {
     return (
       <div className="flex justify-center items-center h-64">
         <CircularProgress />
-        <span className="ml-2 text-gray-500">Loading workspaces...</span>
+        <span className="ml-2 text-content-tertiary">
+          Loading workspaces...
+        </span>
       </div>
     );
   }
+
+  const workspaceSearchInput = (
+    <div className="relative flex-1 sm:flex-none">
+      <input
+        type="text"
+        placeholder="Filter workspaces"
+        value={searchQuery}
+        onChange={(e) => setSearchQuery(e.target.value)}
+        className="h-8 w-full sm:w-96 px-3 pr-8 text-sm border border-line-strong rounded-md focus:ring-0 focus:outline-none"
+      />
+      {searchQuery && (
+        <button
+          onClick={() => setSearchQuery('')}
+          className="absolute right-2 top-1/2 transform -translate-y-1/2 text-content-faint hover:text-content-secondary"
+          title="Clear search"
+        >
+          <svg
+            className="h-4 w-4"
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+          >
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeWidth={2}
+              d="M6 18L18 6M6 6l12 12"
+            />
+          </svg>
+        </button>
+      )}
+    </div>
+  );
 
   return (
     <div>
       {/* Error/Success messages positioned at top right, below navigation bar */}
       <div className="fixed top-20 right-4 z-[9999] max-w-md">
         {topLevelSuccess && (
-          <div className="bg-green-50 border border-green-200 rounded p-4 mb-4">
+          <div className="bg-green-tint border border-green-line rounded p-4 mb-4">
             <div className="flex items-center justify-between">
               <div className="flex items-center">
                 <div className="flex-shrink-0">
                   <svg
-                    className="h-5 w-5 text-green-400"
+                    className="h-5 w-5 text-green-fg-faint"
                     viewBox="0 0 20 20"
                     fill="currentColor"
                   >
@@ -800,7 +950,7 @@ export function Workspaces() {
                   </svg>
                 </div>
                 <div className="ml-3">
-                  <p className="text-sm font-medium text-green-800">
+                  <p className="text-sm font-medium text-green-fg-stronger">
                     {topLevelSuccess}
                   </p>
                 </div>
@@ -809,7 +959,7 @@ export function Workspaces() {
                 <button
                   type="button"
                   onClick={() => setTopLevelSuccess(null)}
-                  className="inline-flex rounded-md bg-green-50 p-1.5 text-green-500 hover:bg-green-100"
+                  className="inline-flex rounded-md bg-green-tint p-1.5 text-green-fg-soft hover:bg-green-tint-strong"
                 >
                   <span className="sr-only">Dismiss</span>
                   <svg
@@ -838,25 +988,30 @@ export function Workspaces() {
       {/* Header */}
       <div className="flex items-center justify-between mb-2 h-5">
         <div className="text-base flex items-center">
-          <span className="text-sky-blue leading-none">Workspaces</span>
+          <span className="text-content leading-none">Workspaces</span>
         </div>
         <div className="flex items-center">
-          {(clustersLoading || jobsLoading) && (
+          {(cloudsLoading || clustersLoading || jobsLoading) && (
             <div className="flex items-center mr-2">
               <CircularProgress size={15} className="mt-0" />
-              <span className="ml-2 text-gray-500 text-xs">Loading...</span>
+              <span className="ml-2 text-content-tertiary text-xs">
+                Loading...
+              </span>
             </div>
           )}
-          {!clustersLoading && !jobsLoading && lastFetchedTime && (
-            <LastUpdatedTimestamp
-              timestamp={lastFetchedTime}
-              className="mr-2"
-            />
-          )}
+          {!cloudsLoading &&
+            !clustersLoading &&
+            !jobsLoading &&
+            lastFetchedTime && (
+              <LastUpdatedTimestamp
+                timestamp={lastFetchedTime}
+                className="mr-2"
+              />
+            )}
           <button
             onClick={handleRefresh}
-            disabled={clustersLoading || jobsLoading}
-            className="text-sky-blue hover:text-sky-blue-bright flex items-center"
+            disabled={cloudsLoading || clustersLoading || jobsLoading}
+            className="text-brand hover:text-brand-bright flex items-center"
           >
             <RotateCwIcon className="h-4 w-4 mr-1.5" />
             {!isMobile && <span>Refresh</span>}
@@ -866,42 +1021,24 @@ export function Workspaces() {
 
       {/* Search and Create Workspace Row */}
       <div className="flex items-center justify-between mb-4">
-        <div className="relative flex-1 sm:flex-none">
-          <input
-            type="text"
-            placeholder="Filter workspaces"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="h-8 w-full sm:w-96 px-3 pr-8 text-sm border border-gray-300 rounded-md focus:ring-0 focus:outline-none"
-          />
-          {searchQuery && (
-            <button
-              onClick={() => setSearchQuery('')}
-              className="absolute right-2 top-1/2 transform -translate-y-1/2 text-gray-400 hover:text-gray-600"
-              title="Clear search"
-            >
-              <svg
-                className="h-4 w-4"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M6 18L18 6M6 6l12 12"
-                />
-              </svg>
-            </button>
-          )}
-        </div>
+        <PluginSlot
+          name="workspaces.filters.input"
+          context={{
+            searchQuery,
+            setSearchQuery,
+            workspaceNames: workspaceDetails.map((w) => w.displayName),
+            placeholder: 'Filter workspaces',
+            defaultContent: workspaceSearchInput,
+          }}
+          wrapperClassName="w-full sm:w-auto max-w-xl"
+          fallback={workspaceSearchInput}
+        />
 
         {/* Create Workspace Button */}
         <button
           onClick={handleCreateWorkspace}
           disabled={roleLoading}
-          className="ml-4 bg-sky-600 hover:bg-sky-700 text-white flex items-center rounded-md px-3 py-1 text-sm font-medium transition-colors duration-200"
+          className="ml-4 bg-sky-solid hover:bg-sky-solid-hover text-white flex items-center rounded-md px-3 py-1 text-sm font-medium transition-colors duration-200"
           title="Create Workspace"
         >
           {roleLoading ? (
@@ -934,19 +1071,19 @@ export function Workspaces() {
               <TableHeader>
                 <TableRow>
                   <TableHead
-                    className="sortable whitespace-nowrap cursor-pointer hover:bg-gray-50"
-                    onClick={() => handleSort('name')}
+                    className="sortable whitespace-nowrap cursor-pointer hover:bg-surface-hover"
+                    onClick={() => handleSort('displayName')}
                   >
-                    Workspace{getSortDirection('name')}
+                    Workspace{getSortDirection('displayName')}
                   </TableHead>
                   <TableHead
-                    className="sortable whitespace-nowrap cursor-pointer hover:bg-gray-50"
+                    className="sortable whitespace-nowrap cursor-pointer hover:bg-surface-hover"
                     onClick={() => handleSort('runningClusterCount')}
                   >
                     Running Clusters {getSortDirection('runningClusterCount')}
                   </TableHead>
                   <TableHead
-                    className="sortable whitespace-nowrap cursor-pointer hover:bg-gray-50"
+                    className="sortable whitespace-nowrap cursor-pointer hover:bg-surface-hover"
                     onClick={() => handleSort('managedJobsCount')}
                   >
                     Jobs{getSortDirection('managedJobsCount')}
@@ -962,7 +1099,7 @@ export function Workspaces() {
                   <TableRow>
                     <TableCell
                       colSpan={5}
-                      className="text-center py-6 text-gray-500"
+                      className="text-center py-6 text-content-tertiary"
                     >
                       <div className="flex justify-center items-center">
                         <CircularProgress size={20} className="mr-2" />
@@ -971,7 +1108,7 @@ export function Workspaces() {
                     </TableCell>
                   </TableRow>
                 ) : sortedWorkspaces.length > 0 ? (
-                  sortedWorkspaces.map((workspace) => {
+                  pagedWorkspaces.map((workspace) => {
                     // Get the workspace configuration to check if it's private
                     const workspaceConfig =
                       rawWorkspacesData?.[workspace.name] || {};
@@ -985,16 +1122,22 @@ export function Workspaces() {
                     return (
                       <TableRow
                         key={workspace.name}
-                        className="hover:bg-gray-50"
+                        className="group hover:bg-surface-hover"
                       >
                         <TableCell className="">
                           <button
                             onClick={() => handleEditWorkspace(workspace.name)}
                             disabled={roleLoading}
-                            className="text-blue-600 hover:text-blue-600 hover:underline text-left"
+                            className="text-blue-fg hover:text-blue-fg hover:underline text-left"
                           >
-                            {workspace.name}
+                            {workspace.displayName}
                           </button>
+                          {isAdmin && workspace.name !== 'default' && (
+                            <RenameWorkspaceButton
+                              onClick={() => setRenameTarget(workspace.name)}
+                              className="ml-1 align-middle opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"
+                            />
+                          )}
                           <span className="ml-2">
                             <WorkspaceBadge
                               isPrivate={isPrivate}
@@ -1007,12 +1150,12 @@ export function Workspaces() {
                             onClick={() => {
                               router.push({
                                 pathname: '/clusters',
-                                query: { workspace: workspace.name },
+                                query: { workspace: workspace.displayName },
                               });
                             }}
-                            className="text-gray-700 hover:text-blue-600 hover:underline"
+                            className="text-content hover:text-blue-fg hover:underline"
                           >
-                            <span className="inline-flex items-center px-2 py-0.5 bg-gray-100 text-gray-700 rounded text-sm">
+                            <span className="inline-flex items-center px-2 py-0.5 bg-surface-muted text-content rounded text-sm">
                               {clustersLoading ? (
                                 <CircularProgress size={12} />
                               ) : (
@@ -1026,12 +1169,12 @@ export function Workspaces() {
                             onClick={() => {
                               router.push({
                                 pathname: '/jobs',
-                                query: { workspace: workspace.name },
+                                query: { workspace: workspace.displayName },
                               });
                             }}
-                            className="text-gray-700 hover:text-blue-600 hover:underline"
+                            className="text-content hover:text-blue-fg hover:underline"
                           >
-                            <span className="inline-flex items-center px-2 py-0.5 bg-gray-100 text-gray-700 rounded text-sm">
+                            <span className="inline-flex items-center px-2 py-0.5 bg-surface-muted text-content rounded text-sm">
                               {jobsLoading ? (
                                 <CircularProgress size={12} />
                               ) : (
@@ -1041,7 +1184,9 @@ export function Workspaces() {
                           </button>
                         </TableCell>
                         <TableCell>
-                          {workspace.clouds.length > 0 ? (
+                          {cloudsLoading && workspace.clouds.length === 0 ? (
+                            <CircularProgress size={12} />
+                          ) : workspace.clouds.length > 0 ? (
                             [...workspace.clouds].sort().map((cloud, index) => {
                               const canonicalCloudName =
                                 CLOUD_CANONICALIZATIONS[cloud.toLowerCase()] ||
@@ -1050,7 +1195,7 @@ export function Workspaces() {
                                 <span key={cloud}>
                                   <Link
                                     href="/infra"
-                                    className="inline-flex items-center px-2 py-1 rounded text-sm bg-sky-100 text-sky-800 hover:bg-sky-200 hover:text-sky-900 transition-colors duration-200"
+                                    className="inline-flex items-center px-2 py-1 rounded text-sm bg-sky-tint-strong text-sky-fg-stronger hover:bg-sky-line hover:text-sky-fg-strongest transition-colors duration-200"
                                   >
                                     {canonicalCloudName}
                                   </Link>
@@ -1059,7 +1204,9 @@ export function Workspaces() {
                               );
                             })
                           ) : (
-                            <span className="text-gray-500 text-sm">-</span>
+                            <span className="text-content-tertiary text-sm">
+                              -
+                            </span>
                           )}
                         </TableCell>
                         <TableCell>
@@ -1068,7 +1215,7 @@ export function Workspaces() {
                             size="sm"
                             onClick={() => handleEditWorkspace(workspace.name)}
                             disabled={roleLoading}
-                            className="text-gray-600 hover:text-gray-800 mr-1"
+                            className="text-content-secondary hover:text-content-heavy mr-1"
                           >
                             <EditIcon className="w-4 h-4" />
                           </Button>
@@ -1086,7 +1233,7 @@ export function Workspaces() {
                                 ? 'Cannot delete default workspace'
                                 : 'Delete workspace'
                             }
-                            className="text-red-600 hover:text-red-700 hover:bg-red-50"
+                            className="text-red-fg hover:text-red-fg-strong hover:bg-red-tint"
                           >
                             <Trash2Icon className="w-4 h-4" />
                           </Button>
@@ -1105,6 +1252,23 @@ export function Workspaces() {
               </TableBody>
             </Table>
           </div>
+          {sortedWorkspaces.length > 0 && (
+            <PaginationControls
+              currentPage={page}
+              totalPages={totalPages}
+              totalCount={sortedWorkspaces.length}
+              startIndex={startIndex}
+              endIndex={startIndex + pageSize}
+              onPageChange={setPage}
+              onPreviousPage={() => setPage((p) => Math.max(1, p - 1))}
+              onNextPage={() => setPage((p) => Math.min(totalPages, p + 1))}
+              isPrevDisabled={page === 1}
+              isNextDisabled={page === totalPages}
+              pageSize={pageSize}
+              onPageSizeChange={handlePageSizeChange}
+              pageSizeOptions={WORKSPACES_PAGE_SIZE_OPTIONS}
+            />
+          )}
         </Card>
       )}
 
@@ -1190,8 +1354,11 @@ export function Workspaces() {
             <DialogTitle>Delete Workspace</DialogTitle>
             <DialogDescription>
               Are you sure you want to delete workspace &quot;
-              {deleteState.workspaceToDelete}&quot;? This action cannot be
-              undone.
+              {getWorkspaceName(
+                rawWorkspacesData,
+                deleteState.workspaceToDelete
+              )}
+              &quot;? This action cannot be undone.
             </DialogDescription>
           </DialogHeader>
 
@@ -1213,6 +1380,20 @@ export function Workspaces() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {renameTarget && (
+        <RenameWorkspaceDialog
+          workspaceId={renameTarget}
+          config={rawWorkspacesData?.[renameTarget]}
+          workspacesConfig={rawWorkspacesData}
+          onClose={() => setRenameTarget(null)}
+          onRenamed={(newName) => {
+            setRenameTarget(null);
+            setTopLevelSuccess(`Workspace renamed to "${newName}".`);
+            fetchData({ showLoadingIndicators: false });
+          }}
+        />
+      )}
     </div>
   );
 }

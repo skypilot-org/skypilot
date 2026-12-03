@@ -1136,7 +1136,7 @@ async def test_middleware_user_metrics_with_basic_auth(
     with patch('sky.global_user_state.get_user_by_name',
                return_value=[mock_user]), \
          patch('sky.server.common.crypt_ctx.verify', return_value=True), \
-         patch('sky.server.auth.loopback.is_loopback_request',
+         patch('sky.server.auth.loopback.is_trusted_local_request',
                return_value=False), \
          patch('sky.jobs.utils.is_consolidation_mode', return_value=False):
 
@@ -1174,7 +1174,7 @@ async def test_middleware_user_metrics_with_basic_auth_rejection(
     async def basic_auth_call_next(req):
         return await basic_auth_middleware.dispatch(req, final_handler)
 
-    with patch('sky.server.auth.loopback.is_loopback_request',
+    with patch('sky.server.auth.loopback.is_trusted_local_request',
                return_value=False), \
          patch('sky.jobs.utils.is_consolidation_mode', return_value=False):
         response = await _dispatch(prometheus_middleware_user, request,
@@ -1418,6 +1418,40 @@ def test_workspace_usage_collector_gpus_sum_over_nodes():
                ('user', 'u'), ('workspace', 'ws'))
     # 8 H100 × (4 + 2) nodes = 48
     assert samples['sky_clusters_gpus_in_flight'][gpu_key] == 48.0
+
+
+def test_workspace_usage_collector_counts_tpu_slices_once():
+    """A multi-host TPU slice on Kubernetes has one pod per VM, while
+    launched_resources describes the whole slice: count its chips once."""
+    from sky import resources as resources_lib
+    clusters = []
+    for accelerators, kwargs, launched_nodes in [
+        ('tpu-v6e-8', {
+            'accelerator_args': {
+                'multi_host': True
+            }
+        }, 2),
+        ('tpu-v6e-16', {}, 8),
+    ]:
+        row = _make_cluster_row(workspace='ws',
+                                user_hash='u',
+                                status_name='UP',
+                                cloud_str='Kubernetes',
+                                launched_nodes=launched_nodes)
+        row['handle'].launched_resources = resources_lib.Resources(
+            infra='k8s/ctx', accelerators=accelerators, **kwargs)
+        clusters.append(row)
+    with patch('sky.global_user_state.get_clusters', return_value=clusters):
+        collector = metrics.WorkspaceUsageCollector()
+        samples = _collect_to_dict(collector)
+
+    gpus = {
+        dict(key)['gpu_type']: value
+        for key, value in samples['sky_clusters_gpus_in_flight'].items()
+    }
+    # One tpu-v6e-8 slice on 2 pods, and two tpu-v6e-16 slices on 8 pods.
+    # The count is per slice, as for the same request on GCP.
+    assert gpus == {'tpu-v6e-8': 1.0, 'tpu-v6e-16': 2.0}
 
 
 def test_workspace_usage_collector_cpu_only_cluster_emits_no_gpu():
@@ -2223,3 +2257,77 @@ def _histogram_count(histogram):
             if sample.name.endswith('_count'):
                 return sample.value
     return 0.0
+
+
+def test_federation_targets_leave_out_known_unreachable_contexts(monkeypatch):
+    """A context a registered check names is neither federated nor probed for
+    being the local cluster."""
+    monkeypatch.setattr(
+        metrics.kubernetes_utils, '_CONTEXT_UNREACHABLE_CHECKS',
+        [lambda context: 'proxy is down' if context == 'down' else None])
+    monkeypatch.setattr(metrics.skypilot_config, 'reload_config', lambda: None)
+    monkeypatch.setattr(metrics.core, 'get_every_workspace_contexts',
+                        lambda: ['up', 'down'])
+    split = MagicMock(return_value=([], ['up']))
+    monkeypatch.setattr(metrics.metrics_utils, 'split_local_remote_contexts',
+                        split)
+    monkeypatch.setattr(metrics.metrics_utils, 'get_slurm_metrics_clusters',
+                        lambda: [])
+    assert metrics._FederationTargets()._prologue() == (['up'], [])
+    split.assert_called_once_with(['up'])
+
+
+def test_process_monitor_reports_the_peak_rss_of_the_window(monkeypatch):
+    """process_monitor reports the highest RSS seen in the current 30 s
+    window, not only the latest 1 s sample, and starts over each window;
+    the latest sample is kept separately."""
+    mb = 1024 * 1024
+    # RSS per 1 s sample: a spike at the second sample, then low again; the
+    # last sample falls in a new 30 s window.
+    samples = [300 * mb, 1800 * mb, 310 * mb, 305 * mb, 320 * mb]
+    clock = {'now': 1000.0}
+    stop = threading.Event()
+    reported = []
+
+    class FakeProcess:
+
+        def memory_info(self):
+            return types.SimpleNamespace(rss=samples[len(reported)])
+
+        def cpu_times(self):
+            return types.SimpleNamespace(user=0.0, system=0.0)
+
+    def fake_sleep(_):
+        reported.append((metrics.peak_rss_bytes, metrics.latest_rss_bytes))
+        clock['now'] += 1 if len(reported) < len(samples) - 1 else 30
+        if len(reported) == len(samples):
+            stop.set()
+
+    monkeypatch.setattr(metrics, 'peak_rss_bytes', 0)
+    monkeypatch.setattr(metrics, 'latest_rss_bytes', 0)
+    monkeypatch.setattr(metrics.psutil, 'Process', lambda pid: FakeProcess())
+    monkeypatch.setattr(
+        metrics, 'time',
+        types.SimpleNamespace(time=lambda: clock['now'], sleep=fake_sleep))
+    metrics.process_monitor('worker:test', stop)
+    # The window peak keeps the spike; the latest sample does not.
+    assert [peak for peak, _ in reported
+           ] == [300 * mb, 1800 * mb, 1800 * mb, 1800 * mb, 320 * mb]
+    assert [latest for _, latest in reported] == samples
+
+
+def test_gpu_metrics_passes_the_snapshot_to_slurm_federation(monkeypatch):
+    """The sibling filter reuses the snapshot instead of enumerating the
+    Slurm clusters again on the event loop."""
+    targets = metrics._FEDERATION_TARGETS
+    monkeypatch.setattr(targets, 'snapshot', lambda: ([], ['c1', 'c2']))
+    monkeypatch.setattr(targets, 'start_refresh_if_idle', lambda: None)
+    fetch = AsyncMock(return_value='')
+    monkeypatch.setattr(metrics.metrics_utils, 'get_metrics_for_slurm_cluster',
+                        fetch)
+
+    asyncio.run(metrics.gpu_metrics())
+
+    assert [c.args[0] for c in fetch.call_args_list] == ['c1', 'c2']
+    assert all(
+        c.kwargs['federated'] == ['c1', 'c2'] for c in fetch.call_args_list)

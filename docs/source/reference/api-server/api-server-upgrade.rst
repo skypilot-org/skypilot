@@ -81,7 +81,194 @@ You can also directly set this value in the ``values.yaml`` file, e.g.:
 
 .. note::
 
-    Once :ref:`apiService.dbConnectionString <helm-values-apiService-dbConnectionString>` or :ref:`apiService.dbConnectionSecretName <helm-values-apiService-dbConnectionSecretName>` is specified, no other SkyPilot configuration can be specified in the helm chart. That is, :ref:`apiService.config <helm-values-apiService-config>` must be ``null``. To set any other SkyPilot configuration, see :ref:`sky-api-server-config`.
+    Once :ref:`apiService.dbConnectionString <helm-values-apiService-dbConnectionString>` or :ref:`apiService.dbConnectionSecretName <helm-values-apiService-dbConnectionSecretName>` is specified, no other SkyPilot configuration can be specified in the helm chart. That is, :ref:`apiService.config <helm-values-apiService-config>` must be ``null``. To set any other SkyPilot configuration, see :ref:`sky-api-server-config`. To move an existing API server that was deployed without a database, including its config, see :ref:`api-server-migrate-sqlite-to-postgres`.
+
+.. _api-server-migrate-sqlite-to-postgres:
+
+Migrate an existing API server to PostgreSQL
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+An API server deployed without a database keeps its state in SQLite files on its persistent volume. To move that state (users, clusters, managed jobs, services, recipes, and the API server config) to PostgreSQL, run the ``sky.utils.db.migrate_sqlite_to_postgres`` module once with the API server stopped, then switch the Helm deployment to the database.
+
+The migration:
+
+* refuses a target database that already holds SkyPilot data, so start from a new, empty database;
+* only reads the SQLite files, so rolling back is pointing the API server back at them;
+* creates the schema with the same SkyPilot version as the API server, so run it with the API server's image;
+* creates the schema first, then copies all tables in a single transaction and checks the row counts, so a failed run leaves the schema without any data and can be run again;
+* stores the API server config (``~/.sky/config.yaml``, which the API server initialized from :ref:`apiService.config <helm-values-apiService-config>`) in the database, where an API server backed by PostgreSQL reads it from.
+
+What to expect:
+
+* The API server is down from the first step until the last. Managed jobs, clusters, and service replicas keep running, and the API server picks them up once it is back.
+* With :ref:`consolidation mode <jobs-consolidation-mode>`, the managed job and service controllers run inside the API server, so service endpoints are unreachable while the API server is down.
+* The API request history is not migrated.
+* The migration itself is quick. For example, a state of about 1.5 GB (about 340,000 rows across 24 tables) took about 2 minutes to copy into Amazon Aurora PostgreSQL.
+
+The steps below use the following variables:
+
+.. code-block:: bash
+
+    RELEASE_NAME=skypilot  # Helm release name of the API server
+    NAMESPACE=skypilot     # Namespace of the API server
+    FULLNAME=$RELEASE_NAME  # Set to fullnameOverride if configured
+
+First upgrade the API server on SQLite to a SkyPilot release containing the
+migration tool. Use an immutable image digest for that upgrade. Confirm the
+running container has the module, then record its resolved image digest before
+stopping it. The migration pod must use that exact image so its PostgreSQL
+schema matches the SQLite source:
+
+.. code-block:: bash
+
+    kubectl exec -n $NAMESPACE deployment/${FULLNAME}-api-server \
+      -c skypilot-api -- python -c \
+      'import sky.utils.db.migrate_sqlite_to_postgres'
+
+    IMAGE=$(kubectl get pod -n $NAMESPACE -l app=${FULLNAME}-api \
+      -o jsonpath='{.items[0].status.containerStatuses[?(@.name=="skypilot-api")].imageID}')
+    IMAGE=${IMAGE#docker-pullable://}
+
+Verify ``IMAGE`` is a pullable reference ending in ``@sha256:<digest>``.
+Save representative state while the SQLite-backed server is still available,
+so that you can compare values after migration:
+
+.. code-block:: bash
+
+    sky status > sky-status.before.txt
+    sky jobs queue > jobs-queue.before.txt
+    sky serve status > serve-status.before.txt
+
+**Step 1: Stop the API server**
+
+The managed job and service controllers in the API server keep updating job, cluster, and service statuses in SQLite. A copy taken while they run misses the updates made after it, and a job that finished in that gap would be running again in PostgreSQL, where recovery can relaunch it. Scale the API server to zero:
+
+.. code-block:: bash
+
+    helm upgrade $RELEASE_NAME skypilot/skypilot-nightly --devel \
+      --namespace $NAMESPACE \
+      --reuse-values \
+      --set apiService.replicas=0
+
+    kubectl get pods -n $NAMESPACE -l app=${FULLNAME}-api
+
+Wait until the API server pod is gone. If the release is managed by Argo CD with self-heal enabled, set ``apiService.replicas: 0`` in the values in Git instead, as self-healing reverts a manual scale-down.
+
+**Step 2: Back up the state volume**
+
+The migration does not modify the SQLite files, but take a backup before you start, e.g. a `volume snapshot <https://kubernetes.io/docs/concepts/storage/volume-snapshots/>`_ of the ``${FULLNAME}-state`` persistent volume claim, or a snapshot with your cloud provider.
+
+**Step 3: Run the migration**
+
+Store the connection URI of the new, empty database in a secret. The same secret is used by the API server in the next step:
+
+.. code-block:: bash
+
+    kubectl create secret generic skypilot-db-connection-uri \
+      --namespace $NAMESPACE \
+      --from-literal connection_string=postgresql://<username>:<password>@<host>:<port>/<database>
+
+Start a pod with the API server's image that mounts the API server's state volume. The volume is mounted writable because SQLite needs to create its shared-memory file to read a database in WAL mode; the migration does not write to the SQLite files.
+
+.. code-block:: bash
+
+    kubectl apply -n $NAMESPACE -f - <<EOF
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: skypilot-db-migration
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: migration
+        image: $IMAGE
+        command: ["sleep", "infinity"]
+        env:
+        - name: SKYPILOT_DB_CONNECTION_URI
+          valueFrom:
+            secretKeyRef:
+              name: skypilot-db-connection-uri
+              key: connection_string
+        volumeMounts:
+        - name: state-volume
+          mountPath: /root/.sky
+          subPath: .sky
+      volumes:
+      - name: state-volume
+        persistentVolumeClaim:
+          claimName: ${FULLNAME}-state
+    EOF
+
+    kubectl wait pod/skypilot-db-migration -n $NAMESPACE --for=condition=Ready
+
+.. note::
+
+    If you set ``storage.existingClaim``, use that claim instead of ``${FULLNAME}-state``. Add the API server's ``nodeSelector``, ``tolerations``, or image pull secrets to the pod if your cluster requires them.
+
+Run the migration:
+
+.. code-block:: bash
+
+    kubectl exec -n $NAMESPACE skypilot-db-migration -- \
+      python -m sky.utils.db.migrate_sqlite_to_postgres
+
+It prints the number of rows copied per table. To migrate a config other than ``~/.sky/config.yaml``, pass ``--config <path>``. If it fails, the database is left without any data, so you can fix the cause and run it again, or start the API server again on SQLite (see :ref:`rollback <api-server-migrate-sqlite-to-postgres-rollback>`).
+
+An API server backed by PostgreSQL reads its config from the database and does not start if ``~/.sky/config.yaml`` on its volume still holds the old config. Move the file aside, keeping it for a rollback, and delete the pod:
+
+.. code-block:: bash
+
+    kubectl exec -n $NAMESPACE skypilot-db-migration -- \
+      mv /root/.sky/config.yaml /root/.sky/config.yaml.sqlite
+    kubectl delete pod skypilot-db-migration -n $NAMESPACE
+
+**Step 4: Start the API server on PostgreSQL**
+
+Point the API server at the database, unset :ref:`apiService.config <helm-values-apiService-config>` (it must be ``null`` with a database; the config was migrated into the database), and scale the API server back up:
+
+.. code-block:: bash
+
+    helm upgrade $RELEASE_NAME skypilot/skypilot-nightly --devel \
+      --namespace $NAMESPACE \
+      --reuse-values \
+      --set apiService.dbConnectionSecretName=skypilot-db-connection-uri \
+      --set apiService.config=null \
+      --set apiService.replicas=1
+
+With GitOps, make the same change to the values in Git.
+
+**Step 5: Verify**
+
+Check that the state was carried over and that new work runs:
+
+.. code-block:: bash
+
+    sky api info
+    sky status
+    sky jobs queue
+    sky serve status
+    sky jobs launch -y 'echo hello'
+
+Compare the status and details of representative clusters, managed jobs, and
+services with the records saved before step 1. The tool
+checks row counts and sequence maxima, but does not compare every column value.
+New managed job IDs continue after the largest migrated one. Further config changes are made through the :ref:`dashboard or the API <sky-api-server-config>`.
+
+.. tip::
+
+    Only the API server's own processes pool database connections by default. Other processes, such as the managed job and service controllers in :ref:`consolidation mode <jobs-consolidation-mode>`, open a new connection for every query, which adds a network round trip and a TLS handshake each time with a remote database. If ``sky serve status`` or ``sky jobs queue`` is slow after the migration, set ``SKYPILOT_SERVER_DB_CONNECTION_POOL_SIZE`` (e.g. ``2``) in :ref:`apiService.extraEnvs <helm-values-apiService-extraEnvs>` so that every process reuses its connections.
+
+.. _api-server-migrate-sqlite-to-postgres-rollback:
+
+**Rollback**
+
+The SQLite files are left as they were, so to go back to SQLite:
+
+1. Scale the API server to zero as in step 1.
+2. Restore the config file. In a pod that mounts the state volume as in step 3, run ``mv /root/.sky/config.yaml.sqlite /root/.sky/config.yaml``.
+3. Revert the Helm values: unset ``apiService.dbConnectionSecretName``, restore ``apiService.config``, and set ``apiService.replicas`` back to ``1``.
+
+Anything written while the API server ran on PostgreSQL is not carried back. To retry the migration, recreate the database so that it is empty.
 
 .. _sky-api-server-helm-upgrade:
 
@@ -89,6 +276,29 @@ Upgrade API server deployed with Helm
 -------------------------------------
 
 With :ref:`Helm deployement <sky-api-server-deploy>`, it is possible to :ref:`upgrade the SkyPilot API server gracefully<sky-api-server-graceful-upgrade>` without causing client-side error with the steps below.
+
+.. warning::
+
+  **Breaking change: the chart now requires authentication.** Starting with this chart version, ``helm install``, ``helm upgrade`` (including ``--reuse-values``) and ``helm template`` fail with ``No authentication is configured for the SkyPilot API server`` when none of these is set: ``ingress.authCredentials`` / ``ingress.authSecret``, ``ingress.oauth2-proxy.enabled``, ``auth.oauth.enabled``, ``auth.externalProxy.enabled`` or ``auth.providedExternally``. This also fails GitOps syncs (Argo CD, Flux) and CI pipelines that render the chart.
+
+  Before upgrading a deployment without any of these, either configure authentication, set ``auth.providedExternally=true`` if authentication is enforced outside the chart (e.g., by an API server plugin), or set ``auth.allowUnauthenticated=true`` to keep running without authentication. Without authentication, anyone who can reach the API server has full admin access. See :ref:`auth.allowUnauthenticated <helm-values-auth-allowUnauthenticated>`.
+
+  With basic auth on the ingress and a GitOps tool that renders the chart without cluster access, also set :ref:`ingress.upstreamSecret <helm-values-ingress-upstreamSecret>`; otherwise every sync generates a new value and restarts the API server.
+
+.. warning::
+
+  **Breaking change: requests without an identity are rejected with an external proxy.** When the API server's ``server.yaml`` sets ``auth.external_proxy.enabled: true`` (e.g., :ref:`auth.externalProxy <helm-values-auth-externalProxy>` or OAuth2 Proxy on the ingress), a request that carries no identity header, service account token or other credentials now gets ``401``. Previously it was treated as an administrator. Health checks and the server's own internal requests are unaffected.
+
+  If clients or automation reach the API server without an identity, move them to :ref:`service account tokens <service-accounts>` before upgrading. To keep the old behavior and accept the risk until then, set ``SKYPILOT_SERVER_EXTERNAL_PROXY_ALLOW_ANONYMOUS=true`` in the API server's environment (e.g., with :ref:`apiService.extraEnvs <helm-values-apiService-extraEnvs>`) before upgrading; older versions ignore it. Remove it once every client sends an identity.
+
+.. note::
+
+  **Other changes in this chart version** (only the first changes a deployment unless you opt in; the third only adds a warning to upgrades):
+
+  - With ``ingress.unified=true``, Grafana (and the OAuth2 Proxy) are now served from a second Ingress object, ``<release>-ingress-aux``, that carries the same authentication annotations but not the shared secret header. A single Ingress would send the API server's shared secret to those backends, and anyone who controls one of them could use it as an administrator. Your ``ingress.annotations`` apply to both Ingress objects, except ``cert-manager.io/*`` and ``acme.cert-manager.io/*`` annotations, which stay on the main one so that two Ingress objects do not both ask cert-manager for the same TLS secret.
+  - We recommend enabling :ref:`networkPolicy.enabled <helm-values-networkPolicy-enabled>` on shared clusters. The shared secret is stored in the Ingress object, so anyone who can read Ingress objects in the namespace (the built-in ``view`` role can) can read it; a NetworkPolicy keeps other pods from using it. It is off by default and needs a CNI that enforces NetworkPolicy.
+  - If you use :ref:`auth.externalProxy <helm-values-auth-externalProxy>`, nothing stops a pod in the cluster from connecting to the API server directly and sending any identity header. Upgrading an existing release now prints a warning in that case and otherwise keeps working unchanged; a new install is refused unless you add protection or set :ref:`auth.externalProxy.requireDirectAccessProtection=false <helm-values-auth-externalProxy-requireDirectAccessProtection>`. Argo CD and ``helm template`` render every sync as a new install, so existing deployments managed that way must do one of the two before upgrading. We recommend closing the gap with a shared secret your proxy sends (:ref:`auth.externalProxy.upstreamSecretName <helm-values-auth-externalProxy-upstreamSecretName>`) or :ref:`networkPolicy.enabled <helm-values-networkPolicy-enabled>`, then setting :ref:`auth.externalProxy.requireDirectAccessProtection=true <helm-values-auth-externalProxy-requireDirectAccessProtection>` so upgrades are refused too if the protection is ever removed. To roll a shared secret out without downtime, first make your proxy send the ``X-SkyPilot-Proxy-Auth`` header (the API server ignores it until the check is on), then set :ref:`auth.externalProxy.upstreamSecretName <helm-values-auth-externalProxy-upstreamSecretName>`.
+  - Unrelated to this chart version: the default image is ``berkeleyskypilot/skypilot-nightly:latest``. Installing from the chart sources (a git checkout or ``chartGitRef``) without setting ``apiService.image`` can give you a server older than the chart, which ignores the shared secret. Set ``apiService.image`` to a current version.
 
 Step 1: Prepare an upgrade
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -348,7 +558,7 @@ The SkyPilot helm chart automatically configures the ingress resource to achieve
 API compatibility
 -----------------
 
-Starting from ``0.10.0``, SkyPilot guarantees API compatibility between adjacent minor versions, which makes graceful upgrades across minor versions possible. 
+Starting from ``0.10.0``, SkyPilot guarantees API compatibility between adjacent minor versions, which makes graceful upgrades across minor versions possible.
 
 For example, assuming ``0.11.0`` is released, the following table shows one possible upgrade sequence that can upgrade the API server and clients from ``0.10.0`` to ``0.11.0`` without breaking API compatibility:
 

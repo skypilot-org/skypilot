@@ -2,6 +2,7 @@ import configparser
 import contextlib
 import enum
 import functools
+import hashlib
 import inspect
 import json
 import os
@@ -1503,6 +1504,27 @@ def is_docker_remote_api_server() -> bool:
     return False
 
 
+def get_api_server_config() -> Dict[str, Any]:
+    """Returns the API server's own config (not this client's)."""
+    response = server_common.make_authenticated_request(
+        'GET', '/workspaces/config', server_url=get_api_server_url())
+    return get_response_from_request_id_dashboard(
+        server_common.get_request_id(response))
+
+
+def update_api_server_config(config: Dict[str, Any]) -> None:
+    """Replaces the API server's config, e.g. to set keys a remote server
+    ignores in a client's config. Restore the original after the test."""
+    body = payloads.UpdateConfigBody(config=config)
+    response = server_common.make_authenticated_request(
+        'POST',
+        '/workspaces/config',
+        json=json.loads(body.model_dump_json()),
+        server_url=get_api_server_url())
+    get_response_from_request_id_dashboard(
+        server_common.get_request_id(response))
+
+
 def get_dashboard_cluster_status_request_id() -> str:
     """Get the status of the cluster from the dashboard."""
     body = payloads.StatusBody(all_users=True,)
@@ -1559,6 +1581,92 @@ def with_config(cmd: str, config_path: str) -> str:
             f'{cmd}')
 
 
+def write_api_server_config(config: Optional[Dict[str, Any]] = None) -> str:
+    """Writes the local API server's config, plus `config`, to a new file.
+
+    For keys the server ignores in a client's config, such as `logs`, which a
+    test can only set by restarting the server with them (see
+    restart_api_server_with_config). Starts from the server's default config
+    file, without its `logs`, so the restarted server keeps its other settings.
+
+    The file is not deleted when the test exits: the server reads it on every
+    request, and a test that fails under --no-terminate-on-failure skips the
+    teardown that restores the server. The caller removes it once the test
+    passes.
+
+    Returns:
+        The path of the written file.
+    """
+    path = os.path.expanduser(skypilot_config.get_user_config_path())
+    base = (skypilot_config.parse_and_validate_config_file(path)
+            if os.path.exists(path) else config_utils.Config())
+    base.pop('logs', None)
+    if config is not None:
+        base = skypilot_config.overlay_skypilot_config(
+            base, config_utils.Config(config))
+    with tempfile.NamedTemporaryFile(mode='w',
+                                     prefix='server_config_',
+                                     suffix='.yaml',
+                                     delete=False) as f:
+        # An empty config is left empty rather than dumped as '{}', so that a
+        # test can append further top-level keys to the file.
+        if base:
+            f.write(yaml_utils.dump_yaml_str(dict(base)))
+        return f.name
+
+
+def restart_api_server_with_config(config_path: str) -> str:
+    """Restarts the local API server with the config at `config_path`.
+
+    Tests using this must be marked no_remote_server, and restore the server
+    with RESTORE_API_SERVER_CONFIG in their teardown.
+    """
+    return (f'export {skypilot_config.ENV_VAR_GLOBAL_CONFIG}={config_path} && '
+            f'{SKY_API_RESTART}')
+
+
+# Restarts the local API server with its default config file.
+RESTORE_API_SERVER_CONFIG = (
+    f'unset {skypilot_config.ENV_VAR_GLOBAL_CONFIG} && '
+    f'{SKY_API_RESTART}')
+
+
+def assert_header_user_role_cmd(email: str, role: str) -> str:
+    """Shell command asserting the auth-proxy identity `email` has `role`.
+
+    Its first request with the header creates it and seeds its role.
+    """
+    base_url = ENDPOINT.rsplit('/api/health', 1)[0]
+    # The name check: /users/role answers admin for a caller without the
+    # header too.
+    return (f'r=$(curl -sS -H "X-Auth-Request-Email: {email}" '
+            f'{base_url}/users/role); echo "$r"; '
+            f'echo "$r" | python3 -c "import sys, json; '
+            f'd = json.load(sys.stdin); '
+            f"assert (d.get('name'), d.get('role')) == ({email!r}, {role!r}), "
+            f'd"')
+
+
+def promote_header_user_to_admin_cmd(email: str) -> str:
+    """Shell command creating the auth-proxy identity `email` as an admin.
+
+    The promotion is sent without the header, as the local unauthenticated
+    caller, which is admin.
+    """
+    base_url = ENDPOINT.rsplit('/api/health', 1)[0]
+    user_id = hashlib.md5(
+        email.encode(),
+        usedforsecurity=False).hexdigest()[:common_utils.USER_HASH_LENGTH]
+    body = json.dumps({'user_id': user_id, 'role': 'admin'})
+    return (f'curl -sS -o /dev/null -H "X-Auth-Request-Email: {email}" '
+            f'{base_url}/users/role && '
+            f'code=$(curl -sS -o /dev/null -w "%{{http_code}}" -X POST '
+            f'-H "Content-Type: application/json" -d \'{body}\' '
+            f'{base_url}/users/update); echo "promote {email}: HTTP $code"; '
+            f'[ "$code" = 200 ] || exit 1; '
+            f'{assert_header_user_role_cmd(email, "admin")}')
+
+
 def _get_controller_pod_name(controller_name: str) -> str:
     return (
         'kubectl get pods -l app -o custom-columns=NAME:.metadata.name,'
@@ -1606,9 +1714,11 @@ def server_side_is_consolidation_mode() -> bool:
             text=True,
             check=False,
         )
-        # If we see a jobs controller cluster, consolidation is off.
+        # If we see a jobs controller cluster, consolidation is off. Match the
+        # table row: with SKYPILOT_DEBUG=1, the config dump can print
+        # 'sky-jobs-controller-' on stdout before the table.
         for line in result.stdout.splitlines():
-            if 'sky-jobs-controller-' in line:
+            if line.startswith('sky-jobs-controller-'):
                 return False
         # No controller cluster found. Check if managed jobs work (i.e.
         # consolidation mode is active) by checking if jobs queue succeeds.
@@ -1637,24 +1747,51 @@ def is_in_buildkite_env() -> bool:
 def get_available_gpus(default_gpu: str = 'T4',
                        infra: str = 'kubernetes',
                        count: int = 1) -> str:
-    """Get the available GPUs for K8s or Slurm."""
+    """Get the available GPUs for K8s or Slurm.
+
+    Returns the GPU on the last table row of `sky gpus list` that offers
+    `count`, or '' when no row does.
+
+    Raises:
+        RuntimeError: if `sky gpus list` exits non-zero, or prints that the
+            infra is not enabled (which it does with exit 0). An infra with
+            no GPUs exits 0 without that message, so neither case is an
+            empty inventory.
+    """
     try:
         prefix = ''
         env_file = pytest_config_file_override()
         if env_file is not None:
             prefix = f'{skypilot_config.ENV_VAR_GLOBAL_CONFIG}={env_file}'
-        command = f'{prefix} sky gpus list --infra {infra} | grep -A1 "^GPU" | grep " {count}" | tail -1 | awk "{{print \$1}}"'
+        command = f'{prefix} sky gpus list --infra {infra}'
         Test.echo_without_prefix(command)
         result = subprocess_utils.run(command,
                                       shell=True,
-                                      check=True,
+                                      check=False,
                                       capture_output=True,
                                       text=True)
-        gpu_name = result.stdout.strip()
-        return gpu_name
     except Exception as e:
         Test.echo_without_prefix(f'Error getting available GPUs: {e}')
         return default_gpu
+    if result.returncode != 0:
+        raise RuntimeError(f'`sky gpus list --infra {infra}` failed with exit '
+                           f'code {result.returncode}:\n'
+                           f'{result.stdout}{result.stderr}')
+    if 'is not enabled. To fix, run: sky check' in result.stdout:
+        raise RuntimeError(f'`sky gpus list --infra {infra}` reports the infra '
+                           f'as not enabled, so its GPUs cannot be listed:\n'
+                           f'{result.stdout}')
+    lines = result.stdout.splitlines()
+    rows = [
+        row for header, row in zip(lines, lines[1:])
+        if header.startswith('GPU') and f' {count}' in row
+    ]
+    if not rows:
+        Test.echo_without_prefix(
+            f'No GPU offering {count} in `sky gpus list --infra {infra}`:\n'
+            f'{result.stdout}{result.stderr}')
+        return ''
+    return rows[-1].split()[0]
 
 
 def get_enabled_cloud_storages() -> List[clouds.Cloud]:
@@ -1748,7 +1885,8 @@ def wait_for_managed_job_status_sdk(job_name: Optional[str] = None,
             sky.jobs.queue_v2(refresh=False,
                               all_users=all_users,
                               job_ids=None if job_id is None else [job_id],
-                              fields=['job_id', 'job_name', 'status']))[0]
+                              fields=['job_id', 'job_name', 'status'],
+                              include_counts=False))[0]
         if job_id is None:
             matches = [j for j in jobs_list if j['job_name'] == job_name]
         else:

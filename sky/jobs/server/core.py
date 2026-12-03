@@ -1,5 +1,6 @@
 """SDK functions for managed jobs."""
 import contextlib
+import copy
 import datetime
 import inspect
 import ipaddress
@@ -10,7 +11,7 @@ import sys
 import tempfile
 import time
 import typing
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, NoReturn, Optional, Set, Tuple, Union
 from urllib import parse as urlparse
 import uuid
 
@@ -45,12 +46,16 @@ from sky.schemas.api import responses
 from sky.serve import serve_state
 from sky.serve import serve_utils
 from sky.serve.server import impl
+from sky.server import common as server_common
+from sky.server import plugin_hooks
 from sky.server.requests import request_names
 from sky.skylet import constants as skylet_constants
 from sky.usage import usage_lib
 from sky.utils import admin_policy_utils
 from sky.utils import common
 from sky.utils import common_utils
+from sky.utils import config_utils
+from sky.utils import context as context_lib
 from sky.utils import controller_utils
 from sky.utils import dag_utils
 from sky.utils import infra_utils
@@ -266,6 +271,8 @@ class _DefaultManagedJobRunner:
         infra_match: Optional[str],
         page: Optional[int],
         limit: Optional[int],
+        # Default so a caller on the previous protocol still works.
+        after_job_id: Optional[int] = None,
         user_hashes: Optional[List[Optional[str]]],
         statuses: Optional[List[str]],
         fields: Optional[List[str]],
@@ -273,9 +280,11 @@ class _DefaultManagedJobRunner:
         sort_order: Optional[str],
         submitted_after: Optional[float],
         submitted_before: Optional[float],
-    ) -> Tuple[List[Dict[str, Any]], int,
-               'managed_job_utils.ManagedJobQueueResultType', int, Dict[
-                   str, int], List[str]]:
+        # Default so a caller on the previous protocol still works.
+        include_counts: bool = True,
+    ) -> Tuple[List[Dict[str, Any]], Optional[int],
+               'managed_job_utils.ManagedJobQueueResultType', Optional[int],
+               Optional[Dict[str, int]], Optional[List[str]]]:
         """Fetch the managed jobs table from the jobs controller.
 
         Returns:
@@ -291,6 +300,8 @@ class _DefaultManagedJobRunner:
               infra_options: The distinct `--infra` specs the filters select,
                   for the dashboard's Infra filter to offer. Empty from a
                   controller that predates the field.
+            Without include_counts, total, total_no_filter, status_counts
+            and infra_options may be None.
         """
         with metrics_lib.time_it('jobs.queue.generate_code', group='jobs'):
             # By name: the parameter list is long enough that inserting one
@@ -306,13 +317,15 @@ class _DefaultManagedJobRunner:
                 infra_match=infra_match,
                 page=page,
                 limit=limit,
+                after_job_id=after_job_id,
                 user_hashes=user_hashes,
                 statuses=statuses,
                 fields=fields,
                 sort_by=sort_by,
                 sort_order=sort_order,
                 submitted_after=submitted_after,
-                submitted_before=submitted_before)
+                submitted_before=submitted_before,
+                include_counts=include_counts)
         with metrics_lib.time_it('jobs.queue.run_on_head', group='jobs'):
             returncode, job_table_payload, stderr = backend.run_on_head(
                 handle,
@@ -325,19 +338,24 @@ class _DefaultManagedJobRunner:
             output = job_table_payload + stderr
             refusals = (
                 (managed_job_utils.INFRA_FILTER_UNSUPPORTED_MARKER,
-                 managed_job_utils.INFRA_FILTER_UNSUPPORTED_MESSAGE),
+                 managed_job_utils.INFRA_FILTER_UNSUPPORTED_MESSAGE,
+                 exceptions.NotSupportedError),
                 (managed_job_utils.INCLUDE_TREE_UNSUPPORTED_MARKER,
-                 managed_job_utils.INCLUDE_TREE_UNSUPPORTED_MESSAGE),
+                 managed_job_utils.INCLUDE_TREE_UNSUPPORTED_MESSAGE,
+                 exceptions.NotSupportedError),
+                (managed_job_utils.QUEUE_CURSOR_UNSUPPORTED_MARKER,
+                 managed_job_utils.QUEUE_CURSOR_UNSUPPORTED_MESSAGE,
+                 exceptions.QueueCursorNotSupportedError),
             )
-            for marker, default_message in refusals:
+            for marker, default_message, error_class in refusals:
                 if marker not in output:
                     continue
-                # The controller refused the infra filter or the include_tree
-                # request because it predates it. Show the controller's own
-                # message instead of a traceback.
+                # The controller refused the infra filter, the include_tree
+                # request or the cursor because it predates it. Show the
+                # controller's own message instead of a traceback.
                 detail = output.partition(f'{marker}: ')[2].splitlines()
                 with ux_utils.print_exception_no_traceback():
-                    raise exceptions.NotSupportedError(
+                    raise error_class(
                         detail[0].strip() if detail else default_message)
             logger.error(output)
             raise RuntimeError('Failed to fetch managed jobs with returncode: '
@@ -453,14 +471,91 @@ def _consolidated_launch(
         os.path.join(skylet_constants.SKY_LOGS_DIRECTORY, 'managed_jobs'))
     os.makedirs(log_dir, exist_ok=True)
     job_ids_str = _job_ids_to_str(job_ids)
-    log_path = os.path.join(log_dir, f'submit-job-{job_ids_str}.log')
+    # Name the log by the id span, not the full list: concurrent batch
+    # launches interleave ids, and the list can pass the 255-byte limit.
+    # No two requests share an id, so the span's first id keeps it unique.
+    first_id, last_id = min(job_ids), max(job_ids)
+    log_name = (str(first_id)
+                if first_id == last_id else f'{first_id}-{last_id}')
+    log_path = os.path.join(log_dir, f'submit-job-{log_name}.log')
+    # The span may cover other requests' ids; record this request's own.
+    # The runner appends to the log.
+    with open(log_path, 'a', encoding='utf-8') as f:
+        f.write(f'Job IDs: {job_ids_str}\n')
     # LocalProcessCommandRunner (used for consolidation-mode spawns) sets
     # a clean server env on the subprocess by default to keep per-request
     # env pollution from leaking into the long-lived controller process
     # tree. See LocalProcessCommandRunner.run for details.
-    backend.run_on_head(local_handle, run_script, log_path=log_path)
+    #
+    # Surface the script's exit code so that a failure here marks the
+    # `jobs.launch` request as FAILED. Without this, a non-zero exit from the
+    # scheduler script (e.g. unreachable controller DB, interpreter mismatch,
+    # OOM mid-`scheduler_set_waiting`) is silently dropped — leaving a
+    # PENDING+INACTIVE job row while the user is told the launch succeeded.
+    returncode = backend.run_on_head(local_handle,
+                                     run_script,
+                                     log_path=log_path)
+    if returncode != 0:
+        _cancel_failed_submission(job_ids, returncode, log_path)
     ux_utils.starting_message(f'Job submitted, ID: {job_ids_str}')
     return job_ids, local_handle
+
+
+def _cancel_failed_submission(job_ids: List[int], returncode: int,
+                              log_path: str) -> None:
+    """Cancels the jobs whose submission script failed, then raises.
+
+    The request is about to fail, so none of its jobs may run. A job whose
+    script failed before scheduler_set_waiting committed stays
+    PENDING+INACTIVE, which nothing ever picks up; after the commit, a
+    controller may claim the job at any moment. Cancel them the way `sky jobs
+    cancel` does: an unclaimed job is cancelled in the database, and the
+    controller of a claimed one is signalled to cancel it and tear down
+    anything it launched.
+
+    Raises:
+        exceptions.CommandError: always.
+    """
+    job_ids_str = _job_ids_to_str(job_ids)
+    request_id = (common_utils.get_current_request_id()
+                  if common_utils.is_in_request_context() else None)
+    cancel_request_info = managed_job_utils.CancelRequestInfo(
+        request_id=request_id,
+        note=(f'because the job submission failed (exit code {returncode}). '
+              f'Submission log: {log_path}'))
+    try:
+        # cancel_jobs_by_id skips jobs outside the workspace it is given, and
+        # launch runs this under the default workspace, so pass each job's
+        # own.
+        job_ids_by_workspace: Dict[str, List[int]] = {}
+        for job_id in job_ids:
+            workspace = managed_job_state.get_workspace(job_id)
+            job_ids_by_workspace.setdefault(workspace, []).append(job_id)
+        for workspace, workspace_job_ids in job_ids_by_workspace.items():
+            result = managed_job_utils.cancel_jobs_by_id(
+                workspace_job_ids,
+                current_workspace=workspace,
+                cancel_request_info=cancel_request_info)
+            logger.debug(
+                f'Cancelling the jobs of a failed submission: {result}')
+        error_msg = (f'Managed job submission failed; cancelled job(s) '
+                     f'{job_ids_str}, so it is safe to retry.')
+    except Exception as e:  # pylint: disable=broad-except
+        # The DB may be the reason the script failed in the first place.
+        logger.warning(f'Failed to cancel job(s) {job_ids_str} after their '
+                       f'submission failed: '
+                       f'{common_utils.format_exception(e)}')
+        cancel_ids = ' '.join(str(job_id) for job_id in job_ids)
+        error_msg = (f'Managed job submission failed, and cancelling job(s) '
+                     f'{job_ids_str} failed too, so they may still run. Check '
+                     '`sky jobs queue` before retrying, and cancel them with '
+                     f'`sky jobs cancel {cancel_ids}` if needed.')
+    error_msg += f' Submission log: {log_path}'
+    raise exceptions.CommandError(
+        returncode=returncode,
+        command=f'sky.jobs.scheduler[job_ids={job_ids_str}]',
+        error_msg=error_msg,
+        detailed_reason='')
 
 
 def _maybe_submit_job_locally(
@@ -490,8 +585,10 @@ def _maybe_submit_job_locally(
     pool_hash = None
     if pool is not None:
         pool_hash = serve_state.get_service_hash(pool)
-        # Already checked in the sdk.
-        assert pool_hash is not None, f'Pool {pool} not found'
+        if pool_hash is None:  # Taken down since _launch checked it.
+            _raise_pool_refused(pool, False, None)
+    submission_request_id = (common_utils.get_current_request_id()
+                             if common_utils.is_in_request_context() else None)
     for _ in range(num_jobs):
         # TODO(tian): We should have a separate name for each job when
         # submitting multiple jobs. Current blocker is that we are sharing
@@ -530,7 +627,8 @@ def _maybe_submit_job_locally(
                 parent_job_id=parent_job_id,
                 parent_task_id=parent_task_id,
                 root_job_id=root_job_id,
-                dynamic_task_index=dynamic_task_index))
+                dynamic_task_index=dynamic_task_index,
+                submission_request_id=submission_request_id))
         if depends_on:
             managed_job_state.set_job_dependencies(consolidation_mode_job_id,
                                                    depends_on)
@@ -690,23 +788,59 @@ def _submit_remotely(controller: controller_utils.Controllers,
     # Detect batch coordinator jobs (ds.map()) via task metadata.
     is_batch = any(
         t.metadata.get('batch_coordinator', False) for t in dag.tasks)
-    job_ids = backend.set_job_info_without_job_id(
-        handle=local_handle,
-        name=dag.name,
-        workspace=workspace,
-        entrypoint=entrypoint,
-        pool=pool,
-        pool_hash=pool_hash,
-        user_hash=user_hash,
-        task_ids=task_ids,
-        task_names=task_names,
-        resources_str=resources_str,
-        metadata_jsons=metadata_jsons,
-        num_jobs=num_jobs,
-        execution=execution_mode,
-        is_primary_in_job_groups=(is_primary_in_job_groups),
-        is_batch=is_batch)
+    try:
+        job_ids = backend.set_job_info_without_job_id(
+            handle=local_handle,
+            name=dag.name,
+            workspace=workspace,
+            entrypoint=entrypoint,
+            pool=pool,
+            pool_hash=pool_hash,
+            user_hash=user_hash,
+            task_ids=task_ids,
+            task_names=task_names,
+            resources_str=resources_str,
+            metadata_jsons=metadata_jsons,
+            num_jobs=num_jobs,
+            execution=execution_mode,
+            is_primary_in_job_groups=(is_primary_in_job_groups),
+            is_batch=is_batch)
+    except exceptions.PoolRefusedError as e:
+        _raise_pool_refused(pool or '', e.exists, e.workspace)
     return job_ids
+
+
+def _raise_pool_refused(pool: str, exists: bool,
+                        pool_workspace: Optional[str]) -> NoReturn:
+    """Words a pool refusal. A pool in a workspace the caller cannot read is
+    reported as not found, as listings leave it out."""
+    not_found = ValueError(f'Pool {pool!r} not found.')
+    try:
+        pool_workspace = (skypilot_config.resolve_workspace_ref(pool_workspace)
+                          if exists and pool_workspace else None)
+    except ValueError:  # Two workspaces share this name.
+        pool_workspace = None
+    readable, writable = workspaces_core.get_workspace_access_sets()
+    active_workspace = skypilot_config.get_active_workspace()
+    # The request's stacktrace goes to the client, so each raise drops the
+    # chained refusal, which names the workspace.
+    with ux_utils.print_exception_no_traceback():
+        if pool_workspace is None or pool_workspace not in readable:
+            raise not_found from None
+        pool_name = skypilot_config.get_workspace_name(pool_workspace)
+        if pool_workspace == active_workspace:
+            # Only a hand-edited controller config gets here.
+            raise ValueError(
+                f'Pool {pool!r} records workspace {pool_name!r} in a form the '
+                'jobs controller does not match. Re-create the pool.') from None
+        active_name = skypilot_config.get_workspace_name(active_workspace)
+        if pool_workspace in writable:
+            raise ValueError(
+                f'Pool {pool!r} is in workspace {pool_name!r}, not the active '
+                f'workspace {active_name!r}. Switch to workspace '
+                f'{pool_name!r} to use it.') from None
+        raise ValueError(f'Pool {pool!r} is in workspace {pool_name!r}, which '
+                         'is read-only for you.') from None
 
 
 def _client_set_workspace() -> bool:
@@ -801,11 +935,14 @@ def _check_job_group_attachment(
     active_workspace = skypilot_config.get_active_workspace()
     if parent.workspace != active_workspace:
         if _client_set_workspace():
+            parent_label = workspaces_core.workspace_label_for_caller(
+                parent.workspace)
+            active_name = skypilot_config.get_workspace_name(active_workspace)
             with ux_utils.print_exception_no_traceback():
                 raise ValueError(
                     f'Cannot attach to job {parent_job_id}: it is in '
-                    f'workspace {parent.workspace!r}, not the requested '
-                    f'workspace {active_workspace!r}.')
+                    f'workspace {parent_label!r}, not the requested '
+                    f'workspace {active_name!r}.')
         # The executor authorized the caller for the workspace the request
         # resolved to, not for this one. Switching workspaces is a launch
         # there, so it needs the same write access a `--workspace` launch
@@ -845,10 +982,13 @@ def _check_job_dependencies(depends_on: Optional[List[int]]) -> List[int]:
                 raise ValueError(f'Cannot depend on job {dependency}: no such '
                                  'managed job.')
         if row.workspace != active_workspace:
+            row_label = workspaces_core.workspace_label_for_caller(
+                row.workspace)
+            active_name = skypilot_config.get_workspace_name(active_workspace)
             with ux_utils.print_exception_no_traceback():
                 raise ValueError(
                     f'Cannot depend on job {dependency}: it is in workspace '
-                    f'{row.workspace!r}, not {active_workspace!r}.')
+                    f'{row_label!r}, not {active_name!r}.')
         if status.is_terminal():
             succeeded, outcome = managed_job_state.get_job_outcome(dependency)
             if not succeeded:
@@ -952,21 +1092,44 @@ def launch(
     workspace_ctx = (skypilot_config.local_active_workspace_ctx(workspace)
                      if workspace is not None else contextlib.nullcontext())
     with workspace_ctx:
-        dependencies = _check_job_dependencies(depends_on)
-        return _launch(task,
-                       name=name,
-                       pool=pool,
-                       num_jobs=num_jobs,
-                       stream_logs=stream_logs,
-                       file_mounts_blob_id=file_mounts_blob_id,
-                       parent_job_id=parent_job_id,
-                       parent_task_id=parent_task_id,
-                       root_job_id=root_job_id,
-                       depends_on=dependencies)
+        # An attached job stays in its group's workspace, whatever the policy.
+        existing_resource = None
+        if parent_job_id is not None:
+            # _check_job_group_attachment above already rejected a missing one.
+            parent = managed_job_state.get_job_info_row(parent_job_id)
+            if parent is not None:
+                existing_resource = (f'parent job {parent_job_id}',
+                                     parent.workspace)
+        # Always apply the policy again here, even though it might have been
+        # applied in the CLI. This is to ensure that we apply the policy to the
+        # final DAG and get the mutated config.
+        dag, mutated_user_config = admin_policy_utils.apply(
+            dag_utils.convert_entrypoint_to_dag(task),
+            request_name=request_names.AdminPolicyRequestName.JOBS_LAUNCH,
+            existing_resource=existing_resource)
+        # The rest of the launch runs in the workspace the policy routed it
+        # to; only the controller snapshot gets the rest of the mutated config.
+        with admin_policy_utils.use_policy_workspace(
+                mutated_user_config['active_workspace']):
+            dependencies = _check_job_dependencies(depends_on)
+            return _launch(task,
+                           dag,
+                           mutated_user_config,
+                           name=name,
+                           pool=pool,
+                           num_jobs=num_jobs,
+                           stream_logs=stream_logs,
+                           file_mounts_blob_id=file_mounts_blob_id,
+                           parent_job_id=parent_job_id,
+                           parent_task_id=parent_task_id,
+                           root_job_id=root_job_id,
+                           depends_on=dependencies)
 
 
 def _launch(
     task: Union['sky.Task', 'sky.Dag'],
+    dag: 'sky.Dag',
+    mutated_user_config: config_utils.Config,
     name: Optional[str],
     pool: Optional[str],
     num_jobs: Optional[int],
@@ -977,9 +1140,9 @@ def _launch(
     root_job_id: Optional[int],
     depends_on: List[int],
 ) -> Tuple[Optional[Union[int, List[int]]], Optional[backends.ResourceHandle]]:
-    """``launch`` after the attachment and dependencies are resolved; ids are
+    """``launch`` after the attachment and dependencies are resolved and the
+    admin policy is applied (``dag``, ``mutated_user_config``); ids are
     recorded as-is."""
-    entrypoint = task
     # using hasattr instead of isinstance to avoid importing sky
     if hasattr(task, 'metadata'):
         metadata = task.metadata
@@ -993,13 +1156,7 @@ def _launch(
             metadata = {}
 
     dag_uuid = str(uuid.uuid4().hex[:4])
-    dag = dag_utils.convert_entrypoint_to_dag(entrypoint)
-
-    # Always apply the policy again here, even though it might have been applied
-    # in the CLI. This is to ensure that we apply the policy to the final DAG
-    # and get the mutated config.
-    dag, mutated_user_config = admin_policy_utils.apply(
-        dag, request_name=request_names.AdminPolicyRequestName.JOBS_LAUNCH)
+    managed_job_utils.check_event_callbacks_allowed(dag)
     dag.resolve_and_validate_volumes()
     if not dag.is_chain() and not dag.is_job_group():
         with ux_utils.print_exception_no_traceback():
@@ -1009,11 +1166,24 @@ def _launch(
         with ux_utils.print_exception_no_traceback():
             raise ValueError('Job Groups do not support pools. Please remove '
                              'the --pool argument when launching a job group.')
+    # A remote controller checks this when the job is submitted.
+    if pool is not None and managed_job_utils.is_consolidation_mode():
+        refusal = serve_utils.get_pool_refusal(
+            pool, skypilot_config.get_active_workspace())
+        if refusal is not None:
+            _raise_pool_refused(pool, *refusal)
     dag.validate()
+    # Every storage the tasks name is checked here, whichever branch of
+    # _upload_files_to_controller runs: without a jobs bucket the tasks go
+    # to the controller as they are, and the controller constructs their
+    # storage outside any request, where there is no caller to check.
+    for task_ in dag.tasks:
+        for storage in (task_.storage_mounts or {}).values():
+            storage.check_accessible()
     if pool is None:  # A pool job launches no cluster of its own.
-        clouds.Kubernetes.check_request_keeps_server_none()
+        clouds.Kubernetes.check_request_keeps_server_identity()
         for task_ in dag.tasks:
-            clouds.Kubernetes.check_task_keeps_server_none(task_)
+            clouds.Kubernetes.check_task_keeps_server_identity(task_)
     # TODO(aylei): use consolidated job controller instead of performing
     # pre-mount operations when submitting jobs.
     dag.pre_mount_volumes()
@@ -1181,7 +1351,19 @@ def _launch(
     # Warn if file mounts may be lost during rolling update
     _warn_file_mounts_rolling_update(dag)
 
+    # Hooks receive the submitted paths before controller staging rewrites them.
+    submitted_dag = None
+    if plugin_hooks.has_managed_job_submitted_hooks():
+        submitted_dag = copy.deepcopy(dag)
+        submitted_dag.pool = pool
     local_to_controller_file_mounts = _upload_files_to_controller(dag)
+    # The job row's blob id keeps the blob from the API server's GC for the
+    # job's whole life. Once staging has rewritten every source to a cloud URL,
+    # recovery reads the bucket and never the blob, so do not record it.
+    recorded_file_mounts_blob_id = file_mounts_blob_id
+    if (file_mounts_blob_id is not None and
+            not server_common.dag_requires_local_file_mounts(dag)):
+        recorded_file_mounts_blob_id = None
     controller = controller_utils.Controllers.JOBS_CONTROLLER
     controller_name = controller.value.cluster_name
     prefix = managed_job_constants.JOBS_TASK_YAML_PREFIX
@@ -1194,18 +1376,23 @@ def _launch(
     # need to serialize the pool name in the dag. The dag object will be
     # preserved. See sky/admin_policy.py::MutatedUserRequest::decode.
     dag.pool = pool
-    job_ids = _maybe_submit_job_locally(prefix,
-                                        dag,
-                                        num_jobs,
-                                        file_mounts_blob_id=file_mounts_blob_id,
-                                        parent_job_id=parent_job_id,
-                                        parent_task_id=parent_task_id,
-                                        root_job_id=root_job_id,
-                                        depends_on=depends_on)
+    job_ids = _maybe_submit_job_locally(
+        prefix,
+        dag,
+        num_jobs,
+        file_mounts_blob_id=recorded_file_mounts_blob_id,
+        parent_job_id=parent_job_id,
+        parent_task_id=parent_task_id,
+        root_job_id=root_job_id,
+        depends_on=depends_on)
     is_consolidation_mode = job_ids is not None
     if not is_consolidation_mode:
         job_ids = _submit_remotely(controller, dag, pool, num_jobs)
     assert job_ids is not None, 'job_ids is not set'
+    if submitted_dag is not None:
+        plugin_hooks.fire_managed_job_submitted(job_ids, submitted_dag,
+                                                file_mounts_blob_id,
+                                                common_utils.get_user_hash())
 
     # This is only needed for non-consolidation mode. For consolidation
     # mode, the controller uses the same catalog as API server.
@@ -1501,8 +1688,12 @@ def _maybe_restart_controller(
             jobs_controller_type.value.cluster_name,
             status_lib.ClusterStatus.INIT, 'Jobs controller restarted.',
             global_user_state.ClusterEventType.STATUS_CHANGE)
-        handle = core.start(
-            cluster_name=jobs_controller_type.value.cluster_name)
+        # Job controller is not placed in kueue, as the controller pod is
+        # considered a "system" pod and is not subject to queue limits or
+        # preemption.
+        with skypilot_config.remove_queue_name_from_config():
+            handle = core.start(
+                cluster_name=jobs_controller_type.value.cluster_name)
 
     controller_status = status_lib.ClusterStatus.UP
     rich_utils.force_update_status(ux_utils.spinner_message(spinner_message))
@@ -1555,7 +1746,8 @@ def queue(refresh: bool,
         skip_finished,
         all_users,
         job_ids,
-        fields=list(managed_job_constants.DEFAULT_MANAGED_JOB_FIELDS))
+        fields=list(managed_job_constants.DEFAULT_MANAGED_JOB_FIELDS),
+        include_counts=False)
 
     return jobs
 
@@ -1580,8 +1772,10 @@ def queue_v2_api(
     submitted_after: Optional[float] = None,
     submitted_before: Optional[float] = None,
     include_tree: bool = False,
-) -> Tuple[List[responses.ManagedJobRecord], int, Dict[str, int], int,
-           List[str]]:
+    after_job_id: Optional[int] = None,
+    include_counts: bool = True,
+) -> Tuple[List[responses.ManagedJobRecord], Optional[int], Optional[Dict[
+        str, int]], Optional[int], Optional[List[str]]]:
     """Gets statuses of managed jobs and parse the
     jobs to responses.ManagedJobRecord."""
     jobs, total, status_counts, total_no_filter, infra_options = queue_v2(
@@ -1597,12 +1791,14 @@ def queue_v2_api(
         infra_match=infra_match,
         page=page,
         limit=limit,
+        after_job_id=after_job_id,
         statuses=statuses,
         fields=fields,
         sort_by=sort_by,
         sort_order=sort_order,
         submitted_after=submitted_after,
-        submitted_before=submitted_before)
+        submitted_before=submitted_before,
+        include_counts=include_counts)
     if fields:
         # The queue records carry every known column (None for the ones the
         # query didn't select). Callers that pass ``fields`` have declared
@@ -1615,6 +1811,11 @@ def queue_v2_api(
         # and clients key records on them.
         keep = set(fields) | {'job_id', 'task_id', 'status'}
         jobs = [{k: v for k, v in job.items() if k in keep} for job in jobs]
+    workspaces = skypilot_config.get_nested(('workspaces',), {})
+    for job in jobs:
+        if job.get('workspace') is not None:
+            job['workspace_name'] = skypilot_config.get_workspace_name(
+                job['workspace'], workspaces)
     return ([responses.ManagedJobRecord(**job) for job in jobs], total,
             status_counts, total_no_filter, infra_options)
 
@@ -1639,7 +1840,10 @@ def queue_v2(
     submitted_after: Optional[float] = None,
     submitted_before: Optional[float] = None,
     include_tree: bool = False,
-) -> Tuple[List[Dict[str, Any]], int, Dict[str, int], int, List[str]]:
+    after_job_id: Optional[int] = None,
+    include_counts: bool = True,
+) -> Tuple[List[Dict[str, Any]], Optional[int], Optional[Dict[str, int]],
+           Optional[int], Optional[List[str]]]:
     # NOTE(dev): Keep the docstring consistent between the Python API and CLI.
     """Gets statuses of managed jobs with filtering.
 
@@ -1672,6 +1876,8 @@ def queue_v2(
             filters select, for the dashboard's Infra filter to offer. Empty
             when the jobs controller predates the field, which is not an
             error: the caller falls back to the rows it has.
+        Without include_counts, total, status_counts, total_no_filter and
+        infra_options are not computed and may be None.
     Raises:
         sky.exceptions.ClusterNotUpError: the jobs controller is not up or
             does not exist.
@@ -1683,6 +1889,7 @@ def queue_v2(
         # remote traceback. The parsed value is discarded: the controller
         # filters on the spec itself.
         infra_utils.InfraInfo.from_str(infra_match)
+    managed_job_utils.check_queue_cursor(after_job_id, page, limit, sort_by)
     if limit is not None:
         if limit < 1:
             raise ValueError(f'Limit must be at least 1, got {limit}')
@@ -1727,6 +1934,11 @@ def queue_v2(
                                            'managed jobs')
     backend = backend_utils.get_backend_from_handle(handle)
     assert isinstance(backend, backends.CloudVmRayBackend)
+    no_jobs: Tuple[List[Dict[str, Any]], Optional[int],
+                   Optional[Dict[str, int]], Optional[int],
+                   Optional[List[str]]] = (([], 0, {}, 0,
+                                            []) if include_counts else
+                                           ([], None, None, None, None))
 
     user_hashes: Optional[List[Optional[str]]] = None
     show_jobs_without_user_hash = False
@@ -1739,7 +1951,7 @@ def queue_v2(
     elif user_match is not None:
         users = global_user_state.get_user_by_name_match(user_match)
         if not users:
-            return [], 0, {}, 0, []
+            return no_jobs
         user_hashes = [user.id for user in users]
 
     # Visibility, not usability: read-only workspaces' jobs must be listed. See
@@ -1747,6 +1959,16 @@ def queue_v2(
     accessible_workspaces = list(
         workspaces_core.get_accessible_workspace_names(
             action=workspace_constants.WORKSPACE_ACTION_READ))
+    if workspace_match is not None:
+        # The filter is typed against workspace names, while the controller
+        # stores ids.
+        accessible_workspaces = workspaces_core.filter_workspace_ids_by_name(
+            accessible_workspaces, workspace_match)
+        workspace_match = None
+        # Controllers older than MANAGED_JOBS_VERSION 12 read an empty list as
+        # no workspace filter at all.
+        if not accessible_workspaces:
+            return no_jobs
 
     if handle.is_grpc_enabled_with_flag:
         try:
@@ -1776,6 +1998,8 @@ def queue_v2(
                 infra_match=infra_match,
                 page=page,
                 limit=limit,
+                after_job_id=after_job_id,
+                include_counts=include_counts,
                 # Remove None from user_hashes, as the gRPC server uses the
                 # show_jobs_without_user_hash flag instead.
                 user_hashes=managed_jobsv1_pb2.UserHashes(hashes=[
@@ -1808,7 +2032,16 @@ def queue_v2(
                 with ux_utils.print_exception_no_traceback():
                     raise exceptions.NotSupportedError(
                         managed_job_utils.INCLUDE_TREE_UNSUPPORTED_MESSAGE)
+            if after_job_id is not None and not response.after_job_id_applied:
+                # Same for the cursor: an old controller returns the first
+                # page again.
+                with ux_utils.print_exception_no_traceback():
+                    raise exceptions.QueueCursorNotSupportedError(
+                        managed_job_utils.QUEUE_CURSOR_UNSUPPORTED_MESSAGE)
             jobs = managed_job_utils.decode_managed_job_protos(response.jobs)
+            if not include_counts:
+                # The response holds zeros for the counts it did not compute.
+                return jobs, None, None, None, None
             return (jobs, response.total, dict(response.status_counts),
                     response.total_no_filter, list(response.infra_options))
         except exceptions.SkyletMethodNotImplementedError:
@@ -1825,13 +2058,23 @@ def queue_v2(
     if (fields is not None and 'depends_on' in fields and
             not managed_job_utils.is_consolidation_mode()):
         fields = [field for field in fields if field != 'depends_on']
-    tree_kwargs: Dict[str, Any] = {}
+    protocol_kwargs: Dict[str, Any] = {}
     if _runner_accepts(runner.fetch_managed_job_table, 'include_tree'):
-        tree_kwargs['include_tree'] = include_tree
+        protocol_kwargs['include_tree'] = include_tree
     elif include_tree:
         with ux_utils.print_exception_no_traceback():
             raise exceptions.NotSupportedError(
                 managed_job_utils.INCLUDE_TREE_UNSUPPORTED_MESSAGE)
+    # Same for the cursor.
+    if _runner_accepts(runner.fetch_managed_job_table, 'after_job_id'):
+        protocol_kwargs['after_job_id'] = after_job_id
+    elif after_job_id is not None:
+        with ux_utils.print_exception_no_traceback():
+            raise exceptions.QueueCursorNotSupportedError(
+                managed_job_utils.QUEUE_CURSOR_UNSUPPORTED_MESSAGE)
+    # A runner that predates include_counts computes the counts anyway.
+    if _runner_accepts(runner.fetch_managed_job_table, 'include_counts'):
+        protocol_kwargs['include_counts'] = include_counts
     fetched = runner.fetch_managed_job_table(
         handle=handle,
         backend=backend,
@@ -1851,13 +2094,13 @@ def queue_v2(
         sort_order=sort_order,
         submitted_after=submitted_after,
         submitted_before=submitted_before,
-        **tree_kwargs,
+        **protocol_kwargs,
     )
     # A runner registered out of tree may still be on the five-value signature
     # that predates the infra options. That costs the dashboard its option list
     # -- it falls back to the rows it has -- and nothing else, so take it
     # rather than fail the whole queue.
-    infra_options: List[str] = []
+    infra_options: Optional[List[str]] = []
     if len(fetched) == 5:
         jobs, total, result_type, total_no_filter, status_counts = fetched
     else:
@@ -2027,6 +2270,11 @@ def cancel(name: Optional[str] = None,
                 graceful_timeout=graceful_timeout,
             )
 
+        # The controller has no workspace names; show the name here.
+        workspace = skypilot_config.get_active_workspace()
+        workspace_name = skypilot_config.get_workspace_name(workspace)
+        stdout = stdout.replace(f'active workspace {workspace!r}',
+                                f'active workspace {workspace_name!r}')
         logger.info(stdout)
         if 'Multiple jobs found with name' in stdout:
             with ux_utils.print_exception_no_traceback():
@@ -2070,6 +2318,7 @@ def tail_logs(name: Optional[str],
     if name is not None and job_id is not None:
         with ux_utils.print_exception_no_traceback():
             raise ValueError('Cannot specify both name and job_id.')
+    requested_job_id = job_id
     # `sky jobs logs 39 2`: task 2 may be a dynamic task (a job launched
     # from inside job 39, numbered on from its declared tasks); then it is that
     # job's log. Declared tasks resolve as before. Dynamic tasks exist in
@@ -2097,6 +2346,27 @@ def tail_logs(name: Optional[str],
     backend = backend_utils.get_backend_from_handle(handle)
     assert isinstance(backend, backends.CloudVmRayBackend), backend
 
+    # Dedicated controllers are not checked: their job state is on the
+    # controller, so a check would cost a queue round-trip per request.
+    readable = (workspaces_core.get_readable_workspace_names()
+                if managed_job_utils.is_consolidation_mode() else None)
+    if readable is not None:
+        if (requested_job_id is not None and requested_job_id != job_id and
+                managed_job_state.get_workspace(requested_job_id)
+                not in readable):
+            # A dynamic task shares its parent's workspace; answering about
+            # the parent id keeps the parent -> task job id mapping hidden.
+            job_id = requested_job_id
+        job_id, message, exit_code = _resolve_readable_tail_job_id(
+            readable, job_id, name, controller)
+        if job_id is None:
+            ctx = context_lib.get()
+            print(message,
+                  file=ctx.output_stream(sys.stdout) if ctx else sys.stdout,
+                  flush=True)
+            return exit_code
+        name = None
+
     return managed_job_runner.current().tail_managed_job_logs(
         handle=handle,
         backend=backend,
@@ -2108,6 +2378,79 @@ def tail_logs(name: Optional[str],
         tail_offset=tail_offset,
         task=task,
     )
+
+
+def _resolve_readable_tail_job_id(
+        readable: Set[str], job_id: Optional[int], name: Optional[str],
+        controller: bool) -> Tuple[Optional[int], str, int]:
+    """The job `stream_logs` would pick, among jobs in `readable` workspaces.
+
+    Returns (job_id, '', 0), or (None, message, exit code) for the answer
+    `stream_logs` gives when nothing (or more than one job) matches. Reads
+    the local jobs DB only: a queue call here is a subprocess per log request
+    under consolidation.
+    """
+    not_found = exceptions.JobExitCode.NOT_FOUND
+    if job_id is not None:
+        if managed_job_state.get_workspace(job_id) in readable:
+            return job_id, '', 0
+        return None, f'Job {job_id} not found.', not_found
+    if name is None:
+        job_id = managed_job_state.get_latest_job_id(workspaces=readable)
+        if job_id is None:
+            return None, 'No managed job found.', not_found
+        return job_id, '', 0
+    # An ambiguous name raises inside `stream_logs`, which the default runner
+    # runs as `python -c`: the message lands in the stream and the code is 1.
+    if controller:
+        job_ids = managed_job_state.get_all_job_ids_by_name(name,
+                                                            workspaces=readable)
+        if not job_ids:
+            return None, f'No managed job found with name {name!r}.', not_found
+        if len(job_ids) > 1:
+            job_ids_str = ', '.join(str(i) for i in job_ids)
+            return None, (f'Multiple managed jobs found with name {name!r} '
+                          f'(Job IDs: {job_ids_str}). Please specify the '
+                          'job_id instead.'), 1
+    else:
+        job_ids = managed_job_state.get_nonterminal_job_ids_by_name(
+            name, workspaces=readable)
+        if not job_ids:
+            return None, (f'No running managed job found with name '
+                          f'{name!r}.'), not_found
+        if len(job_ids) > 1:
+            return None, f'Multiple running jobs found with name {name!r}.', 1
+    return job_ids[0], '', 0
+
+
+def _resolve_readable_sync_down_job_id(readable: Set[str],
+                                       job_id: Optional[int],
+                                       name: Optional[str],
+                                       controller: bool) -> Optional[int]:
+    """The job `sync_down_managed_job_logs` would pick, among `readable`.
+
+    None when nothing matches, after logging what that function logs then.
+    """
+    if job_id is not None:
+        if managed_job_state.get_workspace(job_id) in readable:
+            return job_id
+        job_ids = []
+    else:
+        job_ids = managed_job_state.get_all_job_ids_by_name(name,
+                                                            workspaces=readable)
+    if not job_ids:
+        logger.info(f'{colorama.Fore.YELLOW}No matching job found'
+                    f'{colorama.Style.RESET_ALL}')
+        return None
+    if len(job_ids) > 1:
+        name_str = ''
+        if name is not None:
+            name_str = f'Multiple jobs IDs found under the name {name}. '
+        controller_str = ' (controller)' if controller else ''
+        logger.info(f'{colorama.Fore.YELLOW}{name_str}'
+                    f'Downloading the latest job logs{controller_str}.'
+                    f'{colorama.Style.RESET_ALL}')
+    return job_ids[0]
 
 
 def wait(name: Optional[str],
@@ -2259,6 +2602,15 @@ def download_logs(
     backend = backend_utils.get_backend_from_handle(handle)
     assert isinstance(backend, backends.CloudVmRayBackend), backend
 
+    readable = (workspaces_core.get_readable_workspace_names()
+                if managed_job_utils.is_consolidation_mode() else None)
+    if readable is not None:
+        job_id = _resolve_readable_sync_down_job_id(readable, job_id, name,
+                                                    controller)
+        if job_id is None:
+            return {}
+        name = None
+
     return backend.sync_down_managed_job_logs(handle,
                                               job_id=job_id,
                                               job_name=name,
@@ -2272,9 +2624,15 @@ def pool_apply(
     pool_name: str,
     mode: serve_utils.UpdateMode = serve_utils.DEFAULT_UPDATE_MODE,
     workers: Optional[int] = None,
+    file_mounts_blob_id: Optional[str] = None,
 ) -> None:
     """Apply a config to a pool."""
-    return impl.apply(task, workers, pool_name, mode, pool=True)
+    return impl.apply(task,
+                      workers,
+                      pool_name,
+                      mode,
+                      pool=True,
+                      file_mounts_blob_id=file_mounts_blob_id)
 
 
 @usage_lib.entrypoint
@@ -2476,6 +2834,13 @@ def get_job_events(
     implementation answers from the jobs database and the cluster's own
     events; see ``_job_events`` for the arguments and the row shape.
     """
+    readable = workspaces_core.get_readable_workspace_names()
+    if (readable is not None and
+            managed_job_state.get_workspace(job_id) not in readable):
+        # Answer as for a job that does not exist.
+        if task is not None:
+            raise ValueError(f'Managed job {job_id} not found.')
+        return []
     runner = managed_job_runner.current()
     # A runner that predates this method: the plugins that register one are
     # distributed separately from the server, so an older one can be

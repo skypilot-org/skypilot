@@ -133,6 +133,8 @@ REJECT_REASON_AUTH_PROXY_UNAVAILABLE = 'auth_proxy_unavailable'
 # code (bounded by the HTTP status set).
 REJECT_REASON_AUTH_PROXY_BAD_RESPONSE = 'auth_proxy_bad_response'
 REJECT_REASON_REQUEST_WORKER_EXHAUSTED = 'request_worker_exhausted'
+# The authenticated name hashes to a user id held by another user.
+REJECT_REASON_USER_ID_CONFLICT = 'user_id_conflict'
 # Stamped by `websocket_aware` when a middleware raises while judging a
 # WebSocket handshake, so the crash is attributed in the rejection counter
 # instead of showing up as an unexplained `error` outcome.
@@ -210,6 +212,24 @@ def mark_auth_rejection(request: fastapi.Request,
     setattr(request.state, AUTH_REJECT_DETAIL_STATE_KEY, detail)
     if subject is not None:
         setattr(request.state, AUTH_REJECT_SUBJECT_STATE_KEY, subject)
+
+
+# Key in `scope['state']` holding the (user id, path, method) an RBAC layer
+# allowed, so a later RBAC layer can skip re-evaluating the same check.
+_RBAC_ALLOWED_STATE_KEY = 'rbac_allowed'
+
+
+def mark_rbac_allowed(request: fastapi.Request, user_id: str) -> None:
+    """Record that `user_id` passed the RBAC check for this path and method."""
+    setattr(request.state, _RBAC_ALLOWED_STATE_KEY,
+            (user_id, request.url.path, request.method))
+
+
+def rbac_allowed(request: fastapi.Request, user_id: str) -> bool:
+    """Whether an earlier layer recorded an RBAC allow for exactly `user_id`
+    and this request's current path and method."""
+    return getattr(request.state, _RBAC_ALLOWED_STATE_KEY,
+                   None) == (user_id, request.url.path, request.method)
 
 
 def get_rejection_reason(scope: starlette.types.Scope) -> Optional[str]:
