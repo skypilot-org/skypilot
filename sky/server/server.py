@@ -1937,27 +1937,39 @@ def _kubernetes_scope(
     return scope, current
 
 
-def _resolve_context_display_name(visible_contexts: Optional[AbstractSet[str]],
-                                  name: str) -> str:
+async def _resolve_context_display_name(
+        visible_contexts: Optional[AbstractSet[str]], name: str) -> str:
     """Resolves a context display name among the contexts the caller reads.
 
     Only the caller's own contexts are considered and named, so a display
     name neither reaches nor reveals a context the caller cannot see. A name
     that is not the display name of exactly one of them is returned as is,
     for the visibility check to judge.
+
+    A context name takes precedence over a display name, as it does when
+    resources are validated: the name of a context the caller cannot read is
+    returned as is (and so not found), rather than resolved to a readable
+    context that has it as its display name.
     """
     if visible_contexts is None or name in visible_contexts:
         return name
     display_names = kubernetes_utils.get_context_display_names()
     matches = sorted(context for context in visible_contexts
                      if display_names.get(context) == name)
+    if not matches:
+        return name
+    # Parses the kubeconfig: keep it off the event loop.
+    kube_contexts = await asyncio.to_thread(
+        kubernetes_utils.get_all_kube_context_names)
+    if name in kube_contexts:
+        return name
     if len(matches) > 1:
         raise fastapi.HTTPException(
             status_code=400,
             detail=(f'Display name {name!r} is used by multiple contexts: '
                     f'{", ".join(matches)}. Specify the context name '
                     f'instead, e.g. --infra k8s/{matches[0]}'))
-    return matches[0] if matches else name
+    return matches[0]
 
 
 async def _require_visible_kubernetes_context(
@@ -1982,7 +1994,8 @@ async def _require_visible_kubernetes_context(
             raise visibility.not_found('Kubernetes context')
         k8s_context = current
     # The caller may name the context by its display name.
-    k8s_context = _resolve_context_display_name(scope.kubernetes, k8s_context)
+    k8s_context = await _resolve_context_display_name(scope.kubernetes,
+                                                      k8s_context)
     visibility.require_kubernetes_context(scope, k8s_context)
     return k8s_context
 
@@ -2025,7 +2038,7 @@ async def _scope_accelerator_listing(
     assert scope.kubernetes is not None and scope.slurm is not None
     if body.region_filter not in scope.slurm:
         # A Kubernetes context may be named by its display name.
-        body.region_filter = _resolve_context_display_name(
+        body.region_filter = await _resolve_context_display_name(
             scope.kubernetes, body.region_filter)
     visible = {
         'kubernetes': body.region_filter in scope.kubernetes,

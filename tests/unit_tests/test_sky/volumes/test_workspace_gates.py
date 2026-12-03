@@ -294,6 +294,33 @@ def test_cache_volume_is_checked_only_on_a_pinned_context(
         assert admin_policy_utils._user_set_cache_volumes(task) == expected
 
 
+@pytest.mark.parametrize('context, expected', [('ctx1', {'theirs'}),
+                                               ('ctx2', set())])
+def test_cache_volume_is_checked_on_a_context_pinned_by_display_name(
+        server_docker_config, context, expected):
+    """The region is a display name until the resources are validated, so
+    the check covers the context it resolves to."""
+    task = sky.Task(run='echo hi')
+    task.set_resources(sky.Resources(infra='k8s/train'))
+    client = {
+        'kubernetes': {
+            'context_configs': {
+                'ctx1': {
+                    'display_name': 'train'
+                },
+                context: _docker('theirs'),
+            }
+        }
+    }
+    if context == 'ctx1':
+        client['kubernetes']['context_configs']['ctx1'] = {
+            'display_name': 'train',
+            **_docker('theirs')
+        }
+    with skypilot_config.override_skypilot_config(client, from_loopback=False):
+        assert admin_policy_utils._user_set_cache_volumes(task) == expected
+
+
 def test_cache_volume_is_not_checked_for_other_clouds(server_docker_config):
     task = sky.Task(run='echo hi')
     task.set_resources(sky.Resources(infra='aws'))

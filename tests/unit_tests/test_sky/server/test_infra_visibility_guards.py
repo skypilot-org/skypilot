@@ -316,6 +316,8 @@ def test_slurm_cluster_names_unauthenticated_is_unscoped(scheduled):
 def _display_names(monkeypatch, display_names):
     monkeypatch.setattr(server.kubernetes_utils, 'get_context_display_names',
                         lambda: display_names)
+    monkeypatch.setattr(server.kubernetes_utils, 'get_all_kube_context_names',
+                        lambda: ['ctx-a', 'ctx-b', 'gb300'])
 
 
 def test_display_name_resolves_within_the_callers_contexts(
@@ -354,3 +356,12 @@ def test_ambiguous_display_name_names_only_visible_contexts(
     assert _call(server.kubernetes_node_info, 'bob',
                  _node_info('shared')) == 200
     assert _scheduled_body(scheduled).context == 'ctx-b'
+
+
+def test_context_name_wins_over_a_display_name(scheduled, monkeypatch):
+    # ctx-b is a real context alice cannot read. That ctx-a carries "ctx-b"
+    # as its display name must not hand her ctx-a under that name.
+    _display_names(monkeypatch, {'ctx-a': 'ctx-b'})
+    assert _call(server.kubernetes_node_info, 'alice',
+                 _node_info('ctx-b')) == 404
+    scheduled.assert_not_awaited()
