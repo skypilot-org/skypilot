@@ -7,6 +7,7 @@ import unittest.mock as mock
 
 import fastapi
 import pytest
+import sqlalchemy.exc
 import starlette.datastructures
 
 from sky.server import middleware_utils
@@ -231,6 +232,35 @@ class TestBearerTokenMiddleware:
             assert response.status_code == 401
             assert ('Service account token revoked or rotated'
                     in response.body.decode())
+
+    @pytest.mark.asyncio
+    async def test_token_lookup_db_unreachable_is_503_not_401(
+            self, middleware, base_mock_request, mock_call_next):
+        """A lost DB connection during the token lookup is not a bad token:
+        the caller gets a retryable 503, as for a lookup that timed out."""
+        base_mock_request.headers = {'authorization': 'Bearer sky_valid_token'}
+
+        mock_payload = {
+            'sub': 'sa-123456',
+            'name': 'test-service-account',
+            'token_id': 'token_123'
+        }
+
+        with mock.patch.dict(
+                os.environ,
+            {constants.ENV_VAR_ENABLE_SERVICE_ACCOUNTS: 'true'}), \
+                mock.patch('sky.users.token_service.token_service') as mock_token_service, \
+                mock.patch('sky.global_user_state.get_service_account_token_by_hash') as mock_get_by_hash:
+
+            mock_token_service.verify_token.return_value = mock_payload
+            mock_get_by_hash.side_effect = sqlalchemy.exc.OperationalError(
+                'SELECT ...', {},
+                Exception('server closed the connection unexpectedly'))
+
+            response = await middleware.dispatch(base_mock_request,
+                                                 mock_call_next)
+
+            assert response.status_code == 503
 
     @pytest.mark.asyncio
     async def test_token_expired_per_db(self, middleware, base_mock_request,
