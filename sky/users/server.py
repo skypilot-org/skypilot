@@ -704,15 +704,55 @@ def _delete_user(user_id: str) -> None:
                                     detail=f'Cannot delete internal '
                                     f'API server user {user_info.name}')
 
-    # Check for active clusters and managed jobs owned by the user
+    # Tokens die with their creator: user ids are derived from names, so
+    # tokens left behind would come back with a new user of the same name.
+    token_rows = _service_account_tokens_below(user_id)
+    service_account_ids = {
+        row['service_account_user_id']
+        for row in token_rows
+        if models.User(id=row['service_account_user_id']).is_service_account()
+    }
+
+    # Check for active clusters and managed jobs owned by the user, or by a
+    # service account that goes with them.
     try:
-        resource_checker.check_no_active_resources_for_users([(user_id,
-                                                               'delete')])
+        resource_checker.check_no_active_resources_for_users([
+            (owner_id, 'delete')
+            for owner_id in [user_id, *sorted(service_account_ids)]
+        ])
     except ValueError as e:
         raise fastapi.HTTPException(status_code=400, detail=str(e))
 
+    # Token rows last but one: a retry after a partial failure finds the
+    # service accounts through them.
     with _user_lock(user_id):
+        for service_account_id in service_account_ids:
+            permission.permission_service.delete_user_and_record(
+                service_account_id)
+        for row in token_rows:
+            global_user_state.delete_service_account_token(row['token_id'])
         permission.permission_service.delete_user_and_record(user_id)
+
+
+def _service_account_tokens_below(user_id: str) -> List[Dict[str, Any]]:
+    """The token rows the user created, then, recursively, the ones each of
+    those service accounts created.
+
+    Never the user's own defining row (its creator is someone else), which
+    `/service-account-tokens/delete` deletes itself.
+    """
+    rows: List[Dict[str, Any]] = []
+    seen = {user_id}
+    pending = [user_id]
+    while pending:
+        for row in global_user_state.get_user_service_account_tokens(
+                pending.pop()):
+            rows.append(row)
+            service_account_id = row['service_account_user_id']
+            if service_account_id not in seen:
+                seen.add(service_account_id)
+                pending.append(service_account_id)
+    return rows
 
 
 @router.post('/delete')
@@ -1258,6 +1298,14 @@ def rotate_service_account_token(
             status_code=403,
             detail='You can only rotate your own tokens. Only admins can '
             'rotate tokens owned by other users.')
+    # Rotation resets the token's creation time, which would let a user
+    # recreated under a deleted creator's name revive the token.
+    if token_service.load_creator_chain(
+            token_info['service_account_user_id']) is None:
+        raise fastapi.HTTPException(
+            status_code=400,
+            detail='The creator of this token no longer exists. Delete it '
+            'and create a new one.')
 
     # Validate expiration if provided (allow 0 as special value for "never
     # expire")

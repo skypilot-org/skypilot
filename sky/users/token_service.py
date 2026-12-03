@@ -5,12 +5,17 @@ import hashlib
 import secrets
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import jwt
 
 from sky import global_user_state
+from sky import models
 from sky import sky_logging
+from sky.skylet import constants
+from sky.users import permission
+from sky.users import rbac
+from sky.utils import common
 from sky.utils.db import retries as db_retries
 
 logger = sky_logging.init_logger(__name__)
@@ -319,3 +324,82 @@ class TokenService:
 
 # Singleton instance
 token_service = TokenService()
+
+# Cycles cannot be built (a creator exists before what it creates); this only
+# bounds the walk over corrupt rows.
+_MAX_CHAIN_DEPTH = 8
+# Rows are stamped by whichever replica wrote them; tolerate clock skew.
+_CLOCK_SKEW_SECONDS = 60
+
+REVOKED_DETAIL = 'Service account token revoked: its creator no longer exists'
+
+
+def load_creator_chain(principal_id: str) -> Optional[List[str]]:
+    """The creators above a token's principal, nearest first. Sync: DB reads.
+
+    A person's own tokens (managed jobs) have no chain. Returns None when the
+    chain is broken: an ancestor service account's token was deleted, or a
+    creator was deleted, or deleted and recreated under the same id, after
+    it minted the token.
+    """
+    creators: List[str] = []
+    user_id = principal_id
+    while models.User(id=user_id).is_service_account():
+        if len(creators) >= _MAX_CHAIN_DEPTH:
+            logger.warning(f'Service account chain above {principal_id} is '
+                           f'deeper than {_MAX_CHAIN_DEPTH}')
+            return None
+        token_row = global_user_state.get_defining_service_account_token(
+            user_id)
+        if token_row is None:
+            return None
+        creator_id = token_row['creator_user_hash']
+        creators.append(creator_id)
+        # The server's own identities, which mint tokens for internal
+        # callers, root a chain. Read here: the server id is set at startup.
+        if creator_id in (common.SERVER_ID, constants.SKYPILOT_SYSTEM_USER_ID,
+                          constants.SKYPILOT_SYSTEM_VIEWER_USER_ID):
+            break
+        creator = global_user_state.get_user(creator_id)
+        if creator is None:
+            return None
+        # User ids are derived from names, so a deleted creator can come back.
+        # Rows from before `created_at` was recorded are not refused.
+        minted_at = token_row['created_at']
+        if (creator.created_at is not None and minted_at is not None and
+                creator.created_at > minted_at + _CLOCK_SKEW_SECONDS):
+            return None
+        user_id = creator_id
+    return creators
+
+
+def role_refusal(principal_id: str, creators: List[str]) -> Optional[str]:
+    """Why the principal's role exceeds a creator's current role, or None.
+
+    Reads this process's in-memory policy, so it can block on a concurrent
+    reload: call it off the event loop.
+    """
+    roles = permission.permission_service.roles_in_memory
+    role = rbac.least_privileged_role(roles(principal_id))
+    for creator_id in creators:
+        creator_role = rbac.least_privileged_role(roles(creator_id))
+        if rbac.outranks(role, creator_role):
+            return (f'Service account role {role!r} exceeds its creator\'s '
+                    f'current role {creator_role!r}. Lower the token\'s role, '
+                    'or ask an admin.')
+    return None
+
+
+def service_account_refusal(principal_id: str) -> Optional[Tuple[int, str]]:
+    """The HTTP status and detail to refuse a token's principal with, or None.
+
+    Sync: DB reads. A token is bound to the creators above it: it dies with
+    them, and is refused while it outranks any of them.
+    """
+    creators = load_creator_chain(principal_id)
+    if creators is None:
+        return 401, REVOKED_DETAIL
+    detail = role_refusal(principal_id, creators)
+    if detail is not None:
+        return 403, detail
+    return None

@@ -152,7 +152,7 @@ def test_header_next_to_a_bearer_identity_is_not_unusable(client):
     user_info = types.SimpleNamespace(name='sa')
     with mock.patch('sky.users.token_service.token_service') as tks, \
             mock.patch.object(server.sa_token_cache, 'get',
-                              return_value=(row, user_info)):
+                              return_value=(row, user_info, [])):
         tks.secret_loaded.return_value = True
         tks.verify_token.return_value = {
             'sub': 'sa-1',
@@ -177,7 +177,7 @@ def test_impersonated_request_keeps_the_callers_source(client):
     target = types.SimpleNamespace(id='u-2', name='bob')
     with mock.patch('sky.users.token_service.token_service') as tks, \
             mock.patch.object(server.sa_token_cache, 'get',
-                              return_value=(row, caller)), \
+                              return_value=(row, caller, [])), \
             mock.patch.object(server.impersonation, 'precheck'), \
             mock.patch.object(server.impersonation, 'check',
                               return_value=target) as check:
