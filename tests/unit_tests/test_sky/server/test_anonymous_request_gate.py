@@ -131,20 +131,18 @@ def test_authenticated_request_passes(client, monkeypatch, explicit_proxy):
     assert response.json()['id'] == 'sa-123'
 
 
-def test_health_hints_login(client, explicit_proxy):
-    # A probe (no client version) sees HEALTHY.
-    response = client.get('/api/health')
-    assert response.status_code == 200
-    assert response.json()['status'] == 'healthy'
-    # A client is told to log in.
-    response = client.get('/api/health',
-                          headers={
-                              server_constants.API_VERSION_HEADER: str(
-                                  server_constants.API_VERSION),
-                              server_constants.VERSION_HEADER: '1.0.0-dev0',
-                          })
-    assert response.status_code == 200
-    assert response.json()['status'] == 'needs_auth'
+def test_health_unchanged(client, explicit_proxy):
+    # Healthy for probes and clients alike, as before: not marked anonymous,
+    # so a client behind a proxy that exempts /api/health is not told to log
+    # in.
+    for headers in ({}, {
+            server_constants.API_VERSION_HEADER: str(
+                server_constants.API_VERSION),
+            server_constants.VERSION_HEADER: '1.0.0-dev0',
+    }):
+        response = client.get('/api/health', headers=headers)
+        assert response.status_code == 200
+        assert response.json()['status'] == 'healthy'
 
 
 def test_login_poll_reachable(client, monkeypatch, explicit_proxy):

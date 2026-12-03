@@ -914,8 +914,9 @@ class TrustedProxyAuthMiddleware(middleware_utils.ASGIMiddleware):
 
 
 # Reachable without an identity on a server that rejects anonymous requests:
-# probes and the login hint, and the CLI login poll (bound to its PKCE
-# verifier).
+# health checks, unchanged (a proxy may exempt them from auth, so marking them
+# anonymous would tell logged-in clients to log in), and the CLI login poll
+# (bound to its PKCE verifier).
 _ANONYMOUS_ALLOWED_PATHS = ('/api/health', '/api/v1/auth/token')
 
 
@@ -936,8 +937,6 @@ class AnonymousRequestMiddleware(middleware_utils.ASGIMiddleware):
                 loopback.is_trusted_local_request(request)):
             return None
         if request.url.path in _ANONYMOUS_ALLOWED_PATHS:
-            # /api/health then tells a client to log in.
-            request.state.anonymous_user = True
             return None
         middleware_utils.mark_rejection(
             request, middleware_utils.REJECT_REASON_UNAUTHORIZED)
