@@ -99,7 +99,3 @@ def is_trusted_local_request(request: fastapi.Request) -> bool:
     """
     return is_internal_request(request) or (server_is_local_only() and
                                             _is_loopback_peer(request))
-
-
-# TODO(hailong): delete after the plugin call sites are renamed.
-is_loopback_request = is_trusted_local_request

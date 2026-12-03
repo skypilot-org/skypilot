@@ -40,6 +40,7 @@ from fastapi.middleware import cors
 import jwt as pyjwt
 import starlette.background
 import starlette.datastructures
+import starlette.middleware
 import starlette.requests
 import starlette.types
 import uvloop
@@ -912,6 +913,46 @@ class TrustedProxyAuthMiddleware(middleware_utils.ASGIMiddleware):
         return _trusted_proxy_401_response(request)
 
 
+# Reachable without an identity on a server that rejects anonymous requests:
+# health checks, unchanged (a proxy may exempt them from auth, so marking them
+# anonymous would tell logged-in clients to log in), and the CLI login poll
+# (bound to its PKCE verifier).
+_ANONYMOUS_ALLOWED_PATHS = ('/api/health', '/api/v1/auth/token')
+
+
+@middleware_utils.websocket_aware
+class AnonymousRequestMiddleware(middleware_utils.ASGIMiddleware):
+    """Reject requests without an identity on an external proxy server.
+
+    See `server_config.rejects_anonymous_requests`. Innermost, so every core
+    and plugin authentication middleware has had its chance to set auth_user.
+    Unaffected: the server's own internal requests, and paths an auth
+    middleware marked as allowed anonymously (`anonymous_user`).
+    """
+
+    async def on_request(self, request: fastapi.Request):
+        if (request.state.auth_user is not None or
+                getattr(request.state, 'anonymous_user', False) or
+                not server_config.rejects_anonymous_requests() or
+                loopback.is_trusted_local_request(request)):
+            return None
+        if request.url.path in _ANONYMOUS_ALLOWED_PATHS:
+            return None
+        middleware_utils.mark_rejection(
+            request, middleware_utils.REJECT_REASON_UNAUTHORIZED)
+        middleware_utils.mark_auth_rejection(
+            request, 'Request without an identity on an external proxy '
+            'server.')
+        return fastapi.responses.JSONResponse(
+            status_code=401,
+            headers={'Cache-Control': 'no-store'},
+            content={
+                'detail': ('Authentication required: log in through the '
+                           'authenticating proxy, or use a service account '
+                           'token.')
+            })
+
+
 @middleware_utils.websocket_aware
 class AuthProxyMiddleware(middleware_utils.ASGIMiddleware):
     """Middleware to handle external auth proxy.
@@ -1615,6 +1656,11 @@ if __name__ == 'sky.server.server':
     plugins.load_plugins(
         plugins.ExtensionContext(context=plugins.PluginContext.UVICORN,
                                  app=app))
+
+# Appended, not added: innermost, inside every plugin middleware above, so it
+# sees the identity plugin authentication sets.
+app.user_middleware.append(
+    starlette.middleware.Middleware(AnonymousRequestMiddleware))
 
 # The metrics middleware must be the OUTERMOST middleware, so it is added
 # after every core and plugin middleware: it counts the response the client
