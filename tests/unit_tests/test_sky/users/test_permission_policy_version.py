@@ -443,6 +443,30 @@ def test_probe_cooldown_never_waits_on_a_running_rebuild(new_service, engine):
         assert not probe.is_alive()
 
 
+def test_probe_cooldown_never_waits_on_a_rebuild_that_starts_late(
+        new_service, engine, monkeypatch):
+    service = new_service()
+    service.get_user_roles('alice')
+    service._probe_cooldown_until = time.time() + 60
+    _grant(engine, 'sa', 'user')
+    state = service._policy_version
+    original = state.read
+
+    def read_as_a_rebuild_starts():
+        state.reload_lock.acquire(blocking=False)
+        return original()
+
+    monkeypatch.setattr(state, 'read', read_as_a_rebuild_starts)
+    probe = threading.Thread(target=service._probe_unknown_principal,
+                             args=('sa',))
+    probe.start()
+    probe.join(timeout=5)
+    waited = probe.is_alive()
+    state.reload_lock.release()
+    probe.join(timeout=5)
+    assert not waited
+
+
 def test_probe_cooldown_counts_a_rebuild_it_runs(new_service, engine,
                                                  monkeypatch):
     service = new_service()

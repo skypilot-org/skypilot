@@ -1148,7 +1148,10 @@ class PermissionService:
             return roles()
         started = time.time()
         try:
-            self._load_policy_no_lock()
+            if cooling:
+                self._load_policy_no_lock(blocking=False)
+            else:
+                self._load_policy_no_lock()
         except Exception as e:  # pylint: disable=broad-except
             self._probe_reload_failed = True
             logger.warning(f'Policy reload for unrecognized principal '
@@ -1531,11 +1534,14 @@ class PermissionService:
                 return True
         return False
 
-    def _load_policy_no_lock(self, known_version: Optional[int] = None):
+    def _load_policy_no_lock(self,
+                             known_version: Optional[int] = None,
+                             blocking: bool = True):
         """Load policy from storage, unless its stored version is unchanged.
 
         `known_version` is a version read before this call, used if this
         process cannot read one, so the load is still labelled and converges.
+        `blocking=False` skips the load instead of waiting for another one.
         """
         enforcer = self._ensure_enforcer()
         state = self._policy_version
@@ -1544,7 +1550,9 @@ class PermissionService:
             return
         if state.is_loaded(state.read()):
             return
-        with state.reload_lock:
+        if not state.reload_lock.acquire(blocking=blocking):
+            return
+        try:
             # Read before loading, so a write that lands during the load moves
             # the version past it and the next call loads again.
             version = state.read()
@@ -1557,6 +1565,8 @@ class PermissionService:
             _swap_enforcer(enforcer, casbin.Enforcer(_MODEL_PATH,
                                                      state.adapter), state,
                            version)
+        finally:
+            state.reload_lock.release()
 
     def _local_write(self) -> ContextManager:
         """Hold while changing the in-memory model through the enforcer API.
