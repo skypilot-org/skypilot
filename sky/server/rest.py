@@ -60,6 +60,10 @@ class RetryContext:
         # default --tail 1000) never reset the consecutive-failure counter
         # when the server replays content on each retry.
         self.progress_count = 0
+        # `furthest_line` is the most lines a stream that ended on its own
+        # has carried, so a later attempt that only replays them is not
+        # counted as progress.
+        self.furthest_line = 0
 
 
 _RETRY_CONTEXT: contextvars.ContextVar[Optional[RetryContext]] = (
