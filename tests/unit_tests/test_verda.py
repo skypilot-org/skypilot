@@ -1,5 +1,6 @@
 """Tests for Verda Cloud provider."""
 
+import csv
 from pathlib import Path
 import tempfile
 from unittest.mock import MagicMock
@@ -313,9 +314,24 @@ class TestVerdaClientInstanceCreation:
         assert "Can't connect to Verda Cloud" in str(exc_info.value)
 
 
-def test_fetch_verda_keeps_catalog_when_no_gpu_is_available(monkeypatch):
-    """When every GPU type is sold out, the fetcher keeps the existing
-    catalog instead of writing one without GPU rows."""
+def test_fetch_verda_instance_types_request(monkeypatch):
+    response = MagicMock()
+    response.json.return_value = [{'instance_type': 'CPU.4V.16G'}]
+    mock_get = MagicMock(return_value=response)
+    monkeypatch.setattr(fetch_verda.requests, 'get', mock_get)
+
+    result = fetch_verda._fetch_instance_types('https://api.example.com/v1')
+
+    assert result == [{'instance_type': 'CPU.4V.16G'}]
+    mock_get.assert_called_once_with(
+        'https://api.example.com/v1/instance-types',
+        params={'currency': 'usd'},
+        timeout=30)
+    response.raise_for_status.assert_called_once_with()
+
+
+def test_fetch_verda_uses_stable_location_offerings(monkeypatch, tmp_path):
+    """Catalog rows come from instance types, not transient availability."""
     cpu = {
         'instance_type': 'CPU.4V.16G',
         'cpu': {
@@ -324,7 +340,11 @@ def test_fetch_verda_keeps_catalog_when_no_gpu_is_available(monkeypatch):
         'memory': {
             'size_in_gigabytes': 16
         },
-        'price_per_hour': 0.048,
+        'location_prices': [{
+            'location_code': 'FIN-01',
+            'price_per_hour': '0.048',
+            'spot_price': '0.024',
+        }],
     }
     gpu = {
         'instance_type': '1H100.80S.30V',
@@ -341,35 +361,53 @@ def test_fetch_verda_keeps_catalog_when_no_gpu_is_available(monkeypatch):
             'size_in_gigabytes': 80
         },
         'model': 'H100',
-        'price_per_hour': 2.19,
+        'location_prices': [{
+            'location_code': 'FIN-02',
+            'price_per_hour': '2.19',
+            'spot_price': '1.095',
+        }, {
+            'location_code': 'FIN-03',
+            'price_per_hour': '2.29',
+            'spot_price': '1.145',
+        }],
     }
-    monkeypatch.setenv('VERDA_CLIENT_ID', 'id')
-    monkeypatch.setenv('VERDA_CLIENT_SECRET', 'secret')
-    monkeypatch.setattr(fetch_verda, '_get_oauth_token', lambda *_: 'token')
+    monkeypatch.delenv('VERDA_CLIENT_ID', raising=False)
+    monkeypatch.delenv('VERDA_CLIENT_SECRET', raising=False)
     monkeypatch.setattr(fetch_verda, '_fetch_instance_types',
                         lambda *_: [cpu, gpu])
 
-    def available(*instance_types):
-        return {t: {'FIN-03': (True, False)} for t in instance_types}
+    path = tmp_path / 'vms.csv'
+    fetch_verda.create_catalog(str(path))
 
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / 'vms.csv'
+    with path.open(encoding='utf-8') as f:
+        rows = list(csv.DictReader(f))
+    assert [(row['InstanceType'], row['Region'], row['Price'], row['SpotPrice'])
+            for row in rows] == [
+                ('CPU.4V.16G', 'FIN-01', '0.048', '0.024'),
+                ('1H100.80S.30V', 'FIN-02', '2.19', '1.095'),
+                ('1H100.80S.30V', 'FIN-03', '2.29', '1.145'),
+            ]
 
-        # No existing file: the CPU-only catalog is written.
-        monkeypatch.setattr(fetch_verda, '_build_availability_map',
-                            lambda *_: available('CPU.4V.16G'))
+
+@pytest.mark.parametrize(('instance_types', 'error'),
+                         [([{
+                             'instance_type': 'unavailable'
+                         }], 'no catalog offerings'),
+                          ([{
+                              'instance_type': 'CPU.4V.16G',
+                              'location_prices': [{
+                                  'location_code': 'FIN-01',
+                                  'price_per_hour': 'invalid',
+                                  'spot_price': '0.024',
+                              }],
+                          }], 'Failed to process')])
+def test_fetch_verda_keeps_existing_catalog_on_invalid_response(
+        monkeypatch, tmp_path, instance_types, error):
+    path = tmp_path / 'vms.csv'
+    path.write_text('existing catalog', encoding='utf-8')
+    monkeypatch.setattr(fetch_verda, '_fetch_instance_types',
+                        lambda *_: instance_types)
+
+    with pytest.raises(RuntimeError, match=error):
         fetch_verda.create_catalog(str(path))
-        assert '1H100.80S.30V' not in path.read_text()
-
-        # A GPU is available: the catalog is replaced.
-        monkeypatch.setattr(fetch_verda, '_build_availability_map',
-                            lambda *_: available('CPU.4V.16G', '1H100.80S.30V'))
-        fetch_verda.create_catalog(str(path))
-        with_gpu = path.read_text()
-        assert '1H100.80S.30V,1H100.80S.30V,30.0,120.0,H100,1.0' in with_gpu
-
-        # All GPUs sold out: the catalog with the GPU row is kept.
-        monkeypatch.setattr(fetch_verda, '_build_availability_map',
-                            lambda *_: available('CPU.4V.16G'))
-        fetch_verda.create_catalog(str(path))
-        assert path.read_text() == with_gpu
+    assert path.read_text(encoding='utf-8') == 'existing catalog'

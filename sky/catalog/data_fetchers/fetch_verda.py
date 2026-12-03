@@ -10,7 +10,7 @@ import logging
 import os
 import re
 import sys
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List
 
 import requests
 
@@ -19,118 +19,12 @@ from sky import sky_logging
 logger = sky_logging.init_logger('fetch_verda')
 
 
-def _get_oauth_token(base_url: str, client_id: str, client_secret: str) -> str:
-    """Get OAuth access token using client credentials.
-
-    Args:
-        base_url: Base URL for the API
-        client_id: Client ID for authentication
-        client_secret: Client secret for authentication
-
-    Returns:
-        str: Access token
-    """
-
-    token_url = f'{base_url}/oauth2/token'
-    payload = {
-        'grant_type': 'client_credentials',
-        'client_id': client_id,
-        'client_secret': client_secret,
-    }
-    headers = {'Content-type': 'application/json'}
-
-    response = requests.post(token_url,
-                             json=payload,
-                             headers=headers,
-                             timeout=30)
-    response.raise_for_status()
-
-    token_data = response.json()
-    return token_data['access_token']
-
-
-def _fetch_instance_types(base_url: str, token: str) -> List[Dict]:
-    """Fetch all instance types from the API.
-
-    Args:
-        base_url: Base URL for the API
-        token: OAuth access token
-
-    Returns:
-        List[Dict]: List of instance type dictionaries
-    """
+def _fetch_instance_types(base_url: str) -> List[Dict]:
+    """Fetch all instance types and their location-specific prices."""
     url = f'{base_url}/instance-types'
-    headers = {'Authorization': f'Bearer {token}'}
-
-    response = requests.get(url, headers=headers, timeout=30)
+    response = requests.get(url, params={'currency': 'usd'}, timeout=30)
     response.raise_for_status()
-
     return response.json()
-
-
-def _fetch_instance_availability(base_url: str,
-                                 token: str,
-                                 is_spot: bool = False) -> List[Dict]:
-    """Fetch instance availability for different regions.
-
-    Args:
-        base_url: Base URL for the API
-        token: OAuth access token
-        is_spot: Whether to fetch spot availability (True) or on-demand (False)
-
-    Returns:
-        List[Dict]: Availability with location_code and availabilities
-    """
-    url = f'{base_url}/instance-availability'
-    headers = {'Authorization': f'Bearer {token}'}
-    params = {'is_spot': 'true' if is_spot else 'false'}
-
-    response = requests.get(url, headers=headers, params=params, timeout=30)
-    response.raise_for_status()
-
-    return response.json()
-
-
-def _build_availability_map(
-        base_url: str, token: str) -> Dict[str, Dict[str, Tuple[bool, bool]]]:
-    """Build a map of instance types to regions and their availability."""
-    availability_map: Dict[str, Dict[str, Tuple[bool, bool]]] = {}
-
-    # Fetch on-demand availability
-    on_demand_availability = _fetch_instance_availability(base_url,
-                                                          token,
-                                                          is_spot=False)
-    for location_data in on_demand_availability:
-        location_code = location_data.get('location_code', '')
-        availabilities = location_data.get('availabilities', [])
-        for instance_type in availabilities:
-            if instance_type not in availability_map:
-                availability_map[instance_type] = {}
-            if location_code not in availability_map[instance_type]:
-                availability_map[instance_type][location_code] = (False, False)
-            availability_map[instance_type][location_code] = (
-                True,
-                availability_map[instance_type][location_code][1],
-            )
-
-    # Fetch spot availability
-    spot_availability = _fetch_instance_availability(base_url,
-                                                     token,
-                                                     is_spot=True)
-    for location_data in spot_availability:
-        location_code = location_data.get('location_code', '')
-        availabilities = location_data.get('availabilities', [])
-        for instance_type in availabilities:
-            if instance_type not in availability_map:
-                availability_map[instance_type] = {}
-            if location_code not in availability_map[instance_type]:
-                availability_map[instance_type][location_code] = (False, False)
-            availability_map[instance_type][location_code] = (
-                availability_map[instance_type][location_code][0],
-                True,
-            )
-
-    return availability_map
 
 
 def _extract_gpu_model(instance: Dict) -> str:
@@ -231,51 +125,25 @@ def create_catalog(output_path: str) -> None:
         output_path: Path to output CSV file
     """
 
-    # Get authentication credentials
-    client_id: Optional[str] = None
-    client_secret: Optional[str] = None
-    base_url: Optional[str] = None
-
+    base_url = 'https://api.verda.com/v1'
     config_file_path = os.path.expanduser('~/.verda/config.json')
     if os.path.exists(config_file_path):
         with open(config_file_path, 'r', encoding='utf-8') as f:
-            config = json.load(f)
-            client_id = config.get('client_id', client_id)
-            client_secret = config.get('client_secret', client_secret)
-            base_url = config.get('base_url', base_url)
+            base_url = json.load(f).get('base_url', base_url)
+    base_url = (os.environ.get('VERDA_BASE_URL', base_url) or
+                'https://api.verda.com/v1')
 
-    client_id = os.environ.get('VERDA_CLIENT_ID', client_id)
-    client_secret = os.environ.get('VERDA_CLIENT_SECRET', client_secret)
-    base_url = os.environ.get('VERDA_BASE_URL', base_url)
-
-    if not base_url:
-        base_url = 'https://api.verda.com/v1'
-
-    if not client_id or not client_secret:
-        raise Exception('Verda Cloud configuration not found. '
-                        'Please set VERDA_CLIENT_ID and VERDA_CLIENT_SECRET '
-                        'environment variables or create ~/.verda/config.json.')
-
-    # Get OAuth token
-    logger.info('Authenticating with Verda Cloud API...')
-    token = _get_oauth_token(base_url, client_id, client_secret)
-
-    # Fetch instance types
     logger.info('Fetching instance types...')
-    instance_types = _fetch_instance_types(base_url, token)
+    instance_types = _fetch_instance_types(base_url)
     logger.info(f'Fetched {len(instance_types)} instance types')
-
-    # Fetch availability information
-    logger.info('Fetching instance availability...')
-    availability_map = _build_availability_map(base_url, token)
-    logger.info(
-        f'Fetched availability for {len(availability_map)} instance types')
 
     # Create output directory if needed
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
-    # Build the CSV in memory, so the previous file can be kept (see below).
-    gpu_rows = 0
+    # Build the CSV in memory to avoid replacing the existing catalog with a
+    # partial file if generation fails.
+    catalog_rows = 0
+    processing_errors = 0
     with io.StringIO() as f:
         writer = csv.writer(f, quoting=csv.QUOTE_MINIMAL)
 
@@ -306,12 +174,6 @@ def create_catalog(output_path: str) -> None:
                          if cpu_data else 0)
                 memory_gib = (float(memory_data.get('size_in_gigabytes', 0))
                               if memory_data else 0)
-                price = float(instance.get('price_per_hour', 0))
-                # Get spot price if available, otherwise use regular price
-                spot_price_raw = instance.get('spot_price') or instance.get(
-                    'spot_price_per_hour')
-                spot_price = float(spot_price_raw) if spot_price_raw else price
-
                 # GPU information
                 num_gpus = gpu_data.get('number_of_gpus', 0) if gpu_data else 0
                 gpu_memory_gb = (gpu_memory_data.get('size_in_gigabytes', 0)
@@ -328,21 +190,17 @@ def create_catalog(output_path: str) -> None:
                     accelerator_name = ''
                     gpu_info = ''
 
-                # Get available regions for this instance type
-                available_regions = availability_map.get(instance_type_id, {})
-
-                # Only include regions reported by the availability API
-                if not available_regions:
+                # location_prices describes the stable type-region offerings
+                # and prices. Current free capacity is intentionally not used
+                # for catalog generation; Verda checks it when provisioning.
+                location_prices = instance.get('location_prices', [])
+                if not location_prices:
+                    logger.warning('No location prices found for instance type '
+                                   f'{instance_type_id}; skipping.')
                     continue
 
-                # Write row(s) for each available region
-                for region, availability_tuple in available_regions.items():
-                    on_demand_available, spot_available = availability_tuple
-
-                    effective_price = price if on_demand_available else ''
-                    effective_spot_price = (spot_price
-                                            if spot_available else '')
-
+                for location_price in location_prices:
+                    spot_price = location_price.get('spot_price')
                     writer.writerow([
                         instance_type_id,
                         instance_type_id,
@@ -351,26 +209,23 @@ def create_catalog(output_path: str) -> None:
                         accelerator_name,
                         float(num_gpus) if num_gpus > 0 else '',
                         gpu_info,
-                        region,
-                        effective_price,
-                        effective_spot_price,
+                        location_price['location_code'],
+                        float(location_price['price_per_hour']),
+                        float(spot_price) if spot_price is not None else '',
                     ])
-                    if accelerator_name:
-                        gpu_rows += 1
+                    catalog_rows += 1
             except Exception as e:  # pylint: disable=broad-except
                 instance_type_id = instance.get('instance_type', 'unknown')
                 logger.warning(
                     f'Error processing instance type {instance_type_id}: {e}')
-                continue
+                processing_errors += 1
 
-        # The availability API lists only instance types with free capacity,
-        # so when Verda's GPUs are sold out the new catalog has no GPU rows.
-        # SkyPilot releases before #11101 raise AttributeError when they
-        # filter such a catalog by accelerator name, so keep the previous one.
-        if gpu_rows == 0 and os.path.exists(output_path):
-            logger.warning('No GPU instance type is available. Keeping the '
-                           f'existing catalog at {output_path}.')
-            return
+        if processing_errors:
+            raise RuntimeError('Failed to process one or more Verda instance '
+                               'types; keeping the existing catalog.')
+        if catalog_rows == 0:
+            raise RuntimeError('Verda API returned no catalog offerings.')
+
         logger.info(f'Writing catalog to {output_path}')
         with open(output_path, 'w', encoding='utf-8') as out:
             out.write(f.getvalue())
@@ -382,10 +237,7 @@ def create_catalog(output_path: str) -> None:
 def main() -> None:
     """Write SkyPilot v8 catalog for Verda Cloud.
 
-    This is authenticated API request, so you need Verda Cloud API
-    credentials configured, in ~/.verda/config.json or in environment variables
-    VERDA_CLIENT_ID and VERDA_CLIENT_SECRET.
-
+    The Verda instance-types endpoint is public and requires no credentials.
     Will write to ~/.sky/catalogs/v8/verda/vms.csv if no file name is provided.
 
     > python sky/catalog/data_fetchers/fetch_verda.py [<file-name>]
