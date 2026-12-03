@@ -2080,19 +2080,6 @@
           "legendFormat": "{{node}} GPU {{gpu}} sync boost",
           "range": true,
           "refId": "E"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "editorMode": "code",
-          "expr": "((rate(DCGM_FI_DEV_GPU_LOW_UTIL_THROTTLE_SECONDS_TOTAL{node=~\"$node\", gpu=~\"$gpu\"}[5m]))\nor\n(rate(DCGM_FI_DEV_LOW_UTIL_VIOLATION{node=~\"$node\", gpu=~\"$gpu\"}[5m]) / 1e9)) * on(pod, namespace) group_left(label_skypilot_cluster_name) group by (pod, namespace, label_skypilot_cluster_name) (kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"})",
-          "hide": false,
-          "instant": false,
-          "legendFormat": "{{node}} GPU {{gpu}} low util",
-          "range": true,
-          "refId": "F"
         }
       ],
       "title": "GPU Throttling",

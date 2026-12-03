@@ -1506,19 +1506,6 @@
           "legendFormat": "{{node}} GPU {{gpu}} sync boost",
           "range": true,
           "refId": "E"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "editorMode": "code",
-          "expr": "((avg by (node, gpu, cluster) (rate(DCGM_FI_DEV_GPU_LOW_UTIL_THROTTLE_SECONDS_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[5m])))\nor\n(avg by (node, gpu, cluster) (rate(DCGM_FI_DEV_LOW_UTIL_VIOLATION{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[5m]) / 1e9)))",
-          "hide": false,
-          "instant": false,
-          "legendFormat": "{{node}} GPU {{gpu}} low util",
-          "range": true,
-          "refId": "F"
         }
       ],
       "title": "GPU Throttling",
