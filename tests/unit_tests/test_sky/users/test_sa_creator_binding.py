@@ -332,3 +332,77 @@ def test_rotation_does_not_revive_old_token(client):
                     headers=_basic(ALICE, ALICE_PW))
     assert r.status_code == 400, r.text
     assert _user_call(client, sa['token']) == 401
+
+
+@pytest.mark.parametrize('owner', ['person', 'service_account'])
+def test_deleting_a_job_token_row_keeps_its_user(client, owner):
+    _create_alice(client)
+    sa = _mint(client, _basic(ALICE, ALICE_PW), 'ci')
+    owner_id = (_alice_id()
+                if owner == 'person' else sa['service_account_user_id'])
+    _, job_token_id = jobs_core._create_job_api_token(owner_id, 'train',
+                                                      'dag-uuid-3')
+    r = client.post('/users/service-account-tokens/delete',
+                    json={'token_id': job_token_id},
+                    headers=_basic(ROOT, ROOT_PW))
+    assert r.status_code == 200, r.text
+    assert global_user_state.get_service_account_token(job_token_id) is None
+    assert global_user_state.get_user(owner_id) is not None
+    assert _admin_call(client, sa['token']) == 200
+
+
+def test_job_token_row_has_no_role_to_update(client):
+    _create_alice(client)
+    _, job_token_id = jobs_core._create_job_api_token(_alice_id(), 'train',
+                                                      'dag-uuid-4')
+    r = client.post('/users/service-account-tokens/update-role',
+                    json={
+                        'token_id': job_token_id,
+                        'role': 'viewer'
+                    },
+                    headers=_basic(ALICE, ALICE_PW))
+    assert r.status_code == 400, r.text
+    assert permission.permission_service.get_user_roles(
+        _alice_id()) == ['admin']
+
+
+def test_admin_cannot_raise_a_token_above_its_creator(client):
+    _create_alice(client, role='user')
+    sa = _mint(client, _basic(ALICE, ALICE_PW), 'ci', role='user')
+    r = client.post('/users/service-account-tokens/update-role',
+                    json={
+                        'token_id': sa['token_id'],
+                        'role': 'admin'
+                    },
+                    headers=_basic(ROOT, ROOT_PW))
+    assert r.status_code == 400, r.text
+    assert permission.permission_service.get_user_roles(
+        sa['service_account_user_id']) == ['user']
+
+
+def test_update_role_of_orphaned_token_refused(client):
+    sa = _orphan_alice_token(client)
+    r = client.post('/users/service-account-tokens/update-role',
+                    json={
+                        'token_id': sa['token_id'],
+                        'role': 'user'
+                    },
+                    headers=_basic(ROOT, ROOT_PW))
+    assert r.status_code == 400, r.text
+    assert 'no longer exists' in r.json()['detail']
+
+
+def test_role_change_on_another_process_is_seen(client, monkeypatch):
+    _create_alice(client)
+    token = _mint(client, _basic(ALICE, ALICE_PW), 'ci')['token']
+    alice_id = _alice_id()
+    service = permission.permission_service
+    in_memory = service.roles_in_memory
+    # This process still sees alice as demoted until it reloads the policy.
+    stale = {'on': True}
+    monkeypatch.setattr(
+        service, 'roles_in_memory', lambda user_id: ['user']
+        if stale['on'] and user_id == alice_id else in_memory(user_id))
+    monkeypatch.setattr(service, 'refresh_policy',
+                        lambda: stale.update(on=False))
+    assert _admin_call(client, token) == 200

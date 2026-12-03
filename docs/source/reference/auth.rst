@@ -425,9 +425,9 @@ To call the API server over HTTP without the CLI or the SDK, send the token as a
 Service accounts and their creators
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-A service account can never have more access than the user who created it:
+A service account can never have a higher role than the user who created it:
 
-- If the creator's role is lowered below the service account's role (e.g., an ``admin`` creator becomes a ``user``), the service account's token is refused with ``403`` until its role is lowered to match, or the creator's role is restored. The creator can lower it in **Users > Service Accounts**. If the service account was created by another service account, lower the one at the top first.
+- If the creator's role is lowered below the service account's role (e.g., an ``admin`` creator becomes a ``user``), the service account's token is refused with ``403`` until its role is lowered to match, or the creator's role is restored. The creator, if they can still manage tokens, or an admin can lower it in **Users > Service Accounts**. If the service account was created by another service account, lower the one at the top first. Raising a service account above its creator's role is refused.
 - Deleting a user also deletes the service accounts they created, including any those service accounts created. The delete fails if one of these service accounts still owns active clusters or managed jobs. The API server stops accepting the deleted tokens within 10 seconds.
 
 For automation that must keep working when people change roles or leave, have an admin create the service account.

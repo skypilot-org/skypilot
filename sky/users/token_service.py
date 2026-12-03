@@ -373,21 +373,42 @@ def load_creator_chain(principal_id: str) -> Optional[List[str]]:
     return creators
 
 
-def role_refusal(principal_id: str, creators: List[str]) -> Optional[str]:
+def exceeded_creator_role(role: str,
+                          creators: List[str],
+                          reload: bool = False) -> Optional[str]:
+    """The current role of the first creator that `role` outranks, or None.
+
+    Reads this process's in-memory policy, or reloads it first with `reload`.
+    The first read in a process loads it from the database, so call it off
+    the event loop until then.
+    """
+    service = permission.permission_service
+    if reload:
+        service.refresh_policy()
+    for creator_id in creators:
+        creator_role = rbac.least_privileged_role(
+            service.roles_in_memory(creator_id))
+        if rbac.outranks(role, creator_role):
+            return creator_role
+    return None
+
+
+def role_refusal(principal_id: str,
+                 creators: List[str],
+                 reload: bool = False) -> Optional[str]:
     """Why the principal's role exceeds a creator's current role, or None.
 
-    Reads this process's in-memory policy. The first read in a process loads
-    it from the database, so call it off the event loop until then.
+    See `exceeded_creator_role` for `reload`.
     """
-    roles = permission.permission_service.roles_in_memory
-    role = rbac.least_privileged_role(roles(principal_id))
-    for creator_id in creators:
-        creator_role = rbac.least_privileged_role(roles(creator_id))
-        if rbac.outranks(role, creator_role):
-            return (f'Service account role {role!r} exceeds its creator\'s '
-                    f'current role {creator_role!r}. Lower the token\'s role, '
-                    'or ask an admin.')
-    return None
+    service = permission.permission_service
+    if reload:
+        service.refresh_policy()
+    role = rbac.least_privileged_role(service.roles_in_memory(principal_id))
+    creator_role = exceeded_creator_role(role, creators)
+    if creator_role is None:
+        return None
+    return (f'Service account role {role!r} exceeds its creator\'s current '
+            f'role {creator_role!r}. Lower the token\'s role, or ask an admin.')
 
 
 def service_account_refusal(principal_id: str) -> Optional[Tuple[int, str]]:

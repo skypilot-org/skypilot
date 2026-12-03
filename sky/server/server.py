@@ -772,6 +772,10 @@ class BearerTokenMiddleware(middleware_utils.ASGIMiddleware):
             elif creators:
                 refusal = await db_lookup.call_with_deadline(
                     token_service.role_refusal, user_id, creators)
+            if refusal is not None:
+                # This process's policy can lag a role change made on another.
+                refusal = await db_lookup.call_with_deadline(
+                    token_service.role_refusal, user_id, creators, True)
             if cached is None:
                 sa_token_cache.put(incoming_hash,
                                    (token_row, user_info, creators))

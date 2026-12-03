@@ -1041,6 +1041,14 @@ def get_service_account_tokens(
     return result
 
 
+def _is_service_account_row(token_info: Dict[str, Any]) -> bool:
+    """Whether a token row is a service account's own, not a token issued to
+    its creator (a managed job's)."""
+    principal_id = token_info['service_account_user_id']
+    return (principal_id != token_info['creator_user_hash'] and
+            models.User(id=principal_id).is_service_account())
+
+
 def _generate_service_account_user_id() -> str:
     """Generate a unique user ID for a service account."""
     random_suffix = secrets.token_hex(8)  # 16 character hex string
@@ -1175,9 +1183,12 @@ def delete_service_account_token(
             'delete tokens owned by other users.')
 
     # Try to delete the service account user first to make sure there is no
-    # active resources owned by the service account.
+    # active resources owned by the service account. A token issued to its
+    # own creator (a managed job's) is just a row: deleting it must not
+    # delete that user.
     service_account_user_id = token_info['service_account_user_id']
-    _delete_user(service_account_user_id)
+    if _is_service_account_row(token_info):
+        _delete_user(service_account_user_id)
 
     # Delete the token
     deleted = global_user_state.delete_service_account_token(
@@ -1253,10 +1264,33 @@ def update_service_account_role(
     # above their own. Kept outside the try below so the 400/403 is not
     # swallowed into a 500 by the broad handler.
     _check_role_grantable(role_body.role, auth_user.id)
+    # A token issued to its own creator (a managed job's) has no role of its
+    # own: changing it would change that user's role.
+    service_account_user_id = token_info['service_account_user_id']
+    if not _is_service_account_row(token_info):
+        raise fastapi.HTTPException(
+            status_code=400,
+            detail='This token has no role of its own; it acts as its '
+            'creator.')
+    # Nor may anyone raise it above its creators: the token would be refused.
+    creators = token_service.load_creator_chain(service_account_user_id)
+    if creators is None:
+        raise fastapi.HTTPException(
+            status_code=400,
+            detail='The creator of this token no longer exists. Delete it '
+            'and create a new one.')
+    creator_role = token_service.exceeded_creator_role(role_body.role,
+                                                       creators,
+                                                       reload=True)
+    if creator_role is not None:
+        raise fastapi.HTTPException(
+            status_code=400,
+            detail=f'Role {role_body.role!r} is higher than the role '
+            f'{creator_role!r} of an account above this service account. '
+            'Have a user with that role create the service account instead.')
 
     try:
         # Update service account role
-        service_account_user_id = token_info['service_account_user_id']
         permission.permission_service.update_role(service_account_user_id,
                                                   role_body.role)
 
