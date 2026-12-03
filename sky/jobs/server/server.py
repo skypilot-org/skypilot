@@ -100,7 +100,9 @@ def _is_unbounded_full_listing(body: payloads.JobsQueueV2Body) -> bool:
     clients send a field list unless they ask for specific job ids, and page
     their listings.
     """
-    return (body.all_users and body.fields is None and body.job_ids is None and
+    # An empty field list also returns every column (`get_managed_job_queue`
+    # tests `if fields:`), so treat it like no field list.
+    return (body.all_users and not body.fields and body.job_ids is None and
             body.limit is None)
 
 
