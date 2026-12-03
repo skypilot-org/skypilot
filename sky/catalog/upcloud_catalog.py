@@ -60,6 +60,10 @@ def get_default_instance_type(
     if disk_tier == resources_utils.DiskTier.ULTRA:
         # UpCloud has no storage tier faster than MaxIOPS (DiskTier.HIGH).
         return None
+    if cpus is None and memory is None:
+        # Leave enough room for the SkyPilot runtime on default launches.
+        cpus = '4+'
+        memory = '2x'
     df = _df
     if use_spot:
         # Spot defaults are CPU plans with a spot price. UpCloud sells spot only

@@ -10,9 +10,13 @@ from sky.catalog import upcloud_catalog
 
 _L40S = 'GPU-8xCPU-64GB-1xL40S'
 _CPU = 'CLOUDNATIVE-2xCPU-4GB'
+_DEFAULT_CPU = 'CLOUDNATIVE-4xCPU-8GB'
+_STARTER = 'STARTER-1xCPU-1GB'
 _CATALOG = """\
 InstanceType,AcceleratorName,AcceleratorCount,vCPUs,MemoryGiB,Price,Region,GpuInfo,SpotPrice
+STARTER-1xCPU-1GB,,,1,1.0,0.005,fi-hel2,,
 CLOUDNATIVE-2xCPU-4GB,,,2,4.0,0.02,fi-hel2,,
+CLOUDNATIVE-4xCPU-8GB,,,4,8.0,0.05,fi-hel2,,
 GPU-8xCPU-64GB-1xL40S,L40S,1,8,64.0,1.0,fi-hel2,"{'Gpus': [{'Name': 'L40S', 'Manufacturer': 'NVIDIA', 'Count': 1.0, 'MemoryInfo': {'SizeInMiB': 46068}}], 'TotalGpuMemoryInMiB': 46068}",0.5
 """
 
@@ -61,7 +65,9 @@ def test_instance_type_for_accelerator():
 
 def test_default_instance_type():
     default = upcloud_catalog.get_default_instance_type()
-    assert default == _CPU
+    assert default == _DEFAULT_CPU
+    assert upcloud_catalog.get_default_instance_type(cpus='1') == _STARTER
+    assert upcloud_catalog.get_default_instance_type(memory='1') == _STARTER
     assert upcloud_catalog.get_default_instance_type(cpus='8+',
                                                      memory='32+') == _L40S
 
@@ -71,9 +77,10 @@ def test_default_spot_instance_type_is_cpu_only(monkeypatch):
     assert upcloud_catalog.get_default_instance_type(cpus='8+',
                                                      use_spot=True) is None
     df = upcloud_catalog._df.copy()
-    df.loc[df['InstanceType'] == _CPU, 'SpotPrice'] = 0.01
+    df.loc[df['InstanceType'] == _DEFAULT_CPU, 'SpotPrice'] = 0.01
     monkeypatch.setattr(upcloud_catalog, '_df', df)
-    assert upcloud_catalog.get_default_instance_type(use_spot=True) == _CPU
+    assert upcloud_catalog.get_default_instance_type(
+        use_spot=True) == _DEFAULT_CPU
 
 
 def test_list_accelerators_and_regions():
