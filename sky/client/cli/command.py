@@ -195,7 +195,10 @@ def _write_ssh_config_for_cluster(handle: Any, credentials: Dict[str, Any],
             '-o UserKnownHostsFile=/dev/null '
             '-o IdentitiesOnly=yes '
             '-W \'[%h]:%p\' '
-            f'{handle.ssh_user}@127.0.0.1 '
+            # ssh_user comes from `whoami` in the pod image; new clusters
+            # reject shell syntax at the source, but quote here too for
+            # clusters launched before that fix.
+            f'{shlex.quote(handle.ssh_user)}@127.0.0.1 '
             '-o ProxyCommand='
             # TODO(zhwu): write the template to a temp file, don't use
             # the one in skypilot repo, to avoid changing the file when
