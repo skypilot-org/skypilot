@@ -2269,6 +2269,28 @@ _NODE_RDMA_METRICS = (
     'node_infiniband_rate_bytes_per_second',
 )
 
+# AWS EFA hardware counters (node_amazonefa_*), one per EFA device port.
+# Joined to DCGM series on (cluster, node) by the GPU dashboard RDMA panels.
+_NODE_EFA_METRICS = (
+    'node_amazonefa_tx_bytes',
+    'node_amazonefa_rx_bytes',
+    'node_amazonefa_rdma_read_bytes',
+    'node_amazonefa_rdma_read_resp_bytes',
+    'node_amazonefa_rdma_write_bytes',
+    'node_amazonefa_rdma_write_recv_bytes',
+    'node_amazonefa_send_bytes',
+    'node_amazonefa_recv_bytes',
+    'node_amazonefa_rx_drops',
+    'node_amazonefa_rdma_read_wr_err',
+    'node_amazonefa_rdma_write_wr_err',
+    'node_amazonefa_retrans_bytes',
+    'node_amazonefa_retrans_pkts',
+    'node_amazonefa_retrans_timeout_events',
+    'node_amazonefa_impaired_remote_conn_events',
+    'node_amazonefa_unresponsive_remote_events',
+    'node_amazonefa_rate_bytes_per_second',
+)
+
 # Series federated from each context's Prometheus by /gpu-metrics: DCGM, host
 # CPU/memory, node RDMA throughput, errors and link changes, kube_pod_labels,
 # and cAdvisor container metrics (per-pod CPU/Memory in the Telemetry section
@@ -2279,6 +2301,7 @@ GPU_METRICS_MATCH_PATTERNS = [
     'kube_pod_labels',
     'node_cpu_seconds_total{mode="idle"}',
     '{__name__=~"' + '|'.join(_NODE_RDMA_METRICS) + '"}',
+    '{__name__=~"' + '|'.join(_NODE_EFA_METRICS) + '"}',
     # Link drops of the RDMA network interfaces (rdma* for RoCE, ib* for
     # InfiniBand), one per drop. A flapping RoCE port leaves
     # node_infiniband_link_downed_total at 0; this is what rises.
