@@ -764,14 +764,15 @@ class BearerTokenMiddleware(middleware_utils.ASGIMiddleware):
                     subject=user_id)
             # A person's own tokens (managed jobs) have no creators to check.
             # A reload only swaps the policy under the lock, so once it is
-            # loaded (an entry is cached only after that) and holds the
-            # principal's role, a hit reads it on the loop; otherwise reading
-            # may block. A role changed on another process is seen once the
-            # policy watcher reloads.
+            # loaded (an entry is cached only after that), a hit reads it on
+            # the loop, once. A principal it holds no role for is read off the
+            # loop. A role changed on another process is seen once the policy
+            # watcher reloads.
             refusal = None
-            if (creators and cached is not None and
-                    permission.permission_service.knows_role(user_id)):
-                refusal = token_service.role_refusal(user_id, creators)
+            roles = (permission.permission_service.recognized_roles_in_memory(
+                user_id) if creators and cached is not None else [])
+            if roles:
+                refusal = token_service.refusal_for_roles(roles, creators)
             elif creators:
                 refusal = await db_lookup.call_with_deadline(
                     token_service.role_refusal, user_id, creators)

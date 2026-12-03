@@ -970,9 +970,9 @@ class PermissionService:
             return [system_role]
         return self._ensure_enforcer().get_roles_for_user(user_id)
 
-    def knows_role(self, user_id: str) -> bool:
-        """Whether this process holds a recognized role for them, no reload."""
-        return bool(_recognized_roles(self.roles_in_memory(user_id)))
+    def recognized_roles_in_memory(self, user_id: str) -> List[str]:
+        """`roles_in_memory`, without names the policy does not know."""
+        return _recognized_roles(self.roles_in_memory(user_id))
 
     def roles_probing_unknown(self, user_id: str) -> List[str]:
         """`roles_in_memory`, reloading once for a principal with no

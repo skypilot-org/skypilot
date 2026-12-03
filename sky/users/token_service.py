@@ -396,14 +396,22 @@ def exceeded_creator_role(role: str,
 def role_refusal(principal_id: str, creators: List[str]) -> Optional[str]:
     """Why the principal's role exceeds a creator's current role, or None.
 
-    A principal with no recognized role in this process is read from the
-    database first (bounded per principal and per worker), since RBAC would
-    grant the role it finds there. Otherwise never blocks once the policy is
-    loaded.
+    Sync: a principal with no recognized role in this process is read from
+    the database first (bounded per principal and per worker), since RBAC
+    would grant the role it finds there.
     """
-    service = permission.permission_service
-    role = rbac.least_privileged_role(
-        service.roles_probing_unknown(principal_id))
+    return refusal_for_roles(
+        permission.permission_service.roles_probing_unknown(principal_id),
+        creators)
+
+
+def refusal_for_roles(roles: List[str], creators: List[str]) -> Optional[str]:
+    """`role_refusal` for a principal holding `roles`. In memory only."""
+    # The role RBAC applies: the least privileged, except that admin wins
+    # over viewer.
+    if rbac.RoleName.ADMIN.value in roles:
+        roles = [r for r in roles if r != rbac.RoleName.VIEWER.value]
+    role = rbac.least_privileged_role(roles)
     creator_role = exceeded_creator_role(role, creators)
     if creator_role is None:
         return None

@@ -71,7 +71,8 @@ class TestServiceAccountDeletionProtection:
         mock_get_token.assert_called_once_with('token123')
         mock_check_permission.assert_called_once_with('user123', 'user123',
                                                       'delete')
-        mock_delete_user.assert_called_once_with('sa-abc123def456')
+        mock_delete_user.assert_called_once_with('sa-abc123def456',
+                                                 missing_ok=True)
         mock_delete_token.assert_called_once_with('token123')
 
         assert result == {'message': 'Token deleted successfully'}

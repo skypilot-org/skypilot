@@ -399,11 +399,13 @@ def test_refusal_does_not_reload_the_policy(client, monkeypatch):
     token = _mint(client, _basic(ALICE, ALICE_PW), 'ci')['token']
     _set_alice_role(client, 'user')
 
-    def _no_reload():
+    def _no_reload(*args, **kwargs):
+        del args, kwargs
         raise AssertionError('reloaded on the request path')
 
-    monkeypatch.setattr(permission.permission_service, 'refresh_policy',
-                        _no_reload)
+    service = permission.permission_service
+    monkeypatch.setattr(service, 'refresh_policy', _no_reload)
+    monkeypatch.setattr(service, '_load_policy_no_lock', _no_reload)
     # A miss, then a hit.
     assert _admin_call(client, token) == 403
     assert _admin_call(client, token) == 403
@@ -424,35 +426,90 @@ def test_principal_unknown_to_this_process_is_read_first(
         'g', 'g', [sa['service_account_user_id'], 'admin'])
     service._ensure_enforcer().build_role_links()
     monkeypatch.setattr(service._policy_version, 'loaded', None)
-    assert not service.knows_role(sa['service_account_user_id'])
+    assert not service.recognized_roles_in_memory(sa['service_account_user_id'])
 
-    # The reload must not run on the event loop.
-    probe, on_loop = service._probe_unknown_principal, []
+    on_loop = _record_probes_on_the_loop(monkeypatch)
+    assert _admin_call(client, sa['token']) == 403
+    assert not on_loop, on_loop
 
-    def _probe(user_id):
+
+def _record_probes_on_the_loop(monkeypatch) -> List[str]:
+    """Principals whose roles were read with a possible reload on the loop."""
+    service = permission.permission_service
+    probing, on_loop = service.roles_probing_unknown, []
+
+    def _probing(user_id):
         try:
             asyncio.get_running_loop()
             on_loop.append(user_id)
         except RuntimeError:
             pass
-        return probe(user_id)
+        return probing(user_id)
 
-    monkeypatch.setattr(service, '_probe_unknown_principal', _probe)
-    assert _admin_call(client, sa['token']) == 403
+    monkeypatch.setattr(service, 'roles_probing_unknown', _probing)
+    return on_loop
+
+
+def test_cache_hit_reads_roles_without_probing(client, monkeypatch):
+    # A reload landing between two reads on the loop must not make the
+    # second one probe there.
+    _create_alice(client)
+    token = _mint(client, _basic(ALICE, ALICE_PW), 'ci')['token']
+    assert _admin_call(client, token) == 200
+    _set_alice_role(client, 'user')
+    on_loop = _record_probes_on_the_loop(monkeypatch)
+    assert _admin_call(client, token) == 403
     assert not on_loop, on_loop
 
 
-def test_token_row_of_a_deleted_account_can_be_deleted(client):
+@pytest.mark.parametrize('extra,status', [('viewer', 403), ('user', 200)])
+def test_token_holding_two_roles_counts_as_rbac_does(client, extra, status):
+    # RBAC lets admin win over viewer only; with 'user' the blocklist applies.
+    _create_alice(client, role='user')
+    sa = _mint(client, _basic(ALICE, ALICE_PW), 'ci', role='user')
+    service = permission.permission_service
+    service.update_role(sa['service_account_user_id'], 'admin')
+    service._ensure_enforcer().add_grouping_policy(
+        sa['service_account_user_id'], extra)
+    assert sorted(service.roles_in_memory(
+        sa['service_account_user_id'])) == ['admin', extra]
+    assert _admin_call(client, sa['token']) == 403
+    assert _user_call(client, sa['token']) == status
+
+
+@pytest.mark.parametrize('child_busy', [False, True])
+def test_token_row_of_a_deleted_account_can_be_deleted(client, monkeypatch,
+                                                       child_busy):
     _create_alice(client)
-    sa = _mint(client, _basic(ALICE, ALICE_PW), 'ci')
+    ci = _mint(client, _basic(ALICE, ALICE_PW), 'ci')
+    deploy = _mint(client, _bearer(ci['token']), 'deploy')
+    child = deploy['service_account_user_id']
     # E.g. deleted through /users/delete before deletes took tokens.
     permission.permission_service.delete_user_and_record(
-        sa['service_account_user_id'])
+        ci['service_account_user_id'])
+    if child_busy:
+
+        def _check(user_operations):
+            if any(user_id == child for user_id, _ in user_operations):
+                raise ValueError(f'{child} owns an active cluster')
+
+        monkeypatch.setattr(resource_checker,
+                            'check_no_active_resources_for_users', _check)
     r = client.post('/users/service-account-tokens/delete',
-                    json={'token_id': sa['token_id']},
+                    json={'token_id': ci['token_id']},
                     headers=_basic(ALICE, ALICE_PW))
+    if child_busy:
+        assert r.status_code == 400, r.text
+        assert child in r.json()['detail']
+        assert _tokens_of(_alice_id()) == [ci['token_id']]
+        assert global_user_state.get_user(child) is not None
+        return
     assert r.status_code == 200, r.text
     assert _tokens_of(_alice_id()) == []
+    # The account below it goes too, rather than losing its only link.
+    assert global_user_state.get_service_account_token(
+        deploy['token_id']) is None
+    assert global_user_state.get_user(child) is None
 
 
 def test_chain_too_deep_to_check_is_not_created(client):

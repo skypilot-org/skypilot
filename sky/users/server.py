@@ -692,14 +692,15 @@ def user_batch_update(request: fastapi.Request,
     return {'succeeded': succeeded, 'failed': failed}
 
 
-def _delete_user(user_id: str) -> None:
-    """Delete a user."""
+def _delete_user(user_id: str, missing_ok: bool = False) -> None:
+    """Delete a user. With `missing_ok`, a user already gone (deleted before
+    deletes took tokens) still takes the service accounts below them."""
     user_info = global_user_state.get_user(user_id)
-    if user_info is None:
+    if user_info is None and not missing_ok:
         raise fastapi.HTTPException(status_code=400,
                                     detail=f'User {user_id} does not exist')
     # Disallow deleting the internal users.
-    if user_info.id in _INTERNAL_USER_IDS:
+    if user_info is not None and user_info.id in _INTERNAL_USER_IDS:
         raise fastapi.HTTPException(status_code=400,
                                     detail=f'Cannot delete internal '
                                     f'API server user {user_info.name}')
@@ -1197,9 +1198,8 @@ def delete_service_account_token(
     # own creator (a managed job's) is just a row: deleting it must not
     # delete that user.
     service_account_user_id = token_info['service_account_user_id']
-    if (_is_service_account_row(token_info) and
-            global_user_state.get_user(service_account_user_id) is not None):
-        _delete_user(service_account_user_id)
+    if _is_service_account_row(token_info):
+        _delete_user(service_account_user_id, missing_ok=True)
 
     # Delete the token
     deleted = global_user_state.delete_service_account_token(
