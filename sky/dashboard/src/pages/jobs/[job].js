@@ -75,6 +75,7 @@ import {
 } from '@/utils/externalLinks';
 import { TelemetrySection } from '@/components/TelemetrySection';
 import { hasAccelerator } from '@/utils/gpuUtils';
+import { dynamicTaskUrl } from '@/utils/jobUrls';
 import { useLogStreamer } from '@/hooks/useLogStreamer';
 import PropTypes from 'prop-types';
 
@@ -107,10 +108,10 @@ function JobDetails({
     const row = jobData?.jobs?.find((j) => String(j.id) === String(jobId));
     if (row && row.root_job_id != null && row.dynamic_task_index != null) {
       router.replace(
-        `/jobs/${row.root_job_id}/${row.dynamic_task_index}${tab ? `?tab=${tab}` : ''}`
+        dynamicTaskUrl(row.root_job_id, row.dynamic_task_index, router.query)
       );
     }
-  }, [jobData, jobId, taskContext, overrideJobId, router, tab]);
+  }, [jobData, jobId, taskContext, overrideJobId, router]);
   // Jobs launched from inside this job (dynamic job group members), one
   // entry per job with its rows, in submission order.
   const launchedJobs = useMemo(() => {
@@ -396,6 +397,11 @@ function JobDetails({
       }
     : null;
 
+  // Job-level status (for job groups, derived across primary tasks).
+  const jobStatus = isMultiTask
+    ? computeJobGroupStatus(allTasks)
+    : detailJobData?.status;
+
   // What the Logs card streams: a dynamic task streams its own managed job
   // (all of its tasks); otherwise the selected task of this job.
   const logsJobData = selectedDynamicJob
@@ -477,6 +483,19 @@ function JobDetails({
                 <CircularProgress size={15} className="mt-0" />
                 <span className="ml-2 text-content-tertiary">Loading...</span>
               </div>
+            )}
+            {detailJobData && (
+              <PluginSlot
+                name="jobs.detail.actions"
+                context={{
+                  jobId: parseInt(Array.isArray(jobId) ? jobId[0] : jobId),
+                  jobName: detailJobData.name,
+                  jobStatus,
+                  isTask: !!taskContext,
+                  onRefresh: handleManualRefresh,
+                }}
+                wrapperClassName="contents"
+              />
             )}
             <Tooltip content="Refresh" className="text-muted-foreground">
               <button

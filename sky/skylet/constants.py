@@ -201,7 +201,7 @@ ROOT_JOB_ID_ENV_VAR = f'{SKYPILOT_ENV_VAR_PREFIX}ROOT_JOB_ID'
 # cluster yaml is updated.
 #
 # TODO(zongheng,zhanghao): make the upgrading of skylet automatic?
-SKYLET_VERSION = '43'  # managed job table query takes include_tree.
+SKYLET_VERSION = '48'  # GetJobTableRequest.include_counts.
 # The version of the lib files that skylet/jobs use. Whenever there is an API
 # change for the job_lib or log_lib, we need to bump this version, so that the
 # user can be notified to update their SkyPilot version on the remote cluster.
@@ -769,9 +769,9 @@ SKIPPED_CLIENT_OVERRIDE_KEYS: List[Tuple[str, ...]] = [
     ('slurm', 'username_map'),
 ]
 
-# Also skipped when the request did not come from loopback: which
-# infrastructure a request may use is set by the server, not by a remote client.
-# A loopback client (the local API server, or a controller) still layers them.
+# Also skipped unless the request is a trusted local request (see
+# loopback.is_trusted_local_request): which infrastructure a request may use is
+# set by the server, not by a remote client.
 REMOTE_SKIPPED_CLIENT_OVERRIDE_KEYS: List[Tuple[str, ...]] = [
     ('kubernetes', 'allowed_contexts'),
     # Auto-mounts attach volumes without checking who may use them, so only
@@ -863,6 +863,18 @@ ENV_VAR_DB_CONNECTION_URI = (f'{SKYPILOT_ENV_VAR_PREFIX}DB_CONNECTION_URI')
 ENV_VAR_ENFORCE_MOUNT_CONTAINMENT = (
     f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}ENFORCE_MOUNT_CONTAINMENT')
 
+# Server-set at startup and inherited by the server's own process tree (request
+# workers, consolidation-mode controllers): the internal auth token those
+# processes send back to prove a request is internal, the port it may be sent
+# to, and whether the server is local-only (no --deploy, loopback bind). The
+# SKYPILOT_SERVER_ prefix keeps them out of request bodies and request env
+# overlays.
+ENV_VAR_INTERNAL_AUTH_TOKEN = (
+    f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}INTERNAL_AUTH_TOKEN')
+ENV_VAR_INTERNAL_AUTH_PORT = (
+    f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}INTERNAL_AUTH_PORT')
+ENV_VAR_SERVER_LOCAL_ONLY = f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}LOCAL_ONLY'
+
 # Server-side only: `0` disables the API server's shared cache of
 # `aws eks get-token` output (sky.utils.kubernetes.exec_auth_cache). Read once
 # at server startup.
@@ -874,6 +886,12 @@ ENV_VAR_SERVER_EXEC_AUTH_CACHE = (
 # process that shares the requests table runs a version that reads them.
 ENV_VAR_SERVER_STORE_LARGE_RESULTS = (
     f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}STORE_LARGE_RESULTS')
+
+# Server-side only: number of processes per API server that run heavy requests
+# (sky.server.requests.heavy_requests); unset or 0 runs them as short requests.
+# Set it only once every API server process that shares the requests table runs
+# a version that knows the heavy schedule type.
+ENV_VAR_SERVER_HEAVY_WORKERS = f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}HEAVY_WORKERS'
 
 # Optional: route the state DB through a transaction-mode connection pooler
 # (e.g. PgBouncer). When set, regular state-DB engines connect through the

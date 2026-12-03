@@ -12,7 +12,7 @@ import shlex
 import subprocess
 import threading
 import time
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 import urllib.parse
 
 import httpx
@@ -571,6 +571,34 @@ SKY_APISERVER_SHORT_EXECUTORS = prom.Gauge(
     multiprocess_mode='livesum',
 )
 
+SKY_APISERVER_HEAVY_EXECUTORS = prom.Gauge(
+    'sky_apiserver_heavy_executors',
+    'Number of free heavy request executors in the API server',
+    multiprocess_mode='livesum',
+)
+
+# Guaranteed executor pools replaced because a worker died.
+#   phase="warm_start": a worker failed to start during boot-time warm start.
+#   phase="serving": any other break, e.g. a worker crashed or ran out of
+#   memory while serving requests.
+SKY_APISERVER_EXECUTOR_POOL_BROKEN_TOTAL = prom.Counter(
+    'sky_apiserver_executor_pool_broken_total',
+    'Guaranteed executor pools found broken and replaced, by pool and phase',
+    ['pool', 'phase'],
+)
+
+# Executor workers that failed to start (import SkyPilot and run the
+# initializer); failures while serving a request are not counted.
+#   reason="error": start-up raised an exception.
+#   reason="died": the process exited before it was ready (killed, crashed).
+# In guaranteed pools, "died" is only counted during warm start; other deaths
+# show up as pool_broken{phase="serving"}.
+SKY_APISERVER_EXECUTOR_WORKER_START_FAILURES_TOTAL = prom.Counter(
+    'sky_apiserver_executor_worker_start_failures_total',
+    'Executor workers that failed to start, by pool and reason',
+    ['pool', 'reason'],
+)
+
 # Active threads in on-demand thread executors. Each process has its own
 # executor with a per-process max_workers limit, so per-pid series are kept:
 # exhaustion is a per-process condition and a sum across processes can exceed
@@ -662,6 +690,50 @@ SKY_APISERVER_AUTH_TIMEOUTS_TOTAL = prom.Counter(
     ['site', 'cause', 'pool'],
 )
 
+# How a request that matched a route got its identity. External-proxy auth
+# fails open: an unusable header leaves the request with no identity instead
+# of a 401, so request and error counts stay normal. This is the only signal.
+# Requests a middleware answered itself (401s, login redirects) and router
+# 404s are not counted.
+AUTH_SOURCE_PROXY_HEADER = 'proxy_header'
+AUTH_SOURCE_OAUTH2_PROXY = 'oauth2_proxy'
+AUTH_SOURCE_BEARER = 'bearer'
+AUTH_SOURCE_BASIC = 'basic'
+# Set by a middleware that does not tag itself, e.g. a plugin's.
+AUTH_SOURCE_OTHER = 'other'
+# The server's own internal requests, or any loopback caller on a local-only
+# server; see loopback.is_trusted_local_request.
+AUTH_SOURCE_LOOPBACK = 'loopback'
+AUTH_SOURCE_NONE = 'none'
+_AUTH_SOURCES = (AUTH_SOURCE_PROXY_HEADER, AUTH_SOURCE_OAUTH2_PROXY,
+                 AUTH_SOURCE_BEARER, AUTH_SOURCE_BASIC, AUTH_SOURCE_OTHER,
+                 AUTH_SOURCE_LOOPBACK, AUTH_SOURCE_NONE)
+SKY_APISERVER_REQUEST_AUTH_TOTAL = prom.Counter(
+    'sky_apiserver_request_auth_total',
+    'Requests that matched a route, by how they were authenticated',
+    ['source'],
+)
+
+# The configured external-proxy header was present but produced no identity.
+AUTH_PROXY_HEADER_JWT_DECODE_ERROR = 'jwt_decode_error'
+AUTH_PROXY_HEADER_JWT_CLAIM_MISSING = 'jwt_claim_missing'
+AUTH_PROXY_HEADER_EMPTY = 'empty'
+_AUTH_PROXY_HEADER_UNUSABLE_REASONS = (AUTH_PROXY_HEADER_JWT_DECODE_ERROR,
+                                       AUTH_PROXY_HEADER_JWT_CLAIM_MISSING,
+                                       AUTH_PROXY_HEADER_EMPTY)
+SKY_APISERVER_AUTH_PROXY_HEADER_UNUSABLE_TOTAL = prom.Counter(
+    'sky_apiserver_auth_proxy_header_unusable_total',
+    'Requests whose external-proxy auth header was present but unusable',
+    ['reason'],
+)
+
+# Export every label value at 0, so a scrape before the first failure gives
+# increase() a baseline; without it the first failure on a fresh pod is lost.
+for _source in _AUTH_SOURCES:
+    SKY_APISERVER_REQUEST_AUTH_TOTAL.labels(source=_source)
+for _reason in _AUTH_PROXY_HEADER_UNUSABLE_REASONS:
+    SKY_APISERVER_AUTH_PROXY_HEADER_UNUSABLE_TOTAL.labels(reason=_reason)
+
 # Time a request spends waiting in the task queue (from creation to dequeue).
 SKY_APISERVER_QUEUE_WAIT_SECONDS = prom.Histogram(
     'sky_apiserver_queue_wait_seconds',
@@ -669,6 +741,31 @@ SKY_APISERVER_QUEUE_WAIT_SECONDS = prom.Histogram(
     ['schedule_type'],
     buckets=(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
              120.0, 300.0, 600.0, float('inf')),
+)
+
+# Reads made through sky.provision.kubernetes.reads. reason is '' for a read
+# served from the cluster state source.
+SKY_APISERVER_KUBE_READS_TOTAL = prom.Counter(
+    'sky_apiserver_kube_reads_total',
+    'Kubernetes object reads by context, resource, the source that served '
+    'them, and why a read went to the API server',
+    ['context', 'resource', 'source', 'reason'],
+)
+
+# One sample per GET call to an API server, retries included.
+SKY_APISERVER_KUBE_READ_API_CALL_SECONDS = prom.Histogram(
+    'sky_apiserver_kube_read_api_call_seconds',
+    'Duration of the Kubernetes API calls made by object reads, by resource '
+    'and outcome',
+    ['resource', 'outcome'],
+    buckets=_LATENCY_BUCKETS,
+)
+
+SKY_APISERVER_KUBE_READ_STALENESS_SECONDS = prom.Histogram(
+    'sky_apiserver_kube_read_staleness_seconds',
+    'How long the watch behind a cached object read had been failing',
+    ['resource'],
+    buckets=(0, 1, 5, 15, 30, 60, 120, 300, 600, float('inf')),
 )
 
 # --- ~/sky_logs retention ---
@@ -806,6 +903,44 @@ def observe_launch_phase(phase: str, attempt: str, workspace: str,
                                                      max(0.0, duration_seconds))
     except Exception as e:  # pylint: disable=broad-except
         logger.error(f'Failed to observe launch phase metric: {e}')
+
+
+def count_kube_read(context: str, resource: str, source: str,
+                    reason: str) -> None:
+    """Record one Kubernetes object read."""
+    if not METRICS_ENABLED:
+        return
+    try:
+        SKY_APISERVER_KUBE_READS_TOTAL.labels(context=context,
+                                              resource=resource,
+                                              source=source,
+                                              reason=reason).inc()
+    except Exception as e:  # pylint: disable=broad-except
+        logger.error(f'Failed to count Kubernetes read: {e}')
+
+
+def observe_kube_read_api_call(resource: str, outcome: str,
+                               duration_seconds: float) -> None:
+    """Record one Kubernetes API call made by an object read."""
+    if not METRICS_ENABLED:
+        return
+    try:
+        SKY_APISERVER_KUBE_READ_API_CALL_SECONDS.labels(
+            resource=resource, outcome=outcome).observe(duration_seconds)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.error(f'Failed to observe Kubernetes API call: {e}')
+
+
+def observe_kube_read_staleness(resource: str,
+                                staleness_seconds: float) -> None:
+    """Record the staleness of one cached object read."""
+    if not METRICS_ENABLED:
+        return
+    try:
+        SKY_APISERVER_KUBE_READ_STALENESS_SECONDS.labels(
+            resource=resource).observe(staleness_seconds)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.error(f'Failed to observe Kubernetes read staleness: {e}')
 
 
 def count_launch_phase_dropped(phase: str, reason: str) -> None:
@@ -1442,6 +1577,7 @@ def _get_in_cluster_identity_uid() -> Optional[str]:
     # clouds -> metrics).
     # pylint: disable=import-outside-toplevel
     from sky.adaptors import kubernetes as kubernetes_adaptors
+    from sky.provision.kubernetes import reads
 
     def _log_failure(message: str) -> None:
         # WARNING once per state change, DEBUG on repeats: a persistent
@@ -1457,8 +1593,8 @@ def _get_in_cluster_identity_uid() -> Optional[str]:
             logger.debug(message)
 
     try:
-        core = kubernetes_adaptors.core_api(
-            kubernetes_adaptors.in_cluster_context_name())
+        core = reads.core_api(kubernetes_adaptors.in_cluster_context_name(),
+                              consistency=reads.FRESH)
         uid = _read_cluster_identity_uid(core)
         if not uid:
             _record_anchor_read('no_uid')
@@ -1558,6 +1694,7 @@ def is_local_context(context: str) -> bool:
     # clouds -> metrics).
     # pylint: disable=import-outside-toplevel
     from sky.adaptors import kubernetes as kubernetes_adaptors
+    from sky.provision.kubernetes import reads
     if context == kubernetes_adaptors.in_cluster_context_name():
         return True
     now = time.time()
@@ -1573,7 +1710,7 @@ def is_local_context(context: str) -> bool:
     own_uid = _get_in_cluster_identity_uid()
     if own_uid is not None:
         try:
-            core = kubernetes_adaptors.core_api(context)
+            core = reads.core_api(context, consistency=reads.FRESH)
             probed_uid = _read_cluster_identity_uid(core)
             conclusive = bool(probed_uid)
             is_local = conclusive and probed_uid == own_uid
@@ -2105,15 +2242,47 @@ async def add_cluster_name_label(metrics_text: str,
                                    replace_existing)
 
 
+# node-exporter's InfiniBand / RoCE series, one per RDMA device port. Per node
+# (no pod label): the GPU dashboard's node network panel joins them to DCGM's
+# series on (cluster, node).
+_NODE_RDMA_METRICS = (
+    # tx/rx bytes: the GPU dashboard's node network panel.
+    'node_infiniband_port_data_transmitted_bytes_total',
+    'node_infiniband_port_data_received_bytes_total',
+    # Work-completion errors. A NIC can fail every multi-node job while its
+    # link stays up at full rate with no link errors; these are what rise then.
+    'node_infiniband_req_cqes_errors_total',
+    'node_infiniband_req_cqes_flush_errors_total',
+    'node_infiniband_resp_cqes_errors_total',
+    'node_infiniband_resp_cqes_flush_errors_total',
+    'node_infiniband_req_remote_invalid_request_errors_total',
+    # Link drops, recoveries and physical-layer errors.
+    'node_infiniband_link_downed_total',
+    'node_infiniband_link_error_recovery_total',
+    'node_infiniband_symbol_error_total',
+    'node_infiniband_port_errors_received_total',
+    'node_infiniband_local_link_integrity_errors_total',
+    # RoCE transport retransmits and ack timeouts.
+    'node_infiniband_roce_adp_retransmits_total',
+    'node_infiniband_local_ack_timeout_errors_total',
+    # Negotiated link rate: a port that trained below its rated speed.
+    'node_infiniband_rate_bytes_per_second',
+)
+
 # Series federated from each context's Prometheus by /gpu-metrics: DCGM, host
-# CPU/memory, kube_pod_labels, and cAdvisor container metrics (per-pod
-# CPU/Memory in the Telemetry section joins on (pod, namespace) with
-# kube_pod_labels — same join shape the GPU panels use to filter by SkyPilot
-# cluster name).
+# CPU/memory, node RDMA throughput, errors and link changes, kube_pod_labels,
+# and cAdvisor container metrics (per-pod CPU/Memory in the Telemetry section
+# joins on (pod, namespace) with kube_pod_labels — same join shape the GPU
+# panels use to filter by SkyPilot cluster name).
 GPU_METRICS_MATCH_PATTERNS = [
     '{__name__=~"node_memory_MemAvailable_bytes|node_memory_MemTotal_bytes|DCGM_.*"}',  # pylint: disable=line-too-long
     'kube_pod_labels',
     'node_cpu_seconds_total{mode="idle"}',
+    '{__name__=~"' + '|'.join(_NODE_RDMA_METRICS) + '"}',
+    # Link drops of the RDMA network interfaces (rdma* for RoCE, ib* for
+    # InfiniBand), one per drop. A flapping RoCE port leaves
+    # node_infiniband_link_downed_total at 0; this is what rises.
+    'node_network_carrier_down_changes_total{device=~"rdma.*|ib.*"}',
     'container_cpu_usage_seconds_total{container!="",container!="POD"}',
     'container_memory_working_set_bytes{container!="",container!="POD"}',
     # GPU allocation metrics — pod requests + node capacity for nvidia/amd
@@ -2243,7 +2412,9 @@ def get_slurm_prometheus_filters(cluster_name: str) -> Dict[str, str]:
     return filters
 
 
-def slurm_federate_matchers(cluster_name: str) -> List[str]:
+def slurm_federate_matchers(
+        cluster_name: str,
+        federated: Optional[Iterable[str]] = None) -> List[str]:
     """Label matchers appended to this cluster's /federate selectors.
 
     Two sources, both aimed at the same problem: one Prometheus that
@@ -2264,6 +2435,9 @@ def slurm_federate_matchers(cluster_name: str) -> List[str]:
        is logged instead of silently double-counting. A label this
        cluster already constrains is left alone, since its own filter is
        the more specific statement.
+
+    ``federated`` is the list of clusters being federated; when omitted it
+    is enumerated with get_slurm_metrics_clusters().
     """
     own = get_slurm_prometheus_filters(cluster_name)
     matchers = [
@@ -2292,10 +2466,11 @@ def slurm_federate_matchers(cluster_name: str) -> List[str]:
     if not candidates:
         return matchers
 
-    # Narrowed to clusters actually federated: a cluster excluded by
-    # slurm.allowed_clusters claims nothing, so subtracting its slice here
-    # would drop series no cluster goes on to collect.
-    federated = set(get_slurm_metrics_clusters())
+    # Narrowed to clusters actually federated: a cluster no workspace allows
+    # claims nothing, so subtracting its slice here would drop series no
+    # cluster goes on to collect.
+    federated = set(
+        get_slurm_metrics_clusters() if federated is None else federated)
     for sibling in candidates:
         if sibling not in federated:
             continue
@@ -2339,9 +2514,9 @@ def _with_label_matchers(pattern: str, matchers: List[str]) -> str:
 def get_slurm_metrics_clusters() -> List[str]:
     """Slurm clusters opted into GPU metrics federation.
 
-    A cluster participates when it is allowed by ``slurm.allowed_clusters``
-    (the analog of ``kubernetes.allowed_contexts``; defaults to every cluster
-    in ``~/.slurm/config``) *and*
+    A cluster participates when some workspace allows it (the server's
+    ``slurm.allowed_clusters`` or a workspace's override, as with Kubernetes
+    contexts; defaults to every cluster in ``~/.slurm/config``) *and*
     ``slurm.cluster_configs.<name>.prometheus.url`` is set: the URL of a
     Prometheus reachable *from a login node* — the cluster's own, or the
     ``prometheus.via`` cluster's — that scrapes the cluster's node/DCGM
@@ -2351,21 +2526,28 @@ def get_slurm_metrics_clusters() -> List[str]:
     try:
         # pylint: disable=import-outside-toplevel
         from sky import clouds
+        # In-function: visibility imports global_user_state (through
+        # workspaces.core), which imports this module.
+        from sky.workspaces import visibility
 
-        # Scope federation to the same clusters the rest of SkyPilot uses,
-        # honoring slurm.allowed_clusters (mirrors how the Kubernetes federation
-        # respects allowed_contexts). Defaults to all clusters in
-        # ~/.slurm/config when allowed_clusters is unset.
-        names = clouds.Slurm.existing_allowed_clusters(silent=True)
+        names = set(clouds.Slurm.existing_allowed_clusters(silent=True))
     except Exception as e:  # pylint: disable=broad-except
         logger.debug(f'Could not enumerate Slurm clusters: {e}')
         return []
-    return [name for name in names if _slurm_prometheus_url(name)]
+    # Clusters only another workspace allows are federated too, as the
+    # Kubernetes federation does with get_every_workspace_contexts().
+    workspaces = set(
+        skypilot_config.get_nested(('workspaces',), default_value={}) or {})
+    workspaces.add(constants.SKYPILOT_DEFAULT_WORKSPACE)
+    names |= visibility.visible_for_workspaces(workspaces, 'slurm')
+    return sorted(name for name in names if _slurm_prometheus_url(name))
 
 
-async def get_metrics_for_slurm_cluster(cluster_name: str,
-                                        stats: Optional[FederationStats] = None,
-                                        timeout: float = 30.0) -> str:
+async def get_metrics_for_slurm_cluster(
+        cluster_name: str,
+        stats: Optional[FederationStats] = None,
+        timeout: float = 30.0,
+        federated: Optional[Iterable[str]] = None) -> str:
     """Federate GPU metrics from a Slurm cluster's own Prometheus.
 
     The /federate request is executed *on* a login node (curl) through
@@ -2394,6 +2576,9 @@ async def get_metrics_for_slurm_cluster(cluster_name: str,
         timeout: Budget in seconds for the whole fetch. Must fit within the
             per-context timeout in sky/server/metrics.py
             (_PER_CONTEXT_TIMEOUT_SECONDS).
+        federated: The clusters being federated, passed so the sibling
+            filter does not enumerate them again on the event loop. See
+            slurm_federate_matchers().
 
     Raises:
         Exception: If the login-node curl or the federate request fails.
@@ -2410,7 +2595,7 @@ async def get_metrics_for_slurm_cluster(cluster_name: str,
     # Scope the pull when the source Prometheus aggregates several fleets;
     # without this every fleet's series would be stamped with this cluster's
     # context. See slurm_federate_matchers().
-    matchers = slurm_federate_matchers(cluster_name)
+    matchers = slurm_federate_matchers(cluster_name, federated)
     query = '&'.join('match[]=' +
                      urllib.parse.quote(_with_label_matchers(pattern, matchers))
                      for pattern in SLURM_GPU_METRICS_MATCH_PATTERNS)

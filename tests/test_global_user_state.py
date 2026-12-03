@@ -3,10 +3,12 @@ import sys
 import unittest.mock as mock
 
 import pytest
+import sqlalchemy
 from sqlalchemy import create_engine
 
 import sky
 from sky import backends
+from sky import exceptions
 from sky import global_user_state
 from sky.utils import annotations
 
@@ -295,12 +297,14 @@ def test_add_or_update_user_new_user(_mock_db_conn, should_mock, return_user):
         test()
 
 
+@pytest.mark.parametrize('rename', [False, True])
 @pytest.mark.parametrize('should_mock', [True, False])
-def test_add_or_update_user_update_user(_mock_db_conn, should_mock):
+def test_add_or_update_user_update_user(_mock_db_conn, should_mock, rename):
     """Test update user."""
 
     def test():
         user_id = 'test-update-user'
+        new_name = 'Updated' if rename else 'Original'
 
         # Insert
         user = sky.models.User(id=user_id, name='Original', password='old')
@@ -311,19 +315,19 @@ def test_add_or_update_user_update_user(_mock_db_conn, should_mock):
 
         # Update
         updated_user_data = sky.models.User(id=user_id,
-                                            name='Updated',
+                                            name=new_name,
                                             password='new')
         was_inserted, updated_user = global_user_state.add_or_update_user(
-            updated_user_data, return_user=True)
+            updated_user_data, return_user=True, allow_rename=rename)
 
         assert was_inserted is False
-        assert updated_user.name == 'Updated'
+        assert updated_user.name == new_name
         assert updated_user.password == 'new'
         assert updated_user.created_at == original_created_at
 
         # Verify in database
         fetched_user = global_user_state.get_user(user_id)
-        assert fetched_user.name == 'Updated'
+        assert fetched_user.name == new_name
         assert fetched_user.password == 'new'
 
     if should_mock:
@@ -345,17 +349,19 @@ def test_add_or_update_user_update_partial(_mock_db_conn, should_mock):
         user = sky.models.User(id=user_id, name='Original', password='old')
         global_user_state.add_or_update_user(user, return_user=False)
 
-        # Update only name
-        updated_user_data = sky.models.User(id=user_id, name='Updated')
+        # Update only the type
+        updated_user_data = sky.models.User(id=user_id,
+                                            name='Original',
+                                            user_type='sso')
         was_inserted, updated_user = global_user_state.add_or_update_user(
             updated_user_data, return_user=True)
 
         assert was_inserted is False
-        assert updated_user.name == 'Updated'
+        assert updated_user.user_type == 'sso'
         assert updated_user.password == 'old'
 
         fetched_user = global_user_state.get_user(user_id)
-        assert fetched_user.name == 'Updated'
+        assert fetched_user.user_type == 'sso'
         assert fetched_user.password == 'old'
 
     if should_mock:
@@ -374,6 +380,111 @@ def test_add_or_update_user_name_none(_mock_db_conn, should_mock):
         user = sky.models.User(id='test-user-none', name=None)
         result = global_user_state.add_or_update_user(user, return_user=False)
         assert result is False
+
+    if should_mock:
+        with mock.patch('sky.global_user_state._sqlite_supports_returning',
+                        return_value=False):
+            test()
+    else:
+        test()
+
+
+def _hide_users_row_from_first_read(engine, user_id):
+    """Make the upsert's read-first SELECT miss `user_id`, as if the row
+    was inserted by a concurrent login right after that read."""
+    hidden = []
+
+    def before_cursor_execute(conn, cursor, statement, parameters, context,
+                              executemany):
+        del conn, cursor, context, executemany
+        if (not hidden and statement.lstrip().upper().startswith('SELECT') and
+                'FROM users' in statement and user_id in parameters):
+            hidden.append(statement)
+            parameters = tuple(
+                'no-such-id' if p == user_id else p for p in parameters)
+        return statement, parameters
+
+    sqlalchemy.event.listen(engine,
+                            'before_cursor_execute',
+                            before_cursor_execute,
+                            retval=True)
+    return hidden
+
+
+@pytest.mark.parametrize('race', [False, True])
+@pytest.mark.parametrize('return_user', [False, True])
+@pytest.mark.parametrize('should_mock', [True, False])
+def test_unauthenticated_rename_spares_logged_in_row(_mock_db_conn, should_mock,
+                                                     return_user, race):
+    """Kept by the read-first, and by the write statement when that read
+    missed the row."""
+
+    def test():
+        user_id = 'abcd1234'
+        global_user_state.add_or_update_user(
+            sky.models.User(id=user_id, name='alice', user_type='sso'))
+        if race:
+            hidden = _hide_users_row_from_first_read(
+                global_user_state._db_manager.get_engine(), user_id)
+
+        result = global_user_state.add_or_update_user(sky.models.User(
+            id=user_id, name='osuser'),
+                                                      return_user=return_user,
+                                                      allow_rename=True)
+
+        if race:
+            assert hidden, 'the read-first SELECT was not intercepted'
+        if return_user:
+            assert result[0] is False
+            assert result[1].name == 'alice'
+        else:
+            assert result is False
+        assert global_user_state.get_user(user_id).name == 'alice'
+
+    if should_mock:
+        with mock.patch('sky.global_user_state._sqlite_supports_returning',
+                        return_value=False):
+            test()
+    else:
+        test()
+
+
+@pytest.mark.parametrize('race', [False, True])
+@pytest.mark.parametrize('return_user', [False, True])
+@pytest.mark.parametrize('should_mock', [True, False])
+def test_add_or_update_user_refuses_rebind(_mock_db_conn, should_mock,
+                                           return_user, race):
+    """A different name on an existing id is a hash collision: refused."""
+
+    def test():
+        user_id = 'abcd1234'
+        global_user_state.add_or_update_user(
+            sky.models.User(id=user_id,
+                            name='alice',
+                            password='alice-pw',
+                            user_type='basic'))
+        if race:
+            hidden = _hide_users_row_from_first_read(
+                global_user_state._db_manager.get_engine(), user_id)
+
+        with pytest.raises(exceptions.UserIdConflictError) as exc_info:
+            global_user_state.add_or_update_user(sky.models.User(
+                id=user_id,
+                name='mallory',
+                password='mallory-pw',
+                user_type='sso'),
+                                                 return_user=return_user)
+
+        if race:
+            assert hidden, 'the read-first SELECT was not intercepted'
+        assert exc_info.value.user_id == user_id
+        assert exc_info.value.existing_name == 'alice'
+        assert exc_info.value.incoming_name == 'mallory'
+        assert 'alice' not in str(exc_info.value)
+        fetched_user = global_user_state.get_user(user_id)
+        assert fetched_user.name == 'alice'
+        assert fetched_user.password == 'alice-pw'
+        assert fetched_user.user_type == 'basic'
 
     if should_mock:
         with mock.patch('sky.global_user_state._sqlite_supports_returning',

@@ -313,6 +313,19 @@ async def test_set_request_failed_if_pending_async(conditional_backend, status):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('status', list(RequestStatus))
+async def test_set_request_failed_if_active(conditional_backend, status):
+    await _create_request(status)
+
+    failed = await asyncio.to_thread(requests.set_request_failed_if_active,
+                                     'cond-request', ValueError('Boom'))
+
+    assert failed == (status in RequestStatus.active_statuses())
+    expected = RequestStatus.FAILED if failed else status
+    assert await _status() == expected
+
+
+@pytest.mark.asyncio
 async def test_noop_update_is_logged(conditional_backend, monkeypatch):
     monkeypatch.setattr(requests.sky_logging, 'logging_enabled',
                         lambda *_: True)
@@ -2845,6 +2858,28 @@ async def test_listing_does_not_load_stored_results(isolated_database,
             requests.list_requests_json(
                 requests.RequestTaskFilter(fields=requests.DISPLAY_COLUMNS)))
     assert [item['request_id'] for item in listing] == ['list-req']
+
+
+@pytest.mark.asyncio
+async def test_listing_does_not_read_request_bodies(isolated_database,
+                                                    monkeypatch):
+    request = _make_request('list-body-req', _launch_body_with_secrets())
+    await requests.create_if_not_exists_async(request)
+    stored_body = request.encode().request_body
+    unpickled = []
+    decode_and_unpickle = decoders.decode_and_unpickle
+    monkeypatch.setattr(
+        decoders, 'decode_and_unpickle', lambda encoded: unpickled.append(
+            encoded) or decode_and_unpickle(encoded))
+
+    listing = orjson.loads(
+        requests.list_requests_json(
+            requests.RequestTaskFilter(fields=requests.DISPLAY_COLUMNS)))
+
+    assert [item['request_id'] for item in listing] == ['list-body-req']
+    assert listing[0]['request_body'] == json.dumps(None)
+    assert unpickled
+    assert stored_body not in unpickled
 
 
 @pytest.mark.asyncio
