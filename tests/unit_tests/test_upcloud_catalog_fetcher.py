@@ -70,8 +70,14 @@ def plans(monkeypatch):
 
 @pytest.mark.usefixtures('plans')
 def test_fetch_rows_merges_spot(caplog):
-    caplog.set_level(logging.INFO)
-    rows = fetch_upcloud.fetch_upcloud_rows('tok')
+    logger = fetch_upcloud.logger
+    # The sky logger does not propagate records to the root logger.
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        logger.addHandler(caplog.handler)
+        try:
+            rows = fetch_upcloud.fetch_upcloud_rows('tok')
+        finally:
+            logger.removeHandler(caplog.handler)
     names = {r[0] for r in rows}
     assert names == {'GPU-8xCPU-64GB-1xL40S', '2xCPU-4GB'}
     gpu = {r[6]: r for r in rows if r[0] == 'GPU-8xCPU-64GB-1xL40S'}
