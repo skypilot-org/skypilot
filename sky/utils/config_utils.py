@@ -8,6 +8,8 @@ from sky.utils import yaml_utils
 
 logger = sky_logging.init_logger(__name__)
 
+_MISSING = object()
+
 _REGION_CONFIG_CLOUDS = ['nebius', 'oci']
 
 # Kubernetes API use list to represent dictionary fields with patch strategy
@@ -72,11 +74,14 @@ class Config(Dict[str, Any]):
         Returns:
             The value of the nested key, or 'default_value' if not found.
         """
-        config = copy.deepcopy(self)
-        if override_configs is not None:
-            config = _recursive_update(config, override_configs,
-                                       allowed_override_keys,
-                                       disallowed_override_keys)
+        if override_configs is None:
+            # Nothing is merged, so only the result needs copying.
+            value = _get_nested(self, keys, _MISSING)
+            return default_value if value is _MISSING else copy.deepcopy(value)
+        config = _copy_for_lookup(self, keys, override_configs)
+        config = _recursive_update(config, override_configs,
+                                   allowed_override_keys,
+                                   disallowed_override_keys)
         return _get_nested(config, keys, default_value, pop=False)
 
     def set_nested(self, keys: Tuple[str, ...], value: Any) -> None:
@@ -251,7 +256,11 @@ def _recursive_update(
         allowed_override_keys: Optional[List[Tuple[str, ...]]] = None,
         disallowed_override_keys: Optional[List[Tuple[str,
                                                       ...]]] = None) -> Config:
-    """Recursively updates base configuration with override configuration"""
+    """Recursively updates base configuration with override configuration
+
+    Writes only to keys the override names, or inside lists: get_nested's
+    partial copy (_copy_for_lookup) relies on this.
+    """
 
     def _update_k8s_config(
         base_config: Config,
@@ -293,6 +302,31 @@ def _recursive_update(
         else:
             base_config[key] = value
     return base_config
+
+
+def _copy_for_lookup(config: Config, keys: Tuple[str, ...],
+                     override: Any) -> Config:
+    """Copies only what a get_nested lookup returns or an override mutates.
+
+    Deep-copies the looked-up subtree and every off-path key the override
+    names; the rest stays shared with `config`, since a full deepcopy made
+    every lookup O(number of workspaces). Dicts on the path are shallow-copied.
+    """
+    if not keys:
+        return copy.deepcopy(config)
+    new = copy.copy(config)
+    touched = set(override) if isinstance(override, dict) else set()
+    touched.add(keys[0])
+    for key in touched:
+        if key not in config:
+            continue
+        if key == keys[0] and isinstance(config[key], dict):
+            sub_override = (override.get(key)
+                            if isinstance(override, dict) else None)
+            new[key] = _copy_for_lookup(config[key], keys[1:], sub_override)
+        else:
+            new[key] = copy.deepcopy(config[key])
+    return new
 
 
 def _get_nested(configs: Optional[Dict[str, Any]],
@@ -371,6 +405,9 @@ def merge_k8s_configs(
     container in the override does not have a 'name' field, it is merged
     into the first container in the base config (legacy behavior). If the
     container has a 'name' field, patch merge by name is used.
+
+    Writes only to keys the override names, or inside lists: get_nested's
+    partial copy (_copy_for_lookup) relies on this.
     """
     for key, value in override_config.items():
         (next_allowed_override_keys, next_disallowed_override_keys

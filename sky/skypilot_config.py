@@ -512,7 +512,7 @@ def get_effective_region_config(cloud: str,
 
 def _loaded_workspaces() -> Dict[str, Any]:
     """The loaded `workspaces:` section, not copied (`get_nested` deep-copies
-    the whole config): name lookups run per record and only read it."""
+    every workspace): name lookups run per record and only read it."""
     workspaces = _get_loaded_config().get('workspaces')
     return workspaces if isinstance(workspaces, dict) else {}
 
@@ -597,7 +597,7 @@ def get_workspace_cloud(cloud: str,
             workspace_cloud = ws
 
     # Deep-merge workspace cloud config on top of global cloud config.
-    # get_nested internally does deepcopy + _recursive_update.
+    # get_nested merges into a copy, so the loaded config is not modified.
     merged = _get_loaded_config().get_nested(
         keys=(cloud.lower(),),
         default_value=config_utils.Config(),
@@ -1204,13 +1204,14 @@ def override_skypilot_config(
     """Overrides the user configurations.
 
     Args:
-        from_loopback: Whether the overrides come from a loopback client. The
-            default (True) layers every key, which is correct for the common
-            case of composing the user's own config (client-side, in-process,
-            a local server, or a controller). A caller that applies a REMOTE
-            client's config to the server -- i.e. handling an untrusted request
-            -- MUST pass the request's own from_loopback, so that on a remote
-            request the REMOTE_SKIPPED_CLIENT_OVERRIDE_KEYS are ignored too.
+        from_loopback: Whether the overrides come from a trusted local
+            request. The default (True) layers every key, which is correct
+            for the common case of composing the user's own config
+            (client-side, in-process, a local server, or a controller). A
+            caller that applies a REMOTE client's config to the server --
+            i.e. handling an untrusted request -- MUST pass the request's own
+            from_loopback, so that on a remote request the
+            REMOTE_SKIPPED_CLIENT_OVERRIDE_KEYS are ignored too.
             Keyword-only, so this is a deliberate choice at every such site.
 
     Keeps this thread's active workspace unless the override names one, so a

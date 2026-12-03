@@ -367,7 +367,7 @@ auth:
     # X-SkyPilot-Proxy-Auth header on every request. When set, the API server
     # rejects requests that do not carry it (for example a pod in the cluster
     # connecting to the API server's ClusterIP Service directly, which could
-    # otherwise send any identity header, or none and be treated as admin).
+    # otherwise send any identity header).
     # Opt-in: leave both unset to keep the current behavior.
     # Configure the same value in your proxy. Treat it like an admin password.
     # Name of a Secret you manage in this namespace; the value is read from
@@ -381,7 +381,7 @@ auth:
     # Without a shared secret (upstreamSecretName / upstreamSecret above) or
     # networkPolicy.enabled, nothing stops other pods in the cluster from
     # connecting to the API server directly and bypassing your proxy: they can
-    # send any identity header (or none, and be treated as an administrator).
+    # send any identity header.
     # Unset (null): a new install refuses to deploy in that situation, and an
     # upgrade of an existing release only prints a warning. true: refuse on
     # upgrades too (recommended once protected). false: only warn, and accept
@@ -472,7 +472,8 @@ ingress:
   # (added as a proxy header by this chart). When auth is enforced at the
   # ingress (basic auth or oauth2-proxy), this makes the API server reject
   # requests that bypass the ingress, e.g., a pod in the cluster reaching the
-  # ClusterIP Service directly, which would otherwise be treated as an admin.
+  # ClusterIP Service directly, which would otherwise be treated as an admin
+  # with basic auth, or could send any identity header with oauth2-proxy.
   # Requires an ingress controller that allows the configuration-snippet
   # annotation (the ingress-nginx installed by this chart does).
   # @schema type: [boolean]

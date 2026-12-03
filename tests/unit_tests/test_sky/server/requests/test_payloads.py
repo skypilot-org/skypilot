@@ -18,10 +18,12 @@ def test_request_body_env_vars_includes_expected_keys(monkeypatch):
     monkeypatch.setenv(constants.ENV_VAR_DB_CONNECTION_URI, 'db-uri')
     monkeypatch.setenv(constants.ENV_VAR_AUTH_DB_TIMEOUT_SECONDS, '1000000')
     monkeypatch.setenv(constants.IMPERSONATE_USER_ENV_VAR, 'alice')
+    monkeypatch.setenv(constants.ENV_VAR_INTERNAL_AUTH_TOKEN, 'secret')
 
     monkeypatch.setattr(payloads.common, 'is_api_server_local', lambda: True)
     local_env = payloads.request_body_env_vars()
     assert server_env not in local_env
+    assert constants.ENV_VAR_INTERNAL_AUTH_TOKEN not in local_env
     assert local_env[
         skypilot_config.ENV_VAR_SKYPILOT_CONFIG] == '/tmp/config.yaml'
     assert constants.ENV_VAR_DB_CONNECTION_URI not in local_env
@@ -42,6 +44,7 @@ def test_request_body_env_vars_includes_expected_keys(monkeypatch):
     assert constants.CLIENT_USER_HASH_ENV_VAR not in remote_env
     assert constants.ENV_VAR_AUTH_DB_TIMEOUT_SECONDS not in remote_env
     assert constants.IMPERSONATE_USER_ENV_VAR not in remote_env
+    assert constants.ENV_VAR_INTERNAL_AUTH_TOKEN not in remote_env
 
 
 def test_request_body_env_vars_client_user_hash_with_basic_auth(monkeypatch):

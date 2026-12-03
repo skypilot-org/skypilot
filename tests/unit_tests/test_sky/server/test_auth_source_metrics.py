@@ -28,6 +28,10 @@ from sky.skylet import constants
 _HEADER = 'x-amzn-oidc-data'
 _AUTH_TOTAL = 'sky_apiserver_request_auth_total'
 _UNUSABLE_TOTAL = 'sky_apiserver_auth_proxy_header_unusable_total'
+_INTERNAL_TOKEN = 'b' * 32
+_INTERNAL_HEADERS = {
+    server_constants.INTERNAL_AUTH_HEADER.lower(): _INTERNAL_TOKEN
+}
 
 
 def _value(name, labels):
@@ -304,7 +308,11 @@ def _bare_request(state, client_host='10.0.0.1', headers=None):
     ({
         'auth_user': None,
         'auth_source': None
-    }, '127.0.0.1', None, 'loopback'),
+    }, '127.0.0.1', _INTERNAL_HEADERS, 'loopback'),
+    ({
+        'auth_user': None,
+        'auth_source': None
+    }, '127.0.0.1', None, 'none'),
     ({
         'auth_user': None,
         'auth_source': None
@@ -317,7 +325,12 @@ def _bare_request(state, client_host='10.0.0.1', headers=None):
     }, '10.0.0.1', None, 'none'),
     ({}, '10.0.0.1', None, 'none'),
 ])
-def test_get_auth_source_label(state, client_host, headers, expected):
+def test_get_auth_source_label(state, client_host, headers, expected,
+                               monkeypatch):
+    # Only a loopback peer with the internal token counts as loopback; one
+    # without it (e.g., kubectl port-forward) is anonymous.
+    monkeypatch.setenv(constants.ENV_VAR_INTERNAL_AUTH_TOKEN, _INTERNAL_TOKEN)
+    monkeypatch.delenv(constants.ENV_VAR_SERVER_LOCAL_ONLY, raising=False)
     request = _bare_request(state, client_host, headers)
     # pylint: disable=protected-access
     assert metrics._get_auth_source_label(request) == expected
