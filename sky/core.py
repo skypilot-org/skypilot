@@ -1808,6 +1808,9 @@ def realtime_kubernetes_gpu_availability(
         else:
             context_list = kubernetes_contexts
     else:
+        if not is_ssh:
+            # The context may be given by its display name.
+            context = clouds.Kubernetes.resolve_context(context)
         context_list = [context]
 
     def _realtime_kubernetes_gpu_availability_single(
@@ -2009,6 +2012,17 @@ def local_up(gpus: bool,
 def local_down(name: Optional[str] = None) -> None:
     """Tears down the Kubernetes cluster started by local_up."""
     kubernetes_deploy_utils.teardown_local_cluster(name)
+
+
+def kubernetes_node_info(
+        context: Optional[str] = None) -> models.KubernetesNodesInfo:
+    """Gets the node info of a Kubernetes context.
+
+    The context can be given by its name or by its display name.
+    """
+    if context is not None:
+        context = clouds.Kubernetes.resolve_context(context)
+    return kubernetes_utils.get_kubernetes_node_info(context)
 
 
 def get_all_contexts() -> List[str]:

@@ -1061,6 +1061,40 @@ def test_dashboard_config_endpoint_serializes_external_links(monkeypatch):
     }
 
 
+def test_dashboard_config_endpoint_returns_context_display_names(monkeypatch):
+    """/dashboard_config carries the configured context display names."""
+    from fastapi.testclient import TestClient
+
+    from sky import skypilot_config
+
+    def _get_nested(keys, default):
+        if tuple(keys) == ('kubernetes', 'context_configs'):
+            return {
+                'cluster-a1b2c3d4': {
+                    'display_name': 'training-prod'
+                },
+                'cluster-without-name': {
+                    'namespace': 'team-a'
+                },
+            }
+        return default
+
+    monkeypatch.setattr(skypilot_config, 'get_nested', _get_nested)
+    monkeypatch.setattr(server, '_get_local_contexts', lambda: [])
+
+    client = TestClient(server.app)
+    response = client.get('/dashboard_config')
+
+    assert response.status_code == 200
+    assert response.json() == {
+        'external_links': [],
+        'local_contexts': [],
+        'context_display_names': {
+            'cluster-a1b2c3d4': 'training-prod'
+        },
+    }
+
+
 def test_dashboard_config_endpoint_sanitizes_scope(monkeypatch):
     """/dashboard_config passes through valid scopes and drops bad ones.
 

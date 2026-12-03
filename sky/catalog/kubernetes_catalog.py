@@ -146,7 +146,8 @@ def _list_accelerators(
             # in-cluster context as the current context.
             context = kubernetes.in_cluster_context_name()
     else:
-        context = region_filter
+        # The filter may be a context display name.
+        context = sky_clouds.Kubernetes.resolve_context(region_filter)
     if context is None:
         return {}, {}, {}
 

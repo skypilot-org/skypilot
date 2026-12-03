@@ -19,6 +19,7 @@ from sky import skypilot_config
 from sky import task as task_lib
 from sky.adaptors import common as adaptors_common
 from sky.clouds import cloud as sky_cloud
+from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.usage import usage_lib
 from sky.utils import common
 from sky.utils import common_utils
@@ -57,6 +58,13 @@ def _create_table(field_names: List[str]) -> prettytable.PrettyTable:
         'border': True,
     }
     return log_utils.create_table(field_names, **table_kwargs)
+
+
+def _format_infra(resources: 'resources_lib.Resources') -> str:
+    """Formats the infra of resources as CLOUD (REGION/ZONE)."""
+    return resources.infra.formatted_str(
+        display_name=kubernetes_utils.get_region_display_name(
+            resources.cloud, resources.region))
 
 
 def _is_dag_resources_ordered(dag: 'dag_lib.Dag') -> bool:
@@ -810,7 +818,7 @@ class Optimizer:
             mem = format_number(mem_)
 
             # Format infra as CLOUD (REGION/ZONE)
-            infra = resources.infra.formatted_str()
+            infra = _format_infra(resources)
 
             return [
                 infra,
@@ -846,7 +854,7 @@ class Optimizer:
             vcpus = format_number(vcpus_)
             mem = format_number(mem_)
 
-            infra = resources.infra.formatted_str()
+            infra = _format_infra(resources)
 
             chosen_str = ''
             if chosen:
@@ -1331,7 +1339,7 @@ class Optimizer:
             spot = best_resources.get_spot_str()
 
             # Get infra string
-            infra = best_resources.infra.formatted_str()
+            infra = _format_infra(best_resources)
 
             row = [
                 task.name,

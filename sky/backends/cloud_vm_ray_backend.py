@@ -246,7 +246,9 @@ def _format_provision_failure_blocks(
     num_infra = len(resource_exceptions)
     lines = [f'Provision failures (tried {num_infra} infra):\n']
     for resource, exception in resource_exceptions.items():
-        infra = resource.infra.formatted_str()
+        infra = resource.infra.formatted_str(
+            display_name=kubernetes_utils.get_region_display_name(
+                resource.cloud, resource.region))
         resource_str = resources_utils.format_resource(resource,
                                                        simplified_only=True)[0]
         reason = str(exception)

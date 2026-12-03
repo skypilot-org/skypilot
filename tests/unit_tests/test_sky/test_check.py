@@ -619,3 +619,20 @@ class TestCheckWorkspacePermission:
     def test_skips_check_when_workspace_is_none(self, mock_check, _):
         sky_check.check(workspace=None)
         mock_check.assert_not_called()
+
+
+def test_context_details_show_display_name(monkeypatch):
+    """A configured display name is shown together with the context name."""
+    monkeypatch.setattr(sky_clouds.Kubernetes, 'existing_allowed_contexts',
+                        staticmethod(lambda: ['ctx-a', 'ctx-b']))
+    monkeypatch.setattr(sky_check.kubernetes_utils, 'get_context_display_names',
+                        lambda: {'ctx-a': 'training-prod'})
+    details = strip_ansi(
+        sky_check._format_context_details(sky_clouds.Kubernetes(),
+                                          show_details=True,
+                                          ctx2text={
+                                              'ctx-a': 'enabled.',
+                                              'ctx-b': 'enabled.'
+                                          }))
+    assert '├── training-prod (ctx-a): enabled.' in details
+    assert '└── ctx-b: enabled.' in details

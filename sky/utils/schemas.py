@@ -2185,6 +2185,15 @@ def get_config_schema():
                         # server-side validation.
                         'additionalProperties': _allow_additional_properties(),
                         'properties': {
+                            # A human-readable label for the context. Only
+                            # valid per context, so it is defined here
+                            # rather than in the shared schema that is
+                            # also applied at the top level.
+                            'display_name': {
+                                'type': 'string',
+                                'maxLength': 63,
+                                'pattern': '^[A-Za-z0-9][A-Za-z0-9._-]*$',
+                            },
                             **_CONTEXT_CONFIG_SCHEMA_KUBERNETES,
                             **_extra_kubernetes_properties,
                         },

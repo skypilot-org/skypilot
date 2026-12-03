@@ -393,6 +393,34 @@ function SlurmNodesCell({ nodes }) {
   );
 }
 
+// Display names configured for Kubernetes contexts on the API server
+// (kubernetes.context_configs.<context>.display_name), keyed by context name.
+function useContextDisplayNames() {
+  const [displayNames, setDisplayNames] = useState({});
+  useEffect(() => {
+    let cancelled = false;
+    getDashboardConfig()
+      .then((config) => {
+        const names = config?.contextDisplayNames;
+        if (!cancelled && names && Object.keys(names).length > 0) {
+          setDisplayNames(names);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  return displayNames;
+}
+
+// The label shown for a Kubernetes context: "<display name> (<context>)" when
+// a display name is configured, the context name otherwise.
+export function formatContextLabel(context, displayNames) {
+  const displayName = displayNames?.[context];
+  return displayName ? `${displayName} (${context})` : context;
+}
+
 // Reusable component for infrastructure sections (SSH Node Pool or Kubernetes)
 export function InfrastructureSection({
   title,
@@ -437,6 +465,7 @@ export function InfrastructureSection({
     (context) => (isSSH ? context.replace(/^ssh-/, '') : context),
     [isSSH]
   );
+  const contextDisplayNames = useContextDisplayNames();
 
   const contextNoun = isSSH ? 'pool' : isSlurm ? 'cluster' : 'context';
   const sectionRowKind = isSSH ? 'ssh' : isSlurm ? 'slurm' : 'k8s';
@@ -521,8 +550,13 @@ export function InfrastructureSection({
       true
     );
 
-    const displayName = contextDisplayName(context);
-    const rowId = displayName;
+    // The row id stays the context name: plugin slots and status lookups
+    // are keyed by it. Only the visible label carries the display name.
+    const rowId = contextDisplayName(context);
+    const displayName =
+      isSSH || isSlurm
+        ? rowId
+        : formatContextLabel(context, contextDisplayNames);
     const rowKind = isSSH ? 'ssh' : isSlurm ? 'slurm' : 'k8s';
     // Workspace annotation is shown only when the context is in more than
     // one workspace (a single "default" everywhere is noise).
@@ -2817,6 +2851,7 @@ export function GPUs() {
 
   // Selected context for subpage view
   const [selectedContext, setSelectedContext] = useState(null);
+  const contextDisplayNames = useContextDisplayNames();
 
   const fetchData = React.useCallback(
     async (options = { showLoadingIndicators: true }) => {
@@ -4333,7 +4368,9 @@ export function GPUs() {
           >
             {selectedContext.startsWith('ssh-')
               ? selectedContext.replace(/^ssh-/, '')
-              : selectedContext}
+              : slurmClusters.includes(selectedContext)
+                ? selectedContext
+                : formatContextLabel(selectedContext, contextDisplayNames)}
           </h1>
           <PluginSlot
             name="infra.contextDetail.headerActions"

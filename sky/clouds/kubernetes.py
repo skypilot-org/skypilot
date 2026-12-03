@@ -1796,6 +1796,24 @@ class Kubernetes(clouds.Cloud):
         return kubernetes_utils.KubernetesInstanceType.is_valid_instance_type(
             instance_type)
 
+    @classmethod
+    def resolve_context(cls, name: str) -> str:
+        """Resolves a context name or a display name to a context name.
+
+        Returns `name` unchanged if it is a context name, or if it is not the
+        display name of an allowed context.
+
+        Raises:
+            ValueError: if `name` is the display name of several contexts.
+        """
+        all_contexts = kubernetes_utils.get_all_kube_context_names()
+        if name in all_contexts:
+            return name
+        context = kubernetes_utils.resolve_context_name(
+            name, all_contexts,
+            Kubernetes.existing_allowed_contexts(silent=True))
+        return name if context is None else context
+
     def validate_region_zone(self, region: Optional[str], zone: Optional[str]):
         if region == kubernetes.in_cluster_context_name():
             # If running incluster, we set region to IN_CLUSTER_REGION
@@ -1805,10 +1823,28 @@ class Kubernetes(clouds.Cloud):
         all_contexts = kubernetes_utils.get_all_kube_context_names()
 
         if region and region not in all_contexts:
-            raise ValueError(
-                f'Context {region} not found in kubeconfig. Kubernetes only '
-                'supports context names as regions. Available '
-                f'contexts: {all_contexts}')
+            # The region may be a display name set with
+            # kubernetes.context_configs.<context>.display_name. Resolve it
+            # here, so that only context names are stored.
+            allowed_contexts = Kubernetes.existing_allowed_contexts(silent=True)
+            context = kubernetes_utils.resolve_context_name(
+                region, all_contexts, allowed_contexts)
+            if context is None:
+                display_names = kubernetes_utils.get_context_display_names()
+                allowed_display_names = sorted({
+                    display_names[ctx]
+                    for ctx in allowed_contexts
+                    if ctx in display_names
+                })
+                display_names_hint = ''
+                if allowed_display_names:
+                    display_names_hint = (
+                        f'. Available display names: {allowed_display_names}')
+                raise ValueError(
+                    f'Context {region} not found in kubeconfig. Kubernetes '
+                    'only supports context names as regions. Available '
+                    f'contexts: {all_contexts}{display_names_hint}')
+            region = context
         if zone is not None:
             raise ValueError('Kubernetes support does not support setting zone.'
                              ' Cluster used is determined by the kubeconfig.')

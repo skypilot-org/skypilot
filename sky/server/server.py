@@ -1663,7 +1663,7 @@ async def kubernetes_node_info(
         request_id=request.state.request_id,
         request_name=request_names.RequestName.KUBERNETES_NODE_INFO,
         request_body=kubernetes_node_info_body,
-        func=kubernetes_utils.get_kubernetes_node_info,
+        func=core.kubernetes_node_info,
         schedule_type=requests_lib.ScheduleType.SHORT,
         auth_user=request.state.auth_user,
     )
@@ -3387,6 +3387,11 @@ async def dashboard_config() -> Dict[str, Any]:
                     sanitized_entry['scope'] = valid_scope
             sanitized.append(sanitized_entry)
     dashboard_settings: Dict[str, Any] = {'external_links': sanitized}
+    # Labels for Kubernetes contexts, keyed by context name. Omitted when
+    # none is configured.
+    context_display_names = kubernetes_utils.get_context_display_names()
+    if context_display_names:
+        dashboard_settings['context_display_names'] = context_display_names
     try:
         # May probe each uncached context once (blocking k8s API calls);
         # keep it off the event loop. Failures must not break the rest of

@@ -4674,6 +4674,89 @@ def get_custom_config_k8s_contexts() -> List[str]:
     return [*contexts] or []
 
 
+def get_context_display_names() -> Dict[str, str]:
+    """Returns the configured display names, keyed by context name.
+
+    Display names are set with `kubernetes.context_configs.<ctx>.display_name`.
+    Contexts without a display name are not included.
+    """
+    context_configs = skypilot_config.get_nested(
+        ('kubernetes', 'context_configs'), {})
+    if not isinstance(context_configs, dict):
+        return {}
+    display_names = {}
+    for context, context_config in context_configs.items():
+        if not isinstance(context_config, dict):
+            continue
+        display_name = context_config.get('display_name')
+        if isinstance(display_name, str) and display_name:
+            display_names[context] = display_name
+    return display_names
+
+
+def get_context_display_name(context: Optional[str]) -> Optional[str]:
+    """Returns the configured display name of a context, if any."""
+    if context is None:
+        return None
+    return get_context_display_names().get(context)
+
+
+def get_region_display_name(cloud: Any, region: Optional[str]) -> Optional[str]:
+    """Returns the display name of a region, if it is a Kubernetes context.
+
+    Args:
+        cloud: A cloud object or cloud name. Display names only apply to
+            Kubernetes; for any other cloud, None is returned.
+        region: The region, which is the context name for Kubernetes.
+    """
+    if cloud is None or str(cloud).lower() != 'kubernetes':
+        return None
+    return get_context_display_name(region)
+
+
+def format_context_with_display_name(context: str) -> str:
+    """Formats a context for people: `<display name> (<context>)`."""
+    display_name = get_context_display_name(context)
+    if display_name is None:
+        return context
+    return f'{display_name} ({context})'
+
+
+def resolve_context_name(name: str, all_contexts: List[str],
+                         allowed_contexts: List[str]) -> Optional[str]:
+    """Resolves a context name or a display name to a context name.
+
+    A context name always takes precedence over a display name.
+
+    Args:
+        name: A context name or a display name.
+        all_contexts: All context names that exist.
+        allowed_contexts: The contexts whose display names can be used.
+
+    Returns:
+        The context name, or None if `name` is neither a context name nor
+        the display name of an allowed context.
+
+    Raises:
+        ValueError: if `name` is the display name of several contexts.
+    """
+    if name in all_contexts:
+        return name
+    display_names = get_context_display_names()
+    matches = [
+        context for context in allowed_contexts
+        if display_names.get(context) == name
+    ]
+    if len(matches) > 1:
+        raise ValueError(
+            f'Display name {name!r} is used by multiple contexts: '
+            f'{", ".join(matches)}. Specify the context name instead, '
+            f'e.g. --infra k8s/{matches[0]}')
+    if matches:
+        return matches[0]
+    return None
+
+
 # Mapping of known spot label keys and values for different cluster types
 # Add new cluster types here if they support spot instances along with the
 # corresponding spot label key and value.
@@ -4823,6 +4906,10 @@ def get_kubernetes_node_info(
     never affects what this function returns.
     """
     nodes_info = _get_kubernetes_node_info(context)
+    display_name = get_context_display_name(context)
+    if display_name is not None:
+        # Copy instead of mutating: the result may be shared with a provider.
+        nodes_info = dataclasses.replace(nodes_info, display_name=display_name)
     try:
         # usage_lib's capacity collector calls this module; defer the import
         # until both modules have finished initializing.

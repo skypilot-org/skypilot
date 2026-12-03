@@ -20,6 +20,7 @@ from sky.adaptors import coreweave
 from sky.adaptors import huggingface
 from sky.adaptors import vastdata
 from sky.clouds import cloud as sky_cloud
+from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.skylet import constants
 from sky.utils import common_utils
 from sky.utils import registry
@@ -747,8 +748,11 @@ def _format_context_details(cloud: Union[str, sky_clouds.Cloud],
             # context name. Once we have a separate kubeconfig for SSH,
             # this will not be required.
             cleaned_context = common_utils.removeprefix(context, 'ssh-')
-        else:
+        elif isinstance(cloud_type, sky_clouds.Slurm):
             cleaned_context = context
+        else:
+            cleaned_context = (
+                kubernetes_utils.format_context_with_display_name(context))
         symbol = (ux_utils.INDENT_LAST_SYMBOL if i == len(filtered_contexts) -
                   1 else ux_utils.INDENT_SYMBOL)
         text_suffix = ''
