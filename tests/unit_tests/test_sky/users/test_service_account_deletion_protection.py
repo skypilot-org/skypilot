@@ -42,6 +42,7 @@ class TestServiceAccountDeletionProtection:
         }
 
     @pytest.mark.asyncio
+    @mock.patch('sky.users.server.global_user_state.get_user')
     @mock.patch('sky.users.server.global_user_state.get_service_account_token')
     @mock.patch(
         'sky.users.server.permission.permission_service.check_service_account_token_permission'
@@ -51,11 +52,13 @@ class TestServiceAccountDeletionProtection:
         'sky.users.server.global_user_state.delete_service_account_token')
     async def test_delete_service_account_token_success_no_active_resources(
             self, mock_delete_token, mock_delete_user, mock_check_permission,
-            mock_get_token, mock_request, sample_service_account_token):
+            mock_get_token, mock_get_user, mock_request,
+            sample_service_account_token):
         """Test successful service account token deletion when no active resources exist."""
         # Setup mocks
         mock_get_token.return_value = sample_service_account_token
         mock_check_permission.return_value = True
+        mock_get_user.return_value = mock.Mock()  # The account exists.
         mock_delete_user.return_value = None  # No exception means no active resources
         mock_delete_token.return_value = True
 
