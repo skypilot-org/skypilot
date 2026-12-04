@@ -3713,11 +3713,15 @@ Valid daemon names are:
 ``log_level``
     Log level to set for the daemon. Valid values are ``DEBUG``, ``INFO`` and ``WARNING``.
 
+``interval_seconds``
+    Seconds between runs, for daemons that support it. For ``skypilot-status-refresh-daemon`` (default ``60``), each run queries every cluster's cloud; raise it to cut load on shared schedulers such as Slurm.
+
 .. code-block:: yaml
 
   daemons:
     skypilot-status-refresh-daemon:
       log_level: DEBUG
+      interval_seconds: 600
     skypilot-volume-status-refresh-daemon:
       log_level: INFO
     managed-job-status-refresh-daemon:
