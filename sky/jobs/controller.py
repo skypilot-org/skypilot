@@ -4891,7 +4891,10 @@ async def main(controller_uuid: str):
                              deadline_loop_task)
     except Exception as e:  # pylint: disable=broad-except
         logger.error(f'Controller server crashed: {e}')
-        sys.exit(1)
+        # Not sys.exit(): asyncio.run() would then cancel every job loop, which
+        # records CANCELLING and tears down the cluster. A hard exit leaves the
+        # jobs for recovery, as when the process is killed.
+        os._exit(1)  # pylint: disable=protected-access
 
 
 if __name__ == '__main__':
