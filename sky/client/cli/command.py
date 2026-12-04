@@ -4544,6 +4544,25 @@ def _show_gpus_impl(
     if show_all and accelerator_str is not None:
         raise click.UsageError('--all is only allowed without a GPU name.')
 
+    name = accelerator_str
+    quantity = None
+    if accelerator_str is not None:
+        accelerator_split = accelerator_str.split(':')
+        if len(accelerator_split) > 2:
+            raise click.UsageError(
+                f'Invalid accelerator string {accelerator_str}. '
+                'Expected format: <accelerator_name>[:<quantity>].')
+        if len(accelerator_split) == 2:
+            name, quantity_str = accelerator_split
+            try:
+                quantity = int(quantity_str)
+                if quantity <= 0:
+                    raise ValueError('Quantity cannot be non-positive integer.')
+            except ValueError as invalid_quantity:
+                raise click.UsageError(
+                    f'Invalid accelerator quantity {quantity_str}. '
+                    'Expected a positive integer.') from invalid_quantity
+
     # Kubernetes specific bools
     enabled_clouds = sdk.get(sdk.enabled_clouds())
     cloud_is_kubernetes = isinstance(
@@ -4566,12 +4585,6 @@ def _show_gpus_impl(
                               (cloud_name is None or cloud_is_ssh))
 
     if output_format == flags.OUTPUT_FORMAT_JSON:
-        name, quantity = None, None
-        if accelerator_str is not None:
-            parts = accelerator_str.split(':')
-            name = parts[0]
-            if len(parts) == 2:
-                quantity = int(parts[1])
         result = sdk.stream_and_get(
             sdk.list_accelerators(gpus_only=True,
                                   name_filter=name,
@@ -5230,8 +5243,6 @@ def _show_gpus_impl(
         other_table = log_utils.create_table(
             ['OTHER_GPU', 'AVAILABLE_QUANTITIES'])
 
-        name, quantity = None, None
-
         # Optimization - do not poll for Kubernetes API for fetching
         # common GPUs because that will be fetched later for the table after
         # common GPUs.
@@ -5360,28 +5371,6 @@ def _show_gpus_impl(
                     yield k8s_messages
                     yield slurm_messages
                 return
-        else:
-            # Parse accelerator string
-            accelerator_split = accelerator_str.split(':')
-            if len(accelerator_split) > 2:
-                raise click.UsageError(
-                    f'Invalid accelerator string {accelerator_str}. '
-                    'Expected format: <accelerator_name>[:<quantity>].')
-            if len(accelerator_split) == 2:
-                name = accelerator_split[0]
-                # Check if quantity is valid
-                try:
-                    quantity = int(accelerator_split[1])
-                    if quantity <= 0:
-                        raise ValueError(
-                            'Quantity cannot be non-positive integer.')
-                except ValueError as invalid_quantity:
-                    raise click.UsageError(
-                        f'Invalid accelerator quantity {accelerator_split[1]}. '
-                        'Expected a positive integer.') from invalid_quantity
-            else:
-                name, quantity = accelerator_str, None
-
         print_section_titles = False
         stop_iter = False
         prev_print_section_titles = False
