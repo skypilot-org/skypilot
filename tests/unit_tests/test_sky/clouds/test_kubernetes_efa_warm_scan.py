@@ -43,6 +43,8 @@ def _node(gpu_name, gpu_count, efa_count, label_key=_GPU_LABEL):
     if efa_count is not None:
         allocatable[_EFA_RESOURCE] = str(efa_count)
     node.status.allocatable = allocatable
+    node.is_ready.return_value = True
+    node.is_cordoned.return_value = False
     return node
 
 
@@ -134,6 +136,20 @@ def test_matching_accelerator_among_several_warm_nodes():
     }, (f'should have used the l4 node, not the h100 one; got {meta}')
 
 
+@pytest.mark.parametrize('not_ready, cordoned', [(True, False), (False, True)])
+def test_unavailable_matching_node_does_not_hide_a_schedulable_node(
+        not_ready, cordoned):
+    """A NotReady or cordoned node must not determine the EFA request."""
+    unavailable = _node('l4', 8, None)
+    unavailable.is_ready.return_value = not not_ready
+    unavailable.is_cordoned.return_value = cordoned
+    _, meta = _detect([unavailable, _node('l4', 8, 1)],
+                      acc_type='L4',
+                      acc_count=8,
+                      label_values=['l4'])
+    assert meta == {'efa_count': 1}
+
+
 @pytest.mark.parametrize('label_value', ['', 'not-an-accelerator'])
 def test_node_outside_the_affinity_is_not_used(label_value):
     """An empty or unrecognized label value is outside the affinity too.
@@ -166,3 +182,29 @@ def test_gfd_labelled_p5_still_matches_a_plain_h100_request():
     assert meta == {
         'efa_count': 32
     }, (f'GFD-labelled p5 must satisfy an H100 request; got {meta}')
+
+
+@pytest.mark.parametrize('efa_count', [None, 0])
+def test_matching_non_efa_node_does_not_use_catalog(efa_count):
+    with mock.patch.object(ck.Kubernetes,
+                           '_derive_efa_count_from_catalog',
+                           return_value=32) as derived:
+        net, meta = _detect([_node('h100', 8, efa_count)],
+                            acc_type='H100',
+                            acc_count=8,
+                            label_values=['h100'],
+                            autoscaler='karpenter')
+    derived.assert_not_called()
+    assert (net, meta) == (ck.KubernetesHighPerformanceNetworkType.NONE, None)
+
+
+def test_non_efa_node_does_not_hide_later_efa_node():
+    net, meta = _detect(
+        [_node('h100', 8, None), _node('h100', 8, 32)],
+        acc_type='H100',
+        acc_count=8,
+        label_values=['h100'],
+        autoscaler='karpenter')
+    assert (net, meta) == (ck.KubernetesHighPerformanceNetworkType.AWS_EFA, {
+        'efa_count': 32
+    })

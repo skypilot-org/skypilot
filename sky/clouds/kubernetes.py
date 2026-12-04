@@ -2365,11 +2365,13 @@ class Kubernetes(clouds.Cloud):
         # so this stays True on a scale-from-zero cluster where only system
         # nodes are up -- letting the fallback below still derive an EFA count.
         saw_aws_efa_node = False
+        saw_matching_non_efa_node = False
 
         try:
             nodes = kubernetes_utils.get_kubernetes_nodes(
                 context=context, consistency=reads.CACHED)
             for node in nodes:
+                node_is_schedulable = node.is_ready() and not node.is_cordoned()
                 if node.metadata.labels:
                     # Check for Nebius clusters
                     for label_key, _ in node.metadata.labels.items():
@@ -2399,6 +2401,8 @@ class Kubernetes(clouds.Cloud):
                             network_type = (
                                 KubernetesHighPerformanceNetworkType.AWS_EFA)
                             saw_aws_efa_node = True
+                            if not node_is_schedulable:
+                                break
                             metadata: Optional[Dict[str, Any]] = None
                             # Only check for AWS EFA count if GPU is specified
                             if (not k8s_acc_label_key or not k8s_resource_key or
@@ -2438,7 +2442,8 @@ class Kubernetes(clouds.Cloud):
                                     metadata = {'efa_count': efa_count}
                                     return (network_type, metadata)
                             # No EFA available, but it's an AWS node
-                            return (network_type, metadata)
+                            saw_matching_non_efa_node = True
+                            continue
 
                     # Check for GKE clusters with specific GPUDirect variants
                     machine_family = node.metadata.labels.get(
@@ -2529,8 +2534,9 @@ class Kubernetes(clouds.Cloud):
         # hosted catalog predating the MaximumEfaInterfaces column, or an
         # accelerator/instance it can't resolve -- rather than reporting an EFA
         # fabric it can't size.
-        if (saw_aws_efa_node and autoscaler_type is not None and
-                acc_type is not None and acc_count):
+        if (saw_aws_efa_node and not saw_matching_non_efa_node and
+                autoscaler_type is not None and acc_type is not None and
+                acc_count):
             derived_efa = cls._derive_efa_count_from_catalog(
                 acc_type, acc_count)
             if derived_efa is not None:
