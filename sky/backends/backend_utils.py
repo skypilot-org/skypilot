@@ -248,6 +248,19 @@ _RAY_YAML_KEYS_TO_RESTORE_EXCEPTIONS = [
     ('available_node_types', 'ray_head_default', 'node_config',
      'deployment_spec'),
 ]
+# Kubernetes RBAC objects a workload cluster's relaunch takes from the new
+# render, including leaving out what it leaves out: restoring them would
+# re-create the broad bindings older releases gave the workload account.
+_K8S_WORKLOAD_RBAC_KEYS_FROM_NEW_RENDER = (
+    'autoscaler_role',
+    'autoscaler_role_binding',
+    'autoscaler_cluster_role',
+    'autoscaler_cluster_role_binding',
+    'autoscaler_skypilot_system_role',
+    'autoscaler_skypilot_system_role_binding',
+    'autoscaler_ingress_role',
+    'autoscaler_ingress_role_binding',
+)
 # These keys are expected to change when provisioning on an existing cluster,
 # but they don't actually represent a change that requires re-provisioning the
 # cluster.  If the cluster yaml is the same except for these keys, we can safely
@@ -680,8 +693,12 @@ def _log_pinned_ray_version(cluster_name: str, ray_version: str,
 
 
 def _replace_yaml_dicts(
-        new_yaml: str, old_yaml: str, restore_key_names: Set[str],
-        restore_key_names_exceptions: Sequence[Tuple[str, ...]]) -> str:
+    new_yaml: str,
+    old_yaml: str,
+    restore_key_names: Set[str],
+    restore_key_names_exceptions: Sequence[Tuple[str, ...]],
+    provider_keys_from_new: Sequence[str] = ()
+) -> str:
     """Replaces 'new' with 'old' for all keys in restore_key_names.
 
     The replacement will be applied recursively and only for the blocks
@@ -690,8 +707,14 @@ def _replace_yaml_dicts(
 
     The restore_key_names_exceptions is a list of key names that should not
     be restored, i.e. those keys will be reset to the value in 'new' YAML
-    tree after the replacement.
+    tree after the replacement. provider_keys_from_new are 'provider' keys
+    always taken from 'new', and removed if 'new' lacks them; only when both
+    provider blocks name the same autoscaler_service_account.
     """
+
+    def _service_account(provider: Dict[str, Any]) -> Optional[str]:
+        account = provider.get('autoscaler_service_account') or {}
+        return (account.get('metadata') or {}).get('name')
 
     def _restore_block(new_block: Dict[str, Any], old_block: Dict[str, Any]):
         for key, value in new_block.items():
@@ -706,6 +729,7 @@ def _replace_yaml_dicts(
 
     new_config = yaml_utils.safe_load(new_yaml)
     old_config = yaml_utils.safe_load(old_yaml)
+    new_provider = dict(new_config.get('provider') or {})
     excluded_results = {}
     # Find all key values excluded from restore
     for exclude_restore_key_name_list in restore_key_names_exceptions:
@@ -738,7 +762,29 @@ def _replace_yaml_dicts(
                 curr[key] = {}
             curr = curr[key]
         curr[exclude_restore_key_name[-1]] = value
+    provider = new_config.get('provider')
+    # The restored pods keep the old account; RBAC rendered for another one
+    # would bind an account this cluster does not run as.
+    if (isinstance(provider, dict) and
+            _service_account(provider) == _service_account(new_provider)):
+        for key in provider_keys_from_new:
+            if key in new_provider:
+                provider[key] = new_provider[key]
+            else:
+                provider.pop(key, None)
     return yaml_utils.dump_yaml_str(new_config)
+
+
+def _restore_existing_cluster_yaml(cluster_name: str, new_yaml: str,
+                                   old_yaml: str) -> str:
+    """The new render with an existing cluster's launch fields restored."""
+    # A controller keeps its restored RBAC: one older than its own
+    # account still runs as the workload account and needs those bindings.
+    rbac_from_new = (() if common.is_controller_name(cluster_name) else
+                     _K8S_WORKLOAD_RBAC_KEYS_FROM_NEW_RENDER)
+    return _replace_yaml_dicts(
+        new_yaml, old_yaml, _RAY_YAML_KEYS_TO_RESTORE_FOR_BACK_COMPATIBILITY,
+        _RAY_YAML_KEYS_TO_RESTORE_EXCEPTIONS, rbac_from_new)
 
 
 def get_expirable_clouds(
@@ -1628,10 +1674,8 @@ def write_cluster_config(
     if old_yaml_content is not None and keep_launch_fields_in_existing_config:
         with open(tmp_yaml_path, 'r', encoding='utf-8') as f:
             new_yaml_content = f.read()
-        restored_yaml_content = _replace_yaml_dicts(
-            new_yaml_content, old_yaml_content,
-            _RAY_YAML_KEYS_TO_RESTORE_FOR_BACK_COMPATIBILITY,
-            _RAY_YAML_KEYS_TO_RESTORE_EXCEPTIONS)
+        restored_yaml_content = _restore_existing_cluster_yaml(
+            cluster_name, new_yaml_content, old_yaml_content)
         with open(tmp_yaml_path, 'w', encoding='utf-8') as f:
             f.write(restored_yaml_content)
 

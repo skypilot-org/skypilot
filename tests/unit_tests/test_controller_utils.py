@@ -1418,6 +1418,37 @@ def test_shared_bucket_upload_paths_are_scoped_per_workspace(
 
 
 @pytest.mark.parametrize('name', [
+    'sky_jobs_controller_x',
+    'Sky-Jobs-Controller-x',
+    'sky.serve.controller.x',
+])
+def test_controller_look_alike_name_is_refused(name):
+    """Its name on the cloud would carry a controller prefix, which pod labels
+    are matched by."""
+    with pytest.raises(exceptions.NotSupportedError, match='lowercased'):
+        controller_utils.check_cluster_name_not_controller(name)
+
+
+@pytest.mark.parametrize('name', [
+    None,
+    'my-cluster',
+    'sky-jobs-controllerx',
+    'jobs_controller',
+    'sky_job_controller_x',
+])
+def test_ordinary_names_are_accepted(name):
+    controller_utils.check_cluster_name_not_controller(name)
+
+
+def test_real_controller_names_are_refused_with_the_plain_hint():
+    for controller in controller_utils.Controllers:
+        name = controller.value.cluster_name
+        with pytest.raises(exceptions.NotSupportedError) as e:
+            controller_utils.check_cluster_name_not_controller(name)
+        assert 'lowercased' not in str(e.value)
+
+
+@pytest.mark.parametrize('name', [
     'sky-jobs-controller-attacker',
     'sky-serve-controller-attacker',
     'sky-jobs-controller-a_b',

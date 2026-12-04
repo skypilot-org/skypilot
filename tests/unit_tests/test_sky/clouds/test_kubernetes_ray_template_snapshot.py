@@ -764,8 +764,8 @@ def test_controller_prefix_resolves_to_the_controller_identity() -> None:
 
     assert common.is_controller_name('sky-jobs-controller-abc123')
     assert common.is_controller_name('sky-serve-controller-abc123')
-    # name_on_cloud is transformed and never carries the prefix; reading it
-    # instead of display_name would make the check silently always False.
+    # name_on_cloud is not guaranteed to keep the prefix, so the identity
+    # branch reads display_name.
     assert not common.is_controller_name('my-cluster')
     assert not common.is_controller_name('jobs-controller')
 
@@ -798,3 +798,77 @@ def test_kubernetes_ray_template_render_is_deterministic(
     first = _normalize(_render(copy.deepcopy(variables)))
     second = _normalize(_render(copy.deepcopy(variables)))
     assert first == second
+
+
+def test_workload_cluster_binds_the_narrow_role() -> None:
+    """Workload clusters get their own Role and binding; controllers don't.
+
+    The workload objects take new names because roleRef is immutable: an older
+    provisioner patching the historical binding's roleRef would fail its
+    launch. The controller's must not move, or running controllers would lose
+    their permissions on the first workload launch after an upgrade.
+    """
+    workload = yaml.safe_load(_render(_build_variables('base_cpu')))['provider']
+    role = workload['autoscaler_role']
+    assert role['metadata']['name'] == kubernetes_utils.WORKLOAD_ROLE_NAME
+    assert role['rules'] == kubernetes_utils.WORKLOAD_ROLE_RULES
+    binding = workload['autoscaler_role_binding']
+    assert binding['metadata']['name'] == (
+        kubernetes_utils.WORKLOAD_ROLE_BINDING_NAME)
+    assert binding['roleRef'] == {
+        'apiGroup': 'rbac.authorization.k8s.io',
+        'kind': 'Role',
+        'name': kubernetes_utils.WORKLOAD_ROLE_NAME,
+    }
+
+    controller = yaml.safe_load(_render(
+        _build_variables('controller')))['provider']
+    assert controller['autoscaler_role']['metadata'][
+        'name'] == 'skypilot-service-account-role'
+    assert controller['autoscaler_role']['rules'] == [{
+        'apiGroups': ['*'],
+        'resources': ['*'],
+        'verbs': ['*']
+    }]
+    assert controller['autoscaler_role_binding']['metadata']['name'] == (
+        f'{kubernetes_utils.CONTROLLER_SERVICE_ACCOUNT_NAME}-role-binding')
+    assert controller['autoscaler_role_binding']['roleRef'][
+        'name'] == 'skypilot-service-account-role'
+
+
+# Writes a workload pod may make, each needed by autodown.
+_ALLOWED_WORKLOAD_WRITES = {
+    ('', 'events', 'create'),
+    ('scheduling.run.ai', 'podgroups', 'patch'),
+}
+_FORBIDDEN_WORKLOAD_VERBS = {
+    'create', 'update', 'patch', 'escalate', 'bind', 'impersonate', '*'
+}
+_FORBIDDEN_WORKLOAD_RESOURCES = {
+    'secrets', 'configmaps', 'serviceaccounts', 'pods/exec', 'pods/attach', '*'
+}
+
+
+@pytest.mark.parametrize(
+    'case_name',
+    [name for name, case in CASES.items() if not case.get('k8s_is_controller')])
+def test_workload_role_grants_no_escalation_path(case_name: str) -> None:
+    """Every pod holds this Role, so it must not let a pod widen its access.
+
+    Creating pods, reading secrets or touching RBAC each hands a pod every
+    permission in the namespace; the golden alone would accept such a rule
+    after a careless UPDATE_SNAPSHOT=1.
+    """
+    rules = yaml.safe_load(_render(
+        _build_variables(case_name)))['provider']['autoscaler_role']['rules']
+    for rule in rules:
+        groups = rule.get('apiGroups') or []
+        resources = rule.get('resources') or []
+        assert '*' not in groups and 'rbac.authorization.k8s.io' not in groups
+        assert not _FORBIDDEN_WORKLOAD_RESOURCES & set(resources), rule
+        for group in groups:
+            for resource in resources:
+                for verb in rule.get('verbs') or []:
+                    if verb in _FORBIDDEN_WORKLOAD_VERBS:
+                        assert (group, resource,
+                                verb) in _ALLOWED_WORKLOAD_WRITES, rule

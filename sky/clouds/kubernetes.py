@@ -1200,8 +1200,8 @@ class Kubernetes(clouds.Cloud):
 
         # A controller cluster provisions other clusters, so its pod needs
         # cluster-scoped permissions no pod running user code should hold.
-        # Match on the *display* name: name_on_cloud is transformed and never
-        # carries the controller prefixes.
+        # Match on the *display* name: name_on_cloud is transformed and keeps
+        # the prefixes only where the cloud's name limit is long enough.
         #
         # This makes check_cluster_name_not_controller() (controller_utils)
         # load-bearing for a permission boundary: it is what stops a user
@@ -1239,7 +1239,11 @@ class Kubernetes(clouds.Cloud):
             # keep working; it gets no token and no roles.
             k8s_service_account_name = (
                 kubernetes_utils.DEFAULT_SERVICE_ACCOUNT_NAME)
-        elif k8s_service_account_name in (lc, sa, no_upload):
+        elif (k8s_service_account_name in (lc, sa, no_upload) or
+              k8s_service_account_name
+              in kubernetes_utils.MANAGED_SERVICE_ACCOUNT_NAMES):
+            # Naming one of SkyPilot's own accounts means SERVICE_ACCOUNT:
+            # SkyPilot reconciles them, so each kind of cluster gets its own.
             # Use the default service account if remote identity is not set.
             # For LOCAL_CREDENTIALS, this is for in-cluster authentication
             # which needs a serviceaccount (specifically for SSH node pools
@@ -1247,10 +1251,20 @@ class Kubernetes(clouds.Cloud):
             # like to support exec-auth when the user is also using SSH infra)
             # For NO_UPLOAD, we don't upload credentials but still need a
             # service account for pod creation.
+            requested = k8s_service_account_name
             k8s_service_account_name = (
                 kubernetes_utils.CONTROLLER_SERVICE_ACCOUNT_NAME
                 if is_controller else
                 kubernetes_utils.DEFAULT_SERVICE_ACCOUNT_NAME)
+            if (requested in kubernetes_utils.MANAGED_SERVICE_ACCOUNT_NAMES and
+                    requested != k8s_service_account_name):
+                logger.info(f'`remote_identity: {requested}` names one of '
+                            'SkyPilot\'s own service accounts; cluster '
+                            f'{cluster_name.display_name!r} gets '
+                            f'{k8s_service_account_name!r}, the one for its '
+                            'kind of cluster, unless it already exists: an '
+                            'existing cluster keeps the account it was '
+                            'launched with.')
         else:
             # An operator-supplied account owns its own permissions; SkyPilot
             # creates and reconciles nothing for it, controller or not.

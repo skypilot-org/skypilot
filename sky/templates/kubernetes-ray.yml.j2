@@ -100,10 +100,9 @@ provider:
     # Role created by the autoscaler for the head node pod that it runs in.
     # If this field isn't provided, the role referenced in
     # autoscaler_role_binding must exist and have at least these permissions.
-    # The one object deliberately NOT named after the account: its rules are
-    # identical for both, so they share it and differ only in their bindings.
-    # Renaming it would also rename the workload's, making an upgrade
-    # non-trivial for no benefit.
+    {% if k8s_is_controller %}
+    # The controller keeps the historical name: pods it started before an
+    # upgrade still hold a binding to it.
     autoscaler_role:
         kind: Role
         apiVersion: rbac.authorization.k8s.io/v1
@@ -118,6 +117,35 @@ provider:
         - apiGroups: ["*"]
           resources: ["*"]
           verbs: ["*"]
+    {% else %}
+    # A workload pod's token is only used by autodown, so this grants exactly
+    # what teardown calls. Keep in sync with WORKLOAD_ROLE_RULES in
+    # sky/provision/kubernetes/utils.py.
+    autoscaler_role:
+        kind: Role
+        apiVersion: rbac.authorization.k8s.io/v1
+        metadata:
+            labels:
+                parent: skypilot
+            name: skypilot-workload-role
+        rules:
+        - apiGroups: [""]
+          resources: ["pods"]
+          verbs: ["get", "list", "delete"]
+        - apiGroups: [""]
+          resources: ["services"]
+          verbs: ["get", "list", "delete", "deletecollection"]
+        - apiGroups: ["apps"]
+          resources: ["deployments"]
+          verbs: ["get", "list"]
+        - apiGroups: [""]
+          resources: ["events"]
+          verbs: ["create"]
+        # KAI gang size, lowered before a multi-node autodown.
+        - apiGroups: ["scheduling.run.ai"]
+          resources: ["podgroups"]
+          verbs: ["patch"]
+    {% endif %}
 
     # RoleBinding created by the autoscaler for the head node pod that it runs
     # in. If this field isn't provided, the head pod config below must contain
@@ -128,19 +156,20 @@ provider:
         metadata:
             labels:
                 parent: skypilot
-            # Named after the account, not fixed: controller and workload
-            # clusters share this Role but must not share the binding --
-            # _configure_autoscaler_role_binding patches on a subject
-            # mismatch, so one fixed name would have the two kinds of launch
-            # take the binding from each other. A workload cluster still
-            # renders the historical name, so upgrades are a no-op for it.
+            # Named after the account so two accounts' launches never patch
+            # each other's binding; the workload one has a new name because
+            # roleRef is immutable.
+            {% if k8s_is_controller %}
             name: {{k8s_service_account_name}}-role-binding
+            {% else %}
+            name: {{k8s_service_account_name}}-workload-role-binding
+            {% endif %}
         subjects:
         - kind: ServiceAccount
           name: {{k8s_service_account_name}}
         roleRef:
             kind: Role
-            name: skypilot-service-account-role
+            name: {{ "skypilot-service-account-role" if k8s_is_controller else "skypilot-workload-role" }}
             apiGroup: rbac.authorization.k8s.io
 
     # Provisioner-only: a controller cluster bootstraps the FUSE device

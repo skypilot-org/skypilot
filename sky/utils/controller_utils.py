@@ -477,13 +477,24 @@ def check_cluster_name_not_controller(
     Returns:
       None, if the cluster name is not a controller name.
     """
+    if cluster_name is None:
+        return
+    # Also refuse look-alikes such as `sky_jobs_controller_x`: name_on_cloud
+    # lowercases and maps '_' and '.' to '-', so they would carry the prefix
+    # that pods and labels on the cloud are matched by.
+    on_cloud = common_utils.make_cluster_name_on_cloud(cluster_name,
+                                                       max_length=None,
+                                                       add_user_hash=False)
     # Not from_name(expect_exact_match=False): on a mismatch it records the
     # name as the real controller's, in a process the server reuses across
     # requests, so a rejected name would become the next controller launched.
-    controller = Controllers.from_prefix(cluster_name)
-    if cluster_name is None or controller is None:
+    controller = Controllers.from_prefix(on_cloud)
+    if controller is None:
         return
     msg = controller.value.check_cluster_name_hint(cluster_name)
+    if on_cloud != cluster_name:
+        msg += (' On the cloud, cluster names are lowercased and \'_\' and '
+                '\'.\' become \'-\'.')
     if operation_str is not None:
         msg += f' {operation_str} is not allowed.'
     with ux_utils.print_exception_no_traceback():

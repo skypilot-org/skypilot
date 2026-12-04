@@ -17,9 +17,9 @@ def is_controller_name(cluster_name: str) -> bool:
     """Whether a cluster's *display* name is one of SkyPilot's controllers.
 
     Lives next to the prefixes so the two stay in step; ``Controllers.
-    from_name`` matches on the same two constants. Takes the display name --
-    ``name_on_cloud`` is transformed and never carries these prefixes, so
-    passing it yields a check that is silently always False.
+    from_name`` matches on the same two constants. Takes the display name:
+    ``name_on_cloud`` is not guaranteed to keep these prefixes. On Kubernetes
+    its 42-character limit does keep them, which the RBAC cleanup relies on.
     """
     return cluster_name.startswith(
         (SKY_SERVE_CONTROLLER_PREFIX, JOB_CONTROLLER_PREFIX))
