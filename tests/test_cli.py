@@ -717,8 +717,18 @@ class DummyCloudError(exceptions.CloudError):
         )
 
 
+_DENIED_TEXT = "Cluster 'sky-nebius-fail' is managed by the API server"
+
+
+@pytest.mark.parametrize(
+    "error,reason,exit_code",
+    [(DummyCloudError, "UNAUTHENTICATED", None),
+     (lambda: exceptions.PermissionDeniedError(_DENIED_TEXT),
+      "managed by the API server", 1)],
+    ids=["cloud", "permission"])
 @pytest.mark.parametrize("mode", ["down", "stop", "autostop"])
-def test_batch_continues_on_errors_helper(monkeypatch, capsys, mode):
+def test_batch_continues_on_errors_helper(monkeypatch, capsys, mode, error,
+                                          reason, exit_code):
     monkeypatch.setenv("RICH_FORCE_TERMINAL", "1")
     monkeypatch.setenv("RICH_PROGRESS_NO_CLEAR", "1")
     monkeypatch.setenv("TERM", "xterm-256color")
@@ -728,7 +738,7 @@ def test_batch_continues_on_errors_helper(monkeypatch, capsys, mode):
 
     def fake_down(name, purge=False, graceful=False, graceful_timeout=None):
         if name == "sky-nebius-fail":
-            raise DummyCloudError()
+            raise error()
 
     def fake_stop(name, purge=False, graceful=False, graceful_timeout=None):
         return fake_down(name, purge=purge)
@@ -776,14 +786,21 @@ def test_batch_continues_on_errors_helper(monkeypatch, capsys, mode):
             "status": None
         } for n in names])
 
-    command._down_or_stop_clusters(**kwargs)
+    if exit_code is None:
+        command._down_or_stop_clusters(**kwargs)
+    else:
+        with pytest.raises(SystemExit) as e:
+            command._down_or_stop_clusters(**kwargs)
+        assert e.value.code == exit_code
 
     captured = capsys.readouterr()
 
     out_raw = (captured.out + captured.err).replace("\r", "\n")
     out = strip_ansi(out_raw)
 
-    assert re.search(r"nebius.*UNAUTHENTICATED", out, re.I)
+    assert re.search(f"nebius.*{reason}", out, re.I)
+    # --purge does not get past a permission error.
+    assert ("--purge" in out) == (mode == "down" and exit_code is None)
     assert "Summary:" in out
     assert "✗ Failed: sky-nebius-fail" in out
     assert "Failed:" in out

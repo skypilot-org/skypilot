@@ -18,6 +18,7 @@ from sky.usage import usage_lib
 from sky.users import permission
 from sky.users import resolver as user_resolver
 from sky.utils import annotations
+from sky.utils import common
 from sky.utils import common_utils
 from sky.utils import config_utils
 from sky.utils import locks
@@ -1085,8 +1086,10 @@ def check_cluster_write_permission(user: models.User,
 
     Raises:
         PermissionDeniedError: If the user cannot access the cluster's
-            workspace.
+            workspace, or the cluster is server-owned and the user is not an
+            admin.
     """
+    check_server_owned_cluster_permission(user, cluster_name)
     workspace = global_user_state.get_cluster_workspace(cluster_name)
     if workspace is None:
         return
@@ -1098,6 +1101,27 @@ def check_cluster_write_permission(user: models.User,
         raise exceptions.PermissionDeniedError(
             f'User {user.name} ({user.id}) does not have permission to access '
             f'the workspace of cluster {cluster_name!r}')
+
+
+def check_server_owned_cluster_permission(user: models.User,
+                                          cluster_name: str) -> None:
+    """Checks a user may act on a cluster name the API server owns.
+
+    Controllers and plugin-registered names are shared infrastructure, so
+    only admins may operate on them. The check is by name,
+    whether or not the cluster exists, so a non-admin cannot take such a name
+    before the server launches it.
+
+    Raises:
+        PermissionDeniedError: If the name is server-owned and the user is not
+            an admin.
+    """
+    # Name first: is_admin reloads the policy.
+    if (common.is_server_owned_cluster(cluster_name) and
+            not permission.is_admin(user.id)):
+        raise exceptions.PermissionDeniedError(
+            f'Cluster {cluster_name!r} is managed by the API server; only '
+            'admins can operate on it.')
 
 
 def check_volume_write_permission(user: models.User, volume_name: str) -> None:
