@@ -291,6 +291,12 @@ With :ref:`Helm deployement <sky-api-server-deploy>`, it is possible to :ref:`up
 
   If clients or automation reach the API server without an identity, move them to :ref:`service account tokens <service-accounts>` before upgrading. To keep the old behavior and accept the risk until then, set ``SKYPILOT_SERVER_EXTERNAL_PROXY_ALLOW_ANONYMOUS=true`` in the API server's environment (e.g., with :ref:`apiService.extraEnvs <helm-values-apiService-extraEnvs>`) before upgrading; older versions ignore it. Remove it once every client sends an identity.
 
+.. warning::
+
+  **Behavior change: service account tokens follow their creator.** A service account token is refused with ``403`` while its role is higher than its creator's current role, for example an ``admin`` token whose creator is now a ``user``, or one an admin raised to ``admin`` after a ``user`` created it. Tokens whose creator was deleted before the upgrade are refused with ``401``. Deleting a user now also deletes the service accounts they created, and fails if one of those still owns active clusters or managed jobs. See :ref:`service-accounts`.
+
+  Before upgrading, check **Users > Service Accounts**. Replace any token whose creator, or a service account above it, shows as ``Unknown`` with one created by an admin. For any token whose creator, or a service account above it, no longer holds the token's role, lower the token's role or have an admin create a replacement.
+
 .. note::
 
   **Other changes in this chart version** (only the first changes a deployment unless you opt in; the third only adds a warning to upgrades):

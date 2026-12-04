@@ -257,6 +257,12 @@ def _token_info(creator='regular-user'):
 class TestUpdateServiceAccountRole:
     """Owning a service account does not entitle raising its role."""
 
+    @pytest.fixture(autouse=True)
+    def no_creator_chain(self, monkeypatch):
+        """Creators cap the role too; see test_sa_creator_binding."""
+        monkeypatch.setattr(users_server.token_service, 'load_creator_chain',
+                            lambda principal_id: [])
+
     # 'Admin' and '' are the same escalation as 'bogus': an unrecognized role
     # has no Casbin policy, and the blocklist reads that as allow-everything.
     @pytest.mark.parametrize('role', ['bogus', 'Admin', ''])

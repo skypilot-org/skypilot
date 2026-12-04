@@ -692,27 +692,69 @@ def user_batch_update(request: fastapi.Request,
     return {'succeeded': succeeded, 'failed': failed}
 
 
-def _delete_user(user_id: str) -> None:
-    """Delete a user."""
+def _delete_user(user_id: str, missing_ok: bool = False) -> None:
+    """Delete a user. With `missing_ok`, a user already gone (deleted before
+    deletes took tokens) still takes the service accounts below them."""
     user_info = global_user_state.get_user(user_id)
-    if user_info is None:
+    if user_info is None and not missing_ok:
         raise fastapi.HTTPException(status_code=400,
                                     detail=f'User {user_id} does not exist')
     # Disallow deleting the internal users.
-    if user_info.id in _INTERNAL_USER_IDS:
+    if user_info is not None and user_info.id in _INTERNAL_USER_IDS:
         raise fastapi.HTTPException(status_code=400,
                                     detail=f'Cannot delete internal '
                                     f'API server user {user_info.name}')
 
-    # Check for active clusters and managed jobs owned by the user
+    # Tokens die with their creator: user ids are derived from names, so
+    # tokens left behind would come back with a new user of the same name.
+    token_rows = _service_account_tokens_below(user_id)
+    service_account_ids = {
+        row['service_account_user_id']
+        for row in token_rows
+        if models.User(id=row['service_account_user_id']).is_service_account()
+    } - {user_id}
+
+    # Check for active clusters and managed jobs owned by the user, or by a
+    # service account that goes with them.
     try:
-        resource_checker.check_no_active_resources_for_users([(user_id,
-                                                               'delete')])
+        resource_checker.check_no_active_resources_for_users([
+            (owner_id, 'delete')
+            for owner_id in [user_id, *sorted(service_account_ids)]
+        ])
     except ValueError as e:
         raise fastapi.HTTPException(status_code=400, detail=str(e))
 
+    # Token rows last but one: a retry after a partial failure finds the
+    # service accounts through them.
     with _user_lock(user_id):
+        for service_account_id in service_account_ids:
+            permission.permission_service.delete_user_and_record(
+                service_account_id)
+        for row in token_rows:
+            global_user_state.delete_service_account_token(row['token_id'])
         permission.permission_service.delete_user_and_record(user_id)
+
+
+def _service_account_tokens_below(user_id: str) -> List[Dict[str, Any]]:
+    """The token rows the user created, then, recursively, the ones each of
+    those service accounts created.
+
+    Never the user's own defining row (its creator is someone else), which
+    `/service-account-tokens/delete` deletes itself.
+    """
+    rows: List[Dict[str, Any]] = []
+    seen = {user_id}
+    pending = [user_id]
+    while pending:
+        for row in global_user_state.get_user_service_account_tokens(
+                pending.pop()):
+            rows.append(row)
+            service_account_id = row['service_account_user_id']
+            if (models.User(id=service_account_id).is_service_account() and
+                    service_account_id not in seen):
+                seen.add(service_account_id)
+                pending.append(service_account_id)
+    return rows
 
 
 @router.post('/delete')
@@ -1000,6 +1042,14 @@ def get_service_account_tokens(
     return result
 
 
+def _is_service_account_row(token_info: Dict[str, Any]) -> bool:
+    """Whether a token row is a service account's own, not a token issued to
+    its creator (a managed job's)."""
+    principal_id = token_info['service_account_user_id']
+    return (principal_id != token_info['creator_user_hash'] and
+            models.User(id=principal_id).is_service_account())
+
+
 def _generate_service_account_user_id() -> str:
     """Generate a unique user ID for a service account."""
     random_suffix = secrets.token_hex(8)  # 16 character hex string
@@ -1039,6 +1089,16 @@ def create_service_account_token(
     # API-server process, which has no per-request config reload, so a runtime
     # `rbac.default_role` change would otherwise be missed.
     skypilot_config.safe_reload_config()
+    if models.User(id=auth_user.id).is_service_account():
+        creators = token_service.load_creator_chain(auth_user.id)
+        if creators is None:
+            raise fastapi.HTTPException(status_code=401,
+                                        detail=token_service.REVOKED_DETAIL)
+        # The new account's chain is this one plus the caller.
+        if len(creators) >= token_service.MAX_CHAIN_DEPTH:
+            raise fastapi.HTTPException(status_code=400,
+                                        detail='Service account chain too deep')
+
     seed_role = token_body.role
     if seed_role is not None:
         _check_role_grantable(seed_role, auth_user.id)
@@ -1134,9 +1194,12 @@ def delete_service_account_token(
             'delete tokens owned by other users.')
 
     # Try to delete the service account user first to make sure there is no
-    # active resources owned by the service account.
+    # active resources owned by the service account. A token issued to its
+    # own creator (a managed job's) is just a row: deleting it must not
+    # delete that user.
     service_account_user_id = token_info['service_account_user_id']
-    _delete_user(service_account_user_id)
+    if _is_service_account_row(token_info):
+        _delete_user(service_account_user_id, missing_ok=True)
 
     # Delete the token
     deleted = global_user_state.delete_service_account_token(
@@ -1212,10 +1275,33 @@ def update_service_account_role(
     # above their own. Kept outside the try below so the 400/403 is not
     # swallowed into a 500 by the broad handler.
     _check_role_grantable(role_body.role, auth_user.id)
+    # A token issued to its own creator (a managed job's) has no role of its
+    # own: changing it would change that user's role.
+    service_account_user_id = token_info['service_account_user_id']
+    if not _is_service_account_row(token_info):
+        raise fastapi.HTTPException(
+            status_code=400,
+            detail='This token has no role of its own; it acts as its '
+            'creator.')
+    # Nor may anyone raise it above its creators: the token would be refused.
+    creators = token_service.load_creator_chain(service_account_user_id)
+    if creators is None:
+        raise fastapi.HTTPException(
+            status_code=400,
+            detail='The creator of this token no longer exists. Delete it '
+            'and create a new one.')
+    creator_role = token_service.exceeded_creator_role(role_body.role,
+                                                       creators,
+                                                       reload=True)
+    if creator_role is not None:
+        raise fastapi.HTTPException(
+            status_code=400,
+            detail=f'Role {role_body.role!r} is higher than the role '
+            f'{creator_role!r} of an account above this service account. '
+            'Have a user with that role create the service account instead.')
 
     try:
         # Update service account role
-        service_account_user_id = token_info['service_account_user_id']
         permission.permission_service.update_role(service_account_user_id,
                                                   role_body.role)
 
@@ -1258,6 +1344,14 @@ def rotate_service_account_token(
             status_code=403,
             detail='You can only rotate your own tokens. Only admins can '
             'rotate tokens owned by other users.')
+    # Rotation resets the token's creation time, which would let a user
+    # recreated under a deleted creator's name revive the token.
+    if token_service.load_creator_chain(
+            token_info['service_account_user_id']) is None:
+        raise fastapi.HTTPException(
+            status_code=400,
+            detail='The creator of this token no longer exists. Delete it '
+            'and create a new one.')
 
     # Validate expiration if provided (allow 0 as special value for "never
     # expire")

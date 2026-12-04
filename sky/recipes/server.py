@@ -29,6 +29,7 @@ async def list_recipes(request: fastapi.Request) -> None:
         request_body=request_body,
         func=core.list_recipes,
         schedule_type=api_requests.ScheduleType.SHORT,
+        auth_user=request.state.auth_user,
     )
 
 
@@ -44,6 +45,7 @@ async def list_recipes_with_filters(
         request_body=list_body,
         func=core.list_recipes,
         schedule_type=api_requests.ScheduleType.SHORT,
+        auth_user=request.state.auth_user,
     )
 
 
@@ -59,6 +61,7 @@ async def get_recipe(
         request_body=get_body,
         func=core.get_recipe,
         schedule_type=api_requests.ScheduleType.SHORT,
+        auth_user=request.state.auth_user,
     )
 
 
@@ -74,6 +77,7 @@ async def create_recipe(
         request_body=create_body,
         func=core.create_recipe,
         schedule_type=api_requests.ScheduleType.SHORT,
+        auth_user=request.state.auth_user,
     )
 
 
@@ -89,6 +93,7 @@ async def update_recipe(
         request_body=update_body,
         func=core.update_recipe,
         schedule_type=api_requests.ScheduleType.SHORT,
+        auth_user=request.state.auth_user,
     )
 
 
@@ -104,6 +109,7 @@ async def delete_recipe(
         request_body=delete_body,
         func=core.delete_recipe,
         schedule_type=api_requests.ScheduleType.SHORT,
+        auth_user=request.state.auth_user,
     )
 
 
@@ -123,4 +129,5 @@ async def pin_recipe(
         request_body=pin_body,
         func=core.toggle_pin,
         schedule_type=api_requests.ScheduleType.SHORT,
+        auth_user=request.state.auth_user,
     )

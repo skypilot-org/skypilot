@@ -3908,18 +3908,44 @@ def add_service_account_token(token_id: str,
 
 
 @metrics_lib.time_me
+def get_defining_service_account_token(
+        service_account_user_id: str) -> Optional[Dict[str, Any]]:
+    """The token row that created a service account, if it still exists.
+
+    Other rows can carry the same service account id: the tokens of managed
+    jobs the service account launched, whose creator is the account itself.
+    Every writer mints a fresh id per account, so there is one such row.
+    """
+    engine = _db_manager.get_engine()
+    with orm.Session(engine) as session:
+        row = session.query(service_account_token_table).filter(
+            service_account_token_table.c.service_account_user_id ==
+            service_account_user_id,
+            service_account_token_table.c.creator_user_hash !=
+            service_account_user_id).order_by(
+                service_account_token_table.c.created_at).first()
+    if row is None:
+        return None
+    return {
+        'token_id': row.token_id,
+        'token_name': row.token_name,
+        'token_hash': row.token_hash,
+        'created_at': row.created_at,
+        'last_used_at': row.last_used_at,
+        'expires_at': row.expires_at,
+        'creator_user_hash': row.creator_user_hash,
+        'service_account_user_id': row.service_account_user_id,
+    }
+
+
+@metrics_lib.time_me
 def get_service_account_creator(
         service_account_user_id: str) -> Optional[models.User]:
     """Return the creator of a service account, if the creator still exists."""
-    engine = _db_manager.get_engine()
-    with orm.Session(engine) as session:
-        query = session.query(
-            service_account_token_table.c.creator_user_hash).filter_by(
-                service_account_user_id=service_account_user_id)
-        row = query.distinct().one_or_none()
-    if row is None:
+    token_row = get_defining_service_account_token(service_account_user_id)
+    if token_row is None:
         return None
-    return get_user(row.creator_user_hash)
+    return get_user(token_row['creator_user_hash'])
 
 
 @metrics_lib.time_me
