@@ -76,7 +76,7 @@ class ManagedSecretsProvider(abc.ABC):
         user_hash: str,
         workspace: str,
     ) -> 'ResolvedSecrets':
-        """Resolve secret references to env vars and file mounts.
+        """Resolve secret references to env vars, secrets and file mounts.
 
         Args:
             secret_refs: List of ManagedSecretRef from the task YAML.
@@ -84,7 +84,7 @@ class ManagedSecretsProvider(abc.ABC):
             workspace: The workspace name for scoping.
 
         Returns:
-            ResolvedSecrets with env_vars and file_mounts populated.
+            ResolvedSecrets with env_vars, secrets and file_mounts populated.
         """
         raise NotImplementedError
 
@@ -102,6 +102,9 @@ class ResolvedSecrets:
     env_vars: Dict[str, str] = dataclasses.field(default_factory=dict)
     file_mounts: List[ResolvedFileMount] = dataclasses.field(
         default_factory=list)
+    # Like env_vars, but applied as task secrets: redacted wherever the task
+    # is shown or stored. Last, so positional construction keeps its meaning.
+    secrets: Dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 class ExtensionContext:
