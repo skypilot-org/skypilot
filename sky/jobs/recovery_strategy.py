@@ -1291,11 +1291,13 @@ class StrategyExecutor:
             await self._cancel_launch_request(request_id)
         return None
 
-    async def _launch(self,
-                      max_retry: Optional[int] = 3,
-                      raise_on_failure: bool = True,
-                      recovery: bool = False,
-                      reattach_only: bool = False) -> Optional[float]:
+    async def _launch(
+            self,
+            max_retry: Optional[int] = 3,
+            raise_on_failure: bool = True,
+            recovery: bool = False,
+            reattach_only: bool = False,
+            fail_on_policy_rejection: bool = False) -> Optional[float]:
         """Implementation of launch().
 
         The function will wait until the job starts running, but will leave the
@@ -1313,6 +1315,9 @@ class StrategyExecutor:
             raise_on_failure: Whether to raise an exception if the launch fails.
             reattach_only: Only re-attach to a live launch request; return
                 None instead of submitting a new one. See reattach_launch().
+            fail_on_policy_rejection: End recovery when a provisioning policy
+                rejected an offer and no offer failed for lack of capacity.
+                Set only when trying the task's full set of resources.
 
         Returns:
             The job's submit timestamp, or None if failed to submit the job
@@ -1806,7 +1811,12 @@ class StrategyExecutor:
                             logger.error(
                                 'Failure happened before provisioning. '
                                 f'Failover reasons: {reasons_str}')
-                            if raise_on_failure:
+                            if raise_on_failure or (
+                                    fail_on_policy_rejection and any(
+                                        isinstance(
+                                            err,
+                                            exceptions.ProvisionPolicyError)
+                                        for err in reasons)):
                                 raise exceptions.ProvisionPrechecksError(
                                     reasons)
                             return None
@@ -2120,13 +2130,19 @@ class FailoverStrategyExecutor(StrategyExecutor):
         # preempted.)
         self._launched_resources: Optional['resources.Resources'] = None
 
-    async def _launch(self,
-                      max_retry: Optional[int] = 3,
-                      raise_on_failure: bool = True,
-                      recovery: bool = False,
-                      reattach_only: bool = False) -> Optional[float]:
-        job_submitted_at = await super()._launch(max_retry, raise_on_failure,
-                                                 recovery, reattach_only)
+    async def _launch(
+            self,
+            max_retry: Optional[int] = 3,
+            raise_on_failure: bool = True,
+            recovery: bool = False,
+            reattach_only: bool = False,
+            fail_on_policy_rejection: bool = False) -> Optional[float]:
+        job_submitted_at = await super()._launch(
+            max_retry,
+            raise_on_failure,
+            recovery,
+            reattach_only,
+            fail_on_policy_rejection=fail_on_policy_rejection)
         if job_submitted_at is not None and self.cluster_name is not None:
             # Only record the cloud/region if the launch is successful.
             handle = await asyncio.to_thread(
@@ -2198,7 +2214,8 @@ class FailoverStrategyExecutor(StrategyExecutor):
             # Not using self.launch to avoid the retry until up logic.
             job_submitted_at = await self._launch(max_retry=self._MAX_RETRY_CNT,
                                                   raise_on_failure=False,
-                                                  recovery=True)
+                                                  recovery=True,
+                                                  fail_on_policy_rejection=True)
             if job_submitted_at is None:
                 # Failed to launch the cluster.
                 gap_seconds = self.RETRY_INIT_GAP_SECONDS
@@ -2283,7 +2300,8 @@ class EagerFailoverStrategyExecutor(FailoverStrategyExecutor):
             # Not using self.launch to avoid the retry until up logic.
             job_submitted_at = await self._launch(max_retry=self._MAX_RETRY_CNT,
                                                   raise_on_failure=False,
-                                                  recovery=True)
+                                                  recovery=True,
+                                                  fail_on_policy_rejection=True)
             if job_submitted_at is None:
                 # Failed to launch the cluster.
                 gap_seconds = self.RETRY_INIT_GAP_SECONDS

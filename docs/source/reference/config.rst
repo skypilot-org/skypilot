@@ -3264,6 +3264,43 @@ Pricing tiers and free quotas are ignored in this estimate, and the final cost c
 
 Default: ``true``.
 
+.. _config-yaml-nebius-spot-pricing:
+
+``nebius.spot_pricing``
+~~~~~~~~~~~~~~~~~~~~~~~
+
+For Nebius spot launches, map each region and compute platform to an existing
+Nebius pricing policy ID. The policy caps the price per GPU-hour across all
+presets of that platform, including multi-GPU presets.
+
+.. code-block:: yaml
+
+    nebius:
+      spot_pricing:
+        policies:
+          eu-north1:
+            gpu-h100-sxm: pricingpolicy-<id>
+        fallback: skip
+
+For an unmapped offer, ``price_taker`` (the default) accepts the current market
+price. With ``skip``, SkyPilot excludes unmapped offers from selection.
+A spot-only task with no eligible offer is
+infeasible. For a mapped offer, Nebius enforces the selected policy even if
+its cap is below the market price. Policy changes apply to new VMs. Restarted
+VMs retain their Nebius pricing model.
+
+If the spot price exceeds the cap, SkyPilot can try the selected instance type
+in another region allowed by the task. For a GPU request such as ``H100:1``,
+SkyPilot can exhaust the regions for its chosen instance type without trying
+another matching type. A managed job fails if every attempted offer is
+rejected by a pricing policy or has an invalid policy ID. If an attempted
+offer is temporarily out of capacity, normal managed-job retries apply.
+For a cluster launch, ``--retry-until-up`` keeps retrying even if every
+attempted offer exceeds its cap.
+
+In task YAML, place the same block under ``config.nebius``. The task can
+override individual region and platform mappings or the fallback.
+
 .. _config-yaml-nebius-disk-encrypted:
 
 ``nebius.disk_encrypted``

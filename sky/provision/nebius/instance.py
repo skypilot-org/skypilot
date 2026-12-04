@@ -143,6 +143,15 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
             'This is likely a resource leak. '
             'Use "sky down" to terminate the cluster.')
 
+    platform, preset = config.node_config['InstanceType'].split('_')
+    pricing = config.node_config.get('spot_pricing', {})
+    policy_id = pricing.get('policy_id')
+    if (to_start_count > len(stopped_instances) and
+            config.node_config['use_spot'] and
+            pricing.get('fallback') == 'skip' and policy_id is None):
+        raise exceptions.ResourcesUnavailableError(
+            f'No Nebius spot pricing policy for {platform} in {region}.')
+
     for stopped_instance_id, _ in stopped_instances.items():
         if to_start_count > 0:
             try:
@@ -163,7 +172,6 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
     # those calls don't share state, so a thread pool gives us ~N× speedup
     # for multi-node clusters. Mirrors Azure (sky/provision/azure/instance.py)
     # and Kubernetes (sky/provision/kubernetes/instance.py).
-    platform, preset = config.node_config['InstanceType'].split('_')
     new_head_idx = 0 if head_instance_id is None else None
 
     def _launch_one(idx: int) -> str:
@@ -178,6 +186,7 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
             disk_size=config.node_config['DiskSize'],
             user_data=config.node_config['UserData'],
             use_spot=config.node_config['use_spot'],
+            spot_pricing_policy_id=policy_id,
             associate_public_ip_address=(
                 not config.provider_config['use_internal_ips']),
             disk_tier=config.node_config['disk_tier'],

@@ -1693,7 +1693,11 @@ async def test_failover_launch_forwards_reattach_only(monkeypatch):
     assert await executor._launch(
         max_retry=1, raise_on_failure=False, recovery=True,
         reattach_only=True) is None
-    base_launch.assert_awaited_once_with(1, False, True, True)
+    base_launch.assert_awaited_once_with(1,
+                                         False,
+                                         True,
+                                         True,
+                                         fail_on_policy_rejection=False)
 
 
 @pytest.mark.asyncio
@@ -1970,6 +1974,52 @@ def _through_request_store(error):
     """The error as the controller reads it back from the launch request."""
     return exceptions.deserialize_exception(
         pickle.loads(pickle.dumps(exceptions.serialize_exception(error))))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('raise_on_failure', 'fail_on_policy_rejection'),
+    [
+        (True, False),  # Initial launch.
+        (False, False),  # Recovery trying a subset of offers.
+        (False, True),  # Recovery trying all eligible offers.
+    ])
+@pytest.mark.parametrize('other_error', [
+    None,
+    exceptions.ResourcesUnavailableError('other offer full'),
+    exceptions.ProvisionUnsupportedError('other offer unsupported'),
+])
+async def test_launch_with_policy_rejection(monkeypatch, raise_on_failure,
+                                            fail_on_policy_rejection,
+                                            other_error):
+    executor = _make_launch_executor()
+    patches = _patch_launch_environment(monkeypatch)
+    executor._refresh_priority_from_persisted_dag = mock.AsyncMock()
+    reasons = [exceptions.ProvisionPolicyError('policy cap below spot price')]
+    if other_error is not None:
+        reasons.append(other_error)
+    failure = _through_request_store(
+        exceptions.ResourcesUnavailableError('eligible offers exhausted',
+                                             failover_history=reasons))
+    executor._await_launch_request = mock.AsyncMock(side_effect=[failure, None])
+
+    launch = executor._launch(max_retry=2,
+                              raise_on_failure=raise_on_failure,
+                              recovery=not raise_on_failure,
+                              fail_on_policy_rejection=fail_on_policy_rejection)
+    if isinstance(other_error, exceptions.ResourcesUnavailableError):
+        assert await launch == 123.45
+        assert executor._await_launch_request.await_count == 2
+        return
+    if raise_on_failure or fail_on_policy_rejection:
+        with pytest.raises(exceptions.ProvisionPrechecksError) as error:
+            await launch
+        assert isinstance(error.value.reasons[0],
+                          exceptions.ProvisionPolicyError)
+    else:
+        assert await launch is None
+    executor._await_launch_request.assert_awaited_once()
+    patches.set_backoff_pending.assert_not_awaited()
 
 
 def _unreachable_infra_error():

@@ -297,6 +297,18 @@ class ProvisionUnsupportedError(Exception):
     pass
 
 
+class ProvisionPolicyError(Exception):
+    """A provisioning policy rejected this launch.
+
+    Other requested offers may still succeed.
+    """
+
+    def __reduce__(self):
+        # Older clients can still read the message when this error is pickled
+        # inside a launch's failover history.
+        return deserialize_exception, (serialize_exception(self),)
+
+
 class SkyPilotExcludeArgsBaseException(Exception):
     """Base class for exceptions that don't need args while serialization.
 

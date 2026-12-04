@@ -2608,6 +2608,26 @@ def get_config_schema():
                 'domain': {
                     'type': 'string',
                 },
+                'spot_pricing': {
+                    'type': 'object',
+                    'additionalProperties': False,
+                    'properties': {
+                        'fallback': {
+                            'type': 'string',
+                            'enum': ['price_taker', 'skip'],
+                        },
+                        'policies': {
+                            'type': 'object',
+                            'additionalProperties': {
+                                'type': 'object',
+                                'additionalProperties': {
+                                    'type': 'string',
+                                    'minLength': 1,
+                                },
+                            },
+                        },
+                    },
+                },
                 'use_personal_pricing': {
                     'type': 'boolean',
                 },

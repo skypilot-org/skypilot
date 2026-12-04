@@ -5,6 +5,8 @@ from unittest import mock
 
 import pytest
 
+from sky import exceptions
+from sky.provision import common
 from sky.provision.nebius import instance
 
 
@@ -47,3 +49,47 @@ def test_a_newly_pending_instance_is_not_progress(monkeypatch):
     seq = [['a'], ['a', 'b'], ['a', 'b'], ['a', 'b'], ['a', 'b']]
     with pytest.raises(TimeoutError):
         _wait(monkeypatch, seq, max_retries=3)
+
+
+@pytest.mark.parametrize(
+    'policy_id,fallback',
+    [
+        (None, None),  # Previously saved node config.
+        ('pricingpolicy-test', 'skip'),
+        (None, 'skip'),
+    ])
+def test_node_pricing_on_create(monkeypatch, policy_id, fallback):
+    monkeypatch.setattr(instance, '_wait_until_no_pending', mock.Mock())
+    monkeypatch.setattr(instance, '_filter_instances', lambda *a, **kw: {})
+    launch = mock.Mock(side_effect=['head', 'worker'])
+    monkeypatch.setattr(instance.utils, 'launch', launch)
+    node_config = dict(InstanceType='gpu-h100-sxm_small',
+                       use_spot=True,
+                       ImageId='image',
+                       DiskSize=100,
+                       UserData='',
+                       disk_tier='medium')
+    if fallback is not None:
+        node_config['spot_pricing'] = dict(policy_id=policy_id,
+                                           fallback=fallback)
+    config = common.ProvisionConfig(provider_config=dict(project_id='project',
+                                                         use_internal_ips=True),
+                                    authentication_config={},
+                                    docker_config={},
+                                    node_config=node_config,
+                                    count=2,
+                                    tags={},
+                                    resume_stopped_nodes=True,
+                                    ports_to_open_on_launch=None)
+    if fallback == 'skip' and policy_id is None:
+        with pytest.raises(exceptions.ResourcesUnavailableError,
+                           match='spot pricing policy'):
+            instance.run_instances('north', 'test', 'test', config)
+        launch.assert_not_called()
+    else:
+        record = instance.run_instances('north', 'test', 'test', config)
+        assert record.created_instance_ids == ['head', 'worker']
+        assert [
+            call.kwargs['spot_pricing_policy_id']
+            for call in launch.call_args_list
+        ] == [policy_id, policy_id]

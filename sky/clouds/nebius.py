@@ -13,6 +13,7 @@ from sky import exceptions
 from sky import sky_logging
 from sky import skypilot_config
 from sky.adaptors import nebius
+from sky.adaptors.common import LazyImport
 from sky.provision.nebius import constants as nebius_constants
 from sky.provision.nebius import utils
 from sky.utils import annotations
@@ -24,12 +25,36 @@ if typing.TYPE_CHECKING:
     from sky import resources as resources_lib
     from sky.utils import volume as volume_lib
 
+# The catalog imports the Nebius cloud class.
+nebius_catalog = LazyImport('sky.catalog.nebius_catalog')
+
 _INDENT_PREFIX = '    '
 
 _SERVICE_ACCOUNT_DOCS = ('https://docs.skypilot.co/en/latest/cloud-setup/'
                          'cloud-permissions/nebius.html')
 
 logger = sky_logging.init_logger(__name__)
+
+_SPOT_POLICY_HINT = ('With nebius.spot_pricing.fallback set to skip, '
+                     'Nebius spot offers require a matching pricing policy.')
+
+
+def _get_spot_pricing(
+    resources: Optional['resources_lib.Resources'],) -> Dict[str, Any]:
+    if resources is None or not resources.use_spot:
+        return {}
+    return skypilot_config.get_nested(
+        ('nebius', 'spot_pricing'),
+        default_value={},
+        override_configs=resources.cluster_config_overrides)
+
+
+def _required_spot_policies(
+    resources: Optional['resources_lib.Resources'],
+) -> Optional[Dict[str, Dict[str, str]]]:
+    pricing = _get_spot_pricing(resources)
+    return pricing.get('policies',
+                       {}) if pricing.get('fallback') == 'skip' else None
 
 
 def _describe_credentials_load_error(e: Exception) -> str:
@@ -185,6 +210,30 @@ class Nebius(clouds.Cloud):
     def _max_cluster_name_length(cls) -> Optional[int]:
         return cls._MAX_CLUSTER_NAME_LEN_LIMIT
 
+    @staticmethod
+    def spot_resources_for_resize(
+        launched: 'resources_lib.LaunchableResources',
+        requested: 'resources_lib.Resources',
+        needs_new_vms: bool,
+    ) -> 'resources_lib.LaunchableResources':
+        overrides = requested.cluster_config_overrides.get('nebius', {})
+        if 'spot_pricing' in overrides:
+            launched = launched.copy(_cluster_config_overrides={
+                'nebius': {
+                    'spot_pricing': overrides['spot_pricing']
+                }
+            })
+        if needs_new_vms:
+            assert launched.region is not None, launched
+            policies = _required_spot_policies(launched)
+            platform = launched.instance_type.split('_', 1)[0]
+            if (policies is not None and
+                    platform not in policies.get(launched.region, {})):
+                raise exceptions.ResourcesMismatchError(
+                    f'No Nebius spot pricing policy for {platform} in '
+                    f'{launched.region}. Cannot resize with fallback: skip.')
+        return launched
+
     @classmethod
     def regions_with_offering(
         cls,
@@ -197,9 +246,8 @@ class Nebius(clouds.Cloud):
     ) -> List[clouds.Region]:
         assert zone is None, 'Nebius does not support zones.'
         del accelerators, zone  # unused
-        regions = catalog.get_region_zones_for_instance_type(
-            instance_type, use_spot, 'nebius')
-
+        regions = nebius_catalog.get_region_zones_for_instance_type(
+            instance_type, use_spot, _required_spot_policies(resources))
         if region is not None:
             regions = [r for r in regions if r.name == region]
         return regions
@@ -338,6 +386,10 @@ class Nebius(clouds.Cloud):
             acc_dict)
         platform, _ = resources.instance_type.split('_')
 
+        pricing = _get_spot_pricing(resources)
+        policy_id = pricing.get('policies', {}).get(region.name,
+                                                    {}).get(platform)
+
         # Selecting image_family by platform
         # https://docs.nebius.com/compute/storage/boot-disk-images
         if platform.startswith('cpu'):
@@ -432,6 +484,10 @@ class Nebius(clouds.Cloud):
             # Nebius does not support specific zones.
             'zones': None,
             'use_spot': resources.use_spot,
+            'spot_pricing': {
+                'policy_id': policy_id,
+                'fallback': pricing.get('fallback', 'price_taker'),
+            },
             'filesystems': resources_vars_fs,
             'network_tier': resources.network_tier,
             'disk_tier': _get_disk_tier(),
@@ -479,12 +535,18 @@ class Nebius(clouds.Cloud):
         self, resources: 'resources_lib.Resources'
     ) -> 'resources_utils.FeasibleResources':
         """Returns a list of feasible resources for the given resources."""
+        policies = _required_spot_policies(resources)
+        hint = _SPOT_POLICY_HINT if policies is not None else None
         if resources.instance_type is not None:
             assert resources.is_launchable(), resources
             ok, msg = Nebius.check_disk_tier(resources.instance_type,
                                              resources.disk_tier)
             if not ok:
                 return resources_utils.FeasibleResources([], [], msg)
+            if policies is not None and not self.regions_with_offering(
+                    resources.instance_type, None, True, resources.region,
+                    resources.zone, resources):
+                return resources_utils.FeasibleResources([], [], hint)
             return resources_utils.FeasibleResources([resources], [], None)
 
         def _make(instance_list):
@@ -503,7 +565,8 @@ class Nebius(clouds.Cloud):
         accelerators = resources.accelerators
         if accelerators is None:
             # Return a default instance type
-            default_instance_type = Nebius.get_default_instance_type(
+            default_instance_type = nebius_catalog.get_default_instance_type(
+                spot_policies=policies,
                 cpus=resources.cpus,
                 memory=resources.memory,
                 disk_tier=resources.disk_tier,
@@ -515,28 +578,28 @@ class Nebius(clouds.Cloud):
             if default_instance_type is None:
                 # TODO: Add hints to all return values in this method to help
                 #  users understand why the resources are not launchable.
-                return resources_utils.FeasibleResources([], [], None)
+                return resources_utils.FeasibleResources([], [], hint)
             else:
                 return resources_utils.FeasibleResources(
                     _make([default_instance_type]), [], None)
 
         assert len(accelerators) == 1, resources
         acc, acc_count = list(accelerators.items())[0]
-        (instance_list,
-         fuzzy_candidate_list) = catalog.get_instance_type_for_accelerator(
-             acc,
-             acc_count,
-             use_spot=resources.use_spot,
-             cpus=resources.cpus,
-             memory=resources.memory,
-             local_disk=resources.local_disk,
-             region=resources.region,
-             zone=resources.zone,
-             max_hourly_cost=resources.max_hourly_cost,
-             clouds='nebius')
-        if instance_list is None:
+        (instance_list, fuzzy_candidate_list
+        ) = nebius_catalog.get_instance_type_for_accelerator(
+            acc,
+            acc_count,
+            use_spot=resources.use_spot,
+            cpus=resources.cpus,
+            memory=resources.memory,
+            local_disk=resources.local_disk,
+            region=resources.region,
+            zone=resources.zone,
+            max_hourly_cost=resources.max_hourly_cost,
+            spot_policies=policies)
+        if not instance_list:
             return resources_utils.FeasibleResources([], fuzzy_candidate_list,
-                                                     None)
+                                                     hint)
         return resources_utils.FeasibleResources(_make(instance_list),
                                                  fuzzy_candidate_list, None)
 
