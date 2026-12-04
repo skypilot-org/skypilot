@@ -432,6 +432,10 @@ A service account does not depend on the user who created it:
 
 The second rule matters because the creator can rotate their own service account tokens: without it, a user whose role was lowered could keep using a token with their old role. It also covers a user recreated with the same name and a lower role.
 
+.. note::
+
+  User IDs are derived from the username. A user recreated with the same name as a deleted user is treated as the creator of the deleted user's remaining service accounts: they can list, rotate, change the role of, and delete them. Once that user exists again, the old service accounts are again capped at that user's current role. Before recreating a deleted username, an admin should review or delete that user's old service accounts in **Users > Service Accounts**.
+
 For automation that must keep working when people change roles or leave, have an admin create the service account. Changes take effect on each API server process within about 10 seconds.
 
 Example: GitHub actions (CI/CD)
