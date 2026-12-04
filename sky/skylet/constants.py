@@ -767,6 +767,7 @@ SKIPPED_CLIENT_OVERRIDE_KEYS: List[Tuple[str, ...]] = [
     ('slurm', 'cluster_configs'),
     ('slurm', 'submit_as_user'),
     ('slurm', 'username_map'),
+    ('slurm', 'username_from_email'),
 ]
 
 # Also skipped unless the request is a trusted local request (see
