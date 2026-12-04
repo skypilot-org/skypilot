@@ -1913,19 +1913,51 @@
             "sort": [
               {
                 "desc": true,
-                "field": "Completion errors"
-              },
+                "field": "EFA SRD retransmits"
+              }
+            ]
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
               {
                 "desc": true,
-                "field": "EFA WR errors"
-              },
+                "field": "EFA RX drops"
+              }
+            ]
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
               {
                 "desc": true,
                 "field": "EFA SRD timeouts/impairment"
-              },
+              }
+            ]
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
               {
                 "desc": true,
-                "field": "EFA SRD retransmits"
+                "field": "EFA WR errors"
+              }
+            ]
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "desc": true,
+                "field": "Completion errors"
               }
             ]
           }
