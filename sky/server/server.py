@@ -196,19 +196,15 @@ def _basic_auth_401_response(request: fastapi.Request, content: str):
 
 def _bearer_auth_401_response(request: fastapi.Request,
                               content: Dict[str, str],
-                              subject: Optional[str] = None,
-                              audit_detail: Optional[str] = None):
+                              subject: Optional[str] = None):
     """Return a 401 response for bearer token authentication failures.
 
     `subject` is the service account the token was verified to belong to,
     when it was rejected after verification (revoked, expired, user gone).
-    `audit_detail` replaces the response detail in the audit stamp when the
-    detail carries variable text (an exception message).
     """
     middleware_utils.mark_rejection(request,
                                     middleware_utils.REJECT_REASON_UNAUTHORIZED)
-    middleware_utils.mark_auth_rejection(request, audit_detail or
-                                         content['detail'], subject)
+    middleware_utils.mark_auth_rejection(request, content['detail'], subject)
     return fastapi.responses.JSONResponse(
         status_code=401,
         headers={
@@ -805,12 +801,19 @@ class BearerTokenMiddleware(middleware_utils.ASGIMiddleware):
             logger.error(f'Service account auth unavailable: {e}')
             return db_lookup.jwt_secret_unavailable_response(request)
         except Exception as e:  # pylint: disable=broad-except
+            # A 500: the token was never judged, so a 401 would send the
+            # caller to re-login (and audit a credential failure), and a 503
+            # would make the client wait out a bug for its 503 retry budget.
             logger.error(f'Service account authentication failed: {e}',
                          exc_info=True)
-            return _bearer_auth_401_response(
-                request,
-                {'detail': f'Service account authentication failed: {str(e)}'},
-                audit_detail='Service account authentication failed')
+            middleware_utils.mark_rejection(
+                request, middleware_utils.REJECT_REASON_UNHANDLED_EXCEPTION)
+            return fastapi.responses.JSONResponse(
+                status_code=500,
+                headers={'Cache-Control': 'no-store'},
+                content={
+                    'detail': f'Service account authentication failed: {e}'
+                })
 
         return None
 
