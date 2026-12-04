@@ -362,6 +362,22 @@ def test_creator_unknown_to_this_process_is_read_first(client, monkeypatch,
     assert _admin_call(client, sa['token']) == 200
 
 
+def test_creator_demoted_unseen_by_this_process_is_refused_on_a_hit(
+        client, monkeypatch):
+    _create_alice(client)
+    sa = _mint(client, _basic(ALICE, ALICE_PW), 'ci')
+    assert _admin_call(client, sa['token']) == 200
+    _set_alice_role(client, 'user')
+    # Another worker demoted alice; this one has no role for her at all.
+    service = permission.permission_service
+    service._ensure_enforcer().get_model().remove_policy(
+        'g', 'g', [_alice_id(), 'user'])
+    service._ensure_enforcer().build_role_links()
+    monkeypatch.setattr(service._policy_version, 'loaded', None)
+    assert not service.recognized_roles_in_memory(_alice_id())
+    assert _admin_call(client, sa['token']) == 403
+
+
 def test_job_token_row_is_not_the_defining_row(client):
     _create_alice(client)
     sa = _mint(client, _basic(ALICE, ALICE_PW), 'ci')
