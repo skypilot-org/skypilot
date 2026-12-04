@@ -19,7 +19,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { batchUpdateUserRoles } from '@/data/connectors/users';
+import {
+  batchUpdateUserRoles,
+  effectiveRole,
+  getServiceAccountTokens,
+  serviceAccountsAboveRole,
+} from '@/data/connectors/users';
 import {
   batchAddUsersToWorkspaces,
   batchRemoveUsersFromWorkspaces,
@@ -116,11 +121,46 @@ SelectedUsersPanel.propTypes = {
   includeRole: PropTypes.bool,
 };
 
+/** Service accounts a role change will cap, or nothing if there are none. */
+export function CappedServiceAccountsNotice({ accounts, role }) {
+  if (!accounts || accounts.length === 0) return null;
+  return (
+    <div
+      className="border border-yellow-line bg-yellow-tint rounded-md text-xs text-content"
+      data-testid="capped-service-accounts"
+    >
+      <div className="px-3 py-2 border-b border-yellow-line">
+        These service accounts have a higher role than &quot;{role}&quot;. They
+        will be refused until their creator&apos;s role is raised back or their
+        own role is lowered.
+      </div>
+      <ul className="max-h-32 overflow-y-auto divide-y divide-line-subtle">
+        {accounts.map((t) => (
+          <li key={t.token_id} className="px-3 py-1.5 truncate">
+            {t.service_account_name || t.token_name}
+            <span className="text-content-faint">
+              {' '}
+              ({effectiveRole(t.service_account_roles)}, created by{' '}
+              {t.creator_name})
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+CappedServiceAccountsNotice.propTypes = {
+  accounts: PropTypes.array,
+  role: PropTypes.string.isRequired,
+};
+
 export function BatchRoleDialog({ open, onClose, selectedUsers }) {
   const [role, setRole] = useState('user');
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
+  const [tokens, setTokens] = useState([]);
 
   useEffect(() => {
     if (open) {
@@ -128,8 +168,22 @@ export function BatchRoleDialog({ open, onClose, selectedUsers }) {
       setSubmitting(false);
       setResult(null);
       setError(null);
+      setTokens([]);
+      getServiceAccountTokens()
+        .then(setTokens)
+        .catch(() => setTokens([]));
     }
   }, [open]);
+
+  const cappedAccounts = useMemo(
+    () =>
+      serviceAccountsAboveRole(
+        tokens,
+        selectedUsers.map((u) => u.userId),
+        role
+      ),
+    [tokens, selectedUsers, role]
+  );
 
   const handleApply = async () => {
     setSubmitting(true);
@@ -194,6 +248,10 @@ export function BatchRoleDialog({ open, onClose, selectedUsers }) {
                 </Select>
               </div>
               <SelectedUsersPanel selectedUsers={selectedUsers} includeRole />
+              <CappedServiceAccountsNotice
+                accounts={cappedAccounts}
+                role={role}
+              />
               {error && <div className="text-sm text-red-fg">{error}</div>}
             </div>
             <DialogFooter>
