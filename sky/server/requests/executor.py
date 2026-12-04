@@ -960,6 +960,7 @@ _REQUEST_ENV_VARS_DENYLIST = frozenset({
 _REMOTE_REQUEST_ENV_VARS = frozenset({
     constants.USER_ID_ENV_VAR,
     constants.USER_ENV_VAR,
+    constants.USER_GROUPS_ENV_VAR,
     constants.CLIENT_USER_HASH_ENV_VAR,
     'SKYPILOT_CLIENT_TYPE',
     usage_constants.USAGE_RUN_ID_ENV_VAR,
@@ -1099,6 +1100,11 @@ def override_request_env_and_config(
                 _, user = global_user_state.add_or_update_user(
                     user, return_user=True, allow_rename=True)
                 _seed_role_if_missing(user.id)
+            # add_or_update_user returns the persisted row, which has no
+            # groups column by design. Re-attach them from the env so the
+            # policy sees what the IdP asserted for THIS request.
+            user.groups = models.parse_groups(
+                request_body.env_vars.get(constants.USER_GROUPS_ENV_VAR))
             using_remote_api_server = request_body.using_remote_api_server
 
         # Force color to be enabled.
@@ -1760,6 +1766,8 @@ def stamp_request_body(request_body: payloads.RequestBody,
                        is_skypilot_system: bool = False) -> str:
     """Stamps the caller's identity, client API version and workspace access
     onto the request body. Returns the id of the user the request runs as."""
+    # Only the authenticated identity may assert groups, never the request body.
+    request_body.env_vars.pop(constants.USER_GROUPS_ENV_VAR, None)
     if auth_user is not None:
         assert auth_user.name is not None
         # Use the authenticated user identity as the single source of truth
@@ -1770,6 +1778,11 @@ def stamp_request_body(request_body: payloads.RequestBody,
         request_body.env_vars[constants.USER_ENV_VAR] = auth_user.name
         # The middleware that set `auth_user` ensured its users row and role.
         request_body.authenticated = True
+        # Groups are not persisted with the user. A missing assertion must
+        # remain distinct from an explicit empty group list.
+        if auth_user.groups is not None:
+            request_body.env_vars[constants.USER_GROUPS_ENV_VAR] = ','.join(
+                auth_user.groups)
     else:
         request_body.authenticated = False
         # Fallback to legacy environment variable based identity if no
