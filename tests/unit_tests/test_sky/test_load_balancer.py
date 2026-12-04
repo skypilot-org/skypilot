@@ -1,5 +1,6 @@
 """Tests for SkyServe load balancer request accounting."""
 import asyncio
+import threading
 from unittest import mock
 
 import httpx
@@ -353,3 +354,70 @@ def test_instance_aware_least_load_rotates_equal_load_ties():
     selected_replicas = [policy._select_replica(None) for _ in range(4)]
 
     assert selected_replicas == replicas * 2
+
+
+class _SignalingLock:
+    """A lock wrapper that records when a waiter enters its context."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.waiting = threading.Event()
+
+    def __enter__(self):
+        self.waiting.set()
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self._lock.release()
+
+
+def _assert_scale_to_zero_during_selection_is_safe(policy_cls):
+    policy = policy_cls()
+    policy.ready_replicas = ['http://replica']
+    policy.lock = _SignalingLock()
+    holder_started = threading.Event()
+    release_holder = threading.Event()
+    errors = []
+    results = []
+
+    def hold_lock():
+        with policy.lock:
+            holder_started.set()
+            assert release_holder.wait(5)
+            # Simulate the readiness watcher removing the last replica while
+            # the selector is waiting for the same lock.
+            policy.ready_replicas = []
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    assert holder_started.wait(5)
+    policy.lock.waiting.clear()
+
+    def select():
+        try:
+            results.append(policy._select_replica(None))
+        except Exception as exc:  # pragma: no cover - failure signal
+            errors.append(exc)
+
+    selector = threading.Thread(target=select)
+    selector.start()
+    # The selector has entered `with self.lock` and is blocked behind the
+    # holder. With the old code it already passed the emptiness check here.
+    assert policy.lock.waiting.wait(5)
+    release_holder.set()
+    holder.join(5)
+    selector.join(5)
+
+    assert not errors
+    assert results == [None]
+
+
+def test_least_load_handles_scale_to_zero_under_lock():
+    _assert_scale_to_zero_during_selection_is_safe(
+        load_balancing_policies.LeastLoadPolicy)
+
+
+def test_instance_aware_least_load_handles_scale_to_zero_under_lock():
+    _assert_scale_to_zero_during_selection_is_safe(
+        load_balancing_policies.InstanceAwareLeastLoadPolicy)
