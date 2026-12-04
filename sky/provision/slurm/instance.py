@@ -348,18 +348,11 @@ def _allocated_partition(client: 'slurm.SlurmClient', job_id: str,
     """Return the assigned partition, not the submitted partition set."""
     if ',' not in selection:
         return selection
-    command = shlex.join(['squeue', '-h', '--jobs', job_id, '-o', '%T|%P'])
-    returncode, stdout, stderr = client.run_command(command)
-    if returncode != 0:
-        raise RuntimeError(f'Cannot read partition for Slurm job {job_id}: '
-                           f'{stderr}')
-    state, _, partitions = stdout.strip().partition('|')
-    # Slurm puts the allocated partition first in a multi-partition record.
-    partition = partitions.split(',')[0]
-    if state != 'RUNNING' or partition not in selection.split(','):
+    partition = client.get_allocated_partition(job_id)
+    if partition not in selection.split(','):
         raise RuntimeError(
-            f'Slurm job {job_id} reported {state!r} on {partition!r}, '
-            f'expected RUNNING on one of {selection}')
+            f'Slurm job {job_id} was allocated on {partition!r}, '
+            f'expected one of {selection}')
     return partition
 
 

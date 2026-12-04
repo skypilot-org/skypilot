@@ -701,6 +701,13 @@ class TestPartitionSets:
         assert [[zone.name for zone in zones] for zones in offered
                ] == [[expected]]
 
+    def test_joint_request_fits_assigned_member_only(self):
+        requested = resources_lib.Resources(cloud=slurm_cloud.Slurm(),
+                                            region='cluster-a',
+                                            zone='cpu-a,cpu-b')
+        assert requested.less_demanding_than(requested.copy(zone='cpu-b'))
+        assert not requested.less_demanding_than(requested.copy(zone='gpu'))
+
     @pytest.mark.parametrize('instance_type,expected', [
         ('8CPU--32GB', 'cpu-a'),
         ('8CPU--32GB--H100:1', 'gpu'),
@@ -1883,7 +1890,7 @@ class TestCreateVirtualInstance:
             lambda name, states: ['42']
             if existing_job and 'running' in states else [])
         client.submit_job.return_value = '42'
-        client.run_command.return_value = (0, 'RUNNING|cpu-b,cpu-a\n', '')
+        client.get_allocated_partition.return_value = 'cpu-b'
         inventory = {
             name: slurm.SlurmPartition(name, False, 3600, None)
             for name in ('cpu-a', 'cpu-b')
@@ -1906,6 +1913,16 @@ class TestCreateVirtualInstance:
 
         assert client.submit_job.called != existing_job
         assert record.zone == ('cpu-b' if ',' in partition else partition)
+
+    @pytest.mark.parametrize('state', ['CONFIGURING', 'RUNNING'])
+    def test_partition_lookup_uses_submit_user_command(self, state):
+        client = object.__new__(slurm.SlurmClient)
+        client._runner = mock.Mock()
+        client._runner.run.return_value = (0, f'{state}|cpu-b,cpu-a', '')
+        assert client.get_allocated_partition('42') == 'cpu-b'
+        assert client._runner.run.call_args.args[0] == [
+            'squeue', '-h', '--jobs', '42', '-o', '%T|%P'
+        ]
 
     @patch('sky.provision.slurm.instance._wait_for_job_nodes')
     @patch('sky.provision.slurm.instance.slurm_utils.get_proctrack_type')

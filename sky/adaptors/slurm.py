@@ -880,6 +880,22 @@ class SlurmClient:
 
         return _parse_all_jobs_info_output(stdout)
 
+    def get_allocated_partition(self, job_id: str) -> str:
+        """Read the assigned partition as the allocation's submit user."""
+        cmd = ['squeue', '-h', '--jobs', job_id, '-o', '%T|%P']
+        rc, stdout, stderr = self._run_slurm_cmd(cmd)
+        subprocess_utils.handle_returncode(
+            rc,
+            shlex.join(cmd),
+            f'Cannot read partition for Slurm job {job_id}.',
+            stderr=stderr,
+            stream_logs=False)
+        state, _, partitions = stdout.strip().partition('|')
+        if state not in ('CONFIGURING', 'RUNNING'):
+            raise RuntimeError(
+                f'Slurm job {job_id} has no active allocation: {state!r}')
+        return partitions.split(',')[0]
+
     def get_job_state(self, job_id: str) -> Optional[str]:
         """Get the state of a Slurm job.
 
