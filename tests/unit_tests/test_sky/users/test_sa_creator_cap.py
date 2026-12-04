@@ -15,6 +15,7 @@ import sqlalchemy
 
 from sky import global_user_state
 from sky import models
+from sky.jobs import utils as jobs_utils
 from sky.jobs.server import core as jobs_core
 from sky.server import common as server_common
 from sky.server import server
@@ -127,11 +128,15 @@ def _delete_alice(client) -> None:
     sa_token_cache.clear()
 
 
-def _mint(client, headers: dict, name: str, role: str = 'admin') -> dict:
+def _mint(client,
+          headers: dict,
+          name: str,
+          role: str = 'admin',
+          expires_in_days: int = 0) -> dict:
     r = client.post('/users/service-account-tokens',
                     json={
                         'token_name': name,
-                        'expires_in_days': 0,
+                        'expires_in_days': expires_in_days,
                         'role': role
                     },
                     headers=headers)
@@ -300,7 +305,7 @@ def test_chain_deeper_than_the_limit_is_refused(client):
         headers = _bearer(token)
     r = client.get('/users/role', headers=headers)
     assert r.status_code == 403, r.text
-    assert r.json()['detail'] == token_service.CHAIN_TOO_DEEP_DETAIL
+    assert r.json()['detail'] == token_service.CHAIN_UNVERIFIED_DETAIL
 
 
 def test_deleting_a_user_keeps_their_service_accounts(client):
@@ -482,3 +487,51 @@ def test_cache_hit_with_known_roles_stays_on_the_loop(client, monkeypatch):
     _set_alice_role(client, 'user')
     assert _admin_call(client, sa['token']) == 403
     assert len(calls) == 1
+
+
+def _expire(token_id: str) -> None:
+    table = global_user_state.service_account_token_table
+    with global_user_state._db_manager.get_engine().begin() as conn:
+        conn.execute(
+            sqlalchemy.update(table).where(table.c.token_id == token_id).values(
+                expires_at=1))
+
+
+def test_expired_job_shaped_defining_row_is_not_swept(client):
+    _create_alice(client, role='user')
+    sa1 = _mint(client,
+                _basic(ALICE, ALICE_PW),
+                'managed-job-x-0123abcd',
+                role='user',
+                expires_in_days=1)
+    sa2 = _mint(client, _bearer(sa1['token']), 'keeper', role='user')
+    _, job_token_id = jobs_core._create_job_api_token(
+        sa1['service_account_user_id'], 'x', '4567abcd-dag')
+    _set_alice_role(client, 'viewer')
+    assert _user_call(client, sa2['token']) == 403
+    _expire(sa1['token_id'])
+    _expire(job_token_id)
+    # Only SA1's own job token goes; the row that defines SA1 stays.
+    assert jobs_utils.cleanup_expired_api_access_tokens() == 1
+    assert global_user_state.get_service_account_token(job_token_id) is None
+    assert global_user_state.get_service_account_token(sa1['token_id'])
+    sa_token_cache.clear()
+    assert _user_call(client, sa2['token']) == 403
+
+
+def test_live_creator_without_a_defining_row_is_refused(client):
+    _create_alice(client, role='user')
+    sa1 = _mint(client, _basic(ALICE, ALICE_PW), 'sa1', role='user')
+    sa2 = _mint(client, _bearer(sa1['token']), 'sa2', role='user')
+    _set_alice_role(client, 'viewer')
+    table = global_user_state.service_account_token_table
+    with global_user_state._db_manager.get_engine().begin() as conn:
+        conn.execute(
+            sqlalchemy.delete(table).where(table.c.token_id == sa1['token_id']))
+    sa_token_cache.clear()
+    r = client.get('/users/role', headers=_bearer(sa2['token']))
+    assert r.status_code == 403, r.text
+    assert r.json()['detail'] == token_service.CHAIN_UNVERIFIED_DETAIL
+    assert token_service.service_account_refusal(
+        sa2['service_account_user_id']) == (
+            token_service.CHAIN_UNVERIFIED_DETAIL)

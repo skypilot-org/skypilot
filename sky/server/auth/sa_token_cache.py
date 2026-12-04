@@ -112,7 +112,7 @@ async def chain_refusal(principal_id: str, creators: Optional[List[str]],
     or None. With `in_memory`, reads this process's loaded policy on the
     loop when it knows every role; otherwise reads it off the loop."""
     if creators is None:
-        return token_service.CHAIN_TOO_DEEP_DETAIL
+        return token_service.CHAIN_UNVERIFIED_DETAIL
     if not creators:
         return None
     if in_memory:

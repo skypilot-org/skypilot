@@ -328,8 +328,8 @@ token_service = TokenService()
 # Bounds the walk over corrupt rows; a deeper chain is refused.
 MAX_CHAIN_DEPTH = 8
 
-CHAIN_TOO_DEEP_DETAIL = ('Service account refused: its chain of creators is '
-                         f'deeper than {MAX_CHAIN_DEPTH}')
+CHAIN_UNVERIFIED_DETAIL = ('Service account refused: its chain of creators '
+                           'cannot be verified')
 
 # Predicates that say a creator no longer counts (e.g. deactivated by an
 # identity provider). Such a creator ends the chain like a deleted one.
@@ -350,8 +350,9 @@ def load_creator_chain(principal_id: str) -> Optional[List[str]]:
     """The live creators above a token's principal, nearest first.
 
     Sync: DB reads. The walk ends at a person, an internal user, or a creator
-    that is deleted or inactive. Returns None when the chain is deeper than
-    `MAX_CHAIN_DEPTH`.
+    that is deleted or inactive. Returns None (refuse) when the chain is deeper
+    than `MAX_CHAIN_DEPTH` or a live service account creator lost its defining
+    token row.
     """
     creators: List[str] = []
     user_id = principal_id
@@ -363,6 +364,11 @@ def load_creator_chain(principal_id: str) -> Optional[List[str]]:
         token_row = global_user_state.get_defining_service_account_token(
             user_id)
         if token_row is None:
+            if creators:
+                # Its own creator is unknown, so it could hide a cap.
+                logger.warning(f'Service account {user_id} above '
+                               f'{principal_id} has no defining token')
+                return None
             break
         creator_id = token_row['creator_user_hash']
         # Read here: the server id is set at startup.
@@ -428,7 +434,7 @@ def service_account_refusal(principal_id: str) -> Optional[str]:
     None. Sync: DB reads. For callers outside the bearer middleware."""
     creators = load_creator_chain(principal_id)
     if creators is None:
-        return CHAIN_TOO_DEEP_DETAIL
+        return CHAIN_UNVERIFIED_DETAIL
     if not creators:
         return None
     return role_refusal(principal_id, creators)
