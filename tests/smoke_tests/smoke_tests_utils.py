@@ -1,3 +1,4 @@
+import atexit
 import configparser
 import contextlib
 import enum
@@ -8,9 +9,11 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from types import MethodType
@@ -21,6 +24,7 @@ import urllib.parse
 import uuid
 
 import colorama
+import psutil
 import pytest
 import requests
 from smoke_tests.docker import docker_utils
@@ -574,7 +578,282 @@ def get_cluster_name() -> str:
     test_name = common_utils.make_cluster_name_on_cloud(test_name,
                                                         20,
                                                         add_user_hash=False)
-    return f'{test_name}-{test_id}'
+    name = f'{test_name}-{test_id}'
+    register_session_cluster(name)
+    return name
+
+
+# ---------------------------------------------------------------------------
+# Cleanup of clusters left behind by interrupted runs.
+#
+# A test tears its cluster down at the end of `run_one_test`. Three layers keep
+# a stopped or killed run from leaving clusters running:
+# 1. `run_one_test` runs the teardown when it is interrupted (Ctrl-C, SIGTERM,
+#    SIGHUP from a closed terminal) or crashes, in a process session of its
+#    own so that a second Ctrl-C does not kill the `sky down` half way.
+# 2. Every name `get_cluster_name()` hands out is recorded. A test settles its
+#    names once `run_one_test` finishes its teardown (or keeps the cluster on
+#    purpose under --no-terminate-on-failure). At the end of the session,
+#    `down_unsettled_session_clusters()` tears down whatever is left, matching
+#    only those exact names (and `<name>-*` for derived names), never a broad
+#    pattern.
+# 3. `sky launch` commands get a safety autodown (see `add_safety_autodown`),
+#    so a cluster still outlives a SIGKILL by at most a couple of hours.
+# ---------------------------------------------------------------------------
+
+# Idle minutes before the safety autodown tears a test cluster down. Long
+# enough that no test sits idle that long between commands.
+SAFETY_AUTODOWN_IDLE_MINUTES = 120
+# Upper bound on one teardown (`sky down`) run.
+TEARDOWN_TIMEOUT_SECONDS = 20 * 60
+
+_session_clusters_lock = threading.Lock()
+# Cluster name -> pytest node id of the test that generated it. Only names not
+# yet settled (torn down, or kept on purpose) are present.
+_unsettled_session_clusters: Dict[str, Optional[str]] = {}
+_termination_handlers_installed = False
+_atexit_registered = False
+
+
+def _current_test_id() -> Optional[str]:
+    # `PYTEST_CURRENT_TEST` is "<node id> (<phase>)".
+    current = os.environ.get('PYTEST_CURRENT_TEST')
+    if not current:
+        return None
+    return current.rsplit(' ', 1)[0]
+
+
+def register_session_cluster(name: str) -> None:
+    """Records a cluster name this session may launch, for the final sweep."""
+    global _atexit_registered
+    install_termination_signal_handlers()
+    with _session_clusters_lock:
+        _unsettled_session_clusters[name] = _current_test_id()
+        if not _atexit_registered:
+            # A backstop for a process that exits without reaching
+            # `pytest_sessionfinish`. Does nothing once that sweep has run.
+            atexit.register(down_unsettled_session_clusters)
+            _atexit_registered = True
+
+
+def settle_current_test_clusters() -> None:
+    """Marks the current test's clusters as handled by its own teardown."""
+    test_id_ = _current_test_id()
+    if test_id_ is None:
+        return
+    with _session_clusters_lock:
+        for name, owner in list(_unsettled_session_clusters.items()):
+            if owner == test_id_:
+                del _unsettled_session_clusters[name]
+
+
+def unsettled_session_clusters() -> List[str]:
+    with _session_clusters_lock:
+        return sorted(_unsettled_session_clusters)
+
+
+def _raise_keyboard_interrupt(signum, frame) -> None:
+    del frame  # Unused.
+    raise KeyboardInterrupt(f'Received {signal.Signals(signum).name}')
+
+
+def install_termination_signal_handlers() -> None:
+    """Turns SIGTERM and SIGHUP into KeyboardInterrupt in this process.
+
+    Both kill Python outright by default, which skips every `finally` block
+    and so every teardown. As a KeyboardInterrupt they take the same path as
+    Ctrl-C. Handlers someone else installed are left alone, and so is any
+    thread but the main one (only it can set signal handlers).
+    """
+    global _termination_handlers_installed
+    if _termination_handlers_installed:
+        return
+    if threading.current_thread() is not threading.main_thread():
+        return
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(sig) is signal.SIG_DFL:
+            signal.signal(sig, _raise_keyboard_interrupt)
+    _termination_handlers_installed = True
+
+
+def terminate_process_tree(pid: int, timeout: float = 10) -> None:
+    """Terminates a process and all its descendants, then kills holdouts."""
+    try:
+        parent = psutil.Process(pid)
+        # `True`: all descendants, not only direct children.
+        procs = parent.children(True) + [parent]
+    except psutil.NoSuchProcess:
+        return
+    for p in procs:
+        try:
+            p.terminate()
+        except psutil.NoSuchProcess:
+            pass
+    _, alive = psutil.wait_procs(procs, timeout=timeout)
+    for p in alive:
+        try:
+            p.kill()
+        except psutil.NoSuchProcess:
+            pass
+    psutil.wait_procs(alive, timeout=timeout)
+
+
+def _safe_echo(message: str) -> None:
+    """Prints to stderr, ignoring a closed terminal (e.g. after SIGHUP)."""
+    try:
+        print(message, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+def run_teardown(teardown: str,
+                 stdout: Any,
+                 env: Dict[str, str],
+                 timeout: int = TEARDOWN_TIMEOUT_SECONDS) -> int:
+    """Runs a teardown command and returns its exit code.
+
+    The command runs in a new process session, out of the terminal's
+    foreground process group, so a Ctrl-C or a closed terminal reaches pytest
+    but not the `sky down` already in flight. If pytest is interrupted while
+    waiting, the teardown keeps running on its own, and the interrupt is
+    re-raised.
+    """
+    proc = subprocess.Popen(teardown,
+                            stdout=stdout,
+                            stderr=subprocess.STDOUT,
+                            shell=True,
+                            executable='/bin/bash',
+                            env=env,
+                            start_new_session=True)
+    try:
+        return proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise
+    except BaseException:
+        _safe_echo(f'Interrupted while waiting for teardown; it continues in '
+                   f'the background (pid {proc.pid}): {teardown}')
+        raise
+
+
+def down_unsettled_session_clusters(
+        env: Optional[Dict[str, str]] = None,
+        timeout: int = TEARDOWN_TIMEOUT_SECONDS) -> List[str]:
+    """Tears down the clusters of this session that no test tore down.
+
+    Covers tests that were interrupted before or during their own teardown.
+    Matches only the names this process generated, plus `<name>-*` for the
+    names tests derive from them. Returns the names it tried; a name with no
+    cluster behind it is a no-op for `sky down`.
+    """
+    with _session_clusters_lock:
+        names = sorted(_unsettled_session_clusters)
+        _unsettled_session_clusters.clear()
+    if not names:
+        return []
+    patterns: List[str] = []
+    for name in names:
+        patterns.extend([name, f'{name}-*'])
+    cmd = 'sky down -y ' + ' '.join(shlex.quote(p) for p in patterns)
+    # A log file rather than this process's stderr, which may be a pytest
+    # capture object without a file descriptor, or closed at exit.
+    with tempfile.NamedTemporaryFile('a',
+                                     prefix='smoke-session-cleanup-',
+                                     suffix='.log',
+                                     delete=False) as log_file:
+        _safe_echo('Tearing down any clusters this session left behind: '
+                   f'{", ".join(names)}. Log: {log_file.name}')
+        try:
+            returncode = run_teardown(
+                cmd,
+                stdout=log_file,
+                env=env if env is not None else dict(os.environ),
+                timeout=timeout)
+        except subprocess.TimeoutExpired:
+            returncode = -1
+    if returncode != 0:
+        _safe_echo('Could not confirm the teardown. Check `sky status` and run '
+                   f'`{cmd}` if any of these clusters are still up.')
+    return names
+
+
+def keep_unsettled_session_clusters() -> List[str]:
+    """Forgets the unsettled clusters without tearing them down.
+
+    For --no-terminate-on-failure: a test that failed outside `run_one_test`
+    may have left a cluster the user wants to debug.
+    """
+    with _session_clusters_lock:
+        names = sorted(_unsettled_session_clusters)
+        _unsettled_session_clusters.clear()
+    if names:
+        _safe_echo(
+            'Keeping clusters for debugging (--no-terminate-on-failure); '
+            f'tear them down when done: sky down {" ".join(names)}')
+    return names
+
+
+# `sky launch` as a command (not `sky jobs launch` and the like).
+_SKY_LAUNCH_RE = re.compile(r'(?<![\w.-])sky launch(?=\s)')
+# Anything that sets or tests autostop/autodown. A test that mentions any of
+# these is left alone, since a safety autodown could change what it checks.
+_AUTOSTOP_MENTION_RE = re.compile(
+    r'autostop|autodown|auto-stop|auto-down|--down\b|admin_policy|'
+    r'(?:^|\s)(?:-i|--idle-minutes-to-autostop)[\s=]+-?\d')
+_YAML_PATH_RE = re.compile(r'[\w./-]+\.ya?ml\b')
+
+
+def _file_mentions_autostop(path: str) -> bool:
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            return _AUTOSTOP_MENTION_RE.search(f.read().lower()) is not None
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def may_depend_on_autostop(test: 'Test') -> bool:
+    """Whether a safety autodown could change what `test` checks."""
+    texts = [c for c in test.commands if isinstance(c, str)]
+    if test.teardown:
+        texts.append(test.teardown)
+    if test.env:
+        texts.extend(str(v) for v in test.env.values())
+    if test.config_dict:
+        texts.append(str(test.config_dict))
+    for text in texts:
+        lowered = text.lower()
+        if _AUTOSTOP_MENTION_RE.search(lowered):
+            return True
+        for path in _YAML_PATH_RE.findall(text):
+            if os.path.isfile(path) and _file_mentions_autostop(path):
+                return True
+    return False
+
+
+def kubernetes_remote_identity_is_none() -> bool:
+    """Whether the user's config sets `remote_identity: NONE` for Kubernetes.
+
+    Autodown on Kubernetes needs pod credentials, which NONE takes away.
+    """
+    identity = skypilot_config.get_nested(('kubernetes', 'remote_identity'),
+                                          None)
+    if isinstance(identity, dict):
+        values = list(identity.values())
+    else:
+        values = [identity]
+    return any(isinstance(v, str) and v.upper() == 'NONE' for v in values)
+
+
+def add_safety_autodown(command: str) -> str:
+    """Adds an autodown to every `sky launch` in a shell command.
+
+    A cluster whose test process is killed outright (SIGKILL, a crashed host)
+    gets no teardown at all; this bounds how long it can stay up.
+    """
+    return _SKY_LAUNCH_RE.sub(
+        f'sky launch --idle-minutes-to-autostop '
+        f'{SAFETY_AUTODOWN_IDLE_MINUTES} --down', command)
 
 
 def is_eks_cluster() -> bool:
@@ -825,12 +1104,120 @@ def ensure_iterable_result(func):
         return [result]
 
 
+# ---------------------------------------------------------------------------
+# Confirmation before a local run of the whole smoke suite.
+# ---------------------------------------------------------------------------
+
+FULL_SMOKE_RUN_FLAG = '--run-all-smoke-tests'
+_TESTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SMOKE_TESTS_DIR = os.path.join(_TESTS_DIR, 'smoke_tests')
+_SMOKE_TESTS_ENTRYPOINT = os.path.join(_TESTS_DIR, 'test_smoke.py')
+
+
+def runs_whole_smoke_suite(args: List[str], invocation_dir: str,
+                           keyword: str) -> bool:
+    """Whether these pytest arguments select the whole smoke suite.
+
+    True when some argument is `tests/test_smoke.py` or a directory that
+    contains `tests/smoke_tests/` (e.g. `tests/`), and `-k` does not narrow
+    it. A single file under `tests/smoke_tests/` or a `::` node id is a
+    deliberate choice and does not count.
+    """
+    if keyword:
+        return False
+    for arg in args:
+        if '::' in arg:
+            continue
+        path = os.path.realpath(os.path.join(invocation_dir, arg))
+        if path == os.path.realpath(_SMOKE_TESTS_ENTRYPOINT):
+            return True
+        if os.path.isdir(path):
+            smoke_dir = os.path.realpath(_SMOKE_TESTS_DIR)
+            if os.path.commonpath([path, smoke_dir]) == path:
+                return True
+    return False
+
+
+def _count_smoke_tests() -> int:
+    count = 0
+    for name in os.listdir(_SMOKE_TESTS_DIR):
+        if not (name.startswith('test_') and name.endswith('.py')):
+            continue
+        with open(os.path.join(_SMOKE_TESTS_DIR, name), 'r',
+                  encoding='utf-8') as f:
+            count += sum(1 for line in f if line.startswith('def test_'))
+    return count
+
+
+def full_smoke_suite_warning(num_tests: int, num_workers: Optional[int]) -> str:
+    if isinstance(num_workers, int):
+        pace = (f'{num_workers} at a time'
+                if num_workers > 0 else 'one after another')
+    else:
+        pace = 'in parallel'
+    return (
+        f'You are about to run the whole SkyPilot smoke suite: up to '
+        f'{num_tests} tests, {pace}. Most of them launch one or more real '
+        'cloud clusters (some with GPUs) on your cloud accounts, which you '
+        'pay for. If the run is stopped before its teardown, clusters can be '
+        'left running.\n'
+        'Usually you want one of these instead:\n'
+        '  pytest tests/test_smoke.py::test_minimal          # one test\n'
+        '  pytest tests/test_smoke.py -k "minimal or cli"    # a few tests\n'
+        '  /smoke-test or /quicktest-core as a PR comment    # run in CI\n'
+        'After an interrupted run, check `sky status` and clean up with '
+        "`sky down 't-*'` (only if every `t-*` cluster is yours).\n"
+        f'To run the whole suite anyway, pass {FULL_SMOKE_RUN_FLAG} or type '
+        '"yes" below.')
+
+
+def confirm_full_smoke_suite_run(config: Any) -> None:
+    """Asks before a local run launches the whole smoke suite."""
+    if hasattr(config, 'workerinput'):
+        return  # An xdist worker; the controller already asked.
+    if (config.option.collectonly or config.option.help or
+            config.getoption(FULL_SMOKE_RUN_FLAG) or is_in_buildkite_env()):
+        return
+    option = config.option
+    if (getattr(option, 'markexpr', '') or getattr(option, 'lf', False) or
+            getattr(option, 'deselect', None)):
+        return  # -m, --lf or --deselect picks a subset.
+    if not runs_whole_smoke_suite([str(a) for a in config.args],
+                                  str(config.invocation_params.dir),
+                                  config.option.keyword):
+        return
+    num_workers = getattr(config.option, 'numprocesses', None)
+    message = full_smoke_suite_warning(_count_smoke_tests(), num_workers)
+    capman = config.pluginmanager.getplugin('capturemanager')
+    if capman is not None:
+        capman.suspend_global_capture(in_=True)
+    try:
+        print('\n' + message, file=sys.stderr, flush=True)
+        if not sys.stdin.isatty():
+            answer = ''
+        else:
+            try:
+                answer = input('Run the whole smoke suite? [yes/N] ')
+            except EOFError:
+                answer = ''
+    finally:
+        if capman is not None:
+            capman.resume_global_capture()
+    if answer.strip().lower() != 'yes':
+        pytest.exit(
+            'Not running the whole smoke suite. Pick tests with -k or a '
+            f'test path, or pass {FULL_SMOKE_RUN_FLAG}.',
+            returncode=pytest.ExitCode.USAGE_ERROR)
+
+
 def run_one_test(test: Test, check_sky_status: bool = True) -> None:
+    install_termination_signal_handlers()
     # Fail fast if `sky` CLI somehow errors out.
     if check_sky_status:
         test.commands.insert(0, 'sky status -u')
 
     log_to_stdout = os.environ.get('LOG_TO_STDOUT', None)
+    log_file = None
     if log_to_stdout:
         write = test.echo
         flush = lambda: None
@@ -850,6 +1237,10 @@ def run_one_test(test: Test, check_sky_status: bool = True) -> None:
     if test.env:
         env_dict.update(test.env)
 
+    use_safety_autodown = (getattr(pytest, 'safety_autodown', False) and
+                           not may_depend_on_autostop(test))
+    terminate_on_failure = getattr(pytest, 'terminate_on_failure', True)
+
     # The test's overall exit status. Tracked separately from any single
     # `proc` because a command may be a callable, which has no process
     # behind it: a test whose first command is a callable would otherwise
@@ -857,77 +1248,36 @@ def run_one_test(test: Test, check_sky_status: bool = True) -> None:
     # `UnboundLocalError`, masking the real failure in the pytest summary.
     returncode = 0
     command = None
+    proc: Optional[subprocess.Popen] = None
+    # Set once the normal path has run the teardown or skipped it on purpose,
+    # so an exception after that point does not run it a second time.
+    teardown_handled = False
 
     with override_sky_config(test, env_dict, config_dict=test.config_dict):
-        for command in test.commands:
-            if callable(command):
-                try:
-                    write(f'+ callable: {command!r}\n')
-                    flush()
-                    for output in ensure_iterable_result(command):
-                        write(str(output) + '\n')
+        try:
+            for command in test.commands:
+                if callable(command):
+                    try:
+                        write(f'+ callable: {command!r}\n')
                         flush()
-                except Exception as e:
-                    file, lineno, src = get_callable_source(command)
-                    error_in_callable = f'Error executing callable command: {e} at {file}:{lineno}\ncode: {src}\ntraceback: {traceback.format_exc()}'
-                    test.echo(error_in_callable)
-                    write(error_in_callable + '\n')
-                    flush()
-                    returncode = 1
-                    break
-                continue
-            write(f'+ {command}\n')
-            flush()
-            proc = subprocess.Popen(
-                command,
-                stdout=subprocess_out,
-                stderr=subprocess.STDOUT,
-                shell=True,
-                executable='/bin/bash',
-                env=env_dict,
-            )
-            try:
-                proc.wait(timeout=test.timeout)
-            except subprocess.TimeoutExpired as e:
+                        for output in ensure_iterable_result(command):
+                            write(str(output) + '\n')
+                            flush()
+                    except Exception as e:
+                        file, lineno, src = get_callable_source(command)
+                        error_in_callable = f'Error executing callable command: {e} at {file}:{lineno}\ncode: {src}\ntraceback: {traceback.format_exc()}'
+                        test.echo(error_in_callable)
+                        write(error_in_callable + '\n')
+                        flush()
+                        returncode = 1
+                        break
+                    continue
+                shell_command = (add_safety_autodown(command)
+                                 if use_safety_autodown else command)
+                write(f'+ {shell_command}\n')
                 flush()
-                test.echo(f'Timeout after {test.timeout} seconds.')
-                test.echo(str(e))
-                write(f'Timeout after {test.timeout} seconds.\n')
-                flush()
-                # Kill the current process.
-                proc.terminate()
-                returncode = 1  # proc.returncode is None if we don't set it.
-                break
-
-            returncode = proc.returncode
-            if returncode:
-                break
-
-        style = colorama.Style
-        fore = colorama.Fore
-        outcome = (f'{fore.RED}Failed{style.RESET_ALL} (returned {returncode})'
-                   if returncode else f'{fore.GREEN}Passed{style.RESET_ALL}')
-        reason = f'\nReason: {command}' if returncode else ''
-        msg = (f'{outcome}.'
-               f'{reason}')
-        if log_to_stdout:
-            test.echo(msg)
-        else:
-            msg += f'\nLog: less -r {log_file.name}\n'
-            test.echo(msg)
-            write(msg)
-
-        if returncode:
-            # Fetch controller logs for failed jobs
-            script_path = os.path.join(os.path.dirname(__file__), 'scripts',
-                                       'fetch_failed_job_logs.sh')
-            if os.path.exists(script_path):
-                write('=== Fetching Failed Job Logs ===\n')
-                flush()
-                write(f'+ bash {script_path}\n')
-                flush()
-                script_proc = subprocess.Popen(
-                    f'bash {script_path}',
+                proc = subprocess.Popen(
+                    shell_command,
                     stdout=subprocess_out,
                     stderr=subprocess.STDOUT,
                     shell=True,
@@ -935,49 +1285,155 @@ def run_one_test(test: Test, check_sky_status: bool = True) -> None:
                     env=env_dict,
                 )
                 try:
-                    script_proc.wait(timeout=300)  # 5 minutes timeout
-                except subprocess.TimeoutExpired:
-                    write('Timeout after 300 seconds fetching failed job logs.')
-                    script_proc.terminate()
-                write('=== End of Failed Job Logs ===\n')
-                flush()
-            else:
-                error_msg = (f'Script not found: {script_path}, '
-                             f'skipping failed job log fetch')
-                write(error_msg + '\n')
-                flush()
+                    proc.wait(timeout=test.timeout)
+                except subprocess.TimeoutExpired as e:
+                    flush()
+                    test.echo(f'Timeout after {test.timeout} seconds.')
+                    test.echo(str(e))
+                    write(f'Timeout after {test.timeout} seconds.\n')
+                    flush()
+                    # Kill the current process.
+                    proc.terminate()
+                    returncode = 1  # proc.returncode is None if we don't set it.
+                    break
 
-            if not is_remote_server_test():
-                write('=== Sky API Server Log (last 100 lines) ===')
-                # Read the log file directly and echo it
-                log_path = os.path.expanduser('~/.sky/api_server/server.log')
-                if os.path.exists(log_path):
-                    with open(log_path, 'r') as f:
-                        lines = f.readlines()
-                        # Get last 100 lines
-                        last_lines = lines[-100:] if len(lines) > 100 else lines
-                        for line in last_lines:
-                            write(line.rstrip())
+                returncode = proc.returncode
+                if returncode:
+                    break
+
+            style = colorama.Style
+            fore = colorama.Fore
+            outcome = (
+                f'{fore.RED}Failed{style.RESET_ALL} (returned {returncode})'
+                if returncode else f'{fore.GREEN}Passed{style.RESET_ALL}')
+            reason = f'\nReason: {command}' if returncode else ''
+            if returncode and use_safety_autodown:
+                reason += (
+                    '\nNote: local runs add `--idle-minutes-to-autostop '
+                    f'{SAFETY_AUTODOWN_IDLE_MINUTES} --down` to `sky launch`; '
+                    'rerun with --no-safety-autodown to rule that out.')
+            msg = (f'{outcome}.'
+                   f'{reason}')
+            if log_file is None:
+                test.echo(msg)
+            else:
+                msg += f'\nLog: less -r {log_file.name}\n'
+                test.echo(msg)
+                write(msg)
+
+            if returncode:
+                _report_failure_details(write, flush, subprocess_out, env_dict)
+
+            teardown_handled = True
+            if (returncode == 0 or
+                    terminate_on_failure) and test.teardown is not None:
+                teardown_returncode = run_teardown(test.teardown,
+                                                   stdout=subprocess_out,
+                                                   env=env_dict)
+                if teardown_returncode != 0:
+                    raise subprocess.CalledProcessError(teardown_returncode,
+                                                        test.teardown)
+            # Torn down, or kept on purpose under --no-terminate-on-failure.
+            settle_current_test_clusters()
+
+            if returncode:
+                if log_file is None:
+                    raise Exception(f'test failed')
                 else:
-                    write(f'Server log file not found: {log_path}')
-                write('=== End of Sky API Server Log ===')
+                    raise Exception(f'test failed: less -r {log_file.name}')
+        except BaseException as e:  # pylint: disable=broad-except
+            if not teardown_handled:
+                _teardown_after_abort(test, e, proc, log_file, env_dict,
+                                      terminate_on_failure)
+            raise
 
-        if (returncode == 0 or
-                pytest.terminate_on_failure) and test.teardown is not None:
-            subprocess_utils.run(
-                test.teardown,
-                stdout=subprocess_out,
-                stderr=subprocess.STDOUT,
-                timeout=20 * 60,  # 20 mins
-                shell=True,
-                env=env_dict,
-            )
 
-        if returncode:
-            if log_to_stdout:
-                raise Exception(f'test failed')
-            else:
-                raise Exception(f'test failed: less -r {log_file.name}')
+def _report_failure_details(write: Callable[[str], Any],
+                            flush: Callable[[], Any], subprocess_out: Any,
+                            env_dict: Dict[str, str]) -> None:
+    """Appends the failed jobs' logs and the API server log to the test log."""
+    # Fetch controller logs for failed jobs
+    script_path = os.path.join(os.path.dirname(__file__), 'scripts',
+                               'fetch_failed_job_logs.sh')
+    if os.path.exists(script_path):
+        write('=== Fetching Failed Job Logs ===\n')
+        flush()
+        write(f'+ bash {script_path}\n')
+        flush()
+        script_proc = subprocess.Popen(
+            f'bash {script_path}',
+            stdout=subprocess_out,
+            stderr=subprocess.STDOUT,
+            shell=True,
+            executable='/bin/bash',
+            env=env_dict,
+        )
+        try:
+            script_proc.wait(timeout=300)  # 5 minutes timeout
+        except subprocess.TimeoutExpired:
+            write('Timeout after 300 seconds fetching failed job logs.')
+            script_proc.terminate()
+        write('=== End of Failed Job Logs ===\n')
+        flush()
+    else:
+        error_msg = (f'Script not found: {script_path}, '
+                     f'skipping failed job log fetch')
+        write(error_msg + '\n')
+        flush()
+
+    if not is_remote_server_test():
+        write('=== Sky API Server Log (last 100 lines) ===')
+        # Read the log file directly and echo it
+        log_path = os.path.expanduser('~/.sky/api_server/server.log')
+        if os.path.exists(log_path):
+            with open(log_path, 'r') as f:
+                lines = f.readlines()
+                # Get last 100 lines
+                last_lines = lines[-100:] if len(lines) > 100 else lines
+                for line in last_lines:
+                    write(line.rstrip())
+        else:
+            write(f'Server log file not found: {log_path}')
+        write('=== End of Sky API Server Log ===')
+
+
+def _teardown_after_abort(test: Test, error: BaseException,
+                          proc: Optional[subprocess.Popen], log_file: Any,
+                          env_dict: Dict[str, str],
+                          terminate_on_failure: bool) -> None:
+    """Tears down a test that stopped before reaching its own teardown.
+
+    `error` is what stopped it: KeyboardInterrupt (Ctrl-C, or SIGTERM/SIGHUP
+    via `install_termination_signal_handlers`), SystemExit, a pytest outcome
+    such as a skip, or an unexpected exception. Anything but an ordinary
+    exception always tears down, since nobody is left to debug the cluster; a
+    crash follows --terminate-on-failure, like a failed command.
+    """
+    always_teardown = not isinstance(error, Exception)
+    if proc is not None:
+        # SIGTERM to pytest alone does not reach the running command, and
+        # terminating `bash -c` alone leaves e.g. a `sky launch` it forked
+        # running, racing the teardown below.
+        terminate_process_tree(proc.pid)
+    if test.teardown is None or not (always_teardown or terminate_on_failure):
+        return
+    what = ('Interrupted' if isinstance(error, (KeyboardInterrupt, SystemExit))
+            else f'Stopped by {type(error).__name__}')
+    _safe_echo(f'[{test.name}] {what}; tearing down: {test.teardown}')
+    # The terminal may be gone (SIGHUP); keep the teardown's output off it.
+    stdout = log_file if log_file is not None else subprocess.DEVNULL
+    try:
+        teardown_returncode = run_teardown(test.teardown,
+                                           stdout=stdout,
+                                           env=env_dict)
+    except subprocess.TimeoutExpired:
+        teardown_returncode = -1
+    if teardown_returncode == 0:
+        settle_current_test_clusters()
+    else:
+        _safe_echo(f'[{test.name}] Teardown failed (returned '
+                   f'{teardown_returncode}); the end-of-session cleanup will '
+                   'retry it.')
 
 
 def get_aws_region_for_quota_failover() -> Optional[str]:

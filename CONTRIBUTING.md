@@ -66,30 +66,56 @@ python -m grpc_tools.protoc \
 
 ### Testing
 
-To run smoke tests (NOTE: Running all smoke tests launches ~20 clusters):
+Smoke tests launch real clusters on your cloud accounts, and you pay for them.
+Run one test, or a few, while you develop, and let CI run the rest: comment
+`/smoke-test` or `/quicktest-core` on your pull request.
 
 ```
-# Run all tests on AWS and Azure (default smoke test clouds)
-pytest tests/test_smoke.py
+# Run one of the smoke tests
+pytest tests/test_smoke.py::test_minimal
 
-# Terminate a test's cluster even if the test failed (default is to keep it around for debugging)
-pytest tests/test_smoke.py --terminate-on-failure
+# Run the tests whose names match an expression
+pytest tests/test_smoke.py -k "minimal or cli_logs"
 
 # Re-run last failed tests
 pytest --lf
 
-# Run one of the smoke tests
-pytest tests/test_smoke.py::test_minimal
+# Keep a failed test's cluster for debugging (the default is to tear it down)
+pytest tests/test_smoke.py::test_minimal --no-terminate-on-failure
 
-# Only run managed spot tests
-pytest tests/test_smoke.py --managed-spot
-
-# Only run test for GCP + generic tests
-pytest tests/test_smoke.py --gcp
-
-# Change cloud for generic tests to Azure
-pytest tests/test_smoke.py --generic-cloud azure
+# Run a test on another cloud
+pytest tests/test_smoke.py::test_minimal --generic-cloud gcp
 ```
+
+A run that would select the whole smoke suite (for example
+`pytest tests/test_smoke.py`, `--managed-jobs` or `--gcp` without `-k` or a
+test name) launches dozens of clusters at once. It prints a warning and asks for
+confirmation first; pass `--run-all-smoke-tests` to skip the question.
+
+#### Cleaning up after an interrupted run
+
+Each test tears its cluster down when it finishes, and also when it is stopped
+with Ctrl-C, `kill` (SIGTERM) or by closing the terminal. At the end of the
+session, pytest also tears down any cluster the session launched that a test
+did not tear down itself (with `--no-terminate-on-failure`, only when the run
+was interrupted). Local runs add an autodown (`-i 120 --down`) to the
+clusters they launch, so a cluster that outlives a killed run is torn down
+after two idle hours; pass `--no-safety-autodown` to turn this off.
+
+None of this helps if the machine running pytest powers off or the process is
+killed with SIGKILL, so check after an interrupted run:
+
+```
+# Smoke test clusters are named t-<test name>-<id>
+sky status
+
+# Tear them down. Check the list first: the pattern also matches other
+# t-* clusters of yours.
+sky down 't-*'
+```
+
+Managed jobs and services launched by smoke tests are not covered; check
+`sky jobs queue` and `sky serve status` as well.
 
 For profiling code, use:
 

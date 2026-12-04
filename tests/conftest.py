@@ -18,12 +18,14 @@ from smoke_tests.docker import docker_utils
 
 from sky import check as sky_check
 from sky import cloud_stores
+from sky import clouds
 from sky import sky_logging
 from sky import skypilot_config
 from sky.adaptors import kubernetes as kubernetes_adaptor
 from sky.utils import annotations
 from sky.utils import common_utils
 from sky.utils import context_utils
+from sky.utils import registry
 
 # Initialize logger at the top level
 logger = sky_logging.init_logger(__name__)
@@ -198,6 +200,21 @@ def pytest_addoption(parser):
                      dest='terminate_on_failure',
                      action='store_false',
                      help='Do not terminate test VMs on failure.')
+    parser.addoption(
+        '--no-safety-autodown',
+        dest='safety_autodown',
+        action='store_false',
+        default=True,
+        help='Do not add a safety autodown '
+        f'(-i {smoke_tests_utils.SAFETY_AUTODOWN_IDLE_MINUTES} --down) to the '
+        '`sky launch` commands of local smoke tests. The autodown tears down '
+        'a cluster that a killed test run left behind.')
+    parser.addoption(
+        smoke_tests_utils.FULL_SMOKE_RUN_FLAG,
+        action='store_true',
+        default=False,
+        help='Run the whole smoke suite locally without asking for '
+        'confirmation. Each smoke test launches real cloud clusters.')
     parser.addoption(
         '--remote-server',
         action='store_true',
@@ -384,6 +401,8 @@ def pytest_configure(config):
         raise ValueError('--remote-identity-none requires --kubernetes.')
 
     pytest.terminate_on_failure = config.getoption('--terminate-on-failure')
+    pytest.safety_autodown = _use_safety_autodown(config)
+    smoke_tests_utils.confirm_full_smoke_suite_run(config)
 
     # Disable parallelism for smoke tests only to save memory in Buildkite.
     # Check if any of the test paths are under smoke_tests/
@@ -393,6 +412,51 @@ def pytest_configure(config):
             # Override xdist settings to disable parallelism
             config.option.numprocesses = 0
             config.option.dist = 'no'
+
+
+def _cloud_supports_autodown(cloud_name: str) -> bool:
+    try:
+        cloud = registry.CLOUD_REGISTRY.from_str(cloud_name)
+    except ValueError:
+        return False
+    if cloud is None:
+        return False
+    # pylint: disable-next=protected-access
+    unsupported = getattr(cloud, '_CLOUD_UNSUPPORTED_FEATURES', {})
+    return clouds.CloudImplementationFeatures.AUTODOWN not in unsupported
+
+
+def _use_safety_autodown(config) -> bool:
+    """Whether to add a safety autodown to test clusters.
+
+    Only for local runs: CI cleans up its own clusters, and keeping CI
+    commands unchanged keeps CI results comparable. Off where autodown cannot
+    work (a selected cloud lacks it, or Kubernetes without pod credentials).
+    """
+    if not config.getoption('safety_autodown'):
+        return False
+    if smoke_tests_utils.is_in_buildkite_env():
+        return False
+    if config.getoption('--remote-identity-none'):
+        return False
+    if smoke_tests_utils.kubernetes_remote_identity_is_none():
+        return False
+    selected = set(_get_cloud_to_run(config))
+    selected.add(_generic_cloud(config))
+    return all(_cloud_supports_autodown(c) for c in selected)
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """Tears down clusters that tests of this process did not tear down.
+
+    Each xdist worker runs this for the clusters its own tests launched.
+    """
+    del session  # Unused.
+    if (not pytest.terminate_on_failure and
+            exitstatus != pytest.ExitCode.INTERRUPTED):
+        smoke_tests_utils.keep_unsettled_session_clusters()
+    else:
+        smoke_tests_utils.down_unsettled_session_clusters()
 
 
 def _get_cloud_to_run(config) -> List[str]:
