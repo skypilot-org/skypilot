@@ -179,6 +179,7 @@ _LAUNCH_STREAM_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
 # Kinds for the launch-retry paths that carry no exception to classify. Spelled
 # without a colon so they are exempt from the metric's open-family cap.
 _KIND_RESOURCES_UNAVAILABLE = 'resources_unavailable'
+_KIND_SPOT_PRICE_ABOVE_CAP = 'spot_price_above_cap'
 _KIND_INFRA_UNREACHABLE = 'infra_unreachable'
 _KIND_JOB_SUBMIT_FAILED = 'job_submit_failed'
 _KIND_POOL_NO_CLUSTER = 'pool_no_cluster'
@@ -1403,6 +1404,7 @@ class StrategyExecutor:
             # handler, by which point the exception is long gone, and a value
             # left over from the previous attempt would misreport this one.
             retry_code: Optional[str] = None
+            retry_reason: Optional[str] = None
             # Whether this iteration is resuming from a park, i.e. the
             # top-of-loop block below runs and sets the task back to
             # PENDING. Reset every iteration; distinct from
@@ -1884,7 +1886,12 @@ class StrategyExecutor:
                                         [reason])
                                 return None
                         else:
-                            retry_code = _KIND_RESOURCES_UNAVAILABLE
+                            retry_reason = exceptions.spot_price_retry_reason(
+                                e.failover_history)
+                            if retry_reason is not None:
+                                retry_code = _KIND_SPOT_PRICE_ABOVE_CAP
+                            else:
+                                retry_code = _KIND_RESOURCES_UNAVAILABLE
                         logger.info('Failed to launch a cluster with error: '
                                     f'{common_utils.format_exception(e)})')
                     except Exception as e:  # pylint: disable=broad-except
@@ -2063,9 +2070,13 @@ class StrategyExecutor:
                 # than inventing a kind, so that case stays visible.
                 code = (None if retry_code is None else
                         f'{_CODE_LAUNCH_RETRY_PREFIX}{retry_code}')
+                reason_kwargs = ({} if retry_reason is None else {
+                    'reason': retry_reason
+                })
                 await state.set_backoff_pending_async(self.job_id,
                                                       self.task_id,
-                                                      code=code)
+                                                      code=code,
+                                                      **reason_kwargs)
                 if retry_code is not None:
                     metrics_utils.count_launch_retry(retry_code)
                 # Calculate the backoff time and sleep.

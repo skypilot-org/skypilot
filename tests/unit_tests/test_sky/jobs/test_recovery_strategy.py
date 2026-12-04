@@ -2026,20 +2026,27 @@ def _through_request_store(error):
         (False, True),  # Recovery trying a subset of offers.
         (False, False),  # Recovery trying all eligible offers.
     ])
-@pytest.mark.parametrize('other_error', [
-    None,
-    exceptions.ResourcesUnavailableError('other offer full'),
-    exceptions.ProvisionUnsupportedError('other offer unsupported'),
+@pytest.mark.parametrize('policy_error,other_error,retry_code', [
+    (exceptions.ProvisionPolicyError, None, None),
+    (exceptions.ProvisionPolicyError, exceptions.ProvisionUnsupportedError,
+     None),
+    (exceptions.ProvisionPolicyError, exceptions.ResourcesUnavailableError,
+     'resources_unavailable'),
+    (exceptions.SpotPriceAboveCapError, None, 'spot_price_above_cap'),
+    (exceptions.SpotPriceAboveCapError, exceptions.ProvisionPolicyError,
+     'spot_price_above_cap'),
+    (exceptions.SpotPriceAboveCapError, exceptions.ResourcesUnavailableError,
+     'resources_unavailable'),
 ])
 async def test_launch_with_policy_rejection(monkeypatch, raise_on_failure,
-                                            narrowed,
-                                            other_error):
+                                            narrowed, policy_error, other_error,
+                                            retry_code):
     executor = _make_launch_executor()
     patches = _patch_launch_environment(monkeypatch)
     executor._refresh_priority_from_persisted_dag = mock.AsyncMock()
-    reasons = [exceptions.ProvisionPolicyError('policy cap below spot price')]
+    reasons = [policy_error('first offer rejected')]
     if other_error is not None:
-        reasons.append(other_error)
+        reasons.append(other_error('second offer rejected'))
     failure = _through_request_store(
         exceptions.ResourcesUnavailableError('eligible offers exhausted',
                                              failover_history=reasons))
@@ -2049,9 +2056,17 @@ async def test_launch_with_policy_rejection(monkeypatch, raise_on_failure,
                               raise_on_failure=raise_on_failure,
                               recovery=not raise_on_failure,
                               narrowed=narrowed)
-    if isinstance(other_error, exceptions.ResourcesUnavailableError):
+    if retry_code is not None:
         assert await launch == 123.45
         assert executor._await_launch_request.await_count == 2
+        assert _codes(
+            patches.set_backoff_pending) == [f'launch_retry:{retry_code}']
+        kwargs = patches.set_backoff_pending.await_args.kwargs
+        if retry_code == 'spot_price_above_cap':
+            expected_reason = exceptions.SpotPriceAboveCapError.WAITING_REASON
+            assert kwargs['reason'] == expected_reason
+        else:
+            assert 'reason' not in kwargs
         return
     if raise_on_failure or not narrowed:
         with pytest.raises(exceptions.ProvisionPrechecksError) as error:

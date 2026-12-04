@@ -176,7 +176,7 @@ def test_policy_rejection_ends_attempt(instance_service, monkeypatch, action,
     monkeypatch.setattr(utils, 'get_subnet_id', lambda *_: 'subnet')
 
     expected_error = (RuntimeError if outcome == 'capacity' else
-                      exceptions.ProvisionPolicyError)
+                      exceptions.SpotPriceAboveCapError)
     with pytest.raises(expected_error, match=message):
         if action == 'start':
             utils.start('vm')

@@ -1510,13 +1510,18 @@ class TestFormatJobDetails:
                              failure_reason='boom',
                              pending_reason='ignored') == 'Failure: boom'
 
-    def test_backoff_state_takes_precedence_over_pending(self):
-        # The schedule-state-derived message is more informative than the raw
+    def test_backoff_details(self):
+        # The schedule-state-derived message is more informative than a generic
         # PENDING event reason, so it wins.
         assert self._details(
             schedule_state='ALIVE_BACKOFF',
             status='PENDING',
             pending_reason='ignored') == 'In backoff, waiting for resources'
+
+        reason = exceptions.SpotPriceAboveCapError.WAITING_REASON
+        assert self._details(schedule_state='ALIVE_BACKOFF',
+                             status='PENDING',
+                             pending_reason=reason) == reason
 
 
 class TestReadProvisionStatusFromLog:

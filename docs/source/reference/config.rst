@@ -3380,11 +3380,12 @@ VMs retain their Nebius pricing model.
 If the spot price exceeds the cap, SkyPilot can try the selected instance type
 in another region allowed by the task. For a GPU request such as ``H100:1``,
 SkyPilot can exhaust the regions for its chosen instance type without trying
-another matching type. A managed job fails if every attempted offer is
-rejected by a pricing policy or has an invalid policy ID. If an attempted
-offer is temporarily out of capacity, normal managed-job retries apply.
-For a cluster launch, ``--retry-until-up`` keeps retrying even if every
-attempted offer exceeds its cap.
+another matching type. Managed jobs retry an above-cap offer during both
+initial launch and recovery. When price is the only reason to retry,
+``sky jobs queue -v`` shows that the job is waiting for the spot price to drop.
+An invalid policy ID fails the job once no retryable offers remain.
+For a cluster launch, use ``--retry-until-up`` to keep waiting for an
+affordable offer.
 
 In task YAML, place the same block under ``config.nebius``. The task can
 override individual region and platform mappings or the fallback.

@@ -3705,6 +3705,10 @@ def _format_job_details(
     state_details = None
     if job['schedule_state'] == 'ALIVE_BACKOFF':
         state_details = 'In backoff, waiting for resources'
+        if (job['status'] == managed_job_state.ManagedJobStatus.PENDING.value
+                and pending_reason
+                == exceptions.SpotPriceAboveCapError.WAITING_REASON):
+            state_details = pending_reason
     elif job['schedule_state'] == 'WAITING' and unfinished_dependencies:
         label = ('Dependency'
                  if len(unfinished_dependencies) == 1 else 'Dependencies')

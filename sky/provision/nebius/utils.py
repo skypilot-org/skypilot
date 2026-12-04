@@ -529,7 +529,7 @@ def _raise_if_pricing_policy_rejected(status: Any) -> None:
         if message.startswith(
                 'The max price in the VM\'s pricing policy is lower than '
                 'the current spot price.'):
-            raise exceptions.ProvisionPolicyError(message)
+            raise exceptions.SpotPriceAboveCapError(message)
 
 
 def start(instance_id: str) -> None:
