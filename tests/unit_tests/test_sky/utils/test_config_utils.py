@@ -1248,6 +1248,28 @@ def test_redact_sensitive_values() -> None:
     assert config == original
 
 
+@pytest.mark.parametrize('source', ['http', 'prometheus'])
+def test_redact_idle_detection_urls(source) -> None:
+    config = {
+        'idle_detection': {
+            'source': {
+                source: {
+                    'url': 'https://user:secret@example.com/?token=secret'
+                }
+            },
+            'notify': {
+                'webhook': 'https://hooks.example.com/services/secret'
+            }
+        }
+    }
+    redacted = config_utils.redact_sensitive_values(config)
+    assert redacted['idle_detection']['notify'][
+        'webhook'] == config_utils.REDACTED_VALUE
+    assert redacted['idle_detection']['source'][source][
+        'url'] == config_utils.REDACTED_VALUE
+    assert 'secret' in config['idle_detection']['source'][source]['url']
+
+
 def test_redact_sensitive_values_docker_login_lists() -> None:
     """A docker login password is hidden inside any_of / ordered entries."""
     config = {

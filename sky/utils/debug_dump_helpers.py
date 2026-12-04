@@ -6,7 +6,6 @@ to redact credentials.
 Extracted to avoid a circular import:
   debug_utils -> jobs.server.core -> jobs.utils -> debug_utils
 """
-import copy
 import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -50,7 +49,8 @@ def redact_config(config: Dict[str, Any]) -> Dict[str, Any]:
     Used by both the client (sdk.py) and the server (debug_utils.py) when
     including SkyPilot config in debug dumps.
     """
-    config_copy = config_utils.Config(copy.deepcopy(config))
+    config_copy = config_utils.Config(
+        config_utils.redact_sensitive_values(config))
     for field_path in _SENSITIVE_CONFIG_KEYS:
         val = config_copy.get_nested(field_path, default_value=None)
         if val is not None:
