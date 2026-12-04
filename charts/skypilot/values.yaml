@@ -860,6 +860,11 @@ prometheus:
         regex: ;(.+)
         target_label: node
         replacement: $1
+      - action: replace
+        source_labels: [node, kubernetes_node]
+        regex: ;(.+)
+        target_label: node
+        replacement: $1
     {{- if .Values.scrapeEndpointMetrics }}
     # Static scrape target for SkyPilot API server endpoint serving
     # metrics. The /endpoints-metrics endpoint federates the serving

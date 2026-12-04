@@ -585,7 +585,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "InfiniBand / RoCE throughput of each node running this cluster's GPU pods, summed over the node's RDMA ports. Each point is the average rate between the two latest samples (typically 60 s apart), so short bursts aren't visible.",
+      "description": "InfiniBand / RoCE / AWS EFA throughput of each node running this cluster's GPU pods, summed over the node's RDMA ports. Each point is the average rate between the two latest samples (typically 60 s apart), so short bursts aren't visible.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -686,7 +686,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum by (cluster, node) (\n  irate(node_infiniband_port_data_transmitted_bytes_total{node=~\"$node\"}[3m])\n) * 8\n* on(cluster, node)\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)",
+          "expr": "sum by (cluster, node) (\n  label_replace(\n    sum by (cluster, node) (\n      irate(node_infiniband_port_data_transmitted_bytes_total{node=~\"$node\"}[3m])\n    ),\n    \"rdma_fabric\", \"ib\", \"\", \"\"\n  )\n  or\n  label_replace(\n    sum by (cluster, node) (\n      irate(node_amazonefa_tx_bytes{node=~\"$node\"}[3m])\n    ),\n    \"rdma_fabric\", \"efa\", \"\", \"\"\n  )\n) * 8\n* on(cluster, node)\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)",
           "hide": false,
           "instant": false,
           "legendFormat": "{{node}} tx (transmit)",
@@ -699,7 +699,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum by (cluster, node) (\n  irate(node_infiniband_port_data_received_bytes_total{node=~\"$node\"}[3m])\n) * 8\n* on(cluster, node)\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)",
+          "expr": "sum by (cluster, node) (\n  label_replace(\n    sum by (cluster, node) (\n      irate(node_infiniband_port_data_received_bytes_total{node=~\"$node\"}[3m])\n    ),\n    \"rdma_fabric\", \"ib\", \"\", \"\"\n  )\n  or\n  label_replace(\n    sum by (cluster, node) (\n      irate(node_amazonefa_rx_bytes{node=~\"$node\"}[3m])\n    ),\n    \"rdma_fabric\", \"efa\", \"\", \"\"\n  )\n) * 8\n* on(cluster, node)\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)",
           "hide": false,
           "instant": false,
           "legendFormat": "{{node}} rx (receive)",
@@ -923,7 +923,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "RDMA throughput across the nodes running this cluster's GPU pods. For each direction, the band spans the lowest to the highest node and the line is the median node. Each point is the average rate between the two latest samples (typically 60 s apart), so short bursts aren't visible. The per-node view is Node RDMA Network Throughput.",
+      "description": "Spread of node RDMA throughput (InfiniBand / RoCE / AWS EFA) across the nodes running this cluster's GPU pods: min, median, and max per direction.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1154,7 +1154,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "max(\nsum by (cluster, node) (\n  irate(node_infiniband_port_data_received_bytes_total{node=~\"$node\"}[3m])\n) * 8\n* on(cluster, node)\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n)",
+          "expr": "max(\nsum by (cluster, node) (\n  label_replace(\n    sum by (cluster, node) (\n      irate(node_infiniband_port_data_received_bytes_total{node=~\"$node\"}[3m])\n    ),\n    \"rdma_fabric\", \"ib\", \"\", \"\"\n  )\n  or\n  label_replace(\n    sum by (cluster, node) (\n      irate(node_amazonefa_rx_bytes{node=~\"$node\"}[3m])\n    ),\n    \"rdma_fabric\", \"efa\", \"\", \"\"\n  )\n) * 8\n* on(cluster, node)\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n)",
           "hide": false,
           "instant": false,
           "legendFormat": "rx (receive) max",
@@ -1167,7 +1167,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "quantile(0.5,\nsum by (cluster, node) (\n  irate(node_infiniband_port_data_received_bytes_total{node=~\"$node\"}[3m])\n) * 8\n* on(cluster, node)\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n)",
+          "expr": "quantile(0.5,\nsum by (cluster, node) (\n  label_replace(\n    sum by (cluster, node) (\n      irate(node_infiniband_port_data_received_bytes_total{node=~\"$node\"}[3m])\n    ),\n    \"rdma_fabric\", \"ib\", \"\", \"\"\n  )\n  or\n  label_replace(\n    sum by (cluster, node) (\n      irate(node_amazonefa_rx_bytes{node=~\"$node\"}[3m])\n    ),\n    \"rdma_fabric\", \"efa\", \"\", \"\"\n  )\n) * 8\n* on(cluster, node)\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n)",
           "hide": false,
           "instant": false,
           "legendFormat": "rx (receive) median",
@@ -1180,7 +1180,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "min(\nsum by (cluster, node) (\n  irate(node_infiniband_port_data_received_bytes_total{node=~\"$node\"}[3m])\n) * 8\n* on(cluster, node)\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n)",
+          "expr": "min(\nsum by (cluster, node) (\n  label_replace(\n    sum by (cluster, node) (\n      irate(node_infiniband_port_data_received_bytes_total{node=~\"$node\"}[3m])\n    ),\n    \"rdma_fabric\", \"ib\", \"\", \"\"\n  )\n  or\n  label_replace(\n    sum by (cluster, node) (\n      irate(node_amazonefa_rx_bytes{node=~\"$node\"}[3m])\n    ),\n    \"rdma_fabric\", \"efa\", \"\", \"\"\n  )\n) * 8\n* on(cluster, node)\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n)",
           "hide": false,
           "instant": false,
           "legendFormat": "rx (receive) min",
@@ -1193,7 +1193,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "max(\nsum by (cluster, node) (\n  irate(node_infiniband_port_data_transmitted_bytes_total{node=~\"$node\"}[3m])\n) * 8\n* on(cluster, node)\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n)",
+          "expr": "max(\nsum by (cluster, node) (\n  label_replace(\n    sum by (cluster, node) (\n      irate(node_infiniband_port_data_transmitted_bytes_total{node=~\"$node\"}[3m])\n    ),\n    \"rdma_fabric\", \"ib\", \"\", \"\"\n  )\n  or\n  label_replace(\n    sum by (cluster, node) (\n      irate(node_amazonefa_tx_bytes{node=~\"$node\"}[3m])\n    ),\n    \"rdma_fabric\", \"efa\", \"\", \"\"\n  )\n) * 8\n* on(cluster, node)\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n)",
           "hide": false,
           "instant": false,
           "legendFormat": "tx (transmit) max",
@@ -1206,7 +1206,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "quantile(0.5,\nsum by (cluster, node) (\n  irate(node_infiniband_port_data_transmitted_bytes_total{node=~\"$node\"}[3m])\n) * 8\n* on(cluster, node)\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n)",
+          "expr": "quantile(0.5,\nsum by (cluster, node) (\n  label_replace(\n    sum by (cluster, node) (\n      irate(node_infiniband_port_data_transmitted_bytes_total{node=~\"$node\"}[3m])\n    ),\n    \"rdma_fabric\", \"ib\", \"\", \"\"\n  )\n  or\n  label_replace(\n    sum by (cluster, node) (\n      irate(node_amazonefa_tx_bytes{node=~\"$node\"}[3m])\n    ),\n    \"rdma_fabric\", \"efa\", \"\", \"\"\n  )\n) * 8\n* on(cluster, node)\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n)",
           "hide": false,
           "instant": false,
           "legendFormat": "tx (transmit) median",
@@ -1219,7 +1219,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "min(\nsum by (cluster, node) (\n  irate(node_infiniband_port_data_transmitted_bytes_total{node=~\"$node\"}[3m])\n) * 8\n* on(cluster, node)\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n)",
+          "expr": "min(\nsum by (cluster, node) (\n  label_replace(\n    sum by (cluster, node) (\n      irate(node_infiniband_port_data_transmitted_bytes_total{node=~\"$node\"}[3m])\n    ),\n    \"rdma_fabric\", \"ib\", \"\", \"\"\n  )\n  or\n  label_replace(\n    sum by (cluster, node) (\n      irate(node_amazonefa_tx_bytes{node=~\"$node\"}[3m])\n    ),\n    \"rdma_fabric\", \"efa\", \"\", \"\"\n  )\n) * 8\n* on(cluster, node)\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n)",
           "hide": false,
           "instant": false,
           "legendFormat": "tx (transmit) min",
@@ -1393,7 +1393,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Errors counted by each RDMA NIC of the nodes running this cluster's GPU pods, per interval: failed RDMA operations (completion errors), ack timeouts, remote invalid requests, and RoCE retransmits (recovery from packet loss; occasional ones are normal). NICs are named by RDMA device (mlx5_0); RDMA Link Drops names their network interfaces (rdma0, ib0). All RDMA errors is the total without retransmits: 0 when there were none, and absent where the cluster's Prometheus does not collect the counters.",
+      "description": "Errors counted by each RDMA / AWS EFA NIC of the nodes running this cluster's GPU pods, per interval: IB/RoCE completion errors, ack timeouts, remote invalid requests, and RoCE retransmits; AWS EFA work-request errors, RX drops, SRD timeouts/impairment events, and SRD retransmits. All RDMA errors is the total without retransmits: 0 when healthy, and absent where neither IB/RoCE nor EFA counters are collected.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1573,12 +1573,64 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(\n(sum by (cluster, node) (clamp_min(\n  (node_infiniband_req_cqes_errors_total{node=~\"$node\"} - node_infiniband_req_cqes_errors_total{node=~\"$node\"} offset $__interval)\n  or\n  (node_infiniband_req_cqes_errors_total{node=~\"$node\"} - min_over_time(node_infiniband_req_cqes_errors_total{node=~\"$node\"}[$__interval])),\n  0\n))\n+\nsum by (cluster, node) (clamp_min(\n  (node_infiniband_resp_cqes_errors_total{node=~\"$node\"} - node_infiniband_resp_cqes_errors_total{node=~\"$node\"} offset $__interval)\n  or\n  (node_infiniband_resp_cqes_errors_total{node=~\"$node\"} - min_over_time(node_infiniband_resp_cqes_errors_total{node=~\"$node\"}[$__interval])),\n  0\n)))\n* on(cluster, node) group_left()\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n)\n+\nsum(\n(sum by (cluster, node) (clamp_min(\n  (node_infiniband_local_ack_timeout_errors_total{node=~\"$node\"} - node_infiniband_local_ack_timeout_errors_total{node=~\"$node\"} offset $__interval)\n  or\n  (node_infiniband_local_ack_timeout_errors_total{node=~\"$node\"} - min_over_time(node_infiniband_local_ack_timeout_errors_total{node=~\"$node\"}[$__interval])),\n  0\n)))\n* on(cluster, node) group_left()\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n)\n+\nsum(\n(sum by (cluster, node) (clamp_min(\n  (node_infiniband_req_remote_invalid_request_errors_total{node=~\"$node\"} - node_infiniband_req_remote_invalid_request_errors_total{node=~\"$node\"} offset $__interval)\n  or\n  (node_infiniband_req_remote_invalid_request_errors_total{node=~\"$node\"} - min_over_time(node_infiniband_req_remote_invalid_request_errors_total{node=~\"$node\"}[$__interval])),\n  0\n)))\n* on(cluster, node) group_left()\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n)",
+          "expr": "sum(\n(\nlabel_replace(sum by (cluster, node) (((node_infiniband_req_cqes_errors_total{node=~\"$node\"} - node_infiniband_req_cqes_errors_total{node=~\"$node\"} offset $__interval) >= 0)\nor\n(node_infiniband_req_cqes_errors_total{node=~\"$node\"} and (node_infiniband_req_cqes_errors_total{node=~\"$node\"} < node_infiniband_req_cqes_errors_total{node=~\"$node\"} offset $__interval))\nor\n(node_infiniband_req_cqes_errors_total{node=~\"$node\"} - min_over_time(node_infiniband_req_cqes_errors_total{node=~\"$node\"}[$__interval]))), \"rdma_err\", \"ib_req_cqe_0\", \"\", \"\")\nor\nlabel_replace(sum by (cluster, node) (((node_infiniband_resp_cqes_errors_total{node=~\"$node\"} - node_infiniband_resp_cqes_errors_total{node=~\"$node\"} offset $__interval) >= 0)\nor\n(node_infiniband_resp_cqes_errors_total{node=~\"$node\"} and (node_infiniband_resp_cqes_errors_total{node=~\"$node\"} < node_infiniband_resp_cqes_errors_total{node=~\"$node\"} offset $__interval))\nor\n(node_infiniband_resp_cqes_errors_total{node=~\"$node\"} - min_over_time(node_infiniband_resp_cqes_errors_total{node=~\"$node\"}[$__interval]))), \"rdma_err\", \"ib_resp_cqe_0\", \"\", \"\")\nor\nlabel_replace(sum by (cluster, node) (((node_infiniband_local_ack_timeout_errors_total{node=~\"$node\"} - node_infiniband_local_ack_timeout_errors_total{node=~\"$node\"} offset $__interval) >= 0)\nor\n(node_infiniband_local_ack_timeout_errors_total{node=~\"$node\"} and (node_infiniband_local_ack_timeout_errors_total{node=~\"$node\"} < node_infiniband_local_ack_timeout_errors_total{node=~\"$node\"} offset $__interval))\nor\n(node_infiniband_local_ack_timeout_errors_total{node=~\"$node\"} - min_over_time(node_infiniband_local_ack_timeout_errors_total{node=~\"$node\"}[$__interval]))), \"rdma_err\", \"ib_ack_to_0\", \"\", \"\")\nor\nlabel_replace(sum by (cluster, node) (((node_infiniband_req_remote_invalid_request_errors_total{node=~\"$node\"} - node_infiniband_req_remote_invalid_request_errors_total{node=~\"$node\"} offset $__interval) >= 0)\nor\n(node_infiniband_req_remote_invalid_request_errors_total{node=~\"$node\"} and (node_infiniband_req_remote_invalid_request_errors_total{node=~\"$node\"} < node_infiniband_req_remote_invalid_request_errors_total{node=~\"$node\"} offset $__interval))\nor\n(node_infiniband_req_remote_invalid_request_errors_total{node=~\"$node\"} - min_over_time(node_infiniband_req_remote_invalid_request_errors_total{node=~\"$node\"}[$__interval]))), \"rdma_err\", \"ib_rem_inv_0\", \"\", \"\")\nor\nlabel_replace(sum by (cluster, node) (((node_amazonefa_rdma_read_wr_err{node=~\"$node\"} - node_amazonefa_rdma_read_wr_err{node=~\"$node\"} offset $__interval) >= 0)\nor\n(node_amazonefa_rdma_read_wr_err{node=~\"$node\"} and (node_amazonefa_rdma_read_wr_err{node=~\"$node\"} < node_amazonefa_rdma_read_wr_err{node=~\"$node\"} offset $__interval))\nor\n(node_amazonefa_rdma_read_wr_err{node=~\"$node\"} - min_over_time(node_amazonefa_rdma_read_wr_err{node=~\"$node\"}[$__interval]))), \"rdma_err\", \"efa_wr_err_0\", \"\", \"\")\nor\nlabel_replace(sum by (cluster, node) (((node_amazonefa_rdma_write_wr_err{node=~\"$node\"} - node_amazonefa_rdma_write_wr_err{node=~\"$node\"} offset $__interval) >= 0)\nor\n(node_amazonefa_rdma_write_wr_err{node=~\"$node\"} and (node_amazonefa_rdma_write_wr_err{node=~\"$node\"} < node_amazonefa_rdma_write_wr_err{node=~\"$node\"} offset $__interval))\nor\n(node_amazonefa_rdma_write_wr_err{node=~\"$node\"} - min_over_time(node_amazonefa_rdma_write_wr_err{node=~\"$node\"}[$__interval]))), \"rdma_err\", \"efa_wr_err_1\", \"\", \"\")\nor\nlabel_replace(sum by (cluster, node) (((node_amazonefa_rx_drops{node=~\"$node\"} - node_amazonefa_rx_drops{node=~\"$node\"} offset $__interval) >= 0)\nor\n(node_amazonefa_rx_drops{node=~\"$node\"} and (node_amazonefa_rx_drops{node=~\"$node\"} < node_amazonefa_rx_drops{node=~\"$node\"} offset $__interval))\nor\n(node_amazonefa_rx_drops{node=~\"$node\"} - min_over_time(node_amazonefa_rx_drops{node=~\"$node\"}[$__interval]))), \"rdma_err\", \"efa_rx_drops_0\", \"\", \"\")\nor\nlabel_replace(sum by (cluster, node) (((node_amazonefa_retrans_timeout_events{node=~\"$node\"} - node_amazonefa_retrans_timeout_events{node=~\"$node\"} offset $__interval) >= 0)\nor\n(node_amazonefa_retrans_timeout_events{node=~\"$node\"} and (node_amazonefa_retrans_timeout_events{node=~\"$node\"} < node_amazonefa_retrans_timeout_events{node=~\"$node\"} offset $__interval))\nor\n(node_amazonefa_retrans_timeout_events{node=~\"$node\"} - min_over_time(node_amazonefa_retrans_timeout_events{node=~\"$node\"}[$__interval]))), \"rdma_err\", \"efa_srd_imp_0\", \"\", \"\")\nor\nlabel_replace(sum by (cluster, node) (((node_amazonefa_impaired_remote_conn_events{node=~\"$node\"} - node_amazonefa_impaired_remote_conn_events{node=~\"$node\"} offset $__interval) >= 0)\nor\n(node_amazonefa_impaired_remote_conn_events{node=~\"$node\"} and (node_amazonefa_impaired_remote_conn_events{node=~\"$node\"} < node_amazonefa_impaired_remote_conn_events{node=~\"$node\"} offset $__interval))\nor\n(node_amazonefa_impaired_remote_conn_events{node=~\"$node\"} - min_over_time(node_amazonefa_impaired_remote_conn_events{node=~\"$node\"}[$__interval]))), \"rdma_err\", \"efa_srd_imp_1\", \"\", \"\")\nor\nlabel_replace(sum by (cluster, node) (((node_amazonefa_unresponsive_remote_events{node=~\"$node\"} - node_amazonefa_unresponsive_remote_events{node=~\"$node\"} offset $__interval) >= 0)\nor\n(node_amazonefa_unresponsive_remote_events{node=~\"$node\"} and (node_amazonefa_unresponsive_remote_events{node=~\"$node\"} < node_amazonefa_unresponsive_remote_events{node=~\"$node\"} offset $__interval))\nor\n(node_amazonefa_unresponsive_remote_events{node=~\"$node\"} - min_over_time(node_amazonefa_unresponsive_remote_events{node=~\"$node\"}[$__interval]))), \"rdma_err\", \"efa_srd_imp_2\", \"\", \"\")\n)\n* on(cluster, node) group_left()\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n)",
           "hide": false,
           "refId": "E",
           "instant": false,
           "legendFormat": "All RDMA errors",
           "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (cluster, node, device) (\nlabel_replace(sum by (cluster, node, device) (((node_amazonefa_rdma_read_wr_err{node=~\"$node\"} - node_amazonefa_rdma_read_wr_err{node=~\"$node\"} offset $__interval) >= 0)\nor\n(node_amazonefa_rdma_read_wr_err{node=~\"$node\"} and (node_amazonefa_rdma_read_wr_err{node=~\"$node\"} < node_amazonefa_rdma_read_wr_err{node=~\"$node\"} offset $__interval))\nor\n(node_amazonefa_rdma_read_wr_err{node=~\"$node\"} - min_over_time(node_amazonefa_rdma_read_wr_err{node=~\"$node\"}[$__interval]))), \"efa_err\", \"read_wr\", \"\", \"\")\nor\nlabel_replace(sum by (cluster, node, device) (((node_amazonefa_rdma_write_wr_err{node=~\"$node\"} - node_amazonefa_rdma_write_wr_err{node=~\"$node\"} offset $__interval) >= 0)\nor\n(node_amazonefa_rdma_write_wr_err{node=~\"$node\"} and (node_amazonefa_rdma_write_wr_err{node=~\"$node\"} < node_amazonefa_rdma_write_wr_err{node=~\"$node\"} offset $__interval))\nor\n(node_amazonefa_rdma_write_wr_err{node=~\"$node\"} - min_over_time(node_amazonefa_rdma_write_wr_err{node=~\"$node\"}[$__interval]))), \"efa_err\", \"write_wr\", \"\", \"\")\n)\n* on(cluster, node) group_left()\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n> 0",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{node}} {{device}} EFA WR errors",
+          "range": true,
+          "refId": "F"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (cluster, node, device) (((node_amazonefa_rx_drops{node=~\"$node\"} - node_amazonefa_rx_drops{node=~\"$node\"} offset $__interval) >= 0)\nor\n(node_amazonefa_rx_drops{node=~\"$node\"} and (node_amazonefa_rx_drops{node=~\"$node\"} < node_amazonefa_rx_drops{node=~\"$node\"} offset $__interval))\nor\n(node_amazonefa_rx_drops{node=~\"$node\"} - min_over_time(node_amazonefa_rx_drops{node=~\"$node\"}[$__interval])))\n* on(cluster, node) group_left()\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n> 0",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{node}} {{device}} EFA RX drops",
+          "range": true,
+          "refId": "G"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (cluster, node, device) (\nlabel_replace(sum by (cluster, node, device) (((node_amazonefa_retrans_timeout_events{node=~\"$node\"} - node_amazonefa_retrans_timeout_events{node=~\"$node\"} offset $__interval) >= 0)\nor\n(node_amazonefa_retrans_timeout_events{node=~\"$node\"} and (node_amazonefa_retrans_timeout_events{node=~\"$node\"} < node_amazonefa_retrans_timeout_events{node=~\"$node\"} offset $__interval))\nor\n(node_amazonefa_retrans_timeout_events{node=~\"$node\"} - min_over_time(node_amazonefa_retrans_timeout_events{node=~\"$node\"}[$__interval]))), \"efa_err\", \"retrans_to\", \"\", \"\")\nor\nlabel_replace(sum by (cluster, node, device) (((node_amazonefa_impaired_remote_conn_events{node=~\"$node\"} - node_amazonefa_impaired_remote_conn_events{node=~\"$node\"} offset $__interval) >= 0)\nor\n(node_amazonefa_impaired_remote_conn_events{node=~\"$node\"} and (node_amazonefa_impaired_remote_conn_events{node=~\"$node\"} < node_amazonefa_impaired_remote_conn_events{node=~\"$node\"} offset $__interval))\nor\n(node_amazonefa_impaired_remote_conn_events{node=~\"$node\"} - min_over_time(node_amazonefa_impaired_remote_conn_events{node=~\"$node\"}[$__interval]))), \"efa_err\", \"impaired\", \"\", \"\")\nor\nlabel_replace(sum by (cluster, node, device) (((node_amazonefa_unresponsive_remote_events{node=~\"$node\"} - node_amazonefa_unresponsive_remote_events{node=~\"$node\"} offset $__interval) >= 0)\nor\n(node_amazonefa_unresponsive_remote_events{node=~\"$node\"} and (node_amazonefa_unresponsive_remote_events{node=~\"$node\"} < node_amazonefa_unresponsive_remote_events{node=~\"$node\"} offset $__interval))\nor\n(node_amazonefa_unresponsive_remote_events{node=~\"$node\"} - min_over_time(node_amazonefa_unresponsive_remote_events{node=~\"$node\"}[$__interval]))), \"efa_err\", \"unresponsive\", \"\", \"\")\n)\n* on(cluster, node) group_left()\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n> 0",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{node}} {{device}} EFA SRD timeouts/impairment",
+          "range": true,
+          "refId": "H"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (cluster, node, device) (((node_amazonefa_retrans_pkts{node=~\"$node\"} - node_amazonefa_retrans_pkts{node=~\"$node\"} offset $__interval) >= 0)\nor\n(node_amazonefa_retrans_pkts{node=~\"$node\"} and (node_amazonefa_retrans_pkts{node=~\"$node\"} < node_amazonefa_retrans_pkts{node=~\"$node\"} offset $__interval))\nor\n(node_amazonefa_retrans_pkts{node=~\"$node\"} - min_over_time(node_amazonefa_retrans_pkts{node=~\"$node\"}[$__interval])))\n* on(cluster, node) group_left()\ngroup by (cluster, node) (\n  DCGM_FI_DEV_GPU_UTIL{node=~\"$node\"}\n  * on(pod, namespace) group_left(label_skypilot_cluster_name)\n  group by (pod, namespace, label_skypilot_cluster_name) (\n    kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}\n  )\n)\n> 0",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{node}} {{device}} EFA SRD retransmits",
+          "range": true,
+          "refId": "I"
         }
       ],
       "title": "RDMA Errors",
