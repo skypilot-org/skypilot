@@ -4701,6 +4701,11 @@ def _show_gpus_impl(
                 # we can exclude GPUs on not ready nodes from the totals.
                 nodes_info = sdk.stream_and_get(
                     sdk.kubernetes_node_info(context=ctx))
+                # Show the display name configured on the API server, if any.
+                ctx_display_name = getattr(nodes_info, 'display_name', None)
+                if (isinstance(ctx_display_name, str) and ctx_display_name and
+                        not is_ssh):
+                    display_ctx = f'{ctx_display_name} ({ctx})'
                 context_not_ready_counts = _count_not_ready_gpus(nodes_info)
 
                 realtime_gpu_table = log_utils.create_table(

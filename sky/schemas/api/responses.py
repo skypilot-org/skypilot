@@ -145,6 +145,9 @@ class StatusResponse(ResponseBaseModel):
     nodes: int
     cloud: Optional[str] = None
     region: Optional[str] = None
+    # The display name configured for the region, if any. Only set for
+    # Kubernetes contexts with kubernetes.context_configs.<ctx>.display_name.
+    region_display_name: Optional[str] = None
     cpus: Optional[str] = None
     memory: Optional[str] = None
     accelerators: Optional[str] = None

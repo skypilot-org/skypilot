@@ -18,6 +18,7 @@ from sky import sky_logging
 from sky import skypilot_config
 from sky import task as task_lib
 from sky.adaptors import common as adaptors_common
+from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.server import plugin_hooks
 from sky.server import versions
 from sky.server.requests import request_names
@@ -313,9 +314,16 @@ def _user_set_cache_volumes(task: 'task_lib.Task') -> Set[str]:
                 not isinstance(resources.cloud, clouds.Kubernetes)):
             continue
         overrides = resources.cluster_config_overrides
-        # A resource pinned to a context provisions only there.
+        # A resource pinned to a context provisions only there. The region is
+        # still as the user wrote it, so it may be a context display name
+        # (resolved when the resources are validated): check every context it
+        # can resolve to.
         if resources.region is not None:
             contexts: Set[Optional[str]] = {resources.region}
+            contexts.update(
+                context for context, display_name in
+                kubernetes_utils.get_context_display_names().items()
+                if display_name == resources.region)
         else:
             contexts = configured | set(
                 overrides.get('kubernetes', {}).get('context_configs', {}))

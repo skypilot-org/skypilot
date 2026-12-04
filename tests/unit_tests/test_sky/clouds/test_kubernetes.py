@@ -5707,3 +5707,125 @@ class TestKubernetesSpotLabelContext(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestKubernetesContextDisplayName(unittest.TestCase):
+    """Display names resolve to context names in validate_region_zone."""
+
+    _CONTEXT_CONFIGS = {
+        'ctx-a': {
+            'display_name': 'train'
+        },
+        'ctx-b': {
+            'display_name': 'shared'
+        },
+        'ctx-c': {
+            'display_name': 'shared'
+        },
+        # The display name of ctx-d is the name of another context.
+        'ctx-d': {
+            'display_name': 'ctx-a'
+        },
+        'ctx-not-allowed': {
+            'display_name': 'hidden'
+        },
+        'ctx-e': {},
+    }
+    _ALL = ['ctx-a', 'ctx-b', 'ctx-c', 'ctx-d', 'ctx-e', 'ctx-not-allowed']
+    _ALLOWED = ['ctx-a', 'ctx-b', 'ctx-c', 'ctx-d', 'ctx-e']
+
+    def setUp(self):
+        patchers = [
+            patch('sky.provision.kubernetes.utils.get_all_kube_context_names',
+                  return_value=self._ALL),
+            patch.object(kubernetes.Kubernetes,
+                         'existing_allowed_contexts',
+                         return_value=self._ALLOWED),
+            patch('sky.skypilot_config.get_nested',
+                  side_effect=lambda keys, default_value=None, **kwargs:
+                  (self._CONTEXT_CONFIGS if tuple(keys) ==
+                   ('kubernetes', 'context_configs') else default_value)),
+        ]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.cloud = kubernetes.Kubernetes()
+
+    def test_context_name_is_kept(self):
+        self.assertEqual(self.cloud.validate_region_zone('ctx-e', None),
+                         ('ctx-e', None))
+
+    def test_display_name_resolves_to_context(self):
+        self.assertEqual(self.cloud.validate_region_zone('train', None),
+                         ('ctx-a', None))
+
+    def test_context_name_wins_over_display_name(self):
+        self.assertEqual(self.cloud.validate_region_zone('ctx-a', None),
+                         ('ctx-a', None))
+
+    def test_ambiguous_display_name_errors(self):
+        with self.assertRaises(ValueError) as cm:
+            self.cloud.validate_region_zone('shared', None)
+        message = str(cm.exception)
+        self.assertIn('used by multiple contexts: ctx-b, ctx-c', message)
+        self.assertIn('--infra k8s/ctx-b', message)
+
+    def test_unknown_name_errors_and_lists_display_names(self):
+        with self.assertRaises(ValueError) as cm:
+            self.cloud.validate_region_zone('nope', None)
+        message = str(cm.exception)
+        self.assertIn('Context nope not found in kubeconfig', message)
+        self.assertIn("Available display names: ['ctx-a', 'shared', 'train']",
+                      message)
+
+    def test_display_name_of_not_allowed_context_is_not_resolved(self):
+        with self.assertRaises(ValueError):
+            self.cloud.validate_region_zone('hidden', None)
+
+    def test_resolve_context(self):
+        resolve = kubernetes.Kubernetes.resolve_context
+        self.assertEqual(resolve('train'), 'ctx-a')
+        self.assertEqual(resolve('ctx-b'), 'ctx-b')
+        # Unknown names are returned unchanged for the caller to report.
+        self.assertEqual(resolve('nope'), 'nope')
+        with self.assertRaises(ValueError):
+            resolve('shared')
+
+    def test_helpers(self):
+        self.assertEqual(
+            kubernetes_utils.get_context_display_names(), {
+                'ctx-a': 'train',
+                'ctx-b': 'shared',
+                'ctx-c': 'shared',
+                'ctx-d': 'ctx-a',
+                'ctx-not-allowed': 'hidden',
+            })
+        self.assertEqual(
+            kubernetes_utils.format_context_with_display_name('ctx-a'),
+            'train (ctx-a)')
+        self.assertEqual(
+            kubernetes_utils.format_context_with_display_name('ctx-e'), 'ctx-e')
+        self.assertEqual(
+            kubernetes_utils.get_region_display_name(self.cloud, 'ctx-a'),
+            'train')
+        self.assertIsNone(
+            kubernetes_utils.get_region_display_name('aws', 'ctx-a'))
+        self.assertIsNone(kubernetes_utils.get_region_display_name(None, None))
+
+
+class TestKubernetesValidateRegionZoneWithoutDisplayNames(unittest.TestCase):
+    """Without display names, the error message is unchanged."""
+
+    @patch('sky.provision.kubernetes.utils.get_all_kube_context_names',
+           return_value=['ctx-a'])
+    @patch.object(kubernetes.Kubernetes,
+                  'existing_allowed_contexts',
+                  return_value=['ctx-a'])
+    @patch('sky.skypilot_config.get_nested', return_value={})
+    def test_unknown_context_error(self, *_):
+        with self.assertRaises(ValueError) as cm:
+            kubernetes.Kubernetes().validate_region_zone('nope', None)
+        self.assertEqual(
+            str(cm.exception),
+            'Context nope not found in kubeconfig. Kubernetes only supports '
+            "context names as regions. Available contexts: ['ctx-a']")

@@ -28,8 +28,8 @@ import threading
 import time
 import traceback
 import typing
-from typing import (Any, Callable, Dict, List, Literal, Optional, Set, Tuple,
-                    Type, Union)
+from typing import (AbstractSet, Any, Callable, Dict, List, Literal, Optional,
+                    Set, Tuple, Type, Union)
 import uuid
 import zipfile
 
@@ -1940,6 +1940,41 @@ def _kubernetes_scope(
     return scope, current
 
 
+async def _resolve_context_display_name(
+        visible_contexts: Optional[AbstractSet[str]], name: str) -> str:
+    """Resolves a context display name among the contexts the caller reads.
+
+    Only the caller's own contexts are considered and named, so a display
+    name neither reaches nor reveals a context the caller cannot see. A name
+    that is not the display name of exactly one of them is returned as is,
+    for the visibility check to judge.
+
+    A context name takes precedence over a display name, as it does when
+    resources are validated: the name of a context the caller cannot read is
+    returned as is (and so not found), rather than resolved to a readable
+    context that has it as its display name.
+    """
+    if visible_contexts is None or name in visible_contexts:
+        return name
+    display_names = kubernetes_utils.get_context_display_names()
+    matches = sorted(context for context in visible_contexts
+                     if display_names.get(context) == name)
+    if not matches:
+        return name
+    # Parses the kubeconfig: keep it off the event loop.
+    kube_contexts = await asyncio.to_thread(
+        kubernetes_utils.get_all_kube_context_names)
+    if name in kube_contexts:
+        return name
+    if len(matches) > 1:
+        raise fastapi.HTTPException(
+            status_code=400,
+            detail=(f'Display name {name!r} is used by multiple contexts: '
+                    f'{", ".join(matches)}. Specify the context name '
+                    f'instead, e.g. --infra k8s/{matches[0]}'))
+    return matches[0]
+
+
 async def _require_visible_kubernetes_context(
         request: fastapi.Request, k8s_context: Optional[str],
         resolve_current: bool) -> Optional[str]:
@@ -1961,6 +1996,9 @@ async def _require_visible_kubernetes_context(
         if current is None:
             raise visibility.not_found('Kubernetes context')
         k8s_context = current
+    # The caller may name the context by its display name.
+    k8s_context = await _resolve_context_display_name(scope.kubernetes,
+                                                      k8s_context)
     visibility.require_kubernetes_context(scope, k8s_context)
     return k8s_context
 
@@ -2001,6 +2039,10 @@ async def _scope_accelerator_listing(
     if scope.unscoped:
         return
     assert scope.kubernetes is not None and scope.slurm is not None
+    if body.region_filter not in scope.slurm:
+        # A Kubernetes context may be named by its display name.
+        body.region_filter = await _resolve_context_display_name(
+            scope.kubernetes, body.region_filter)
     visible = {
         'kubernetes': body.region_filter in scope.kubernetes,
         'ssh': body.region_filter in scope.kubernetes,
@@ -2019,8 +2061,11 @@ async def realtime_kubernetes_gpu_availability(
     realtime_gpu_availability_body: payloads.RealtimeGpuAvailabilityRequestBody
 ) -> None:
     """Gets real-time Kubernetes GPU availability."""
-    await _require_visible_kubernetes_context(
-        request, realtime_gpu_availability_body.context, resolve_current=False)
+    realtime_gpu_availability_body.context = (
+        await _require_visible_kubernetes_context(
+            request,
+            realtime_gpu_availability_body.context,
+            resolve_current=False))
     await executor.schedule_request_async(
         request_id=request.state.request_id,
         request_name=request_names.RequestName.
@@ -2045,7 +2090,7 @@ async def kubernetes_node_info(
         request_id=request.state.request_id,
         request_name=request_names.RequestName.KUBERNETES_NODE_INFO,
         request_body=kubernetes_node_info_body,
-        func=kubernetes_utils.get_kubernetes_node_info,
+        func=core.kubernetes_node_info,
         schedule_type=requests_lib.ScheduleType.SHORT,
         auth_user=request.state.auth_user,
     )
@@ -3854,6 +3899,27 @@ def _get_local_contexts(user: Optional[models.User]) -> List[str]:
     return [c for c in local_contexts if c in readable]
 
 
+def _get_context_display_names(user: Optional[models.User]) -> Dict[str, str]:
+    """Display names of Kubernetes contexts, keyed by context name.
+
+    For a non-admin ``user``, only the contexts of the workspaces that user
+    reads are returned, so a display name never reveals a context the caller
+    cannot see.
+    """
+    display_names = kubernetes_utils.get_context_display_names()
+    if not display_names or user is None or permission.is_admin(user.id):
+        return display_names
+    # This worker does not get the executor's per-request config reload.
+    common.refresh_workspace_state_for_sync_handler()
+    workspaces = list(workspaces_core.workspaces_for_user(user.id))
+    readable = visibility.visible_for_workspaces(workspaces, 'kubernetes')
+    return {
+        context: display_name
+        for context, display_name in display_names.items()
+        if context in readable
+    }
+
+
 @app.get('/kubernetes/allowed_nodes')
 async def kubernetes_allowed_nodes(k8s_context: str) -> Dict[str, Any]:
     """Whether a K8s context's node list is filtered by ``allowed_nodes``.
@@ -3926,6 +3992,16 @@ async def dashboard_config(request: fastapi.Request) -> Dict[str, Any]:
                     sanitized_entry['scope'] = valid_scope
             sanitized.append(sanitized_entry)
     dashboard_settings: Dict[str, Any] = {'external_links': sanitized}
+    try:
+        # Labels for Kubernetes contexts, keyed by context name. Omitted when
+        # none is configured, or when they cannot be determined.
+        context_display_names = await asyncio.to_thread(
+            _get_context_display_names, request.state.auth_user)
+        if context_display_names:
+            dashboard_settings['context_display_names'] = context_display_names
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning('Failed to determine Kubernetes context display names '
+                       f'for the dashboard: {common_utils.format_exception(e)}')
     try:
         # May probe each uncached context once (blocking k8s API calls);
         # keep it off the event loop. Failures must not break the rest of
