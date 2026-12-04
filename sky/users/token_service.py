@@ -332,7 +332,7 @@ CHAIN_UNVERIFIED_DETAIL = ('Service account refused: its chain of creators '
                            'cannot be verified')
 
 # Predicates that say a creator no longer counts (e.g. deactivated by an
-# identity provider). Such a creator ends the chain like a deleted one.
+# identity provider). Such a person ends the chain like a deleted one.
 _creator_inactive_predicates: List[Callable[[str], bool]] = []
 
 
@@ -441,6 +441,20 @@ def role_refusal(principal_id: str, creators: List[str]) -> Optional[str]:
     """
     return _refusal(principal_id, creators,
                     permission.permission_service.roles_probing_unknown)
+
+
+def creator_role_outranked(principal_id: str, role: str) -> Optional[str]:
+    """The current role of a live creator that `role` would outrank, or None.
+
+    Sync: DB reads. For rejecting a role write; a chain that cannot be
+    verified is left to the token check.
+    """
+    read = permission.permission_service.roles_probing_unknown
+    for creator_id in load_creator_chain(principal_id) or []:
+        creator_role = _role_of(read(creator_id))
+        if rbac.outranks(role, creator_role):
+            return creator_role
+    return None
 
 
 def service_account_refusal(principal_id: str) -> Optional[str]:

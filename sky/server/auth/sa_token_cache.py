@@ -31,7 +31,7 @@ logger = sky_logging.init_logger(__name__)
 _MAX_ENTRIES = 4096
 
 TokenRow = Dict[str, Any]
-# The token row, its user, and its creators (None: chain too deep).
+# The token row, its user, and its creators (None: chain unverified).
 Rows = Tuple[TokenRow, models.User, Optional[List[str]]]
 
 

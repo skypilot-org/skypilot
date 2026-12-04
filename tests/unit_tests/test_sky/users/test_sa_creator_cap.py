@@ -274,7 +274,48 @@ def test_inactive_service_account_does_not_end_the_chain(client):
     token_service.register_creator_inactive_predicate(
         lambda user_id: user_id == sa1['service_account_user_id'])
     # Alice, above sa1, still caps sa2.
-    assert _admin_call(client, sa2['token']) == 403
+    r = client.get('/users/export', headers=_bearer(sa2['token']))
+    assert r.status_code == 403, r.text
+    assert "creator's current role 'user'" in r.json()['detail']
+
+
+def test_role_above_a_creator_is_rejected_when_set(client):
+    _create_alice(client, role='user')
+    sa = _mint(client, _basic(ALICE, ALICE_PW), 'ci', role='user')
+    sa_id = sa['service_account_user_id']
+    root = _basic(ROOT, ROOT_PW)
+    for path, body in (
+        ('/users/service-account-tokens/update-role', {
+            'token_id': sa['token_id'],
+            'role': 'admin'
+        }),
+        ('/users/update', {
+            'user_id': sa_id,
+            'role': 'admin'
+        }),
+    ):
+        r = client.post(path, json=body, headers=root)
+        assert r.status_code == 400, (path, r.text)
+        assert "current role 'user'" in r.json()['detail']
+    r = client.post('/users/batch_update',
+                    json={
+                        'user_ids': [sa_id],
+                        'role': 'admin'
+                    },
+                    headers=root)
+    assert r.status_code == 200, r.text
+    assert [f['user_id'] for f in r.json()['failed']] == [sa_id]
+    assert permission.permission_service.get_user_roles(sa_id) == ['user']
+
+    _set_alice_role(client, 'admin')
+    r = client.post('/users/service-account-tokens/update-role',
+                    json={
+                        'token_id': sa['token_id'],
+                        'role': 'admin'
+                    },
+                    headers=root)
+    assert r.status_code == 200, r.text
+    assert _admin_call(client, sa['token']) == 200
 
 
 def test_failing_predicate_does_not_let_the_account_through(client):

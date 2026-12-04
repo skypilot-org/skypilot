@@ -83,6 +83,17 @@ def _check_role_grantable(role: str, caller_user_id: str) -> None:
             status_code=403, detail='Only admins can grant the admin role.')
 
 
+def _creator_role_error(user_id: str, role: str) -> Optional[str]:
+    """Why service account `user_id` cannot be given `role`, or None."""
+    if not models.User(id=user_id).is_service_account():
+        return None
+    creator_role = token_service.creator_role_outranked(user_id, role)
+    if creator_role is None:
+        return None
+    return (f'Role {role!r} exceeds the current role {creator_role!r} of a '
+            'creator of this service account.')
+
+
 def _clamped_default_role(caller_user_id: str) -> str:
     """The default role to seed a service account with, capped at the caller's.
 
@@ -517,6 +528,10 @@ def user_update(request: fastapi.Request,
             status_code=400,
             detail=f'Cannot update password for internal '
             f'API server user {user_info.name}')
+    if role and need_update_role:
+        error = _creator_role_error(user_info.id, role)
+        if error is not None:
+            raise fastapi.HTTPException(status_code=400, detail=error)
 
     # When demoting from admin to a non-admin role, ensure the user has no
     # active resources in private workspaces they will lose access to.
@@ -645,6 +660,10 @@ def user_batch_update(request: fastapi.Request,
             if not need_update_role:
                 # Already in the desired role; record as success no-op.
                 done.add(user_id)
+                continue
+            error = _creator_role_error(user_info.id, role)
+            if error is not None:
+                failed.append({'user_id': user_id, 'error': error})
                 continue
             # When demoting from admin to a non-admin role (user / viewer),
             # ensure the user has no active resources in private workspaces
@@ -1229,10 +1248,13 @@ def update_service_account_role(
     # above their own. Kept outside the try below so the 400/403 is not
     # swallowed into a 500 by the broad handler.
     _check_role_grantable(role_body.role, auth_user.id)
+    service_account_user_id = token_info['service_account_user_id']
+    error = _creator_role_error(service_account_user_id, role_body.role)
+    if error is not None:
+        raise fastapi.HTTPException(status_code=400, detail=error)
 
     try:
         # Update service account role
-        service_account_user_id = token_info['service_account_user_id']
         permission.permission_service.update_role(service_account_user_id,
                                                   role_body.role)
 
