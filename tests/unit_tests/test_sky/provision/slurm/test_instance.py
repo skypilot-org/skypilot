@@ -2317,15 +2317,17 @@ def test_renderer_requires_newline_terminated_trusted_fragments(
         assert instance.render_provision_script(
             **inputs).startswith('#!/bin/bash\n')
     else:
-        with pytest.raises(AssertionError,
+        with pytest.raises(ValueError,
                            match=f'{field} must end with a newline'):
             instance.render_provision_script(**inputs)
 
 
-@pytest.mark.parametrize('is_missing', [False, True])
+@pytest.mark.parametrize('status', ['installed', 'config-files', 'absent'])
 def test_package_fragment_receives_only_missing_packages(
-        tmp_path: Path, is_missing: bool) -> None:
-    package_probe = 'test "$2" != rsync' if is_missing else 'return 0'
+        tmp_path: Path, status: str) -> None:
+    package_probe = (f'if [ "$3" != rsync ]; then echo installed; '
+                     f'elif [ {status} = absent ]; then return 1; '
+                     f'else echo {status}; fi')
     script = instance.render_provision_script(
         cluster_name_on_cloud='test',
         resources={
@@ -2341,7 +2343,7 @@ def test_package_fragment_receives_only_missing_packages(
         sky_base_dir=str(tmp_path),
         skypilot_runtime_dir=str(tmp_path / 'runtime'),
         snapshot_dir=str(tmp_path / 'snapshot'),
-        container_init_prefix=f'dpkg() {{ {package_probe}; }}\n',
+        container_init_prefix=f'dpkg-query() {{ {package_probe}; }}\n',
         apt_install='printf "INSTALL:%s\\n" "$missing"\n',
         container_init_suffix='exit 0\n')
     tokens = shlex.split(script, comments=True)
@@ -2355,7 +2357,7 @@ def test_package_fragment_receives_only_missing_packages(
                                capture_output=True,
                                text=True,
                                check=True)
-    if is_missing:
+    if status != 'installed':
         assert 'INSTALL: rsync\n' in completed.stdout
     else:
         assert 'INSTALL:' not in completed.stdout

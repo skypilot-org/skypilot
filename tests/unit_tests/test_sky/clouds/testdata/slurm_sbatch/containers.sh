@@ -112,7 +112,9 @@ echo "[container-init] Starting..."
 INIT_START=$SECONDS
 missing=""
 for package in ca-certificates rsync curl git wget fuse; do
-  dpkg -s "$package" >/dev/null 2>&1 || missing="$missing $package"
+  if [ "$(dpkg-query -W -f=\${db:Status-Status} "$package" 2>/dev/null)" != installed ]; then
+    missing="$missing $package"
+  fi
 done
 if [ -n "$missing" ]; then
   apt-get update

@@ -1055,8 +1055,8 @@ def render_provision_script(
                            ('container_init_suffix', container_init_suffix),
                            ('apt_install', apt_install), ('runtime_setup',
                                                           runtime_setup)):
-        assert not fragment or fragment.endswith('\n'), (
-            f'{name} must end with a newline')
+        if fragment and not fragment.endswith('\n'):
+            raise ValueError(f'{name} must end with a newline')
     sky_cluster_home_dir = _sky_cluster_home_dir(sky_base_dir,
                                                  cluster_name_on_cloud)
     sbatch_log_base_dir = sky_base_dir
@@ -1151,7 +1151,9 @@ echo "[container-init] Starting..."
 INIT_START=$SECONDS
 missing=""
 for package in ca-certificates rsync curl git wget fuse; do
-  dpkg -s "$package" >/dev/null 2>&1 || missing="$missing $package"
+  if [ "$(dpkg-query -W -f=\\${db:Status-Status} "$package" 2>/dev/null)" != installed ]; then
+    missing="$missing $package"
+  fi
 done
 if [ -n "$missing" ]; then
 """ + apt_install + """\
