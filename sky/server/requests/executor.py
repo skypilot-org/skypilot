@@ -535,6 +535,8 @@ class RequestWorker:
             config.num_db_connections_per_worker)
         self._thread: Optional[threading.Thread] = None
         self._cancel_event = threading.Event()
+        self._submission_slots = threading.BoundedSemaphore(
+            self.garanteed_parallelism + self.burstable_parallelism)
         # Locks of heavy requests that finished. A lock is released by the
         # thread that acquired it, since file locks are held per thread.
         self._finished_user_locks: queue_lib.SimpleQueue = (
@@ -606,8 +608,16 @@ class RequestWorker:
         heavy = self.schedule_type == api_requests.ScheduleType.HEAVY
         if heavy:
             self._release_finished_user_locks()
+        # Leave requests on the shared queue until this replica has capacity.
+        # A bounded wait lets the dispatcher check for shutdown and release
+        # completed heavy requests' locks even if other requests stay busy.
+        if not self._submission_slots.acquire(timeout=_IDLE_POLL_SECONDS):
+            return
+        fut = None
         user_lock: Optional[locks.DistributedLock] = None
         try:
+            if self._cancel_event.is_set():
+                return
             request_element = queue.get()
             if request_element is None:
                 time.sleep(
@@ -637,6 +647,9 @@ class RequestWorker:
             fut = executor.submit_until_success(
                 _request_execution_wrapper, request_id, ignore_return_value,
                 self.num_db_connections_per_worker)
+            # The Future owns the slot even if starting its monitor fails.
+            # Retry and pause handling can continue after the process is free.
+            fut.add_done_callback(lambda _: self._submission_slots.release())
             # Decrement the free executor count when a request starts
             if metrics_utils.METRICS_ENABLED:
                 self._executors_gauge().dec()
@@ -662,6 +675,8 @@ class RequestWorker:
                 f'{request_id if "request_id" in locals() else ""} '
                 f'{common_utils.format_exception(e, use_bracket=True)}')
         finally:
+            if fut is None:
+                self._submission_slots.release()
             if user_lock is not None:
                 self._release_user_lock(user_lock)
 
