@@ -2039,6 +2039,12 @@ _CONTEXT_CONFIG_SCHEMA_KUBERNETES = {
     },
 }
 
+# Seconds between Slurm scheduler queries while waiting for an allocation.
+_SLURM_POLL_INTERVAL_SCHEMA = {
+    'type': 'number',
+    'exclusiveMinimum': 0,
+}
+
 _SLURM_USERNAME_MAP_SCHEMA = {
     'type': 'object',
     'propertyNames': {
@@ -2415,6 +2421,8 @@ def get_config_schema():
                 'provision_timeout': {
                     'type': 'integer',
                 },
+                'poll_interval': _SLURM_POLL_INTERVAL_SCHEMA,
+                'max_poll_interval': _SLURM_POLL_INTERVAL_SCHEMA,
                 'submit_as_user': {
                     'type': 'boolean',
                 },
@@ -2464,6 +2472,8 @@ def get_config_schema():
                             'tmpdir': {
                                 'type': 'string',
                             },
+                            'poll_interval': _SLURM_POLL_INTERVAL_SCHEMA,
+                            'max_poll_interval': _SLURM_POLL_INTERVAL_SCHEMA,
                             'submit_as_user': {
                                 'type': 'boolean',
                             },
