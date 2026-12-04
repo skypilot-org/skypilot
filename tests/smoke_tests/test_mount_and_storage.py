@@ -46,6 +46,7 @@ from sky.adaptors import coreweave
 from sky.adaptors import huggingface
 from sky.adaptors import ibm
 from sky.adaptors import nebius
+from sky.adaptors import upcloud
 from sky.adaptors import vastdata
 from sky.data import data_utils
 from sky.data import storage as storage_lib
@@ -113,6 +114,7 @@ def test_oci_mounts():
 @pytest.mark.no_hyperbolic  # Requires GCP to be enabled
 @pytest.mark.no_shadeform  # Requires GCP to be enabled
 @pytest.mark.no_seeweb  # Requires GCP to be enabled
+@pytest.mark.no_upcloud  # Requires GCP to be enabled
 def test_using_file_mounts_with_env_vars(generic_cloud: str):
     if smoke_tests_utils.is_remote_server_test():
         enabled_cloud_storages = smoke_tests_utils.get_enabled_cloud_storages()
@@ -923,6 +925,34 @@ def test_nebius_storage_mounts(generic_cloud: str):
         smoke_tests_utils.run_one_test(test)
 
 
+@pytest.mark.upcloud
+def test_upcloud_storage_mounts(generic_cloud: str):
+    name = smoke_tests_utils.get_cluster_name()
+    storage_name = f'sky-test-{int(time.time())}'
+    template_str = pathlib.Path(
+        'tests/test_yamls/test_upcloud_storage_mounting.yaml').read_text()
+    template = jinja2.Template(template_str)
+    content = template.render(storage_name=storage_name)
+    with tempfile.NamedTemporaryFile(suffix='.yaml', mode='w') as f:
+        f.write(content)
+        f.flush()
+        file_path = f.name
+        test_commands = [
+            *smoke_tests_utils.STORAGE_SETUP_COMMANDS,
+            f'sky launch -y -c {name} --infra {generic_cloud} {smoke_tests_utils.LOW_RESOURCE_ARG} {file_path}',
+            f'sky logs {name} 1 --status',  # Ensure job succeeded.
+            f'aws s3 ls s3://{storage_name}/hello.txt --profile={upcloud.UPCLOUD_PROFILE_NAME}'
+        ]
+
+        test = smoke_tests_utils.Test(
+            'upcloud_storage_mounts',
+            test_commands,
+            f'sky down -y {name}; sky storage delete -y {storage_name}',
+            timeout=20 * 60,  # 20 mins
+        )
+        smoke_tests_utils.run_one_test(test)
+
+
 # TODO(hailong): Enable this case when the following issue is resolved:
 # https://github.com/skypilot-org/skypilot/issues/7736
 # @pytest.mark.coreweave
@@ -1377,6 +1407,9 @@ class TestStorageWithCredentials:
         if store_type == storage_lib.StoreType.NEBIUS:
             url = f's3://{bucket_name}'
             return f'aws s3 rb {url} --force --profile={nebius.NEBIUS_PROFILE_NAME}'
+        if store_type == storage_lib.StoreType.UPCLOUD:
+            url = f's3://{bucket_name}'
+            return f'aws s3 rb {url} --force --profile={upcloud.UPCLOUD_PROFILE_NAME}'
 
         if store_type == storage_lib.StoreType.COREWEAVE:
             url = f's3://{bucket_name}'
@@ -1476,6 +1509,13 @@ class TestStorageWithCredentials:
                 url = f's3://{bucket_name}'
             recursive_flag = '--recursive' if recursive else ''
             return f'aws s3 ls {url} --profile={nebius.NEBIUS_PROFILE_NAME} {recursive_flag}'
+        if store_type == storage_lib.StoreType.UPCLOUD:
+            if suffix:
+                url = f's3://{bucket_name}/{suffix}'
+            else:
+                url = f's3://{bucket_name}'
+            recursive_flag = '--recursive' if recursive else ''
+            return f'aws s3 ls {url} --profile={upcloud.UPCLOUD_PROFILE_NAME} {recursive_flag}'
 
         if store_type == storage_lib.StoreType.COREWEAVE:
             if suffix:
@@ -1553,6 +1593,11 @@ class TestStorageWithCredentials:
                 return f'aws s3api list-objects --bucket "{bucket_name}" --prefix {suffix} --query "length(Contents[?contains(Key,\'{file_name}\')].Key)" --profile={nebius.NEBIUS_PROFILE_NAME}'
             else:
                 return f'aws s3api list-objects --bucket "{bucket_name}" --query "length(Contents[?contains(Key,\'{file_name}\')].Key)" --profile={nebius.NEBIUS_PROFILE_NAME}'
+        elif store_type == storage_lib.StoreType.UPCLOUD:
+            if suffix:
+                return f'aws s3api list-objects --bucket "{bucket_name}" --prefix {suffix} --query "length(Contents[?contains(Key,\'{file_name}\')].Key)" --profile={upcloud.UPCLOUD_PROFILE_NAME}'
+            else:
+                return f'aws s3api list-objects --bucket "{bucket_name}" --query "length(Contents[?contains(Key,\'{file_name}\')].Key)" --profile={upcloud.UPCLOUD_PROFILE_NAME}'
         elif store_type == storage_lib.StoreType.COREWEAVE:
             if suffix:
                 return f'AWS_CONFIG_FILE={coreweave.COREWEAVE_CONFIG_PATH} AWS_SHARED_CREDENTIALS_FILE={coreweave.COREWEAVE_CREDENTIALS_PATH} aws s3api list-objects --bucket "{bucket_name}" --prefix {suffix} --query "length(Contents[?contains(Key,\'{file_name}\')].Key)" --profile={coreweave.COREWEAVE_PROFILE_NAME}'
@@ -1581,6 +1626,8 @@ class TestStorageWithCredentials:
             return f'AWS_SHARED_CREDENTIALS_FILE={cloudflare.R2_CREDENTIALS_PATH} aws s3 ls s3://{bucket_name} --recursive --endpoint {endpoint_url} --profile=r2 | wc -l'
         elif store_type == storage_lib.StoreType.NEBIUS:
             return f'aws s3 ls s3://{bucket_name} --recursive --profile={nebius.NEBIUS_PROFILE_NAME} | wc -l'
+        elif store_type == storage_lib.StoreType.UPCLOUD:
+            return f'aws s3 ls s3://{bucket_name} --recursive --profile={upcloud.UPCLOUD_PROFILE_NAME} | wc -l'
         elif store_type == storage_lib.StoreType.COREWEAVE:
             return f'AWS_CONFIG_FILE={coreweave.COREWEAVE_CONFIG_PATH} AWS_SHARED_CREDENTIALS_FILE={coreweave.COREWEAVE_CREDENTIALS_PATH} aws s3 ls s3://{bucket_name} --recursive --profile={coreweave.COREWEAVE_PROFILE_NAME} | wc -l'
 
@@ -1846,6 +1893,18 @@ class TestStorageWithCredentials:
             shell=True)
 
     @pytest.fixture
+    def tmp_awscli_bucket_upcloud(self, tmp_bucket_name):
+        # Creates a temporary bucket using awscli
+        bucket_uri = f's3://{tmp_bucket_name}'
+        subprocess.check_call(
+            f'aws s3 mb {bucket_uri} --profile={upcloud.UPCLOUD_PROFILE_NAME}',
+            shell=True)
+        yield tmp_bucket_name, f'upcloud://{tmp_bucket_name}'
+        subprocess.check_call(
+            f'aws s3 rb {bucket_uri} --force --profile={upcloud.UPCLOUD_PROFILE_NAME}',
+            shell=True)
+
+    @pytest.fixture
     def tmp_awscli_bucket_coreweave(self, tmp_bucket_name):
         # Creates a temporary bucket using awscli with CoreWeave profile
         bucket_uri = f's3://{tmp_bucket_name}'
@@ -1906,12 +1965,14 @@ class TestStorageWithCredentials:
     @pytest.mark.no_shadeform  # Requires other clouds to be enabled
     @pytest.mark.no_kubernetes
     @pytest.mark.no_seeweb  # Seeweb does not support storage mounting yet.
+    @pytest.mark.no_upcloud  # Requires AWS or S3
     @pytest.mark.parametrize('store_type', [
         storage_lib.StoreType.S3, storage_lib.StoreType.GCS,
         pytest.param(storage_lib.StoreType.AZURE, marks=pytest.mark.azure),
         pytest.param(storage_lib.StoreType.IBM, marks=pytest.mark.ibm),
         pytest.param(storage_lib.StoreType.R2, marks=pytest.mark.cloudflare),
         pytest.param(storage_lib.StoreType.NEBIUS, marks=pytest.mark.nebius),
+        pytest.param(storage_lib.StoreType.UPCLOUD, marks=pytest.mark.upcloud),
         pytest.param(storage_lib.StoreType.COREWEAVE,
                      marks=pytest.mark.coreweave)
     ])
@@ -1939,6 +2000,7 @@ class TestStorageWithCredentials:
     @pytest.mark.no_remote_server
     @pytest.mark.no_shadeform  # Requires AWS or S3
     @pytest.mark.no_seeweb  # Seeweb does not support storage mounting yet.
+    @pytest.mark.no_upcloud  # Requires AWS or S3
     @pytest.mark.parametrize('store_type', [
         pytest.param(storage_lib.StoreType.S3, marks=pytest.mark.aws),
         pytest.param(storage_lib.StoreType.GCS, marks=pytest.mark.gcp),
@@ -1946,6 +2008,7 @@ class TestStorageWithCredentials:
         pytest.param(storage_lib.StoreType.IBM, marks=pytest.mark.ibm),
         pytest.param(storage_lib.StoreType.R2, marks=pytest.mark.cloudflare),
         pytest.param(storage_lib.StoreType.NEBIUS, marks=pytest.mark.nebius),
+        pytest.param(storage_lib.StoreType.UPCLOUD, marks=pytest.mark.upcloud),
         pytest.param(storage_lib.StoreType.COREWEAVE,
                      marks=pytest.mark.coreweave)
     ])
@@ -2009,12 +2072,14 @@ class TestStorageWithCredentials:
     @pytest.mark.no_shadeform  # Requires AWS or S3
     @pytest.mark.no_kubernetes
     @pytest.mark.no_seeweb  # Seeweb does not support storage mounting yet.
+    @pytest.mark.no_upcloud  # Requires AWS or S3
     @pytest.mark.xdist_group('multiple_bucket_deletion')
     @pytest.mark.parametrize('store_type', [
         storage_lib.StoreType.S3, storage_lib.StoreType.GCS,
         pytest.param(storage_lib.StoreType.AZURE, marks=pytest.mark.azure),
         pytest.param(storage_lib.StoreType.R2, marks=pytest.mark.cloudflare),
         pytest.param(storage_lib.StoreType.NEBIUS, marks=pytest.mark.nebius),
+        pytest.param(storage_lib.StoreType.UPCLOUD, marks=pytest.mark.upcloud),
         pytest.param(storage_lib.StoreType.COREWEAVE,
                      marks=pytest.mark.coreweave),
         pytest.param(storage_lib.StoreType.IBM, marks=pytest.mark.ibm)
@@ -2061,6 +2126,7 @@ class TestStorageWithCredentials:
     @pytest.mark.no_shadeform  # Requires AWS or S3
     @pytest.mark.no_kubernetes
     @pytest.mark.no_seeweb  # Seeweb does not support storage mounting yet.
+    @pytest.mark.no_upcloud  # Requires AWS or S3
     @pytest.mark.parametrize('store_type', [
         storage_lib.StoreType.S3, storage_lib.StoreType.GCS,
         pytest.param(storage_lib.StoreType.AZURE, marks=pytest.mark.azure),
@@ -2068,7 +2134,8 @@ class TestStorageWithCredentials:
         pytest.param(storage_lib.StoreType.R2, marks=pytest.mark.cloudflare),
         pytest.param(storage_lib.StoreType.COREWEAVE,
                      marks=pytest.mark.coreweave),
-        pytest.param(storage_lib.StoreType.NEBIUS, marks=pytest.mark.nebius)
+        pytest.param(storage_lib.StoreType.NEBIUS, marks=pytest.mark.nebius),
+        pytest.param(storage_lib.StoreType.UPCLOUD, marks=pytest.mark.upcloud)
     ])
     def test_upload_source_with_spaces(self, store_type,
                                        tmp_multiple_custom_source_storage_obj):
@@ -2097,6 +2164,7 @@ class TestStorageWithCredentials:
     @pytest.mark.no_shadeform  # Requires AWS or S3
     @pytest.mark.no_kubernetes
     @pytest.mark.no_seeweb  # Seeweb does not support storage mounting yet.
+    @pytest.mark.no_upcloud  # Requires AWS or S3
     @pytest.mark.parametrize('store_type', [
         storage_lib.StoreType.S3, storage_lib.StoreType.GCS,
         pytest.param(storage_lib.StoreType.AZURE, marks=pytest.mark.azure),
@@ -2104,7 +2172,8 @@ class TestStorageWithCredentials:
         pytest.param(storage_lib.StoreType.R2, marks=pytest.mark.cloudflare),
         pytest.param(storage_lib.StoreType.COREWEAVE,
                      marks=pytest.mark.coreweave),
-        pytest.param(storage_lib.StoreType.NEBIUS, marks=pytest.mark.nebius)
+        pytest.param(storage_lib.StoreType.NEBIUS, marks=pytest.mark.nebius),
+        pytest.param(storage_lib.StoreType.UPCLOUD, marks=pytest.mark.upcloud)
     ])
     def test_bucket_external_deletion(self, tmp_scratch_storage_obj,
                                       store_type):
@@ -2136,6 +2205,7 @@ class TestStorageWithCredentials:
     @pytest.mark.no_remote_server
     @pytest.mark.no_shadeform  # Requires AWS or S3
     @pytest.mark.no_seeweb  # Seeweb does not support storage mounting yet.
+    @pytest.mark.no_upcloud  # Requires AWS or S3
     @pytest.mark.parametrize('store_type', [
         storage_lib.StoreType.S3, storage_lib.StoreType.GCS,
         pytest.param(storage_lib.StoreType.AZURE, marks=pytest.mark.azure),
@@ -2143,7 +2213,8 @@ class TestStorageWithCredentials:
         pytest.param(storage_lib.StoreType.R2, marks=pytest.mark.cloudflare),
         pytest.param(storage_lib.StoreType.COREWEAVE,
                      marks=pytest.mark.coreweave),
-        pytest.param(storage_lib.StoreType.NEBIUS, marks=pytest.mark.nebius)
+        pytest.param(storage_lib.StoreType.NEBIUS, marks=pytest.mark.nebius),
+        pytest.param(storage_lib.StoreType.UPCLOUD, marks=pytest.mark.upcloud)
     ])
     def test_bucket_bulk_deletion(self, store_type, tmp_bulk_del_storage_obj):
         # Creates a temp folder with over 256 files and folders, upload
@@ -2162,6 +2233,7 @@ class TestStorageWithCredentials:
     @pytest.mark.no_hyperbolic
     @pytest.mark.no_shadeform  # Requires AWS or S3
     @pytest.mark.no_seeweb  # Seeweb does not support storage mounting yet.
+    @pytest.mark.no_upcloud  # Requires AWS or S3
     @pytest.mark.parametrize(
         'tmp_public_storage_obj, store_type',
         [('s3://tcga-2-open', storage_lib.StoreType.S3),
@@ -2196,7 +2268,8 @@ class TestStorageWithCredentials:
             pytest.param('cos://us-east/{random_name}', marks=pytest.mark.ibm),
             pytest.param('r2://{random_name}', marks=pytest.mark.cloudflare),
             pytest.param('cw://{random_name}', marks=pytest.mark.coreweave),
-            pytest.param('nebius://{random_name}', marks=pytest.mark.nebius)
+            pytest.param('nebius://{random_name}', marks=pytest.mark.nebius),
+            pytest.param('upcloud://{random_name}', marks=pytest.mark.upcloud)
         ])
     def test_nonexistent_bucket(self, nonexist_bucket_url):
         # Attempts to create fetch a stroage with a non-existent source.
@@ -2226,6 +2299,9 @@ class TestStorageWithCredentials:
                 expected_output = '404'
             elif nonexist_bucket_url.startswith('nebius'):
                 command = f'aws s3api head-bucket --bucket {nonexist_bucket_name} --profile={nebius.NEBIUS_PROFILE_NAME}'
+                expected_output = '404'
+            elif nonexist_bucket_url.startswith('upcloud'):
+                command = f'aws s3api head-bucket --bucket {nonexist_bucket_name} --profile={upcloud.UPCLOUD_PROFILE_NAME}'
                 expected_output = '404'
             elif nonexist_bucket_url.startswith('cos'):
                 # Using API calls, since using rclone requires a profile's name
@@ -2279,6 +2355,7 @@ class TestStorageWithCredentials:
     @pytest.mark.no_hyperbolic
     @pytest.mark.no_shadeform  # Requires AWS or S3
     @pytest.mark.no_seeweb  # Seeweb does not support storage mounting yet.
+    @pytest.mark.no_upcloud  # Requires AWS or S3
     @pytest.mark.parametrize(
         'private_bucket',
         [
@@ -2310,6 +2387,7 @@ class TestStorageWithCredentials:
     @pytest.mark.no_hyperbolic
     @pytest.mark.no_shadeform  # Requires AWS or S3
     @pytest.mark.no_seeweb  # Seeweb does not support storage mounting yet.
+    @pytest.mark.no_upcloud  # Requires AWS or S3
     @pytest.mark.parametrize('ext_bucket_fixture, store_type',
                              [('tmp_awscli_bucket', storage_lib.StoreType.S3),
                               ('tmp_gsutil_bucket', storage_lib.StoreType.GCS),
@@ -2327,7 +2405,10 @@ class TestStorageWithCredentials:
                                            marks=pytest.mark.coreweave),
                               pytest.param('tmp_awscli_bucket_nebius',
                                            storage_lib.StoreType.NEBIUS,
-                                           marks=pytest.mark.nebius)])
+                                           marks=pytest.mark.nebius),
+                              pytest.param('tmp_awscli_bucket_upcloud',
+                                           storage_lib.StoreType.UPCLOUD,
+                                           marks=pytest.mark.upcloud)])
     def test_upload_to_existing_bucket(self, ext_bucket_fixture, request,
                                        tmp_source, store_type):
         # Tries uploading existing files to newly created bucket (outside of
@@ -2371,6 +2452,7 @@ class TestStorageWithCredentials:
     @pytest.mark.no_remote_server
     @pytest.mark.no_kubernetes
     @pytest.mark.no_seeweb  # Seeweb does not support storage mounting yet.
+    @pytest.mark.no_upcloud  # Requires AWS or S3
     def test_copy_mount_existing_storage(self,
                                          tmp_copy_mnt_existing_storage_obj):
         # Creates a bucket with no source in MOUNT mode (empty bucket), and
@@ -2387,6 +2469,7 @@ class TestStorageWithCredentials:
     @pytest.mark.no_hyperbolic
     @pytest.mark.no_shadeform  # Requires AWS or S3
     @pytest.mark.no_seeweb  # Seeweb does not support storage mounting yet.
+    @pytest.mark.no_upcloud  # Requires AWS or S3
     @pytest.mark.parametrize('store_type', [
         storage_lib.StoreType.S3, storage_lib.StoreType.GCS,
         pytest.param(storage_lib.StoreType.AZURE, marks=pytest.mark.azure),
@@ -2394,7 +2477,8 @@ class TestStorageWithCredentials:
         pytest.param(storage_lib.StoreType.R2, marks=pytest.mark.cloudflare),
         pytest.param(storage_lib.StoreType.COREWEAVE,
                      marks=pytest.mark.coreweave),
-        pytest.param(storage_lib.StoreType.NEBIUS, marks=pytest.mark.nebius)
+        pytest.param(storage_lib.StoreType.NEBIUS, marks=pytest.mark.nebius),
+        pytest.param(storage_lib.StoreType.UPCLOUD, marks=pytest.mark.upcloud)
     ])
     def test_list_source(self, tmp_local_list_storage_obj, store_type):
         # Uses a list in the source field to specify a file and a directory to
@@ -2428,6 +2512,7 @@ class TestStorageWithCredentials:
     @pytest.mark.no_hyperbolic
     @pytest.mark.no_shadeform  # Requires AWS or S3
     @pytest.mark.no_seeweb  # Seeweb does not support storage mounting yet.
+    @pytest.mark.no_upcloud  # Requires AWS or S3
     @pytest.mark.parametrize('invalid_name_list, store_type',
                              [(AWS_INVALID_NAMES, storage_lib.StoreType.S3),
                               (GCS_INVALID_NAMES, storage_lib.StoreType.GCS),
@@ -2445,7 +2530,10 @@ class TestStorageWithCredentials:
                                            marks=pytest.mark.coreweave),
                               pytest.param(AWS_INVALID_NAMES,
                                            storage_lib.StoreType.NEBIUS,
-                                           marks=pytest.mark.nebius)])
+                                           marks=pytest.mark.nebius),
+                              pytest.param(AWS_INVALID_NAMES,
+                                           storage_lib.StoreType.UPCLOUD,
+                                           marks=pytest.mark.upcloud)])
     def test_invalid_names(self, invalid_name_list, store_type):
         # Uses a list in the source field to specify a file and a directory to
         # be uploaded to the storage object.
@@ -2460,6 +2548,7 @@ class TestStorageWithCredentials:
     @pytest.mark.no_hyperbolic
     @pytest.mark.no_shadeform  # Requires AWS or S3
     @pytest.mark.no_seeweb  # Seeweb does not support storage mounting yet.
+    @pytest.mark.no_upcloud  # Requires AWS or S3
     @pytest.mark.parametrize(
         'gitignore_structure, store_type',
         [(GITIGNORE_SYNC_TEST_DIR_STRUCTURE, storage_lib.StoreType.S3),
@@ -2471,6 +2560,9 @@ class TestStorageWithCredentials:
          pytest.param(GITIGNORE_SYNC_TEST_DIR_STRUCTURE,
                       storage_lib.StoreType.NEBIUS,
                       marks=pytest.mark.nebius),
+         pytest.param(GITIGNORE_SYNC_TEST_DIR_STRUCTURE,
+                      storage_lib.StoreType.UPCLOUD,
+                      marks=pytest.mark.upcloud),
          pytest.param(GITIGNORE_SYNC_TEST_DIR_STRUCTURE,
                       storage_lib.StoreType.COREWEAVE,
                       marks=pytest.mark.coreweave)])
@@ -2512,6 +2604,7 @@ class TestStorageWithCredentials:
     @pytest.mark.no_hyperbolic
     @pytest.mark.no_shadeform  # Requires AWS or S3
     @pytest.mark.no_seeweb  # Seeweb does not support storage mounting yet.
+    @pytest.mark.no_upcloud  # Requires AWS or S3
     @pytest.mark.parametrize('ext_bucket_fixture, store_type',
                              [('tmp_awscli_bucket', storage_lib.StoreType.S3),
                               ('tmp_gsutil_bucket', storage_lib.StoreType.GCS),
@@ -2521,6 +2614,9 @@ class TestStorageWithCredentials:
                               pytest.param('tmp_awscli_bucket_nebius',
                                            storage_lib.StoreType.NEBIUS,
                                            marks=pytest.mark.nebius),
+                              pytest.param('tmp_awscli_bucket_upcloud',
+                                           storage_lib.StoreType.UPCLOUD,
+                                           marks=pytest.mark.upcloud),
                               pytest.param('tmp_awscli_bucket_coreweave',
                                            storage_lib.StoreType.COREWEAVE,
                                            marks=pytest.mark.coreweave)])
