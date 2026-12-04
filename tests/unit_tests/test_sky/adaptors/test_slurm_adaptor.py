@@ -683,6 +683,30 @@ class TestGetJobsStateByName:
             assert result == ['RUNNING', 'PENDING', 'RUNNING']
 
 
+class TestQueryJobStates:
+    """Test SlurmClient.query_job_states()."""
+
+    def test_one_squeue_for_all_states(self):
+        client = slurm.SlurmClient(ssh_host='localhost',
+                                   ssh_port=22,
+                                   ssh_user='root',
+                                   ssh_key=None)
+
+        with mock.patch.object(client._runner, 'run') as mock_run:
+            mock_run.return_value = (0, '101 RUNNING\n102 NODE_FAIL\n\n', '')
+            result = client.query_job_states('my-cluster')
+            mock_run.assert_called_once_with(
+                [
+                    'squeue', '--me', '-h', '--states', 'all', '--name',
+                    'my-cluster', '-o', '%i %T'
+                ],
+                require_outputs=True,
+                separate_stderr=True,
+                stream_logs=False,
+            )
+            assert result == {'101': 'running', '102': 'node_fail'}
+
+
 class TestSlurmClientInit:
     """Test SlurmClient.__init__()."""
 

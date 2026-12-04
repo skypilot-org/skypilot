@@ -558,6 +558,24 @@ class SlurmClient:
         job_ids = stdout.strip().splitlines()
         return job_ids
 
+    def query_job_states(self, job_name: str) -> Dict[str, str]:
+        """Returns {job_id: lowercase state} for this user's jobs named
+        job_name, in any state, from a single squeue."""
+        cmd = [
+            'squeue', '--me', '-h', '--states', 'all', '--name', job_name, '-o',
+            '%i %T'
+        ]
+        rc, stdout, stderr = self._run_slurm_cmd(cmd)
+        subprocess_utils.handle_returncode(rc,
+                                           shlex.join(cmd),
+                                           'Failed to query Slurm jobs.',
+                                           stderr=f'{stdout}\n{stderr}',
+                                           stream_logs=False)
+        return {
+            job_id: state.lower() for job_id, state in (
+                line.split() for line in stdout.splitlines() if line.strip())
+        }
+
     def cancel_jobs_by_name(self,
                             job_name: str,
                             signal: Optional[str] = None,
