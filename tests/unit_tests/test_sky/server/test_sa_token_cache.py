@@ -51,10 +51,13 @@ def db(monkeypatch, token_row, user_info):
         by_hash=mock.Mock(return_value=token_row),
         get_user=mock.Mock(return_value=user_info),
         update_last_used=mock.Mock(),
+        creator_chain=mock.Mock(return_value=[]),
     )
     monkeypatch.setattr(global_user_state, 'get_service_account_token_by_hash',
                         calls.by_hash)
     monkeypatch.setattr(global_user_state, 'get_user', calls.get_user)
+    monkeypatch.setattr(sa_token_cache.token_service, 'load_creator_chain',
+                        calls.creator_chain)
     monkeypatch.setattr(global_user_state,
                         'update_service_account_token_last_used',
                         calls.update_last_used)

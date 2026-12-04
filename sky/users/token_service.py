@@ -5,12 +5,17 @@ import hashlib
 import secrets
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import jwt
 
 from sky import global_user_state
+from sky import models
 from sky import sky_logging
+from sky.skylet import constants
+from sky.users import permission
+from sky.users import rbac
+from sky.utils import common
 from sky.utils.db import retries as db_retries
 
 logger = sky_logging.init_logger(__name__)
@@ -319,3 +324,100 @@ class TokenService:
 
 # Singleton instance
 token_service = TokenService()
+
+# Bounds the walk over corrupt rows; a deeper chain is refused.
+MAX_CHAIN_DEPTH = 8
+
+CHAIN_TOO_DEEP_DETAIL = ('Service account refused: its chain of creators is '
+                         f'deeper than {MAX_CHAIN_DEPTH}')
+
+# Predicates that say a creator no longer counts (e.g. deactivated by an
+# identity provider). Such a creator ends the chain like a deleted one.
+_creator_inactive_predicates: List[Callable[[str], bool]] = []
+
+
+def register_creator_inactive_predicate(
+        predicate: Callable[[str], bool]) -> None:
+    """Register `predicate(user_id) -> bool`, True for an inactive creator.
+
+    Called off the event loop when a token's chain is loaded. An exception
+    propagates (the request fails); it never counts the creator as inactive.
+    """
+    _creator_inactive_predicates.append(predicate)
+
+
+def load_creator_chain(principal_id: str) -> Optional[List[str]]:
+    """The live creators above a token's principal, nearest first.
+
+    Sync: DB reads. The walk ends at a person, an internal user, or a creator
+    that is deleted or inactive. Returns None when the chain is deeper than
+    `MAX_CHAIN_DEPTH`.
+    """
+    creators: List[str] = []
+    user_id = principal_id
+    while models.User(id=user_id).is_service_account():
+        if len(creators) >= MAX_CHAIN_DEPTH:
+            logger.warning(f'Service account chain above {principal_id} is '
+                           f'deeper than {MAX_CHAIN_DEPTH}')
+            return None
+        token_row = global_user_state.get_defining_service_account_token(
+            user_id)
+        if token_row is None:
+            break
+        creator_id = token_row['creator_user_hash']
+        # Read here: the server id is set at startup.
+        if creator_id in (common.SERVER_ID, constants.SKYPILOT_SYSTEM_USER_ID,
+                          constants.SKYPILOT_SYSTEM_VIEWER_USER_ID):
+            break
+        if global_user_state.get_user(creator_id) is None:
+            break
+        if any(
+                inactive(creator_id)
+                for inactive in _creator_inactive_predicates):
+            break
+        creators.append(creator_id)
+        user_id = creator_id
+    return creators
+
+
+def refusal_for_roles(roles: List[str], creators: List[str]) -> Optional[str]:
+    """Why a principal holding `roles` is refused, or None. In memory only.
+
+    The first read in a process loads the policy, so call it off the event
+    loop until then.
+    """
+    # The role RBAC applies: the least privileged, except that admin wins
+    # over viewer.
+    if rbac.RoleName.ADMIN.value in roles:
+        roles = [r for r in roles if r != rbac.RoleName.VIEWER.value]
+    role = rbac.least_privileged_role(roles)
+    for creator_id in creators:
+        creator_role = rbac.least_privileged_role(
+            permission.permission_service.roles_in_memory(creator_id))
+        if rbac.outranks(role, creator_role):
+            return (f'Service account role {role!r} exceeds its creator\'s '
+                    f'current role {creator_role!r}. Lower the service '
+                    'account\'s role, or ask an admin.')
+    return None
+
+
+def role_refusal(principal_id: str, creators: List[str]) -> Optional[str]:
+    """`refusal_for_roles` for the principal's current roles.
+
+    Sync: a principal with no recognized role in this process is read from
+    the database first, since RBAC would grant the role it finds there.
+    """
+    return refusal_for_roles(
+        permission.permission_service.roles_probing_unknown(principal_id),
+        creators)
+
+
+def service_account_refusal(principal_id: str) -> Optional[str]:
+    """Why a token whose principal is `principal_id` is refused (403), or
+    None. Sync: DB reads. For callers outside the bearer middleware."""
+    creators = load_creator_chain(principal_id)
+    if creators is None:
+        return CHAIN_TOO_DEEP_DETAIL
+    if not creators:
+        return None
+    return role_refusal(principal_id, creators)

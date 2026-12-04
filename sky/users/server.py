@@ -711,7 +711,10 @@ def _delete_user(user_id: str) -> None:
     except ValueError as e:
         raise fastapi.HTTPException(status_code=400, detail=str(e))
 
+    # Only tokens that act as this user (e.g. managed jobs'). Service accounts
+    # the user created outlive them. Rows first, so a failed delete retries.
     with _user_lock(user_id):
+        global_user_state.delete_service_account_tokens_of_principal(user_id)
         permission.permission_service.delete_user_and_record(user_id)
 
 
@@ -1138,11 +1141,8 @@ def delete_service_account_token(
     service_account_user_id = token_info['service_account_user_id']
     _delete_user(service_account_user_id)
 
-    # Delete the token
-    deleted = global_user_state.delete_service_account_token(
-        token_body.token_id)
-    if not deleted:
-        raise fastapi.HTTPException(status_code=404, detail='Token not found')
+    # `_delete_user` above usually deleted the row already.
+    global_user_state.delete_service_account_token(token_body.token_id)
 
     return {'message': 'Token deleted successfully'}
 

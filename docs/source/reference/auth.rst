@@ -422,6 +422,18 @@ Or, use the ``SKYPILOT_SERVICE_ACCOUNT_TOKEN`` environment variable:
 
 To call the API server over HTTP without the CLI or the SDK, send the token as a bearer token; see :ref:`rest-api`.
 
+Service accounts and their creators
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A service account does not depend on the user who created it:
+
+- **Deleting a user keeps their service accounts.** Their tokens keep working. When an admin deletes a user in the dashboard, the confirmation lists the service accounts that user created, so the admin can delete them too. Deleting a user does revoke tokens that act as the user, such as the tokens of their managed jobs.
+- **A service account cannot outrank its creator.** While a service account has a higher role than the current role of its creator, its token is refused with ``403``. This also applies through a chain: a service account created by another service account is compared against every creator above it that still exists. The token works again once the creator's role is raised back, or once the service account's role is lowered. When an admin lowers a user's role in the dashboard, the confirmation lists the service accounts this will affect.
+
+The second rule matters because the creator can rotate their own service account tokens: without it, a user whose role was lowered could keep using a token with their old role. It also covers a user recreated with the same name and a lower role.
+
+For automation that must keep working when people change roles or leave, have an admin create the service account. Changes take effect on each API server process within about 10 seconds.
+
 Example: GitHub actions (CI/CD)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
