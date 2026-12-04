@@ -572,7 +572,7 @@ class TestBearerTokenMiddleware:
             response = await middleware.dispatch(base_mock_request,
                                                  mock_call_next)
 
-            assert response.status_code == 401
+            assert response.status_code == 500
             assert "Service account authentication failed" in response.body.decode(
             )
 
@@ -974,8 +974,8 @@ class TestAuthRejectionStamps:
                            middleware_utils.AUTH_REJECT_SUBJECT_STATE_KEY)
 
     @pytest.mark.asyncio
-    async def test_unexpected_error_stamps_fixed_detail(self,
-                                                        request_with_state):
+    async def test_unexpected_error_is_500_not_auth_rejection(
+            self, request_with_state):
         with mock.patch.dict(
                 os.environ,
             {constants.ENV_VAR_ENABLE_SERVICE_ACCOUNTS: 'true'}), \
@@ -984,12 +984,15 @@ class TestAuthRejectionStamps:
             response = await BearerTokenMiddleware(app=mock.Mock()).dispatch(
                 request_with_state, mock.AsyncMock())
 
-        assert response.status_code == 401
-        # The client still sees the error; the audit stamp stays fixed text.
+        # A server error, not a verdict on the token: no credential-rejection
+        # stamp for an audit trail to record.
+        assert response.status_code == 500
         assert 'row sa-123 hash=abc' in response.body.decode()
+        assert not hasattr(request_with_state.state,
+                           middleware_utils.AUTH_REJECT_DETAIL_STATE_KEY)
         assert getattr(request_with_state.state,
-                       middleware_utils.AUTH_REJECT_DETAIL_STATE_KEY) == (
-                           'Service account authentication failed')
+                       middleware_utils.REJECT_REASON_STATE_KEY) == (
+                           middleware_utils.REJECT_REASON_UNHANDLED_EXCEPTION)
 
     def test_basic_auth_401_stamps_detail(self, request_with_state):
         response = server._basic_auth_401_response(request_with_state,
