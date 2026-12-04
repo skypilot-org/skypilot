@@ -1826,9 +1826,9 @@ Controls how frequently the pool evaluates whether to add workers.
 ``pool.downscale_delay_seconds``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Delay in seconds between downscaling decisions (default: 1200).
-
-Controls how frequently the pool evaluates whether to remove workers.
+Seconds that the pool must observe a lower worker target before reducing it
+(default: 1200). The delay starts on the first observation of a lower target.
+After the delay, the next controller evaluation can remove idle workers.
 
 .. code-block:: yaml
 
