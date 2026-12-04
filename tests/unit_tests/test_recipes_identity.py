@@ -106,3 +106,22 @@ def test_delete_runs_as_signed_in_user(setup):
     # What the worker runs: alice's recipe is not bob's to delete.
     assert func(**body.to_kwargs()) is False
     assert recipes_db.get_recipe('alice-train') is not None
+
+
+def test_create_records_signed_in_user_as_author(setup):
+    client, captured = setup
+    # Bob is signed in; the body names alice as the author.
+    r = client.post('/recipes/create',
+                    json={
+                        'name': 'bob-train',
+                        'content': 'run: echo hi\n',
+                        'recipe_type': 'cluster',
+                        'owner_name': 'alice',
+                    },
+                    headers=_basic('bob', 'bob-pw'))
+    assert r.status_code == 200, r.text
+    (request_user_id, body, func), = captured
+    assert func is recipes_core.create_recipe
+    assert request_user_id == BOB_ID
+    kwargs = body.to_kwargs()
+    assert (kwargs['user_id'], kwargs['user_name']) == (BOB_ID, 'bob')
