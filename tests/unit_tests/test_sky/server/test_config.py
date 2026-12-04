@@ -854,7 +854,7 @@ class TestExtractIdentityFromJwt:
         token = pyjwt.encode(payload, 'secret', algorithm='HS256')
 
         result = _extract_identity_from_jwt(token, 'email')
-        assert result == 'test@example.com'
+        assert result == ('test@example.com', None)
 
     def test_extract_sub_from_valid_jwt(self):
         """Test extracting sub claim from a valid JWT."""
@@ -864,31 +864,31 @@ class TestExtractIdentityFromJwt:
         token = pyjwt.encode(payload, 'secret', algorithm='HS256')
 
         result = _extract_identity_from_jwt(token, 'sub')
-        assert result == '12345'
+        assert result == ('12345', None)
 
     def test_extract_missing_claim_returns_none(self):
-        """Test extracting a missing claim returns None."""
+        """A missing claim gives no identity, with the claim-missing reason."""
         from sky.server.server import _extract_identity_from_jwt
 
         payload = {'sub': '12345'}
         token = pyjwt.encode(payload, 'secret', algorithm='HS256')
 
         result = _extract_identity_from_jwt(token, 'email')
-        assert result is None
+        assert result == (None, 'jwt_claim_missing')
 
     def test_invalid_jwt_returns_none(self):
         """Test that an invalid JWT returns None."""
         from sky.server.server import _extract_identity_from_jwt
 
         result = _extract_identity_from_jwt('not-a-valid-jwt', 'email')
-        assert result is None
+        assert result == (None, 'jwt_decode_error')
 
     def test_empty_jwt_returns_none(self):
         """Test that an empty JWT returns None."""
         from sky.server.server import _extract_identity_from_jwt
 
         result = _extract_identity_from_jwt('', 'email')
-        assert result is None
+        assert result == (None, 'jwt_decode_error')
 
     def test_padded_alb_style_jwt(self):
         """Segments padded with '=' (as the AWS ALB emits) still decode.
@@ -906,8 +906,9 @@ class TestExtractIdentityFromJwt:
         # The fixture must carry the shape that trips strict decoders.
         assert token.rsplit('.', maxsplit=1)[-1].endswith('==')
 
-        assert _extract_identity_from_jwt(token, 'email') == 'test@example.com'
-        assert _extract_identity_from_jwt(token, 'sub') == '12345'
+        assert _extract_identity_from_jwt(token,
+                                          'email') == ('test@example.com', None)
+        assert _extract_identity_from_jwt(token, 'sub') == ('12345', None)
 
     def test_strip_jwt_padding_keeps_compact_tokens(self):
         """Stripping is a no-op on compact tokens and maps padded to compact."""
@@ -924,7 +925,7 @@ class TestExtractIdentityFromJwt:
 
         with _capture_sky_logs(caplog, server.logger.name, logging.WARNING):
             assert server._extract_identity_from_jwt(  # pylint: disable=protected-access
-                'not-a-valid-jwt', 'email') is None
+                'not-a-valid-jwt', 'email') == (None, 'jwt_decode_error')
         assert any('Failed to decode JWT from header' in record.getMessage()
                    for record in caplog.records)
 

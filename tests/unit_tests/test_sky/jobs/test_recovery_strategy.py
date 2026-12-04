@@ -375,6 +375,41 @@ async def test_launch_parks_and_reattaches_without_teardown(monkeypatch):
     executor._cleanup_cluster.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ('recorded_blob_id', 'needs_local', 'launched_blob_id'),
+    [
+        # Staged to a bucket at submit: no blob was recorded.
+        (None, False, None),
+        # No bucket: the sources are inside the blob.
+        ('b' * 64, True, 'b' * 64),
+        # Recorded before submit stopped recording blobs of staged jobs.
+        ('b' * 64, False, None),
+    ])
+@pytest.mark.asyncio
+async def test_launch_passes_the_blob_only_when_sources_are_local(
+        monkeypatch, recorded_blob_id, needs_local, launched_blob_id):
+    executor = _make_launch_executor()
+    executor.file_mounts_blob_id = recorded_blob_id
+    patches = _patch_launch_environment(monkeypatch)
+    executor._await_launch_request = mock.AsyncMock(return_value=None)
+    monkeypatch.setattr(recovery_strategy.server_common,
+                        'dag_requires_local_file_mounts',
+                        lambda dag: needs_local)
+    resolve_blob_dir = mock.MagicMock()
+    monkeypatch.setattr(recovery_strategy.server_common, 'resolve_blob_dir',
+                        resolve_blob_dir)
+
+    await executor._launch(max_retry=1, raise_on_failure=True)
+
+    assert (patches.sdk_launch.call_args.kwargs['_file_mounts_blob_id'] ==
+            launched_blob_id)
+    if launched_blob_id is None:
+        resolve_blob_dir.assert_not_called()
+    else:
+        resolve_blob_dir.assert_called_once()
+        assert resolve_blob_dir.call_args.args[0] == launched_blob_id
+
+
 @pytest.mark.asyncio
 async def test_launch_skips_api_start_inside_api_server(monkeypatch):
     """A consolidation-mode controller (IS_SKYPILOT_SERVER set) must not call
@@ -1036,6 +1071,43 @@ async def test_launch_adopted_request_failure_takes_the_retry_path(monkeypatch):
         mock.call('req-old', executor._stream_futures[0]),
         mock.call('req-123', executor._stream_futures[1]),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error', [
+    exceptions.StorageWorkspaceError('taken'),
+    exceptions.InvalidClusterNameError('bad name'),
+    exceptions.ResourcesMismatchError('mismatch'),
+])
+async def test_recovery_launch_fails_on_terminal_precheck(monkeypatch, error):
+    """Recovery calls _launch with raise_on_failure=False and retries every
+    None forever, so a failure no retry can fix must raise instead."""
+    executor = _make_launch_executor()
+    _patch_launch_environment(monkeypatch)
+    executor._refresh_priority_from_persisted_dag = mock.AsyncMock()
+    executor._await_launch_request = mock.AsyncMock(side_effect=error)
+
+    with pytest.raises(exceptions.ProvisionPrechecksError) as e:
+        await executor._launch(max_retry=None,
+                               raise_on_failure=False,
+                               recovery=True)
+    assert e.value.reasons == [error]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error', [
+    exceptions.StorageUploadError('flaky upload'),
+    exceptions.NoCloudAccessError('expired credentials'),
+    exceptions.VolumeNotReadyError('not ready'),
+])
+async def test_recovery_launch_retries_other_prechecks(monkeypatch, error):
+    executor = _make_launch_executor()
+    _patch_launch_environment(monkeypatch)
+    executor._refresh_priority_from_persisted_dag = mock.AsyncMock()
+    executor._await_launch_request = mock.AsyncMock(side_effect=error)
+
+    assert await executor._launch(
+        max_retry=None, raise_on_failure=False, recovery=True) is None
 
 
 @pytest.mark.asyncio
@@ -2005,6 +2077,25 @@ async def test_infeasible_request_fails_prechecks(monkeypatch):
 
     with pytest.raises(exceptions.ProvisionPrechecksError):
         await executor._launch(max_retry=None, raise_on_failure=True)
+
+
+@pytest.mark.parametrize('raise_on_failure', [True, False])
+@pytest.mark.asyncio
+async def test_queue_not_allowed_fails_prechecks(monkeypatch, raise_on_failure):
+    """A disallowed queue fails the launch, in recovery too, without retry."""
+    executor = _make_launch_executor()
+    _patch_launch_environment(monkeypatch)
+    executor._await_launch_request = mock.AsyncMock(side_effect=[
+        _through_request_store(
+            exceptions.QueueNotAllowedError(
+                "Queue 'b' is not allowed in workspace 'w'."))
+    ])
+
+    with pytest.raises(exceptions.ProvisionPrechecksError) as e:
+        await executor._launch(max_retry=None,
+                               raise_on_failure=raise_on_failure)
+
+    assert "Queue 'b' is not allowed" in str(e.value.reasons[0])
 
 
 @pytest.mark.asyncio

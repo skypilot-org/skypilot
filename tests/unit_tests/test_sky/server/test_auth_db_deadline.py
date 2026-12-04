@@ -174,7 +174,7 @@ class TestBasicAuthDeadline:
         middleware = server.BasicAuthMiddleware(app=mock.Mock())
 
         with mock.patch.object(server.loopback,
-                               'is_loopback_request',
+                               'is_trusted_local_request',
                                return_value=False), \
                 mock.patch('sky.global_user_state.get_user_by_name',
                            _slow([])):
@@ -195,7 +195,7 @@ class TestBasicAuthDeadline:
         middleware = server.BasicAuthMiddleware(app=mock.Mock())
 
         with mock.patch.object(server.loopback,
-                               'is_loopback_request',
+                               'is_trusted_local_request',
                                return_value=False), \
                 mock.patch('sky.global_user_state.get_user_by_name',
                            _slow([])):
@@ -272,6 +272,36 @@ class TestAuthProxyDeadline:
 
         _assert_retryable_timeout_503(response)
         assert not call_next_sentinel.reached
+
+
+class TestAuthProxyUserIdConflict:
+
+    @pytest.mark.asyncio
+    async def test_colliding_user_is_409_and_not_authenticated(
+            self, mock_request, call_next_sentinel):
+        proxy_config = mock.Mock()
+        proxy_config.enabled = True
+        with mock.patch.object(server.server_config,
+                               'load_external_proxy_config',
+                               return_value=proxy_config):
+            middleware = server.AuthProxyMiddleware(app=mock.Mock())
+
+        conflict = exceptions.UserIdConflictError('u-1', 'alice', 'mallory')
+        with mock.patch.object(
+                server,
+                '_extract_user_from_header',
+                return_value=models.User(id='u-1', name='mallory')), \
+                mock.patch('sky.global_user_state.add_or_update_user',
+                           side_effect=conflict):
+            response = await middleware.dispatch(mock_request,
+                                                 call_next_sentinel)
+
+        assert response.status_code == 409
+        assert b'alice' not in response.body
+        assert not call_next_sentinel.reached
+        assert mock_request.state.auth_user is None
+        assert mock_request.state.reject_reason == \
+            middleware_utils.REJECT_REASON_USER_ID_CONFLICT
 
 
 async def _seed_times_out(func, *args):
@@ -366,7 +396,8 @@ class TestAuthProxyRoleRepair:
                 mock.patch('sky.users.permission.permission_service'
                           ) as perm_service:
             await middleware.dispatch(mock_request, call_next_sentinel)
-        seed.assert_called_once_with('u-1')
+        # A login seed is the one that may make the first admin.
+        seed.assert_called_once_with('u-1', bootstrap_admin=True)
         perm_service.queue_role_repair.assert_not_called()
 
     @pytest.mark.asyncio
@@ -989,7 +1020,7 @@ class TestHealthProbeTimeoutIsOnlyVisibleHere:
         middleware = server.BasicAuthMiddleware(app=mock.Mock())
 
         with mock.patch.object(server.loopback,
-                               'is_loopback_request',
+                               'is_trusted_local_request',
                                return_value=False), \
                 mock.patch('sky.global_user_state.get_user_by_name',
                            _slow([])):
