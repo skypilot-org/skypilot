@@ -266,6 +266,17 @@ def test_inactive_creator_ends_the_chain(client):
     assert _admin_call(client, sa['token']) == 200
 
 
+def test_inactive_service_account_does_not_end_the_chain(client):
+    _create_alice(client)
+    sa1 = _mint(client, _basic(ALICE, ALICE_PW), 'sa1')
+    sa2 = _mint(client, _bearer(sa1['token']), 'sa2')
+    _set_alice_role(client, 'user')
+    token_service.register_creator_inactive_predicate(
+        lambda user_id: user_id == sa1['service_account_user_id'])
+    # Alice, above sa1, still caps sa2.
+    assert _admin_call(client, sa2['token']) == 403
+
+
 def test_failing_predicate_does_not_let_the_account_through(client):
     _create_alice(client)
     sa = _mint(client, _basic(ALICE, ALICE_PW), 'ci')
@@ -363,7 +374,7 @@ def test_creator_unknown_to_this_process_is_read_first(client, monkeypatch,
     assert _admin_call(client, sa['token']) == 200
 
 
-def test_creator_demoted_unseen_by_this_process_is_refused_on_a_hit(
+def test_creator_with_no_role_in_this_process_is_not_trusted_on_a_hit(
         client, monkeypatch):
     _create_alice(client)
     sa = _mint(client, _basic(ALICE, ALICE_PW), 'ci')
@@ -376,6 +387,7 @@ def test_creator_demoted_unseen_by_this_process_is_refused_on_a_hit(
     service._ensure_enforcer().build_role_links()
     monkeypatch.setattr(service._policy_version, 'loaded', None)
     assert not service.recognized_roles_in_memory(_alice_id())
+    # Refused either way; the [cached] case above pins the DB read.
     assert _admin_call(client, sa['token']) == 403
 
 

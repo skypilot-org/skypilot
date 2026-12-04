@@ -293,7 +293,7 @@ With :ref:`Helm deployement <sky-api-server-deploy>`, it is possible to :ref:`up
 
 .. warning::
 
-  **Behavior change: a service account cannot outrank its creator.** A service account token is now refused with ``403`` while its role is higher than the current role of the user who created it, for example an ``admin`` service account whose creator is now a ``user``. Before upgrading, check **Users > Service Accounts** and lower the role of any such service account, or have an admin create a replacement. Service accounts whose creator was deleted are not affected. See :ref:`service-accounts`.
+  **Behavior change: a service account cannot outrank its creator.** A service account token is now refused with ``403`` while its role is higher than the current role of the user who created it, for example an ``admin`` service account whose creator is now a ``user``. Before upgrading, check **Users > Service Accounts** and lower the role of any such service account, or have an admin create a replacement. Service accounts whose creator was a deleted user are not affected. A service account created by a since-deleted service account is refused; an admin should delete it. See :ref:`service-accounts`.
 
 .. note::
 

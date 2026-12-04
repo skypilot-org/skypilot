@@ -340,8 +340,9 @@ def register_creator_inactive_predicate(
         predicate: Callable[[str], bool]) -> None:
     """Register `predicate(user_id) -> bool`, True for an inactive creator.
 
-    Called off the event loop when a token's chain is loaded. An exception
-    propagates (the request fails); it never counts the creator as inactive.
+    Asked only about creators that are not service accounts, off the event
+    loop, when a token's chain is loaded. If it raises, the token is refused
+    until its cached chain expires.
     """
     _creator_inactive_predicates.append(predicate)
 
@@ -350,10 +351,10 @@ def load_creator_chain(principal_id: str) -> Optional[List[str]]:
     """The live creators above a token's principal, nearest first.
 
     Sync: DB reads. The walk ends at a person, an internal user, a deleted
-    person, or an inactive creator. Returns None (refuse) when the chain is
-    deeper than `MAX_CHAIN_DEPTH`, a service account in it has no defining
-    token row or was created by a deleted service account, or an inactive
-    predicate raises.
+    person, or a person a registered predicate marks inactive. Returns None
+    (refuse) when the chain is deeper than `MAX_CHAIN_DEPTH`, a service
+    account in it has no defining token row or was created by a deleted
+    service account, or an inactive predicate raises.
     """
     creators: List[str] = []
     user_id = principal_id
@@ -374,8 +375,9 @@ def load_creator_chain(principal_id: str) -> Optional[List[str]]:
         if creator_id in (common.SERVER_ID, constants.SKYPILOT_SYSTEM_USER_ID,
                           constants.SKYPILOT_SYSTEM_VIEWER_USER_ID):
             break
+        creator_is_sa = models.User(id=creator_id).is_service_account()
         if global_user_state.get_user(creator_id) is None:
-            if models.User(id=creator_id).is_service_account():
+            if creator_is_sa:
                 # A deleted service account's own creator is gone with it.
                 logger.warning(f'Service account {user_id} (chain of '
                                f'{principal_id}) was created by deleted '
@@ -383,7 +385,8 @@ def load_creator_chain(principal_id: str) -> Optional[List[str]]:
                 return None
             break
         try:
-            inactive = any(
+            # A service account's own creator caps it, active or not.
+            inactive = not creator_is_sa and any(
                 predicate(creator_id)
                 for predicate in _creator_inactive_predicates)
         except Exception as e:  # pylint: disable=broad-except

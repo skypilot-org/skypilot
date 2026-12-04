@@ -7,7 +7,8 @@ keyed by the token's sha256 hash, for
 entry's TTL re-reads the rows in the background, so a token in steady use is
 not looked up on the request path. Revoking or rotating a token, deleting its
 user, or a creator leaving the chain therefore takes effect on each server
-process within that TTL. Failed lookups are never cached.
+process within that TTL. Failed lookups are never cached; a chain that cannot be
+verified is, as a refusal.
 
 Accessed only from the server's event loop, so no lock is needed.
 """
