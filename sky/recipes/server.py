@@ -17,16 +17,10 @@ router = fastapi.APIRouter()
 @router.get('')
 async def list_recipes(request: fastapi.Request) -> None:
     """List recipes (pinned + user's own)."""
-    auth_user = request.state.auth_user
-    auth_user_env_vars_kwargs = {
-        'env_vars': auth_user.to_env_vars()
-    } if auth_user else {}
-    request_body = payloads.RecipeListBody(**auth_user_env_vars_kwargs)
-
     await executor.schedule_request_async(
         request_id=request.state.request_id,
         request_name=request_names.RequestName.RECIPE_LIST,
-        request_body=request_body,
+        request_body=payloads.RecipeListBody(),
         func=core.list_recipes,
         schedule_type=api_requests.ScheduleType.SHORT,
         auth_user=request.state.auth_user,

@@ -108,6 +108,16 @@ def test_delete_runs_as_signed_in_user(setup):
     assert recipes_db.get_recipe('alice-train') is not None
 
 
+def test_get_list_runs_as_signed_in_user(setup):
+    client, captured = setup
+    r = client.get('/recipes', headers=_basic('bob', 'bob-pw'))
+    assert r.status_code == 200, r.text
+    (request_user_id, body, func), = captured
+    assert func is recipes_core.list_recipes
+    assert request_user_id == BOB_ID
+    assert body.to_kwargs()['user_id'] == BOB_ID
+
+
 def test_create_records_signed_in_user_as_author(setup):
     client, captured = setup
     # Bob is signed in; the body names alice as the author.
