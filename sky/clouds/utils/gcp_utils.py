@@ -19,6 +19,7 @@ from sky import skypilot_config
 from sky.provision.gcp import constants
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.utils import resources_utils
+from sky.utils import schemas
 from sky.utils import subprocess_utils
 
 if typing.TYPE_CHECKING:
@@ -180,8 +181,60 @@ def _list_reservations_for_instance_type(
     return [GCPReservation.from_dict(r) for r in json.loads(stdout)]
 
 
+def resolve_custom_service_account(
+        remote_identity: Optional[str]) -> Optional[str]:
+    """Return a custom service account email if configured, else None.
+
+    Returns None when remote_identity is unset or a mode name
+    (LOCAL_CREDENTIALS, SERVICE_ACCOUNT, NO_UPLOAD), matched
+    case-insensitively for backward compatibility.
+    """
+    if not isinstance(remote_identity, str) or not remote_identity:
+        return None
+
+    # NONE is Kubernetes-only; on GCP it stays a literal identity string,
+    # matching Azure.
+    enum_values = {
+        opt.value
+        for opt in schemas.RemoteIdentityOptions
+        if opt is not schemas.RemoteIdentityOptions.NONE
+    }
+    if remote_identity.upper() in enum_values:
+        return None
+
+    return remote_identity
+
+
+def _uses_custom_service_account_for_all_clusters(
+        remote_identity_config: Any) -> bool:
+    """Return True if every cluster matches a custom service account."""
+    if isinstance(remote_identity_config, str):
+        return resolve_custom_service_account(
+            remote_identity_config) is not None
+    if isinstance(remote_identity_config, list):
+        for entry in remote_identity_config:
+            if not isinstance(entry, dict) or len(entry) != 1:
+                return False
+            pattern, value = next(iter(entry.items()))
+            if resolve_custom_service_account(value) is None:
+                return False
+            if pattern == '*':
+                return True
+    return False
+
+
 def get_minimal_compute_permissions() -> List[str]:
     permissions = copy.copy(constants.VM_MINIMAL_PERMISSIONS)
+    remote_identity_config = (
+        skypilot_config.get_effective_workspace_region_config(
+            cloud='gcp',
+            region=None,
+            keys=('remote_identity',),
+            default_value=None))
+    if not _uses_custom_service_account_for_all_clusters(
+            remote_identity_config):
+        permissions += constants.SERVICE_ACCOUNT_SETUP_PERMISSIONS
+
     custom_vpc_name = skypilot_config.get_effective_region_config(
         cloud='gcp', region=None, keys=('vpc_name',), default_value=None)
     custom_subnet_names = skypilot_config.get_effective_region_config(
