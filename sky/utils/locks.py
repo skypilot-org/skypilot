@@ -316,8 +316,10 @@ class PostgresLock(DistributedLock):
             logger.debug(f'Failed to release postgres lock {self.lock_id}: {e}')
             connection_lost = True
         finally:
-            # Invalidate if connection was lost to prevent SQLAlchemy from
-            # trying to reset a dead connection
+            # A failed unlock invalidates the connection, so the advisory
+            # lock is no longer held locally either. Clearing the flag here
+            # keeps is_locked(), acquire() and force_unlock() consistent.
+            self._acquired = False
             self._close_connection(invalidate=connection_lost)
 
     def force_unlock(self) -> None:

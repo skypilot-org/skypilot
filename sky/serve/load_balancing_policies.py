@@ -144,9 +144,11 @@ class LeastLoadPolicy(LoadBalancingPolicy, name='least_load', default=True):
 
     def _select_replica(self, request: 'fastapi.Request') -> Optional[str]:
         del request  # Unused.
-        if not self.ready_replicas:
-            return None
         with self.lock:
+            # Replicas can become empty under the lock (e.g. scale to zero).
+            # Checking outside the lock lets min() run on an empty sequence.
+            if not self.ready_replicas:
+                return None
             min_load = min(
                 self.load_map.get(replica, 0)
                 for replica in self.ready_replicas)
@@ -296,9 +298,11 @@ class InstanceAwareLeastLoadPolicy(LeastLoadPolicy,
 
     def _select_replica(self, request: 'fastapi.Request') -> Optional[str]:
         del request  # Unused.
-        if not self.ready_replicas:
-            return None
         with self.lock:
+            # Replicas can become empty under the lock (e.g. scale to zero).
+            # Checking outside the lock lets min() run on an empty sequence.
+            if not self.ready_replicas:
+                return None
             # Calculate normalized loads for all replicas
             replica_loads = []
             for replica in self.ready_replicas:
