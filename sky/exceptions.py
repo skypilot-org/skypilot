@@ -915,6 +915,19 @@ class RequestInterruptedError(Exception):
     pass
 
 
+class RequestNotResumedError(RequestInterruptedError):
+    """Raised when a server restart cancelled a request that it will not resume.
+
+    Waiting on or re-attaching to the same request only returns this error
+    again, so the original request has to be re-submitted. It subclasses
+    ``RequestInterruptedError`` so that callers catching that error still catch
+    it. ``rest.retry_transient_errors`` raises it instead of retrying for a
+    call that re-attaches to the request (``reattaches=True``); a call that
+    submits its request again on each attempt still retries it.
+    """
+    pass
+
+
 class SkyletInternalError(Exception):
     """Raised when a Skylet internal error occurs."""
     pass

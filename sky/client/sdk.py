@@ -2627,7 +2627,7 @@ def stream_and_get(request_id: None = None,
 @client_common.return_sync_call_result
 @server_common.check_server_healthy_or_start
 @annotations.client_api
-@rest.retry_transient_errors()
+@rest.retry_transient_errors(reattaches=True)
 def stream_and_get(
     request_id: Optional[server_common.RequestId[T]] = None,
     log_path: Optional[str] = None,
