@@ -3908,18 +3908,43 @@ def add_service_account_token(token_id: str,
 
 
 @metrics_lib.time_me
+def get_defining_service_account_token(
+        service_account_user_id: str) -> Optional[Dict[str, Any]]:
+    """The token row that created a service account, if it still exists.
+
+    Other rows can carry the same service account id: the tokens of managed
+    jobs the service account launched, whose creator is the account itself.
+    """
+    engine = _db_manager.get_engine()
+    with orm.Session(engine) as session:
+        row = session.query(service_account_token_table).filter(
+            service_account_token_table.c.service_account_user_id ==
+            service_account_user_id,
+            service_account_token_table.c.creator_user_hash !=
+            service_account_user_id).order_by(
+                service_account_token_table.c.created_at).first()
+    if row is None:
+        return None
+    return {
+        'token_id': row.token_id,
+        'token_name': row.token_name,
+        'token_hash': row.token_hash,
+        'created_at': row.created_at,
+        'last_used_at': row.last_used_at,
+        'expires_at': row.expires_at,
+        'creator_user_hash': row.creator_user_hash,
+        'service_account_user_id': row.service_account_user_id,
+    }
+
+
+@metrics_lib.time_me
 def get_service_account_creator(
         service_account_user_id: str) -> Optional[models.User]:
     """Return the creator of a service account, if the creator still exists."""
-    engine = _db_manager.get_engine()
-    with orm.Session(engine) as session:
-        query = session.query(
-            service_account_token_table.c.creator_user_hash).filter_by(
-                service_account_user_id=service_account_user_id)
-        row = query.distinct().one_or_none()
-    if row is None:
+    token_row = get_defining_service_account_token(service_account_user_id)
+    if token_row is None:
         return None
-    return get_user(row.creator_user_hash)
+    return get_user(token_row['creator_user_hash'])
 
 
 @metrics_lib.time_me
@@ -3990,6 +4015,22 @@ def get_user_service_account_tokens(user_hash: str) -> List[Dict[str, Any]]:
     } for row in rows]
 
 
+def get_child_service_account_tokens(user_hash: str) -> List[Dict[str, Any]]:
+    """Token rows of the other accounts `user_hash` created that still exist.
+
+    A token whose account was deleted, and the user's own managed job tokens,
+    are not children.
+    """
+    rows = [
+        row for row in get_user_service_account_tokens(user_hash)
+        if row['service_account_user_id'] != user_hash
+    ]
+    if not rows:
+        return []
+    existing = get_users({row['service_account_user_id'] for row in rows})
+    return [row for row in rows if row['service_account_user_id'] in existing]
+
+
 @metrics_lib.time_me
 def update_service_account_token_last_used(token_id: str,
                                            min_interval_seconds: int = 0
@@ -4039,6 +4080,19 @@ def delete_service_account_token(token_id: str) -> bool:
             token_id=token_id).delete()
         session.commit()
     return result > 0
+
+
+@db_retries.retry
+@metrics_lib.time_me
+def delete_service_account_tokens_of_principal(
+        service_account_user_id: str) -> int:
+    """Delete every token that acts as `service_account_user_id`."""
+    engine = _db_manager.get_engine()
+    with orm.Session(engine) as session:
+        result = session.query(service_account_token_table).filter_by(
+            service_account_user_id=service_account_user_id).delete()
+        session.commit()
+    return result
 
 
 @metrics_lib.time_me

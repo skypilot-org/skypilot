@@ -83,6 +83,17 @@ def _check_role_grantable(role: str, caller_user_id: str) -> None:
             status_code=403, detail='Only admins can grant the admin role.')
 
 
+def _creator_role_error(user_id: str, role: str) -> Optional[str]:
+    """Why service account `user_id` cannot be given `role`, or None."""
+    if not models.User(id=user_id).is_service_account():
+        return None
+    creator_role = token_service.creator_role_outranked(user_id, role)
+    if creator_role is None:
+        return None
+    return (f'Role {role!r} exceeds the current role {creator_role!r} of a '
+            'creator of this service account.')
+
+
 def _clamped_default_role(caller_user_id: str) -> str:
     """The default role to seed a service account with, capped at the caller's.
 
@@ -517,6 +528,10 @@ def user_update(request: fastapi.Request,
             status_code=400,
             detail=f'Cannot update password for internal '
             f'API server user {user_info.name}')
+    if role and need_update_role:
+        error = _creator_role_error(user_info.id, role)
+        if error is not None:
+            raise fastapi.HTTPException(status_code=400, detail=error)
 
     # When demoting from admin to a non-admin role, ensure the user has no
     # active resources in private workspaces they will lose access to.
@@ -646,6 +661,10 @@ def user_batch_update(request: fastapi.Request,
                 # Already in the desired role; record as success no-op.
                 done.add(user_id)
                 continue
+            error = _creator_role_error(user_info.id, role)
+            if error is not None:
+                failed.append({'user_id': user_id, 'error': error})
+                continue
             # When demoting from admin to a non-admin role (user / viewer),
             # ensure the user has no active resources in private workspaces
             # they will lose implicit access to. Reuse the per-batch
@@ -704,6 +723,20 @@ def _delete_user(user_id: str) -> None:
                                     detail=f'Cannot delete internal '
                                     f'API server user {user_info.name}')
 
+    # Deleting a service account in the middle of a chain would lift the cap
+    # its creators put on the ones below it.
+    if user_info.is_service_account():
+        children = [
+            row['token_name'] for row in
+            global_user_state.get_child_service_account_tokens(user_id)
+        ]
+        if children:
+            raise fastapi.HTTPException(
+                status_code=400,
+                detail=f'Service account {user_info.name} created other '
+                f'service accounts ({", ".join(sorted(children))}). Delete the '
+                'service accounts it created first.')
+
     # Check for active clusters and managed jobs owned by the user
     try:
         resource_checker.check_no_active_resources_for_users([(user_id,
@@ -711,7 +744,10 @@ def _delete_user(user_id: str) -> None:
     except ValueError as e:
         raise fastapi.HTTPException(status_code=400, detail=str(e))
 
+    # Only tokens that act as this user (e.g. managed jobs'). Service accounts
+    # the user created outlive them. Rows first, so a failed delete retries.
     with _user_lock(user_id):
+        global_user_state.delete_service_account_tokens_of_principal(user_id)
         permission.permission_service.delete_user_and_record(user_id)
 
 
@@ -1133,16 +1169,16 @@ def delete_service_account_token(
             detail='You can only delete your own tokens. Only admins can '
             'delete tokens owned by other users.')
 
-    # Try to delete the service account user first to make sure there is no
-    # active resources owned by the service account.
+    # Delete the service account user first, so one with active resources
+    # stays. A managed job's token acts as its creator, and a deleted
+    # account's row is an orphan: delete only the row.
     service_account_user_id = token_info['service_account_user_id']
-    _delete_user(service_account_user_id)
+    if (service_account_user_id != token_info['creator_user_hash'] and
+            global_user_state.get_user(service_account_user_id) is not None):
+        _delete_user(service_account_user_id)
 
-    # Delete the token
-    deleted = global_user_state.delete_service_account_token(
-        token_body.token_id)
-    if not deleted:
-        raise fastapi.HTTPException(status_code=404, detail='Token not found')
+    # `_delete_user` above usually deleted the row already.
+    global_user_state.delete_service_account_token(token_body.token_id)
 
     return {'message': 'Token deleted successfully'}
 
@@ -1212,10 +1248,13 @@ def update_service_account_role(
     # above their own. Kept outside the try below so the 400/403 is not
     # swallowed into a 500 by the broad handler.
     _check_role_grantable(role_body.role, auth_user.id)
+    service_account_user_id = token_info['service_account_user_id']
+    error = _creator_role_error(service_account_user_id, role_body.role)
+    if error is not None:
+        raise fastapi.HTTPException(status_code=400, detail=error)
 
     try:
         # Update service account role
-        service_account_user_id = token_info['service_account_user_id']
         permission.permission_service.update_role(service_account_user_id,
                                                   role_body.role)
 

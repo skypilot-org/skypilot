@@ -42,6 +42,7 @@ class TestServiceAccountDeletionProtection:
         }
 
     @pytest.mark.asyncio
+    @mock.patch('sky.users.server.global_user_state.get_user')
     @mock.patch('sky.users.server.global_user_state.get_service_account_token')
     @mock.patch(
         'sky.users.server.permission.permission_service.check_service_account_token_permission'
@@ -51,11 +52,13 @@ class TestServiceAccountDeletionProtection:
         'sky.users.server.global_user_state.delete_service_account_token')
     async def test_delete_service_account_token_success_no_active_resources(
             self, mock_delete_token, mock_delete_user, mock_check_permission,
-            mock_get_token, mock_request, sample_service_account_token):
+            mock_get_token, mock_get_user, mock_request,
+            sample_service_account_token):
         """Test successful service account token deletion when no active resources exist."""
         # Setup mocks
         mock_get_token.return_value = sample_service_account_token
         mock_check_permission.return_value = True
+        mock_get_user.return_value = mock.Mock()  # The account exists.
         mock_delete_user.return_value = None  # No exception means no active resources
         mock_delete_token.return_value = True
 
@@ -282,24 +285,18 @@ class TestServiceAccountDeletionProtection:
     @mock.patch('sky.users.server._delete_user')
     @mock.patch(
         'sky.users.server.global_user_state.delete_service_account_token')
-    async def test_delete_service_account_token_db_deletion_fails(
+    async def test_delete_service_account_token_row_already_gone(
             self, mock_delete_token, mock_delete_user, mock_check_permission,
             mock_get_token, mock_request, sample_service_account_token):
-        """Test service account token deletion when database deletion fails."""
-        # Setup mocks
+        """Deleting the account already deleted its row: still a success."""
         mock_get_token.return_value = sample_service_account_token
         mock_check_permission.return_value = True
-        mock_delete_user.return_value = None  # User deletion succeeds
-        mock_delete_token.return_value = False  # DB deletion fails
+        mock_delete_user.return_value = None
+        mock_delete_token.return_value = False
 
-        # Create delete request
         delete_body = payloads.ServiceAccountTokenDeleteBody(
             token_id='token123')
+        result = users_server.delete_service_account_token(
+            mock_request, delete_body)
 
-        # Execute deletion and expect DB error
-        with pytest.raises(fastapi.HTTPException) as exc_info:
-            users_server.delete_service_account_token(mock_request, delete_body)
-
-        # Verify database error
-        assert exc_info.value.status_code == 404
-        assert exc_info.value.detail == 'Token not found'
+        assert result == {'message': 'Token deleted successfully'}

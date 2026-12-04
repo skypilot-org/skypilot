@@ -722,10 +722,12 @@ class BearerTokenMiddleware(middleware_utils.ASGIMiddleware):
                 # long-lived streaming requests cannot starve authentication;
                 # timeouts and executor exhaustion are converted to retryable
                 # 503s below.
-                token_row, user_info = await db_lookup.call_with_deadline(
-                    sa_token_cache.fetch_token_and_user, incoming_hash, user_id)
+                token_row, user_info, creators = (
+                    await db_lookup.call_with_deadline(
+                        sa_token_cache.fetch_token_and_user, incoming_hash,
+                        user_id))
             else:
-                token_row, user_info = cached
+                token_row, user_info, creators = cached
             if token_row is None:
                 logger.warning(
                     f'Service account token {token_id} not found in DB '
@@ -749,8 +751,23 @@ class BearerTokenMiddleware(middleware_utils.ASGIMiddleware):
                     request,
                     {'detail': 'Service account user no longer exists'},
                     subject=user_id)
+            # Refused while the account outranks a live creator above it.
+            # Only a hit reads roles on the loop: the miss that cached the
+            # entry loaded the policy.
+            refusal = await sa_token_cache.chain_refusal(user_id,
+                                                         creators,
+                                                         in_memory=cached
+                                                         is not None)
             if cached is None:
-                sa_token_cache.put(incoming_hash, token_row, user_info)
+                sa_token_cache.put(incoming_hash,
+                                   (token_row, user_info, creators))
+            if refusal is not None:
+                logger.warning(f'Service account {user_id} refused: {refusal}')
+                middleware_utils.mark_rejection(
+                    request, middleware_utils.REJECT_REASON_FORBIDDEN)
+                middleware_utils.mark_auth_rejection(request, refusal, user_id)
+                return fastapi.responses.JSONResponse(
+                    status_code=403, content={'detail': refusal})
 
             # Update last used timestamp for token tracking, skipped while
             # the row's last_used_at is fresher than

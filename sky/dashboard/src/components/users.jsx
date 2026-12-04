@@ -26,6 +26,10 @@ import {
   getServiceAccountTokens,
   getServiceAccountTokensPaginated,
   isServiceAccountTokensPaginationAvailable,
+  deleteServiceAccountToken,
+  effectiveRole,
+  serviceAccountsCreatedBy,
+  serviceAccountsAboveRole,
 } from '@/data/connectors/users';
 import { getClusters } from '@/data/connectors/clusters';
 import { getManagedJobs } from '@/data/connectors/jobs';
@@ -82,6 +86,7 @@ import {
   BatchRoleDialog,
   BatchAddToWorkspacesDialog,
   BatchRemoveFromWorkspacesDialog,
+  CappedServiceAccountsNotice,
 } from '@/components/users-batch-dialogs';
 import { PluginSlot } from '@/plugins/PluginSlot';
 import { useTableColumns } from '@/plugins/PluginProvider';
@@ -396,6 +401,12 @@ export function Users() {
   const [userToDelete, setUserToDelete] = useState(null);
   const [deleteError, setDeleteError] = useState(null);
   const [deleteLoading, setDeleteLoading] = useState(false);
+  // Service accounts the user to delete created (null while loading), and
+  // the token ids checked for deletion with them.
+  const [deleteServiceAccounts, setDeleteServiceAccounts] = useState([]);
+  const [checkedServiceAccounts, setCheckedServiceAccounts] = useState(
+    new Set()
+  );
   const [createSuccess, setCreateSuccess] = useState(null);
   const [createError, setCreateError] = useState(null);
   const [basicAuthEnabled, setBasicAuthEnabled] = useState(undefined);
@@ -718,7 +729,20 @@ export function Users() {
     trackUserAction('delete');
     checkPermissionAndAct('cannot delete users', () => {
       setUserToDelete(user);
+      setCheckedServiceAccounts(new Set());
       setShowDeleteConfirmDialog(true);
+      if (!serviceAccountTokenEnabled) {
+        setDeleteServiceAccounts([]);
+        return;
+      }
+      setDeleteServiceAccounts(null);
+      getServiceAccountTokens()
+        .then((tokens) =>
+          setDeleteServiceAccounts(
+            serviceAccountsCreatedBy(tokens, [user.userId])
+          )
+        )
+        .catch(() => setDeleteServiceAccounts([]));
     });
   };
 
@@ -734,9 +758,28 @@ export function Users() {
         const errorData = await response.json();
         throw new Error(errorData.detail || 'Failed to delete user');
       }
+      // The user is gone either way; a service account that cannot be
+      // deleted (e.g. it owns active resources) is reported on its own.
+      const notDeleted = [];
+      for (const sa of deleteServiceAccounts || []) {
+        if (!checkedServiceAccounts.has(sa.token_id)) continue;
+        try {
+          await deleteServiceAccountToken(sa.token_id);
+        } catch (e) {
+          notDeleted.push(`${sa.service_account_name}: ${e.message}`);
+        }
+      }
       setCreateSuccess(
         `User "${userToDelete.usernameDisplay}" deleted successfully!`
       );
+      if (notDeleted.length > 0) {
+        setCreateError(
+          new Error(
+            `These service accounts of "${userToDelete.usernameDisplay}" ` +
+              `were not deleted:\n${notDeleted.join('\n')}`
+          )
+        );
+      }
       setShowDeleteConfirmDialog(false);
       setUserToDelete(null);
       handleRefresh();
@@ -1462,6 +1505,50 @@ export function Users() {
             </DialogDescription>
           </DialogHeader>
 
+          {deleteServiceAccounts === null && (
+            <div className="text-sm text-content-tertiary">
+              Loading service accounts...
+            </div>
+          )}
+          {deleteServiceAccounts?.length > 0 && (
+            <div
+              className="border border-line rounded-md text-sm"
+              data-testid="delete-user-service-accounts"
+            >
+              <div className="px-3 py-2 text-xs text-content border-b border-line bg-surface-subtle">
+                Service accounts this user created keep working after the user
+                is deleted. Check the ones to delete too.
+              </div>
+              <div className="max-h-40 overflow-y-auto divide-y divide-line-subtle">
+                {deleteServiceAccounts.map((sa) => (
+                  <label
+                    key={sa.token_id}
+                    className="flex items-center gap-2 px-3 py-1.5 cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checkedServiceAccounts.has(sa.token_id)}
+                      disabled={deleteLoading}
+                      onChange={(e) => {
+                        const next = new Set(checkedServiceAccounts);
+                        if (e.target.checked) next.add(sa.token_id);
+                        else next.delete(sa.token_id);
+                        setCheckedServiceAccounts(next);
+                      }}
+                    />
+                    <span className="truncate">
+                      {sa.service_account_name}
+                      <span className="text-content-faint">
+                        {' '}
+                        ({effectiveRole(sa.service_account_roles)})
+                      </span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+
           <DialogFooter>
             <Button
               variant="outline"
@@ -1473,7 +1560,7 @@ export function Users() {
             <Button
               variant="destructive"
               onClick={handleDeleteUserConfirm}
-              disabled={deleteLoading}
+              disabled={deleteLoading || deleteServiceAccounts === null}
             >
               {deleteLoading ? 'Deleting...' : 'Delete'}
             </Button>
@@ -1512,6 +1599,8 @@ function UsersTable({
   });
   const [editingUserId, setEditingUserId] = useState(null);
   const [currentEditingRole, setCurrentEditingRole] = useState('');
+  // A role change waiting for confirmation: { userId, role, accounts }.
+  const [roleCapConfirm, setRoleCapConfirm] = useState(null);
 
   // Multi-select state for batch operations on users.
   // Only enabled when the current user is an admin (the checkbox column is
@@ -2151,11 +2240,26 @@ function UsersTable({
       setCreateError(new Error('User ID or role is missing.'));
       return;
     }
+    // Service accounts above the new role are refused until it changes back.
+    const tokens = await getServiceAccountTokens().catch(() => []);
+    const accounts = serviceAccountsAboveRole(
+      tokens,
+      [userId],
+      currentEditingRole
+    );
+    if (accounts.length > 0) {
+      setRoleCapConfirm({ userId, role: currentEditingRole, accounts });
+      return;
+    }
+    await saveRole(userId, currentEditingRole);
+  };
+
+  const saveRole = async (userId, role) => {
     setIsLoading(true); // Or use parent setLoading
     try {
       const response = await apiClient.post(`/users/update`, {
         user_id: userId,
-        role: currentEditingRole,
+        role,
       });
       if (!response.ok) {
         const errorData = await response.json();
@@ -2792,6 +2896,47 @@ function UsersTable({
           </Table>
         </div>
       </Card>
+      <Dialog
+        open={roleCapConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open) setRoleCapConfirm(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Change role</DialogTitle>
+            <DialogDescription>
+              Change this user&apos;s role to &quot;{roleCapConfirm?.role}
+              &quot;?
+            </DialogDescription>
+          </DialogHeader>
+          <CappedServiceAccountsNotice
+            accounts={roleCapConfirm?.accounts}
+            role={roleCapConfirm?.role || ''}
+          />
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setRoleCapConfirm(null);
+                handleCancelEdit();
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              onClick={() => {
+                const { userId, role } = roleCapConfirm;
+                setRoleCapConfirm(null);
+                saveRole(userId, role);
+              }}
+              className="bg-sky-solid text-white hover:bg-sky-solid-hover"
+            >
+              Change role
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       {bulkDialog === 'role' && (
         <BatchRoleDialog
           open={bulkDialog === 'role'}

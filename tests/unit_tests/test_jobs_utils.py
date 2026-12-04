@@ -1522,11 +1522,13 @@ class TestCleanupExpiredApiAccessTokens:
     """Unit tests for the expired managed-job token sweep."""
 
     @staticmethod
-    def _token(token_id: str, name: str, expires_at):
+    def _token(token_id: str, name: str, expires_at, creator='sa-x'):
         return {
             'token_id': token_id,
             'token_name': name,
             'expires_at': expires_at,
+            'creator_user_hash': creator,
+            'service_account_user_id': 'sa-x',
         }
 
     @mock.patch('sky.global_user_state.delete_service_account_token')
@@ -1545,6 +1547,11 @@ class TestCleanupExpiredApiAccessTokens:
             self._token('tok-c', 'managed-job-user-named-something', now - 60),
             # Suffix is 8 chars but contains non-hex letters: skip.
             self._token('tok-d', 'managed-job-foo-zzzzzzzz', now - 60),
+            # Job-shaped name, but the row defines a service account: skip.
+            self._token('tok-e',
+                        'managed-job-foo-abcdef01',
+                        now - 60,
+                        creator='alice-id'),
         ]
 
         removed = utils.cleanup_expired_api_access_tokens()
