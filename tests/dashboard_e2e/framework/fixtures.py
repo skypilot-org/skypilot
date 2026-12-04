@@ -40,8 +40,9 @@ import requests
 # re-render after a click.
 expect.set_options(timeout=15_000)
 
-# Requests from 127.0.0.1 skip auth (sky/server/auth/loopback.py) unless a
-# proxy header is present. Send one everywhere so RBAC is really enforced.
+# Requests from 127.0.0.1 to a local-only server skip auth
+# (sky/server/auth/loopback.py) unless a proxy header is present. Send one
+# everywhere so RBAC is really enforced.
 PROXY_HEADERS = {'X-Forwarded-For': '203.0.113.7'}
 TWIST_HEADER = 'X-E2E-Twist'
 TWIST_REPORT_ENV = 'E2E_TWIST_REPORT'

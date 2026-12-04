@@ -27,12 +27,14 @@ from sky.provision.kubernetes import utils
 from sky.skylet import constants
 from sky.utils import annotations
 
+pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
+
 
 # Test for exception on permanent errors like 401 (Unauthorized)
 def test_get_kubernetes_nodes():
-    with patch('sky.provision.kubernetes.utils.kubernetes.core_api'
-              ) as mock_core_api:
-        mock_core_api.return_value.list_node.side_effect = kubernetes.client.rest.ApiException(
+    with patch('sky.provision.kubernetes.utils.kubernetes.api_client'
+              ) as mock_api_client:
+        mock_api_client.return_value.call_api.side_effect = kubernetes.client.rest.ApiException(
             status=401)
         with pytest.raises(exceptions.KubeAPIUnreachableError):
             utils.get_kubernetes_nodes(context='test')
@@ -321,10 +323,10 @@ def test_get_kubernetes_node_info():
                    return_value=(collections.defaultdict(int, {mock_gpu_node_1.metadata.name: 2}), {})):
         node_info = utils.get_kubernetes_node_info()
         assert isinstance(node_info, models.KubernetesNodesInfo)
-        # Multi-host TPU node should be excluded
+        # A VM of a multi-host TPU slice is not listed per node.
         assert len(node_info.node_info_dict) == 1
         assert 'node-3' not in node_info.node_info_dict
-        assert '(Note: Multi-host TPUs are detected' in node_info.hint
+        assert 'multi-host TPU slices are not listed' in node_info.hint
 
     # Test case 4: Empty cluster
     with mock.patch('sky.provision.kubernetes.utils.get_kubernetes_nodes',
@@ -1064,6 +1066,114 @@ def test_gke_autoscaler_node_pool_rtx_pro_6000(accelerator):
         assert not fits(f'4CPU--16GB--{accelerator}:2', node_pool)
 
 
+@pytest.mark.parametrize(
+    'accelerator,count,expected',
+    [
+        # GKE label values carry no count in the name: the request's count
+        # is kept.
+        ('tpu-v6e-slice', 1, ('tpu-v6e-slice', 1)),
+        ('tpu-v6e-slice', 4, ('tpu-v6e-slice', 4)),
+        ('tpu-v6e-slice', 8, ('tpu-v6e-slice', 8)),
+        ('tpu-v5-lite-podslice', 4, ('tpu-v5-lite-podslice', 4)),
+        # GCP TPU names carry the chip count in the name, which wins.
+        ('tpu-v6e-4', 1, ('tpu-v6e-slice', 4)),
+        ('tpu-v6e-8', 1, ('tpu-v6e-slice', 8)),
+        ('tpu-v5litepod-8', 1, ('tpu-v5-lite-podslice', 8)),
+        ('tpu-v6e-8', None, ('tpu-v6e-slice', 8)),
+    ])
+def test_normalize_tpu_accelerator(accelerator, count, expected):
+    assert utils.normalize_tpu_accelerator(accelerator, count) == expected
+
+
+def _gke_tpu_node(name, topology, chips):
+    node = mock.MagicMock()
+    node.metadata.name = name
+    node.metadata.labels = {
+        'cloud.google.com/gke-tpu-accelerator': 'tpu-v6e-slice',
+        'cloud.google.com/gke-tpu-topology': topology,
+        'cloud.google.com/gke-accelerator-count': str(chips),
+    }
+    node.status.allocatable = {
+        'cpu': '100',
+        'memory': '400Gi',
+        'google.com/tpu': str(chips),
+    }
+    node.status.capacity = dict(node.status.allocatable)
+    node.is_ready.return_value = True
+    node.is_cordoned.return_value = False
+    node.spec.taints = []
+    return node
+
+
+@pytest.mark.parametrize('instance_type', [
+    '4CPU--16GB--tpu-v6e-slice:4',
+    '4CPU--16GB--tpu-v6e-4:1',
+])
+def test_check_instance_fits_tpu_chip_count(instance_type):
+    """Both spellings of a 4-chip v6e request fit a 4-chip (2x2) node and
+    not a 1-chip (1x1) one."""
+    label = ('cloud.google.com/gke-tpu-accelerator', ['tpu-v6e-slice'], None,
+             None)
+    for nodes, expected in [
+        ([_gke_tpu_node('n-2x2', '2x2', 4)], True),
+        ([_gke_tpu_node('n-1x1', '1x1', 1)], False),
+    ]:
+        with mock.patch('sky.provision.kubernetes.utils.get_kubernetes_nodes',
+                        return_value=nodes), \
+             mock.patch(
+                 'sky.provision.kubernetes.utils.get_accelerator_label_key_values',
+                 return_value=label):
+            fits, reason = utils.check_instance_fits('test-context',
+                                                     instance_type)
+        assert fits is expected, (instance_type, nodes[0].metadata.name, reason)
+
+
+@pytest.mark.parametrize('instance_type', [
+    '4CPU--16GB--tpu-v6e-slice:4',
+    '4CPU--16GB--tpu-v6e-4:1',
+])
+def test_check_instance_fits_tpu_real_label_lookup(instance_type):
+    """Without an autoscaler, the label lookup reads the nodes' GKE label
+    (tpu-v6e-slice), so both spellings must match a 4-chip node. Only the
+    cluster reads are mocked; the label lookup itself runs."""
+    nodes = [_gke_tpu_node('n-2x2', '2x2', 4)]
+    node_labels = {
+        n.metadata.name: list(n.metadata.labels.items()) for n in nodes
+    }
+    with mock.patch('sky.provision.kubernetes.utils.get_kubernetes_nodes',
+                    return_value=nodes), \
+         mock.patch('sky.provision.kubernetes.utils.detect_accelerator_resource',
+                    return_value=(True, {'google.com/tpu'})), \
+         mock.patch('sky.provision.kubernetes.utils.detect_gpu_label_formatter',
+                    return_value=(utils.GKELabelFormatter(), node_labels)), \
+         mock.patch('sky.skypilot_config.get_effective_region_config',
+                    return_value=None):
+        fits, reason = utils.check_instance_fits('test-context', instance_type)
+    assert fits is True, (instance_type, reason)
+
+
+@pytest.mark.parametrize('accelerator', ['tpu-v6e-slice:4', 'tpu-v6e-4:1'])
+def test_gke_autoscaler_node_pool_tpu_chip_count(accelerator):
+    """A single-host 4-chip v6e node pool (ct6e-standard-4t) can create a
+    node for both spellings of a 4-chip request, and not for 8 chips."""
+    node_pool = {
+        'name': 'v6e-2x2',
+        'config': {
+            'machineType': 'ct6e-standard-4t',
+            'resourceLabels': {
+                'goog-gke-tpu-node-pool-type': 'single-host',
+                'goog-gke-accelerator-type': 'tpu-v6e-slice',
+            },
+        }
+    }
+    # pylint: disable=protected-access
+    fits = utils.GKEAutoscaler._check_instance_fits_gke_autoscaler_node_pool
+    with mock.patch('sky.clouds.GCP.get_vcpus_mem_from_instance_type',
+                    return_value=(180, 720.0)):
+        assert fits(f'4CPU--16GB--{accelerator}', node_pool)
+        assert not fits('4CPU--16GB--tpu-v6e-slice:8', node_pool)
+
+
 def test_detect_gpu_label_formatter_suppresses_warning_for_coreweave_format():
     """Tests that warnings are not logged when GKE label keys have
     CoreWeave-formatted values (e.g., cloud.google.com/gke-accelerator=H100_NVLINK_80GB).
@@ -1235,8 +1345,8 @@ def test_heterogenous_gpu_detection():
     with mock.patch('sky.clouds.cloud_in_iterable', return_value=True), \
          mock.patch('sky.provision.kubernetes.utils.get_current_kube_config_context_name', return_value='doesntexist'), \
          mock.patch('sky.clouds.Kubernetes.existing_allowed_contexts', return_value=['doesntexist']), \
-         mock.patch('sky.provision.kubernetes.utils.check_credentials', return_value=[True]), \
-         mock.patch('sky.provision.kubernetes.utils.detect_accelerator_resource', return_value=True), \
+         mock.patch('sky.provision.kubernetes.utils.check_credentials', return_value=(True, None)), \
+         mock.patch('sky.provision.kubernetes.utils.detect_accelerator_resource', return_value=(True, {'nvidia.com/gpu'})), \
          mock.patch('sky.provision.kubernetes.utils.detect_gpu_label_formatter', return_value=[utils.GKELabelFormatter(), None]), \
          mock.patch('sky.provision.kubernetes.utils.get_kubernetes_nodes', return_value=[mock_node1, mock_node2]), \
          mock.patch('sky.provision.kubernetes.utils.get_allocated_resources_by_node', return_value=({mock_node1.metadata.name: 1, mock_node2.metadata.name: 0}, {})), \
@@ -2024,6 +2134,95 @@ def test_combine_pod_config_fields_kubernetes_cloud():
             'node_config']
         assert 'nodeSelector' in node_config['spec']
         assert node_config['spec']['nodeSelector']['gpu'] == 'true'
+
+
+@pytest.fixture
+def pod_config_hooks(monkeypatch):
+    hooks = []
+    monkeypatch.setattr(utils, '_POD_CONFIG_HOOKS', hooks)
+    return hooks
+
+
+def _cluster_yaml_with_pod():
+    return {
+        'available_node_types': {
+            'ray_head_default': {
+                'node_config': {
+                    'spec': {
+                        'containers': [{
+                            'name': 'ray',
+                            'image': 'rayproject/ray:nightly'
+                        }]
+                    }
+                }
+            }
+        }
+    }
+
+
+def _combine_with_user_pod_config(cluster_yaml_obj, cluster_config_overrides,
+                                  context):
+    user_pod_config = {'spec': {'nodeSelector': {'gpu': 'true'}}}
+
+    def _side_effect(cloud, region, keys, default_value):
+        if keys == ('pod_config',):
+            return copy.deepcopy(user_pod_config)
+        return default_value
+
+    with patch('sky.skypilot_config.get_effective_region_config',
+               side_effect=_side_effect):
+        return utils.combine_pod_config_fields(cluster_yaml_obj,
+                                               cluster_config_overrides,
+                                               context=context)
+
+
+def test_pod_config_hook_edits_merged_config(pod_config_hooks):
+    seen = []
+
+    def add_toleration(cluster_yaml_obj, cluster_config_overrides, context):
+        spec = cluster_yaml_obj['available_node_types']['ray_head_default'][
+            'node_config']['spec']
+        # The user's pod_config is merged before hooks run.
+        seen.append(
+            (dict(spec['nodeSelector']), cluster_config_overrides, context))
+        spec.setdefault('tolerations', []).append({
+            'key': 'example.com/taint',
+            'operator': 'Exists'
+        })
+
+    utils.register_pod_config_hook(add_toleration)
+    cluster_yaml_obj = _cluster_yaml_with_pod()
+    overrides = {'kubernetes': {'pod_config': {}}}
+    result = _combine_with_user_pod_config(cluster_yaml_obj, overrides,
+                                           'my-context')
+
+    assert seen == [({'gpu': 'true'}, overrides, 'my-context')]
+    spec = result['available_node_types']['ray_head_default']['node_config'][
+        'spec']
+    assert spec['tolerations'] == [{
+        'key': 'example.com/taint',
+        'operator': 'Exists'
+    }]
+    # The input is left as it was.
+    assert cluster_yaml_obj == _cluster_yaml_with_pod()
+
+
+def test_pod_config_hooks_run_in_registration_order(pod_config_hooks):
+    order = []
+    utils.register_pod_config_hook(lambda *args: order.append('first'))
+    utils.register_pod_config_hook(lambda *args: order.append('second'))
+    _combine_with_user_pod_config(_cluster_yaml_with_pod(), {}, None)
+    assert order == ['first', 'second']
+
+
+def test_register_pod_config_hook_is_idempotent(pod_config_hooks):
+
+    def hook(cluster_yaml_obj, cluster_config_overrides, context):
+        pass
+
+    utils.register_pod_config_hook(hook)
+    utils.register_pod_config_hook(hook)
+    assert pod_config_hooks == [hook]
 
 
 def test_ssh_cloud_uses_ssh_config_for_provision_timeout():

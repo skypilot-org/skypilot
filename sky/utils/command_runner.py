@@ -86,7 +86,24 @@ RSYNC_EXCLUDE_OPTION = '--exclude-from={}'
 RSYNC_NO_OWNER_NO_GROUP_OPTION = '--no-owner --no-group'
 
 _HASH_MAX_LENGTH = 10
+# A login name read from `whoami` in a user-chosen image (docker_user, or the
+# Kubernetes ssh_user) is interpolated into local ssh/rsync command lines and
+# into the ssh-config ProxyCommand, so it must not carry shell syntax.
+_SHELL_SAFE_USER_REGEX = re.compile(r'[A-Za-z0-9_][A-Za-z0-9._-]*')
 _DEFAULT_CONNECT_TIMEOUT = 30
+
+
+def validate_username_is_shell_safe(user: str, kind: str) -> None:
+    """Reject a username that could inject shell syntax at the source.
+
+    The value comes from `whoami` in a user-chosen container image and is
+    interpolated, unquoted at some sinks, into local ssh/rsync command lines
+    and the ssh-config ProxyCommand (on the API server and on the client).
+    Rejecting at the source is more reliable than quoting at every sink.
+    """
+    if not _SHELL_SAFE_USER_REGEX.fullmatch(user):
+        raise ValueError(f'Invalid {kind}: {user!r}')
+
 
 # Returncode reported when a command is killed because it exceeded its
 # `timeout`. 124 is what timeout(1) uses, and -- unlike 255 -- it does not
@@ -678,9 +695,12 @@ class CommandRunner:
             full_source_str = str(resolved_source)
             if resolved_source.is_dir():
                 full_source_str = os.path.join(full_source_str, '')
+            # shlex.quote(), not repr(): for a path with a single quote and no
+            # double quote repr() uses double quotes, inside which the shell
+            # below still expands `$(...)`.
             rsync_command.extend([
-                f'{full_source_str!r}',
-                f'{maybe_dest_prefix}{resolved_target!r}',
+                shlex.quote(full_source_str),
+                f'{maybe_dest_prefix}{shlex.quote(resolved_target)}',
             ])
         else:
             resolved_source = source
@@ -698,8 +718,8 @@ class CommandRunner:
                         deadline=deadline)
                     resolved_source = source.replace('~', remote_home_dir)
             rsync_command.extend([
-                f'{maybe_dest_prefix}{resolved_source!r}',
-                f'{resolved_target!r}',
+                f'{maybe_dest_prefix}{shlex.quote(resolved_source)}',
+                shlex.quote(resolved_target),
             ])
         backoff = common_utils.Backoff(initial_backoff=5, max_backoff_factor=5)
         assert max_retry > 0, f'max_retry {max_retry} must be positive.'
@@ -1187,6 +1207,7 @@ class SSHCommandRunner(CommandRunner):
                 raise FileNotFoundError(
                     f'SSH private key not found: {expanded_key_path}')
         if docker_user is not None:
+            validate_username_is_shell_safe(docker_user, 'docker user')
             assert port is None or port == 22, (
                 f'port must be None or 22 for docker_user, got {port}.')
             # When connecting via docker, the outer SSH hop points to the

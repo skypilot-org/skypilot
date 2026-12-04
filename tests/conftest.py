@@ -32,6 +32,7 @@ logger = sky_logging.init_logger(__name__)
 # tests can access them.
 from common_test_fixtures import aws_config_region
 from common_test_fixtures import enable_all_clouds
+from common_test_fixtures import kube_reads_via_client
 from common_test_fixtures import mock_aws_backend
 from common_test_fixtures import mock_client_requests
 from common_test_fixtures import mock_controller_accessible
@@ -113,6 +114,7 @@ all_clouds_in_smoke_tests = [
     'huggingface',
     'slurm',
     'mithril',
+    'modal',
     'verda',
 ]
 default_clouds_to_run = ['aws', 'azure']
@@ -147,6 +149,7 @@ cloud_to_pytest_keyword = {
     'huggingface': 'huggingface',
     'slurm': 'slurm',
     'mithril': 'mithril',
+    'modal': 'modal',
     'verda': 'verda',
 }
 

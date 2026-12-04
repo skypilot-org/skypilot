@@ -27,6 +27,54 @@ from sky.utils import interactive_utils
 from sky.utils.db import kv_cache
 
 
+@pytest.mark.parametrize('docker_user,valid', [
+    ('ubuntu', True),
+    ('my.user_1-x', True),
+    ('a$(touch${IFS}injected)', False),
+    ('a`id`', False),
+    ('a;id', False),
+    ('-oProxyCommand=id', False),
+])
+def test_docker_user_with_shell_syntax_is_rejected(docker_user, valid) -> None:
+    """The docker user comes from `whoami` in the user's image and is put into
+    local ssh/rsync command lines unquoted."""
+
+    def make_runner():
+        return command_runner.SSHCommandRunner(node=('10.0.0.5', 22),
+                                               ssh_user='ubuntu',
+                                               ssh_private_key=None,
+                                               docker_user=docker_user)
+
+    if valid:
+        assert make_runner().ssh_user == docker_user
+    else:
+        with pytest.raises(ValueError, match='Invalid docker user'):
+            make_runner()
+
+
+@pytest.mark.parametrize('user,valid', [
+    ('sky', True),
+    ('ubuntu', True),
+    ('my.user_1-x', True),
+    ('a$(id>/tmp/p)', False),
+    ('a$(touch${IFS}injected)', False),
+    ('a`id`', False),
+    ('a;id', False),
+    ('user name', False),
+    ('a\nb', False),
+])
+def test_validate_username_is_shell_safe(user, valid) -> None:
+    """The shared guard the Kubernetes ssh_user source and docker_user both
+    route through: a `whoami` value with shell syntax is rejected."""
+    if valid:
+        command_runner.validate_username_is_shell_safe(user, 'Kubernetes SSH '
+                                                       'user')
+    else:
+        with pytest.raises(ValueError, match='Invalid Kubernetes SSH user'):
+            command_runner.validate_username_is_shell_safe(
+                user, 'Kubernetes SSH user')
+
+
 def test_docker_runner_passes_proxy_command_to_inner_hop() -> None:
     """Ensure docker-mode runners reuse user proxy for the host hop."""
     proxy_cmd = 'ssh -W %h:%p jump@host'
@@ -1616,6 +1664,29 @@ def test_rsync_skyignore_with_source_path_characters(tmp_path, source_name,
         assert (target /
                 relative_path).read_bytes() == (source /
                                                 relative_path).read_bytes()
+
+
+@pytest.mark.skipif(shutil.which('rsync') is None, reason='rsync is required')
+@pytest.mark.parametrize('up', [True, False])
+def test_rsync_does_not_expand_shell_syntax_in_paths(tmp_path, monkeypatch,
+                                                     up) -> None:
+    """A file mount path comes from the user's task, so `$(...)` in it must
+    reach rsync as it is and not run in the local shell."""
+    monkeypatch.chdir(tmp_path)
+    name = "x'$(touch injected)'"
+    source = tmp_path / f'source {name}'
+    source.mkdir()
+    (source / 'file.txt').write_text('payload', encoding='utf-8')
+    target = tmp_path / f'target {name}'
+    target.mkdir()
+
+    runner = command_runner.LocalProcessCommandRunner()
+    runner.rsync(str(source), str(target), up=up, stream_logs=False)
+
+    assert not (tmp_path / 'injected').exists()
+    # Upload copies the contents; local download copies the source folder.
+    copied = target if up else target / source.name
+    assert (copied / 'file.txt').read_text(encoding='utf-8') == 'payload'
 
 
 @pytest.mark.skipif(shutil.which('rsync') is None, reason='rsync is required')
