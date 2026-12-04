@@ -140,6 +140,17 @@ spot_table = sqlalchemy.Table(
     # negative observation lands silently in a histogram's lowest bucket, so
     # the metric would look healthy while being wrong.
     sqlalchemy.Column('created_at', sqlalchemy.Float, server_default=None),
+    # Cloud-side cluster name for Grafana var-cluster, per task. Persisted so
+    # finished multi-task jobs keep the correct Telemetry filter after each
+    # task's live handle is torn down (job_info holds a last-wins copy only).
+    sqlalchemy.Column('cluster_name_on_cloud',
+                      sqlalchemy.Text,
+                      server_default=None),
+    # Launched accelerators dict for the task (same shape as
+    # Resources.accelerators). Persisted so finished GPU jobs keep GPU
+    # Telemetry panels after the live handle is gone; NULL means unset /
+    # unknown (pre-038 or never launched), {} means known CPU-only.
+    sqlalchemy.Column('accelerators', sqlalchemy.JSON, server_default=None),
     # When this task could first have started, as epoch seconds. The origin the
     # startup breakdown is measured from.
     #
@@ -317,6 +328,11 @@ job_info_table = sqlalchemy.Table(
     sqlalchemy.Column('cloud', sqlalchemy.Text, server_default=None),
     sqlalchemy.Column('region', sqlalchemy.Text, server_default=None),
     sqlalchemy.Column('zone', sqlalchemy.Text, server_default=None),
+    # Cloud-side cluster name used as Grafana var-cluster. Persisted so the
+    # dashboard Telemetry section still filters after the live handle is gone.
+    sqlalchemy.Column('cluster_name_on_cloud',
+                      sqlalchemy.Text,
+                      server_default=None),
     # Whether this job is a batch coordinator (ds.map()).  Batch jobs are
     # serialized one-at-a-time per pool by the scheduler.
     sqlalchemy.Column('is_batch',
