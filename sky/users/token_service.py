@@ -351,8 +351,8 @@ def load_creator_chain(principal_id: str) -> Optional[List[str]]:
 
     Sync: DB reads. The walk ends at a person, an internal user, or a creator
     that is deleted or inactive. Returns None (refuse) when the chain is deeper
-    than `MAX_CHAIN_DEPTH` or a live service account creator lost its defining
-    token row.
+    than `MAX_CHAIN_DEPTH`, a service account in it has no defining token row,
+    or an inactive predicate raises.
     """
     creators: List[str] = []
     user_id = principal_id
@@ -364,12 +364,10 @@ def load_creator_chain(principal_id: str) -> Optional[List[str]]:
         token_row = global_user_state.get_defining_service_account_token(
             user_id)
         if token_row is None:
-            if creators:
-                # Its own creator is unknown, so it could hide a cap.
-                logger.warning(f'Service account {user_id} above '
-                               f'{principal_id} has no defining token')
-                return None
-            break
+            # Its creator is unknown, so it could hide a cap.
+            logger.warning(f'Service account {user_id} (chain of '
+                           f'{principal_id}) has no defining token')
+            return None
         creator_id = token_row['creator_user_hash']
         # Read here: the server id is set at startup.
         if creator_id in (common.SERVER_ID, constants.SKYPILOT_SYSTEM_USER_ID,
@@ -377,9 +375,15 @@ def load_creator_chain(principal_id: str) -> Optional[List[str]]:
             break
         if global_user_state.get_user(creator_id) is None:
             break
-        if any(
-                inactive(creator_id)
-                for inactive in _creator_inactive_predicates):
+        try:
+            inactive = any(
+                predicate(creator_id)
+                for predicate in _creator_inactive_predicates)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.error(f'Creator inactive predicate failed for '
+                         f'{creator_id}: {e}')
+            return None
+        if inactive:
             break
         creators.append(creator_id)
         user_id = creator_id

@@ -275,8 +275,9 @@ def test_failing_predicate_does_not_let_the_account_through(client):
         raise RuntimeError(f'identity provider down for {user_id}')
 
     token_service.register_creator_inactive_predicate(_broken)
-    assert _admin_call(client, sa['token']) not in (200, 403)
-    assert _user_call(client, sa['token']) != 200
+    r = client.get('/users/role', headers=_bearer(sa['token']))
+    assert r.status_code == 403, r.text
+    assert r.json()['detail'] == token_service.CHAIN_UNVERIFIED_DETAIL
 
 
 def test_predicates_do_not_run_on_a_cache_hit(client):
@@ -551,3 +552,20 @@ def test_live_creator_without_a_defining_row_is_refused(client):
     assert token_service.service_account_refusal(
         sa2['service_account_user_id']) == (
             token_service.CHAIN_UNVERIFIED_DETAIL)
+
+
+def test_principal_without_a_defining_row_is_refused(client):
+    _create_alice(client)
+    sa = _mint(client, _basic(ALICE, ALICE_PW), 'ci')
+    sa_id = sa['service_account_user_id']
+    job_token, _ = jobs_core._create_job_api_token(sa_id, 'train',
+                                                   '89abcdef-dag')
+    assert _user_call(client, job_token) == 200
+    table = global_user_state.service_account_token_table
+    with global_user_state._db_manager.get_engine().begin() as conn:
+        conn.execute(
+            sqlalchemy.delete(table).where(table.c.token_id == sa['token_id']))
+    sa_token_cache.clear()
+    r = client.get('/users/role', headers=_bearer(job_token))
+    assert r.status_code == 403, r.text
+    assert r.json()['detail'] == token_service.CHAIN_UNVERIFIED_DETAIL
