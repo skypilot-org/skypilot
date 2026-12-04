@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shlex
 import tarfile
 import time
@@ -18,6 +19,7 @@ from sky import provision
 from sky import resources as resources_lib
 from sky import sky_logging
 from sky import skypilot_config
+from sky.logs import agent as logs_agent
 from sky.provision import common
 from sky.provision import docker_utils
 from sky.provision import logging as provision_logging
@@ -62,6 +64,9 @@ _MAX_RETRY = 6
 # raise the bound (or set it non-positive) for setups that legitimately take
 # longer.
 _DEFAULT_SETUP_COMMAND_TIMEOUT = 1800
+# Printed by the Kubernetes pod startup (kubernetes-ray.yml.j2) when the image
+# has no sshd and it could not be installed.
+NO_SSHD_MARKER = 'WARNING: sshd is not installed in this image'
 _DEFAULT_FILE_MOUNT_TIMEOUT = 600
 
 
@@ -336,16 +341,53 @@ RAY_STATUS_WITH_SKY_RAY_PORT_COMMAND = (
     f'{_RAY_PORT_COMMAND}; '
     f'RAY_ADDRESS=127.0.0.1:$RAY_PORT {constants.SKY_RAY_CMD} status')
 
+# `ray status` keeps a node under `Active:` after the GCS has marked it dead
+# (on Ray 2.56.1 it never drops off), so counting its node lines over-reports
+# after any node loss -- a resize-down, a preemption, a replaced worker. Ask
+# the GCS node table instead (state 0 is ALIVE). A bare GcsClient rather than
+# ray.init(): that starts a driver and a worker and leaves their logs on the
+# head per check, which a status refresh would pile up. Its per-node value is
+# a dict on Ray 2.9.3 and a GcsNodeInfo message on 2.56.1.
+# Nothing listening on the port prints the "Ray cluster is not found" line
+# that `ray status` printed up to Ray 2.9.3 and the health check keys on.
+_ALIVE_NODES_PY = (
+    'import os, socket, sys; '
+    'a = os.environ["RAY_ADDRESS"]; h, p = a.rsplit(":", 1); '
+    's = socket.socket(); s.settimeout(5); '
+    's.connect_ex((h, int(p))) == 0 or '
+    'sys.exit(print("Ray cluster is not found at", a) or 1); '
+    's.close(); '
+    'from ray._raylet import GcsClient; '
+    'ns = GcsClient(address=a).get_all_node_info(timeout=10).values(); '
+    'st = [n["state"] if isinstance(n, dict) else n.state for n in ns]; '
+    'print("SKY_ALIVE_NODES", st.count(0), len(st))')
+RAY_ALIVE_NODE_COUNT_COMMAND = (
+    f'{_RAY_PORT_COMMAND}; '
+    f'RAY_ADDRESS=127.0.0.1:$RAY_PORT {constants.SKY_PYTHON_CMD} '
+    f'-c {shlex.quote(_ALIVE_NODES_PY)}')
+# Parses RAY_ALIVE_NODE_COUNT_COMMAND's output: alive count, total count.
+RAY_ALIVE_NODES_PATTERN = re.compile(r'^SKY_ALIVE_NODES (\d+) (\d+)$',
+                                     re.MULTILINE)
+
 # Command that waits for the ray status to be initialized. Otherwise, a later
 # `sky status -r` may fail due to the ray cluster not being ready.
 # Reads SKYPILOT_RAY_PORT (exported by the hostNetwork probe) rather than
 # the constants.RAY_STATUS literal — the probe picks a dynamic port.
+_RAY_HEAD_WAIT_TIMEOUT_SECONDS = 120
+# After `ray start --head`, `ray status` exits non-zero until the GCS is up,
+# then exits 0 printing "No cluster status." until the autoscaler first
+# reports (a few seconds, on both Ray 2.9.3 and 2.56.1). Wait past both.
+# Deadline rather than an iteration count, because a failing `ray status`
+# takes ~35s to return on 2.56.1.
 RAY_HEAD_WAIT_INITIALIZED_COMMAND = (
-    'while `RAY_ADDRESS=127.0.0.1:${SKYPILOT_RAY_PORT:-'
+    f'_sky_deadline=$(( $(date +%s) + {_RAY_HEAD_WAIT_TIMEOUT_SECONDS} )); '
+    'while [ $(date +%s) -lt $_sky_deadline ]; do '
+    '_sky_ray_status=$(RAY_ADDRESS=127.0.0.1:${SKYPILOT_RAY_PORT:-'
     f'{constants.SKY_REMOTE_RAY_PORT}}} '
-    f'{constants.SKY_RAY_CMD} status | grep -q "No cluster status."`; do '
-    'sleep 0.5; '
+    f'{constants.SKY_RAY_CMD} status 2>&1) && '
+    'case "$_sky_ray_status" in *"No cluster status."*) ;; *) break ;; esac; '
     'echo "Waiting ray cluster to be initialized"; '
+    'sleep 0.5; '
     'done;')
 
 # Restart skylet when the version does not match to keep the skylet up-to-date.
@@ -509,7 +551,10 @@ def setup_runtime_on_cluster(cluster_name: str, setup_commands: List[str],
     digest = hasher.hexdigest()
 
     @_auto_retry()
-    def _setup_node(runner: command_runner.CommandRunner, log_path: str):
+    def _setup_node(runner: command_runner.CommandRunner,
+                    log_path: str) -> bool:
+        """Returns whether the node reported that it has no sshd."""
+        no_sshd = False
         for cmd in setup_commands:
             returncode, stdout, stderr = runner.run_setup(
                 cmd,
@@ -546,13 +591,23 @@ def setup_runtime_on_cluster(cluster_name: str, setup_commands: List[str],
                     f'(exit code {returncode}). Error: '
                     f'===== stdout ===== \n{stdout}\n'
                     f'===== stderr ====={stderr}')
+            no_sshd = no_sshd or NO_SSHD_MARKER in stdout
+        return no_sshd
 
-    _parallel_ssh_with_cache(_setup_node,
-                             cluster_name,
-                             stage_name='setup_runtime_on_cluster',
-                             digest=digest,
-                             cluster_info=cluster_info,
-                             ssh_credentials=ssh_credentials)
+    # Cached nodes return None and are not counted.
+    results = _parallel_ssh_with_cache(_setup_node,
+                                       cluster_name,
+                                       stage_name='setup_runtime_on_cluster',
+                                       digest=digest,
+                                       cluster_info=cluster_info,
+                                       ssh_credentials=ssh_credentials)
+    ran = [r for r in results if r is not None]
+    num_no_sshd = sum(ran)
+    if num_no_sshd:
+        logger.warning(
+            f'{num_no_sshd} of {len(ran)} nodes have no sshd: ssh to '
+            'the cluster, VS Code and mpirun/pdsh between nodes will not '
+            'work. Install openssh-server in the image.')
 
 
 def _ray_gpu_options(custom_resource: str) -> str:
@@ -963,6 +1018,10 @@ def internal_file_mounts(cluster_name: str, common_file_mounts: Dict[str, str],
             common_file_mounts, cluster_info.provider_name))
 
 
+class LoggingAgentUnsupportedError(RuntimeError):
+    """The logging agent cannot be installed on a node's platform."""
+
+
 @common.log_function_start_end
 @timeline.event
 def setup_logging_on_cluster(logging_agent: logs.LoggingAgent,
@@ -973,7 +1032,8 @@ def setup_logging_on_cluster(logging_agent: logs.LoggingAgent,
     _hint_worker_log_path(cluster_name.name_on_cloud, cluster_info,
                           'logging_setup')
 
-    @_auto_retry()
+    @_auto_retry(
+        should_retry=lambda e: not isinstance(e, LoggingAgentUnsupportedError))
     def _setup_node(runner: command_runner.CommandRunner, log_path: str):
         cmd = logging_agent.get_setup_command(cluster_name)
         logger.info(f'Running command on node: {cmd}')
@@ -984,6 +1044,16 @@ def setup_logging_on_cluster(logging_agent: logs.LoggingAgent,
             log_path=log_path,
             source_bashrc=True,
             timeout=_setup_command_timeout())
+        if returncode == logs_agent.UNSUPPORTED_PLATFORM_EXIT_CODE:
+            # The runner merges stderr into stdout unless asked not to.
+            reason = [
+                line[len('SkyPilot: '):]
+                for line in f'{stdout}\n{stderr}'.splitlines()
+                if line.startswith('SkyPilot: ')
+            ]
+            raise LoggingAgentUnsupportedError(
+                reason[-1]
+                if reason else 'cannot install fluent-bit on this node')
         if returncode:
             raise RuntimeError(f'Failed to setup logging agent\n{cmd}\n'
                                f'(exit code {returncode}). Error: '

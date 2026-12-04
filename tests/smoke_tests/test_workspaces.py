@@ -220,6 +220,7 @@ def test_workspace_private_access_pre_login_user(generic_cloud: str):
             f'export {skypilot_config.ENV_VAR_GLOBAL_CONFIG}='
             f'{server_config_path} && {smoke_tests_utils.SKY_API_RESTART}',
             assert_access_cmd,
+            smoke_tests_utils.assert_header_user_role_cmd(user_name, 'user'),
             # Enable the cloud on the freshly-restarted server. Runs as the
             # test user, whose requests resolve to the private workspace.
             f'{as_user}sky check {generic_cloud}',
@@ -314,11 +315,10 @@ def test_cluster_job_spec_private_workspace(generic_cloud: str):
         [
             f'export {skypilot_config.ENV_VAR_GLOBAL_CONFIG}='
             f'{server_config_path} && {smoke_tests_utils.SKY_API_RESTART}',
-            # First contact creates both users (see the pre-login test).
-            f'curl -sS -H "X-Auth-Request-Email: {owner}" '
-            f'{base_url}/users/me/workspace',
-            f'curl -sS -H "X-Auth-Request-Email: {outsider}" '
-            f'{base_url}/users/me/workspace',
+            # First contact creates both users as non-admins (see the
+            # pre-login test).
+            smoke_tests_utils.assert_header_user_role_cmd(owner, 'user'),
+            smoke_tests_utils.assert_header_user_role_cmd(outsider, 'user'),
             f'{as_owner}sky check {generic_cloud}',
             f'{as_owner}sky launch -y -c {name} --infra {generic_cloud} '
             f'{smoke_tests_utils.LOW_RESOURCE_ARG} echo hi',
@@ -433,6 +433,7 @@ def _verify_cluster_created_by_user(cluster_name: str,
 
 @pytest.mark.no_remote_server
 @pytest.mark.aws
+@pytest.mark.no_dependency  # Restarts the API server, which needs server dependencies.
 def test_workspace_multiple_aws_profiles():
     """Test AWS with multiple workspaces and AWS profiles."""
     # Extract default credentials.
@@ -1132,3 +1133,213 @@ def test_workspace_name_reuse_job_recovery(generic_cloud: str):
             timeout=40 * 60,
         )
         smoke_tests_utils.run_one_test(test)
+
+
+# Kubernetes and Slurm SSH goes through the API server's SSH proxy.
+@pytest.mark.no_aws
+@pytest.mark.no_gcp
+@pytest.mark.no_nebius
+@pytest.mark.no_lambda_cloud
+@pytest.mark.no_runpod
+@pytest.mark.no_azure
+@pytest.mark.no_remote_server
+@pytest.mark.no_dependency
+@pytest.mark.no_postgres  # See test_workspace_rename_with_active_resources.
+def test_ssh_into_cluster_in_new_workspace(generic_cloud: str):
+    """SSH reaches a cluster in a workspace created while the server runs.
+
+    The SSH proxy looks the cluster up in the API server process, which does
+    not reload the workspace config per request.
+    """
+    name = smoke_tests_utils.get_cluster_name()
+    workspace = f'{name}-ws'
+    test = smoke_tests_utils.Test(
+        'ssh_into_cluster_in_new_workspace',
+        [
+            lambda: _workspace_request('create', {
+                'workspace_name': workspace,
+                'config': {}
+            }),
+            f'sky launch -y -c {name} --infra {generic_cloud} '
+            f'{smoke_tests_utils.LOW_RESOURCE_ARG} --workspace {workspace} '
+            'echo hi',
+            f'out=$(ssh {name} echo ssh-ok); echo "$out"; '
+            'echo "$out" | grep -x ssh-ok',
+        ],
+        teardown='; '.join([
+            f'sky down -y {name} --config active_workspace={workspace}',
+            _delete_workspaces_cmd(workspace),
+        ]),
+        timeout=15 * 60,
+    )
+    smoke_tests_utils.run_one_test(test)
+
+
+# ---------- Test allowed_queues ----------
+@pytest.mark.no_remote_server
+# We can't restart the api server in the dependency test.
+@pytest.mark.no_dependency
+def test_workspace_allowed_queues(generic_cloud: str):
+    """A job that names a queue outside its workspace's allowed queues is
+    rejected at submission; an allowed queue, or no queue, is not. On
+    Kubernetes, a queue set on the pod some other way is rejected too, both
+    for a cluster and for a managed job."""
+    # Overlaid onto the existing server config by override_sky_config.
+    config_dict = {
+        'workspaces': {
+            'queues-ws': {
+                'kubernetes': {
+                    'quota': {
+                        'queue': 'normal',
+                        'allowed_queues': ['high', 'normal'],
+                    }
+                }
+            }
+        }
+    }
+    local_dir_obj = tempfile.TemporaryDirectory(prefix='sky_ws_queues_')
+    task_yamls = {}
+    for queue in ('other', 'high'):
+        task_yamls[queue] = os.path.join(local_dir_obj.name, f'{queue}.yaml')
+        with open(task_yamls[queue], 'w', encoding='utf-8') as f:
+            f.write(
+                textwrap.dedent(f"""\
+                run: echo hi
+                config:
+                  kubernetes:
+                    quota:
+                      queue: {queue}
+                """))
+    # A queue set as a pod label is caught when the cluster config is written.
+    task_yamls['label'] = os.path.join(local_dir_obj.name, 'label.yaml')
+    with open(task_yamls['label'], 'w', encoding='utf-8') as f:
+        f.write(
+            textwrap.dedent("""\
+            run: echo hi
+            config:
+              kubernetes:
+                custom_metadata:
+                  labels:
+                    kueue.x-k8s.io/queue-name: other
+            """))
+
+    name = smoke_tests_utils.get_cluster_name()
+    rejected = ('echo "$s" | grep "Queue \'other\' is not allowed in '
+                'workspace \'queues-ws\'"')
+    launch = (f'sky launch -y --dryrun --config active_workspace=queues-ws '
+              f'--infra {generic_cloud} {smoke_tests_utils.LOW_RESOURCE_ARG}')
+    commands = [
+        # Restart so the server picks up the merged config.
+        smoke_tests_utils.SKY_API_RESTART,
+        f's=$({launch} {task_yamls["other"]} 2>&1) && exit 1; echo "$s"; '
+        f'{rejected}',
+        f'{launch} {task_yamls["high"]}',
+        f'{launch} echo hi',
+    ]
+    if generic_cloud == 'kubernetes':
+        # A real launch is refused before any pod is created.
+        commands.append(
+            f's=$(sky launch -y -c {name} --infra kubernetes '
+            f'{smoke_tests_utils.LOW_RESOURCE_ARG} '
+            f'--config active_workspace=queues-ws {task_yamls["label"]} 2>&1) '
+            f'&& exit 1; echo "$s"; {rejected}')
+        # A refused managed job fails instead of retrying.
+        commands += [
+            f'sky jobs launch -y -d -n {name}-job --infra kubernetes '
+            f'{smoke_tests_utils.LOW_RESOURCE_ARG} '
+            f'--config active_workspace=queues-ws {task_yamls["label"]}',
+            smoke_tests_utils.
+            get_cmd_wait_until_managed_job_status_contains_matching_job_name(
+                job_name=f'{name}-job',
+                job_status=[sky.ManagedJobStatus.FAILED_PRECHECKS],
+                timeout=10 * 60),
+            f's=$(sky jobs logs --controller -n {name}-job --no-follow); '
+            f'echo "$s"; {rejected}',
+        ]
+    test = smoke_tests_utils.Test(
+        'test_workspace_allowed_queues',
+        commands,
+        teardown=(f'sky down -y {name} --config active_workspace=queues-ws '
+                  f'|| true; sky jobs cancel -y -n {name}-job || true; '
+                  f'export {skypilot_config.ENV_VAR_GLOBAL_CONFIG}= && '
+                  f'{smoke_tests_utils.SKY_API_RESTART}'),
+        config_dict=config_dict,
+        timeout=20 * 60,
+    )
+    try:
+        smoke_tests_utils.run_one_test(test)
+    finally:
+        local_dir_obj.cleanup()
+
+
+# ---------- Test admin policy workspace routing ----------
+@pytest.mark.managed_jobs
+@pytest.mark.no_remote_server
+# We can't restart the api server in the dependency test.
+@pytest.mark.no_dependency
+def test_workspace_admin_policy_routing(generic_cloud: str):
+    """A server admin policy that sets `active_workspace` routes a new cluster
+    and a managed job there, leaves a request on an existing cluster in the
+    cluster's workspace, and rejects a workspace that does not exist."""
+    name = smoke_tests_utils.get_cluster_name()
+    ws = f'{name}-pws'
+    config_dict = {
+        **smoke_tests_utils.LOW_CONTROLLER_RESOURCE_OVERRIDE_CONFIG,
+        'workspaces': {
+            ws: {}
+        },
+        'admin_policy': 'test_admin_policies.RouteWorkspaceByEnvPolicy',
+    }
+    # Makes the policy module importable by the server and the client.
+    policy_dir = os.path.dirname(os.path.abspath(__file__))
+    env = {
+        'PYTHONPATH': f'{policy_dir}:{os.environ.get("PYTHONPATH", "")}',
+    }
+    route = f'--env SMOKE_POLICY_WORKSPACE={ws}'
+    launch = (f'sky launch -y --infra {generic_cloud} '
+              f'{smoke_tests_utils.LOW_RESOURCE_ARG}')
+    routed = (f'echo "$s" | grep "Using workspace \'{ws}\'" | '
+              'grep "(source: admin policy)"')
+    test = smoke_tests_utils.Test(
+        'test_workspace_admin_policy_routing',
+        [
+            # Restart so the server picks up the merged config.
+            smoke_tests_utils.SKY_API_RESTART,
+            # No env var: the policy leaves the request in 'default'.
+            f'{launch} -c {name}-a echo hi',
+            f's=$({launch} -c {name}-b {route} echo hi 2>&1) || '
+            f'{{ echo "$s"; exit 1; }}; echo "$s"; {routed}',
+            f's=$(sky status); echo "$s"; '
+            f'echo "$s" | grep {name}-a | grep default | grep UP; '
+            f'echo "$s" | grep {name}-b | grep {ws} | grep UP',
+            # A request on an existing cluster stays in its workspace.
+            f's=$(sky exec {name}-a {route} echo hi 2>&1) || '
+            f'{{ echo "$s"; exit 1; }}; echo "$s"; '
+            f'echo "$s" | grep "existing cluster \'{name}-a\' is in '
+            f'workspace \'default\'"',
+            f's=$({launch} --dryrun --env SMOKE_POLICY_WORKSPACE={name}-nope '
+            f'echo hi 2>&1) && exit 1; echo "$s"; '
+            'echo "$s" | grep "set by the admin policy does not exist"',
+            f's=$(sky jobs launch -y -d -n {name}-job --infra {generic_cloud} '
+            f'{smoke_tests_utils.LOW_RESOURCE_ARG} {route} echo hi 2>&1) || '
+            f'{{ echo "$s"; exit 1; }}; echo "$s"; {routed}',
+            smoke_tests_utils.
+            get_cmd_wait_until_managed_job_status_contains_matching_job_name(
+                job_name=f'{name}-job',
+                job_status=[sky.ManagedJobStatus.SUCCEEDED],
+                timeout=10 * 60),
+            # The job record is in the routed workspace, not just the log.
+            f'sky jobs queue -v | grep -E "^[0-9]+ " | grep {name}-job | '
+            f'grep -w {ws}',
+        ],
+        teardown=(f'sky down -y {name}-a || true; '
+                  f'sky down -y {name}-b --config active_workspace={ws} '
+                  f'|| true; sky jobs cancel -y -n {name}-job '
+                  f'--config active_workspace={ws} || true; '
+                  f'export {skypilot_config.ENV_VAR_GLOBAL_CONFIG}= && '
+                  f'{smoke_tests_utils.SKY_API_RESTART}'),
+        env=env,
+        config_dict=config_dict,
+        timeout=smoke_tests_utils.get_timeout(generic_cloud),
+    )
+    smoke_tests_utils.run_one_test(test)

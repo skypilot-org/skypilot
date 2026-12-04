@@ -49,6 +49,10 @@ _INTERACTIVE_AUTH_LOCK = threading.Lock()
 # Pattern to extract home directory from command output
 _HOME_DIR_PATTERN = re.compile(r'SKYPILOT_HOME_DIR: ([^\s\n]+)')
 _SLURM_HOME_DIR_CACHE_TTL_SECONDS = 30
+# Printed ahead of each Slurm login-node command whose output is returned, so
+# that whatever the login shell prints first (profile.d banners, module-system
+# notices) can be dropped.
+_SLURM_OUTPUT_START_MARKER = 'SKYPILOT_SLURM_OUTPUT_START'
 
 # Largest command, in bytes, to inline into what a runner sends rather than
 # writing to a file and rsyncing it. The command runs via /bin/sh on the remote,
@@ -82,7 +86,24 @@ RSYNC_EXCLUDE_OPTION = '--exclude-from={}'
 RSYNC_NO_OWNER_NO_GROUP_OPTION = '--no-owner --no-group'
 
 _HASH_MAX_LENGTH = 10
+# A login name read from `whoami` in a user-chosen image (docker_user, or the
+# Kubernetes ssh_user) is interpolated into local ssh/rsync command lines and
+# into the ssh-config ProxyCommand, so it must not carry shell syntax.
+_SHELL_SAFE_USER_REGEX = re.compile(r'[A-Za-z0-9_][A-Za-z0-9._-]*')
 _DEFAULT_CONNECT_TIMEOUT = 30
+
+
+def validate_username_is_shell_safe(user: str, kind: str) -> None:
+    """Reject a username that could inject shell syntax at the source.
+
+    The value comes from `whoami` in a user-chosen container image and is
+    interpolated, unquoted at some sinks, into local ssh/rsync command lines
+    and the ssh-config ProxyCommand (on the API server and on the client).
+    Rejecting at the source is more reliable than quoting at every sink.
+    """
+    if not _SHELL_SAFE_USER_REGEX.fullmatch(user):
+        raise ValueError(f'Invalid {kind}: {user!r}')
+
 
 # Returncode reported when a command is killed because it exceeded its
 # `timeout`. 124 is what timeout(1) uses, and -- unlike 255 -- it does not
@@ -91,6 +112,33 @@ _DEFAULT_CONNECT_TIMEOUT = 30
 # blip and retry it in an inner loop, which would multiply with the outer
 # `_auto_retry` and turn a wedged command into a much longer stall.
 TIMEOUT_RETURNCODE = 124
+
+
+def _skyignore_rsync_filters(
+        skyignore_path: Optional[pathlib.Path]) -> List[str]:
+    """Translate root skyignore negations while leaving matching to rsync."""
+    if skyignore_path is None or not skyignore_path.is_file():
+        return []
+    # Preserve filename bytes, including spaces and Unicode line separators.
+    # Only LF and CRLF delimit rules; rsync does not require UTF-8 input.
+    lines = skyignore_path.read_bytes().split(b'\n')
+    patterns = [line[:-1] if line.endswith(b'\r') else line for line in lines]
+    patterns = [line for line in patterns if line and not line.startswith(b'#')]
+    if not any(
+            pattern.startswith(b'!') and len(pattern) > 1
+            for pattern in patterns):
+        # Preserve the original dir-merge behavior when no negations are used.
+        return []
+    rules = []
+    # Rsync uses the first matching rule; skyignore negations use the last.
+    for pattern in reversed(patterns):
+        if pattern.startswith(b'!'):
+            pattern = pattern[1:]
+            if pattern:
+                rules.append(b'+ ' + pattern)
+        else:
+            rules.append(b'- ' + pattern)
+    return [f'--filter={shlex.quote(os.fsdecode(rule))}' for rule in rules]
 
 
 def _timed_out_result(
@@ -593,7 +641,9 @@ class CommandRunner:
         # --filter
         # The source is a local path, so we need to resolve it.
         resolved_source = pathlib.Path(source).expanduser().resolve()
-        if (resolved_source / constants.SKY_IGNORE_FILE).exists():
+        skyignore_path = resolved_source / constants.SKY_IGNORE_FILE
+        filter_index = len(rsync_command)
+        if skyignore_path.exists():
             rsync_command.append(RSYNC_FILTER_SKYIGNORE)
         else:
             rsync_command.append(RSYNC_FILTER_GITIGNORE)
@@ -645,9 +695,12 @@ class CommandRunner:
             full_source_str = str(resolved_source)
             if resolved_source.is_dir():
                 full_source_str = os.path.join(full_source_str, '')
+            # shlex.quote(), not repr(): for a path with a single quote and no
+            # double quote repr() uses double quotes, inside which the shell
+            # below still expands `$(...)`.
             rsync_command.extend([
-                f'{full_source_str!r}',
-                f'{maybe_dest_prefix}{resolved_target!r}',
+                shlex.quote(full_source_str),
+                f'{maybe_dest_prefix}{shlex.quote(resolved_target)}',
             ])
         else:
             resolved_source = source
@@ -665,30 +718,32 @@ class CommandRunner:
                         deadline=deadline)
                     resolved_source = source.replace('~', remote_home_dir)
             rsync_command.extend([
-                f'{maybe_dest_prefix}{resolved_source!r}',
-                f'{resolved_target!r}',
+                f'{maybe_dest_prefix}{shlex.quote(resolved_source)}',
+                shlex.quote(resolved_target),
             ])
-        command = ' '.join(rsync_command)
-        logger.debug(f'Running rsync command: {command}')
-
         backoff = common_utils.Backoff(initial_backoff=5, max_backoff_factor=5)
         assert max_retry > 0, f'max_retry {max_retry} must be positive.'
         timed_out = False
+        rsync_command[filter_index:filter_index] = _skyignore_rsync_filters(
+            skyignore_path if up else None)
+        command = ' '.join(rsync_command)
+        logger.debug(f'Running rsync command: {command}')
         while max_retry >= 0:
             attempt_timeout: Optional[int] = None
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    # The deadline is exhausted before this attempt could run.
-                    # Set the outputs to reflect the timeout so the post-loop
-                    # error handling has defined (and accurate) values.
+                    # The deadline is exhausted before this attempt could
+                    # run. Set the outputs to reflect the timeout so the
+                    # post-loop error handling has defined (and accurate)
+                    # values.
                     timed_out = True
                     returncode = 255
                     stdout = ''
                     stderr = f'rsync timed out after {timeout} seconds.'
                     break
-                # run_with_log expects an int; clamp to >=1 so we never pass 0,
-                # which would disable the timeout.
+                # run_with_log expects an int; clamp to >=1 so we never pass
+                # 0, which would disable the timeout.
                 attempt_timeout = max(1, int(remaining))
             try:
                 returncode, stdout, stderr = log_lib.run_with_log(
@@ -699,8 +754,8 @@ class CommandRunner:
                     require_outputs=True,
                     timeout=attempt_timeout)
             except subprocess.TimeoutExpired:
-                # run_with_log already terminated the rsync process tree. The
-                # attempt consumed the remaining budget, so the overall
+                # run_with_log already terminated the rsync process tree.
+                # The attempt consumed the remaining budget, so the overall
                 # deadline is exhausted; stop instead of retrying.
                 timed_out = True
                 returncode = 255
@@ -1152,6 +1207,7 @@ class SSHCommandRunner(CommandRunner):
                 raise FileNotFoundError(
                     f'SSH private key not found: {expanded_key_path}')
         if docker_user is not None:
+            validate_username_is_shell_safe(docker_user, 'docker user')
             assert port is None or port == 22, (
                 f'port must be None or 22 for docker_user, got {port}.')
             # When connecting via docker, the outer SSH hop points to the
@@ -2172,7 +2228,24 @@ class SlurmLoginNodeCommandRunner(SSHCommandRunner):
         """Run argv as the allocation owner, or shell code as the SSH user."""
         if isinstance(cmd, list):
             cmd = self.command_as_user(cmd)
-        return super().run(cmd, **kwargs)
+        # The login shell may print before the command runs (profile.d
+        # banners, module-system notices), which would be parsed as command
+        # output. Print a marker first and drop everything up to it. Only
+        # done when outputs are returned and neither streamed nor logged,
+        # since streaming and logging happen before the marker is dropped.
+        if (not kwargs.get('require_outputs', False) or
+                kwargs.get('run_in_background', False) or
+                kwargs.get('stream_logs', True) or
+                kwargs.get('log_path', os.devnull) != os.devnull):
+            return super().run(cmd, **kwargs)
+        cmd = f'echo {_SLURM_OUTPUT_START_MARKER}\n{cmd}'
+        result = super().run(cmd, **kwargs)
+        assert not isinstance(result, int)
+        rc, stdout, stderr = result
+        _, found, rest = stdout.partition(_SLURM_OUTPUT_START_MARKER + '\n')
+        if found:
+            stdout = rest
+        return rc, stdout, stderr
 
     def get_remote_home_dir(self, timeout: Optional[int] = None) -> str:
         if self.slurm_user is None:

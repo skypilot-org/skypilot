@@ -38,6 +38,16 @@ spec:
   template:
     metadata:
       annotations:
+        {{- if include "skypilot.upstreamAuthEnabled" . | trim | eq "true" }}
+        # Roll the pods when the ingress shared secret changes, so the API
+        # server picks up the value the ingress now sends.
+        checksum/upstream-secret: {{ include "skypilot.ingressUpstreamSecretValue" . | sha256sum }}
+        {{- else if include "skypilot.externalProxyInlineSecret" . | trim }}
+        # Same for a literal auth.externalProxy.upstreamSecret. A Secret you
+        # manage yourself (upstreamSecretName) cannot be tracked here: restart
+        # the API server after rotating it.
+        checksum/upstream-secret: {{ include "skypilot.externalProxyInlineSecret" . | trim | sha256sum }}
+        {{- end }}
         {{- if .Values.apiService.metrics.enabled }}
         {{- if .Values.prometheus.useDedicatedScrapeConfig }}
         skypilot.co/scrape: "true"
@@ -128,6 +138,17 @@ spec:
         {{- if include "skypilot.ingressBasicAuthEnabled" . | trim | eq "true" }}
         - name: SKYPILOT_INGRESS_BASIC_AUTH_ENABLED
           value: "true"
+        {{- end }}
+        {{- if include "skypilot.serverTrustedProxyCheckEnabled" . | trim | eq "true" }}
+        # Shared secret with the ingress or the external proxy. When set, the
+        # API server rejects requests that bypassed it. The reference is not
+        # optional (the Kubernetes default), so a missing Secret or key keeps
+        # the pod from starting instead of silently turning the check off.
+        - name: SKYPILOT_SERVER_TRUSTED_PROXY_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "skypilot.trustedProxySecretRefName" . }}
+              key: secret
         {{- end }}
         {{- if .Values.gcpCredentials.enabled }}
         - name: GOOGLE_APPLICATION_CREDENTIALS
@@ -302,13 +323,44 @@ spec:
           # (RWX) storage. Mirroring is opportunistic — if directory creation
           # fails (RO mount, permissions, NFS blip) we log a warning and
           # carry on rather than crash-loop the API server pod.
+          #
+          # By default tee appends to the mirror file itself, so the server's
+          # output waits whenever the mirror's volume does. With
+          # SKYPILOT_SERVER_LOG_MIRROR_ASYNC=true a separate process writes
+          # the mirror: tee writes the local FIFO /tmp/skylog-mirror, and
+          # server_log_mirror.py drains that FIFO into a bounded buffer
+          # (dropping the oldest output when full) while its own thread
+          # creates the per-pod dir and appends to the mirror file. Neither
+          # this script nor the server's output path then touches the volume.
+          # Output the copier has not appended when the server exits is in the
+          # container's log only: tini exits with the server, and the copier
+          # is killed with the rest of the container.
           # Resolve mirror sink first so both the serveServerLog=true and the
-          # =false branch can use it.
-          SKYPILOT_LOG_MIRROR_FILE=""
+          # =false branch can use it. The sink is what tee writes: the mirror
+          # file, or the FIFO in front of the copier.
+          SKYPILOT_LOG_MIRROR_SINK=""
+          SKYPILOT_LOG_MIRROR_TEE_OPTS=""
           if [ -n "${SKYPILOT_SERVER_LOG_MIRROR_DIR:-}" ]; then
             SKYPILOT_LOG_MIRROR_PER_POD_DIR="${SKYPILOT_SERVER_LOG_MIRROR_DIR}/${HOSTNAME:-unknown}"
-            if mkdir -p "$SKYPILOT_LOG_MIRROR_PER_POD_DIR"; then
-              SKYPILOT_LOG_MIRROR_FILE="${SKYPILOT_LOG_MIRROR_PER_POD_DIR}/server-$(date -u +%Y%m%dT%H%M%SZ).log"
+            SKYPILOT_LOG_MIRROR_FILE="${SKYPILOT_LOG_MIRROR_PER_POD_DIR}/server-$(date -u +%Y%m%dT%H%M%SZ).log"
+            if [ "${SKYPILOT_SERVER_LOG_MIRROR_ASYNC:-}" = "true" ]; then
+              cat > /tmp/server_log_mirror.py <<'SKYPILOT_LOG_MIRROR_PY'
+          {{- .Files.Get "files/server_log_mirror.py" | trimSuffix "\n" | nindent 10 }}
+          SKYPILOT_LOG_MIRROR_PY
+              rm -f /tmp/skylog-mirror && mkfifo /tmp/skylog-mirror
+              # Returns once the copier holds the FIFO's read end, so tee's
+              # open of the FIFO below does not block; the copier runs on in
+              # a forked child.
+              if python3 -I -S /tmp/server_log_mirror.py /tmp/skylog-mirror "$SKYPILOT_LOG_MIRROR_FILE"; then
+                SKYPILOT_LOG_MIRROR_SINK=/tmp/skylog-mirror
+                # If the copier exits, tee reports the broken FIFO once,
+                # drops it and keeps writing its other outputs.
+                SKYPILOT_LOG_MIRROR_TEE_OPTS="--output-error=warn"
+              else
+                echo "warning: failed to start the server log mirror; mirroring disabled" >&2
+              fi
+            elif mkdir -p "$SKYPILOT_LOG_MIRROR_PER_POD_DIR"; then
+              SKYPILOT_LOG_MIRROR_SINK="$SKYPILOT_LOG_MIRROR_FILE"
             else
               echo "warning: failed to create log mirror directory $SKYPILOT_LOG_MIRROR_PER_POD_DIR; mirroring disabled" >&2
             fi
@@ -318,19 +370,21 @@ spec:
           # Use a FIFO instead of a pipe so that exec replaces the shell,
           # allowing tini to send SIGTERM directly to the API server process
           rm -f /tmp/skylog && mkfifo /tmp/skylog
-          if [ -n "$SKYPILOT_LOG_MIRROR_FILE" ]; then
-            tee -a /root/.sky/api_server/server.log "$SKYPILOT_LOG_MIRROR_FILE" < /tmp/skylog &
+          if [ -n "$SKYPILOT_LOG_MIRROR_SINK" ]; then
+            # $SKYPILOT_LOG_MIRROR_TEE_OPTS is unquoted so that an empty
+            # value adds no argument.
+            tee $SKYPILOT_LOG_MIRROR_TEE_OPTS -a /root/.sky/api_server/server.log "$SKYPILOT_LOG_MIRROR_SINK" < /tmp/skylog &
           else
             tee -a /root/.sky/api_server/server.log < /tmp/skylog &
           fi
           exec sky api start {{ include "skypilot.apiArgs" . }} --foreground > /tmp/skylog 2>&1
           {{- else }}
-          if [ -n "$SKYPILOT_LOG_MIRROR_FILE" ]; then
+          if [ -n "$SKYPILOT_LOG_MIRROR_SINK" ]; then
             # Mirror without local server.log. Still route through a FIFO so
             # tee can fan out; tee's stdout inherits the container's stdout,
             # so k8s pod logs continue to work just like the no-mirror case.
             rm -f /tmp/skylog && mkfifo /tmp/skylog
-            tee -a "$SKYPILOT_LOG_MIRROR_FILE" < /tmp/skylog &
+            tee $SKYPILOT_LOG_MIRROR_TEE_OPTS -a "$SKYPILOT_LOG_MIRROR_SINK" < /tmp/skylog &
             exec sky api start {{ include "skypilot.apiArgs" . }} --foreground > /tmp/skylog 2>&1
           else
             exec sky api start {{ include "skypilot.apiArgs" . }} --foreground
@@ -392,7 +446,7 @@ spec:
         {{- end }}
         - name: skypilot-config
           mountPath: /var/skypilot/config
-        {{- if or .Values.auth.externalProxy.enabled (eq (include "skypilot.ingressOAuthEnabled" .) "true") }}
+        {{- if include "skypilot.serverConfigEnabled" . | trim | eq "true" }}
         - name: skypilot-server-config
           mountPath: /root/.sky/.server.yaml
           subPath: server.yaml
@@ -488,10 +542,16 @@ spec:
         # Warn if logrotate is missing in the image and keep the sidecar running
         args:
         - |
+          # The shell is PID 1, which ignores SIGTERM without a handler, so
+          # without this trap every pod shutdown waits out
+          # terminationGracePeriodSeconds. Each command runs in the background
+          # so `wait` returns as soon as the signal arrives. An interrupted
+          # copytruncate leaves server.log intact; only server.log.1 is partial.
+          trap 'exit 0' TERM INT
           if ! command -v logrotate >/dev/null 2>&1; then
             echo "warning: logrotate not found; skipping log retention" >&2
             while true; do
-              sleep 3600
+              sleep 3600 & wait $!
             done
           fi
           set -x
@@ -505,8 +565,8 @@ spec:
           }
           EOF
           while true; do
-            logrotate -s /var/lib/logrotate/status /etc/logrotate.conf
-            sleep 60;
+            logrotate -s /var/lib/logrotate/status /etc/logrotate.conf & wait $!
+            sleep 60 & wait $!
           done
         volumeMounts:
         {{- if and $statePersist (eq .Values.apiService.upgradeStrategy "RollingUpdate") }}
@@ -872,7 +932,7 @@ spec:
       - name: skypilot-config
         configMap:
           name: {{ $fullName }}-config
-      {{- if or .Values.auth.externalProxy.enabled (eq (include "skypilot.ingressOAuthEnabled" .) "true") }}
+      {{- if include "skypilot.serverConfigEnabled" . | trim | eq "true" }}
       - name: skypilot-server-config
         configMap:
           name: {{ $fullName }}-server-config

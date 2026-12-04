@@ -266,6 +266,24 @@ apiService:
 # Refer to https://docs.skypilot.co/en/latest/reference/auth.html for more details.
 # @schema type: [object, null]
 auth:
+  # Allow deploying the API server with no authentication configured.
+  # By default the chart refuses to render unless one of these is set:
+  # ingress.authCredentials / ingress.authSecret (basic auth on the ingress),
+  # ingress.oauth2-proxy.enabled, auth.oauth.enabled,
+  # auth.externalProxy.enabled, or auth.providedExternally. Without authentication, anyone who can reach
+  # the API server (any pod in the cluster, or the internet when the ingress
+  # LoadBalancer is public) has full admin access. Set to true only for
+  # deployments that are unreachable by untrusted parties.
+  # @schema type: [boolean]
+  allowUnauthenticated: false
+
+  # Declare that authentication is enforced by something outside this chart,
+  # e.g. an API server plugin, so the chart's "no authentication configured"
+  # check passes. Setting this does not enable any authentication by itself:
+  # the external mechanism must reject unauthenticated requests.
+  # @schema type: [boolean]
+  providedExternally: false
+
   # OAuth Proxy based authentication for the API server
   # @schema type: [object, null]
   oauth:
@@ -345,6 +363,32 @@ auth:
     # JWT claim to extract identity from (only used when headerFormat is 'jwt').
     # @schema type: [string]
     jwtIdentityClaim: 'sub'
+    # Shared secret that your external proxy sends to the API server in the
+    # X-SkyPilot-Proxy-Auth header on every request. When set, the API server
+    # rejects requests that do not carry it (for example a pod in the cluster
+    # connecting to the API server's ClusterIP Service directly, which could
+    # otherwise send any identity header).
+    # Opt-in: leave both unset to keep the current behavior.
+    # Configure the same value in your proxy. Treat it like an admin password.
+    # Name of a Secret you manage in this namespace; the value is read from
+    # its "secret" key. Prefer this over upstreamSecret so the value stays out
+    # of your values files. Restart the API server after rotating it.
+    # @schema type: [string, null]
+    upstreamSecretName: null
+    # Or the literal value (letters and digits only, at least 32 characters).
+    # @schema type: [string, null]
+    upstreamSecret: null
+    # Without a shared secret (upstreamSecretName / upstreamSecret above) or
+    # networkPolicy.enabled, nothing stops other pods in the cluster from
+    # connecting to the API server directly and bypassing your proxy: they can
+    # send any identity header.
+    # Unset (null): a new install refuses to deploy in that situation, and an
+    # upgrade of an existing release only prints a warning. true: refuse on
+    # upgrades too (recommended once protected). false: only warn, and accept
+    # the risk. Argo CD and `helm template` render every sync as a new install,
+    # so existing deployments managed that way must set this explicitly.
+    # @schema type: [boolean, null]
+    requireDirectAccessProtection: null
 
 storage:
   # Enable/disable persistent storage
@@ -424,6 +468,29 @@ ingress:
   # This will only be honored when ingress-nginx is used.
   # @schema type: [string, null]
   authCredentials: null
+  # Whether the ingress proves itself to the API server with a shared secret
+  # (added as a proxy header by this chart). When auth is enforced at the
+  # ingress (basic auth or oauth2-proxy), this makes the API server reject
+  # requests that bypass the ingress, e.g., a pod in the cluster reaching the
+  # ClusterIP Service directly, which would otherwise be treated as an admin
+  # with basic auth, or could send any identity header with oauth2-proxy.
+  # Requires an ingress controller that allows the configuration-snippet
+  # annotation (the ingress-nginx installed by this chart does).
+  # @schema type: [boolean]
+  upstreamAuthEnabled: true
+  # The shared secret value: at least 32 letters and digits ([A-Za-z0-9]).
+  # When null and the oauth2-proxy client secret is in these values, it is
+  # derived from that secret, which keeps it stable across renders, including
+  # GitOps (ArgoCD/Flux) syncs. Otherwise (basic auth, or oauth2-proxy
+  # client-details-from-secret) a random value is generated on first install
+  # and reused on `helm upgrade`; GitOps deployments in that setup must set
+  # this explicitly, since they render without cluster access. It is never
+  # derived from ingress.authCredentials: the htpasswd hash would then grant
+  # admin access without cracking the password.
+  # Changing it requires `helm upgrade` so the ingress and the API server
+  # update together.
+  # @schema type: [string, null]
+  upstreamSecret: null
   # Host to exclusively accept traffic from (optional) - will respond to all host requests if not set
   # @schema type: [string, null]
   host: null
@@ -487,6 +554,38 @@ ingress:
   tls:
     enabled: false
 
+# Optional NetworkPolicy that restricts which pods can reach the API server.
+# Authentication at the ingress does not stop a pod inside the cluster from
+# connecting to the API server's ClusterIP Service directly. The shared
+# secret (ingress.upstreamAuthEnabled) rejects such requests, but the secret
+# is also stored in the Ingress object, so anyone with read access to
+# Ingresses (the built-in "view" role has it) can read it. With this enabled,
+# only the ingress controller and the sources listed below can open
+# connections to the API server port, so a leaked secret is useless from
+# other pods. Requires a CNI that enforces NetworkPolicy (e.g. Calico,
+# Cilium, Azure NPM); on others the policy is silently not enforced.
+networkPolicy:
+  # @schema type: [boolean]
+  enabled: false
+  # Which pods count as the ingress controller. By default this is the
+  # controller deployed by this chart (ingress-nginx.enabled=true). With
+  # ingress-nginx.enabled=false (an existing controller), set the controller's
+  # namespace and, optionally, pod labels here.
+  ingressController:
+    # Standard Kubernetes label selector, e.g. {matchLabels: {kubernetes.io/metadata.name: ingress-nginx}}
+    # @schema type: [object, null]
+    namespaceSelector: null
+    # @schema type: [object, null]
+    podSelector: null
+  # Extra allowed sources, as standard NetworkPolicy `from` entries. Use it
+  # for anything else that must reach the API server directly (an ipBlock for
+  # an external load balancer, a monitoring namespace, in-cluster clients).
+  # An ipBlock admits pods in that range too: on EKS an AWS ALB (target type
+  # ip) shares the VPC subnets with pods, so use Security Groups for Pods
+  # there instead (see the networkPolicy docs).
+  # @schema type: [array]
+  extraFrom: []
+
 ingress-nginx:
   enabled: true
   controller:
@@ -512,6 +611,10 @@ ingress-nginx:
       use-gzip: "true"
       gzip-level: 5
       gzip-min-length: 1000
+      # CVE-2026-123007 and CVE-2026-123633 (nginx2root) are reachable only over HTTP/2,
+      # and ingress-nginx is retired, so its bundled nginx will not get the fix.
+      # @schema type: [string, boolean, null]
+      use-http2: "false"
       http-snippet: |
         map $http_upgrade $connection_upgrade {
             default upgrade;
