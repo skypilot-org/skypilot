@@ -190,3 +190,19 @@ def test_gcs_directory_copy_keeps_rsync_arguments(monkeypatch):
         'gs://private-bucket/prefix', '/tmp/prefix')
 
     assert 'rsync -e -r gs://private-bucket/prefix /tmp/prefix' in command
+
+
+@pytest.mark.parametrize('name', ['x$(touch injected)', "x'$(touch injected)'"])
+def test_gcs_is_directory_does_not_expand_shell_syntax_in_url(
+        tmp_path, monkeypatch, name):
+    """The URL can be a file mount source from the user's task, and the check
+    runs in a local shell on the API server."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cloud_stores.GcsCloudStorage, '_INSTALL_GSUTIL', 'true')
+    # Prints the URL back as its last line, like `gsutil ls -d` on an object.
+    monkeypatch.setattr(cloud_stores.GcsCloudStorage, '_gsutil_command',
+                        "printf '%s\\n'")
+    url = f'gs://bucket/{name}'
+
+    assert not cloud_stores.GcsCloudStorage().is_directory(url)
+    assert not (tmp_path / 'injected').exists()

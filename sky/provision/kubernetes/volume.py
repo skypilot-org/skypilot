@@ -14,6 +14,7 @@ from sky.provision import constants
 from sky.provision.kubernetes import api_errors
 from sky.provision.kubernetes import config as config_lib
 from sky.provision.kubernetes import constants as k8s_constants
+from sky.provision.kubernetes import reads
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.utils import volume as volume_lib
 
@@ -146,9 +147,16 @@ def _resolve_context_for_new_volume() -> Optional[str]:
     current_context = kubernetes_utils.get_current_kube_config_context_name()
     allowed_contexts = clouds.Kubernetes.existing_allowed_contexts(silent=True)
     if not allowed_contexts:
-        # Nothing to cross-check against: no kubeconfig, or Kubernetes is not
-        # enabled. Fall back to the previous behavior rather than failing
-        # here -- the K8s API call that follows raises a clearer error.
+        if current_context is not None:
+            # The kubeconfig has contexts, but the workspace allows none of
+            # them: no pod in this workspace could ever mount the volume.
+            raise ValueError(
+                'No Kubernetes context is allowed in the active workspace, '
+                'so the volume has nowhere to be created. Use a workspace '
+                'that allows one, or ask an administrator to allow one.')
+        # Nothing to cross-check against: no kubeconfig. Fall back to the
+        # previous behavior rather than failing here -- the K8s API call
+        # that follows raises a clearer error.
         return current_context
     if current_context in allowed_contexts:
         return current_context
@@ -206,8 +214,9 @@ def check_pvc_usage_for_pod(context: Optional[str], namespace: str,
         pvc_name = volume.get('persistentVolumeClaim', {}).get('claimName')
         if not pvc_name:
             continue
-        pvc = kubernetes.core_api(
-            context).read_namespaced_persistent_volume_claim(
+        pvc = reads.core_api(
+            context,
+            consistency=reads.FRESH).read_namespaced_persistent_volume_claim(
                 name=pvc_name,
                 namespace=namespace,
                 _request_timeout=kubernetes.API_TIMEOUT)
@@ -242,8 +251,9 @@ def _check_cluster_has_default_storage_class(context: Optional[str]) -> None:
     default actually exists.
     """
     try:
-        sc_list = kubernetes.storage_api(context).list_storage_class(
-            _request_timeout=kubernetes.API_TIMEOUT)
+        sc_list = reads.storage_api(context,
+                                    consistency=reads.FRESH).list_storage_class(
+                                        _request_timeout=kubernetes.API_TIMEOUT)
     except kubernetes.api_exception() as e:
         if _is_rbac_permission_error(e):
             logger.warning(
@@ -276,7 +286,7 @@ def _validate_explicit_storage_class(context: Optional[str],
     error at PVC-create time if the name is actually wrong.
     """
     try:
-        kubernetes.storage_api(context).read_storage_class(
+        reads.storage_api(context, consistency=reads.FRESH).read_storage_class(
             name=storage_class_name, _request_timeout=kubernetes.API_TIMEOUT)
     except kubernetes.api_exception() as e:
         if _is_rbac_permission_error(e):
@@ -481,10 +491,11 @@ def _wait_for_daemonset_ready(context: Optional[str],
     start = time_module.time()
     while time_module.time() - start < timeout:
         try:
-            ds = kubernetes.apps_api(context).read_namespaced_daemon_set(
-                name=ds_name,
-                namespace=namespace,
-                _request_timeout=kubernetes.API_TIMEOUT)
+            ds = reads.apps_api(
+                context, consistency=reads.FRESH).read_namespaced_daemon_set(
+                    name=ds_name,
+                    namespace=namespace,
+                    _request_timeout=kubernetes.API_TIMEOUT)
             desired = ds.status.desired_number_scheduled or 0
             ready = ds.status.number_ready or 0
             if desired > 0 and ready >= desired:
@@ -525,7 +536,7 @@ def _get_volume_usedby(
     ])
     cloud_to_name_map = _get_cluster_name_on_cloud_to_cluster_name_map()
     # Get all pods in the namespace
-    pods = kubernetes.core_api(context).list_namespaced_pod(
+    pods = reads.core_api(context, consistency=reads.FRESH).list_namespaced_pod(
         namespace=namespace,
         field_selector=field_selector,
         _request_timeout=kubernetes.API_TIMEOUT)
@@ -652,11 +663,12 @@ def get_all_volumes_usedby(
             used_by_pods[context][namespace] = {}
             used_by_clusters[context][namespace] = {}
             try:
-                pods = kubernetes.core_api(context).list_namespaced_pod(
-                    namespace=namespace,
-                    field_selector=field_selector,
-                    label_selector=label_selector,
-                    _request_timeout=kubernetes.API_TIMEOUT)
+                pods = reads.core_api(
+                    context, consistency=reads.CACHED).list_namespaced_pod(
+                        namespace=namespace,
+                        field_selector=field_selector,
+                        label_selector=label_selector,
+                        _request_timeout=kubernetes.API_TIMEOUT)
             except Exception as e:  # pylint: disable=broad-except
                 logger.debug(f'Failed to get pods in namespace {namespace} '
                              f'in context {context}: {e}')
@@ -830,11 +842,11 @@ def get_all_volumes_state(
     for (context, namespace), configs_by_pvc in configs_by_location.items():
         try:
             # List all PVCs in the namespace with the skypilot label
-            pvcs = kubernetes.core_api(
-                context).list_namespaced_persistent_volume_claim(
-                    namespace=namespace,
-                    label_selector='parent=skypilot',
-                    _request_timeout=kubernetes.API_TIMEOUT)
+            pvcs = reads.core_api(context, consistency=reads.CACHED
+                                 ).list_namespaced_persistent_volume_claim(
+                                     namespace=namespace,
+                                     label_selector='parent=skypilot',
+                                     _request_timeout=kubernetes.API_TIMEOUT)
         except Exception as e:  # pylint: disable=broad-except
             logger.debug(f'Failed to get PVCs in namespace {namespace} '
                          f'in context {context}: {e}')
@@ -861,11 +873,11 @@ def get_all_volumes_state(
             if pvc_name in seen_pvc_names:
                 continue
             try:
-                pvc = kubernetes.core_api(
-                    context).read_namespaced_persistent_volume_claim(
-                        name=pvc_name,
-                        namespace=namespace,
-                        _request_timeout=kubernetes.API_TIMEOUT)
+                pvc = reads.core_api(context, consistency=reads.FRESH
+                                    ).read_namespaced_persistent_volume_claim(
+                                        name=pvc_name,
+                                        namespace=namespace,
+                                        _request_timeout=kubernetes.API_TIMEOUT)
             except kubernetes.api_exception() as e:
                 if e.status == 404:
                     volume_errors[vol_config.name] = (
@@ -906,8 +918,10 @@ def _check_storage_class_volume_binding_mode(context: Optional[str],
     if not storage_class_name:
         return None
     try:
-        storage_class = kubernetes.storage_api(context).read_storage_class(
-            name=storage_class_name, _request_timeout=kubernetes.API_TIMEOUT)
+        storage_class = reads.storage_api(
+            context, consistency=reads.CACHED).read_storage_class(
+                name=storage_class_name,
+                _request_timeout=kubernetes.API_TIMEOUT)
         return storage_class.volume_binding_mode
     except Exception as e:  # pylint: disable=broad-except
         logger.debug(f'Failed to read storage class {storage_class_name}: {e}')
@@ -934,8 +948,9 @@ def _check_pvc_access_mode_error(context: Optional[str],
 
     # Try to find available PVs and check their access modes
     try:
-        pvs = kubernetes.core_api(context).list_persistent_volume(
-            _request_timeout=kubernetes.API_TIMEOUT)
+        pvs = reads.core_api(context,
+                             consistency=reads.CACHED).list_persistent_volume(
+                                 _request_timeout=kubernetes.API_TIMEOUT)
     except Exception as e:  # pylint: disable=broad-except
         logger.debug(f'Failed to list PVs: {e}')
         return None
@@ -1173,8 +1188,9 @@ def _find_pvc_by_name_or_label(context: Optional[str], namespace: str,
     """
     # Try by exact PVC name first (backward compatibility for user-created PVCs)
     try:
-        pvc = kubernetes.core_api(
-            context).read_namespaced_persistent_volume_claim(
+        pvc = reads.core_api(
+            context,
+            consistency=reads.FRESH).read_namespaced_persistent_volume_claim(
                 name=volume_name,
                 namespace=namespace,
                 _request_timeout=kubernetes.API_TIMEOUT)
@@ -1185,8 +1201,9 @@ def _find_pvc_by_name_or_label(context: Optional[str], namespace: str,
 
     # Try by skypilot-name label (for PVCs created by SkyPilot with UUID suffix)
     try:
-        pvcs = kubernetes.core_api(
-            context).list_namespaced_persistent_volume_claim(
+        pvcs = reads.core_api(
+            context,
+            consistency=reads.FRESH).list_namespaced_persistent_volume_claim(
                 namespace=namespace,
                 label_selector=f'skypilot-name={volume_name}',
                 _request_timeout=kubernetes.API_TIMEOUT)
@@ -1243,8 +1260,9 @@ def create_persistent_volume_claim(
 
     # Try to read PVC by name_on_cloud (for non-use_existing case)
     try:
-        pvc = kubernetes.core_api(
-            context).read_namespaced_persistent_volume_claim(
+        pvc = reads.core_api(
+            context,
+            consistency=reads.FRESH).read_namespaced_persistent_volume_claim(
                 name=pvc_name,
                 namespace=namespace,
                 _request_timeout=kubernetes.API_TIMEOUT)
