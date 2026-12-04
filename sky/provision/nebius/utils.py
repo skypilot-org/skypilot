@@ -525,6 +525,8 @@ def _raise_if_pricing_policy_rejected(status: Any) -> None:
             for violation in error.bad_request.violations:
                 if violation.field == 'spec.spot_pricing_policy.id':
                     raise exceptions.ProvisionPolicyError(violation.message)
+    # Nebius uses BadResourceState for other failures too. Only the message
+    # tells us the spot price exceeded the cap.
     for message in messages:
         if message.startswith(
                 'The max price in the VM\'s pricing policy is lower than '
