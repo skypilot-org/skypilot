@@ -1406,7 +1406,8 @@ def _wait_for_pods_to_schedule(
                     LAUNCH_PROGRESS,
                     nop_if_duplicate=True,
                 )
-            if scheduling_callback is not None:
+            if scheduling_callback is not None and not any(
+                    _pod_pvc_names(pod) for pod in pods):
                 scheduling_callback(context, namespace, cluster_name_on_cloud,
                                     cluster_name)
             last_gated_pod_names = gated_pod_names
@@ -1549,8 +1550,8 @@ def _wait_for_pods_to_schedule(
                     cluster_name_on_cloud=cluster_name_on_cloud,
                     cluster_name=cluster_name)
 
-        # Last, so parking or failing here cannot hide the volume status.
-        if scheduling_callback is not None:
+        if scheduling_callback is not None and not any(
+                _pod_pvc_names(pod) for pod in unscheduled_pods):
             scheduling_callback(context, namespace, cluster_name_on_cloud,
                                 cluster_name)
 

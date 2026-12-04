@@ -456,6 +456,7 @@ class CheckReturned(Exception):
 def _wait_for_pods_to_schedule(monkeypatch,
                                gated=False,
                                scheduled=False,
+                               pvc=False,
                                events=None):
     """Runs one iteration of the real wait loop with the KAI check."""
     pod = V1Pod(
@@ -468,6 +469,11 @@ def _wait_for_pods_to_schedule(monkeypatch,
                            name='g')] if gated else None),
         status=V1PodStatus(phase='Pending'),
     )
+    if pvc:
+        pod.spec.volumes = [
+            SimpleNamespace(persistent_volume_claim=SimpleNamespace(
+                claim_name='data'))
+        ]
     monkeypatch.setattr(
         reads, 'core_api', lambda context, *, consistency: SimpleNamespace(
             list_namespaced_pod=lambda *a, **k: SimpleNamespace(items=[pod])))
@@ -584,9 +590,13 @@ def test_gang_without_kai_verdict_keeps_waiting(cluster, monkeypatch,
         _wait_for_pods_to_schedule(monkeypatch)
 
 
-def test_transport_error_keeps_waiting(cluster, monkeypatch):
+@pytest.mark.parametrize('error', [
+    urllib3.exceptions.ProtocolError('reset'),
+    exceptions.KubeAPIUnreachableError('unreachable'),
+])
+def test_transport_error_keeps_waiting(cluster, monkeypatch, error):
     cluster.pod_groups[CLUSTER] = _queued(WAIT_FOR_QUOTA)
-    cluster.read_errors = [urllib3.exceptions.ProtocolError('reset')]
+    cluster.read_errors = [error]
 
     with pytest.raises(CheckReturned):
         _wait_for_pods_to_schedule(monkeypatch)
@@ -606,30 +616,36 @@ def test_scheduled_pods_are_not_parked(cluster, monkeypatch):
     _wait_for_pods_to_schedule(monkeypatch, scheduled=True)
 
 
-def test_volume_errors_are_raised_before_parking(cluster, monkeypatch):
+def test_delayed_volume_probe_fails_instead_of_parking(cluster, monkeypatch):
     cluster.pod_groups[CLUSTER] = _queued(WAIT_FOR_NODES)
 
-    def fail(*args, **kwargs):
-        raise config_lib.KubernetesError('volume cannot bind')
-
-    monkeypatch.setattr(instance._PendingVolumeProbe, 'probe', fail)  # pylint: disable=protected-access
-
-    with pytest.raises(config_lib.KubernetesError, match='volume'):
-        _wait_for_pods_to_schedule(monkeypatch)
-
-
-def test_volume_wait_is_reported_before_parking(cluster, monkeypatch):
-    cluster.pod_groups[CLUSTER] = _queued(WAIT_FOR_NODES)
+    clock = [0]
+    monkeypatch.setattr(instance.time, 'time', lambda: clock[0])
     monkeypatch.setattr(
-        instance._PendingVolumeProbe,
-        'probe',  # pylint: disable=protected-access
-        lambda *args, **kwargs: 'waiting for volume data')
-    events = []
+        instance.time, 'sleep',
+        lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(
+        instance, '_get_pending_pvcs', lambda *a, **kw: [
+            instance.PendingPvc('data', 'volume cannot bind', '', True, True,
+                                None)
+        ])
+    with pytest.raises(config_lib.KubernetesError, match='volume cannot bind'):
+        _wait_for_pods_to_schedule(monkeypatch, pvc=True)
+    assert clock[0] >= instance._PVC_PROBE_INITIAL_DELAY_SECONDS
 
-    with pytest.raises(exceptions.ExecutionPausedError):
-        _wait_for_pods_to_schedule(monkeypatch, events=events)
 
-    assert 'Launching (waiting for volume data)' in events
+def test_gated_pvc_launch_stays_in_admission_loop(cluster, monkeypatch):
+    cluster.pod_groups[CLUSTER] = _queued(WAIT_FOR_NODES)
+
+    class WaitingForAdmission(Exception):
+        pass
+
+    def sleep(_seconds):
+        raise WaitingForAdmission
+
+    monkeypatch.setattr(instance.time, 'sleep', sleep)
+    with pytest.raises(WaitingForAdmission):
+        _wait_for_pods_to_schedule(monkeypatch, gated=True, pvc=True)
 
 
 def test_queued_launch_check_rate_limits(monkeypatch):
@@ -653,7 +669,7 @@ def _condition():
                                           cluster_name='c')
 
 
-def _resume(cluster, states, cancel_after=None):
+def _resume(cluster, states, cancel_after=None, on_poll=None):
     """Drives PodGroupScheduledCondition through a sequence of PodGroup states."""
     reported = []
     polls = 0
@@ -668,6 +684,8 @@ def _resume(cluster, states, cancel_after=None):
         del seconds
         nonlocal polls
         polls += 1
+        if on_poll is not None:
+            on_poll()
         state = states[min(polls, len(states) - 1)]
         if state is None:
             cluster.pod_groups.pop(CLUSTER, None)
@@ -706,18 +724,16 @@ def test_condition_resumes_to_fail(cluster, outcome):
     assert _resume(cluster, [_queued(WAIT_FOR_QUOTA), outcome])[0]
 
 
-def test_condition_rechecks_queue_limits_only_when_kai_reason_changes(
-        cluster, monkeypatch):
-    # Each check reads every queue up the chain; a parked launch polls for
-    # as long as KAI keeps it queued.
-    checks = []
-    never_fits = kai._never_fits  # pylint: disable=protected-access
-    monkeypatch.setattr(kai, '_never_fits',
-                        lambda *args: checks.append(1) or never_fits(*args))
+def test_condition_rechecks_parent_quota_with_unchanged_reason(cluster):
 
-    assert _resume(cluster, [_queued(WAIT_FOR_QUOTA)] * 3 +
-                   [_queued(WAIT_FOR_NODES), _bound()])[0]
-    assert len(checks) == 2
+    def lower_quota():
+        cluster.queues['parent'] = _queue(limit=8, quota=2)
+
+    resumed, reported = _resume(cluster, [_queued(WAIT_FOR_QUOTA)],
+                                cancel_after=2,
+                                on_poll=lower_quota)
+    assert resumed
+    assert len(reported) == 1
 
 
 def test_condition_stops_when_cancelled(cluster):

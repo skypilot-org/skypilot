@@ -401,7 +401,7 @@ class PodGroupScheduledCondition:
         # The PodGroup poll below is the resume signal, not a fixed backoff.
         del fallback_wait_seconds
         loop = asyncio.get_running_loop()
-        checked_reason = None
+        reported_reason = None
         while not await is_cancelled():
             pod_group = await loop.run_in_executor(None, _queued_pod_group,
                                                    self.context, self.namespace,
@@ -410,19 +410,14 @@ class PodGroupScheduledCondition:
                 # Resumed, the launch proceeds or fails on KAI's verdict.
                 return True
             reasons = _queued_reasons(pod_group)
+            if await loop.run_in_executor(None, _never_fits, self.context,
+                                          pod_group, reasons):
+                return True
             reason = _format_reasons(reasons)
-            # Checking the queue chain costs a request per queue, and KAI's
-            # reason, which states the allocation, changes whenever the
-            # answer can.
-            if reason != checked_reason:
-                if await loop.run_in_executor(None, _never_fits, self.context,
-                                              pod_group, reasons):
-                    return True
-                if update_status_msg is not None:
-                    # The same message the launch parked with.
-                    await update_status_msg(
-                        _queued_message(self.cluster_name, reasons))
-                checked_reason = reason
+            if update_status_msg is not None and reason != reported_reason:
+                await update_status_msg(
+                    _queued_message(self.cluster_name, reasons))
+                reported_reason = reason
             await asyncio.sleep(_PARKED_POLL_SECONDS)
         return False
 
@@ -463,6 +458,8 @@ def _park_or_fail_if_queued(context: Optional[str], namespace: str,
             return
         reasons = _queued_reasons(pod_group)
         never_fits = _never_fits(context, pod_group, reasons)
+    except exceptions.KubeAPIUnreachableError:
+        return
     except (kubernetes.api_exception(), kubernetes.urllib3_http_error()) as e:
         if not api_errors.is_transport_error(e):
             raise
