@@ -4394,6 +4394,10 @@ class ControllerManager:
                 job_id=job_id,
                 callback_func=managed_job_utils.event_callback_func(
                     job_id=job_id, task_id=task_id, task=dag.tasks[task_id]))
+            # Shutdown checks this file until the database can carry the cancel
+            # across controller recovery.
+            (pathlib.Path(jobs_constants.CONSOLIDATED_SIGNAL_PATH) /
+             str(job_id)).unlink(missing_ok=True)
 
             # Download logs before cleanup so they remain accessible after
             # cancellation. This is best-effort - if the cluster is already
@@ -4541,6 +4545,8 @@ class ControllerManager:
                         logger.info(f'Cancelling job {job_id}')
 
                         task = self.job_tasks[job_id]
+                        if task.done() or job_id in self._cancel_info:
+                            continue
 
                         signal_path = os.path.join(
                             jobs_constants.CONSOLIDATED_SIGNAL_PATH, cancel)
@@ -4554,8 +4560,6 @@ class ControllerManager:
                                     'Problem occurred when reading '
                                     f'{signal_path}: '
                                     f'{common_utils.format_exception(e)}')
-                            finally:
-                                os.remove(signal_path)
 
                         # Parse and store graceful cancel info before
                         # cancelling the task.
@@ -4842,12 +4846,12 @@ class ControllerManager:
                 status = await managed_job_state.get_status_async(job_id)
                 if status == managed_job_state.ManagedJobStatus.PENDING:
                     logger.info(f'Job {job_id} cancelled')
-                    os.remove(f'{jobs_constants.CONSOLIDATED_SIGNAL_PATH}/'
-                              f'{job_id}')
                     await managed_job_state.set_cancelling_async(
                         job_id=job_id,
                         callback_func=managed_job_utils.event_callback_func(
                             job_id=job_id, task_id=None, task=None))
+                    os.remove(f'{jobs_constants.CONSOLIDATED_SIGNAL_PATH}/'
+                              f'{job_id}')
                     await managed_job_state.set_cancelled_async(
                         job_id=job_id,
                         callback_func=managed_job_utils.event_callback_func(

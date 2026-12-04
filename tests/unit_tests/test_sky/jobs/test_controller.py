@@ -4331,6 +4331,43 @@ class TestRunJobLoopTransientDbErrors:
             1, cancelling=False, callback_func=None)
 
     @pytest.mark.asyncio
+    async def test_cancel_signal_survives_until_database_acknowledgement(
+            self, manager, tmp_path, monkeypatch):
+        monkeypatch.setattr(jobs_constants, 'CONSOLIDATED_SIGNAL_PATH',
+                            str(tmp_path))
+        started = asyncio.Event()
+        recording = asyncio.Event()
+        commit_status = asyncio.Event()
+
+        async def running():
+            started.set()
+            await asyncio.Future()
+
+        async def record(**kwargs):
+            del kwargs
+            recording.set()
+            await commit_status.wait()
+
+        controller_module.JobController.return_value.run.side_effect = running
+        managed_job_state.set_cancelling_async.side_effect = record
+        job = asyncio.create_task(manager.run_job_loop(1, 'job.log'))
+        await asyncio.wait_for(started.wait(), 5)
+        signal = tmp_path / '1'
+        signal.touch()
+        listener = asyncio.create_task(manager.cancel_job())
+        try:
+            await asyncio.wait_for(recording.wait(), 5)
+            assert signal.exists()
+            commit_status.set()
+            with pytest.raises(asyncio.CancelledError):
+                await job
+            assert not signal.exists()
+        finally:
+            commit_status.set()
+            listener.cancel()
+            await asyncio.gather(listener, return_exceptions=True)
+
+    @pytest.mark.asyncio
     async def test_cancelled_job_ends_cancelled_after_cleanup_retry(
             self, manager, sleeps):
         controller_module.JobController.return_value.run.side_effect = (
