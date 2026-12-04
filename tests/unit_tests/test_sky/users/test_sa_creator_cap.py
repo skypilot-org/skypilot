@@ -397,3 +397,52 @@ def test_session_check_shares_the_bearer_cache(client, monkeypatch):
     sa_token_cache.clear()
     assert 'exceeds' in asyncio.run(_check())
     assert loads == [sa_id, sa_id]
+
+
+def _delete_token(client, token_id: str, headers: dict):
+    return client.post('/users/service-account-tokens/delete',
+                       json={'token_id': token_id},
+                       headers=headers)
+
+
+def test_service_account_with_children_cannot_be_deleted(client):
+    _create_alice(client)
+    sa1 = _mint(client, _basic(ALICE, ALICE_PW), 'sa1')
+    sa2 = _mint(client, _bearer(sa1['token']), 'sa2')
+    # sa1's own job token is not a child.
+    jobs_core._create_job_api_token(sa1['service_account_user_id'], 'train',
+                                    'dag-uuid-5')
+    _set_alice_role(client, 'user')
+    assert _admin_call(client, sa2['token']) == 403
+
+    for headers in (_basic(ALICE, ALICE_PW), _basic(ROOT, ROOT_PW)):
+        r = _delete_token(client, sa1['token_id'], headers)
+        assert r.status_code == 400, r.text
+        assert 'sa2' in r.json()['detail']
+    r = client.post('/users/delete',
+                    json={'user_id': sa1['service_account_user_id']},
+                    headers=_basic(ROOT, ROOT_PW))
+    assert r.status_code == 400, r.text
+    sa_token_cache.clear()
+    assert _admin_call(client, sa2['token']) == 403
+
+    assert _delete_token(client, sa2['token_id'],
+                         _basic(ROOT, ROOT_PW)).status_code == 200
+    assert _delete_token(client, sa1['token_id'],
+                         _basic(ALICE, ALICE_PW)).status_code == 200
+    assert global_user_state.get_user(sa1['service_account_user_id']) is None
+
+
+@pytest.mark.parametrize('owner', ['person', 'service_account'])
+def test_deleting_a_job_token_keeps_its_owner(client, owner):
+    _create_alice(client)
+    sa = _mint(client, _basic(ALICE, ALICE_PW), 'ci')
+    owner_id = (_alice_id()
+                if owner == 'person' else sa['service_account_user_id'])
+    _, job_token_id = jobs_core._create_job_api_token(owner_id, 'train',
+                                                      'dag-uuid-6')
+    r = _delete_token(client, job_token_id, _basic(ROOT, ROOT_PW))
+    assert r.status_code == 200, r.text
+    assert global_user_state.get_service_account_token(job_token_id) is None
+    assert global_user_state.get_user(owner_id) is not None
+    assert _admin_call(client, sa['token']) == 200

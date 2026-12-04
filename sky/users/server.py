@@ -704,6 +704,22 @@ def _delete_user(user_id: str) -> None:
                                     detail=f'Cannot delete internal '
                                     f'API server user {user_info.name}')
 
+    # Deleting a service account in the middle of a chain would lift the cap
+    # its creators put on the ones below it.
+    if user_info.is_service_account():
+        children = [
+            row['token_name']
+            for row in global_user_state.get_user_service_account_tokens(
+                user_id)
+            if row['service_account_user_id'] != user_id
+        ]
+        if children:
+            raise fastapi.HTTPException(
+                status_code=400,
+                detail=f'Service account {user_info.name} created other '
+                f'service accounts ({", ".join(sorted(children))}). Delete the '
+                'service accounts it created first.')
+
     # Check for active clusters and managed jobs owned by the user
     try:
         resource_checker.check_no_active_resources_for_users([(user_id,
@@ -1136,10 +1152,11 @@ def delete_service_account_token(
             detail='You can only delete your own tokens. Only admins can '
             'delete tokens owned by other users.')
 
-    # Try to delete the service account user first to make sure there is no
-    # active resources owned by the service account.
+    # Delete the service account user first, so one with active resources
+    # stays. A managed job's token acts as its creator: delete only the row.
     service_account_user_id = token_info['service_account_user_id']
-    _delete_user(service_account_user_id)
+    if service_account_user_id != token_info['creator_user_hash']:
+        _delete_user(service_account_user_id)
 
     # `_delete_user` above usually deleted the row already.
     global_user_state.delete_service_account_token(token_body.token_id)
