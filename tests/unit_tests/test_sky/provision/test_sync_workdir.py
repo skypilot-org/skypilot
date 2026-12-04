@@ -4,7 +4,9 @@ from unittest import mock
 
 import pytest
 
+from sky import clouds
 from sky import provision
+from sky.backends import cloud_vm_ray_backend as backend
 
 
 def test_sync_workdir_defaults_to_rsync(monkeypatch):
@@ -36,16 +38,19 @@ def test_sync_workdir_propagates_transport_errors(monkeypatch):
         provision.sync_workdir('test_workdir', [], 'source', 'target', 'log')
 
 
-@pytest.mark.parametrize('handled', [False, True])
-def test_backend_uses_transport_before_rsync(tmp_path, monkeypatch, handled):
-    from sky.backends import cloud_vm_ray_backend as backend
-
+@pytest.mark.parametrize(('cloud', 'handled', 'calls', 'uploads'), [
+    (clouds.IBM(), True, 0, 1),
+    (clouds.Slurm(), False, 1, 1),
+    (clouds.Slurm(), True, 1, 0),
+])
+def test_backend_uses_transport_before_rsync(tmp_path, monkeypatch, cloud,
+                                             handled, calls, uploads):
     runner = mock.Mock()
     handle = mock.Mock()
     handle.get_command_runners.return_value = [runner]
     handle.external_ips.return_value = ['127.0.0.1']
     handle.launched_nodes = 1
-    handle.launched_resources.cloud = 'test_workdir'
+    handle.launched_resources.cloud = cloud
     owner = types.SimpleNamespace(log_dir=str(tmp_path / 'logs'))
     transport = mock.Mock(return_value=handled)
     monkeypatch.setattr(provision, 'sync_workdir', transport)
@@ -55,5 +60,5 @@ def test_backend_uses_transport_before_rsync(tmp_path, monkeypatch, handled):
         backend.subprocess_utils, 'run_in_parallel',
         lambda fn, runners, _: [fn(runner) for runner in runners])
     backend.CloudVmRayBackend._sync_path_workdir(owner, handle, str(tmp_path))
-    transport.assert_called_once()
-    assert runner.rsync.call_count == (0 if handled else 1)
+    assert transport.call_count == calls
+    assert runner.rsync.call_count == uploads
