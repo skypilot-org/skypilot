@@ -63,6 +63,7 @@ _next_refresh: 'cachetools.TTLCache[str, float]' = cachetools.TTLCache(
 # and read by `service_account_refusal`.
 _chains: 'cachetools.TTLCache[str, Optional[List[str]]]' = cachetools.TTLCache(
     maxsize=_MAX_ENTRIES, ttl=TTL_SECONDS)
+_MISSING: Any = object()
 
 
 def fetch_token_and_user(
@@ -128,10 +129,9 @@ async def service_account_refusal(principal_id: str) -> Optional[str]:
 
     Raises what `db_lookup.call_with_deadline` raises.
     """
-    hit = principal_id in _chains
-    if hit:
-        creators = _chains[principal_id]
-    else:
+    creators = _chains.get(principal_id, _MISSING)
+    hit = creators is not _MISSING
+    if not hit:
         creators = await db_lookup.call_with_deadline(
             token_service.load_creator_chain, principal_id)
         if TTL_SECONDS > 0:

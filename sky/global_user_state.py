@@ -4015,6 +4015,22 @@ def get_user_service_account_tokens(user_hash: str) -> List[Dict[str, Any]]:
     } for row in rows]
 
 
+def get_child_service_account_tokens(user_hash: str) -> List[Dict[str, Any]]:
+    """Token rows of the other accounts `user_hash` created that still exist.
+
+    A token whose account was deleted, and the user's own managed job tokens,
+    are not children.
+    """
+    rows = [
+        row for row in get_user_service_account_tokens(user_hash)
+        if row['service_account_user_id'] != user_hash
+    ]
+    if not rows:
+        return []
+    existing = get_users({row['service_account_user_id'] for row in rows})
+    return [row for row in rows if row['service_account_user_id'] in existing]
+
+
 @metrics_lib.time_me
 def update_service_account_token_last_used(token_id: str,
                                            min_interval_seconds: int = 0

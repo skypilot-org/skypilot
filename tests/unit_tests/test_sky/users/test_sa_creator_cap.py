@@ -446,3 +446,39 @@ def test_deleting_a_job_token_keeps_its_owner(client, owner):
     assert global_user_state.get_service_account_token(job_token_id) is None
     assert global_user_state.get_user(owner_id) is not None
     assert _admin_call(client, sa['token']) == 200
+
+
+def test_orphaned_child_row_does_not_block_its_parent(client):
+    _create_alice(client)
+    sa1 = _mint(client, _basic(ALICE, ALICE_PW), 'sa1')
+    sa2 = _mint(client, _bearer(sa1['token']), 'sa2')
+    # Older builds deleted an account's user but left its token row.
+    permission.permission_service.delete_user_and_record(
+        sa2['service_account_user_id'])
+    assert global_user_state.get_child_service_account_tokens(
+        sa1['service_account_user_id']) == []
+
+    assert _delete_token(client, sa1['token_id'],
+                         _basic(ALICE, ALICE_PW)).status_code == 200
+    assert global_user_state.get_user(sa1['service_account_user_id']) is None
+    # The orphan row itself can be deleted too.
+    assert _delete_token(client, sa2['token_id'],
+                         _basic(ROOT, ROOT_PW)).status_code == 200
+    assert global_user_state.get_service_account_token(sa2['token_id']) is None
+
+
+def test_cache_hit_with_known_roles_stays_on_the_loop(client, monkeypatch):
+    _create_alice(client)
+    sa = _mint(client, _basic(ALICE, ALICE_PW), 'ci')
+    calls = []
+    real = token_service.role_refusal
+    monkeypatch.setattr(
+        token_service, 'role_refusal',
+        lambda principal_id, creators: calls.append(principal_id) or real(
+            principal_id, creators))
+    assert _admin_call(client, sa['token']) == 200
+    assert len(calls) == 1
+    assert _admin_call(client, sa['token']) == 200
+    _set_alice_role(client, 'user')
+    assert _admin_call(client, sa['token']) == 403
+    assert len(calls) == 1

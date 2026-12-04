@@ -708,10 +708,8 @@ def _delete_user(user_id: str) -> None:
     # its creators put on the ones below it.
     if user_info.is_service_account():
         children = [
-            row['token_name']
-            for row in global_user_state.get_user_service_account_tokens(
-                user_id)
-            if row['service_account_user_id'] != user_id
+            row['token_name'] for row in
+            global_user_state.get_child_service_account_tokens(user_id)
         ]
         if children:
             raise fastapi.HTTPException(
@@ -1153,9 +1151,11 @@ def delete_service_account_token(
             'delete tokens owned by other users.')
 
     # Delete the service account user first, so one with active resources
-    # stays. A managed job's token acts as its creator: delete only the row.
+    # stays. A managed job's token acts as its creator, and a deleted
+    # account's row is an orphan: delete only the row.
     service_account_user_id = token_info['service_account_user_id']
-    if service_account_user_id != token_info['creator_user_hash']:
+    if (service_account_user_id != token_info['creator_user_hash'] and
+            global_user_state.get_user(service_account_user_id) is not None):
         _delete_user(service_account_user_id)
 
     # `_delete_user` above usually deleted the row already.
