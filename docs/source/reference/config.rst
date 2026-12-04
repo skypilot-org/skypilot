@@ -160,6 +160,8 @@ Below is the configuration syntax and some example values. See detailed explanat
       - mycluster2
     :ref:`submit_as_user <config-yaml-slurm-submit-as-user>`: false
     :ref:`provision_timeout <config-yaml-slurm-provision-timeout>`: 120
+    :ref:`poll_interval <config-yaml-slurm-poll-interval>`: 2
+    :ref:`max_poll_interval <config-yaml-slurm-poll-interval>`: 30
     :ref:`pricing <config-yaml-slurm-pricing>`:
       cpu: 0.04        # $/vCPU/hr
       memory: 0.01     # $/GB/hr
@@ -176,6 +178,7 @@ Below is the configuration syntax and some example values. See detailed explanat
     :ref:`cluster_configs <config-yaml-slurm-cluster-configs>`:
       mycluster1:
         submit_as_user: true
+        max_poll_interval: 300
         workdir: /mnt/lustre/$USER
         tmpdir: /local_scratch/sky
         pricing:
@@ -2764,6 +2767,31 @@ Example:
   slurm:
     provision_timeout: 1200
 
+.. _config-yaml-slurm-poll-interval:
+
+``slurm.poll_interval`` and ``slurm.max_poll_interval``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+How often SkyPilot queries the Slurm scheduler while a launched job waits for
+its allocation, in seconds (optional).
+
+Each query runs several ``squeue`` commands on the login node. The interval
+starts at ``poll_interval``, doubles after each query up to
+``max_poll_interval``, and resets when the job's state changes. Raise them on
+shared clusters where jobs queue for hours, to keep the load on ``slurmctld``
+low; set both to the same value for a fixed interval. Both can be set per
+cluster under :ref:`cluster_configs <config-yaml-slurm-cluster-configs>`.
+
+Default: ``poll_interval: 2``, ``max_poll_interval: 30``.
+
+Example:
+
+.. code-block:: yaml
+
+  slurm:
+    poll_interval: 10
+    max_poll_interval: 300
+
 .. _config-yaml-slurm-pricing:
 
 ``slurm.pricing``
@@ -2980,6 +3008,10 @@ Supported fields:
 
 - ``tmpdir``: Per-node temporary storage for the SkyPilot runtime.
   Defaults to ``/tmp``.
+
+- ``poll_interval`` and ``max_poll_interval``:
+  :ref:`Scheduler polling <config-yaml-slurm-poll-interval>` overrides for the
+  cluster.
 
 - ``pricing``: :ref:`Pricing <config-yaml-slurm-pricing>` overrides at both
   the cluster and partition level. Pricing at each level is deep-merged with the

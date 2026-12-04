@@ -672,6 +672,48 @@ class TestWaitForJobStates:
             client, 'job', instance._EXITING_JOB_STATES, timeout=0)
 
 
+class TestWaitForJobNodesPolling:
+    """Test _wait_for_job_nodes() polling intervals."""
+
+    @staticmethod
+    def _wait(states, timeout=-1):
+        """Runs the wait on a fake clock; returns the sleeps."""
+        client = mock.MagicMock()
+        client.get_job_state.side_effect = states
+        # Nodes appear on the last query.
+        client.check_job_has_nodes.side_effect = ([False] * (len(states) - 1) +
+                                                  [True])
+        now = [0.0]
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        with mock.patch.object(instance.time, 'sleep', side_effect=sleep), \
+             mock.patch.object(instance.time, 'time',
+                               side_effect=lambda: now[0]):
+            instance._wait_for_job_nodes(client,
+                                         '1',
+                                         timeout,
+                                         'gpu',
+                                         mock.MagicMock(),
+                                         poll_interval=2,
+                                         max_poll_interval=10)
+        return sleeps
+
+    def test_backs_off_to_max(self):
+        assert self._wait(['PENDING'] * 6) == [2, 4, 8, 10, 10]
+
+    def test_state_change_resets_interval(self):
+        states = ['PENDING'] * 4 + ['CONFIGURING'] * 2
+        assert self._wait(states) == [2, 4, 8, 10, 2]
+
+    def test_sleep_stops_at_timeout(self):
+        with pytest.raises(TimeoutError):
+            self._wait(['PENDING'] * 10, timeout=10)
+
+
 class TestDrainSlurmWorkloadSteps:
     """Tests the pre-snapshot Slurm step drain."""
 

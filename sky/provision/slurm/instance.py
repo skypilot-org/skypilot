@@ -310,8 +310,14 @@ def _wait_for_job_nodes(
     timeout: int,
     partition: str,
     on_pending: Callable[[str, Optional[str], Optional[int]], None],
+    poll_interval: float = slurm_utils.DEFAULT_POLL_INTERVAL_SECONDS,
+    max_poll_interval: float = slurm_utils.DEFAULT_MAX_POLL_INTERVAL_SECONDS,
 ) -> None:
     """Wait for a Slurm job to have nodes allocated.
+
+    Each round runs several squeue commands, and a job can stay pending for
+    hours, so the wait between rounds starts at poll_interval and doubles up
+    to max_poll_interval, resetting whenever the job's state changes.
 
     Args:
         client: The Slurm client to use for queries.
@@ -322,9 +328,12 @@ def _wait_for_job_nodes(
         on_pending: Optional callback invoked when the job is pending or
             configuring. Called with (state, reason, pending_count) where
             reason and pending_count may be None.
+        poll_interval: Seconds before the first re-query.
+        max_poll_interval: Upper bound for the backed-off interval.
     """
     start_time = time.time()
     last_state = None
+    interval = poll_interval
 
     while timeout < 0 or time.time() - start_time < timeout:
         state = client.get_job_state(job_id)
@@ -332,6 +341,7 @@ def _wait_for_job_nodes(
         if state != last_state:
             logger.debug(f'Job {job_id} state: {state}')
             last_state = state
+            interval = poll_interval
 
         if state is None:
             raise RuntimeError(f'Job {job_id} not found. It may have been '
@@ -366,7 +376,10 @@ def _wait_for_job_nodes(
                 logger.debug(f'Failed to get pending status for job '
                              f'{job_id}: {e}')
 
-        time.sleep(2)
+        if timeout >= 0:
+            interval = min(interval, timeout - (time.time() - start_time))
+        time.sleep(max(0, interval))
+        interval = min(interval * 2, max_poll_interval)
 
     raise TimeoutError(f'Job {job_id} did not get nodes allocated within '
                        f'{timeout} seconds. Last state: {last_state}')
@@ -1015,6 +1028,13 @@ def _create_virtual_instance(
     )
 
     provision_timeout: int = provider_config['provision_timeout']
+    # Clusters provisioned before these keys existed fall back to defaults.
+    poll_interval = provider_config.get(
+        'poll_interval', slurm_utils.DEFAULT_POLL_INTERVAL_SECONDS)
+    max_poll_interval = max(
+        poll_interval,
+        provider_config.get('max_poll_interval',
+                            slurm_utils.DEFAULT_MAX_POLL_INTERVAL_SECONDS))
     wait_str = ('indefinitely'
                 if provision_timeout < 0 else f'for {provision_timeout}s')
     logger.debug(f'Waiting {wait_str} for '
@@ -1035,7 +1055,7 @@ def _create_virtual_instance(
 
         # Wait for nodes to be allocated (job might be in PENDING state)
         _wait_for_job_nodes(client, job_id, provision_timeout, partition,
-                            on_pending)
+                            on_pending, poll_interval, max_poll_interval)
         _record_nodes_allocated(cluster_name, slurm_cluster, job_id)
         nodes, _ = client.get_job_nodes(job_id)
         # Reset spinner since nodes are now allocated
@@ -1500,7 +1520,7 @@ touch {sky_cluster_home_dir}/.hushlogin
     _record_allocation(cluster_name, slurm_cluster, job_id)
 
     _wait_for_job_nodes(client, job_id, provision_timeout, partition,
-                        on_pending)
+                        on_pending, poll_interval, max_poll_interval)
     _record_nodes_allocated(cluster_name, slurm_cluster, job_id)
     nodes, _ = client.get_job_nodes(job_id)
     # Reset spinner since nodes are now allocated
