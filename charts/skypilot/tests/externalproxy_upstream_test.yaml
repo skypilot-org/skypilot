@@ -1,0 +1,317 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/helm-unittest/helm-unittest/main/schema/helm-testsuite.json
+# GHSA-rq7v-xgc4-gcx9 follow-up: an external authenticating proxy can send a
+# shared secret (X-SkyPilot-Proxy-Auth) that the API server verifies, so a pod
+# that bypasses the proxy and connects to the Service directly is rejected.
+# Opt-in: without upstreamSecretName / upstreamSecret nothing changes.
+suite: externalproxy_upstream_test
+release:
+  name: r
+  namespace: ns
+templates:
+  - templates/NOTES.txt
+  - templates/ingress.yaml
+  - templates/api-deployment.yaml
+  - templates/upstream-secret.yaml
+set:
+  apiService.skipResourceCheck: true
+  auth.externalProxy.enabled: true
+  # With requireDirectAccessProtection unset, a new install without a shared
+  # secret or NetworkPolicy is refused and an upgrade only warns. Most cases
+  # below are about an existing deployment, so they render as an upgrade; the
+  # install-vs-upgrade default and the explicit settings are tested at the end.
+tests:
+  # ---- existing deployment (upgrade): no behavior change ----
+  - it: does not set the trusted-proxy env var when no secret is configured
+    template: templates/api-deployment.yaml
+    release:
+      upgrade: true
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SKYPILOT_SERVER_TRUSTED_PROXY_SECRET
+          any: true
+
+  - it: renders no Secret when no secret is configured
+    template: templates/upstream-secret.yaml
+    release:
+      upgrade: true
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: an upgrade warns that direct access bypasses the proxy (default, no refusal)
+    template: templates/NOTES.txt
+    release:
+      upgrade: true
+    asserts:
+      - notFailedTemplate: {}
+      - matchRegexRaw:
+          pattern: "auth.externalProxy is enabled, but nothing stops a pod"
+      - matchRegexRaw:
+          pattern: "(?s)New installs refuse this unless.*requireDirectAccessProtection=false"
+
+  - it: does not warn when a NetworkPolicy is enabled
+    template: templates/NOTES.txt
+    set:
+      networkPolicy.enabled: true
+    asserts:
+      - notMatchRegexRaw:
+          pattern: "auth.externalProxy is enabled, but nothing stops a pod"
+
+  - it: does not warn when a secret is configured, and reminds to configure the proxy
+    template: templates/NOTES.txt
+    set:
+      auth.externalProxy.upstreamSecretName: my-gateway-secret
+    asserts:
+      - notMatchRegexRaw:
+          pattern: "auth.externalProxy is enabled, but nothing stops a pod"
+      - matchRegexRaw:
+          pattern: "X-SkyPilot-Proxy-Auth header"
+
+  # ---- referencing a Secret the user manages ----
+  - it: reads the trusted-proxy secret from the user's Secret
+    template: templates/api-deployment.yaml
+    set:
+      auth.externalProxy.upstreamSecretName: my-gateway-secret
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SKYPILOT_SERVER_TRUSTED_PROXY_SECRET
+            valueFrom:
+              secretKeyRef:
+                name: my-gateway-secret
+                key: secret
+
+  - it: does not create a chart-managed Secret when the user manages it
+    template: templates/upstream-secret.yaml
+    set:
+      auth.externalProxy.upstreamSecretName: my-gateway-secret
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # ---- literal value ----
+  - it: creates a Secret holding the literal value and references it
+    template: templates/upstream-secret.yaml
+    set:
+      auth.externalProxy.upstreamSecret: abcdefghijklmnopqrstuvwxyz012345
+    asserts:
+      - equal:
+          path: stringData.secret
+          value: abcdefghijklmnopqrstuvwxyz012345
+      - equal:
+          path: metadata.name
+          value: r-upstream-secret
+
+  - it: references the chart-managed Secret for a literal value
+    template: templates/api-deployment.yaml
+    set:
+      auth.externalProxy.upstreamSecret: abcdefghijklmnopqrstuvwxyz012345
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SKYPILOT_SERVER_TRUSTED_PROXY_SECRET
+            valueFrom:
+              secretKeyRef:
+                name: r-upstream-secret
+                key: secret
+
+  - it: rolls the pods when the literal value changes
+    template: templates/api-deployment.yaml
+    set:
+      auth.externalProxy.upstreamSecret: abcdefghijklmnopqrstuvwxyz012345
+    asserts:
+      - exists:
+          path: spec.template.metadata.annotations["checksum/upstream-secret"]
+
+  # ---- the chart's Ingress must not inject the secret ----
+  - it: does not inject the secret from the chart's Ingress in external-proxy mode
+    template: templates/ingress.yaml
+    set:
+      auth.externalProxy.upstreamSecretName: my-gateway-secret
+    asserts:
+      - notExists:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+
+  # ---- validation ----
+  - it: rejects a secret given without enabling the external proxy
+    template: templates/NOTES.txt
+    set:
+      auth.externalProxy.enabled: false
+      auth.allowUnauthenticated: true
+      auth.externalProxy.upstreamSecretName: my-gateway-secret
+    asserts:
+      - failedTemplate:
+          errorPattern: "only apply when auth.externalProxy.enabled=true"
+
+  - it: rejects setting both a Secret name and a literal value
+    template: templates/NOTES.txt
+    set:
+      auth.externalProxy.upstreamSecretName: my-gateway-secret
+      auth.externalProxy.upstreamSecret: abcdefghijklmnopqrstuvwxyz012345
+    asserts:
+      - failedTemplate:
+          errorPattern: "Set only one of"
+
+  - it: rejects a short literal value
+    template: templates/NOTES.txt
+    set:
+      auth.externalProxy.upstreamSecret: short
+    asserts:
+      - failedTemplate:
+          errorPattern: "at least 32 characters"
+
+  - it: rejects a literal value with special characters
+    template: templates/NOTES.txt
+    set:
+      auth.externalProxy.upstreamSecret: 'abcdefghijklmnopqrstuvwxyz0123$5'
+    asserts:
+      - failedTemplate:
+          errorPattern: "letters and digits only"
+
+  - it: rejects combining it with authentication enforced at the chart's ingress
+    template: templates/NOTES.txt
+    set:
+      ingress.authCredentials: "u:$apr1$abc$defghijklmnopqrstuvwx"
+      auth.externalProxy.upstreamSecretName: my-gateway-secret
+    asserts:
+      - failedTemplate:
+          errorPattern: "cannot be combined with authentication enforced at this chart's ingress"
+
+  # ---- opt-in refusal: requireDirectAccessProtection=true ----
+  - it: refuses to render when nothing stops direct access to the API server
+    template: templates/NOTES.txt
+    release:
+      upgrade: true
+    set:
+      auth.externalProxy.requireDirectAccessProtection: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "nothing stops other pods in the cluster from connecting to the API server directly"
+
+  - it: the refusal names every way out
+    template: templates/NOTES.txt
+    release:
+      upgrade: true
+    set:
+      auth.externalProxy.requireDirectAccessProtection: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "(?s)upstreamSecretName.*networkPolicy.enabled=true.*set auth.externalProxy.requireDirectAccessProtection=false"
+
+  - it: renders when a shared secret is configured
+    template: templates/NOTES.txt
+    set:
+      auth.externalProxy.requireDirectAccessProtection: true
+      auth.externalProxy.upstreamSecretName: my-gateway-secret
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: renders when a NetworkPolicy is enabled
+    template: templates/NOTES.txt
+    set:
+      auth.externalProxy.requireDirectAccessProtection: true
+      networkPolicy.enabled: true
+      networkPolicy.extraFrom:
+        - podSelector:
+            matchLabels:
+              app: gateway
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: renders when authentication at the chart's ingress already enforces a secret
+    template: templates/NOTES.txt
+    set:
+      auth.externalProxy.requireDirectAccessProtection: true
+      ingress.authCredentials: "u:$apr1$abc$defghijklmnopqrstuvwx"
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: does not ask anything when the external proxy is not used
+    template: templates/NOTES.txt
+    set:
+      auth.externalProxy.enabled: false
+      auth.externalProxy.requireDirectAccessProtection: true
+      auth.allowUnauthenticated: true
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: still asks to choose when the networkPolicy key is missing (reuse-values from an older chart)
+    template: templates/NOTES.txt
+    set:
+      networkPolicy: null
+      auth.externalProxy.requireDirectAccessProtection: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "nothing stops other pods in the cluster from connecting to the API server directly"
+
+  - it: an upgrade renders when the networkPolicy key is missing (reuse-values from an older chart)
+    template: templates/NOTES.txt
+    release:
+      upgrade: true
+    set:
+      networkPolicy: null
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: an upgrade renders when the requireDirectAccessProtection key is missing (reuse-values from an older chart)
+    template: templates/NOTES.txt
+    release:
+      upgrade: true
+    set:
+      auth.externalProxy.requireDirectAccessProtection: null
+    asserts:
+      - notFailedTemplate: {}
+      - matchRegexRaw:
+          pattern: "auth.externalProxy is enabled, but nothing stops a pod"
+
+  # ---- default (unset): refuse on install, warn on upgrade ----
+  - it: a new install without protection is refused by default
+    template: templates/NOTES.txt
+    asserts:
+      - failedTemplate:
+          errorPattern: "(?s)nothing stops other pods in the cluster from connecting to the API server directly.*refused on new installs when auth.externalProxy.requireDirectAccessProtection is unset"
+
+  - it: a new install without protection is refused when the key is null
+    template: templates/NOTES.txt
+    set:
+      auth.externalProxy.requireDirectAccessProtection: null
+    asserts:
+      - failedTemplate:
+          errorPattern: "nothing stops other pods in the cluster from connecting to the API server directly"
+
+  - it: a new install with a shared secret renders by default
+    template: templates/NOTES.txt
+    set:
+      auth.externalProxy.upstreamSecretName: my-gateway-secret
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: a new install with a NetworkPolicy renders by default
+    template: templates/NOTES.txt
+    set:
+      networkPolicy.enabled: true
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: a new install renders with an explicit false, and warns
+    template: templates/NOTES.txt
+    set:
+      auth.externalProxy.requireDirectAccessProtection: false
+    asserts:
+      - notFailedTemplate: {}
+      - matchRegexRaw:
+          pattern: "auth.externalProxy is enabled, but nothing stops a pod"
+
+  - it: an upgrade with an explicit true is refused
+    template: templates/NOTES.txt
+    release:
+      upgrade: true
+    set:
+      auth.externalProxy.requireDirectAccessProtection: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "nothing stops other pods in the cluster from connecting to the API server directly"

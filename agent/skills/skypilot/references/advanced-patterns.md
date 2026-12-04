@@ -1260,7 +1260,7 @@ Connect to a remote API server:
 sky api login -e https://skypilot.example.com
 
 # Service account token login
-sky api login -e https://skypilot.example.com --token sky_abc123...
+sky api login -e https://skypilot.example.com --token "${TOKEN:?set TOKEN first}"
 ```
 
 Check the current connection:

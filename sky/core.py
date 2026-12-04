@@ -1,5 +1,4 @@
 """SDK functions for cluster/job management."""
-import concurrent.futures
 import itertools
 import json
 import shlex
@@ -38,6 +37,7 @@ from sky.usage import usage_lib
 from sky.utils import admin_policy_utils
 from sky.utils import common
 from sky.utils import common_utils
+from sky.utils import context_utils
 from sky.utils import controller_utils
 from sky.utils import debug_utils
 from sky.utils import log_links
@@ -49,6 +49,7 @@ from sky.utils import ux_utils
 from sky.utils.kubernetes import kubernetes_deploy_utils
 from sky.workspaces import constants as workspace_constants
 from sky.workspaces import core as workspaces_core
+from sky.workspaces import visibility
 
 if typing.TYPE_CHECKING:
     from sky import resources as resources_lib
@@ -123,6 +124,9 @@ def status(
     include_credentials: bool = False,
     summary_response: bool = False,
     include_handle: bool = True,
+    limit: Optional[int] = None,
+    after_launched_at: Optional[int] = None,
+    after_name: Optional[str] = None,
 ) -> List[responses.StatusResponse]:
     # NOTE(dev): Keep the docstring consistent between the Python API and CLI.
     """Gets cluster statuses.
@@ -192,19 +196,28 @@ def status(
             provider(s).
         include_credentials: whether to fetch ssh credentials for cluster
             (credentials field in responses.StatusResponse)
+        limit: return at most this many clusters, newest launch first.
+        after_launched_at, after_name: the ``launched_at`` and ``name`` of the
+            last cluster of the previous page; return the clusters after it.
 
     Returns:
         A list of dicts, with each dict containing the information of a
         cluster. If a cluster is found to be terminated or not found, it will
         be omitted from the returned list.
     """
+    if (after_launched_at is None) != (after_name is None):
+        raise ValueError('after_launched_at and after_name go together.')
+    common_utils.check_page(limit, after_name is not None)
     clusters = backend_utils.get_clusters(
         refresh=refresh,
         cluster_names=cluster_names,
         all_users=all_users,
         include_credentials=include_credentials,
         summary_response=summary_response,
-        include_handle=include_handle)
+        include_handle=include_handle,
+        limit=limit,
+        after=(None if after_name is None else
+               (typing.cast(int, after_launched_at), after_name)))
 
     status_responses = []
     workspaces = skypilot_config.get_nested(('workspaces',), {})
@@ -1729,21 +1742,30 @@ def job_status(cluster_name: str,
 # = Storage Management =
 # ======================
 @usage_lib.entrypoint
-def storage_ls() -> List[responses.StorageRecord]:
+def storage_ls(
+        limit: Optional[int] = None,
+        after_name: Optional[str] = None) -> List[responses.StorageRecord]:
     # NOTE(dev): Keep the docstring consistent between the Python API and CLI.
     """Gets the storages.
 
     Only storage in workspaces the calling user can read is returned, the
     same as for clusters, managed jobs and volumes.
 
+    Args:
+        limit: Return at most this many storages, by name.
+        after_name: Return only storages named after this.
+
     Returns:
         List[responses.StorageRecord]: A list of storage records.
     """
+    common_utils.check_page(limit, after_name is not None)
     # Visibility, not usability: a read-only workspace's storage is listed.
     # None (an admin) lists everything, storage in a workspace since removed
     # from the config included.
     storages = global_user_state.get_storage(
-        workspaces_filter=workspaces_core.get_readable_workspace_names())
+        workspaces_filter=workspaces_core.get_readable_workspace_names(),
+        limit=limit,
+        after_name=after_name)
     users = global_user_state.get_users({
         storage['user_hash']
         for storage in storages
@@ -1806,9 +1828,7 @@ def enabled_clouds(workspace: Optional[str] = None,
         # A read: this only reports which clouds/contexts the workspace has
         # enabled, so read access is the right level. Requiring write would
         # deny a workspace the caller can legitimately see (read-only
-        # visibility for non-members), which in turn fails the whole
-        # `enabled_clouds_batch` fan-out below and empties the dashboard's
-        # "Enabled infra" column and Infra page.
+        # visibility for non-members).
         workspaces_core.check_workspace_permission(
             common_utils.get_current_user(),
             workspace,
@@ -1816,9 +1836,18 @@ def enabled_clouds(workspace: Optional[str] = None,
             workspace_ref=workspace_ref)
     cached_clouds = global_user_state.get_cached_enabled_clouds(
         sky_cloud.CloudCapability.COMPUTE, workspace=workspace)
+    return _enabled_infras(workspace, cached_clouds, expand)
+
+
+def _enabled_infras(workspace: str, cached_clouds: List['clouds.Cloud'],
+                    expand: bool) -> List[str]:
+    """Names `workspace`'s enabled clouds; no permission check.
+
+    The caller must have checked that the user can read `workspace`.
+    """
+    if not expand:
+        return [cloud.canonical_name() for cloud in cached_clouds]
     with skypilot_config.local_active_workspace_ctx(workspace):
-        if not expand:
-            return [cloud.canonical_name() for cloud in cached_clouds]
         enabled_ssh_infras = []
         enabled_k8s_infras = []
         enabled_slurm_infras = []
@@ -1854,12 +1883,14 @@ def enabled_clouds_for_request(workspace: Optional[str] = None,
         workspace_ref=workspace)
 
 
-def enabled_clouds_batch(workspaces: List[str],
+@usage_lib.entrypoint
+def enabled_clouds_batch(workspaces: Optional[List[str]] = None,
                          expand: bool = False) -> Dict[str, List[str]]:
     """Returns enabled clouds for multiple workspaces in a single call.
 
     Args:
-        workspaces: List of workspace names to query.
+        workspaces: List of workspace names to query. None queries every
+            workspace visible to the caller.
         expand: Whether to expand Kubernetes and SSH to list of resource pools.
 
     Returns:
@@ -1869,11 +1900,21 @@ def enabled_clouds_batch(workspaces: List[str],
     accessible = set(
         workspaces_core.workspaces_for_user(
             common_utils.get_current_user().id).keys())
-    allowed = [ws for ws in workspaces if ws in accessible]
-
-    with concurrent.futures.ThreadPoolExecutor() as executor:
+    if workspaces is None:
+        allowed = list(accessible)
+    else:
+        allowed = [ws for ws in workspaces if ws in accessible]
+    # `accessible` covers the READ check `enabled_clouds` runs per workspace
+    # (it may be narrower: it does not follow casbin role links). Repeating
+    # that check, and its per-call config copies, made the batch O(N^2).
+    cached = global_user_state.get_cached_enabled_clouds_batch(
+        sky_cloud.CloudCapability.COMPUTE, allowed)
+    if not expand:
+        return {ws: _enabled_infras(ws, cached[ws], False) for ws in allowed}
+    # Pool threads must see the request's config, not the server's.
+    with context_utils.ContextPropagatingThreadPool() as executor:
         futures = {
-            ws: executor.submit(enabled_clouds, workspace=ws, expand=expand)
+            ws: executor.submit(_enabled_infras, ws, cached[ws], True)
             for ws in allowed
         }
         return {ws: future.result() for ws, future in futures.items()}
@@ -2119,6 +2160,34 @@ def get_all_contexts() -> List[str]:
     # For now, assuming get_ssh_node_pool_contexts already returns them
     # in the desired format (e.g., 'ssh-my-cluster')
     return sorted(list(set(kube_contexts + ssh_contexts)))
+
+
+def get_every_workspace_contexts() -> List[str]:
+    """``get_all_contexts`` plus contexts that only other workspaces allow.
+
+    For server-side readers that run without a request workspace, such as the
+    metrics federation. It names contexts the caller's workspaces may not
+    allow: do not return it to a user as is.
+    """
+    workspaces = set(
+        skypilot_config.get_nested(('workspaces',), default_value={}) or {})
+    workspaces.add(constants.SKYPILOT_DEFAULT_WORKSPACE)
+    return sorted(
+        set(get_all_contexts()) |
+        visibility.visible_for_workspaces(workspaces, 'kubernetes'))
+
+
+def get_workspace_contexts() -> List[str]:
+    """Kubernetes and SSH node pool contexts of the workspaces the user reads.
+
+    Unlike ``get_all_contexts``, contexts that only other workspaces allow are
+    left out, so this is safe to return to any user.
+    """
+    workspaces = list(
+        workspaces_core.workspaces_for_user(common_utils.get_current_user().id))
+    return sorted(
+        visibility.visible_for_workspaces(workspaces, 'kubernetes') |
+        visibility.visible_for_workspaces(workspaces, 'ssh'))
 
 
 def create_debug_dump(request_ids: Optional[List[str]] = None,

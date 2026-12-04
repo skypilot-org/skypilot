@@ -7,6 +7,7 @@ import contextlib
 import copy
 import os
 import sqlite3
+import threading
 import time
 from unittest import mock
 
@@ -15,15 +16,20 @@ import pytest
 import sqlalchemy
 import sqlalchemy_adapter
 
+from sky import exceptions
 from sky import global_user_state
 from sky import models
 from sky import skypilot_config
 from sky.users import permission
+from sky.users import resolver as resolver_lib
+from sky.utils import common
+from sky.utils import locks
 from sky.utils.db import migration_utils
 from sky.workspaces import core
 
 _PG_URL = os.environ.get('SKYPILOT_TEST_PG_URL')
 _PG_SCHEMA = 'rbac_policy_writes_test'
+_REAL_POLICY_LOCK = permission._policy_lock
 
 
 @pytest.fixture(params=[
@@ -67,7 +73,9 @@ def service(engine, monkeypatch):
                         lambda: engine)
     monkeypatch.setattr(permission, '_policy_lock', contextlib.nullcontext)
     monkeypatch.setattr(permission, '_enforcer_instance', None)
-    monkeypatch.setattr(permission.rbac, 'get_default_role', lambda: 'user')
+    monkeypatch.setattr(permission.rbac,
+                        'get_default_role',
+                        lambda authenticated=True: 'user')
     service = permission.PermissionService()
     service._lazy_initialize()
     return service
@@ -308,6 +316,81 @@ def test_new_user_resync_adds_the_missing_grant(service, engine, monkeypatch):
                                   ('alice', 'ws-b', '*')}
 
 
+def test_new_users_resync_grants_a_batch_under_one_lock(service, engine,
+                                                        monkeypatch):
+    # Each user already holds one grant, so a lookup keyed on one user misses;
+    # ws-a is partly granted, so skipping a workspace with any grant misses.
+    service.add_workspace_policy('ws-a', ['alice'])
+    service.add_workspace_policy('ws-c', ['bob'])
+    workspaces = {
+        'ws-a': {
+            'private': True,
+            'allowed_users': ['alice', 'bob-name']
+        },
+        'ws-b': {
+            'private': True,
+            'allowed_users': ['alice']
+        },
+        'ws-c': {
+            'private': True,
+            'allowed_users': ['bob-name']
+        },
+        'ws-open': {
+            'allowed_users': ['carol']
+        },
+    }
+    config_locks = []
+    monkeypatch.setenv('IS_SKYPILOT_SERVER', '1')
+    monkeypatch.setattr(skypilot_config, 'get_nested',
+                        lambda *a, **k: copy.deepcopy(workspaces))
+    monkeypatch.setattr(skypilot_config, 'reload_config', lambda: None)
+    monkeypatch.setattr(
+        skypilot_config, 'get_skypilot_config_lock',
+        lambda *a, **k: config_locks.append(1) or contextlib.nullcontext())
+    resolver = mock.Mock()
+    resolver.entries_for.side_effect = {
+        'alice': ['alice'],
+        'bob': ['bob', 'bob-name'],
+        'carol': ['carol'],
+    }.get
+    with mock.patch('sky.users.resolver.UserResolver',
+                    return_value=resolver), _policy_commits(engine) as counts:
+        service.resync_workspace_policies_for_new_users(
+            ['alice', 'bob', 'carol', 'alice'])
+    assert config_locks == [1]
+    assert counts['commits'] == 1
+    with engine.connect() as conn:
+        rows = conn.execute(
+            sqlalchemy.text('SELECT v0, v1, v2 FROM casbin_rule '
+                            'WHERE ptype = \'p\'')).fetchall()
+    # A list, not a set: an existing or repeated grant must not be re-inserted.
+    assert sorted(tuple(r) for r in rows) == [('alice', 'ws-a', '*'),
+                                              ('alice', 'ws-b', '*'),
+                                              ('bob', 'ws-a', '*'),
+                                              ('bob', 'ws-c', '*')]
+
+
+def test_new_user_resync_ignores_a_username_that_is_another_users_id(
+        service, engine, monkeypatch):
+    # 'c0ffee00' is alice's id; bob's username happens to equal it.
+    workspaces = {'ws-a': {'private': True, 'allowed_users': ['c0ffee00']}}
+    monkeypatch.setenv('IS_SKYPILOT_SERVER', '1')
+    monkeypatch.setattr(skypilot_config, 'get_nested',
+                        lambda *a, **k: copy.deepcopy(workspaces))
+    monkeypatch.setattr(skypilot_config, 'reload_config', lambda: None)
+    monkeypatch.setattr(skypilot_config, 'get_skypilot_config_lock',
+                        lambda *a, **k: contextlib.nullcontext())
+    users = [
+        models.User(id='c0ffee00', name='alice'),
+        models.User(id='b0b0b0b0', name='c0ffee00')
+    ]
+    with mock.patch('sky.users.resolver.UserResolver',
+                    return_value=resolver_lib.UserResolver(users, [])):
+        service.resync_workspace_policies_for_new_users(
+            ['c0ffee00', 'b0b0b0b0'])
+    assert _rows(engine, 'p') == {('c0ffee00', 'ws-a', '*')}
+
+
 def _startup_patches(monkeypatch, service, rules_complete):
     monkeypatch.setattr(
         permission.rbac, 'get_role_permissions', lambda **_: {
@@ -365,6 +448,84 @@ def test_startup_keeps_role_rules_when_plugin_rules_failed(
     # Without every plugin's rules, a missing rule may be one of theirs.
     assert (plugin_rule in rows) is not rules_complete
     assert ('alice', 'gone', '*') not in rows
+
+
+def test_startup_restores_the_server_rows_name(service, engine, monkeypatch):
+    """A same-host CLI request renames the SERVER_ID row to the local user;
+    startup must write the server's own name back, not refuse it."""
+    real_upsert = global_user_state.add_or_update_user
+    _startup_patches(monkeypatch, service, rules_complete=True)
+    monkeypatch.setattr(global_user_state, 'add_or_update_user', real_upsert)
+    monkeypatch.setattr(global_user_state._db_manager, '_engine', engine)
+    users = global_user_state.user_table
+    with engine.begin() as conn:
+        conn.execute(
+            sqlalchemy.insert(users).values(id=common.SERVER_ID,
+                                            name='localuser'))
+
+    service._maybe_initialize_policies()
+
+    assert global_user_state.get_user(common.SERVER_ID).name == common.SERVER_ID
+
+
+def _seed_user(engine, monkeypatch, name, user_type):
+    monkeypatch.setattr(global_user_state._db_manager, '_engine', engine)
+    with engine.begin() as conn:
+        conn.execute(
+            sqlalchemy.insert(global_user_state.user_table).values(
+                id='abcd1234', name=name, password='pw', type=user_type))
+
+
+@pytest.mark.parametrize('return_user', [False, True])
+def test_upsert_refuses_rebind(engine, monkeypatch, return_user):
+    """Both dialects' write statements refuse a colliding name."""
+    _seed_user(engine, monkeypatch, 'alice', 'basic')
+
+    with pytest.raises(exceptions.UserIdConflictError):
+        global_user_state.add_or_update_user(models.User(id='abcd1234',
+                                                         name='mallory',
+                                                         user_type='sso'),
+                                             return_user=return_user)
+
+    row = global_user_state.get_user('abcd1234')
+    assert (row.name, row.password, row.user_type) == ('alice', 'pw', 'basic')
+
+
+@pytest.mark.parametrize('stored_type', ['sso', None, 'system'])
+@pytest.mark.parametrize('incoming_type', [None, 'system'])
+@pytest.mark.parametrize('return_user', [False, True])
+def test_unauthenticated_rename_spares_logged_in_rows(engine, monkeypatch,
+                                                      stored_type,
+                                                      incoming_type,
+                                                      return_user):
+    """`sky api login` saves the server-assigned id, so a credential-less
+    loopback request can carry a logged-in user's id: it must not rename
+    that row, or the user's next login is refused. The server's own (SYSTEM)
+    rows rename any row. Covers both the read-first path and the statement,
+    so the two copies of the rule must agree."""
+    _seed_user(engine, monkeypatch, 'alice@example.com', stored_type)
+
+    result = global_user_state.add_or_update_user(models.User(
+        id='abcd1234', name='osuser', user_type=incoming_type),
+                                                  return_user=return_user,
+                                                  allow_rename=True)
+
+    renamed = incoming_type == 'system' or stored_type != 'sso'
+    name = 'osuser' if renamed else 'alice@example.com'
+    if return_user:
+        assert result[0] is False
+        assert result[1].name == name
+    else:
+        assert result is False
+    row = global_user_state.get_user('abcd1234')
+    assert (row.name, row.user_type) == (name, (incoming_type or stored_type)
+                                         if renamed else stored_type)
+    if not renamed:
+        # The owner's next login still matches its row.
+        assert global_user_state.add_or_update_user(
+            models.User(id='abcd1234',
+                        name='alice@example.com',
+                        user_type=stored_type)) is False
 
 
 def _add_user_row(engine, user_id):
@@ -728,3 +889,380 @@ def test_retried_save_removes_members_of_a_deleted_workspace(
     core.update_config(copy.deepcopy(new_config))
     assert _members(engine, 'old') == set()
     assert _members(engine, 'ws') == {'bob'}
+
+
+class _Clock:
+    """A `time` stand-in whose monotonic clock moves only when told to."""
+
+    def __init__(self):
+        self.now = 100.0
+
+    def monotonic(self):
+        return self.now
+
+
+def _seed_waits(monkeypatch, reload_takes, lock_timeout):
+    """Run a seed on mocks; return the wait each lock step was handed."""
+    clock = _Clock()
+    monkeypatch.setattr(permission, 'time', clock)
+    waits = {}
+
+    def reload(timeout=None):
+        waits['reload'] = timeout
+        clock.now += reload_takes
+
+    def add(*args, lock_timeout=None, existing_user_only=False):
+        del args, existing_user_only
+        waits['role'] = lock_timeout
+        clock.now += 1
+        return True
+
+    def resync(user_id, lock_timeout=None):
+        del user_id
+        waits['resync'] = lock_timeout
+
+    fake_service = mock.Mock(add_user_if_not_exists=add,
+                             resync_workspace_policies_for_new_user=resync)
+    monkeypatch.setattr(permission, 'permission_service', fake_service)
+    monkeypatch.setattr(skypilot_config, 'safe_reload_config', reload)
+    permission.seed_new_user_role('alice',
+                                  role='user',
+                                  lock_timeout=lock_timeout)
+    return waits
+
+
+def test_seed_deadline_is_shared_by_its_lock_waits(monkeypatch):
+    assert _seed_waits(monkeypatch, reload_takes=3, lock_timeout=5) == {
+        'reload': 5.0,
+        'role': 2.0,
+        'resync': 1.0,
+    }
+
+
+def test_long_seed_budget_never_waits_past_the_default(monkeypatch):
+    assert _seed_waits(monkeypatch, reload_takes=0, lock_timeout=60) == {
+        'reload': 20.0,
+        'role': 20.0,
+        'resync': 19.0,
+    }
+
+
+def test_spent_seed_deadline_still_tries_each_lock_once(monkeypatch):
+    # 0 is one attempt; None would mean each callee's own (20 s) wait.
+    assert _seed_waits(monkeypatch, reload_takes=10, lock_timeout=5) == {
+        'reload': 5.0,
+        'role': 0.0,
+        'resync': 0.0,
+    }
+
+
+def test_seed_without_deadline_keeps_each_default_wait(monkeypatch):
+    assert _seed_waits(monkeypatch, reload_takes=10, lock_timeout=None) == {
+        'reload': None,
+        'role': None,
+        'resync': None,
+    }
+
+
+@pytest.mark.parametrize('timeout,expected', [
+    (None, permission.POLICY_UPDATE_LOCK_TIMEOUT_SECONDS),
+    (0.0, 0.0),
+    (2.5, 2.5),
+    (60.0, permission.POLICY_UPDATE_LOCK_TIMEOUT_SECONDS),
+])
+def test_policy_lock_never_hands_none_to_get_lock(monkeypatch, timeout,
+                                                  expected):
+    # None reaches `get_lock` as "wait forever".
+    seen = []
+
+    def get_lock(lock_id, wait, **kwargs):
+        del lock_id, kwargs
+        seen.append(wait)
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(locks, 'get_lock', get_lock)
+    with _REAL_POLICY_LOCK(timeout):
+        pass
+    assert seen == [expected]
+
+
+def test_policy_lock_timeout_is_a_typed_runtime_error(monkeypatch):
+
+    @contextlib.contextmanager
+    def get_lock(*args, **kwargs):
+        del args, kwargs
+        raise locks.LockTimeout('held')
+        yield  # pylint: disable=unreachable
+
+    monkeypatch.setattr(locks, 'get_lock', get_lock)
+    with pytest.raises(exceptions.PolicyLockTimeoutError) as e:
+        with _REAL_POLICY_LOCK(1):
+            pass
+    # Existing `except RuntimeError` callers must keep catching it.
+    assert isinstance(e.value, RuntimeError)
+    assert not isinstance(e.value, locks.LockTimeout)
+    assert 'casbin policy lock' in str(e.value)
+
+
+@pytest.mark.parametrize('lock_timeout', [None, 5])
+def test_new_user_resync_bounds_both_lock_waits(service, monkeypatch,
+                                                lock_timeout):
+    monkeypatch.setenv('IS_SKYPILOT_SERVER', '1')
+    monkeypatch.setattr(
+        skypilot_config, 'get_nested',
+        lambda *a, **k: {'ws-a': {
+            'private': True,
+            'allowed_users': ['alice']
+        }})
+    monkeypatch.setattr(skypilot_config, 'reload_config', lambda: None)
+    waits = {}
+
+    def config_lock(wait, **kwargs):
+        del kwargs
+        waits['config'] = wait
+        return contextlib.nullcontext()
+
+    def policy_lock(wait=None):
+        waits['policy'] = wait
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(skypilot_config, 'get_skypilot_config_lock',
+                        config_lock)
+    monkeypatch.setattr(permission, '_policy_lock', policy_lock)
+    resolver = mock.Mock()
+    resolver.entries_for.return_value = ['alice']
+    with mock.patch('sky.users.resolver.UserResolver', return_value=resolver):
+        service.resync_workspace_policies_for_new_user(
+            'alice', lock_timeout=lock_timeout)
+    if lock_timeout is None:
+        # The config lock goes straight to `get_lock`: never None.
+        assert waits == {
+            'config': permission.POLICY_UPDATE_LOCK_TIMEOUT_SECONDS,
+            'policy': None,
+        }
+    else:
+        assert 0 < waits['config'] <= lock_timeout
+        assert 0 <= waits['policy'] <= waits['config']
+
+
+@contextlib.contextmanager
+def _policy_lock_held_elsewhere(monkeypatch, tmp_path):
+    """Hold the real policy lock from another thread for the block."""
+    # The PG arm's engine is not the one PostgresLock would connect through.
+    monkeypatch.setattr(locks, '_detect_lock_type', lambda: 'filelock')
+    monkeypatch.setattr(locks, 'SKY_LOCKS_DIR', str(tmp_path))
+    monkeypatch.setattr(permission, '_policy_lock', _REAL_POLICY_LOCK)
+    held, release = threading.Event(), threading.Event()
+
+    def holder():
+        with locks.get_lock(permission.POLICY_UPDATE_LOCK_ID, timeout=5):
+            held.set()
+            release.wait(30)
+
+    thread = threading.Thread(target=holder, daemon=True)
+    thread.start()
+    assert held.wait(5)
+    try:
+        yield release
+    finally:
+        release.set()
+        thread.join(10)
+
+
+def test_seed_gives_up_on_a_held_lock_within_its_deadline(
+        service, engine, monkeypatch, tmp_path):
+    monkeypatch.setattr(permission, 'permission_service', service)
+    monkeypatch.setattr(skypilot_config,
+                        'safe_reload_config',
+                        lambda timeout=None: None)
+    _add_user_row(engine, 'alice')
+    with _policy_lock_held_elsewhere(monkeypatch, tmp_path):
+        start = time.monotonic()
+        with pytest.raises(exceptions.PolicyLockTimeoutError):
+            permission.seed_new_user_role('alice',
+                                          role='user',
+                                          lock_timeout=0.5)
+        assert time.monotonic() - start < 3
+    assert _rows(engine, 'g') == set()
+
+
+def test_update_role_gives_up_on_a_held_lock_within_its_timeout(
+        service, engine, monkeypatch, tmp_path):
+    with _policy_lock_held_elsewhere(monkeypatch, tmp_path):
+        start = time.monotonic()
+        with pytest.raises(exceptions.PolicyLockTimeoutError):
+            service.update_role('alice', 'admin', lock_timeout=0.5)
+        assert time.monotonic() - start < 3
+    assert _rows(engine, 'g') == set()
+
+
+@pytest.mark.parametrize('row_deleted', [True, False])
+def test_repair_skips_a_user_deleted_while_it_waited_for_the_lock(
+        service, engine, monkeypatch, tmp_path, row_deleted):
+    """The user is deleted while the repair waits on the policy lock."""
+    monkeypatch.setattr(permission, 'permission_service', service)
+    monkeypatch.setattr(skypilot_config,
+                        'safe_reload_config',
+                        lambda timeout=None: None)
+    monkeypatch.setattr(global_user_state._db_manager, '_engine', engine)
+    _add_user_row(engine, 'alice')
+    with _policy_lock_held_elsewhere(monkeypatch, tmp_path) as release:
+        waiting = threading.Event()
+
+        def policy_lock(timeout=None):
+            waiting.set()
+            return _REAL_POLICY_LOCK(timeout)
+
+        monkeypatch.setattr(permission, '_policy_lock', policy_lock)
+        repair = threading.Thread(target=permission.seed_new_user_role,
+                                  args=('alice',),
+                                  kwargs={
+                                      'role': 'user',
+                                      'existing_user_only': True
+                                  })
+        repair.start()
+        # Past any check made before the lock, so the delete lands while
+        # the repair waits.
+        assert waiting.wait(5)
+        if row_deleted:
+            global_user_state.delete_user('alice')
+        release.set()
+        repair.join(30)
+    assert not repair.is_alive()
+    # The kept-row arm shows this test can see the write it rules out.
+    assert _rows(engine, 'g') == (set() if row_deleted else {('alice', 'user')})
+    # A skipped seed must not tell the loop-side guard the user has a role.
+    assert service.probably_has_role('alice') is not row_deleted
+
+
+def test_role_repair_asks_for_an_existing_user(monkeypatch):
+    seed = mock.Mock()
+    monkeypatch.setattr(permission, 'seed_new_user_role', seed)
+    service = permission.PermissionService()
+    monkeypatch.setattr(service, 'role_seed_missing', lambda user_id: True)
+    service._run_role_repair('alice')
+    seed.assert_called_once_with('alice', existing_user_only=True)
+
+
+@pytest.fixture
+def repairs(service, monkeypatch):
+    """`service` as the module singleton; returns a wait for its repairs.
+
+    Every user exists and logs in.
+    """
+    monkeypatch.setattr(permission, 'permission_service', service)
+    monkeypatch.setattr(skypilot_config,
+                        'safe_reload_config',
+                        lambda timeout=None: None)
+    monkeypatch.setattr(permission.global_user_state, 'get_user',
+                        lambda user_id: mock.Mock(user_type='sso'))
+    monkeypatch.setattr(service, 'role_seed_missing',
+                        lambda user_id: not service.get_user_roles(user_id))
+    return service._repair_queue.join
+
+
+def test_a_grant_a_bounded_seed_ran_out_of_time_for_is_queued(
+        service, repairs, monkeypatch):
+    resync = mock.Mock(
+        side_effect=[exceptions.PolicyLockTimeoutError('busy'), None])
+    monkeypatch.setattr(service, 'resync_workspace_policies_for_new_user',
+                        resync)
+    # A plain repair of carol (another request's) just took her permit.
+    assert service.claim_role_seed_attempt('carol')
+    permission.seed_new_user_role('carol', lock_timeout=5)
+    assert service.get_user_roles('carol') == ['user']
+    repairs()
+    # The repair keeps the role and finishes the grant with default waits.
+    assert resync.call_args_list == [
+        mock.call('carol', lock_timeout=mock.ANY),
+        mock.call('carol'),
+    ]
+    assert service.get_user_roles('carol') == ['user']
+
+
+def test_a_grant_a_bounded_seed_lost_on_the_config_lock_is_queued(
+        service, engine, repairs, monkeypatch):
+    monkeypatch.setenv('IS_SKYPILOT_SERVER', '1')
+    monkeypatch.setattr(
+        skypilot_config, 'get_nested',
+        lambda *a, **k: {'ws-a': {
+            'private': True,
+            'allowed_users': ['carol']
+        }})
+    monkeypatch.setattr(skypilot_config, 'reload_config', lambda: None)
+    waits = []
+
+    def config_lock(wait, **kwargs):
+        del kwargs
+        waits.append(wait)
+        if len(waits) == 1:
+            raise locks.LockTimeout('held')
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(skypilot_config, 'get_skypilot_config_lock',
+                        config_lock)
+    resolver = mock.Mock()
+    resolver.entries_for.return_value = ['carol']
+    with mock.patch('sky.users.resolver.UserResolver', return_value=resolver):
+        permission.seed_new_user_role('carol', lock_timeout=5)
+        repairs()
+    assert ('carol', 'ws-a', '*') in _rows(engine, 'p')
+    # The repair retries with the default wait, not what the seed had left.
+    assert waits[0] <= 5
+    assert waits[1:] == [permission.POLICY_UPDATE_LOCK_TIMEOUT_SECONDS]
+
+
+def test_an_unbounded_seed_does_not_queue_its_failed_grant(
+        service, repairs, monkeypatch):
+    # The repair itself seeds unbounded; queueing here would loop.
+    resync = mock.Mock(side_effect=exceptions.PolicyLockTimeoutError('busy'))
+    monkeypatch.setattr(service, 'resync_workspace_policies_for_new_user',
+                        resync)
+    permission.seed_new_user_role('carol')
+    repairs()
+    assert resync.call_count == 1
+
+
+def test_a_grant_asked_for_during_its_repair_gets_a_run(service, repairs,
+                                                        monkeypatch):
+    resync = mock.Mock()
+    monkeypatch.setattr(service, 'resync_workspace_policies_for_new_user',
+                        resync)
+    service.add_user_if_not_exists('carol', 'user')
+    running, release = threading.Event(), threading.Event()
+    role_seed_missing = service.role_seed_missing
+
+    def blocking_check(user_id):
+        running.set()
+        assert release.wait(10)
+        return role_seed_missing(user_id)
+
+    monkeypatch.setattr(service, 'role_seed_missing', blocking_check)
+    service.queue_role_repair('carol', resync_grants=True)
+    assert running.wait(10)
+    # carol's bounded seed skips the grant while her first repair runs.
+    service.queue_role_repair('carol', resync_grants=True)
+    release.set()
+    service._repair_queue.join()
+    assert resync.call_count == 2
+
+
+def test_a_grant_repair_does_not_spin_on_a_stubbed_body(service, repairs,
+                                                        monkeypatch):
+    monkeypatch.setattr(service, '_run_role_repair', mock.Mock())
+    service.queue_role_repair('carol', resync_grants=True)
+    done = threading.Thread(target=repairs, daemon=True)
+    done.start()
+    done.join(5)
+    assert not done.is_alive()
+    assert service._run_role_repair.call_count == 1
+
+
+def test_a_grant_turned_away_at_the_cap_waits_for_the_next_repair(
+        service, monkeypatch):
+    monkeypatch.setattr(
+        service, '_repair_in_flight',
+        {f'x{i}' for i in range(permission._REPAIR_MAX_IN_FLIGHT)})
+    service.queue_role_repair('carol', resync_grants=True)
+    assert service._repair_queue.empty()
+    assert 'carol' in service._repair_resync
