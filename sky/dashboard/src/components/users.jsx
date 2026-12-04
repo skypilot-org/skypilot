@@ -131,7 +131,6 @@ export const USER_FILTER_SCHEMA = [
     multi: true,
     legacyKeys: ['gpu type'],
   },
-  { key: 'infra', label: 'Infra', kind: 'enum', multi: true },
   { key: 'userId', label: 'User ID', kind: 'text', legacyKeys: ['user id'] },
   { key: 'role', label: 'Role', kind: 'text' },
 ];
