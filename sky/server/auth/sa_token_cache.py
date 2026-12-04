@@ -59,6 +59,10 @@ _entries: 'cachetools.TTLCache[str, Tuple[Rows, float]]' = (cachetools.TTLCache(
 # while a re-read is in flight and after a failed one; bounded like `_entries`.
 _next_refresh: 'cachetools.TTLCache[str, float]' = cachetools.TTLCache(
     maxsize=_MAX_ENTRIES, ttl=TTL_SECONDS)
+# principal id -> its creators, as in `Rows`. Written with every entry above,
+# and read by `service_account_refusal`.
+_chains: 'cachetools.TTLCache[str, Optional[List[str]]]' = cachetools.TTLCache(
+    maxsize=_MAX_ENTRIES, ttl=TTL_SECONDS)
 
 
 def fetch_token_and_user(
@@ -92,11 +96,47 @@ def get(token_hash: str) -> Optional[Rows]:
 def put(token_hash: str, rows: Rows) -> None:
     if TTL_SECONDS > 0:
         _entries[token_hash] = (rows, _entries.timer())
+        _chains[rows[1].id] = rows[2]
 
 
 def clear() -> None:
     _entries.clear()
     _next_refresh.clear()
+    _chains.clear()
+
+
+async def chain_refusal(principal_id: str, creators: Optional[List[str]],
+                        in_memory: bool) -> Optional[str]:
+    """Why a token of `principal_id` is refused (403) given its creators,
+    or None. With `in_memory`, reads this process's loaded policy on the
+    loop when it knows every role; otherwise reads it off the loop."""
+    if creators is None:
+        return token_service.CHAIN_TOO_DEEP_DETAIL
+    if not creators:
+        return None
+    if in_memory:
+        known, refusal = token_service.refusal_in_memory(principal_id, creators)
+        if known:
+            return refusal
+    return await db_lookup.call_with_deadline(token_service.role_refusal,
+                                              principal_id, creators)
+
+
+async def service_account_refusal(principal_id: str) -> Optional[str]:
+    """`token_service.service_account_refusal` with the chain cached for the
+    TTL, for callers on the event loop that hold no token (e.g. a session).
+
+    Raises what `db_lookup.call_with_deadline` raises.
+    """
+    hit = principal_id in _chains
+    if hit:
+        creators = _chains[principal_id]
+    else:
+        creators = await db_lookup.call_with_deadline(
+            token_service.load_creator_chain, principal_id)
+        if TTL_SECONDS > 0:
+            _chains[principal_id] = creators
+    return await chain_refusal(principal_id, creators, in_memory=hit)
 
 
 async def _refresh(token_hash: str, user_id: str) -> None:

@@ -214,6 +214,9 @@ def test_person_and_system_tokens_are_not_capped(client):
     system_sa = 'sa-system0001'
     global_user_state.add_or_update_user(
         models.User(id=system_sa, name='issuer'))
+    # The internal viewer exists, so only the exemption ends the walk.
+    assert global_user_state.get_user(
+        constants.SKYPILOT_SYSTEM_VIEWER_USER_ID) is not None
     permission.permission_service.update_role(system_sa, 'admin')
     data = token_service.token_service.create_token(
         constants.SKYPILOT_SYSTEM_VIEWER_USER_ID, system_sa, 'issuer')
@@ -325,3 +328,72 @@ def test_deleting_a_service_account_through_its_token(client):
     assert r.status_code == 200, r.text
     assert global_user_state.get_service_account_token(sa['token_id']) is None
     assert global_user_state.get_user(sa['service_account_user_id']) is None
+
+
+def test_creator_holding_admin_and_viewer_counts_as_admin(client):
+    _create_alice(client)
+    sa = _mint(client, _basic(ALICE, ALICE_PW), 'ci')
+    permission.permission_service._ensure_enforcer().add_grouping_policy(
+        _alice_id(), 'viewer')
+    assert sorted(permission.permission_service.roles_in_memory(
+        _alice_id())) == ['admin', 'viewer']
+    assert _admin_call(client, sa['token']) == 200
+
+
+@pytest.mark.parametrize('cached', [False, True])
+def test_creator_unknown_to_this_process_is_read_first(client, monkeypatch,
+                                                       cached):
+    _create_alice(client)
+    sa = _mint(client, _basic(ALICE, ALICE_PW), 'ci')
+    if cached:
+        assert _admin_call(client, sa['token']) == 200
+    # This process missed alice's role: only a reload finds 'admin'.
+    service = permission.permission_service
+    service._ensure_enforcer().get_model().remove_policy(
+        'g', 'g', [_alice_id(), 'admin'])
+    service._ensure_enforcer().build_role_links()
+    monkeypatch.setattr(service._policy_version, 'loaded', None)
+    assert not service.recognized_roles_in_memory(_alice_id())
+    assert _admin_call(client, sa['token']) == 200
+
+
+def test_job_token_row_is_not_the_defining_row(client):
+    _create_alice(client)
+    sa = _mint(client, _basic(ALICE, ALICE_PW), 'ci')
+    sa_id = sa['service_account_user_id']
+    _, job_token_id = jobs_core._create_job_api_token(sa_id, 'train',
+                                                      'dag-uuid-4')
+    # Older than the defining row, so ordering alone would pick it.
+    table = global_user_state.service_account_token_table
+    with global_user_state._db_manager.get_engine().begin() as conn:
+        conn.execute(
+            sqlalchemy.update(table).where(
+                table.c.token_id == job_token_id).values(created_at=0))
+    row = global_user_state.get_defining_service_account_token(sa_id)
+    assert row['token_id'] == sa['token_id']
+    assert token_service.load_creator_chain(sa_id) == [_alice_id()]
+    assert _admin_call(client, sa['token']) == 200
+
+
+def test_session_check_shares_the_bearer_cache(client, monkeypatch):
+    _create_alice(client)
+    sa = _mint(client, _basic(ALICE, ALICE_PW), 'ci')
+    sa_id = sa['service_account_user_id']
+    loads = []
+    real = token_service.load_creator_chain
+    monkeypatch.setattr(
+        token_service, 'load_creator_chain',
+        lambda principal_id: loads.append(principal_id) or real(principal_id))
+    assert _admin_call(client, sa['token']) == 200
+    assert loads == [sa_id]
+
+    async def _check():
+        return await sa_token_cache.service_account_refusal(sa_id)
+
+    assert asyncio.run(_check()) is None
+    _set_alice_role(client, 'user')
+    assert 'exceeds' in asyncio.run(_check())
+    assert loads == [sa_id]
+    sa_token_cache.clear()
+    assert 'exceeds' in asyncio.run(_check())
+    assert loads == [sa_id, sa_id]

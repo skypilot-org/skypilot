@@ -756,20 +756,12 @@ class BearerTokenMiddleware(middleware_utils.ASGIMiddleware):
                     {'detail': 'Service account user no longer exists'},
                     subject=user_id)
             # Refused while the account outranks a live creator above it.
-            # A hit reads roles on the loop; the miss that cached the entry
-            # loaded the policy. A person's own tokens have no creators.
-            refusal = None
-            if creators is None:
-                refusal = token_service.CHAIN_TOO_DEEP_DETAIL
-            elif creators:
-                roles = (
-                    permission.permission_service.recognized_roles_in_memory(
-                        user_id) if cached is not None else [])
-                if roles:
-                    refusal = token_service.refusal_for_roles(roles, creators)
-                else:
-                    refusal = await db_lookup.call_with_deadline(
-                        token_service.role_refusal, user_id, creators)
+            # Only a hit reads roles on the loop: the miss that cached the
+            # entry loaded the policy.
+            refusal = await sa_token_cache.chain_refusal(user_id,
+                                                         creators,
+                                                         in_memory=cached
+                                                         is not None)
             if cached is None:
                 sa_token_cache.put(incoming_hash,
                                    (token_row, user_info, creators))

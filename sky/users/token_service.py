@@ -5,7 +5,7 @@ import hashlib
 import secrets
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import jwt
 
@@ -380,20 +380,19 @@ def load_creator_chain(principal_id: str) -> Optional[List[str]]:
     return creators
 
 
-def refusal_for_roles(roles: List[str], creators: List[str]) -> Optional[str]:
-    """Why a principal holding `roles` is refused, or None. In memory only.
-
-    The first read in a process loads the policy, so call it off the event
-    loop until then.
-    """
-    # The role RBAC applies: the least privileged, except that admin wins
-    # over viewer.
+def _role_of(roles: List[str]) -> str:
+    """The role RBAC applies: the least privileged, except that admin wins
+    over viewer."""
     if rbac.RoleName.ADMIN.value in roles:
         roles = [r for r in roles if r != rbac.RoleName.VIEWER.value]
-    role = rbac.least_privileged_role(roles)
+    return rbac.least_privileged_role(roles)
+
+
+def _refusal(principal_id: str, creators: List[str],
+             read_roles: Callable[[str], List[str]]) -> Optional[str]:
+    role = _role_of(read_roles(principal_id))
     for creator_id in creators:
-        creator_role = rbac.least_privileged_role(
-            permission.permission_service.roles_in_memory(creator_id))
+        creator_role = _role_of(read_roles(creator_id))
         if rbac.outranks(role, creator_role):
             return (f'Service account role {role!r} exceeds its creator\'s '
                     f'current role {creator_role!r}. Lower the service '
@@ -401,15 +400,27 @@ def refusal_for_roles(roles: List[str], creators: List[str]) -> Optional[str]:
     return None
 
 
-def role_refusal(principal_id: str, creators: List[str]) -> Optional[str]:
-    """`refusal_for_roles` for the principal's current roles.
+def refusal_in_memory(principal_id: str,
+                      creators: List[str]) -> Tuple[bool, Optional[str]]:
+    """(known, refusal) from this process's policy, without a reload.
 
-    Sync: a principal with no recognized role in this process is read from
+    `known` is False when the principal or a creator has no recognized role
+    here; then call `role_refusal` off the event loop instead.
+    """
+    read = permission.permission_service.recognized_roles_in_memory
+    if not all(read(user_id) for user_id in [principal_id, *creators]):
+        return False, None
+    return True, _refusal(principal_id, creators, read)
+
+
+def role_refusal(principal_id: str, creators: List[str]) -> Optional[str]:
+    """Why the principal is refused given its creators' roles, or None.
+
+    Sync: an account with no recognized role in this process is read from
     the database first, since RBAC would grant the role it finds there.
     """
-    return refusal_for_roles(
-        permission.permission_service.roles_probing_unknown(principal_id),
-        creators)
+    return _refusal(principal_id, creators,
+                    permission.permission_service.roles_probing_unknown)
 
 
 def service_account_refusal(principal_id: str) -> Optional[str]:

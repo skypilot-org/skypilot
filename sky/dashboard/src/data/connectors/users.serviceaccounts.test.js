@@ -39,6 +39,12 @@ test('serviceAccountsCreatedBy lists only direct service accounts', () => {
   ]);
 });
 
+test('a service account user lists what it created, not its job tokens', () => {
+  expect(ids(serviceAccountsCreatedBy(tokens, ['sa-ci']))).toEqual([
+    'sa-deploy',
+  ]);
+});
+
 test('serviceAccountsAboveRole walks the subtree', () => {
   expect(ids(serviceAccountsAboveRole(tokens, ['alice'], 'user'))).toEqual([
     'sa-ci',
