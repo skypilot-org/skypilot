@@ -2,6 +2,7 @@
 
 import asyncio
 import atexit
+import collections
 import glob
 import multiprocessing
 import os
@@ -1097,6 +1098,49 @@ _EMERGENCY_ATTEMPTS_HELP = (
     'non-terminal; capped at 100 series, highest attempt counts kept.')
 
 
+class ManagedJobAdmissionCollector:
+    """Job schedule states and task launch stages from the shared jobs DB."""
+
+    def describe(self):
+        yield prom_core.GaugeMetricFamily(
+            'sky_managed_jobs_by_schedule_state',
+            'Jobs by scheduler state, including retained terminal jobs.',
+            labels=['workspace', 'user', 'schedule_state'])
+        yield prom_core.GaugeMetricFamily(
+            'sky_managed_job_tasks_launching',
+            'Tasks on claimed jobs by recorded launch stage. reported_queue '
+            'means the launch reports PENDING during startup or while parked.',
+            labels=['workspace', 'user', 'stage'])
+
+    def collect(self):
+        # pylint: disable=import-outside-toplevel
+        from sky.jobs import state
+
+        schedule_states, launching = self.describe()
+        for metric, rows, buckets in (
+            (schedule_states, state.get_schedule_state_counts(),
+             [s.value for s in state.ManagedJobScheduleState] + ['UNKNOWN']),
+            (launching, state.get_launch_stage_counts(),
+             ('starting', 'reported_queue', 'parked', 'retry_pending',
+              'recovering', 'unknown_pending')),
+        ):
+            # Fold legacy NULL and empty labels into the same buckets as the
+            # raw status gauge. A successful scan reports an explicit zero
+            # for each state or stage absent from the snapshot.
+            counts: collections.Counter = collections.Counter()
+            observed = set()
+            for workspace, user, bucket, count in rows:
+                counts[(_label_or_default(workspace, _NULL_WORKSPACE_LABEL),
+                        _label_or_default(user, _NULL_LABEL), bucket)] += count
+                observed.add(bucket)
+            for labels, count in counts.items():
+                metric.add_metric(labels, count)
+            for bucket in buckets:
+                if bucket not in observed:
+                    metric.add_metric(['', '', bucket], 0)
+            yield metric
+
+
 class ManagedJobsCollector:
     """Collector for managed job state metrics.
 
@@ -1658,6 +1702,7 @@ except ValueError:
     pass
 
 _MANAGED_JOBS_COLLECTOR: Optional[ResilientCollector] = None
+_MANAGED_JOB_ADMISSION_COLLECTOR: Optional[ResilientCollector] = None
 _MANAGED_JOBS_STALL_COLLECTOR: Optional[ResilientCollector] = None
 
 
@@ -1678,6 +1723,13 @@ def maybe_register_managed_jobs_collector():
     _MANAGED_JOBS_COLLECTOR = _wrap_collector(ManagedJobsCollector())
     try:
         prom.REGISTRY.register(_MANAGED_JOBS_COLLECTOR)
+    except ValueError:
+        pass
+    global _MANAGED_JOB_ADMISSION_COLLECTOR
+    _MANAGED_JOB_ADMISSION_COLLECTOR = _wrap_collector(
+        ManagedJobAdmissionCollector())
+    try:
+        prom.REGISTRY.register(_MANAGED_JOB_ADMISSION_COLLECTOR)
     except ValueError:
         pass
     # Registered alongside rather than inside, so a wedged stall scan cannot
@@ -1715,6 +1767,8 @@ def metrics() -> fastapi.Response:
         registry.register(_SERVER_START_TIME_COLLECTOR)
         if _MANAGED_JOBS_COLLECTOR is not None:
             registry.register(_MANAGED_JOBS_COLLECTOR)
+        if _MANAGED_JOB_ADMISSION_COLLECTOR is not None:
+            registry.register(_MANAGED_JOB_ADMISSION_COLLECTOR)
         if _MANAGED_JOBS_STALL_COLLECTOR is not None:
             registry.register(_MANAGED_JOBS_STALL_COLLECTOR)
         for c in _plugin_collectors:

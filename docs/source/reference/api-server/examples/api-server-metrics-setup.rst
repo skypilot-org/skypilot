@@ -94,6 +94,52 @@ Additional lifecycle metrics:
 * ``sky_apiserver_start_time_seconds`` — Unix timestamp of the API server's
   start; ``time() - sky_apiserver_start_time_seconds`` is the server uptime.
 
+Managed job admission
+---------------------
+
+In consolidation mode, use these instant queries to see who is waiting and
+where. Select one healthy API server instance for the installation. Each
+replica exports counts from the same jobs database.
+
+.. code-block:: promql
+
+   sum by (schedule_state) (sky_managed_jobs_by_schedule_state{instance="$instance"})
+   sum by (workspace, user) (sky_managed_jobs_by_schedule_state{instance="$instance", schedule_state="WAITING"})
+   sum by (stage, user) (sky_managed_job_tasks_launching{instance="$instance"})
+
+The first gauge counts each job once in its recorded schedule state, regardless
+of its task count. Filter to ``WAITING`` for jobs awaiting a controller claim.
+This includes jobs with unfinished dependencies, jobs held by a limit, and jobs
+waiting to be reclaimed after a controller restart. ``LAUNCHING`` means the
+job has been claimed. A parked launch can remain in that state.
+``DONE`` counts terminal jobs retained in the database. ``UNKNOWN`` includes
+rows with a missing or unrecognized schedule state.
+
+The second gauge counts individual tasks on claimed jobs. ``starting`` and
+``recovering`` cover startup and recovery. ``reported_queue`` means a launch
+reports PENDING during startup or has parked with that override. ``parked``
+means the launch request paused without a queue signal. ``retry_pending``
+means the task last went pending for a retry. A task can keep its last
+reported reason until a launch slot opens and the attempt resumes.
+``unknown_pending`` includes tasks whose latest pending event has no
+recognized code or has expired. Future serial pipeline steps are excluded.
+
+Each workspace and user pair can have one series per schedule state (including
+``UNKNOWN``) and up to six task-stage series. A state or stage with no matching
+rows emits zero with empty workspace and user labels. Check
+``sky_apiserver_metrics_collector_active{collector="ManagedJobAdmissionCollector"}``
+for snapshot freshness.
+
+For capacity, compare gauges on the same controller process (instance and
+``pid``). ``sky_managed_jobs_controller_cost_units / sky_managed_jobs_controller_max_cost_units``
+shows the share of its held-job budget in use.
+``sky_managed_jobs_controller_running_count / sky_managed_jobs_controller_hard_job_limit``
+shows the fraction of its hard job cap in use.
+``sky_managed_jobs_controller_starting_count / sky_managed_jobs_limit_launches_per_worker``
+shows launch-slot utilization. ``sky_managed_jobs_controller_launch_slot_waiters``
+counts claimed jobs currently blocked on a local slot. This count can overlap
+the task stages above.
+
 Availability tracking
 ---------------------
 
