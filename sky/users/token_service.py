@@ -349,10 +349,11 @@ def register_creator_inactive_predicate(
 def load_creator_chain(principal_id: str) -> Optional[List[str]]:
     """The live creators above a token's principal, nearest first.
 
-    Sync: DB reads. The walk ends at a person, an internal user, or a creator
-    that is deleted or inactive. Returns None (refuse) when the chain is deeper
-    than `MAX_CHAIN_DEPTH`, a service account in it has no defining token row,
-    or an inactive predicate raises.
+    Sync: DB reads. The walk ends at a person, an internal user, a deleted
+    person, or an inactive creator. Returns None (refuse) when the chain is
+    deeper than `MAX_CHAIN_DEPTH`, a service account in it has no defining
+    token row or was created by a deleted service account, or an inactive
+    predicate raises.
     """
     creators: List[str] = []
     user_id = principal_id
@@ -374,6 +375,12 @@ def load_creator_chain(principal_id: str) -> Optional[List[str]]:
                           constants.SKYPILOT_SYSTEM_VIEWER_USER_ID):
             break
         if global_user_state.get_user(creator_id) is None:
+            if models.User(id=creator_id).is_service_account():
+                # A deleted service account's own creator is gone with it.
+                logger.warning(f'Service account {user_id} (chain of '
+                               f'{principal_id}) was created by deleted '
+                               f'service account {creator_id}')
+                return None
             break
         try:
             inactive = any(

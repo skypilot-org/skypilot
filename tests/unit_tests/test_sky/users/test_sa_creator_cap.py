@@ -569,3 +569,28 @@ def test_principal_without_a_defining_row_is_refused(client):
     r = client.get('/users/role', headers=_bearer(job_token))
     assert r.status_code == 403, r.text
     assert r.json()['detail'] == token_service.CHAIN_UNVERIFIED_DETAIL
+
+
+def test_child_minted_while_its_creator_is_deleted_is_refused(
+        client, monkeypatch):
+    _create_alice(client)
+    sa1 = _mint(client, _basic(ALICE, ALICE_PW), 'sa1')
+    real = global_user_state.get_child_service_account_tokens
+    minted = {}
+
+    def interleaved(user_hash):
+        rows = real(user_hash)
+        if not minted:
+            # SA1 mints a child after the children check, before its delete.
+            minted['sa2'] = _mint(client, _bearer(sa1['token']), 'sa2')
+        return rows
+
+    monkeypatch.setattr(global_user_state, 'get_child_service_account_tokens',
+                        interleaved)
+    assert _delete_token(client, sa1['token_id'],
+                         _basic(ALICE, ALICE_PW)).status_code == 200
+    assert global_user_state.get_user(sa1['service_account_user_id']) is None
+    sa_token_cache.clear()
+    r = client.get('/users/role', headers=_bearer(minted['sa2']['token']))
+    assert r.status_code == 403, r.text
+    assert r.json()['detail'] == token_service.CHAIN_UNVERIFIED_DETAIL
