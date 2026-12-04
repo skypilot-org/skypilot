@@ -366,10 +366,9 @@ def _fresh_slurm_driver(command: Optional[str] = 'echo raw setup') -> str:
     return codegen.build()
 
 
-@pytest.mark.parametrize('command',
-                         ['exit 0', 'exit 23', "printf '%s' 'a; $(false)'"])
-def test_slurm_fresh_setup_command_argv(command: str) -> None:
-    rendered = _fresh_slurm_driver(command)
+@pytest.mark.parametrize('ip,rank', [('10.0.0.1', '0'), ('10.0.0.2', '1')])
+def test_slurm_fresh_setup_command_argv(tmp_path, ip, rank) -> None:
+    rendered = _fresh_slurm_driver('bash prepare.sh')
     compile(rendered, '<slurm-driver>', 'exec')
     start = rendered.index('setup_options =')
     end = rendered.index('# Run setup srun', start)
@@ -389,14 +388,25 @@ def test_slurm_fresh_setup_command_argv(command: str) -> None:
     assert '--ntasks-per-node=1' in argv
     assert '--job-name=sky-7-setup' in argv
     payload = argv[argv.index('/usr/bin/env'):]
-    assert payload == [
-        '/usr/bin/env',
-        "PUBLIC_VALUE=quote ' ; $(false)",
-        'SKYPILOT_NUM_NODES=2',
-        '/bin/bash',
-        '-c',
-        command,
-    ]
+    workdir = tmp_path / 'sky_workdir'
+    workdir.mkdir()
+    (workdir / 'prepare.sh').write_text(
+        'printf "%s|" "$SKYPILOT_SETUP_NODE_RANK" "$SKYPILOT_SETUP_NODE_IPS" '
+        '"$SKYPILOT_SETUP_NUM_GPUS_PER_NODE" "$PUBLIC_VALUE"')
+    resolver = tmp_path / 'getent'
+    resolver.write_text(f'#!/bin/sh\necho "{ip} STREAM node"\n')
+    resolver.chmod(0o755)
+    execution = subprocess.run(payload,
+                               cwd=tmp_path,
+                               check=True,
+                               text=True,
+                               capture_output=True,
+                               env={
+                                   **os.environ, 'HOME': str(tmp_path),
+                                   'PATH': f'{tmp_path}:{os.environ["PATH"]}',
+                                   'SLURM_PROCID': '7'
+                               })
+    assert execution.stdout == f"{rank}|10.0.0.1\n10.0.0.2|0|quote ' ; $(false)|"
     assert 'SETUP_SECRET' not in shell_command
     assert 'must-not-forward' not in shell_command
     assert 'named-container-only-setup' not in shell_command

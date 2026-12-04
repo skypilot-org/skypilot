@@ -875,6 +875,28 @@ class SlurmCodeGen(TaskCodeGen):
         task_bash_script = (self.build_task_bash_script(bash_script or '')
                             if bash_script or has_setup_cmd else '')
         streaming_msg = self._get_job_started_msg()
+        setup_script = self._setup_cmd
+        if self._setup_container_mode == 'fresh' and setup_script is not None:
+            assert self._setup_envs is not None
+            self._setup_envs['SKYPILOT_SETUP_NODE_IPS'] = '\n'.join(
+                self._stable_cluster_ips)
+            self._setup_envs[constants.SKYPILOT_SETUP_NUM_GPUS_PER_NODE] = str(
+                num_gpus)
+            # SLURM_PROCID is the step rank, not the index in SkyPilot's
+            # stable list. Resolve the node hostname as Slurm's executor does.
+            ranks = '\n'.join(
+                f'{shlex.quote(ip)}) export SKYPILOT_SETUP_NODE_RANK={i} ;;'
+                for i, ip in enumerate(self._stable_cluster_ips))
+            prefix = (
+                'case "$(getent ahostsv4 "$(hostname)" | '
+                'awk \'NR==1 {print $1}\')" in\n' + ranks +
+                '\n*) echo "Unknown Slurm setup node" >&2; exit 1 ;;\nesac\n')
+            if not any(
+                    opt.split('=')[0] in ('--container-workdir',
+                                          '--chdir') or opt.startswith('-D')
+                    for opt in self._setup_srun_options):
+                prefix += f'cd {constants.SKY_REMOTE_WORKDIR} || exit 1\n'
+            setup_script = prefix + setup_script
 
         container_flags = ''
         if self._container_name is not None:
@@ -1052,7 +1074,7 @@ class SlurmCodeGen(TaskCodeGen):
                         setup_env = ' '.join(
                             shlex.quote(f'{{key}}={{value}}')
                             for key, value in {self._setup_envs!r}.items())
-                        setup_cmd = {self._setup_cmd!r}
+                        setup_cmd = {setup_script!r}
                         setup_payload = (
                             f'/usr/bin/env {{setup_env}} /bin/bash -c '
                             f'{{shlex.quote(setup_cmd)}}')
