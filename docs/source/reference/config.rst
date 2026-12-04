@@ -3655,7 +3655,11 @@ Valid daemon names are:
 
 - ``skypilot-status-refresh-daemon``
 - ``skypilot-volume-status-refresh-daemon``
-- ``managed-job-status-refresh-daemon``
+- ``sky-serve-status-refresh-daemon``
+- ``pool-status-refresh-daemon``
+- ``server-heartbeat-daemon``
+- ``expired-token-cleanup-daemon``
+- ``launch-metrics-daemon``
 
 ``log_level``
     Log level to set for the daemon. Valid values are ``DEBUG``, ``INFO`` and ``WARNING``.
@@ -3667,8 +3671,6 @@ Valid daemon names are:
       log_level: DEBUG
     skypilot-volume-status-refresh-daemon:
       log_level: INFO
-    managed-job-status-refresh-daemon:
-      log_level: WARNING
 
 .. _config-yaml-metrics:
 
