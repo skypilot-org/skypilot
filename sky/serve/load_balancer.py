@@ -236,8 +236,12 @@ class SkyServeLoadBalancer:
             response = _CleanupStreamingResponse(
                 content=proxy_response.aiter_raw(),
                 status_code=proxy_response.status_code,
-                headers=proxy_response.headers,
                 cleanup=functools.partial(cleanup_response, release_load))
+            # Forward repeated fields such as Set-Cookie as separate headers.
+            response.raw_headers = [
+                (name.lower(), value)
+                for name, value in proxy_response.headers.raw
+            ]
             # Transfer release ownership to the streaming response.
             release_load = None
             return response
