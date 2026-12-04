@@ -55,6 +55,14 @@ class TestExtractLinksFromLines:
                                                    existing=dict(existing))
         assert links == existing
 
+    def test_one_url_can_match_more_than_one_label(self):
+        patterns = _builtin_patterns()
+        patterns['Training run'] = re.compile(r'^https://wandb\.ai/')
+        assert log_links.extract_links_from_lines([WANDB_LINE], patterns) == {
+            'W&B Run': WANDB_URL,
+            'Training run': WANDB_URL,
+        }
+
     def test_no_patterns_returns_empty(self):
         assert not log_links.extract_links_from_lines([WANDB_LINE], {})
 
@@ -105,6 +113,15 @@ class TestMatchLinks:
 
     def test_no_patterns_returns_empty(self):
         assert not log_links.match_links([WANDB_URL], {})
+
+    def test_each_label_keeps_its_first_matching_candidate(self):
+        patterns = _builtin_patterns()
+        patterns['Training run'] = re.compile(r'^https://wandb\.ai/')
+        later_url = 'https://wandb.ai/test-entity/test-project/runs/later'
+        assert log_links.match_links([WANDB_URL, later_url], patterns) == {
+            'W&B Run': WANDB_URL,
+            'Training run': WANDB_URL,
+        }
 
     def test_admin_pattern_matches(self):
         patterns = {'MLflow': re.compile(r'^https://mlflow\.example\.com/.+$')}
