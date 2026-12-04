@@ -1493,7 +1493,8 @@ class TestProvisionTimeoutPassthrough:
         )
 
         mock_wait_for_job_nodes.assert_called_once_with(mock_client, mock.ANY,
-                                                        120, 'gpu', mock.ANY)
+                                                        120, 'gpu', mock.ANY, 2,
+                                                        30)
         # get_job_nodes should be called without wait params
         mock_client.get_job_nodes.assert_called_once_with(mock.ANY)
 
@@ -1924,7 +1925,8 @@ class TestProvisionTimeoutPassthrough:
 
         # provision_timeout=120 should be passed to _wait_for_job_nodes
         mock_wait_for_job_nodes.assert_called_once_with(mock_client, mock.ANY,
-                                                        120, 'gpu', mock.ANY)
+                                                        120, 'gpu', mock.ANY, 2,
+                                                        30)
         # get_job_nodes should be called without wait params
         mock_client.get_job_nodes.assert_called_once_with(mock.ANY)
 
