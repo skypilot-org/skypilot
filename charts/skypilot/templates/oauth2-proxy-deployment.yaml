@@ -1,3 +1,5 @@
+{{- /* Type-check first so a quoted boolean reports the real cause. */ -}}
+{{- include "skypilot.validateAuthBooleans" . }}
 {{- if or .Values.auth.oauth.enabled (and .Values.ingress.enabled (index .Values.ingress "oauth2-proxy" "enabled")) }}
 {{- $oauth2 := .Values.auth.oauth -}}
 {{- if not .Values.auth.oauth.enabled -}}

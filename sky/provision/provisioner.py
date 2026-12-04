@@ -798,8 +798,13 @@ def _post_provision_setup(
                 stream_logs=False,
                 require_outputs=True,
                 separate_stderr=True)
+            # The port is printed before the GCS is asked, so a probe that
+            # fails because Ray is still coming up still names the port.
+            found, payload = message_utils.decode_payload(
+                stdout, raise_for_mismatch=False)
+            if found:
+                ray_port = payload['ray_port']
             if not returncode:
-                ray_port = message_utils.decode_payload(stdout)['ray_port']
                 logger.debug(f'Ray cluster on head is up with port {ray_port}.')
 
             head_ray_needs_restart = bool(returncode)
@@ -901,9 +906,20 @@ def _post_provision_setup(
                 ux_utils.spinner_message('Setting up logging agent',
                                          provision_logging.config.log_path,
                                          cluster_name=str(cluster_name)))
-            instance_setup.setup_logging_on_cluster(logging_agent, cluster_name,
-                                                    cluster_info,
-                                                    ssh_credentials)
+            try:
+                instance_setup.setup_logging_on_cluster(logging_agent,
+                                                        cluster_name,
+                                                        cluster_info,
+                                                        ssh_credentials)
+            except instance_setup.LoggingAgentUnsupportedError as e:
+                # The cluster is usable without the agent; only forwarding its
+                # logs to the log store is lost. Any other failure (e.g. bad
+                # store credentials) still fails the launch.
+                logger.warning(
+                    f'{colorama.Fore.YELLOW}Failed to set up the logging '
+                    f'agent on {cluster_name!r} ({e}); its logs may not be '
+                    'forwarded to the log store from all nodes.'
+                    f'{colorama.Style.RESET_ALL}')
 
         instance_setup.start_skylet_on_head_node(cluster_name, cluster_info,
                                                  ssh_credentials,

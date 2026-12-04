@@ -21,12 +21,14 @@
 
 import os
 import pathlib
+import secrets
 import shlex
 import tempfile
 import textwrap
 from typing import Dict, List, Optional
 
 import jinja2
+from passlib import context as passlib_context
 import pytest
 from smoke_tests import smoke_tests_utils
 from smoke_tests.docker import docker_utils
@@ -40,6 +42,25 @@ from sky import skypilot_config
 from sky.skylet import constants
 from sky.utils import common_utils
 from sky.utils import resources_utils
+
+
+# ---------- Modal. ----------
+@pytest.mark.modal
+def test_modal_basic():
+    name = smoke_tests_utils.get_cluster_name()
+    resources = smoke_tests_utils.LOW_RESOURCE_ARG
+    test = smoke_tests_utils.Test(
+        'modal_basic',
+        [
+            f'sky launch -y -c {name} --infra modal {resources} '
+            '-- echo modal-launch',
+            f'sky exec {name} -- echo modal-exec',
+            f's=$(sky status {name}); echo "$s"; echo "$s" | grep UP',
+        ],
+        f'sky down -y {name}',
+        timeout=20 * 60,
+    )
+    smoke_tests_utils.run_one_test(test)
 
 
 # ---------- Job Queue. ----------
@@ -899,6 +920,7 @@ def test_slurm_container_autodown(generic_cloud: str):
 @pytest.mark.no_hyperbolic  # Hyperbolic has low availability of T4 GPUs
 @pytest.mark.no_seeweb  # Seeweb does not have T4 gpus
 @pytest.mark.resource_heavy
+@pytest.mark.no_dependency  # Restarts the API server, which needs server dependencies.
 def test_multi_echo(generic_cloud: str):
     name = smoke_tests_utils.get_cluster_name()
     use_spot = True
@@ -978,13 +1000,28 @@ def test_multi_echo(generic_cloud: str):
                 cluster_name=name)
 
     # Build commands list - skip API server restart for remote server tests
-    commands = []
+    restart = []
+    auth_prefix = ''
     if not is_remote:
         # TODO(aylei): also test local API server after we have rate limit in local mode
-        # Use deploy mode to avoid ulimited concurrency requests exhausts the CPU
-        commands.append('sky api stop && sky api start --deploy')
+        # Use deploy mode to avoid ulimited concurrency requests exhausts the CPU.
+        # A --deploy server with auth on admits loopback callers only with
+        # credentials, so bootstrap a basic-auth admin and send them. Random
+        # per run: the server binds 0.0.0.0 and the account outlives the test,
+        # and the bootstrap skips a user name that already exists.
+        user = f'multiecho-{secrets.token_hex(4)}'
+        password = secrets.token_hex(16)
+        # Low rounds: the server verifies the hash on every request.
+        pw_hash = passlib_context.CryptContext(['bcrypt'],
+                                               bcrypt__rounds=4).hash(password)
+        restart.append(
+            f'export {constants.ENV_VAR_ENABLE_BASIC_AUTH}=true && '
+            f'export {constants.SKYPILOT_INITIAL_BASIC_AUTH}=\'{user}:{pw_hash}\' && '
+            'sky api stop && sky api start --deploy')
+        auth_prefix = (f'export {constants.SKY_API_SERVER_URL_ENV_VAR}='
+                       f'http://{user}:{password}@127.0.0.1:46580; ')
 
-    commands.extend([
+    commands = [
         f'python examples/multi_echo.py {name} {generic_cloud} {int(use_spot)} {accelerator}',
         wait_for_no_failures,
         # Make sure that our job scheduler is fast enough to have at least
@@ -994,26 +1031,26 @@ def test_multi_echo(generic_cloud: str):
         f's=$(sky queue {name}); echo "$s"; echo; echo; echo "$s" | grep "FAILED" && exit 1 || true',
         # This is to make sure we can finish job 32 before the test timeout.
         f'until sky logs {name} 32 --status; do echo "Waiting for job 32 to finish..."; sleep 10; done',
-    ])
+    ] + [
+        # Ensure jobs succeeded.
+        smoke_tests_utils.
+        get_cmd_wait_until_job_status_contains_matching_job_id(
+            cluster_name=name,
+            job_id=i + 1,
+            job_status=[sky.JobStatus.SUCCEEDED],
+            timeout=120) for i in range(32)
+    ] + [
+        # ssh record will only be created on cli command like sky status on client side.
+        f'sky status {name}',
+        # Ensure monitor/autoscaler didn't crash on the 'assert not
+        # unfulfilled' error.  If process not found, grep->ssh returns 1.
+        f'ssh {name} \'ps aux | grep "[/]"monitor.py\''
+    ]
 
     test = smoke_tests_utils.Test(
         'multi_echo',
-        commands +
-        # Ensure jobs succeeded.
-        [
-            smoke_tests_utils.
-            get_cmd_wait_until_job_status_contains_matching_job_id(
-                cluster_name=name,
-                job_id=i + 1,
-                job_status=[sky.JobStatus.SUCCEEDED],
-                timeout=120) for i in range(32)
-        ] + [
-            # ssh record will only be created on cli command like sky status on client side.
-            f'sky status {name}',
-            # Ensure monitor/autoscaler didn't crash on the 'assert not
-            # unfulfilled' error.  If process not found, grep->ssh returns 1.
-            f'ssh {name} \'ps aux | grep "[/]"monitor.py\''
-        ],
+        restart + [auth_prefix + cmd for cmd in commands],
+        # The teardown restarts a local-only server, which needs no credentials.
         (f'sky down -y {name}' if is_remote else
          f'{skypilot_config.ENV_VAR_GLOBAL_CONFIG}=${skypilot_config.ENV_VAR_GLOBAL_CONFIG}_ORIGINAL sky api stop && '
          f'{skypilot_config.ENV_VAR_GLOBAL_CONFIG}=${skypilot_config.ENV_VAR_GLOBAL_CONFIG}_ORIGINAL sky api start; '
@@ -1478,8 +1515,8 @@ def test_azure_remote_identity():
 def test_azure_vpc_name():
     """Test Azure vpc_name with a custom VNet.
 
-    Creates a VNet, launches a cluster using it, and verifies the VM's
-    NIC is attached to the custom VNet's subnet.
+    Selects the second subnet of a custom VNet, verifies the VM's NIC,
+    and checks that a nonexistent subnet fails without falling back.
     """
     name = smoke_tests_utils.get_cluster_name()
     vnet_name = f'sky-test-vnet-{name}'
@@ -1488,11 +1525,16 @@ def test_azure_vpc_name():
     template_str = pathlib.Path(
         'tests/test_yamls/test_azure_vpc.yaml.j2').read_text()
     template = jinja2.Template(template_str)
-    content = template.render(vpc_name=vnet_name, region=region)
-    with tempfile.NamedTemporaryFile(suffix='.yaml', mode='w') as f:
-        f.write(content)
-        f.flush()
-        file_path = f.name
+    content = template.render(vpc_name=vnet_name,
+                              region=region,
+                              subnet_id='SUBNET_ID')
+    invalid_name = f'{name}-invalid'
+    with tempfile.TemporaryDirectory() as temp_dir:
+        template_path = pathlib.Path(temp_dir) / 'template.yaml'
+        template_path.write_text(content)
+        file_path = pathlib.Path(temp_dir) / 'valid.yaml'
+        invalid_path = pathlib.Path(temp_dir) / 'invalid.yaml'
+        error_path = pathlib.Path(temp_dir) / 'invalid.log'
         test = smoke_tests_utils.Test(
             'azure_vpc_name',
             [
@@ -1503,17 +1545,34 @@ def test_azure_vpc_name():
                 f'az network vnet create -g {rg_name} -n {vnet_name} '
                 f'--address-prefix 10.0.0.0/16 '
                 f'--subnet-name default --subnet-prefix 10.0.0.0/24',
-                # Launch cluster using the custom VNet
+                f'az network vnet subnet create -g {rg_name} '
+                f'--vnet-name {vnet_name} -n workers '
+                '--address-prefixes 10.0.1.0/24',
+                # Resolve the full ID from Azure for the task-level override.
+                f'subnet_id=$(az network vnet subnet show -g {rg_name} '
+                f'--vnet-name {vnet_name} -n workers --query id -o tsv) && '
+                'test -n "$subnet_id" && '
+                f'sed "s|SUBNET_ID|$subnet_id|g" {template_path} > {file_path} && '
+                f'sed "s|SUBNET_ID|$subnet_id-missing|g" {template_path} > {invalid_path}',
+                # Launch cluster using the second subnet of the custom VNet.
                 f'sky launch -y -c {name} '
                 f'{smoke_tests_utils.LOW_RESOURCE_ARG} {file_path}',
-                # Verify the VM NIC is in the custom VNet
+                # The VNet is unique to this test; require its second subnet.
                 smoke_tests_utils.run_cloud_cmd_on_cluster(
                     name, f'az network nic list '
                     f'--query "[?contains(ipConfigurations[0].subnet.id, '
                     f"'{vnet_name}'"
-                    f')].name" --output tsv | grep .'),
+                    f')].ipConfigurations[0].subnet.id" --output tsv '
+                    '| grep -E "/subnets/workers$"'),
+                # Require the subnet error, not just any launch failure.
+                f'if sky launch -y -c {invalid_name} '
+                f'{smoke_tests_utils.LOW_RESOURCE_ARG} {invalid_path} '
+                f'> {error_path} 2>&1; then cat {error_path}; exit 1; fi; '
+                f'cat {error_path}; '
+                f'grep -F "workers-missing" {error_path} && '
+                f'grep -F "does not identify exactly one subnet" {error_path}',
             ],
-            f'sky down -y {name}; '
+            f'sky down -y {name} {invalid_name}; '
             f'az group delete -n {rg_name} -y --no-wait; '
             f'{smoke_tests_utils.down_cluster_for_cloud_cmd(name)}',
             timeout=25 * 60,
@@ -2343,6 +2402,9 @@ def test_volume_not_ready_on_kubernetes():
 
 # ---------- A volume that cannot be judged before the launch ----------
 @pytest.mark.kubernetes
+# The auto-mount is set in the client config, and a remote server ignores a
+# client's kubernetes.auto_mounts.
+@pytest.mark.no_remote_server
 def test_auto_mount_pending_volume_on_kubernetes():
     """A WaitForFirstConsumer claim, which no pre-launch check can catch.
 
@@ -4193,6 +4255,7 @@ def _volume_tags_cmd(region: str, name_on_cloud: str, must_be_tagged: bool,
 
 @pytest.mark.aws
 @pytest.mark.no_remote_server  # Restarts the API server to declare a workspace.
+@pytest.mark.no_dependency  # Restarts the API server, which needs server dependencies.
 def test_aws_volume_tagging_degrades_without_permission():
     """`sky launch` must survive credentials that cannot tag EBS volumes.
 

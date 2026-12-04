@@ -134,7 +134,7 @@ def mock_request_obj():
     obj.status = requests_lib.RequestStatus.SUCCEEDED
     obj.should_retry = False
     obj.get_error = lambda: None
-    obj.encode = lambda: mock.MagicMock(model_dump=lambda: {})
+    obj.encode_for_client = lambda: mock.MagicMock(model_dump=lambda: {})
     obj.readable_encode = lambda: {}
     return obj
 
@@ -510,7 +510,7 @@ async def test_endpoint_download(monitor, mock_request):
 
 
 @pytest.mark.asyncio
-async def test_endpoint_completion_cluster(monitor):
+async def test_endpoint_completion_cluster(monitor, mock_request):
     """Test /api/completion/cluster_name endpoint for blocking operations."""
     print("\n🔍 Testing: /api/completion/cluster_name")
 
@@ -521,7 +521,7 @@ async def test_endpoint_completion_cluster(monitor):
                                side_effect=create_blocking_mock([],
                                                                 delay=0.02)):
             try:
-                await server.complete_cluster_name('test')
+                await server.complete_cluster_name(mock_request, 'test')
             except:
                 pass
 
@@ -706,7 +706,7 @@ async def test_endpoint_workspaces_config(monitor, mock_request,
 
 
 @pytest.mark.asyncio
-async def test_endpoint_ssh_node_pools_list(monitor):
+async def test_endpoint_ssh_node_pools_list(monitor, mock_request):
     """Test /ssh_node_pools endpoint for blocking operations."""
     print("\n🔍 Testing: /ssh_node_pools")
 
@@ -716,7 +716,8 @@ async def test_endpoint_ssh_node_pools_list(monitor):
         # Whatever, we think get_all_pools might be blocking.
         with mock.patch('sky.ssh_node_pools.core.get_all_pools',
                         side_effect=create_blocking_mock({}, delay=0.01)):
-            await _run_endpoint_func(ssh_pools_server.get_ssh_node_pools)
+            await _run_endpoint_func(ssh_pools_server.get_ssh_node_pools,
+                                     mock_request)
 
     result = await run_endpoint_test(test_func, monitor, num_concurrent=20)
     assert not result[
@@ -937,7 +938,7 @@ async def test_endpoint_serve_status(monitor, mock_request,
 
 
 @pytest.mark.asyncio
-async def test_endpoint_validate(monitor):
+async def test_endpoint_validate(monitor, mock_request):
     """Test /validate endpoint for blocking operations."""
     print("\n🔍 Testing: /validate")
 
@@ -951,7 +952,7 @@ async def test_endpoint_validate(monitor):
 
             try:
                 body = payloads.ValidateBody(dag='test', env_vars={})
-                await server.validate(body)
+                await server.validate(body, mock_request)
             except:
                 pass
 
