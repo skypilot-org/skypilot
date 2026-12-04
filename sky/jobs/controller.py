@@ -208,6 +208,83 @@ _DEADLINE_CANCELS_PER_CHECK = controller_utils.LAUNCHES_PER_WORKER
 # credential fetch or network call timing out, clear within seconds.
 _STORAGE_TEARDOWN_ATTEMPTS = 4
 _STORAGE_TEARDOWN_INITIAL_BACKOFF_SECONDS = 15
+# Attempts at cancelling a finished pool job on its worker, and the first wait
+# between them (about 5, 8, 13 and 20 s, with jitter). The waits span a pod's
+# default 30 s termination grace period, during which a worker that is being
+# preempted can still read as UP.
+_POOL_CANCEL_ATTEMPTS = 5
+_POOL_CANCEL_INITIAL_BACKOFF_SECONDS = 5
+
+
+def _cancel_pool_submission(cluster_name: str, job_id_on_pool_cluster: int,
+                            job_id: int) -> None:
+    """Cancels a pool job's submission on its worker during cleanup.
+
+    Cancelling is idempotent: a submission already in a terminal state is left
+    as is, so the cancel is retried when it fails on a worker that is still UP.
+
+    A cancel can fail because the worker is going away while cleanup runs,
+    e.g. its pod is preempted or deleted: the pod is gone, or its container has
+    already exited. Nothing of the job keeps running on such a worker, and the
+    pool recycles a worker that is no longer UP, so this counts as cleaned up.
+    Only a worker that is still UP after every attempt fails the cleanup,
+    since the job may still be running there.
+
+    Raises:
+        Exception: the last cancel error, if the worker stayed UP and every
+            attempt failed.
+    """
+    backoff = common_utils.Backoff(_POOL_CANCEL_INITIAL_BACKOFF_SECONDS)
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            core.cancel(cluster_name=cluster_name,
+                        job_ids=[job_id_on_pool_cluster],
+                        _try_cancel_if_cluster_is_init=True)
+            return
+        except exceptions.ClusterDoesNotExist:
+            # The pool worker is already gone (e.g. the pool was torn down
+            # while the job was still bound to it), so there is nothing to
+            # cancel.
+            logger.info(f'Pool worker {cluster_name} no longer exists; '
+                        'skipping cancellation of the pool submission of '
+                        f'job {job_id}.')
+            return
+        except Exception as e:  # pylint: disable=broad-except
+            cancel_error = e
+
+        # Read the worker's actual status: the cached one can still say UP
+        # after its pod is gone.
+        try:
+            worker_status, _ = backend_utils.refresh_cluster_status_handle(
+                cluster_name,
+                force_refresh_statuses=set(status_lib.ClusterStatus))
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f'Failed to refresh the status of pool worker '
+                           f'{cluster_name}: '
+                           f'{common_utils.format_exception(e)}')
+        else:
+            if worker_status not in (status_lib.ClusterStatus.UP,
+                                     status_lib.ClusterStatus.AUTOSTOPPING):
+                status_str = ('gone'
+                              if worker_status is None else worker_status.value)
+                logger.info(
+                    f'Cancelling the pool submission of job {job_id} on '
+                    f'worker {cluster_name} failed, but the worker is no '
+                    f'longer up ({status_str}), e.g. it was preempted. '
+                    'Nothing of the job is left running there, and the pool '
+                    'recycles the worker; treating it as cleaned up. Cancel '
+                    f'error: {common_utils.format_exception(cancel_error)}')
+                return
+
+        if attempt >= _POOL_CANCEL_ATTEMPTS:
+            raise cancel_error
+        logger.warning(
+            f'Failed to cancel the pool submission of job {job_id} on worker '
+            f'{cluster_name} (attempt {attempt}/{_POOL_CANCEL_ATTEMPTS}): '
+            f'{common_utils.format_exception(cancel_error)}. Retrying.')
+        time.sleep(backoff.current_backoff())
 
 
 async def create_background_task(coro: typing.Coroutine) -> asyncio.Task:
@@ -4049,20 +4126,9 @@ class ControllerManager:
                     if pool_cluster_name is not None:
                         cluster_name = pool_cluster_name
                         if job_id_on_pool_cluster is not None:
-                            try:
-                                core.cancel(cluster_name=cluster_name,
-                                            job_ids=[job_id_on_pool_cluster],
-                                            _try_cancel_if_cluster_is_init=True)
-                            except exceptions.ClusterDoesNotExist:
-                                # The pool worker is already gone (e.g. the
-                                # pool was torn down while the job was still
-                                # bound to it), so there is nothing to
-                                # cancel. Treat as cleaned up rather than
-                                # failing the job with a cleanup error.
-                                logger.info(
-                                    f'Pool worker {cluster_name} no longer '
-                                    'exists; skipping cancellation of the '
-                                    'pool submission.')
+                            _cancel_pool_submission(cluster_name,
+                                                    job_id_on_pool_cluster,
+                                                    job_id)
             except Exception as e:  # pylint: disable=broad-except
                 error = e
                 logger.warning(
