@@ -254,6 +254,16 @@ class TestDispatchClaiming:
                                                   returncode=None,
                                                   job_id=3)
 
+    def test_legacy_status_hook_only_answers_unqualified_requests(self):
+        rt = _make_runtime('legacy', owns_return=True)
+        rt.get_job_status = lambda handle, cluster_name, returncode=None: (
+            'latest', None)
+        runtime_chain.register(rt)
+        handle = _make_handle(has_ray=False)
+        assert runtime_chain.get_job_status(handle,
+                                            'cluster') == ('latest', None)
+        assert runtime_chain.get_job_status(handle, 'cluster', job_id=3) is None
+
 
 def _make_owns_less_runtime(name, hook_return=None):
     """Build a pre-chain runtime: no ``owns()`` attribute at all."""

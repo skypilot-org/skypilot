@@ -111,6 +111,15 @@ class RuntimeObservation:
         return RuntimePhase.WAITING
 
 
+def _accepts_keyword(hook: typing.Callable, name: str) -> bool:
+    params = inspect.signature(hook).parameters
+    return (
+        name in params and
+        params[name].kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                              inspect.Parameter.KEYWORD_ONLY) or
+        any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()))
+
+
 def get_recovery_status(
     handle: Optional['cloud_vm_ray_backend.CloudVmRayResourceHandle'],
     cluster_name: str,
@@ -142,11 +151,7 @@ def get_recovery_status(
             if job_id_on_pool_cluster is not None:
                 # Out-of-tree runtimes may predate the pool job id. Adapt at
                 # this boundary, without masking TypeError inside the hook.
-                params = inspect.signature(hook).parameters
-                accepts_pool_id = ('job_id_on_pool_cluster' in params or
-                                   any(p.kind == inspect.Parameter.VAR_KEYWORD
-                                       for p in params.values()))
-                if accepts_pool_id:
+                if _accepts_keyword(hook, 'job_id_on_pool_cluster'):
                     kwargs['job_id_on_pool_cluster'] = job_id_on_pool_cluster
             result = hook(handle, cluster_name, **kwargs)
             if result is not None:
@@ -453,10 +458,18 @@ def get_job_status(
     if not _is_runtime_candidate(handle):
         return None
     for r in _claimants(handle):
-        result = r.get_job_status(handle,
-                                  cluster_name,
-                                  returncode=returncode,
-                                  job_id=job_id)
+        if job_id is None:
+            result = r.get_job_status(handle,
+                                      cluster_name,
+                                      returncode=returncode)
+        elif _accepts_keyword(r.get_job_status, 'job_id'):
+            result = r.get_job_status(handle,
+                                      cluster_name,
+                                      returncode=returncode,
+                                      job_id=job_id)
+        else:
+            # A legacy hook would report the latest job on this cluster.
+            continue
         if result is not None:
             return result
     return None
