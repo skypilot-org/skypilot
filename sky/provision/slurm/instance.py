@@ -2067,37 +2067,37 @@ def query_instances(
         statuses: Dict[str, Tuple[Optional[status_lib.ClusterStatus],
                                   Optional[str]]] = {}
         found_any_job = False
-        for state, sky_status in status_map.items():
-            jobs = client.query_jobs(
-                cluster_name_on_cloud,
-                [state],
-            )
-            found_any_job = found_any_job or bool(jobs)
+        # One squeue for all states keeps the periodic refresh cheap for
+        # slurmctld.
+        for job_id, state in client.query_job_states(
+                cluster_name_on_cloud).items():
+            if state not in status_map:
+                continue
+            sky_status = status_map[state]
+            found_any_job = True
+            if state in ('pending', 'failed', 'node_fail', 'cancelled',
+                         'completed'):
+                reason = client.get_job_reason(job_id)
+                if non_terminated_only and sky_status is None:
+                    # TODO(kevin): For better UX, we should also find out
+                    # which node(s) exactly that failed if it's a node_fail
+                    # state.
+                    logger.debug(f'Job {job_id} is terminated, but '
+                                 'query_instances is called with '
+                                 f'non_terminated_only=True. State: '
+                                 f'{state}, Reason: {reason}')
+                    continue
+                statuses[job_id] = (sky_status, reason)
+            else:
+                nodes, _ = client.get_job_nodes(job_id)
+                for node in nodes:
+                    instance_id = slurm_utils.instance_id(job_id, node)
+                    statuses[instance_id] = (sky_status, None)
 
-            for job_id in jobs:
-                if state in ('pending', 'failed', 'node_fail', 'cancelled',
-                             'completed'):
-                    reason = client.get_job_reason(job_id)
-                    if non_terminated_only and sky_status is None:
-                        # TODO(kevin): For better UX, we should also find out
-                        # which node(s) exactly that failed if it's a node_fail
-                        # state.
-                        logger.debug(f'Job {job_id} is terminated, but '
-                                     'query_instances is called with '
-                                     f'non_terminated_only=True. State: '
-                                     f'{state}, Reason: {reason}')
-                        continue
-                    statuses[job_id] = (sky_status, reason)
-                else:
-                    nodes, _ = client.get_job_nodes(job_id)
-                    for node in nodes:
-                        instance_id = slurm_utils.instance_id(job_id, node)
-                        statuses[instance_id] = (sky_status, None)
-
-            # TODO(kevin): Query sacct too to get more historical job info.
-            # squeue only includes completed jobs that finished in the last
-            # MinJobAge seconds (default 300s). Or could be earlier if it
-            # reaches MaxJobCount first (default 10_000).
+        # TODO(kevin): Query sacct too to get more historical job info.
+        # squeue only includes completed jobs that finished in the last
+        # MinJobAge seconds (default 300s). Or could be earlier if it
+        # reaches MaxJobCount first (default 10_000).
 
         non_terminated_statuses = {
             instance_id: status_and_reason
