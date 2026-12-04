@@ -35,8 +35,8 @@ _SLURM_USER_PATTERN = re.compile(r'^[a-z_][a-z0-9_.+-]*$')
 SLURM_MARKER_FILE = '.sky_slurm_cluster'
 
 # Defaults for slurm.poll_interval / max_poll_interval (seconds).
-DEFAULT_POLL_INTERVAL_SECONDS = 2
-DEFAULT_MAX_POLL_INTERVAL_SECONDS = 30
+DEFAULT_POLL_INTERVAL_SECONDS = 5
+DEFAULT_MAX_POLL_INTERVAL_SECONDS = 60
 
 # Regex pattern for parsing GPU GRES strings.
 # Format: 'gpu[:acc_type]:acc_count(optional_extra_info)'

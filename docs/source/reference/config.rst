@@ -160,8 +160,8 @@ Below is the configuration syntax and some example values. See detailed explanat
       - mycluster2
     :ref:`submit_as_user <config-yaml-slurm-submit-as-user>`: false
     :ref:`provision_timeout <config-yaml-slurm-provision-timeout>`: 120
-    :ref:`poll_interval <config-yaml-slurm-poll-interval>`: 2
-    :ref:`max_poll_interval <config-yaml-slurm-poll-interval>`: 30
+    :ref:`poll_interval <config-yaml-slurm-poll-interval>`: 5
+    :ref:`max_poll_interval <config-yaml-slurm-poll-interval>`: 60
     :ref:`pricing <config-yaml-slurm-pricing>`:
       cpu: 0.04        # $/vCPU/hr
       memory: 0.01     # $/GB/hr
@@ -2782,7 +2782,7 @@ shared clusters where jobs queue for hours, to keep the load on ``slurmctld``
 low; set both to the same value for a fixed interval. Both can be set per
 cluster under :ref:`cluster_configs <config-yaml-slurm-cluster-configs>`.
 
-Default: ``poll_interval: 2``, ``max_poll_interval: 30``.
+Default: ``poll_interval: 5``, ``max_poll_interval: 60``.
 
 Example:
 
