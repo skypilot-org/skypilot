@@ -526,9 +526,10 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
         # EC2 is eventually consistent: an instance that RunInstances just
         # returned can be unknown to CreateTags for a few seconds. Failing the
         # launch here would leak the instance, since the teardown finds
-        # instances with a tag filter that does not see it yet either.
+        # instances with a tag filter that does not see it yet either. The
+        # fail-fast client keeps SDK retries from stacking under this loop.
         _ec2_call_with_retry_on_server_error(
-            ec2.meta.client.create_tags,
+            ec2_fail_fast.meta.client.create_tags,
             extra_retry_codes=('InvalidInstanceID.NotFound',),
             Resources=[target_instance.id],
             Tags=target_instance_tags + node_tag,

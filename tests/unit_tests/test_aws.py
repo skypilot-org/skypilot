@@ -235,7 +235,8 @@ def test_run_instances_retries_head_tag_until_new_instance_is_visible():
     mock_ec2 = MagicMock()
     mock_ec2.meta.client.meta.region_name = 'us-east-1'
     mock_ec2.instances.filter.return_value = []
-    mock_ec2.meta.client.create_tags.side_effect = [
+    ec2_fail_fast = _fail_fast_mock()
+    ec2_fail_fast.meta.client.create_tags.side_effect = [
         _instance_not_found('i-new'), {}
     ]
 
@@ -255,7 +256,7 @@ def test_run_instances_retries_head_tag_until_new_instance_is_visible():
                       return_value=mock_ec2), patch.object(
                           aws_instance.aws,
                           'resource',
-                          return_value=_fail_fast_mock()), patch.object(
+                          return_value=ec2_fail_fast), patch.object(
                               aws_instance,
                               '_create_instances',
                               return_value=[created]), patch.object(
@@ -266,7 +267,8 @@ def test_run_instances_retries_head_tag_until_new_instance_is_visible():
                                             config=provision_config)
 
     assert record.head_instance_id == 'i-new'
-    create_tags_calls = mock_ec2.meta.client.create_tags.call_args_list
+    mock_ec2.meta.client.create_tags.assert_not_called()
+    create_tags_calls = ec2_fail_fast.meta.client.create_tags.call_args_list
     assert len(create_tags_calls) == 2
     assert create_tags_calls[0] == create_tags_calls[1]
 
