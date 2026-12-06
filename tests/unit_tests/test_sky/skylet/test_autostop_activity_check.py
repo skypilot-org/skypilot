@@ -12,6 +12,7 @@ from sky import backends
 from sky import core
 from sky import exceptions
 from sky import resources as resources_lib
+from sky.backends import backend_utils
 from sky.client import sdk as client_sdk
 from sky.schemas.generated import autostopv1_pb2
 from sky.server import common as server_common
@@ -467,3 +468,15 @@ class TestApiVersionGate:
                            match='activity_check'):
             inspect.unwrap(getattr(client_sdk, entrypoint))(dag)
         request.assert_not_called()
+
+
+def test_fast_launch_hash_changes_with_activity_check_runtime(tmp_path):
+    wheel = tmp_path / 'runtime.whl'
+    config = tmp_path / 'cluster.yaml'
+    config.write_text(f'file_mounts:\n  /runtime.whl: {wheel}\n')
+    wheel.write_bytes(b'old skylet without activity checks')
+    old = backend_utils._deterministic_cluster_yaml_hash(str(config))
+    wheel.write_bytes(b'skylet with activity check support')
+    new = backend_utils._deterministic_cluster_yaml_hash(str(config))
+    assert new != old
+    assert backend_utils._deterministic_cluster_yaml_hash(str(config)) == new
