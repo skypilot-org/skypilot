@@ -1,5 +1,6 @@
 {{- $externalProxyEnabled := .Values.auth.externalProxy.enabled -}}
 {{- $ingressOAuthEnabled := include "skypilot.ingressOAuthEnabled" . | trim | eq "true" -}}
+{{- $ingressOAuthGroupsEnabled := include "skypilot.ingressOAuthGroupsEnabled" . | trim | eq "true" -}}
 {{- $disableIdentityHeader := include "skypilot.disableIdentityHeader" . | trim | eq "true" -}}
 {{- if include "skypilot.serverConfigEnabled" . | trim | eq "true" -}}
 {{- $fullName := include "skypilot.fullname" . -}}
@@ -30,6 +31,8 @@ data:
         header_name: "X-Auth-Request-Email"
         header_format: "plaintext"
         jwt_identity_claim: "sub"
+        {{- if $ingressOAuthGroupsEnabled }}
         groups_header_name: "X-Auth-Request-Groups"
+        {{- end }}
         {{- end }}
 {{- end }}

@@ -151,6 +151,8 @@ tests:
                 key: secret
       - exists:
           path: spec.template.metadata.annotations["checksum/upstream-secret"]
+      - exists:
+          path: spec.template.metadata.annotations["checksum/server-config"]
 
   - it: does not derive the secret from the htpasswd hash
     template: templates/upstream-secret.yaml
@@ -224,6 +226,7 @@ tests:
       ingress.oauth2-proxy.oidc-issuer-url: https://idp.example.com
       ingress.oauth2-proxy.client-id: id
       ingress.oauth2-proxy.client-secret: secret
+      ingress.oauth2-proxy.scope: "openid email groups"
       apiService.authUserHeaderName: X-Auth-Request-User
     asserts:
       - equal:

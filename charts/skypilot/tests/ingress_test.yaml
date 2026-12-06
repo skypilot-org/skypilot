@@ -37,7 +37,7 @@ tests:
           value: "http://$host/oauth2/auth"
       - equal:
           path: metadata.annotations["nginx.ingress.kubernetes.io/auth-response-headers"]
-          value: "X-Auth-Request-Email, X-Auth-Request-Groups, X-Skypilot-Auth"
+          value: "X-Auth-Request-Email, X-Skypilot-Auth"
       - matchRegex:
           path: metadata.annotations["nginx.ingress.kubernetes.io/auth-snippet"]
           pattern: 'if \(\$http_authorization ~ "\^Bearer sky_\.\+"'
@@ -86,7 +86,7 @@ tests:
           value: "http://$host/oauth2/auth"
       - equal:
           path: metadata.annotations["nginx.ingress.kubernetes.io/auth-response-headers"]
-          value: "X-Auth-Request-Email, X-Auth-Request-Groups, X-Skypilot-Auth"
+          value: "X-Auth-Request-Email, X-Skypilot-Auth"
 
   - it: should enable ingress OAuth2 proxy when auth.oauth is not configured
     set:
@@ -100,6 +100,16 @@ tests:
       - equal:
           path: metadata.annotations["nginx.ingress.kubernetes.io/auth-url"]
           value: "http://$host/oauth2/auth"
+      - equal:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/auth-response-headers"]
+          value: "X-Auth-Request-Email, X-Skypilot-Auth"
+
+  - it: should forward groups only when the ingress requests them
+    set:
+      ingress.enabled: true
+      ingress.oauth2-proxy.enabled: true
+      ingress.oauth2-proxy.scope: "openid email groups"
+    asserts:
       - equal:
           path: metadata.annotations["nginx.ingress.kubernetes.io/auth-response-headers"]
           value: "X-Auth-Request-Email, X-Auth-Request-Groups, X-Skypilot-Auth"

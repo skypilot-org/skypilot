@@ -20,10 +20,20 @@ tests:
           path: data["server.yaml"]
           pattern: 'groups_header_name: "X-Verified-Groups"'
 
-  - it: should configure the built-in ingress groups header
+  - it: should omit the built-in ingress groups header without the groups scope
     set:
       ingress.enabled: true
       ingress.oauth2-proxy.enabled: true
+    asserts:
+      - notMatchRegex:
+          path: data["server.yaml"]
+          pattern: 'groups_header_name: "X-Auth-Request-Groups"'
+
+  - it: should configure the built-in ingress groups header with the groups scope
+    set:
+      ingress.enabled: true
+      ingress.oauth2-proxy.enabled: true
+      ingress.oauth2-proxy.scope: "openid email groups"
     asserts:
       - matchRegex:
           path: data["server.yaml"]

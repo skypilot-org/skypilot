@@ -61,7 +61,7 @@ metadata:
     nginx.ingress.kubernetes.io/auth-url: {{ if index $.Values.ingress "oauth2-proxy" "use-https" | default false }}https{{ else }}http{{ end }}://$host/oauth2/auth
     {{- /* A custom identity header is taken from the oauth2-proxy auth
            response too, so nginx overwrites any client-supplied value. */}}
-    nginx.ingress.kubernetes.io/auth-response-headers: X-Auth-Request-Email, X-Auth-Request-Groups, X-Skypilot-Auth{{ if and $.Values.apiService.authUserHeaderName (ne (lower $.Values.apiService.authUserHeaderName) "x-auth-request-email") }}, {{ $.Values.apiService.authUserHeaderName }}{{ end }}
+    nginx.ingress.kubernetes.io/auth-response-headers: X-Auth-Request-Email{{ if eq (include "skypilot.ingressOAuthGroupsEnabled" $ | trim) "true" }}, X-Auth-Request-Groups{{ end }}, X-Skypilot-Auth{{ if and $.Values.apiService.authUserHeaderName (ne (lower $.Values.apiService.authUserHeaderName) "x-auth-request-email") }}, {{ $.Values.apiService.authUserHeaderName }}{{ end }}
     # Skip OAuth2 authentication for requests with Authorization header (Bearer tokens)
     nginx.ingress.kubernetes.io/auth-snippet: |
       if ($http_authorization ~ "^Bearer sky_.+") {

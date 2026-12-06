@@ -25,6 +25,7 @@ import dataclasses
 import enum
 import functools
 import inspect
+import json
 import multiprocessing
 import os
 import queue as queue_lib
@@ -1103,8 +1104,8 @@ def override_request_env_and_config(
             # add_or_update_user returns the persisted row, which has no
             # groups column by design. Re-attach them from the env so the
             # policy sees what the IdP asserted for THIS request.
-            user.groups = models.parse_groups(
-                request_body.env_vars.get(constants.USER_GROUPS_ENV_VAR))
+            groups = request_body.env_vars.get(constants.USER_GROUPS_ENV_VAR)
+            user.groups = json.loads(groups) if groups is not None else None
             using_remote_api_server = request_body.using_remote_api_server
 
         # Force color to be enabled.
@@ -1781,7 +1782,7 @@ def stamp_request_body(request_body: payloads.RequestBody,
         # Groups are not persisted with the user. A missing assertion must
         # remain distinct from an explicit empty group list.
         if auth_user.groups is not None:
-            request_body.env_vars[constants.USER_GROUPS_ENV_VAR] = ','.join(
+            request_body.env_vars[constants.USER_GROUPS_ENV_VAR] = json.dumps(
                 auth_user.groups)
     else:
         request_body.authenticated = False

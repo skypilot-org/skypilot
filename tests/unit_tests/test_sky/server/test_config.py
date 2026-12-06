@@ -968,6 +968,9 @@ class TestExtractUserFromHeader:
             'X-Auth-Request-Email': 'user@example.com',
             'X-Auth-Request-Groups': 'vision, mlops',
         }
+        request.scope = {
+            'headers': [(b'x-auth-request-groups', b'vision, mlops')]
+        }
         proxy_config = config.ExternalProxyConfig(
             enabled=True,
             header_name='X-Auth-Request-Email',
@@ -982,6 +985,25 @@ class TestExtractUserFromHeader:
         user = _extract_user_from_header(request, proxy_config)
         assert user is not None
         assert user.groups == ['vision', 'mlops']
+
+    def test_extracts_utf8_groups_from_raw_header(self):
+        from sky.server.server import _extract_user_from_header
+
+        request = mock.MagicMock()
+        request.headers = {'X-Auth-Request-Email': 'user@example.com'}
+        request.scope = {
+            'headers': [(b'x-auth-request-groups', 'Équipe'.encode('utf-8'))]
+        }
+        proxy_config = config.ExternalProxyConfig(
+            enabled=True,
+            header_name='X-Auth-Request-Email',
+            header_format='plaintext',
+            groups_header_name='X-Auth-Request-Groups')
+
+        user = _extract_user_from_header(request, proxy_config)
+
+        assert user is not None
+        assert user.groups == ['Équipe']
 
     def test_extract_from_jwt_header(self):
         """Test extracting user from JWT header."""

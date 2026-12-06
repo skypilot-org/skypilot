@@ -3,6 +3,7 @@ import asyncio
 import concurrent.futures
 import functools
 import gc
+import json
 import os
 import pathlib
 import pickle
@@ -2726,6 +2727,16 @@ def test_stamp_keeps_only_remote_env_for_remote_request(monkeypatch):
     assert body.env_vars['SKYPILOT_CLIENT_TYPE'] == 'cli'
     for value in ('server-canary', 'postgresql://pool-secret', 'client-token'):
         assert value not in body.model_dump_json()
+
+
+def test_stamp_preserves_comma_in_authenticated_group(monkeypatch):
+    body = _body_with_server_env(monkeypatch)
+    executor.stamp_request_body(body,
+                                auth_user=models.User(id='abcd1234',
+                                                      name='alice',
+                                                      groups=['team,admin']))
+    assert json.loads(
+        body.env_vars[constants.USER_GROUPS_ENV_VAR]) == ['team,admin']
 
 
 @pytest.mark.parametrize('enforce_containment', [True, False])

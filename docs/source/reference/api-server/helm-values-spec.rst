@@ -1140,7 +1140,9 @@ Default: ``"*"``
 OIDC scopes requested by OAuth2 Proxy. Set this to include ``groups`` when an
 admin policy needs the identity provider's group claim as ``user.groups``; for
 example, ``"openid email profile groups"``. The identity provider must be
-configured to emit that claim. If unset, OAuth2 Proxy uses its default scopes.
+configured to emit that claim. OAuth2 Proxy does not forward an empty group
+claim, so both an empty and an absent claim produce ``user.groups=None``. If
+unset, OAuth2 Proxy uses its default scopes.
 
 Default: ``null``
 
@@ -1353,7 +1355,8 @@ Default: ``'sub'``
 '''''''''''''''''''''''''''''''''''''''
 
 The header containing groups asserted by a trusted external proxy. Leave unset
-when the proxy does not overwrite a groups header.
+when the proxy does not overwrite a groups header. The header format is
+comma-separated values, so group names containing commas are not supported.
 
 Default: ``null``
 
@@ -1829,7 +1832,8 @@ OIDC scopes requested by the deprecated ingress OAuth2 Proxy. Set this to
 include ``groups`` when an admin policy needs the identity provider's group
 claim as ``user.groups``; for example, ``"openid email profile groups"``. The
 identity provider must be configured to emit that claim. If unset, OAuth2
-Proxy uses its default scopes.
+Proxy uses its default scopes. OAuth2 Proxy does not forward an empty group
+claim, so both an empty and an absent claim produce ``user.groups=None``.
 
 Default: ``null``
 

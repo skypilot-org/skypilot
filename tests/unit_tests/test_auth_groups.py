@@ -1,6 +1,7 @@
 """End-to-end check of the groups path, without a server."""
 from sky import models
-from sky.skylet import constants
+from sky.schemas.api import responses
+from sky.server import common
 
 
 def test_parse_groups_distinguishes_absent_from_empty():
@@ -16,19 +17,18 @@ def test_user_carries_groups():
     assert models.User(id='abc').groups is None
 
 
-def test_groups_survive_the_env_round_trip():
-    """This is the part that silently dropped them: auth_user -> env -> worker."""
-    auth_user = models.User(id='abc',
-                            name='x@y.com',
-                            groups=['vision', 'mlops'])
-    env = {}
-    env[constants.USER_GROUPS_ENV_VAR] = (','.join(auth_user.groups)
-                                          if auth_user.groups else '')
-    rebuilt = models.User(id='abc', name='x@y.com')
-    rebuilt.groups = models.parse_groups(env.get(constants.USER_GROUPS_ENV_VAR))
-    assert rebuilt.groups == ['vision', 'mlops']
-
-
 def test_groups_not_persisted_in_to_dict():
     """Group membership belongs to the IdP; a stored copy goes stale silently."""
     assert 'groups' not in models.User(id='a', groups=['x']).to_dict()
+
+
+def test_health_response_does_not_serialize_groups():
+    response = responses.APIHealthResponse(
+        status=common.ApiServerStatus.HEALTHY,
+        user=models.User(id='a', groups=['x']))
+    assert response.model_dump()['user'] == {
+        'id': 'a',
+        'name': None,
+        'user_type': None,
+        'preferred_workspace': None
+    }
