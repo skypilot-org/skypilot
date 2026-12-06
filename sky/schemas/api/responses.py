@@ -90,6 +90,11 @@ class APIHealthResponse(ResponseBaseModel):
     external_proxy_auth_enabled: bool = False
     # Whether telemetry/usage collection is enabled
     telemetry_enabled: bool = True
+
+    @pydantic.field_serializer('user')
+    def _serialize_user(self, user: Optional[models.User]):
+        return user.to_dict() if user is not None else None
+
     # Whether GET /workspaces/config is restricted to admins (config payload
     # includes admin-only secrets). Lets the dashboard hide the config UI for
     # non-admins when enabled.

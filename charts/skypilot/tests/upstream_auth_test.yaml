@@ -151,6 +151,8 @@ tests:
                 key: secret
       - exists:
           path: spec.template.metadata.annotations["checksum/upstream-secret"]
+      - exists:
+          path: spec.template.metadata.annotations["checksum/server-config"]
 
   - it: does not derive the secret from the htpasswd hash
     template: templates/upstream-secret.yaml
@@ -224,11 +226,12 @@ tests:
       ingress.oauth2-proxy.oidc-issuer-url: https://idp.example.com
       ingress.oauth2-proxy.client-id: id
       ingress.oauth2-proxy.client-secret: secret
+      ingress.oauth2-proxy.scope: "openid email groups"
       apiService.authUserHeaderName: X-Auth-Request-User
     asserts:
       - equal:
           path: metadata.annotations["nginx.ingress.kubernetes.io/auth-response-headers"]
-          value: X-Auth-Request-Email, X-Skypilot-Auth, X-Auth-Request-User
+          value: X-Auth-Request-Email, X-Auth-Request-Groups, X-Skypilot-Auth, X-Auth-Request-User
 
   - it: upgrading with --reuse-values from a chart without upstreamAuthEnabled keeps the check on
     set:
