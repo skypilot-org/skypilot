@@ -45,6 +45,7 @@ def _node(gpu_name, gpu_count, efa_count, label_key=_GPU_LABEL):
     node.status.allocatable = allocatable
     node.is_ready.return_value = True
     node.is_cordoned.return_value = False
+    node.get_taints.return_value = []
     return node
 
 
@@ -53,7 +54,10 @@ def _detect(nodes,
             acc_count,
             label_values,
             autoscaler=None,
-            label_key=_GPU_LABEL):
+            label_key=_GPU_LABEL,
+            spot_label_key=None,
+            spot_label_value=None,
+            pod_tolerations=None):
     with mock.patch.object(ck.kubernetes_utils,
                            'get_kubernetes_nodes',
                            return_value=nodes), \
@@ -67,7 +71,10 @@ def _detect(nodes,
             _GPU_RESOURCE,
             acc_count=acc_count,
             acc_type=acc_type,
-            k8s_acc_label_values=label_values)
+            k8s_acc_label_values=label_values,
+            spot_label_key=spot_label_key,
+            spot_label_value=spot_label_value,
+            pod_tolerations=pod_tolerations)
 
 
 def test_warm_node_of_a_different_accelerator_is_not_used():
@@ -140,7 +147,7 @@ def test_matching_accelerator_among_several_warm_nodes():
 def test_unavailable_matching_node_does_not_hide_a_schedulable_node(
         not_ready, cordoned):
     """A NotReady or cordoned node must not determine the EFA request."""
-    unavailable = _node('l4', 8, None)
+    unavailable = _node('l4', 8, 32)
     unavailable.is_ready.return_value = not not_ready
     unavailable.is_cordoned.return_value = cordoned
     _, meta = _detect([unavailable, _node('l4', 8, 1)],
@@ -148,6 +155,17 @@ def test_unavailable_matching_node_does_not_hide_a_schedulable_node(
                       acc_count=8,
                       label_values=['l4'])
     assert meta == {'efa_count': 1}
+
+
+def test_provider_detection_ignores_node_availability():
+    unavailable = _node('h100', 8, 32)
+    unavailable.is_ready.return_value = False
+    net, meta = _detect([unavailable],
+                        acc_type=None,
+                        acc_count=None,
+                        label_values=None)
+    assert (net, meta) == (ck.KubernetesHighPerformanceNetworkType.AWS_EFA,
+                           None)
 
 
 @pytest.mark.parametrize('label_value', ['', 'not-an-accelerator'])
@@ -208,3 +226,79 @@ def test_non_efa_node_does_not_hide_later_efa_node():
     assert (net, meta) == (ck.KubernetesHighPerformanceNetworkType.AWS_EFA, {
         'efa_count': 32
     })
+
+
+def test_tainted_non_efa_node_uses_catalog_fallback():
+    node = _node('h100', 8, None)
+    node.get_taints.return_value = [{'tolerated': False}]
+    with mock.patch.object(ck.Kubernetes,
+                           '_derive_efa_count_from_catalog',
+                           return_value=32) as derived:
+        net, meta = _detect([node],
+                            acc_type='H100',
+                            acc_count=8,
+                            label_values=['h100'],
+                            autoscaler='karpenter')
+    derived.assert_called_once_with('H100', 8)
+    assert (net, meta) == (ck.KubernetesHighPerformanceNetworkType.AWS_EFA, {
+        'efa_count': 32
+    })
+
+
+def test_task_tolerated_non_efa_node_blocks_catalog_fallback():
+    node = _node('h100', 8, None)
+    tolerations = [{'key': 'reserved', 'effect': 'NoSchedule'}]
+    node.get_taints.return_value = [{'tolerated': True}]
+    with mock.patch.object(ck.Kubernetes,
+                           '_derive_efa_count_from_catalog',
+                           return_value=32) as derived:
+        net, meta = _detect([node],
+                            acc_type='H100',
+                            acc_count=8,
+                            label_values=['h100'],
+                            autoscaler='karpenter',
+                            pod_tolerations=tolerations)
+    derived.assert_not_called()
+    node.get_taints.assert_called_once_with(
+        exclude_cordon=True,
+        exclude_not_ready=True,
+        exclude_effects=['PreferNoSchedule'],
+        exclude_keys=ck.kubernetes_utils.get_handled_taint_keys(),
+        tolerations=tolerations)
+    assert (net, meta) == (ck.KubernetesHighPerformanceNetworkType.NONE, None)
+
+
+def test_empty_task_tolerations_do_not_use_configured_tolerations():
+    node = _node('h100', 8, None)
+    node.get_taints.return_value = [{'tolerated': False}]
+    with mock.patch.object(ck.kubernetes_utils,
+                           'get_configured_tolerations',
+                           return_value=[{'key': 'reserved'}]) as configured, \
+         mock.patch.object(ck.Kubernetes,
+                           '_derive_efa_count_from_catalog',
+                           return_value=32) as derived:
+        net, meta = _detect([node],
+                            acc_type='H100',
+                            acc_count=8,
+                            label_values=['h100'],
+                            autoscaler='karpenter',
+                            pod_tolerations=[])
+    configured.assert_not_called()
+    derived.assert_called_once_with('H100', 8)
+    assert (net, meta) == (ck.KubernetesHighPerformanceNetworkType.AWS_EFA, {
+        'efa_count': 32
+    })
+
+
+def test_spot_request_ignores_on_demand_efa_node():
+    on_demand = _node('h200', 8, 32)
+    on_demand.metadata.labels['karpenter.sh/capacity-type'] = 'on-demand'
+    spot = _node('h200', 8, 16)
+    spot.metadata.labels['karpenter.sh/capacity-type'] = 'spot'
+    _, meta = _detect([on_demand, spot],
+                      acc_type='H200',
+                      acc_count=8,
+                      label_values=['h200'],
+                      spot_label_key='karpenter.sh/capacity-type',
+                      spot_label_value='spot')
+    assert meta == {'efa_count': 16}

@@ -872,7 +872,21 @@ class TestKubernetesSecurityContextMerging(unittest.TestCase):
         gpu_resources.use_spot = False
         gpu_resources.region = "nebius-context"
         gpu_resources.zone = None
-        gpu_resources.cluster_config_overrides = {}
+        tolerations = [{
+            'key': 'reserved',
+            'operator': 'Equal',
+            'value': 'efa',
+            'effect': 'NoSchedule',
+        }]
+        gpu_resources.cluster_config_overrides = {
+            'kubernetes': {
+                'pod_config': {
+                    'spec': {
+                        'tolerations': tolerations,
+                    },
+                },
+            },
+        }
         gpu_resources.image_id = None
 
         # Mock the assert_launchable method to return itself
@@ -950,6 +964,10 @@ class TestKubernetesSecurityContextMerging(unittest.TestCase):
         self.assertEqual(deploy_vars['k8s_acc_label_values'], ['H100'])
         self.assertEqual(deploy_vars['k8s_resource_key'], 'nvidia.com/gpu')
         self.assertFalse(deploy_vars['tpu_requested'])  # H100 is GPU, not TPU
+        deploy_call = next(
+            call for call in mock_detect_network_type.call_args_list
+            if len(call.args) > 2)
+        self.assertEqual(deploy_call.args[-1], tolerations)
 
     @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
     @patch('sky.provision.kubernetes.utils.get_current_kube_config_context_name'

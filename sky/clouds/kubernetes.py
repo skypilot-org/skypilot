@@ -1257,6 +1257,10 @@ class Kubernetes(clouds.Cloud):
             is_controller = False
 
         fuse_device_required = bool(resources.requires_fuse)
+        effective_pod_config = kubernetes_utils.resolve_effective_pod_config(
+            resources.cluster_config_overrides, self, context)
+        pod_tolerations = effective_pod_config.get('spec',
+                                                   {}).get('tolerations', [])
 
         # Configure spot labels, if requested and supported
         spot_label_key, spot_label_value = None, None
@@ -1270,7 +1274,8 @@ class Kubernetes(clouds.Cloud):
 
         network_type, metadata = self._detect_network_type(
             context, resources.network_tier, k8s_acc_label_key,
-            k8s_resource_key, acc_count, acc_type, k8s_acc_label_values)
+            k8s_resource_key, acc_count, acc_type, k8s_acc_label_values,
+            spot_label_key, spot_label_value, pod_tolerations)
         oci_roce_enabled = (
             network_type == KubernetesHighPerformanceNetworkType.OCI_ROCE)
         # The NCCL profile picked below depends on it: a pod holding SR-IOV
@@ -1448,8 +1453,7 @@ class Kubernetes(clouds.Cloud):
         # host namespace can opt out with `hostNetwork: false`. This value is
         # also what gates `hostNetwork` in kubernetes-ray.yml.j2, so the pod
         # and the probe can no longer disagree about which mode it is in.
-        merged_pod_config = kubernetes_utils.resolve_effective_pod_config(
-            resources.cluster_config_overrides, self, context)
+        merged_pod_config = effective_pod_config
 
         # Check if this cluster supports high performance networking and
         # configure appropriate settings for different cluster types
@@ -2331,6 +2335,9 @@ class Kubernetes(clouds.Cloud):
         acc_count: Optional[int] = None,
         acc_type: Optional[str] = None,
         k8s_acc_label_values: Optional[List[str]] = None,
+        spot_label_key: Optional[str] = None,
+        spot_label_value: Optional[str] = None,
+        pod_tolerations: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[KubernetesHighPerformanceNetworkType, Optional[Dict[str, Any]]]:
         """Detect the type of Kubernetes network based on node labels.
 
@@ -2348,6 +2355,9 @@ class Kubernetes(clouds.Cloud):
                 required node affinity pins to. A warm node whose label value
                 is not one of them can never host the pod, so it is not used
                 to size EFA.
+            spot_label_key: The node-label key required for a Spot pod.
+            spot_label_value: The required value of spot_label_key.
+            pod_tolerations: Effective tolerations for the rendered pod.
 
         Returns:
             A tuple of (network_type, metadata).
@@ -2366,6 +2376,9 @@ class Kubernetes(clouds.Cloud):
         # nodes are up -- letting the fallback below still derive an EFA count.
         saw_aws_efa_node = False
         saw_matching_non_efa_node = False
+        if pod_tolerations is None:
+            pod_tolerations = kubernetes_utils.get_configured_tolerations(
+                context)
 
         try:
             nodes = kubernetes_utils.get_kubernetes_nodes(
@@ -2401,13 +2414,21 @@ class Kubernetes(clouds.Cloud):
                             network_type = (
                                 KubernetesHighPerformanceNetworkType.AWS_EFA)
                             saw_aws_efa_node = True
-                            if not node_is_schedulable:
-                                break
                             metadata: Optional[Dict[str, Any]] = None
-                            # Only check for AWS EFA count if GPU is specified
                             if (not k8s_acc_label_key or not k8s_resource_key or
                                     not acc_count):
                                 return (network_type, metadata)
+                            node_is_tainted = (
+                                kubernetes_utils.has_untolerated_taint(
+                                    node.get_taints(
+                                        exclude_cordon=True,
+                                        exclude_not_ready=True,
+                                        exclude_effects=['PreferNoSchedule'],
+                                        exclude_keys=kubernetes_utils.
+                                        get_handled_taint_keys(),
+                                        tolerations=pod_tolerations)))
+                            if not node_is_schedulable or node_is_tainted:
+                                break
                             if (k8s_acc_label_key not in node.metadata.labels or
                                     k8s_resource_key
                                     not in node.status.allocatable or
@@ -2423,6 +2444,10 @@ class Kubernetes(clouds.Cloud):
                             if (k8s_acc_label_values is not None and
                                     node.metadata.labels[k8s_acc_label_key]
                                     not in k8s_acc_label_values):
+                                continue
+                            if (spot_label_key is not None and
+                                    node.metadata.labels.get(spot_label_key) !=
+                                    spot_label_value):
                                 continue
                             # Calculate EFA count proportionally
                             if AWS_EFA_RESOURCE_KEY in node.status.allocatable:
