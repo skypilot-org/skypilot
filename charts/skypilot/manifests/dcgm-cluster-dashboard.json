@@ -283,7 +283,7 @@
           },
           "editorMode": "code",
           "exemplar": false,
-          "expr": "sum(avg by (node, gpu, cluster) (increase(DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[1h]))) / 3600000",
+          "expr": "sum(sum_over_time((avg by (node, gpu, cluster) (DCGM_FI_DEV_POWER_USAGE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}))[1h:1m])) / 60",
           "instant": false,
           "interval": "",
           "legendFormat": "Last 1h",
@@ -296,7 +296,7 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "sum(avg by (node, gpu, cluster) (increase(DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}[24h]))) / 3600000",
+          "expr": "sum(sum_over_time((avg by (node, gpu, cluster) (DCGM_FI_DEV_POWER_USAGE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}))[24h:1m])) / 60",
           "hide": false,
           "instant": false,
           "legendFormat": "Last 24h",
