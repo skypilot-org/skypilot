@@ -99,6 +99,31 @@ def _list_templates() -> List[Dict[str, Any]]:
     return runpod.rest_list('/templates', 'templates')
 
 
+def _get_port2endpoint_from_graphql(pod_id: str) -> Dict[int, Dict[str, Any]]:
+    """Returns a pod's public TCP port mappings from the GraphQL API.
+
+    Used when the v2 API returns no port mappings for a RUNNING pod. Returns
+    an empty dict if the query fails or the ports are not assigned yet.
+    """
+    try:
+        pod = runpod.runpod.get_pod(pod_id) or {}
+    except Exception as e:  # pylint: disable=broad-except
+        logger.debug(f'Failed to get the ports of RunPod pod {pod_id} '
+                     f'from the GraphQL API: {e}')
+        return {}
+    port2endpoint: Dict[int, Dict[str, Any]] = {}
+    for port in (pod.get('runtime') or {}).get('ports') or []:
+        if (port.get('type') != 'tcp' or not port.get('isIpPublic') or
+                port.get('ip') is None or port.get('privatePort') is None or
+                port.get('publicPort') is None):
+            continue
+        port2endpoint[int(port['privatePort'])] = {
+            'host': port['ip'],
+            'port': int(port['publicPort']),
+        }
+    return port2endpoint
+
+
 def _parse_pod(pod: Dict[str, Any]) -> Dict[str, Any]:
     """Converts a v2 pod object into the provisioner's instance info."""
     info: Dict[str, Any] = {
@@ -123,6 +148,12 @@ def _parse_pod(pod: Dict[str, Any]) -> Dict[str, Any]:
             'host': port['ip'],
             'port': port['public'],
         }
+    if not info['port2endpoint']:
+        # The v2 API can leave ``runtime.ports`` (and ``ssh.direct``) empty
+        # for a RUNNING pod whose ports are already mapped, which made
+        # provisioning wait forever and ``sky status --endpoint`` time out.
+        # The GraphQL API still reports the mappings, so fall back to it.
+        info['port2endpoint'] = _get_port2endpoint_from_graphql(pod['id'])
     ssh = (pod.get('ssh') or {}).get('direct')
     if ssh is None and 22 in info['port2endpoint']:
         ssh = info['port2endpoint'][22]
