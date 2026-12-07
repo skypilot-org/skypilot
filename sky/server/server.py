@@ -5024,7 +5024,6 @@ def _init_internal_auth(deploy: bool, host: str, port: int) -> None:
     os.environ[constants.ENV_VAR_INTERNAL_AUTH_PORT] = str(port)
     local_only = not common.mount_containment_enforced(deploy, host)
     os.environ[constants.ENV_VAR_SERVER_LOCAL_ONLY] = '1' if local_only else '0'
-    common.warn_if_auth_on_local_only(deploy, host, dict(os.environ))
 
 
 if __name__ == '__main__':

@@ -1214,6 +1214,11 @@ def _start_api_server(deploy: bool = False,
         if metrics_port is not None:
             args += [f'--metrics-port={metrics_port}']
 
+        warn_env = dict(os.environ)
+        if enable_basic_auth:
+            warn_env[constants.ENV_VAR_ENABLE_BASIC_AUTH] = 'true'
+        warn_if_auth_on_local_only(deploy, host, warn_env)
+
         if foreground:
             # Replaces the current process with the API server
             os.environ[constants.ENV_VAR_IS_SKYPILOT_SERVER] = 'true'
@@ -1248,8 +1253,6 @@ def _start_api_server(deploy: bool = False,
         # the API server.
         if enable_basic_auth:
             server_env[constants.ENV_VAR_ENABLE_BASIC_AUTH] = 'true'
-        # The server logs it too, but only to its log file in this mode.
-        warn_if_auth_on_local_only(deploy, host, server_env)
         _set_metrics_env_var(server_env, metrics, deploy)
         with open(log_path, 'w', encoding='utf-8') as log_file:
             # Because the log file is opened using a with statement, it may seem
@@ -1518,15 +1521,15 @@ def warn_if_auth_on_local_only(deploy: bool, host: str, env: Dict[str,
 
     Such a server trusts loopback callers (see `is_trusted_local_request`).
     """
-    basic_auth = (env.get(constants.ENV_VAR_ENABLE_BASIC_AUTH,
-                          'false').lower() == 'true' and
-                  env.get(constants.SKYPILOT_DISABLE_BASIC_AUTH_MIDDLEWARE,
-                          'false').lower() != 'true')
+    # Auth plugins that replace the basic auth middleware keep this env var on
+    # and also trust loopback callers.
+    basic_auth = env.get(constants.ENV_VAR_ENABLE_BASIC_AUTH,
+                         'false').lower() == 'true'
     oauth2 = env.get(server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR,
                      'false') == 'true'
     if (basic_auth or oauth2) and not mount_containment_enforced(deploy, host):
         logger.warning(
-            'Basic auth or OAuth2 is enabled, but this API server runs '
+            'Authentication is enabled, but this API server runs '
             'without --deploy on a loopback address, so connections from '
             'this host skip authentication, including connections through a '
             'reverse proxy on this host that does not add proxy headers such '

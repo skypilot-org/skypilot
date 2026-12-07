@@ -707,10 +707,12 @@ def test_start_api_server_polls_reachable_host(monkeypatch, host,
     mock_health.assert_called_once_with(expected_dial_url)
 
 
+@pytest.mark.parametrize('foreground', [False, True])
 @pytest.mark.parametrize('enable_basic_auth', [True, False])
 def test_start_api_server_warns_auth_on_local_only(monkeypatch,
-                                                   enable_basic_auth):
-    """A background server logs only to its file, so the CLI warns too."""
+                                                   enable_basic_auth,
+                                                   foreground):
+    """The CLI warns in both modes; a background server logs only to a file."""
     _isolate_server_url(monkeypatch)
     for var in (constants.ENV_VAR_ENABLE_BASIC_AUTH,
                 constants.SKYPILOT_DISABLE_BASIC_AUTH_MIDDLEWARE,
@@ -729,11 +731,27 @@ def test_start_api_server_warns_auth_on_local_only(monkeypatch,
         common, 'check_server_healthy',
         mock.Mock(return_value=(ApiServerStatus.HEALTHY, status_info)))
 
-    with mock.patch('builtins.open', mock.mock_open()), \
+    class _Exec(Exception):
+        pass
+
+    def _execvp(*args):
+        raise _Exec()
+
+    monkeypatch.setattr(common.os, 'execvp', _execvp)
+
+    # Foreground mode edits os.environ before exec.
+    with mock.patch.dict(os.environ), \
+            mock.patch('builtins.open', mock.mock_open()), \
             mock.patch.object(common, 'logger') as mock_logger:
-        common._start_api_server(deploy=False,
-                                 host='127.0.0.1',
-                                 enable_basic_auth=enable_basic_auth)
+        execed = False
+        try:
+            common._start_api_server(deploy=False,
+                                     host='127.0.0.1',
+                                     foreground=foreground,
+                                     enable_basic_auth=enable_basic_auth)
+        except _Exec:
+            execed = True
+    assert execed == foreground
 
     warned = any('--deploy' in str(call.args[0])
                  for call in mock_logger.warning.call_args_list)
