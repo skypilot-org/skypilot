@@ -28,6 +28,7 @@ import inspect
 import multiprocessing
 import os
 import queue as queue_lib
+import re
 import signal
 import sys
 import threading
@@ -970,6 +971,17 @@ _REMOTE_REQUEST_ENV_VARS = frozenset({
     env_options.Options.SHOW_DEBUG_INFO.env_key,
 })
 
+# Usage-attribution values have a fixed shape from every real client (uuid4,
+# 8-hex hash, short client tag). A remote value that does not fit is dropped
+# rather than forwarded, so no later shell or template sink ever sees it.
+_REMOTE_REQUEST_ENV_VALUE_CHECKS: Dict[str, Callable[[str], bool]] = {
+    usage_constants.USAGE_RUN_ID_ENV_VAR: lambda v: re.fullmatch(
+        r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', v) is not None,
+    constants.CLIENT_USER_HASH_ENV_VAR: common_utils.is_valid_user_hash,
+    'SKYPILOT_CLIENT_TYPE': lambda v: re.fullmatch(
+        r'[A-Za-z0-9][A-Za-z0-9._-]{0,31}', v) is not None,
+}
+
 
 def _sanitize_request_env_vars(env_vars: Dict[str, str],
                                from_loopback: bool) -> Dict[str, str]:
@@ -1000,8 +1012,25 @@ def _sanitize_request_env_vars(env_vars: Dict[str, str],
     any other server setting must come from the server, not from a client.
     """
     if not from_loopback:
-        return {
+        allowed = {
             k: v for k, v in env_vars.items() if k in _REMOTE_REQUEST_ENV_VARS
+        }
+        # Defense in depth: these values (identity, usage attribution) flow into
+        # the controller launch script, including the controller task's YAML
+        # `envs:` block, which already escapes them via the sky_yaml_scalar
+        # filter. Reject a value carrying a control or line-break character here
+        # too, as a second layer, rather than forward it.
+        for k, v in allowed.items():
+            if isinstance(
+                    v, str) and common_utils.contains_control_or_line_break(v):
+                raise ValueError(
+                    f'Request environment variable {k!r} contains a control '
+                    'character and will not be forwarded to the server.')
+        return {
+            k: v
+            for k, v in allowed.items()
+            if k not in _REMOTE_REQUEST_ENV_VALUE_CHECKS or
+            (isinstance(v, str) and _REMOTE_REQUEST_ENV_VALUE_CHECKS[k](v))
         }
     # On a loopback single-user server the client and server are the same
     # user, so credential overrides are same-user and allowed; on a deployed or

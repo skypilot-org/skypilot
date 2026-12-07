@@ -379,7 +379,7 @@ envs:
   HF_HUB_ENABLE_HF_TRANSFER: "1"
 
 setup: |
-  pip install "ray[default,train]" torch transformers
+  pip install "ray[default,train]<2.61" torch transformers
 
 run: |
   head_ip=$(echo "$SKYPILOT_NODE_IPS" | head -n1)
