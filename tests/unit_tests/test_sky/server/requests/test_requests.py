@@ -326,6 +326,32 @@ async def test_set_request_failed_if_active(conditional_backend, status):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('recreated', [False, True])
+async def test_set_request_failed_if_active_checks_created_at(
+        conditional_backend, recreated):
+    """Only the row the caller started from is failed.
+
+    A row deleted and created again under the same id is a different run,
+    e.g. a daemon another API server restarted, and must be left alone.
+    """
+    await _create_request(RequestStatus.RUNNING)
+    started = await requests.get_request_async('cond-request',
+                                               fields=['created_at'])
+    assert started is not None
+    created_at = started.created_at
+    if recreated:
+        created_at -= 60
+
+    failed = await asyncio.to_thread(requests.set_request_failed_if_active,
+                                     'cond-request', ValueError('Boom'),
+                                     created_at)
+
+    assert failed == (not recreated)
+    expected = RequestStatus.RUNNING if recreated else RequestStatus.FAILED
+    assert await _status() == expected
+
+
+@pytest.mark.asyncio
 async def test_noop_update_is_logged(conditional_backend, monkeypatch):
     monkeypatch.setattr(requests.sky_logging, 'logging_enabled',
                         lambda *_: True)
