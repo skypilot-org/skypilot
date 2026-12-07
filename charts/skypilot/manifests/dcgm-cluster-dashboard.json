@@ -283,7 +283,7 @@
           },
           "editorMode": "code",
           "exemplar": false,
-          "expr": "sum(increase(avg by (node, gpu, cluster) ((DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} or DCGM_FI_DEV_GPU_ENERGY_JOULES_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} * 1000)))[1h]) / 3600000)",
+          "expr": "sum(increase(avg by (node, gpu, cluster) ((DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} or DCGM_FI_DEV_GPU_ENERGY_JOULES_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} * 1000))[1h:])) / 3600000",
           "instant": false,
           "interval": "",
           "legendFormat": "Last 1h",
@@ -296,7 +296,7 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "sum(increase(avg by (node, gpu, cluster) ((DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} or DCGM_FI_DEV_GPU_ENERGY_JOULES_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} * 1000)))[24h]) / 3600000)",
+          "expr": "sum(increase(avg by (node, gpu, cluster) ((DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} or DCGM_FI_DEV_GPU_ENERGY_JOULES_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} * 1000))[24h:])) / 3600000",
           "hide": false,
           "instant": false,
           "legendFormat": "Last 24h",
