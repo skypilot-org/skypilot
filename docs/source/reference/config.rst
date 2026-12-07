@@ -3358,7 +3358,8 @@ Default: ``true``.
 ~~~~~~~~~~~~~~~~~~~~~~~
 
 For Nebius spot launches, map each region and compute platform to an existing
-Nebius pricing policy ID. The policy caps the price per GPU-hour across all
+`Nebius pricing policy <https://docs.nebius.com/signup-billing/manage-pricing-policy>`_
+ID. The policy caps the price per GPU-hour across all
 presets of that platform, including multi-GPU presets.
 
 .. code-block:: yaml
