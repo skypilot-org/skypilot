@@ -99,14 +99,17 @@ echo -e "${GREEN}Ray ${INSTALLED_RAY_VERSION} is installed.${NC}"
 # Ray 2.61+ enables token auth by default: `ray start` and every client fail
 # unless the same token is on all nodes, or auth is disabled everywhere.
 # `ray get-auth-token` (no --generate) is the same token lookup `ray start` uses.
+# Keep only its stderr: stdout is the token.
 if [ "$(printf '%s\n' 2.61 "${INSTALLED_RAY_VERSION}" | sort -V | head -n1)" = "2.61" ] && \
     [ "$(printf '%s' "${RAY_AUTH_MODE:-}" | tr '[:upper:]' '[:lower:]')" != "disabled" ] && \
-    ! run_ray get-auth-token >/dev/null 2>&1; then
+    ! RAY_AUTH_ERR=$(run_ray get-auth-token 2>&1 >/dev/null); then
     echo -e "${RED}Error: Ray ${INSTALLED_RAY_VERSION} requires an auth token, but none is configured.${NC}"
+    echo -e "${RED}Ray: $(echo "${RAY_AUTH_ERR}" | tail -n 1)${NC}"
     echo -e "${RED}Do one of the following on every node, and for every Ray client (e.g., ray.init(), ray job submit):${NC}"
     echo -e "${RED}  - Install ray<2.61.${NC}"
     echo -e "${RED}  - Set RAY_AUTH_MODE=disabled in the task's envs, so every node and later exec gets it.${NC}"
-    echo -e "${RED}  - Put the same token at ~/.ray/auth_token (see 'ray get-auth-token --generate').${NC}"
+    echo -e "${RED}  - Set the same RAY_AUTH_TOKEN in the task's envs or secrets (see 'ray get-auth-token --generate').${NC}"
+    echo -e "${RED}  - Put the same token at ~/.ray/auth_token.${NC}"
     exit 1
 fi
 
