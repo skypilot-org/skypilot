@@ -55,13 +55,14 @@ class TestExtractLinksFromLines:
                                                    existing=dict(existing))
         assert links == existing
 
-    def test_one_url_can_match_more_than_one_label(self):
+    def test_each_label_keeps_its_first_matching_url(self):
         patterns = _builtin_patterns()
         patterns['Training run'] = re.compile(r'^https://wandb\.ai/')
-        assert log_links.extract_links_from_lines([WANDB_LINE], patterns) == {
-            'W&B Run': WANDB_URL,
-            'Training run': WANDB_URL,
-        }
+        later_line = ('wandb: View run at: '
+                      'https://wandb.ai/test-entity/test-project/runs/later')
+        links = log_links.extract_links_from_lines([WANDB_LINE, later_line],
+                                                   patterns)
+        assert links == {'W&B Run': WANDB_URL, 'Training run': WANDB_URL}
 
     def test_no_patterns_returns_empty(self):
         assert not log_links.extract_links_from_lines([WANDB_LINE], {})

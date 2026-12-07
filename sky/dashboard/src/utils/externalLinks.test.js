@@ -28,12 +28,15 @@ const WANDB_LINE =
   WANDB_URL;
 
 describe('extractLinksFromLogs', () => {
-  it('uses the same URL for every matching label', () => {
+  it('keeps the first matching URL for every label', () => {
     const patterns = {
       ...BUILTIN_URL_PATTERNS,
       'Training run': /^https:\/\/wandb\.ai\//,
     };
-    expect(extractLinksFromLogs([WANDB_LINE], patterns, {})).toEqual({
+    const laterLine =
+      'wandb: View run at: https://wandb.ai/test-entity/test-project/runs/later';
+    const links = extractLinksFromLogs([WANDB_LINE, laterLine], patterns, {});
+    expect(links).toEqual({
       'W&B Run': WANDB_URL,
       'Training run': WANDB_URL,
     });
