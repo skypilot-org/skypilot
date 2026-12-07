@@ -1636,7 +1636,7 @@ resources:
   accelerators: A100:4
 
 setup: |
-  pip install "ray[train]" torch torchvision
+  pip install "ray[train]<2.61" torch torchvision
   pip install transformers datasets
 
 run: |

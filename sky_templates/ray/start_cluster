@@ -99,7 +99,8 @@ echo -e "${GREEN}Ray ${INSTALLED_RAY_VERSION} is installed.${NC}"
 # Ray 2.61+ enables token auth by default: `ray start` and every client fail
 # unless the same token is on all nodes, or auth is disabled everywhere.
 if [ "$(printf '%s\n' 2.61 "${INSTALLED_RAY_VERSION}" | sort -V | head -n1)" = "2.61" ] && \
-    [ "${RAY_AUTH_MODE:-}" != "disabled" ] && [ -z "${RAY_AUTH_TOKEN:-}" ] && \
+    [ "$(printf '%s' "${RAY_AUTH_MODE:-}" | tr '[:upper:]' '[:lower:]')" != "disabled" ] && \
+    [ -z "${RAY_AUTH_TOKEN:-}" ] && \
     [ -z "${RAY_AUTH_TOKEN_PATH:-}" ] && [ ! -s "${HOME}/.ray/auth_token" ]; then
     echo -e "${RED}Error: Ray ${INSTALLED_RAY_VERSION} requires an auth token, but none is configured.${NC}"
     echo -e "${RED}Do one of the following on every node, and for every Ray client (e.g., ray.init(), ray job submit):${NC}"
