@@ -3847,9 +3847,40 @@ class TestGetPodMissingReason:
             raise make_error()
 
         monkeypatch.setattr(instance, '_get_pod_events', fail)
-        assert instance._get_pod_missing_reason('ctx', 'ns', 'cn', 'pod-0',
-                                                True) is None
+        assert instance._get_missing_pod_reasons('ctx', 'ns', 'cn',
+                                                 ['pod-0']) == {
+                                                     'pod-0': None
+                                                 }
         gus.add_cluster_event.assert_not_called()
+
+    def test_lookups_stop_after_the_first_failure(self, monkeypatch):
+        """Every lookup lists events in the same namespace, so after one
+        fails the rest are skipped instead of each waiting for its own
+        timeout. Reasons found before the failure are kept."""
+        self._setup(monkeypatch, [
+            self._make_event(
+                'Stopped', 'Exceeded the PodsReady timeout default/wl', at=20),
+        ])
+        looked_up = []
+        real_get_pod_events = instance._get_pod_events
+
+        def fail_after_the_first(context, namespace, pod_name):
+            looked_up.append(pod_name)
+            if len(looked_up) > 1:
+                raise kubernetes.api_exception()(status=504,
+                                                 reason='Gateway Timeout')
+            return real_get_pod_events(context, namespace, pod_name)
+
+        monkeypatch.setattr(instance, '_get_pod_events', fail_after_the_first)
+        assert instance._get_missing_pod_reasons(
+            'ctx', 'ns', 'cn', ['pod-0', 'pod-1', 'pod-2', 'pod-3']) == {
+                'pod-0': ('Stopped by Kueue: Exceeded the PodsReady timeout '
+                          'default/wl'),
+                'pod-1': None,
+                'pod-2': None,
+                'pod-3': None,
+            }
+        assert looked_up == ['pod-0', 'pod-1']
 
     def test_a_failed_node_lookup_keeps_the_pods_own_reason(self, monkeypatch):
         gus = self._setup(monkeypatch, [
@@ -3877,12 +3908,19 @@ class TestGetPodMissingReason:
         ]
 
 
+@pytest.mark.parametrize('pod_names', [
+    ['test-cluster-head'],
+    ['test-cluster-head', 'test-cluster-worker1', 'test-cluster-worker2'],
+],
+                         ids=['one_pod', 'three_pods'])
 def test_query_instances_reports_a_pod_missing_when_its_events_time_out(
-        monkeypatch):
+        monkeypatch, pod_names):
     """A missing pod is reported as gone even when its events cannot be read.
 
     The status check raised instead, so a managed job whose pod was preempted
     was never recovered for as long as the events lookup kept timing out.
+    With several missing pods only the first is looked up: the others would
+    time out the same way, each after its own timeout.
     """
     monkeypatch.setattr(instance, 'list_namespaced_pod', lambda *a, **kw: [])
     monkeypatch.setattr(
@@ -3891,9 +3929,11 @@ def test_query_instances_reports_a_pod_missing_when_its_events_time_out(
     monkeypatch.setattr(
         'sky.provision.kubernetes.utils.get_control_context_from_config',
         lambda *args: 'test-context')
+    looked_up = []
 
-    def time_out(*args, **kwargs):
-        del args, kwargs
+    def time_out(context, namespace, pod_name):
+        del context, namespace
+        looked_up.append(pod_name)
         raise kubernetes.api_exception()(status=504, reason='Gateway Timeout')
 
     monkeypatch.setattr(instance, '_get_pod_events', time_out)
@@ -3902,10 +3942,10 @@ def test_query_instances_reports_a_pod_missing_when_its_events_time_out(
         'services': [{
             'spec': {
                 'selector': {
-                    'component': 'test-cluster-head'
+                    'component': name
                 }
             }
-        }],
+        } for name in pod_names],
     }
 
     assert instance.query_instances(
@@ -3913,12 +3953,14 @@ def test_query_instances_reports_a_pod_missing_when_its_events_time_out(
         cluster_name_on_cloud='test-cluster-on-cloud',
         provider_config=provider_config,
         non_terminated_only=False) == {
-            'test-cluster-head': (None, None)
+            name: (None, None) for name in pod_names
         }
+    assert looked_up == ['test-cluster-head']
     assert instance.query_instances(
         cluster_name='test-cluster',
         cluster_name_on_cloud='test-cluster-on-cloud',
         provider_config=provider_config) == {}
+    assert looked_up == ['test-cluster-head', 'test-cluster-head']
 
 
 # ---------------------------------------------------------------------------

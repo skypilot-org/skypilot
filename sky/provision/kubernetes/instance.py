@@ -1871,16 +1871,13 @@ def _wait_for_pods_to_run(namespace, context, cluster_name, new_pods):
             # TODO(kevin): Should we take provision_timeout into account here,
             # instead of hardcoding the number of retries?
             if missing_pods_retry >= _MAX_MISSING_PODS_RETRIES:
-                first_pod = True
                 missing_pod_reasons: List[str] = []
-                for pod_name in sorted(missing_pod_names):
-                    reason = _get_pod_missing_reason(context, namespace,
-                                                     cluster_name, pod_name,
-                                                     first_pod)
+                for pod_name, reason in _get_missing_pod_reasons(
+                        context, namespace, cluster_name,
+                        sorted(missing_pod_names)).items():
                     logger.warning(f'Pod {pod_name} missing: {reason}')
                     if reason is not None:
                         missing_pod_reasons.append(f'{pod_name}: {reason}')
-                    first_pod = False
                 # Surface whatever the events said. Without this the only
                 # signal is the generic sentence below, which reads the same
                 # whether the pod was evicted, deleted by another controller,
@@ -1889,10 +1886,11 @@ def _wait_for_pods_to_run(namespace, context, cluster_name, new_pods):
                     missing_detail = '; '.join(missing_pod_reasons)
                 else:
                     # A reason of None does not mean the pod had no events:
-                    # _get_pod_missing_reason also returns None when the events
-                    # were all seen on an earlier pass, and when they simply do
-                    # not name one of the causes it recognises. Say only what
-                    # was established -- that no cause could be derived.
+                    # the reason is also None when the events were all seen on
+                    # an earlier pass, when they simply do not name one of the
+                    # causes _get_pod_missing_reason recognises, and when they
+                    # could not be read. Say only what was established -- that
+                    # no cause could be derived.
                     missing_detail = (
                         f'{sorted(missing_pod_names)} may have been terminated '
                         'or failed unexpectedly, and no cause could be derived '
@@ -4820,8 +4818,9 @@ def _record_pod_missing_events(context: Optional[str], namespace: str,
     already reported, so it gates on the flag; a launch that is about to fail
     needs the events whether or not they have been seen before.
 
-    Raises what listing the pod's events raises. Listing the node's events is
-    best effort: on a failure the node's events are skipped.
+    Raises what listing the pod's events, or reading and recording cluster
+    events, raises. Listing the node's events is best effort: on a failure the
+    node's events are skipped.
     """
     logger.debug(f'Analyzing events for pod {pod_name}')
     pod_events = _get_pod_events(context, namespace, pod_name)
@@ -5021,22 +5020,11 @@ def _get_pod_missing_reason(context: Optional[str], namespace: str,
                             first_pod: bool) -> Optional[str]:
     """Get events for missing pod and write to cluster events.
 
-    Looking up the events is best effort: they only say why the pod went
-    away. When they cannot be read or recorded, this returns None, and the
-    caller still reports the pod as missing. An error here would fail the
-    caller's whole status check, so a managed job whose pod was preempted
-    would not be recovered for as long as the lookup kept failing -- for
-    example while the API server timed out listing the events of a namespace
-    with many pods.
+    Raises what _record_pod_missing_events raises. Callers go through
+    _get_missing_pod_reasons, which makes the lookup best effort.
     """
-    try:
-        pod_events, new_event_inserted = _record_pod_missing_events(
-            context, namespace, cluster_name, pod_name, first_pod)
-    except Exception as e:  # pylint: disable=broad-except
-        logger.warning(f'Failed to look up why pod {pod_name} is missing; '
-                       'reporting it missing with no reason: '
-                       f'{common_utils.format_exception(e)}')
-        return None
+    pod_events, new_event_inserted = _record_pod_missing_events(
+        context, namespace, cluster_name, pod_name, first_pod)
     if not new_event_inserted:
         # If new event is not inserted, there is no useful information to
         # return. Return None.
@@ -5057,6 +5045,48 @@ def _get_pod_missing_reason(context: Optional[str], namespace: str,
         # predecessor are dropped by _record_pod_missing_events.
         reason = kubernetes_utils.reason_from_pod_events(pod_events)
     return reason
+
+
+def _get_missing_pod_reasons(context: Optional[str], namespace: str,
+                             cluster_name: str,
+                             pod_names: List[str]) -> Dict[str, Optional[str]]:
+    """Why each missing pod went away, as far as its events say; best effort.
+
+    Returns a reason, or None, for every pod in `pod_names`, in that order.
+
+    The events only say why a pod went away. When they cannot be read or
+    recorded, the pod's reason is None and the caller still reports the pod as
+    missing. An error here would fail the caller's whole status check, so a
+    managed job whose pod was preempted would not be recovered for as long as
+    the lookup kept failing -- for example while the API server timed out
+    listing the events of a namespace with many pods.
+
+    Every lookup lists events in the same namespace, so once one fails the
+    others would most likely fail the same way, each only after its own
+    timeout. After the first failure the remaining pods are not looked up.
+    """
+    reasons: Dict[str, Optional[str]] = {}
+    lookup_failed = False
+    for i, pod_name in enumerate(pod_names):
+        if lookup_failed:
+            reasons[pod_name] = None
+            continue
+        try:
+            reasons[pod_name] = _get_pod_missing_reason(context,
+                                                        namespace,
+                                                        cluster_name,
+                                                        pod_name,
+                                                        first_pod=i == 0)
+        except Exception as e:  # pylint: disable=broad-except
+            skipped = len(pod_names) - i - 1
+            not_looked_up = (f', and not looking up the other {skipped} '
+                             'missing pod(s)' if skipped else '')
+            logger.warning(f'Failed to look up why pod {pod_name} is missing; '
+                           f'reporting it missing with no reason{not_looked_up}'
+                           f': {common_utils.format_exception(e)}')
+            reasons[pod_name] = None
+            lookup_failed = True
+    return reasons
 
 
 def _termination_reason_line(text: str) -> str:
@@ -5507,17 +5537,15 @@ def query_instances(
         pod_name = pod.metadata.name
         cluster_status[pod_name] = (pod_status, reason)
 
-    first_pod = True
-    for target_pod_name in target_pod_names:
-        if target_pod_name not in cluster_status:
-            # If the pod is not in the cluster_status, it means it's not
-            # running.
-            # Analyze what happened to the pod based on events.
-            reason = _get_pod_missing_reason(context, namespace, cluster_name,
-                                             target_pod_name, first_pod)
-            first_pod = False
-            if not non_terminated_only:
-                cluster_status[target_pod_name] = (None, reason)
+    # A pod not in cluster_status is not running. Analyze what happened to it
+    # based on events.
+    missing_pod_names = sorted(
+        name for name in target_pod_names if name not in cluster_status)
+    for pod_name, reason in _get_missing_pod_reasons(context, namespace,
+                                                     cluster_name,
+                                                     missing_pod_names).items():
+        if not non_terminated_only:
+            cluster_status[pod_name] = (None, reason)
 
     return cluster_status
 

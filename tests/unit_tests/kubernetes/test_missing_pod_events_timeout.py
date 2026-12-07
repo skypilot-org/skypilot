@@ -98,25 +98,29 @@ def _slow_api_server(monkeypatch):
 
 def test_missing_pod_lookup_ends_on_the_client_timeout(slow_api_server,
                                                        monkeypatch):
-    """The pod is reported missing once the client's timeout fires.
+    """The pods are reported missing once the client's timeout fires.
 
     A status check used to wait for the API server's own request timeout (60 s
     by default) and then fail, so a managed job whose pod was preempted was
-    not recovered while listing the namespace's events kept timing out.
+    not recovered while listing the namespace's events kept timing out. Only
+    the first missing pod is looked up: the second would time out the same
+    way.
     """
     # Each request is sent with this timeout. The client retries a timed-out
     # request a few times before it gives up.
     monkeypatch.setattr(kubernetes, 'API_TIMEOUT', 1)
 
     start = time.monotonic()
-    reason = instance._get_pod_missing_reason(  # pylint: disable=protected-access
-        _CONTEXT, 'default', 'test-cluster', 'test-cluster-head', True)
+    reasons = instance._get_missing_pod_reasons(  # pylint: disable=protected-access
+        _CONTEXT, 'default', 'test-cluster',
+        ['test-cluster-head', 'test-cluster-worker1'])
     elapsed = time.monotonic() - start
 
-    assert reason is None
+    assert reasons == {'test-cluster-head': None, 'test-cluster-worker1': None}
     assert slow_api_server, 'the events were never requested'
     assert all(
-        path.startswith('/api/v1/namespaces/default/events?')
+        path.startswith('/api/v1/namespaces/default/events?') and
+        'test-cluster-head' in path and 'test-cluster-worker1' not in path
         for path in slow_api_server), slow_api_server
-    assert elapsed < 15, (f'the lookup took {elapsed:.1f}s for '
+    assert elapsed < 15, (f'the lookups took {elapsed:.1f}s for '
                           f'{len(slow_api_server)} requests')
