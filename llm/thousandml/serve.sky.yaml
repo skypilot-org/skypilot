@@ -9,7 +9,7 @@
 
 service:
   readiness_probe:
-    path: /v1/models
+    path: /health
     initial_delay_seconds: 1800
   replicas: 1
 
@@ -39,7 +39,10 @@ run: |
   echo "adapters: $CQ_GCMP_ADAPTERS"
   # Per-request adapter selection runs on vLLM's V1 model runner.
   export VLLM_USE_V2_MODEL_RUNNER=0
-  vllm serve /models/base --quantization cq \
+  # Optional: require a key with --secret VLLM_API_KEY=...
+  AUTH_ARGS=()
+  if [ -n "${VLLM_API_KEY:-}" ]; then AUTH_ARGS=(--api-key "$VLLM_API_KEY"); fi
+  vllm serve /models/base --quantization cq "${AUTH_ARGS[@]}" \
     --host 0.0.0.0 --port 8000 \
     --served-model-name base \
     --max-model-len 8192 \

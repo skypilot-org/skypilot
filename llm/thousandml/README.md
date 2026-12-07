@@ -61,14 +61,24 @@ For reference, a 20-step run on one A40 with Qwen3-8B took 58 seconds, used 6.8 
 sky launch -c tml-serve serve.sky.yaml
 ```
 
-Then send requests. `"model"` selects the adapter by its folder name, and `"model": "base"` uses no adapter:
+Serve with the same `MODEL` the adapters were trained on. If you trained with `--env MODEL=thousandml/Qwen3.8-27B-CQ-4bit`, pass the same flag here, and to `sky serve up` below. Adapters trained on different base models need separate deployments:
+
+```bash
+sky launch -c tml-serve serve.sky.yaml --env MODEL=thousandml/Qwen3.8-27B-CQ-4bit
+```
+
+Then send requests. `"model"` selects the adapter by its folder name in `./adapters`, which is the `ADAPTER_NAME` you trained with (`my-adapter` by default, `support` in the example above). `"model": "base"` uses no adapter:
 
 ```bash
 ENDPOINT=$(sky status --endpoint 8000 tml-serve)
+case "$ENDPOINT" in
+  http://*|https://*) ;;
+  *) ENDPOINT="http://$ENDPOINT" ;;
+esac
 
-curl http://$ENDPOINT/v1/models
+curl "$ENDPOINT/v1/models"
 
-curl http://$ENDPOINT/v1/chat/completions \
+curl "$ENDPOINT/v1/chat/completions" \
   -H 'Content-Type: application/json' \
   -d '{
     "model": "my-adapter",
@@ -77,7 +87,14 @@ curl http://$ENDPOINT/v1/chat/completions \
   }'
 ```
 
-To train more adapters, run the training step again with a different `ADAPTER_NAME`, copy each one into `./adapters/`, and relaunch the server. All of them are served from one copy of the base model.
+To add more adapters, run the training step again with a different `ADAPTER_NAME` and copy each one into `./adapters/`. The server loads the adapters when it starts, so restart it to pick up new ones. Cancel the running server first, because a second `sky launch` on the same cluster would wait behind it for the GPU:
+
+```bash
+sky cancel -y tml-serve --all
+sky launch -c tml-serve serve.sky.yaml
+```
+
+All adapters are served from one copy of the base model.
 
 ### Serve with autoscaling
 
@@ -86,6 +103,19 @@ The same YAML works with [SkyServe](https://docs.skypilot.co/en/latest/serving/s
 ```bash
 sky serve up -n tml serve.sky.yaml
 sky serve status tml --endpoint
+```
+
+With SkyServe, roll out new adapters with `sky serve update tml serve.sky.yaml`.
+
+### Require an API key
+
+By default anyone who can reach port 8000 can use the endpoint. To require a key, pass one as a secret and send it with each request:
+
+```bash
+export VLLM_API_KEY=$(openssl rand -hex 16)
+sky launch -c tml-serve serve.sky.yaml --secret VLLM_API_KEY=$VLLM_API_KEY
+
+curl "$ENDPOINT/v1/models" -H "Authorization: Bearer $VLLM_API_KEY"
 ```
 
 ## Clean up
