@@ -1307,7 +1307,8 @@ def _make_task_or_dag_from_entrypoint_with_overrides(
 
     if is_yaml:
         assert entrypoint is not None
-        usage_lib.messages.usage.update_user_task_yaml(entrypoint)
+        with ux_utils.print_exception_no_traceback():
+            usage_lib.messages.usage.update_user_task_yaml(entrypoint)
 
         # Check if this is a JobGroup YAML
         if dag_utils.is_job_group_yaml(entrypoint):
