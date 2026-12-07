@@ -69,6 +69,21 @@ def test_enabled_clouds_batch_filters_off_loop(schedule, monkeypatch):
     assert body.workspaces == ['ws-a']
 
 
+def test_enabled_clouds_batch_omitted_means_all_visible(schedule, monkeypatch):
+    accessible = _Recorder(set())
+    monkeypatch.setattr(permission.permission_service,
+                        'get_accessible_workspace_names', accessible)
+    asyncio.run(server.enabled_clouds_batch(_request(), workspaces=None))
+    # Nothing to filter: core computes the caller's visible workspaces.
+    assert not accessible.threads
+    assert schedule.await_args.kwargs['request_body'].workspaces is None
+
+
+def test_enabled_clouds_batch_explicit_empty_stays_empty(schedule):
+    asyncio.run(server.enabled_clouds_batch(_request(), workspaces=''))
+    assert schedule.await_args.kwargs['request_body'].workspaces == []
+
+
 def test_api_status_encodes_off_loop(monkeypatch):
     tasks = []
     for user_id in ['alice', 'bob', 'alice']:

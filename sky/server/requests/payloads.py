@@ -189,8 +189,8 @@ class RequestBody(BasePayload):
     # worker-side gate then requires 'write'. See
     # `sky.server.requests.workspace_access`.
     workspace_access: Optional[str] = None
-    # Whether the request came from loopback, i.e. the local API server or a
-    # controller calling its own server. Set server-side in
+    # Whether the request is trusted as local: the server's own process tree,
+    # or a loopback caller of a local-only server. Set server-side in
     # `stamp_request_body`, like `workspace_access`; a client-sent value is
     # overwritten. The default is False, so a body that is constructed but
     # never stamped (a future code path) is treated as remote (fail closed). A
@@ -270,7 +270,8 @@ class EnabledCloudsBody(RequestBody):
 
 class EnabledCloudsBatchBody(RequestBody):
     """The request body for the batch enabled clouds endpoint."""
-    workspaces: List[str]
+    # None: every workspace visible to the caller.
+    workspaces: Optional[List[str]] = None
     expand: bool = False
 
 
@@ -700,20 +701,6 @@ class JobsLaunchBody(RequestBody):
         # terminal.
         kwargs['file_mounts_blob_id'] = self.file_mounts_blob_id
         return kwargs
-
-
-class JobsRestartBody(RequestBody):
-    """The request body for the jobs restart endpoint."""
-    # Exactly one of job_id and job_name names the job to restart.
-    job_id: Optional[int] = None
-    job_name: Optional[str] = None
-    name: Optional[str] = None
-    pool: Optional[str] = None
-    # Resources.copy() kwargs, with `cloud` as a string.
-    resources_override: Optional[Dict[str, Any]] = None
-    env_overrides: Optional[List[Tuple[str, str]]] = None
-    secrets_overrides: Optional[List[Tuple[str, str]]] = None
-    num_nodes: Optional[int] = None
 
 
 class JobsQueueBody(RequestBody):
@@ -1243,9 +1230,9 @@ class RecipeCreateBody(RequestBody):
         # Fallback to 'local' for unauthenticated local servers
         kwargs['user_id'] = self.env_vars.get(constants.USER_ID_ENV_VAR,
                                               'local')
-        # Use owner_name if provided (for unauthenticated users), else use env
-        # var.
-        if self.owner_name:
+        # owner_name is only honored for unauthenticated callers; a signed-in
+        # caller is always recorded under their own name.
+        if self.owner_name and not self.authenticated:
             kwargs['user_name'] = self.owner_name
         else:
             kwargs['user_name'] = self.env_vars.get(constants.USER_ENV_VAR,

@@ -392,7 +392,7 @@ def _prepare_authenticated_request_params(
         server_url = get_server_url()
 
     # Prepare headers and URL for service account authentication
-    headers = service_account_auth.get_service_account_headers()
+    headers = service_account_auth.get_service_account_headers(server_url)
     if server_constants.IMPERSONATE_USER_HEADER in headers:
         _check_impersonation_supported(path, server_url)
 

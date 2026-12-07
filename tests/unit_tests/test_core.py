@@ -121,8 +121,7 @@ class TestEnabledCloudsWorkspacePermission:
         """Reporting a workspace's enabled clouds is a read.
 
         Checking at write level would deny a workspace the caller can
-        legitimately see (read-only visibility for non-members) and, via
-        `enabled_clouds_batch`, fail the whole fan-out.
+        legitimately see (read-only visibility for non-members).
         """
         mock_user = models.User(id='user-1', name='User1')
         with mock.patch('sky.core.common_utils.get_current_user',
@@ -143,6 +142,34 @@ class TestEnabledCloudsWorkspacePermission:
              mock.patch('sky.core.skypilot_config.local_active_workspace_ctx'):
             core.enabled_clouds(workspace=None)
         mock_check.assert_not_called()
+
+
+@mock.patch('sky.core._enabled_infras',
+            side_effect=lambda ws, cached_clouds, expand: [f'{ws}-cloud'])
+@mock.patch('sky.core.global_user_state.get_cached_enabled_clouds_batch',
+            side_effect=lambda capability, names: {n: [] for n in names})
+@mock.patch('sky.core.workspaces_core.workspaces_for_user',
+            return_value={
+                'ws-a': {},
+                'ws-b': {}
+            })
+@mock.patch('sky.core.common_utils.get_current_user',
+            return_value=models.User(id='user-1', name='User1'))
+class TestEnabledCloudsBatch:
+
+    def test_none_means_every_visible_workspace(self, *_):
+        assert core.enabled_clouds_batch(None) == {
+            'ws-a': ['ws-a-cloud'],
+            'ws-b': ['ws-b-cloud'],
+        }
+
+    def test_explicit_list_drops_invisible_workspaces(self, *_):
+        assert core.enabled_clouds_batch(['ws-a', 'ws-x']) == {
+            'ws-a': ['ws-a-cloud']
+        }
+
+    def test_empty_list_queries_nothing(self, *_):
+        assert core.enabled_clouds_batch([]) == {}
 
 
 # ---------------------------------------------------------------------------

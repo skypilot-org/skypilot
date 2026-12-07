@@ -68,26 +68,6 @@ async def launch(request: fastapi.Request,
     )
 
 
-@router.post('/restart')
-async def restart(request: fastapi.Request,
-                  jobs_restart_body: payloads.JobsRestartBody) -> None:
-    # restart re-submits the job's compiled DAG through core.launch, so it
-    # has the same scheduling needs as /launch: SHORT in consolidation mode
-    # (no controller cluster to spin up), LONG otherwise.
-    consolidation_mode = await _is_consolidation_mode()
-    schedule_type = (api_requests.ScheduleType.SHORT
-                     if consolidation_mode else api_requests.ScheduleType.LONG)
-    await executor.schedule_request_async(
-        request_id=request.state.request_id,
-        request_name=request_names.RequestName.JOBS_RESTART,
-        request_body=jobs_restart_body,
-        func=core.restart,
-        schedule_type=schedule_type,
-        request_cluster_name=common.JOB_CONTROLLER_NAME,
-        auth_user=request.state.auth_user,
-    )
-
-
 # For backwards compatibility
 # TODO(hailong): Remove before 0.12.0.
 @router.post('/queue')
@@ -109,12 +89,35 @@ async def queue(
     )
 
 
+def _is_unbounded_full_listing(body: payloads.JobsQueueV2Body) -> bool:
+    """Whether the request asks for every column of every user's jobs at once.
+
+    With no field list the server returns every column, including each job's
+    stored task YAML, which is repeated on every task row. With no job ids
+    and no limit it does so for every matching job, and with all_users for
+    every user's. On a server with many multi-task jobs such a response is
+    tens of GiB, and building it can exhaust the API server's memory. Current
+    clients send a field list unless they ask for specific job ids, and page
+    their listings.
+    """
+    # An empty field list also returns every column (`get_managed_job_queue`
+    # tests `if fields:`), so treat it like no field list.
+    return (body.all_users and not body.fields and body.job_ids is None and
+            body.limit is None)
+
+
 @router.post('/queue/v2')
 async def queue_v2(
     request: fastapi.Request,
     jobs_queue_body_v2: payloads.JobsQueueV2Body = fastapi.Depends(
         role_filter.force_viewer_jobs_queue_v2_body),
 ) -> None:
+    if _is_unbounded_full_listing(jobs_queue_body_v2):
+        raise fastapi.HTTPException(
+            status_code=400,
+            detail=('Listing all users\' managed jobs with every field '
+                    'requires job IDs or a limit. Pass a field list, job IDs '
+                    'or a limit, or upgrade the SkyPilot client.'))
     needs_long = await _controller_refresh_need_long(jobs_queue_body_v2.refresh)
     await executor.schedule_request_async(
         request_id=request.state.request_id,

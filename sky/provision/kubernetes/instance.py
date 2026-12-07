@@ -3723,6 +3723,11 @@ def get_cluster_info(
     ssh_user_match = _SSH_USER_PATTERN.search(stdout)
     if ssh_user_match:
         ssh_user = ssh_user_match.group(1)
+        # `whoami` runs in a user-chosen image; the result flows unquoted into
+        # the ssh-config ProxyCommand (on the API server and the client), so
+        # reject shell syntax at the source. Same check as docker_user.
+        command_runner.validate_username_is_shell_safe(ssh_user,
+                                                       'Kubernetes SSH user')
     else:
         raise ValueError('Failed to find SSH user identifier: '
                          f'{stdout + stderr}')
