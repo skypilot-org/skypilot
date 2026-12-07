@@ -14,7 +14,7 @@ from sky.server.requests import requests
 from sky.server.requests.requests import RequestStatus
 
 _LIMIT = 1_000_000_000
-_TARGET = int(_LIMIT * debug_log_trim.TRIM_THRESHOLD_FRACTION)
+_TARGET = int(_LIMIT * local_disk.BUDGET_FRACTION)
 _FILE_BYTES = 64 * 1024
 
 

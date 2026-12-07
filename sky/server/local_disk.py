@@ -62,6 +62,12 @@ EPHEMERAL_STORAGE_REQUEST_ENV_VAR = (
 BUDGET_SOURCE_LIMIT = 'limit'
 BUDGET_SOURCE_REQUEST = 'request'
 
+# Share of an enforced budget the server's measured use is kept under.
+# Request debug logs are trimmed above it, and callers that admit new local
+# writes should stay under it too. The rest is left for writes the scan does
+# not measure, such as other files in the container's writable layer.
+BUDGET_FRACTION = 0.9
+
 # Work bounds for one scan of one root. The scan is on the metrics refresh
 # path, so it must finish in bounded time no matter how many files a root
 # has accumulated or how slow the filesystem under it is. Exceeding either

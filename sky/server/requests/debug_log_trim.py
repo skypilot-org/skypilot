@@ -8,9 +8,9 @@ ephemeral-storage limit is evicted.
 
 When the container declares an ephemeral-storage limit, this daemon deletes
 the oldest debug logs of finished requests whenever the server's measured
-local disk use passes ``TRIM_THRESHOLD_FRACTION`` of the limit, until it is
-back under. Debug logs are only diagnostics, so they are the first thing to
-go; request logs, which clients read back, are not touched.
+local disk use passes ``local_disk.BUDGET_FRACTION`` of the limit, until it
+is back under. Debug logs are only diagnostics; request logs, which clients
+read back, are not touched.
 
 The measurement is ``local_disk.scan()``: the trees the server writes, not
 the whole writable layer, so the container's real use can be higher. With no
@@ -32,9 +32,6 @@ from sky.server.requests import requests as requests_lib
 
 logger = sky_logging.init_logger(__name__)
 
-# Share of the ephemeral-storage limit the server's measured disk use is
-# kept under.
-TRIM_THRESHOLD_FRACTION = 0.9
 # How often each server checks. Short, because a busy server can write
 # gigabytes of debug logs an hour; a pass under the threshold costs only the
 # scan.
@@ -154,7 +151,7 @@ async def trim_debug_logs() -> Optional[TrimResult]:
     result = TrimResult(limit_bytes=declared.total_bytes,
                         used_bytes=snapshot.used_bytes,
                         target_bytes=int(declared.total_bytes *
-                                         TRIM_THRESHOLD_FRACTION))
+                                         local_disk.BUDGET_FRACTION))
     if not result.still_over:
         return result
 
@@ -177,7 +174,7 @@ async def trim_debug_logs() -> Optional[TrimResult]:
     message = (f'Deleted {result.removed_files} request debug log(s), '
                f'{result.removed_bytes / gib:.2f} GiB, oldest first: local '
                f'disk use was {result.used_bytes / gib:.2f} GiB, over '
-               f'{TRIM_THRESHOLD_FRACTION:.0%} of the '
+               f'{local_disk.BUDGET_FRACTION:.0%} of the '
                f'{result.limit_bytes / gib:.2f} GiB ephemeral-storage limit.')
     if result.still_over:
         logger.warning(f'{message} Use is still over the threshold: the '
