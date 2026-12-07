@@ -2352,6 +2352,75 @@ async def test_unzip_proceeds_when_the_extraction_fits(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_unzip_makes_room_before_refusing(tmp_path, monkeypatch):
+    """The local disk GC can free what an extraction needs."""
+    available = [1024]
+    asked = []
+
+    def reclaim(needed_bytes):
+        asked.append(needed_bytes)
+        available[0] = 1024**3
+        return needed_bytes
+
+    monkeypatch.setattr(server.local_disk, 'available_for_path',
+                        lambda path: available[0])
+    monkeypatch.setattr(server.local_disk, 'is_path_charged_to_ephemeral',
+                        lambda path: True)
+    monkeypatch.setattr(server.local_disk_gc, 'reclaim', reclaim)
+    zip_path = tmp_path / 'upload.zip'
+    _write_zip(zip_path, 4096)
+    target = tmp_path / 'out'
+    target.mkdir()
+
+    await server.unzip_file(zip_path, target)
+
+    assert asked == [server._EXTRACT_BLOCK_BYTES - 1024]
+    assert (target / 'payload.bin').stat().st_size == 4096
+
+
+@pytest.mark.asyncio
+async def test_unzip_refuses_when_reclaiming_frees_too_little(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(server.local_disk, 'available_for_path',
+                        lambda path: 1024)
+    monkeypatch.setattr(server.local_disk, 'is_path_charged_to_ephemeral',
+                        lambda path: True)
+    monkeypatch.setattr(server.local_disk_gc, 'reclaim', lambda needed: 512)
+    zip_path = tmp_path / 'upload.zip'
+    _write_zip(zip_path, 4096)
+    target = tmp_path / 'out'
+    target.mkdir()
+
+    with pytest.raises(fastapi.HTTPException) as exc_info:
+        await server.unzip_file(zip_path, target)
+
+    assert exc_info.value.status_code == 507
+    assert list(target.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_unzip_does_not_reclaim_for_a_destination_on_a_volume(
+        tmp_path, monkeypatch):
+    """Deleting local data would not give a volume more room."""
+    reclaim = mock.Mock(return_value=1024**3)
+    monkeypatch.setattr(server.local_disk, 'available_for_path',
+                        lambda path: 1024)
+    monkeypatch.setattr(server.local_disk, 'is_path_charged_to_ephemeral',
+                        lambda path: False)
+    monkeypatch.setattr(server.local_disk_gc, 'reclaim', reclaim)
+    zip_path = tmp_path / 'upload.zip'
+    _write_zip(zip_path, 4096)
+    target = tmp_path / 'out'
+    target.mkdir()
+
+    with pytest.raises(fastapi.HTTPException) as exc_info:
+        await server.unzip_file(zip_path, target)
+
+    assert exc_info.value.status_code == 507
+    reclaim.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_unzip_proceeds_when_no_budget_is_declared(tmp_path, monkeypatch):
     """With no budget exposed there is nothing to check against."""
     zip_path = tmp_path / 'upload.zip'

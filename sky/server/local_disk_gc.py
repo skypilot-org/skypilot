@@ -11,11 +11,13 @@ When the container declares an ephemeral-storage limit, this GC measures the
 server's local disk use with ``local_disk.scan()`` every
 ``GC_INTERVAL_SECONDS``. Whenever the use is above
 ``local_disk.BUDGET_FRACTION`` of the limit, it runs the reclaimers in
-``_RECLAIMERS``, in order, until the use is back under. Each reclaimer deletes
-only its own kind of data, oldest first:
+``_RECLAIMERS``, in order, until the use is back under. Write admission can
+also run them through ``reclaim()``, to make room for a write that would not
+fit. Each reclaimer deletes only its own kind of data:
 
-- Request debug logs of finished requests. Debug logs are only diagnostics;
-  request logs, which clients read back, are not touched.
+- Request debug logs of finished requests, oldest first, succeeded requests'
+  before failed and cancelled ones'. Debug logs are only diagnostics; request
+  logs, which clients read back, are not touched.
 
 The measurement covers only what ``local_disk.scan()`` counts, not the whole
 writable layer, so the container's real use can be higher. With no declared
@@ -26,9 +28,10 @@ import dataclasses
 import os
 import pathlib
 import stat
+import threading
 import time
 import traceback
-from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from sky import sky_logging
 from sky.server import daemons
@@ -48,6 +51,10 @@ _MIN_AGE_SECONDS = 60
 _QUERY_CHUNK_SIZE = 500
 # Bytes per st_blocks unit, fixed by POSIX.
 _BLOCK_SIZE = 512
+_GIB = 1024**3
+
+# Serializes reclaiming: the daemon and write admission can both run it.
+_reclaim_lock = threading.Lock()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -62,7 +69,8 @@ class _Reclaimer:
     root: str
     # Deletes its data until about the given number of bytes is freed, or
     # nothing deletable is left. Returns (files deleted, bytes freed).
-    reclaim: Callable[[int], Awaitable[Tuple[int, int]]]
+    # Blocking: it runs in a thread.
+    reclaim: Callable[[int], Tuple[int, int]]
 
 
 @dataclasses.dataclass
@@ -155,38 +163,47 @@ def _unlink_until(logs: List[_DebugLog], needed_bytes: int) -> Tuple[int, int]:
     return files, freed
 
 
-async def _unfinished(request_ids: List[str]) -> Set[str]:
-    """Returns the IDs in *request_ids* whose request has not finished."""
-    tasks = await requests_lib.get_request_tasks_async(
+def _statuses(request_ids: List[str]) -> Dict[str, requests_lib.RequestStatus]:
+    """Returns the status of each request in *request_ids* that has a row."""
+    tasks = requests_lib.get_request_tasks(
         req_filter=requests_lib.RequestTaskFilter(
-            request_ids=request_ids,
-            status=requests_lib.RequestStatus.active_statuses(),
-            fields=['request_id']))
-    return {task.request_id for task in tasks}
+            request_ids=request_ids, fields=['request_id', 'status']))
+    return {task.request_id: task.status for task in tasks}
 
 
-async def _reclaim_debug_logs(needed_bytes: int) -> Tuple[int, int]:
+def _reclaim_debug_logs(needed_bytes: int) -> Tuple[int, int]:
     """Deletes debug logs of finished requests, oldest first.
 
-    Debug logs with no request row (the request was already deleted) count
-    as finished.
+    Logs of succeeded requests go first, and those of failed and cancelled
+    requests only if that is not enough: a failed request's log is the one
+    someone may still want to read. Debug logs with no request row (the
+    request was already deleted) go first too.
     """
     debug_log_dir = pathlib.Path(sky_logging.DEBUG_LOG_DIR)
-    candidates = await asyncio.to_thread(_list_debug_logs, debug_log_dir,
-                                         time.time() - _MIN_AGE_SECONDS)
+    candidates = _list_debug_logs(debug_log_dir, time.time() - _MIN_AGE_SECONDS)
     files = 0
     freed = 0
+    # Failed and cancelled requests' logs, oldest first.
+    held_back: List[_DebugLog] = []
     for start in range(0, len(candidates), _QUERY_CHUNK_SIZE):
         batch = candidates[start:start + _QUERY_CHUNK_SIZE]
-        unfinished = await _unfinished([log.request_id for log in batch])
-        deletable = [log for log in batch if log.request_id not in unfinished]
-        batch_files, batch_freed = await asyncio.to_thread(
-            _unlink_until, deletable, needed_bytes - freed)
+        statuses = _statuses([log.request_id for log in batch])
+        first = []
+        for log in batch:
+            status = statuses.get(log.request_id)
+            if status in (None, requests_lib.RequestStatus.SUCCEEDED):
+                first.append(log)
+            elif status in (requests_lib.RequestStatus.FAILED,
+                            requests_lib.RequestStatus.CANCELLED):
+                held_back.append(log)
+            # Any other status: the request has not finished.
+        batch_files, batch_freed = _unlink_until(first, needed_bytes - freed)
         files += batch_files
         freed += batch_freed
         if freed >= needed_bytes:
-            break
-    return files, freed
+            return files, freed
+    held_files, held_freed = _unlink_until(held_back, needed_bytes - freed)
+    return files + held_files, freed + held_freed
 
 
 # Run in order: what is cheapest to lose goes first.
@@ -197,44 +214,90 @@ _RECLAIMERS: List[_Reclaimer] = [
 ]
 
 
+def _run_reclaimers(snapshot: local_disk.Snapshot,
+                    needed_bytes: int) -> Dict[str, Tuple[int, int]]:
+    """Runs the reclaimers in order until *needed_bytes* are freed.
+
+    Skips a reclaimer whose data does not count against the limit in
+    *snapshot*. Returns reclaimer description -> (files deleted, bytes
+    freed), for each reclaimer that ran.
+    """
+    removed: Dict[str, Tuple[int, int]] = {}
+    with _reclaim_lock:
+        for reclaimer in _RECLAIMERS:
+            freed = sum(part for _, part in removed.values())
+            if freed >= needed_bytes:
+                break
+            if not snapshot.is_charged_to_ephemeral(reclaimer.root):
+                continue
+            removed[reclaimer.description] = reclaimer.reclaim(needed_bytes -
+                                                               freed)
+    return removed
+
+
+def _enforced_budget() -> Optional[local_disk.Budget]:
+    declared = local_disk.budget()
+    if declared is None or not declared.enforced:
+        return None
+    return declared
+
+
+def _run_pass(declared: local_disk.Budget) -> GcResult:
+    snapshot = local_disk.scan()
+    result = GcResult(limit_bytes=declared.total_bytes,
+                      used_bytes=snapshot.used_bytes,
+                      target_bytes=int(declared.total_bytes *
+                                       local_disk.BUDGET_FRACTION))
+    if result.still_over:
+        result.removed = _run_reclaimers(
+            snapshot, result.used_bytes - result.target_bytes)
+        _log(result)
+    return result
+
+
 async def run_gc() -> Optional[GcResult]:
     """Runs one pass.
 
     Returns None when there is nothing to measure against: no declared
     ephemeral-storage limit.
     """
-    declared = local_disk.budget()
-    if declared is None or not declared.enforced:
+    declared = _enforced_budget()
+    if declared is None:
         return None
-    snapshot = await asyncio.to_thread(local_disk.scan)
-    result = GcResult(limit_bytes=declared.total_bytes,
-                      used_bytes=snapshot.used_bytes,
-                      target_bytes=int(declared.total_bytes *
-                                       local_disk.BUDGET_FRACTION))
-    if not result.still_over:
-        return result
+    return await asyncio.to_thread(_run_pass, declared)
 
-    for reclaimer in _RECLAIMERS:
-        if not snapshot.is_charged_to_ephemeral(reclaimer.root):
-            continue
-        needed = result.used_bytes - result.removed_bytes - result.target_bytes
-        result.removed[reclaimer.description] = await reclaimer.reclaim(needed)
-        if not result.still_over:
-            break
-    _log(result)
-    return result
+
+def reclaim(needed_bytes: int) -> int:
+    """Frees about *needed_bytes* of local disk now, whatever the use.
+
+    For write admission: before refusing a write that would not fit, it can
+    make room by deleting what the GC would delete, in the same order.
+    Blocking. Does nothing without a declared ephemeral-storage limit.
+    Returns the bytes freed.
+    """
+    if needed_bytes <= 0 or _enforced_budget() is None:
+        return 0
+    removed = _run_reclaimers(local_disk.scan(), needed_bytes)
+    freed = sum(part for _, part in removed.values())
+    if removed:
+        logger.info(f'Local disk GC: deleted {_describe(removed)} to make '
+                    f'room for a write that needed {needed_bytes / _GIB:.2f} '
+                    'GiB more.')
+    return freed
+
+
+def _describe(removed: Dict[str, Tuple[int, int]]) -> str:
+    return ', '.join(f'{files} {description} ({freed / _GIB:.2f} GiB)'
+                     for description, (files, freed) in removed.items())
 
 
 def _log(result: GcResult) -> None:
-    gib = 1024**3
-    deleted = ', '.join(
-        f'{files} {description} ({freed / gib:.2f} GiB)'
-        for description, (files, freed) in result.removed.items()) or 'nothing'
+    deleted = _describe(result.removed) or 'nothing'
     message = (f'Local disk GC: local disk use was '
-               f'{result.used_bytes / gib:.2f} GiB, over '
+               f'{result.used_bytes / _GIB:.2f} GiB, over '
                f'{local_disk.BUDGET_FRACTION:.0%} of the '
-               f'{result.limit_bytes / gib:.2f} GiB ephemeral-storage limit. '
-               f'Deleted, oldest first: {deleted}.')
+               f'{result.limit_bytes / _GIB:.2f} GiB ephemeral-storage limit. '
+               f'Deleted: {deleted}.')
     if result.still_over:
         logger.warning(f'{message} Use is still over the threshold: what is '
                        'left belongs to unfinished requests, is new, or is '

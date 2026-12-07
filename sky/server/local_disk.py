@@ -63,10 +63,10 @@ BUDGET_SOURCE_LIMIT = 'limit'
 BUDGET_SOURCE_REQUEST = 'request'
 
 # Share of an enforced budget the server's measured use is kept under.
-# The local disk GC (local_disk_gc) deletes data above it, and callers that
-# admit new local writes should stay under it too. The rest is left for
-# writes the scan does not measure, such as other files in the container's
-# writable layer.
+# Write admission (available_bytes) admits writes up to it, and the local disk
+# GC (local_disk_gc) deletes data above it. The rest is left for writes the
+# scan does not measure, such as other files in the container's writable
+# layer.
 BUDGET_FRACTION = 0.9
 
 # Work bounds for one scan of one root. The scan is on the metrics refresh
@@ -284,11 +284,11 @@ def budget() -> Optional[Budget]:
 def available_bytes() -> Optional[int]:
     """Bytes still writable before this container reaches its budget.
 
-    Measures against the declared allowance -- the limit if there is one,
-    otherwise the request -- so a caller can refuse work that would not
-    fit. Returns None when there is no allowance to check against, and
-    when the walk behind the used-bytes term was partial: subtracting a
-    partial total would overstate what is left.
+    Measures against the declared allowance -- BUDGET_FRACTION of the limit
+    if there is one, otherwise the whole request -- so a caller can refuse
+    work that would not fit. Returns None when there is no allowance to
+    check against, and when the walk behind the used-bytes term was
+    partial: subtracting a partial total would overstate what is left.
     """
     declared = budget()
     if declared is None:
@@ -296,9 +296,12 @@ def available_bytes() -> Optional[int]:
     snapshot = scan()
     if snapshot.truncated:
         return None
+    allowance = declared.total_bytes
+    if declared.enforced:
+        allowance = int(allowance * BUDGET_FRACTION)
     with _reserved_lock:
         used = snapshot.used_bytes + _reserved_bytes
-    return max(declared.total_bytes - used, 0)
+    return max(allowance - used, 0)
 
 
 @contextlib.contextmanager
@@ -352,6 +355,17 @@ def available_for_path(path: str) -> Optional[int]:
         if against_budget is not None:
             bounds.append(against_budget)
     return min(bounds)
+
+
+def is_path_charged_to_ephemeral(path: str) -> bool:
+    """Whether writes at *path* count against this container's budget.
+
+    False for a persistent volume, and when the filesystem holding *path*
+    cannot be determined.
+    """
+    filesystems = _filesystem_usage([_nearest_existing(path)])
+    return any(
+        filesystem.charged_to_ephemeral for filesystem in filesystems.values())
 
 
 def used_for_path(path: str) -> Optional[int]:

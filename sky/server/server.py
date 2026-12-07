@@ -2387,12 +2387,20 @@ def _on_disk_bytes(members: List[zipfile.ZipInfo]) -> int:
 def _admit_extraction(members: List[zipfile.ZipInfo], target_dir: pathlib.Path):
     """Refuses an extraction that would not fit, and holds its space.
 
+    Before refusing, it asks the local disk GC to make room, e.g. by
+    deleting debug logs of finished requests, if the destination counts
+    against this container's ephemeral storage.
+
     The space stays reserved for as long as the extraction is writing, so
     a concurrent one measures against what is left rather than against
     the same free space.
     """
     needed = _on_disk_bytes(members)
     available = local_disk.available_for_path(str(target_dir))
+    if (available is not None and needed > available and
+            local_disk.is_path_charged_to_ephemeral(str(target_dir)) and
+            local_disk_gc.reclaim(needed - available) > 0):
+        available = local_disk.available_for_path(str(target_dir))
     if available is not None and needed > available:
         raise fastapi.HTTPException(
             status_code=507,

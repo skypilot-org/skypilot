@@ -3,12 +3,14 @@ import os
 import pathlib
 import time
 from unittest import mock
+import zipfile
 
 import pytest
 
 from sky.server import daemons
 from sky.server import local_disk
 from sky.server import local_disk_gc
+from sky.server import server
 from sky.server.requests import payloads
 from sky.server.requests import requests
 from sky.server.requests.requests import RequestStatus
@@ -257,7 +259,7 @@ async def test_reclaimers_run_in_order_until_under(isolated_database, disk,
 
     def reclaimer(name, freed):
 
-        async def reclaim(needed_bytes):
+        def reclaim(needed_bytes):
             calls.append((name, needed_bytes))
             return 1, freed
 
@@ -282,3 +284,137 @@ async def test_reclaimers_run_in_order_until_under(isolated_database, disk,
     assert not result.still_over
     message = mock_logger.info.call_args[0][0]
     assert '1 first' in message and '1 second' in message
+
+
+@pytest.mark.asyncio
+async def test_failed_logs_are_kept_while_succeeded_logs_suffice(
+        isolated_database, disk):
+    """A failed request's log is the one someone may still want to read."""
+    failed = _write_log(isolated_database, 'failed', 5000)
+    cancelled = _write_log(isolated_database, 'cancelled', 4000)
+    succeeded = _write_log(isolated_database, 'succeeded', 3000)
+    orphan = _write_log(isolated_database, 'orphan', 2000)
+    await _add_request('failed', RequestStatus.FAILED)
+    await _add_request('cancelled', RequestStatus.CANCELLED)
+    await _add_request('succeeded', RequestStatus.SUCCEEDED)
+    disk['used'] = _TARGET + _allocated(succeeded) + 1
+
+    result = await local_disk_gc.run_gc()
+
+    assert result is not None
+    assert result.removed_files == 2
+    assert not succeeded.exists()
+    assert not orphan.exists()
+    assert failed.exists()
+    assert cancelled.exists()
+
+
+@pytest.mark.asyncio
+async def test_failed_logs_go_oldest_first_when_needed(isolated_database, disk):
+    failed = _write_log(isolated_database, 'failed', 5000)
+    cancelled = _write_log(isolated_database, 'cancelled', 4000)
+    succeeded = _write_log(isolated_database, 'succeeded', 3000)
+    await _add_request('failed', RequestStatus.FAILED)
+    await _add_request('cancelled', RequestStatus.CANCELLED)
+    await _add_request('succeeded', RequestStatus.SUCCEEDED)
+    expected = _allocated(succeeded) + _allocated(failed)
+    # Over by more than the succeeded log: the oldest failed log goes too.
+    disk['used'] = _TARGET + _allocated(succeeded) + 1
+
+    result = await local_disk_gc.run_gc()
+
+    assert result is not None
+    assert result.removed_files == 2
+    assert result.removed_bytes == expected
+    assert not succeeded.exists()
+    assert not failed.exists()
+    assert cancelled.exists()
+
+
+@pytest.mark.asyncio
+async def test_reclaim_frees_finished_logs_under_the_threshold(
+        isolated_database, disk):
+    """Write admission can make room even when the GC would not run."""
+    oldest = _write_log(isolated_database, 'oldest', 4000)
+    second = _write_log(isolated_database, 'second', 3000)
+    running = _write_log(isolated_database, 'running', 5000)
+    await _add_request('oldest', RequestStatus.SUCCEEDED)
+    await _add_request('second', RequestStatus.SUCCEEDED)
+    await _add_request('running', RequestStatus.RUNNING)
+    disk['used'] = 0
+    expected = _allocated(oldest) + _allocated(second)
+
+    freed = local_disk_gc.reclaim(_allocated(oldest) + 1)
+
+    assert freed == expected
+    assert not oldest.exists()
+    assert not second.exists()
+    assert running.exists()
+
+
+def test_reclaim_without_a_limit_does_nothing(isolated_database, disk):
+    disk['budget'] = None
+    log = _write_log(isolated_database, 'old-req', 3600)
+
+    assert local_disk_gc.reclaim(_LIMIT) == 0
+    assert log.exists()
+    assert disk['scans'] == 0
+
+
+def test_reclaim_leaves_logs_on_a_volume(isolated_database, disk):
+    disk['charged'] = False
+    log = _write_log(isolated_database, 'old-req', 3600)
+
+    assert local_disk_gc.reclaim(_LIMIT) == 0
+    assert log.exists()
+
+
+def test_reclaim_of_nothing_does_nothing(isolated_database, disk):
+    log = _write_log(isolated_database, 'old-req', 3600)
+
+    assert local_disk_gc.reclaim(0) == 0
+    assert log.exists()
+    assert disk['scans'] == 0
+
+
+@pytest.mark.asyncio
+async def test_finished_debug_logs_make_room_for_an_extraction(
+        isolated_database, tmp_path, monkeypatch):
+    """An upload that would not fit is admitted once the GC makes room.
+
+    Runs the real accounting: the debug logs are the only root, and the
+    limit leaves too little room for the extraction until the succeeded
+    requests' logs are deleted.
+    """
+    monkeypatch.setattr(local_disk, 'local_roots',
+                        lambda: {'request_debug_logs': str(isolated_database)})
+    monkeypatch.setattr(local_disk, '_charged_to_ephemeral',
+                        lambda mountpoint, sources, device: True)
+    monkeypatch.setattr(local_disk, '_reserved_bytes', 0)
+    monkeypatch.delenv(local_disk.EPHEMERAL_STORAGE_REQUEST_ENV_VAR,
+                       raising=False)
+    failed = _write_log(isolated_database, 'failed', 5000)
+    first = _write_log(isolated_database, 'first', 4000)
+    second = _write_log(isolated_database, 'second', 3000)
+    running = _write_log(isolated_database, 'running', 2000)
+    await _add_request('failed', RequestStatus.FAILED)
+    await _add_request('first', RequestStatus.SUCCEEDED)
+    await _add_request('second', RequestStatus.SUCCEEDED)
+    await _add_request('running', RequestStatus.RUNNING)
+    used = local_disk.scan().used_bytes
+    # The allowance leaves 32 KiB, and the extraction needs 128 KiB.
+    limit = int((used + 32 * 1024) / local_disk.BUDGET_FRACTION) + 1
+    monkeypatch.setenv(local_disk.EPHEMERAL_STORAGE_LIMIT_ENV_VAR, str(limit))
+    zip_path = tmp_path / 'upload.zip'
+    with zipfile.ZipFile(zip_path, 'w') as zipf:
+        zipf.writestr('payload.bin', b'\0' * 128 * 1024)
+    target = tmp_path / 'out'
+    target.mkdir()
+
+    await server.unzip_file(zip_path, target)
+
+    assert (target / 'payload.bin').stat().st_size == 128 * 1024
+    assert not first.exists()
+    assert not second.exists()
+    assert failed.exists()
+    assert running.exists()

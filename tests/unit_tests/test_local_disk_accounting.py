@@ -407,7 +407,8 @@ def test_available_counts_a_request_as_well_as_a_limit(roots, monkeypatch):
 
     Unlike the published headroom gauge, which reports only an enforced
     limit, refusing work that would overrun a declared request is correct
-    on its own terms.
+    on its own terms. Below a limit, it admits writes only up to
+    BUDGET_FRACTION of it, the share the local disk GC keeps use under.
     """
     present, _ = roots
     _write(str(present / 'a.log'), 64 * 1024)
@@ -419,7 +420,8 @@ def test_available_counts_a_request_as_well_as_a_limit(roots, monkeypatch):
 
     monkeypatch.setenv(local_disk.EPHEMERAL_STORAGE_LIMIT_ENV_VAR,
                        str(2 * 1024**3))
-    assert local_disk.available_bytes() == 2 * 1024**3 - used
+    assert local_disk.available_bytes() == (
+        int(2 * 1024**3 * local_disk.BUDGET_FRACTION) - used)
 
 
 def test_available_never_goes_negative(roots, monkeypatch):
@@ -491,6 +493,18 @@ def test_a_charged_destination_is_bounded_by_the_budget_too(
     monkeypatch.setattr(local_disk, 'available_bytes', lambda *a, **k: 4096)
 
     assert local_disk.available_for_path(str(tmp_path)) == 4096
+
+
+@pytest.mark.parametrize('charged', [True, False])
+def test_a_path_is_charged_when_its_filesystem_is(tmp_path, monkeypatch,
+                                                  charged):
+    monkeypatch.setattr(local_disk, '_charged_to_ephemeral',
+                        lambda mountpoint, sources, device: charged)
+
+    assert local_disk.is_path_charged_to_ephemeral(str(tmp_path)) is charged
+    # An extraction target may not have been created yet.
+    assert local_disk.is_path_charged_to_ephemeral(
+        str(tmp_path / 'not' / 'created')) is charged
 
 
 def test_availability_resolves_a_path_that_does_not_exist_yet(
