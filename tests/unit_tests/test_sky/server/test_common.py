@@ -707,6 +707,57 @@ def test_start_api_server_polls_reachable_host(monkeypatch, host,
     mock_health.assert_called_once_with(expected_dial_url)
 
 
+@pytest.mark.parametrize('foreground', [False, True])
+@pytest.mark.parametrize('enable_basic_auth', [True, False])
+def test_start_api_server_warns_auth_on_local_only(monkeypatch,
+                                                   enable_basic_auth,
+                                                   foreground):
+    """The CLI warns in both modes; a background server logs only to a file."""
+    _isolate_server_url(monkeypatch)
+    for var in (constants.ENV_VAR_ENABLE_BASIC_AUTH,
+                constants.SKYPILOT_DISABLE_BASIC_AUTH_MIDDLEWARE,
+                server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR):
+        monkeypatch.delenv(var, raising=False)
+    proc = mock.Mock()
+    proc.poll.return_value = None
+    status_info = mock.Mock(version='1.0.0')
+    monkeypatch.setattr(common, 'is_api_server_local', lambda *a, **k: True)
+    monkeypatch.setattr(common.subprocess, 'Popen', lambda *a, **k: proc)
+    monkeypatch.setattr(common.os, 'makedirs', lambda *a, **k: None)
+    monkeypatch.setattr(common.common_utils, 'get_mem_size_gb', lambda: 16.0)
+    monkeypatch.setattr(common, 'get_api_server_status',
+                        lambda url: status_info)
+    monkeypatch.setattr(
+        common, 'check_server_healthy',
+        mock.Mock(return_value=(ApiServerStatus.HEALTHY, status_info)))
+
+    class _Exec(Exception):
+        pass
+
+    def _execvp(*args):
+        raise _Exec()
+
+    monkeypatch.setattr(common.os, 'execvp', _execvp)
+
+    # Foreground mode edits os.environ before exec.
+    with mock.patch.dict(os.environ), \
+            mock.patch('builtins.open', mock.mock_open()), \
+            mock.patch.object(common, 'logger') as mock_logger:
+        execed = False
+        try:
+            common._start_api_server(deploy=False,
+                                     host='127.0.0.1',
+                                     foreground=foreground,
+                                     enable_basic_auth=enable_basic_auth)
+        except _Exec:
+            execed = True
+    assert execed == foreground
+
+    warned = any('--deploy' in str(call.args[0])
+                 for call in mock_logger.warning.call_args_list)
+    assert warned == enable_basic_auth
+
+
 def test_cookies_get_no_file(monkeypatch):
     """Test getting cookies from local file."""
 
