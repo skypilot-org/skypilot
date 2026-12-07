@@ -1276,3 +1276,404 @@ def test_burstable_executor_warm_start_applies_to_guaranteed_pool():
         assert executor._burst_executor.name == 'warm-guaranteed-test-burst'
     finally:
         executor.shutdown()
+
+
+# Tests for workers that exit to free memory. They pass the spawn context
+# explicitly: planned exits need a pool that starts workers on demand.
+_SPAWN = multiprocessing.get_context('spawn')
+_GIB = 1024**3
+
+
+def _pool(max_workers, **kwargs):
+    return PoolExecutor(max_workers=max_workers, mp_context=_SPAWN, **kwargs)
+
+
+def pid_when_released(started_dir, release_file):
+    """Reports that it started, then runs until release_file exists."""
+    open(os.path.join(started_dir, str(os.getpid())), 'w').close()
+    while not os.path.exists(release_file):
+        time.sleep(0.02)
+    return os.getpid()
+
+
+def pid_leaving_a_thread_behind():
+    """Leaves a non-daemon thread running, which a normal exit waits for."""
+    threading.Thread(target=time.sleep, args=(3600,), daemon=False).start()
+    return os.getpid()
+
+
+def _count_calls(monkeypatch, obj, name, only_thread=None):
+    """Wraps obj.name to count its calls (from only_thread, if given)."""
+    calls = {'count': 0}
+    original = getattr(obj, name)
+
+    def wrapper(*args, **kwargs):
+        result = original(*args, **kwargs)
+        thread = threading.current_thread()
+        if only_thread is None or thread is only_thread():
+            calls['count'] += 1
+        return result
+
+    monkeypatch.setattr(obj, name, wrapper)
+    return calls
+
+
+def _manager_thread(executor):
+    return lambda: executor._executor_manager_thread
+
+
+@pytest.fixture
+def memory_reading(monkeypatch):
+    """Sets what the pool reads as the container's memory, in percent."""
+    reading = {'percent': None}
+    monkeypatch.setattr(requests_process, 'memory_used_percent',
+                        lambda: reading['percent'])
+    monkeypatch.setattr(requests_process, '_MEMORY_CHECK_SECONDS', 0.05)
+    return reading
+
+
+@requires_warm_start
+def test_worker_above_max_rss_exits_after_its_task():
+    """A worker above the RSS cap returns its result, then exits; the pool
+    does not break and the next task gets a fresh worker."""
+    executor = _pool(2, max_worker_rss_bytes=1)
+    try:
+        first = executor.submit(os.getpid).result(timeout=60)
+        assert _wait_until(lambda: first not in executor._processes)
+        second = executor.submit(os.getpid).result(timeout=60)
+        assert second != first
+        assert not executor._broken
+    finally:
+        executor.shutdown()
+
+
+@requires_warm_start
+def test_worker_below_max_rss_is_kept():
+    executor = _pool(1, max_worker_rss_bytes=64 * _GIB)
+    try:
+        pids = {executor.submit(os.getpid).result(timeout=60) for _ in range(3)}
+        assert len(pids) == 1
+    finally:
+        executor.shutdown()
+
+
+@requires_warm_start
+def test_worker_exiting_after_a_failed_task_still_reports_the_error():
+    executor = _pool(1, max_worker_rss_bytes=1)
+    try:
+        with pytest.raises(ValueError, match='Task failed'):
+            executor.submit(failing_task).result(timeout=60)
+        assert executor.submit(none_task).result(timeout=60) is None
+        assert not executor._broken
+    finally:
+        executor.shutdown()
+
+
+@requires_warm_start
+def test_exited_worker_is_replaced_only_when_a_task_needs_it():
+    """With no task waiting, a worker that exited is not replaced; the next
+    task starts one."""
+    executor = _pool(2, max_worker_rss_bytes=1)
+    # After a worker exits, the manager thread calls one of these to replace
+    # it (3.11 and 3.12, or 3.13+).
+    replace_name = ('_replace_dead_worker' if hasattr(
+        concurrent.futures.ProcessPoolExecutor, '_replace_dead_worker') else
+                    '_adjust_process_count')
+    with pytest.MonkeyPatch.context() as mp:
+        replaced = _count_calls(mp,
+                                executor,
+                                replace_name,
+                                only_thread=_manager_thread(executor))
+        try:
+            executor.submit(none_task).result(timeout=60)
+            assert _wait_until(lambda: replaced['count'] == 1)
+            assert len(executor._processes) == 0
+            assert executor.submit(dummy_task, 0).result(timeout=60)
+        finally:
+            executor.shutdown()
+
+
+@requires_warm_start
+def test_tasks_waiting_while_workers_exit_all_run():
+    """Every worker exits after one task; queued tasks still all run.
+
+    The stdlib's idle-worker count can include a worker that exited
+    (cpython gh-115634), which would leave tasks with no worker.
+    """
+    executor = _pool(2, max_worker_rss_bytes=1)
+    try:
+        futures = [executor.submit(os.getpid) for _ in range(6)]
+        pids = [f.result(timeout=120) for f in futures]
+        assert len(set(pids)) == 6
+        assert not executor._broken
+    finally:
+        executor.shutdown()
+
+
+@requires_warm_start
+def test_idle_workers_stop_under_memory_pressure_down_to_one(
+        memory_reading, monkeypatch):
+    memory_reading['percent'] = 50
+    executor = _pool(3, warm_start=True, memory_high_percent=80)
+    try:
+        assert executor._warm_start_done.wait(60)
+        assert len(executor._processes) == 3
+        checks = _count_calls(monkeypatch, executor, '_memory_above')
+        memory_reading['percent'] = 90
+        assert _wait_until(lambda: len(executor._processes) == 1)
+        seen = checks['count']
+        assert _wait_until(lambda: checks['count'] >= seen + 3)
+        # The last idle worker is kept, and it runs the next task.
+        assert len(executor._processes) == 1
+        (pid,) = executor._processes
+        assert executor.submit(os.getpid).result(timeout=60) == pid
+        assert not executor._broken
+    finally:
+        executor.shutdown()
+
+
+@requires_warm_start
+def test_busy_workers_are_not_stopped_under_memory_pressure(
+        memory_reading, monkeypatch, tmp_path):
+    memory_reading['percent'] = 90
+    executor = _pool(2, memory_high_percent=80)
+    started = tmp_path / 'started'
+    started.mkdir()
+    release = tmp_path / 'release'
+    try:
+        futures = [
+            executor.submit(pid_when_released, str(started), str(release))
+            for _ in range(2)
+        ]
+        assert _wait_until(lambda: len(os.listdir(started)) == 2)
+        pids = set(executor._processes)
+        checks = _count_calls(monkeypatch, executor, '_memory_above')
+        assert _wait_until(lambda: checks['count'] >= 3)
+        assert set(executor._processes) == pids
+        # No task was queued to stop one of them.
+        assert len(executor._pending_work_items) == 2
+        release.touch()
+        assert {f.result(timeout=60) for f in futures} == pids
+    finally:
+        release.touch()
+        executor.shutdown()
+
+
+@requires_warm_start
+def test_warm_start_stops_below_the_memory_high_mark(memory_reading):
+    memory_reading['percent'] = 75  # Above the warm-start mark, 80 - 10.
+    executor = _pool(3, warm_start=True, memory_high_percent=80)
+    try:
+        assert _wait_until(lambda: executor._warm_start_end == 'memory')
+        assert len(executor._processes) == 0
+        assert executor.submit(dummy_task, 0).result(timeout=60)
+        assert len(executor._processes) == 1
+    finally:
+        executor.shutdown()
+
+
+def test_memory_recycling_off_with_fork():
+    """Planned exits need a pool that starts workers on demand."""
+    executor = PoolExecutor(max_workers=1,
+                            max_worker_rss_bytes=1,
+                            memory_high_percent=80,
+                            mp_context=multiprocessing.get_context('fork'))
+    try:
+        assert not executor._memory_managed
+        assert executor._memory_check_thread is None
+    finally:
+        executor.shutdown()
+
+
+def test_memory_used_percent_reads_the_container(monkeypatch):
+    monkeypatch.setattr(requests_process, '_memory_reading',
+                        (float('-inf'), None))
+    monkeypatch.setattr(requests_process, '_server_memory_bytes',
+                        lambda: 8 * _GIB)
+    read = unittest.mock.Mock(return_value=2 * _GIB)
+    monkeypatch.setattr(requests_process.container_memory,
+                        'read_unreclaimable_bytes', read)
+    assert requests_process.memory_used_percent() == 25
+    read.return_value = 6 * _GIB
+    # Reused within a second.
+    assert requests_process.memory_used_percent() == 25
+    assert read.call_count == 1
+    monkeypatch.setattr(requests_process, '_memory_reading',
+                        (float('-inf'), None))
+    read.return_value = None  # Not in a cgroup v2 container.
+    assert requests_process.memory_used_percent() is None
+
+
+class _CountingFuture(Future):
+    """A future that counts how often done() was checked."""
+
+    def __init__(self):
+        super().__init__()
+        self.checks = 0
+
+    def done(self):
+        self.checks += 1
+        return super().done()
+
+
+@requires_warm_start
+def test_memory_check_stops_one_worker_at_a_time(memory_reading, monkeypatch):
+    """The next idle worker is stopped only after the previous one exited,
+    and stopping one is not counted as a running task."""
+    memory_reading['percent'] = 90
+    executor = _pool(3, memory_high_percent=80)
+    pending = _CountingFuture()
+    submit = unittest.mock.Mock(return_value=pending)
+    try:
+        # The memory check submits through the stdlib's submit, not
+        # PoolExecutor.submit, which counts running tasks.
+        monkeypatch.setattr(concurrent.futures.ProcessPoolExecutor, 'submit',
+                            submit)
+        with executor._shutdown_lock:
+            # Three idle workers, as far as the memory check can tell.
+            executor._processes.update({-1: None, -2: None, -3: None})
+        assert _wait_until(lambda: submit.call_count == 1)
+        assert _wait_until(lambda: pending.checks >= 3)
+        assert submit.call_count == 1
+        assert executor.running.get() == 0
+        assert executor.has_idle_workers()
+        pending.set_result(None)
+        assert _wait_until(lambda: submit.call_count == 2)
+        assert submit.call_args.args == (requests_process._retire_worker,)
+    finally:
+        executor._memory_check_stop.set()
+        executor._memory_check_thread.join(5)
+        with executor._shutdown_lock:
+            executor._processes.clear()
+        executor.shutdown()
+
+
+@requires_warm_start
+def test_failed_worker_start_after_an_exit_is_retried(monkeypatch):
+    """A worker that fails to start when another exits does not stop the
+    pool's manager thread; the start is retried and waiting tasks run."""
+    monkeypatch.setattr(requests_process, '_SPAWN_RETRY_SECONDS', 0.1)
+    executor = _pool(1, max_worker_rss_bytes=1)
+    original = executor._spawn_process
+    failures = {'count': 0}
+
+    def spawn_failing_once_in_manager():
+        manager = executor._executor_manager_thread
+        if (threading.current_thread() is manager and failures['count'] == 0):
+            failures['count'] += 1
+            raise OSError('Too many open files')
+        original()
+
+    monkeypatch.setattr(executor, '_spawn_process',
+                        spawn_failing_once_in_manager)
+    try:
+        futures = [executor.submit(os.getpid) for _ in range(2)]
+        pids = [f.result(timeout=60) for f in futures]
+        assert failures['count'] == 1
+        assert pids[0] != pids[1]
+        assert not executor._broken
+        assert executor._executor_manager_thread.is_alive()
+    finally:
+        executor.shutdown()
+
+
+@requires_warm_start
+def test_worker_exiting_for_memory_does_not_wait_for_its_threads():
+    """A worker that exits on purpose does not wait for threads its task left
+    running, which would block the pool's manager thread."""
+    executor = _pool(1, max_worker_rss_bytes=1)
+    try:
+        first = executor.submit(pid_leaving_a_thread_behind).result(timeout=60)
+        # The manager thread handles this result only after the first worker
+        # ended.
+        assert executor.submit(os.getpid).result(timeout=60) != first
+        assert _wait_until(lambda: not psutil.pid_exists(first))
+    finally:
+        executor.shutdown()
+
+
+def test_failed_submit_is_not_counted_as_running():
+    executor = _pool(1)
+    executor.shutdown()
+    with pytest.raises(RuntimeError):
+        executor.submit(none_task)
+    assert executor.running.get() == 0
+
+
+def test_rss_read_error_keeps_the_worker():
+    proc = unittest.mock.Mock()
+    proc.memory_info.side_effect = psutil.AccessDenied()
+    assert requests_process._exit_reason(none_task, 1, None, 1, proc) is None
+
+
+def test_memory_read_error_means_memory_is_not_watched(monkeypatch):
+    monkeypatch.setattr(requests_process, '_memory_reading',
+                        (float('-inf'), None))
+    monkeypatch.setattr(requests_process.container_memory,
+                        'read_unreclaimable_bytes', lambda: 2 * _GIB)
+
+    def invalid_limit():
+        raise ValueError('invalid memory limit')
+
+    monkeypatch.setattr(requests_process, '_server_memory_bytes', invalid_limit)
+    assert requests_process.memory_used_percent() is None
+
+
+@requires_warm_start
+def test_memory_check_keeps_stopping_workers_until_memory_is_well_below(
+        memory_reading):
+    """Once memory went above the mark, idle workers keep stopping until it is
+    5 points below the mark, the same as for taking requests."""
+    memory_reading['percent'] = 50
+    executor = _pool(3, warm_start=True, memory_high_percent=80)
+    try:
+        assert executor._warm_start_done.wait(60)
+        memory_reading['percent'] = 82
+        assert _wait_until(lambda: len(executor._processes) == 2)
+        memory_reading['percent'] = 78  # Below the mark, not by 5 points.
+        assert _wait_until(lambda: len(executor._processes) == 1)
+    finally:
+        executor.shutdown()
+
+
+@requires_warm_start
+def test_shutdown_cancels_a_pending_worker_start(monkeypatch):
+    monkeypatch.setattr(requests_process, '_SPAWN_RETRY_SECONDS', 30)
+    executor = _pool(1, max_worker_rss_bytes=1)
+    with executor._shutdown_lock:
+        executor._schedule_spawn_retry()
+    retry = executor._spawn_retry
+    executor.shutdown()
+    assert executor._stopping
+    retry.join(5)
+    assert not retry.is_alive()
+
+
+def test_worker_start_retries_back_off(monkeypatch):
+    monkeypatch.setattr(requests_process, '_SPAWN_RETRY_SECONDS', 5)
+    monkeypatch.setattr(requests_process, '_SPAWN_RETRY_MAX_SECONDS', 15)
+    executor = _pool(1)
+    timers = []
+
+    class _Timer:
+
+        def __init__(self, seconds, _):
+            timers.append(seconds)
+            self.daemon = False
+
+        def start(self):
+            pass
+
+        def is_alive(self):
+            return False
+
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr(requests_process.threading, 'Timer', _Timer)
+    try:
+        for _ in range(4):
+            executor._schedule_spawn_retry()
+        assert timers == [5, 10, 15, 15]
+    finally:
+        executor.shutdown()
