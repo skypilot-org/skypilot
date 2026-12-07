@@ -1724,9 +1724,9 @@ If all looks good, you can now start using the API server. Refer to :ref:`sky-ap
 
 .. note::
 
-    API server deployment using the above YAML does not have any authentication by default. We recommend adding a authentication layer (e.g., nginx reverse proxy) or using the :ref:`SkyPilot helm chart <sky-api-server-deploy>` on a Kubernetes cluster for a more secure deployment.
+    API server deployment using the above YAML does not have any authentication by default. We recommend adding an authentication layer (e.g., nginx reverse proxy) or using the :ref:`SkyPilot helm chart <sky-api-server-deploy>` on a Kubernetes cluster for a more secure deployment.
 
-    Keep ``--deploy`` if you put a reverse proxy in front of the API server. An API server started without ``--deploy`` on a loopback address lets connections from its own host skip authentication, including connections through a proxy on that host that does not add proxy headers such as ``X-Forwarded-For``.
+    Keep ``--deploy`` if you put a reverse proxy in front of the API server. Without ``--deploy``, an API server on a loopback address lets connections from its own host skip authentication, including connections through a proxy on that host that does not add proxy headers such as ``X-Forwarded-For``. With ``--deploy``, the API server listens on all interfaces, so authentication done only by the proxy does not protect requests sent directly to port 46580. Enable authentication on the API server itself with ``sky api start --deploy --enable-basic-auth``, setting ``SKYPILOT_INITIAL_BASIC_AUTH`` to ``<username>:<password>`` in its environment to create the first admin user (see :ref:`api-server-basic-auth` for logging in), or block direct access to port 46580, for example by opening only the proxy's port in ``ports:``.
 
 .. tip::
 
