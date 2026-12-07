@@ -711,10 +711,14 @@ def _delete_user(user_id: str) -> None:
     except ValueError as e:
         raise fastapi.HTTPException(status_code=400, detail=str(e))
 
-    # Only tokens that act as this user (e.g. managed jobs'). Service accounts
-    # the user created outlive them. Rows first, so a failed delete retries.
+    # A person's own tokens (e.g. managed jobs'), since a user recreated with
+    # the same name gets the same id. Service accounts the user created
+    # outlive them. Rows first, so a failed delete retries. A service account's
+    # id is never reused, and its own row is left to the token delete.
     with _user_lock(user_id):
-        global_user_state.delete_service_account_tokens_of_principal(user_id)
+        if not user_info.is_service_account():
+            global_user_state.delete_service_account_tokens_of_principal(
+                user_id)
         permission.permission_service.delete_user_and_record(user_id)
 
 
@@ -946,8 +950,7 @@ def get_service_account_tokens(
         request: fastapi.Request) -> List[Dict[str, Any]]:
     """Get service account tokens.
 
-    Admins see all tokens and other users the tokens they created, the same
-    rule as the single-token endpoints.
+    Admins see all tokens and other users the tokens they created.
     """
     auth_user = request.state.auth_user
     if auth_user is None:
@@ -1115,7 +1118,8 @@ def delete_service_account_token(
         token_body: payloads.ServiceAccountTokenDeleteBody) -> Dict[str, str]:
     """Delete a service account token.
 
-    Admins can delete any token, users can only delete their own.
+    Admins can delete any token, users only their own that do not outrank
+    them.
     """
     auth_user = request.state.auth_user
     if auth_user is None:
@@ -1146,7 +1150,7 @@ def delete_service_account_token(
             global_user_state.get_user(service_account_user_id) is not None):
         _delete_user(service_account_user_id)
 
-    # `_delete_user` above usually deleted the row already.
+    # Already gone if a retry follows a failure after this point.
     global_user_state.delete_service_account_token(token_body.token_id)
 
     return {'message': 'Token deleted successfully'}

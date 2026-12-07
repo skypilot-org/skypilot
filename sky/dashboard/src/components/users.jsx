@@ -3531,9 +3531,7 @@ function ServiceAccountTokensView({
                     <TableCell className="truncate">
                       <div className="flex items-center gap-2">
                         <span className="capitalize">{token.primaryRole}</span>
-                        {/* Only show the edit button to admins and the owner */}
-                        {(userRoleCache?.role === 'admin' ||
-                          token.creator_user_hash === userRoleCache?.id) && (
+                        {canManageServiceAccountToken(userRoleCache, token) && (
                           <button
                             onClick={() => openAccessDialog(token)}
                             className="text-blue-fg hover:text-blue-fg-strong p-1"

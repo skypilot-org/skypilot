@@ -131,9 +131,8 @@ export function ServiceAccountsAboveRoleNotice({ accounts, role }) {
     >
       <div className="px-3 py-2 border-b border-yellow-line">
         These service accounts have a higher role than &quot;{role}&quot; and
-        keep it. Their creator will no longer be able to manage them. To take
-        away that access, rotate their tokens or lower their role under Service
-        Accounts.
+        keep working with it. To take away access through them, rotate their
+        tokens or lower their role under Service Accounts.
       </div>
       <ul className="max-h-32 overflow-y-auto divide-y divide-line-subtle">
         {accounts.map((t) => (

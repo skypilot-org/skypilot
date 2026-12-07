@@ -73,7 +73,8 @@ class TestServiceAccountDeletionProtection:
         # Verify deletion flow
         mock_get_token.assert_called_once_with('token123')
         mock_check_permission.assert_called_once_with('user123', 'user123',
-                                                      'delete')
+                                                      'delete',
+                                                      'sa-abc123def456')
         mock_delete_user.assert_called_once_with('sa-abc123def456')
         mock_delete_token.assert_called_once_with('token123')
 
