@@ -1,6 +1,8 @@
 """Unit tests for sky.server.memory_breakdown."""
 import ctypes
+import os
 import sys
+import sysconfig
 import types
 from unittest import mock
 
@@ -358,6 +360,17 @@ def test_sampler_returns_none_off_linux(monkeypatch):
     cdll.assert_not_called()
 
 
+def _uses_pymalloc() -> bool:
+    """Whether this interpreter allocates small objects with pymalloc.
+
+    Not in a free-threaded build (mimalloc), nor with PYTHONMALLOC=malloc or
+    malloc_debug.
+    """
+    return (bool(sysconfig.get_config_var('WITH_PYMALLOC')) and
+            not sysconfig.get_config_var('Py_GIL_DISABLED') and
+            os.environ.get('PYTHONMALLOC') not in ('malloc', 'malloc_debug'))
+
+
 @pytest.mark.skipif(not sys.platform.startswith('linux'), reason='Linux only')
 def test_real_sample_reads_this_process_without_touching_stderr(capfd):
     """The pymalloc statistics go to a private buffer: nothing reaches file
@@ -366,6 +379,13 @@ def test_real_sample_reads_this_process_without_touching_stderr(capfd):
     assert capfd.readouterr().err == ''
     assert values[mb.KIND_RSS_ANON] > 0
     assert values[mb.KIND_RSS_FILE] > 0
-    if mb.KIND_PYMALLOC_ARENA in values:
-        assert 0 < values[mb.KIND_PYMALLOC_BLOCK] <= values[
-            mb.KIND_PYMALLOC_ARENA]
+    if not _uses_pymalloc():
+        return
+    # The pymalloc kinds are parsed from the text that a private CPython
+    # function prints. If a new CPython changes that text, this fails instead
+    # of letting the kinds disappear from the metric.
+    assert mb.KIND_PYMALLOC_ARENA in values, (
+        'pymalloc statistics not parsed: did the output of '
+        '_PyObject_DebugMallocStats change?')
+    assert mb.KIND_PYMALLOC_BLOCK in values
+    assert 0 < values[mb.KIND_PYMALLOC_BLOCK] <= values[mb.KIND_PYMALLOC_ARENA]
