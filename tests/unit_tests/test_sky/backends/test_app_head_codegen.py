@@ -14,9 +14,9 @@ from sky.backends import task_codegen
 
 
 def _generate_app_head_code(*,
-                           num_workers: int,
-                           resources_dict: dict,
-                           run_cmd: str = 'echo run') -> str:
+                            num_workers: int,
+                            resources_dict: dict,
+                            run_cmd: str = 'echo run') -> str:
     """Return RayCodeGen output for a dedicated-app-head multi-node job.
 
     Args:
@@ -54,8 +54,7 @@ def _generate_app_head_code(*,
 
 
 def test_app_head_codegen_rank0_uses_head_ip_and_node_pin():
-    code = _generate_app_head_code(num_workers=2,
-                                   resources_dict={'CPU': 4.0})
+    code = _generate_app_head_code(num_workers=2, resources_dict={'CPU': 4.0})
     assert "app_head_ip = '10.0.0.1'" in code
     assert 'job_ip_rank_list = [app_head_ip] + worker_ip_rank_list' in code
     assert 'num_cpus=0' in code

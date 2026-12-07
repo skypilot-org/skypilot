@@ -7398,9 +7398,9 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                         tpu_env_by_ip[info.internal_ip] = env
             codegen.set_per_ip_env_vars(tpu_env_by_ip)
 
-        dedicated_app_head = (handle.launched_resources is not None and
-                              handle.launched_resources.has_separate_head()
-                              is True)
+        dedicated_app_head = (
+            handle.launched_resources is not None and
+            handle.launched_resources.has_separate_head() is True)
         codegen.add_prologue(job_id)
         codegen.add_setup(
             num_actual_nodes,
