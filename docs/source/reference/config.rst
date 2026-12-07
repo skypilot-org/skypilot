@@ -3373,10 +3373,15 @@ presets of that platform, including multi-GPU presets.
 
 For an unmapped offer, ``price_taker`` (the default) accepts the current market
 price. With ``skip``, SkyPilot excludes unmapped offers from selection.
+Nebius currently offers spot VMs only on GPU platforms, regardless of the
+fallback setting.
 A spot-only task with no eligible offer is
 infeasible. For a mapped offer, Nebius enforces the selected policy even if
 its cap is below the market price. Policy changes apply to new VMs. Restarted
 VMs retain their Nebius pricing model.
+For example, if you add workers with a capped policy to a price-taker cluster,
+Nebius can preempt those workers when the spot price exceeds the cap while the
+head keeps running.
 
 If the spot price exceeds the cap, SkyPilot can try the selected instance type
 in another region allowed by the task. For a GPU request such as ``H100:1``,
