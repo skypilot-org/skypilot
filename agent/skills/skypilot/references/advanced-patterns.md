@@ -1160,6 +1160,44 @@ kubernetes:
             cloud.google.com/gke-accelerator: nvidia-tesla-a100
 ```
 
+### 5.6 Queues and GPU Sharing with KAI Scheduler
+
+With `kubernetes.kai.queue` set on the API server, SkyPilot submits each
+cluster to that KAI Scheduler queue as a gang. Jobs and serve controllers are
+not submitted to KAI.
+
+```yaml
+# ~/.sky/config.yaml on the API server
+kubernetes:
+  context_configs:
+    my-context:
+      kai:
+        queue: team-a                # must be a leaf Queue
+        preemptibility: preemptible  # optional
+```
+
+With a KAI queue, a count below 1 shares a GPU: the pod gets KAI's
+`gpu-fraction` annotation instead of a whole `nvidia.com/gpu`, and KAI packs
+several such pods onto one GPU.
+
+```yaml
+resources:
+  infra: k8s
+  accelerators: L4:0.5
+```
+
+- KAI must run with GPU sharing on (`NonMemoryEnforced` or `HamiCore`). In
+  `NonMemoryEnforced`, KAI's default, a pod can still use all of the GPU's
+  memory; `HamiCore` with kai-resource-isolator caps it at the share.
+- Only NVIDIA GPUs and counts below 1 are shared. `L4:1.5` is two whole GPUs.
+- The task keeps its fraction only if every context it can run in has a KAI
+  queue, and it does not ask for `network_tier: best`. Otherwise it gets a
+  whole GPU, and `sky status` shows `L4:1`.
+- `sky exec` on a shared cluster can request at most its fraction:
+  `--gpus L4:0.5` runs, `--gpus L4:1` is rejected.
+
+See the [KAI Scheduler guide](https://docs.skypilot.co/en/latest/reference/kubernetes/examples/kai-example.html).
+
 ---
 
 ## 6. API Server and Team Setup
