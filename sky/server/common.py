@@ -1529,12 +1529,10 @@ def warn_if_auth_on_local_only(deploy: bool, host: str, env: Dict[str,
                      'false') == 'true'
     if (basic_auth or oauth2) and not mount_containment_enforced(deploy, host):
         logger.warning(
-            'Authentication is enabled, but this API server runs '
-            'without --deploy on a loopback address, so connections from '
-            'this host skip authentication, including connections through a '
-            'reverse proxy on this host that does not add proxy headers such '
-            'as X-Forwarded-For. To serve users through a proxy, start the '
-            'API server with --deploy.')
+            'Authentication is enabled, but this API server runs without '
+            '--deploy on a loopback address, so connections from this host '
+            'skip authentication. Start the API server with --deploy to '
+            'require authentication for them.')
 
 
 def set_mount_containment_enforced(enforced: bool) -> None:
