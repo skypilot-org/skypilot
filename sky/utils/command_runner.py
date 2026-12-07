@@ -664,8 +664,11 @@ class CommandRunner:
         if remote_rsync_command is not None:
             rsync_command.append(
                 f'--rsync-path={shlex.quote(remote_rsync_command)}')
+        # Quoted because the command is run by a shell: a Kubernetes
+        # destination includes the context name, which may contain shell
+        # syntax.
         maybe_dest_prefix = ('' if node_destination is None else
-                             f'{node_destination}:')
+                             f'{shlex.quote(node_destination)}:')
 
         # `timeout`, when set, bounds the total wall-clock time of the rsync
         # including all retries and backoff waits, rather than each individual
@@ -1911,7 +1914,10 @@ class KubernetesCommandRunner(CommandRunner):
             skip_num_lines=skip_num_lines,
             source_bashrc=source_bashrc,
             run_in_background=run_in_background)
-        command = kubectl_base_command + [
+        # The command is joined into a string and run by a shell below, so
+        # quote each argument: the context, namespace and pod names come from
+        # the kubeconfig and the cluster and may contain shell syntax.
+        command = [shlex.quote(arg) for arg in kubectl_base_command] + [
             # It is important to use /bin/bash -c here to make sure we quote the
             # command to be run properly. Otherwise, directly appending commands
             # after '--' will not work for some commands, such as '&&', '>' etc.

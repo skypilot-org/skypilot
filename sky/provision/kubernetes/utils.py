@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import threading
@@ -4761,19 +4762,23 @@ def construct_ssh_jump_command(private_key_path: str,
         proxy_cmd_path = os.path.expanduser(proxy_cmd_path)
         # adding execution permission to the proxy command script
         os.chmod(proxy_cmd_path, os.stat(proxy_cmd_path).st_mode | 0o111)
-        kube_context_flag = f'-c {current_kube_context} ' if (
-            current_kube_context is not None) else ''
-        kube_namespace_flag = f'-n {current_kube_namespace} ' if (
-            current_kube_namespace is not None) else ''
+        proxy_cmd_args = [proxy_cmd_path]
+        if current_kube_context is not None:
+            proxy_cmd_args += ['-c', current_kube_context]
+        if current_kube_namespace is not None:
+            proxy_cmd_args += ['-n', current_kube_namespace]
         # Pass hostNetwork as a flag: it's known statically here, so the
         # proxy script avoids a per-connection `kubectl get pod` probe
         # (zero extra kubectl calls on the common non-hostNetwork path).
-        host_network_flag = '-N ' if host_network else ''
-        ssh_jump_proxy_command += (f' -o ProxyCommand=\'{proxy_cmd_path} '
-                                   f'{kube_context_flag}'
-                                   f'{kube_namespace_flag}'
-                                   f'{host_network_flag}'
-                                   f'{proxy_cmd_target_pod}\'')
+        if host_network:
+            proxy_cmd_args.append('-N')
+        proxy_cmd_args.append(str(proxy_cmd_target_pod))
+        # ssh runs the ProxyCommand with a shell, and the context name may
+        # contain shell syntax, so quote each argument and then the whole
+        # option value. For names without shell syntax this produces the
+        # same string as before.
+        proxy_cmd = ' '.join(shlex.quote(arg) for arg in proxy_cmd_args)
+        ssh_jump_proxy_command += f' -o ProxyCommand={shlex.quote(proxy_cmd)}'
     return ssh_jump_proxy_command
 
 

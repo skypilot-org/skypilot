@@ -7,6 +7,7 @@ import copy
 import datetime
 import os
 import re
+import subprocess
 import tempfile
 from typing import Optional
 import unittest
@@ -6962,16 +6963,89 @@ def test_get_kubeconfig_text_for_context_passes_context_verbatim(
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
     _install_fake_kubectl(bin_dir)
-    monkeypatch.setenv('PATH', str(bin_dir))
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
     marker = tmp_path / 'marker'
     context = context.replace('{marker}', str(marker))
 
-    text = utils._get_kubeconfig_text_for_context(context)
-
+    try:
+        text = utils._get_kubeconfig_text_for_context(context)
+    finally:
+        assert not marker.exists()
     assert text.splitlines() == [
         'config', 'view', '--minify', f'--context={context}'
     ]
-    assert not marker.exists()
+
+
+def _write_script(path, body: str) -> None:
+    path.write_text(body)
+    path.chmod(0o755)
+
+
+@pytest.mark.parametrize('context', [
+    'ctx;touch {marker};#',
+    'ctx$(touch {marker})',
+    'ctx`touch {marker}`',
+    "ctx'; touch {marker}; '",
+    'arn:aws:eks:us-east-1:123456789012:cluster/my cluster',
+])
+def test_ssh_jump_proxy_command_passes_context_verbatim(tmp_path, monkeypatch,
+                                                        context):
+    """The ProxyCommand passes the context name to the proxy script as one
+    argument, through both shells that run it: the one that runs the outer
+    ssh command and the one ssh runs the ProxyCommand with."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    # A fake ssh that runs its ProxyCommand option the way ssh does.
+    _write_script(
+        bin_dir / 'ssh', '#!/bin/sh\n'
+        'for arg in "$@"; do\n'
+        '  case "$arg" in ProxyCommand=*) exec /bin/sh -c "${arg#ProxyCommand=}";; esac\n'
+        'done\n'
+        'exit 1\n')
+    proxy_script = tmp_path / 'proxy.sh'
+    _write_script(
+        proxy_script,
+        '#!/bin/sh\nfor arg in "$@"; do printf "%s\\n" "$arg"; done\n')
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    marker = tmp_path / 'marker'
+    context = context.replace('{marker}', str(marker))
+
+    command = utils.construct_ssh_jump_command('key',
+                                               '127.0.0.1',
+                                               proxy_cmd_path=str(proxy_script),
+                                               proxy_cmd_target_pod='pod',
+                                               current_kube_context=context,
+                                               current_kube_namespace='ns')
+    try:
+        proc = subprocess.run(['/bin/sh', '-c', command],
+                              capture_output=True,
+                              text=True,
+                              check=False)
+    finally:
+        assert not marker.exists()
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.splitlines() == ['-c', context, '-n', 'ns', 'pod']
+
+
+def test_ssh_jump_proxy_command_unchanged_for_plain_names(tmp_path):
+    """Names without shell syntax give the same command as before quoting."""
+    proxy_script = tmp_path / 'proxy.sh'
+    _write_script(proxy_script, '#!/bin/sh\n')
+
+    command = utils.construct_ssh_jump_command('key',
+                                               '127.0.0.1',
+                                               ssh_jump_user='sky',
+                                               proxy_cmd_path=str(proxy_script),
+                                               proxy_cmd_target_pod='pod',
+                                               current_kube_context='my-ctx',
+                                               current_kube_namespace='default',
+                                               host_network=True)
+
+    assert command == ('ssh -tt -i key -o StrictHostKeyChecking=no '
+                       '-o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes '
+                       r'-W \[%h\]:%p sky@127.0.0.1 '
+                       f"-o ProxyCommand='{proxy_script} -c my-ctx "
+                       "-n default -N pod'")
 
 
 def test_get_kubeconfig_text_for_context_without_context(tmp_path, monkeypatch):
