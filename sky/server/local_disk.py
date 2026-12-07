@@ -64,8 +64,9 @@ BUDGET_SOURCE_REQUEST = 'request'
 
 # Share of an enforced budget the server's measured use is kept under.
 # The local disk GC (local_disk_gc) deletes data above it, and callers that
-# admit new local writes should stay under it too. The rest is left for writes the scan does
-# not measure, such as other files in the container's writable layer.
+# admit new local writes should stay under it too. The rest is left for
+# writes the scan does not measure, such as other files in the container's
+# writable layer.
 BUDGET_FRACTION = 0.9
 
 # Work bounds for one scan of one root. The scan is on the metrics refresh
