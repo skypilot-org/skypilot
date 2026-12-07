@@ -1,17 +1,25 @@
 """ProcessPoolExecutor with additional supports for skypilot."""
+import atexit
 import concurrent.futures
 import concurrent.futures.process
+import functools
+import inspect
 import logging
 import multiprocessing
 import os
 import signal
+import sys
 import threading
 import time
 from typing import Any, Callable, Dict, Optional, Set, Tuple
 
+import psutil
+
 from sky import exceptions
 from sky.metrics import utils as metrics_utils
+from sky.server import container_memory
 from sky.utils import atomic
+from sky.utils import common_utils
 from sky.utils import subprocess_utils
 
 logger = logging.getLogger(__name__)
@@ -29,6 +37,26 @@ _WARM_START_JOIN_SECONDS = 10
 # How long to wait for a broken pool's workers to exit, so their exit codes can
 # tell a start-up failure from a crash while serving.
 _BROKEN_POOL_JOIN_SECONDS = 5
+
+# Warm start stops starting workers this many percentage points below the
+# memory high mark, to leave room for the workers it started to grow.
+_WARM_START_MEMORY_MARGIN_PERCENT = 10
+# How often a pool under memory pressure retires one idle worker.
+_MEMORY_CHECK_SECONDS = 2.0
+# Once memory is above the high mark, it counts as high until it drops this
+# many percentage points below the mark, so the pools do not flap around it.
+MEMORY_RESUME_MARGIN_PERCENT = 5
+# How long a reading of the container's memory is reused.
+_MEMORY_READING_TTL_SECONDS = 1.0
+# How long shutdown waits for the memory check thread to stop.
+_MEMORY_CHECK_JOIN_SECONDS = 5
+# How long a worker that exits on purpose waits for its exit hooks. The pool
+# handles no other result meanwhile.
+_PLANNED_EXIT_CLEANUP_SECONDS = 1
+# How long a pool waits before trying again to start a worker that failed to
+# start, doubling after each failure up to _SPAWN_RETRY_MAX_SECONDS.
+_SPAWN_RETRY_SECONDS = 5
+_SPAWN_RETRY_MAX_SECONDS = 60
 
 # Status a worker sends on the start-up pipe after its initializer, followed by
 # its pid.
@@ -94,6 +122,196 @@ def _count_start_failure(pool: str, reason: str) -> None:
         logger.exception(f'[{pool}] Failed to count a worker start failure.')
 
 
+_memory_lock = threading.Lock()
+# (time.monotonic() of the reading, the reading).
+_memory_reading: Tuple[float, Optional[float]] = (float('-inf'), None)
+# Set once a failure to read memory has been logged.
+_memory_read_failed = False
+
+
+@functools.lru_cache(maxsize=1)
+def _server_memory_bytes() -> float:
+    """The memory the API server sizes its worker pools for: its cgroup
+    limit, the machine's memory, or SKYPILOT_POD_MEMORY_*_LIMIT."""
+    return common_utils.get_mem_size_gb() * 1024**3
+
+
+def memory_used_percent() -> Optional[float]:
+    """The container's unreclaimable memory, as a percent of the server's.
+
+    Unreclaimable memory leaves out page cache the kernel can drop (see
+    sky/server/container_memory.py), and covers every process in the
+    container, including those outside the executor pools. Readings are
+    reused for a second. Returns None outside a cgroup v2 container.
+    """
+    global _memory_reading, _memory_read_failed
+    with _memory_lock:
+        read_at, percent = _memory_reading
+        now = time.monotonic()
+        if now - read_at < _MEMORY_READING_TTL_SECONDS:
+            return percent
+        try:
+            used = container_memory.read_unreclaimable_bytes()
+            total = _server_memory_bytes()
+        except Exception:  # pylint: disable=broad-except
+            # E.g. an invalid SKYPILOT_POD_MEMORY_GB_LIMIT. Memory is then not
+            # watched, as outside a container.
+            if not _memory_read_failed:
+                _memory_read_failed = True
+                logger.warning(
+                    'Failed to read the server\'s memory; executor '
+                    'pools will not react to memory pressure.',
+                    exc_info=True)
+            used, total = None, 0
+        percent = None if used is None or total <= 0 else 100 * used / total
+        _memory_reading = (now, percent)
+        return percent
+
+
+def _count_recycle(pool: str, reason: str) -> None:
+    """Counts a worker that exits on purpose. Never raises: the worker must
+    still exit."""
+    try:
+        metrics_utils.SKY_APISERVER_EXECUTOR_WORKER_RECYCLES_TOTAL.labels(
+            pool=pool, reason=reason).inc()
+    except Exception:  # pylint: disable=broad-except
+        logger.exception(f'[{pool}] Failed to count a worker recycle.')
+
+
+def _retire_worker() -> None:
+    """A task that makes the worker running it exit after it.
+
+    A pool under memory pressure submits it to stop one idle worker.
+    """
+
+
+def _exit_reason(fn: Callable, num_tasks: int, max_tasks: Optional[int],
+                 max_rss_bytes: int, proc: psutil.Process) -> Optional[str]:
+    """Why a worker should exit after the task it just ran, if it should."""
+    if fn is _retire_worker:
+        return 'memory_pressure'
+    if max_tasks is not None and num_tasks >= max_tasks:
+        return 'max_tasks'
+    if max_rss_bytes > 0:
+        try:
+            rss = proc.memory_info().rss
+        except Exception:  # pylint: disable=broad-except
+            # Keep the worker: the task's result must still be sent.
+            logger.warning('Failed to read the executor worker\'s RSS.',
+                           exc_info=True)
+            return None
+        if rss > max_rss_bytes:
+            logger.info(f'Executor worker {os.getpid()} exits after its task: '
+                        f'RSS {rss // 2**20} MiB is above '
+                        f'{max_rss_bytes // 2**20} MiB.')
+            return 'rss'
+    return None
+
+
+@functools.lru_cache(maxsize=1)
+def _stdlib_supports_planned_exits() -> bool:
+    """Whether the stdlib pool has what _process_worker relies on: results
+    that carry exit_pid (Python 3.11+)."""
+    # pylint: disable=protected-access
+    stdlib: Any = concurrent.futures.process
+    try:
+        params = inspect.signature(stdlib._sendback_result).parameters
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return ('exit_pid' in params and
+            hasattr(stdlib, '_ExceptionWithTraceback') and
+            hasattr(stdlib.ProcessPoolExecutor, '_spawn_process'))
+
+
+def _process_worker(call_queue: Any, result_queue: Any,
+                    initializer: Optional[Callable], initargs: Tuple,
+                    max_tasks: Optional[int], max_rss_bytes: int,
+                    pool_name: str) -> None:
+    """The stdlib's worker loop, with planned exits for memory.
+
+    Same as concurrent.futures.process._process_worker (Python 3.11 to
+    3.13), except that the worker also exits after a task if its RSS is above
+    max_rss_bytes or the task was _retire_worker. It exits the way a worker
+    that reached max_tasks_per_child does: it sends its pid with the task's
+    result, so the pool removes it without breaking, and a new worker starts
+    when a task needs one. Freshly started, the new worker uses less memory.
+    """
+    # pylint: disable=protected-access
+    # Typed as Any: the stubs follow the oldest supported Python, whose
+    # _sendback_result has no exit_pid.
+    stdlib: Any = concurrent.futures.process
+    if initializer is not None:
+        try:
+            initializer(*initargs)
+        except BaseException:  # pylint: disable=broad-except
+            logger.critical('Exception in initializer:', exc_info=True)
+            # The parent notices that the process stopped and marks the pool
+            # broken.
+            return
+    proc = psutil.Process()
+    num_tasks = 0
+    while True:
+        call_item = call_queue.get(block=True)
+        if call_item is None:
+            # Wake up the parent's manager thread.
+            result_queue.put(os.getpid())
+            return
+        num_tasks += 1
+        result = exception = None
+        try:
+            result = call_item.fn(*call_item.args, **call_item.kwargs)
+        except BaseException as e:  # pylint: disable=broad-except
+            exception = stdlib._ExceptionWithTraceback(e, e.__traceback__)
+        reason = _exit_reason(call_item.fn, num_tasks, max_tasks, max_rss_bytes,
+                              proc)
+        exit_pid = None if reason is None else os.getpid()
+        if exception is not None:
+            stdlib._sendback_result(result_queue,
+                                    call_item.work_id,
+                                    exception=exception,
+                                    exit_pid=exit_pid)
+        else:
+            stdlib._sendback_result(result_queue,
+                                    call_item.work_id,
+                                    result=result,
+                                    exit_pid=exit_pid)
+        # Free the task's arguments and result before waiting for the next.
+        del call_item, result, exception
+        if reason is not None:
+            if reason != 'max_tasks':
+                _count_recycle(pool_name, reason)
+            _exit_worker()
+
+
+def _run_exit_hooks() -> None:
+    try:
+        atexit._run_exitfuncs()  # pylint: disable=protected-access
+    finally:
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:  # pylint: disable=broad-except
+                pass
+
+
+def _exit_worker() -> None:
+    """Ends a worker that exits on purpose, without waiting on what its tasks
+    left behind.
+
+    The pool's manager thread waits for the worker to end before it handles
+    any other result. A normal exit would also wait for threads the tasks
+    started and for child processes, so the worker runs its exit hooks (e.g.
+    the metrics cleanup) for at most _PLANNED_EXIT_CLEANUP_SECONDS and then
+    ends. Its result is already sent: the result queue writes synchronously.
+    """
+    cleanup = threading.Thread(target=_run_exit_hooks,
+                               name='worker-exit-hooks',
+                               daemon=True)
+    cleanup.start()
+    cleanup.join(_PLANNED_EXIT_CLEANUP_SECONDS)
+    os._exit(0)  # pylint: disable=protected-access
+
+
 class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
     """A custom ProcessPoolExecutor with additional supports for skypilot.
 
@@ -105,12 +323,22 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
        shutting down instead of indefinitely waiting.
     4. Warm start (opt-in): start all workers in the background at boot, a few
        at a time, instead of only when a task finds no idle worker.
+    5. Memory (opt-in, Python 3.11+): a worker whose RSS is above
+       max_worker_rss_bytes after a task exits and is replaced when a task
+       needs a worker. With memory_high_percent, the pool also stops one idle
+       worker (keeping one) every _MEMORY_CHECK_SECONDS while the container's
+       memory is above that percent, and warm start stops
+       _WARM_START_MEMORY_MARGIN_PERCENT points below it. Workers then start
+       only when tasks outnumber them, so max_workers is a ceiling and memory
+       decides how many run.
     """
 
     def __init__(self,
                  max_workers: int,
                  warm_start: bool = False,
                  name: str = 'guaranteed',
+                 max_worker_rss_bytes: int = 0,
+                 memory_high_percent: float = 0,
                  **kwargs):
         # Pool name used as a metric label, e.g. the request schedule type.
         self.name = name
@@ -151,6 +379,32 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
         # Set once this pool's break has been counted in the metrics.
         self._break_recorded = False
         self._break_lock = threading.Lock()
+        self._max_worker_rss_bytes = max(max_worker_rss_bytes, 0)
+        self._memory_high_percent = max(memory_high_percent, 0.0)
+        # Planned exits need the worker loop above, which needs Python 3.11+
+        # (the stdlib's exit_pid), and a pool that starts workers on demand.
+        self._memory_managed = False
+        if self._max_worker_rss_bytes or self._memory_high_percent:
+            if (_stdlib_supports_planned_exits() and getattr(
+                    self, '_safe_to_dynamically_spawn_children', False)):
+                self._memory_managed = True
+            else:
+                logger.warning('Recycling executor workers for memory needs '
+                               'Python 3.11+ and a non-fork start method; '
+                               'workers will be kept until the server stops.')
+        self._memory_check_stop = threading.Event()
+        self._memory_check_thread: Optional[threading.Thread] = None
+        # Retries starting workers after a failed start, under _shutdown_lock.
+        self._spawn_retry: Optional[threading.Timer] = None
+        self._spawn_retry_seconds = _SPAWN_RETRY_SECONDS
+        # Set under _shutdown_lock by shutdown; no worker starts after it.
+        self._stopping = False
+        if self._memory_managed and self._memory_high_percent:
+            self._memory_check_thread = threading.Thread(
+                target=self._memory_check_loop,
+                name='pool-memory-check',
+                daemon=True)
+            self._memory_check_thread.start()
         if warm_start:
             # Starting workers from another thread is only safe when the pool
             # does not fork (cpython gh-90622). The flag that tells us this and
@@ -184,11 +438,22 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
         # pylint: disable=protected-access
         pool: Any = self
         progress_at = time.monotonic()
+        warm_start_memory_mark = (self._memory_high_percent -
+                                  _WARM_START_MEMORY_MARGIN_PERCENT)
+        ready_count = 0
         while not self._warm_start_stop.wait(_WARM_START_POLL_SECONDS):
-            if self.drain_start_signals():
+            self.drain_start_signals()
+            # Other threads read start-up messages too (_spawn_process), so
+            # progress is any growth of the ready count.
+            if self._ready_count > ready_count:
+                ready_count = self._ready_count
                 progress_at = time.monotonic()
-            ready = self._ready_count
+            memory_full = self._memory_above(warm_start_memory_mark)
             with pool._shutdown_lock:
+                # Workers that are ready and still running; in a memory-managed
+                # pool, workers can exit during warm start.
+                with self._ready_lock:
+                    ready = len(self._ready_pids.intersection(pool._processes))
                 if pool._broken:
                     self._warm_start_end = 'broken'
                     return
@@ -200,7 +465,30 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
                 if started >= self.max_workers:
                     # All workers are started; finish once all are ready.
                     if ready >= self.max_workers:
+                        # Set under the lock, so a worker exit handled from now
+                        # on starts its replacement itself.
+                        self._warm_start_end = 'done'
+                        if self._memory_managed:
+                            # A worker may have exited while warm start ran.
+                            self._start_workers_for_waiting_tasks()
+                            pool._executor_manager_thread_wakeup.wakeup()
                         break
+                elif memory_full:
+                    # Start no more workers, but finish only once those
+                    # already starting are ready, so that a start failure
+                    # among them still counts as one.
+                    if ready >= started:
+                        self._warm_start_end = 'memory'
+                        # Tasks submitted during warm start did not start any
+                        # workers, so start workers for them now.
+                        self._start_workers_for_waiting_tasks()
+                        pool._executor_manager_thread_wakeup.wakeup()
+                        logger.warning(
+                            f'[{self.name}] Warm start stopped at {started} of '
+                            f'{self.max_workers} workers: memory is above '
+                            f'{warm_start_memory_mark:g}% of the server\'s '
+                            'memory. The rest start on demand.')
+                        return
                 elif started - ready < _WARM_START_MAX_STARTING:
                     pool._start_executor_manager_thread()
                     pool._spawn_process()
@@ -228,11 +516,10 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
                     # Wake the manager thread so it watches the new workers.
                     pool._executor_manager_thread_wakeup.wakeup()
                 return
-        if self._warm_start_stop.is_set():
+        if self._warm_start_end != 'done':
             self._warm_start_end = 'stopped'
             return
         # pylint: enable=protected-access
-        self._warm_start_end = 'done'
         self._warm_start_done.set()
         logger.info(f'Warm start: {self.max_workers} workers started.')
 
@@ -384,10 +671,145 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
         if running and pool._processes:
             pool._idle_worker_semaphore.acquire(blocking=False)
             return
-        super()._adjust_process_count()  # type: ignore[misc]
+        if self._memory_managed:
+            self._start_workers_for_waiting_tasks()
+        else:
+            super()._adjust_process_count()  # type: ignore[misc]
         if running:
             # Count this first worker as started by warm start.
             self._warm_start_started = len(pool._processes)
+
+    def _replace_dead_worker(self) -> None:
+        """Called by the stdlib (Python 3.13+) after a worker exited on purpose.
+
+        The stdlib always starts a replacement. A memory-managed pool starts
+        one only if a task is waiting for a worker; otherwise the next task
+        that finds no idle worker starts it.
+        """
+        if not self._memory_managed:
+            super()._replace_dead_worker()  # type: ignore[misc]
+            return
+        pool: Any = self
+        # pylint: disable=protected-access
+        if pool._shutdown_thread and not pool._pending_work_items:
+            return
+        self._start_workers_for_waiting_tasks()
+
+    def _start_workers_for_waiting_tasks(self) -> None:
+        """Starts workers until there is one per running or waiting task, up
+        to max_workers. Call with the pool's _shutdown_lock held.
+
+        Counts tasks instead of using the stdlib's idle-worker semaphore,
+        which can still count a worker that exited (cpython gh-115634).
+        """
+        pool: Any = self
+        # pylint: disable=protected-access
+        if pool._processes is None or self._stopping:
+            return  # Shut down.
+        wanted = min(self.max_workers, self.running.get())
+        try:
+            while len(pool._processes) < wanted:
+                pool._spawn_process()
+        except Exception:  # pylint: disable=broad-except
+            # Raising here would end the pool's manager thread (it calls this
+            # when a worker exits) and leave the pool hung, so retry later.
+            # Waiting tasks stay queued meanwhile.
+            logger.exception(f'[{self.name}] Failed to start an executor '
+                             'worker; retrying in '
+                             f'{self._spawn_retry_seconds:g}s.')
+            self._schedule_spawn_retry()
+            return
+        self._spawn_retry_seconds = _SPAWN_RETRY_SECONDS
+
+    def _schedule_spawn_retry(self) -> None:
+        """Call with the pool's _shutdown_lock held."""
+        if self._spawn_retry is not None and self._spawn_retry.is_alive():
+            return
+        self._spawn_retry = threading.Timer(self._spawn_retry_seconds,
+                                            self._retry_spawn)
+        self._spawn_retry_seconds = min(self._spawn_retry_seconds * 2,
+                                        _SPAWN_RETRY_MAX_SECONDS)
+        self._spawn_retry.daemon = True
+        self._spawn_retry.start()
+
+    def _retry_spawn(self) -> None:
+        pool: Any = self
+        # pylint: disable=protected-access
+        with pool._shutdown_lock:
+            self._spawn_retry = None
+            if pool._broken or pool._shutdown_thread:
+                return
+            self._start_workers_for_waiting_tasks()
+            # Wake the manager thread so it watches the new workers.
+            pool._executor_manager_thread_wakeup.wakeup()
+
+    def _spawn_process(self) -> None:
+        """Starts a worker; in a memory-managed pool, with _process_worker."""
+        if not self._memory_managed:
+            super()._spawn_process()  # type: ignore[misc]
+            return
+        pool: Any = self
+        # pylint: disable=protected-access
+        # Workers keep starting for as long as the server runs, so read their
+        # start-up messages here: a full pipe would block new workers.
+        self.drain_start_signals()
+        with self._ready_lock:
+            self._ready_pids.intersection_update(pool._processes)
+        process = pool._mp_context.Process(
+            target=_process_worker,
+            args=(pool._call_queue, pool._result_queue, pool._initializer,
+                  pool._initargs, pool._max_tasks_per_child,
+                  self._max_worker_rss_bytes, self.name))
+        process.start()
+        pool._processes[process.pid] = process
+
+    def _memory_above(self, percent: float) -> bool:
+        """Whether the container's memory is at or above percent of the
+        server's. False if the pool does not watch memory."""
+        if not self._memory_managed or self._memory_high_percent <= 0:
+            return False
+        used = memory_used_percent()
+        return used is not None and used >= percent
+
+    def _memory_check_loop(self) -> None:
+        """Stops one idle worker per check while memory is above the high
+        mark, so the pool shrinks to the busy workers and one idle worker."""
+        pool: Any = self
+        retiring: Optional[concurrent.futures.Future] = None
+        # Whether memory was above the mark at the last check; it then counts
+        # as high down to MEMORY_RESUME_MARGIN_PERCENT below the mark, the
+        # same as for taking requests.
+        high = False
+        while not self._memory_check_stop.wait(_MEMORY_CHECK_SECONDS):
+            if retiring is not None and not retiring.done():
+                continue
+            retiring = None
+            mark = self._memory_high_percent
+            if high:
+                mark -= MEMORY_RESUME_MARGIN_PERCENT
+            high = self._memory_above(mark)
+            if self._warm_start_running() or not high:
+                continue
+            # pylint: disable=protected-access
+            with pool._shutdown_lock:
+                if pool._broken or pool._shutdown_thread:
+                    return
+                idle = len(pool._processes) - self.running.get()
+            # Keep one idle worker: the server still takes a request while it
+            # runs none, and that request should not wait for a worker to
+            # start.
+            if idle <= 1:
+                continue
+            try:
+                # Not through self.submit: a retire task is not counted as
+                # running, so it never starts a worker or makes the pool look
+                # busy.
+                retiring = super().submit(_retire_worker)
+            except (RuntimeError, concurrent.futures.process.BrokenProcessPool):
+                return  # Shut down or broken; a replacement pool checks.
+            logger.info(f'[{self.name}] Memory is above '
+                        f'{self._memory_high_percent:g}% of the server\'s '
+                        f'memory: stopping one of {idle} idle workers.')
 
     def submit(self, fn, /, *args, **kwargs) -> concurrent.futures.Future:
         """Submit a task for execution.
@@ -395,7 +817,11 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
         If reuse_worker is False, wraps the function to exit after completion.
         """
         self.running.increment()
-        future = super().submit(fn, *args, **kwargs)
+        try:
+            future = super().submit(fn, *args, **kwargs)
+        except BaseException:
+            self.running.decrement()
+            raise
         future.add_done_callback(lambda _: self.running.decrement())
         return future
 
@@ -411,8 +837,16 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
         # Here wait means wait for the proactive cancellation complete.
         # TODO(aylei): we may support wait=True in the future if needed.
         assert wait is True, 'wait=False is not supported'
-        # Stop warm start first, so no new worker starts after we list them
-        # below.
+        # Stop warm start and the memory check first, so no new worker starts
+        # after we list them below.
+        self._memory_check_stop.set()
+        if self._memory_check_thread is not None:
+            self._memory_check_thread.join(_MEMORY_CHECK_JOIN_SECONDS)
+        with self._shutdown_lock:  # type: ignore[attr-defined]
+            self._stopping = True
+            spawn_retry = self._spawn_retry
+        if spawn_retry is not None:
+            spawn_retry.cancel()
         self._warm_start_stop.set()
         if self._warm_start_thread is not None:
             self._warm_start_thread.join(_WARM_START_JOIN_SECONDS)
@@ -607,12 +1041,20 @@ class BurstableExecutor:
                  burst_workers: int = 0,
                  warm_start: bool = False,
                  name: str = 'guaranteed',
+                 max_worker_rss_bytes: int = 0,
+                 memory_high_percent: float = 0,
                  **kwargs):
         # Name used as a metric label, e.g. the request schedule type.
         self._name = name
         if garanteed_workers > 0:
             self._guaranteed_workers = garanteed_workers
-            self._guaranteed_pool_kwargs = dict(kwargs, name=name)
+            # Burst workers run one task each, so only the guaranteed pool
+            # recycles workers for memory.
+            self._guaranteed_pool_kwargs = dict(
+                kwargs,
+                name=name,
+                max_worker_rss_bytes=max_worker_rss_bytes,
+                memory_high_percent=memory_high_percent)
             self._guaranteed_pool_lock = threading.Lock()
             # Only the first guaranteed pool uses warm start. A pool rebuilt
             # after a worker died starts workers on demand, so a crash does not

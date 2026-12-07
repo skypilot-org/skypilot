@@ -3568,6 +3568,179 @@ def test_eager_workers_warns_without_memory_aware_sizing(
         executor.eager_workers_enabled.cache_clear()
 
 
+class _CountingQueue:
+    """A request queue that counts how often the dispatcher polls it."""
+
+    def __init__(self, *items):
+        self.items = list(items)
+        self.gets = 0
+
+    def get(self):
+        self.gets += 1
+        return self.items.pop(0) if self.items else None
+
+    def put(self, item):
+        self.items.append(item)
+
+
+class _DonePool:
+    """Runs nothing: every submitted request finishes at once."""
+
+    def submit_until_success(self, fn, *args, **kwargs):
+        del fn, args, kwargs
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        fut.set_result(None)
+        return fut
+
+
+def _create_pending_request(request_id: str) -> None:
+    asyncio.run(
+        requests_lib.create_if_not_exists_async(
+            requests_lib.Request(
+                request_id=request_id,
+                name='test-request',
+                entrypoint=_dummy_entrypoint_for_retry_test,
+                request_body=payloads.RequestBody(),
+                status=requests_lib.RequestStatus.PENDING,
+                created_at=time.time(),
+                user_id='test-user',
+            )))
+
+
+@pytest.fixture
+def memory_worker(isolated_database, monkeypatch):
+    """A short-request worker with a memory high mark of 80%; the test sets
+    the memory reading. Monitor threads run inline."""
+    monkeypatch.setenv(constants.ENV_VAR_SERVER_MEMORY_HIGH_PERCENT, '80')
+    executor.memory_high_percent.cache_clear()
+    reading = {'percent': 90.0}
+    monkeypatch.setattr(executor.process, 'memory_used_percent',
+                        lambda: reading['percent'])
+    monkeypatch.setattr('time.sleep', lambda seconds: None)
+    worker = executor.RequestWorker(
+        schedule_type=requests_lib.ScheduleType.SHORT,
+        config=server_config.WorkerConfig(garanteed_parallelism=2,
+                                          burstable_parallelism=0,
+                                          num_db_connections_per_worker=0))
+    monitors = []
+    real_thread = executor.threading.Thread
+
+    def _thread_factory(*args, **kwargs):
+        if kwargs.get('target') == worker.handle_task_result:
+            monitors.append(kwargs['args'])
+            return mock.Mock()
+        return real_thread(*args, **kwargs)
+
+    monkeypatch.setattr(executor.threading, 'Thread', _thread_factory)
+    yield worker, reading, monitors
+    executor.memory_high_percent.cache_clear()
+
+
+def test_requests_wait_in_queue_under_memory_pressure(memory_worker):
+    """Above the high mark the dispatcher takes a request only when it runs
+    no other, and takes them again once memory is 5 points below the mark."""
+    worker, reading, monitors = memory_worker
+    for request_id in ('mem-a', 'mem-b'):
+        _create_pending_request(request_id)
+    queue = _CountingQueue(('mem-a', False, False), ('mem-b', False, False))
+
+    worker.process_request(_DonePool(), queue)  # Runs none: takes mem-a.
+    assert len(monitors) == 1
+    worker.process_request(_DonePool(), queue)  # mem-a runs: mem-b waits.
+    assert len(monitors) == 1
+    assert queue.items == [('mem-b', False, False)]
+
+    reading['percent'] = 77  # Below the mark, but not by 5 points.
+    worker.process_request(_DonePool(), queue)
+    assert len(monitors) == 1
+    assert queue.items == [('mem-b', False, False)]
+
+    reading['percent'] = 74
+    worker.process_request(_DonePool(), queue)
+    assert len(monitors) == 2 and not queue.items
+
+
+def test_daemons_start_while_requests_wait_for_memory(memory_worker):
+    """Requests held for memory go back to the queue, but an internal daemon
+    behind them still starts, so status refresh and heartbeats keep running."""
+    worker, _, monitors = memory_worker
+    daemon_id = server_daemons.INTERNAL_REQUEST_DAEMONS[0].id
+    for request_id in ('mem-f', 'mem-g', daemon_id):
+        _create_pending_request(request_id)
+    queue = _CountingQueue(('mem-f', False, False), ('mem-g', False, False),
+                           (daemon_id, False, True))
+
+    worker.process_request(_DonePool(), queue)  # Runs none: takes mem-f.
+    worker.process_request(_DonePool(), queue)  # mem-g goes back.
+    assert [m[1][0] for m in monitors] == ['mem-f']
+    assert [item[0] for item in queue.items] == [daemon_id, 'mem-g']
+    worker.process_request(_DonePool(), queue)  # The daemon starts.
+    assert [m[1][0] for m in monitors] == ['mem-f', daemon_id]
+    worker.process_request(_DonePool(), queue)  # mem-g still waits.
+    assert [m[1][0] for m in monitors] == ['mem-f', daemon_id]
+    assert [item[0] for item in queue.items] == ['mem-g']
+
+
+def test_memory_read_error_does_not_hold_requests(memory_worker, monkeypatch):
+    worker, _, monitors = memory_worker
+
+    def broken_reading():
+        raise ValueError('invalid memory limit')
+
+    monkeypatch.setattr(executor.process, 'memory_used_percent', broken_reading)
+    for request_id in ('mem-d', 'mem-e'):
+        _create_pending_request(request_id)
+    queue = _CountingQueue(('mem-d', False, False), ('mem-e', False, False))
+    worker.process_request(_DonePool(), queue)
+    worker.process_request(_DonePool(), queue)
+    assert queue.gets == 2 and len(monitors) == 2
+
+
+def test_running_request_count_ignores_daemons(memory_worker):
+    """Internal daemons run until the server stops, so they must not count as
+    running requests, or memory pressure would stop the short pool for good."""
+    worker, _, monitors = memory_worker
+    daemon_id = server_daemons.INTERNAL_REQUEST_DAEMONS[0].id
+    _create_pending_request(daemon_id)
+    _create_pending_request('mem-c')
+    queue = _CountingQueue((daemon_id, False, True), ('mem-c', False, False))
+
+    worker.process_request(_DonePool(), queue)
+    assert worker._requests_running.get() == 0
+    worker.process_request(_DonePool(), queue)  # Taken despite the daemon.
+    assert queue.gets == 2
+    assert worker._requests_running.get() == 1
+    worker.handle_task_result(*monitors[1])
+    assert worker._requests_running.get() == 0
+
+
+@pytest.mark.parametrize('value,expected', [(None, 0), ('85', 85), ('20', 20),
+                                            ('10', 0), ('100', 0), ('abc', 0),
+                                            ('-5', 0), ('nan', 0), ('inf', 0)])
+def test_memory_high_percent_env(monkeypatch, value, expected):
+    env_var = constants.ENV_VAR_SERVER_MEMORY_HIGH_PERCENT
+    if value is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, value)
+    executor.memory_high_percent.cache_clear()
+    try:
+        assert executor.memory_high_percent() == expected
+    finally:
+        executor.memory_high_percent.cache_clear()
+
+
+@pytest.mark.parametrize('value,expected', [('1024', 1024**3), ('inf', 0),
+                                            ('nan', 0)])
+def test_worker_max_rss_env(monkeypatch, value, expected):
+    monkeypatch.setenv(constants.ENV_VAR_SERVER_WORKER_MAX_RSS_MB, value)
+    executor.worker_max_rss_bytes.cache_clear()
+    try:
+        assert executor.worker_max_rss_bytes() == expected
+    finally:
+        executor.worker_max_rss_bytes.cache_clear()
+
+
 def test_sanitize_request_env_vars_drops_malformed_usage_values():
     """A remote usage-attribution value off its real-client shape is dropped,
     not forwarded: it could otherwise reach a shell on a cluster (the run id

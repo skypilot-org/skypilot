@@ -25,6 +25,7 @@ import dataclasses
 import enum
 import functools
 import inspect
+import math
 import multiprocessing
 import os
 import queue as queue_lib
@@ -71,6 +72,7 @@ from sky.skylet import constants
 from sky.usage import constants as usage_constants
 from sky.users import permission
 from sky.utils import annotations
+from sky.utils import atomic
 from sky.utils import common_utils
 from sky.utils import config_utils
 from sky.utils import context
@@ -134,6 +136,9 @@ _HEAVY_IDLE_POLL_SECONDS = 1.0
 # How long the heavy worker waits after requeueing a request whose user already
 # runs a heavy request of the same name.
 _HEAVY_USER_BUSY_BACKOFF_SECONDS = 1.0
+# How often a dispatcher holding requests for memory takes one from the queue,
+# to start it if it is an internal daemon or put it back otherwise.
+_MEMORY_PAUSE_POLL_SECONDS = 1.0
 
 _REQUEST_THREAD_EXECUTOR_LOCK = threading.Lock()
 # A dedicated thread pool executor for synced requests execution in coroutine to
@@ -394,6 +399,46 @@ def eager_workers_enabled() -> bool:
     return True
 
 
+# Lowest accepted memory high mark. Warm start stops 10 points below the mark
+# and requests are held until memory is 5 points below it, so a lower mark
+# would stop warm start at once or hold requests for good.
+_MIN_MEMORY_HIGH_PERCENT = 20
+
+
+def _non_negative_env_number(env_var: str) -> float:
+    """The number in env_var, or 0 if it is unset or invalid."""
+    value = os.environ.get(env_var)
+    if value is None:
+        return 0
+    try:
+        number = float(value)
+    except ValueError:
+        number = math.nan
+    if not math.isfinite(number):
+        logger.warning(f'Ignoring invalid {env_var}={value!r}.')
+        return 0
+    return max(number, 0)
+
+
+@functools.lru_cache(maxsize=1)
+def worker_max_rss_bytes() -> int:
+    """RSS above which an executor worker exits after a request; 0 is off."""
+    mb = _non_negative_env_number(constants.ENV_VAR_SERVER_WORKER_MAX_RSS_MB)
+    return int(mb * 1024 * 1024)
+
+
+@functools.lru_cache(maxsize=1)
+def memory_high_percent() -> float:
+    """The memory high mark of the executor pools, in percent; 0 is off."""
+    env_var = constants.ENV_VAR_SERVER_MEMORY_HIGH_PERCENT
+    percent = _non_negative_env_number(env_var)
+    if percent and not _MIN_MEMORY_HIGH_PERCENT <= percent < 100:
+        logger.warning(f'Ignoring {env_var}={percent:g}: it must be at least '
+                       f'{_MIN_MEMORY_HIGH_PERCENT} and below 100.')
+        return 0
+    return percent
+
+
 def executor_initializer(proc_group: str,
                          clean_env: Optional[Dict[str, str]] = None):
     setproctitle.setproctitle(f'SkyPilot:executor:{proc_group}:'
@@ -540,6 +585,11 @@ class RequestWorker:
         # thread that acquired it, since file locks are held per thread.
         self._finished_user_locks: queue_lib.SimpleQueue = (
             queue_lib.SimpleQueue())
+        self._memory_high_percent = memory_high_percent()
+        # Requests this worker submitted that have not finished, not counting
+        # internal daemons, which run until the server stops.
+        self._requests_running = atomic.AtomicInt(0)
+        self._above_memory_mark = False
 
     def __str__(self) -> str:
         return f'Worker(schedule_type={self.schedule_type.value})'
@@ -607,6 +657,7 @@ class RequestWorker:
         heavy = self.schedule_type == api_requests.ScheduleType.HEAVY
         if heavy:
             self._release_finished_user_locks()
+        paused = self._paused_by_memory()
         user_lock: Optional[locks.DistributedLock] = None
         try:
             request_element = queue.get()
@@ -615,6 +666,13 @@ class RequestWorker:
                     _HEAVY_IDLE_POLL_SECONDS if heavy else _IDLE_POLL_SECONDS)
                 return
             request_id, ignore_return_value, _ = request_element
+            if paused and not daemons.is_daemon_request_id(request_id):
+                # Internal daemons still start, so status refresh and
+                # heartbeats keep running; other requests go back to the
+                # queue, where another server sharing it can take them.
+                queue.put(request_element)
+                time.sleep(_MEMORY_PAUSE_POLL_SECONDS)
+                return
             fields = ['status', 'user_id', 'name'] if heavy else ['status']
             request = api_requests.get_request(request_id, fields=fields)
             assert request is not None, f'Request with ID {request_id} is None'
@@ -643,6 +701,7 @@ class RequestWorker:
                 self._executors_gauge().dec()
             # Monitor the result of the request execution.
             try:
+                self._request_started(request_id)
                 threading.Thread(target=self.handle_task_result,
                                  args=(fut, request_element, user_lock),
                                  daemon=True).start()
@@ -651,6 +710,7 @@ class RequestWorker:
                 # that never starts would leak the slot for the lifetime of
                 # the process.
                 self._mark_executor_free()
+                self._request_finished(request_id)
                 raise
             # handle_task_result hands the lock back once the request ends.
             user_lock = None
@@ -665,6 +725,49 @@ class RequestWorker:
         finally:
             if user_lock is not None:
                 self._release_user_lock(user_lock)
+
+    def _paused_by_memory(self) -> bool:
+        """Whether to leave requests in the queue because memory is high.
+
+        Above the memory high mark, this worker starts a request only when it
+        runs no other, so requests still make progress. Internal daemons start
+        regardless: while paused, the worker takes one queued request every
+        _MEMORY_PAUSE_POLL_SECONDS and puts it back unless it is a daemon.
+        When several API servers share the queue, another server can take the
+        requests meanwhile. It takes requests normally again once memory is
+        process.MEMORY_RESUME_MARGIN_PERCENT points below the mark.
+        """
+        if self._memory_high_percent <= 0:
+            return False
+        try:
+            used = process.memory_used_percent()
+        except Exception:  # pylint: disable=broad-except
+            logger.exception(f'[{self}] Failed to read memory usage.')
+            used = None
+        mark = self._memory_high_percent
+        if self._above_memory_mark:
+            mark -= process.MEMORY_RESUME_MARGIN_PERCENT
+        above = used is not None and used >= mark
+        if above and not self._above_memory_mark:
+            logger.warning(f'[{self}] Memory is at {used:.0f}% of the '
+                           'server\'s memory, above the high mark of '
+                           f'{self._memory_high_percent:g}%: new requests '
+                           'wait in the queue while others run.')
+            metrics_utils.SKY_APISERVER_EXECUTOR_ADMISSION_PAUSES_TOTAL.labels(
+                pool=self.schedule_type.value).inc()
+        elif not above and self._above_memory_mark:
+            logger.info(f'[{self}] Memory is below {mark:g}% again: taking '
+                        'new requests.')
+        self._above_memory_mark = above
+        return above and self._requests_running.get() > 0
+
+    def _request_started(self, request_id: str) -> None:
+        if not daemons.is_daemon_request_id(request_id):
+            self._requests_running.increment()
+
+    def _request_finished(self, request_id: str) -> None:
+        if not daemons.is_daemon_request_id(request_id):
+            self._requests_running.decrement()
 
     def _mark_executor_free(self) -> None:
         """Increment the free-executor gauge for this worker's schedule type.
@@ -692,6 +795,7 @@ class RequestWorker:
                 # during the wait, instead of staying decremented until the
                 # request finishes or reschedules.
                 self._mark_executor_free()
+                self._request_finished(request_element[0])
                 if user_lock is not None:
                     self._finished_user_locks.put(user_lock)
         except concurrent.futures.process.BrokenProcessPool as e:
@@ -837,6 +941,8 @@ class RequestWorker:
                 burst_workers=self.burstable_parallelism,
                 warm_start=eager_workers_enabled(),
                 name=proc_group,
+                max_worker_rss_bytes=worker_max_rss_bytes(),
+                memory_high_percent=self._memory_high_percent,
                 initializer=executor_initializer,
                 initargs=(proc_group, clean_env_module.get_clean_server_env()))
             # Initialize the appropriate gauge for the number of free executors

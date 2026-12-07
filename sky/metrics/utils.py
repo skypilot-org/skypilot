@@ -642,6 +642,27 @@ SKY_APISERVER_EXECUTOR_POOL_BROKEN_TOTAL = prom.Counter(
     ['pool', 'phase'],
 )
 
+# Executor workers that exited on purpose after a request, to free memory.
+#   reason="rss": the worker's RSS was above SKYPILOT_SERVER_WORKER_MAX_RSS_MB.
+#   reason="memory_pressure": the container's memory was above
+#   SKYPILOT_SERVER_MEMORY_HIGH_PERCENT and the worker was idle.
+SKY_APISERVER_EXECUTOR_WORKER_RECYCLES_TOTAL = prom.Counter(
+    'sky_apiserver_executor_worker_recycles_total',
+    'Executor workers that exited after a request to free memory, by pool '
+    'and reason',
+    ['pool', 'reason'],
+)
+
+# Times a request executor pool found the container's memory above
+# SKYPILOT_SERVER_MEMORY_HIGH_PERCENT. While it is, the pool takes a request
+# from the queue only when it runs no other.
+SKY_APISERVER_EXECUTOR_ADMISSION_PAUSES_TOTAL = prom.Counter(
+    'sky_apiserver_executor_admission_pauses_total',
+    'Times an executor pool found memory above its high mark and started '
+    'holding requests in the queue, by pool',
+    ['pool'],
+)
+
 # Executor workers that failed to start (import SkyPilot and run the
 # initializer); failures while serving a request are not counted.
 #   reason="error": start-up raised an exception.
