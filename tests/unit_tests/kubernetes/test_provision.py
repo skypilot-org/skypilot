@@ -139,7 +139,9 @@ def test_create_pods_raises_on_more_pods_than_requested(monkeypatch):
 
 
 @pytest.mark.parametrize('annotations,expected', [
-    ({'gpu-fraction': '0.5'}, True),
+    ({
+        'gpu-fraction': '0.5'
+    }, True),
     ({}, False),
 ])
 def test_create_pods_a_kai_gpu_fraction_gets_the_gpu_runtime_and_toleration(

@@ -2396,8 +2396,7 @@ class TestKubernetesMakeDeployResourcesVariables(unittest.TestCase):
         self.assertIsNone(deploy_vars['k8s_kai_queue_name'])
         self.assertIsNone(deploy_vars['k8s_kai_preemptibility'])
 
-    @patch('sky.provision.kubernetes.utils.get_gpu_resource_key',
-           return_value='nvidia.com/gpu')
+    @patch('sky.provision.kubernetes.utils.get_gpu_resource_key')
     @patch('sky.provision.kubernetes.utils.get_accelerator_label_key_values',
            return_value=('nvidia.com/gpu.product', ['L4'], None, None))
     @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
@@ -2417,9 +2416,11 @@ class TestKubernetesMakeDeployResourcesVariables(unittest.TestCase):
             mock_get_workspace_cloud, mock_get_workspace_region_config,
             mock_get_cloud_config_value, mock_is_exec_auth,
             mock_get_accelerator_label_keys, mock_get_namespace,
-            mock_get_current_context, mock_get_k8s_nodes, *_):
-        """With a KAI queue, a request for part of a GPU becomes KAI's
-        gpu-fraction instead of a whole nvidia.com/gpu."""
+            mock_get_current_context, mock_get_k8s_nodes,
+            mock_get_label_key_values, mock_get_gpu_resource_key):
+        """With a KAI queue, a request for part of an NVIDIA GPU becomes
+        KAI's gpu-fraction instead of a whole nvidia.com/gpu."""
+        del mock_get_k8s_nodes, mock_get_label_key_values
         self._setup_mocks_for_pod_resource_limits_test(
             mock_detect_network_type,
             mock_get_image,
@@ -2433,17 +2434,15 @@ class TestKubernetesMakeDeployResourcesVariables(unittest.TestCase):
             mock_get_current_context,
             set_pod_resource_limits_value=False)
         self.resources.instance_type = '4CPU--16GB--L4:1'
+        queue = {'queue': 'team-queue'}
         cases = [
-            ({
-                'queue': 'team-queue'
-            }, 0.5, 0.5, None),
-            ({
-                'queue': 'team-queue'
-            }, 1, None, 'nvidia.com/gpu'),
-            ({}, 0.5, None, 'nvidia.com/gpu'),
+            (queue, 0.5, 'nvidia.com/gpu', 0.5, None),
+            (queue, 1, 'nvidia.com/gpu', None, 'nvidia.com/gpu'),
+            ({}, 1, 'nvidia.com/gpu', None, 'nvidia.com/gpu'),
         ]
-        for kai, count, fraction, resource_key in cases:
-            with self.subTest(kai=kai, count=count):
+        for kai, count, gpu_key, fraction, resource_key in cases:
+            with self.subTest(kai=kai, count=count, gpu_key=gpu_key):
+                mock_get_gpu_resource_key.return_value = gpu_key
                 self.resources.accelerators = {'L4': count}
                 deploy_vars = self._deploy_vars_with_kai(kai)
                 self.assertEqual(deploy_vars['k8s_kai_gpu_fraction'], fraction)
@@ -2451,6 +2450,20 @@ class TestKubernetesMakeDeployResourcesVariables(unittest.TestCase):
                 self.assertEqual(deploy_vars['k8s_acc_label_values'], ['L4'])
                 self.assertNotIn('NVIDIA_VISIBLE_DEVICES',
                                  deploy_vars['k8s_env_vars'])
+        self.resources.accelerators = {'L4': 0.5}
+        for kai, gpu_key, network, match in [
+            ({}, 'nvidia.com/gpu', None, 'needs a KAI queue'),
+            (queue, 'amd.com/gpu', None, 'needs a KAI queue'),
+            (queue, 'nvidia.com/gpu',
+             kubernetes_utils.KubernetesHighPerformanceNetworkType.AWS_EFA,
+             'network_tier'),
+        ]:
+            with self.subTest(kai=kai, gpu_key=gpu_key, network=network):
+                mock_get_gpu_resource_key.return_value = gpu_key
+                if network is not None:
+                    mock_detect_network_type.return_value = (network, {})
+                with self.assertRaisesRegex(ValueError, match):
+                    self._deploy_vars_with_kai(kai)
 
     @patch('sky.skypilot_config.get_effective_queue_name',
            return_value='user-queue')
@@ -3824,29 +3837,54 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
         self.assertIn("'ctx1' is unreachable",
                       str(feasible.unreachable_errors[0]))
 
+    @patch('sky.provision.kubernetes.utils.get_gpu_resource_key')
     @patch('sky.clouds.kubernetes.Kubernetes.regions_with_offering')
     def test_feasible_resources_keep_a_kai_gpu_fraction(
-            self, mock_regions_with_offering):
-        """With a KAI queue on every context, the launchable resources keep
-        the requested fraction instead of the whole GPU of the instance type.
-        """
-        mock_regions_with_offering.return_value = [sky.clouds.Region('ctx1')]
+            self, mock_regions_with_offering, mock_get_gpu_resource_key):
+        """With a KAI queue and NVIDIA GPUs in every context, the launchable
+        resources keep the requested fraction instead of the whole GPU of the
+        instance type, and go through the optimizer again unchanged, as
+        managed-job recovery does."""
+        mock_regions_with_offering.return_value = [
+            sky.clouds.Region('ctx1'),
+            sky.clouds.Region('ctx2')
+        ]
         requested = sky.Resources(cloud=kubernetes.Kubernetes(),
                                   accelerators={'L4': 0.5})
-        for kai_queue, accelerators in [('team-queue', {
+        for queues, gpu_key, accelerators in [
+            ({
+                'ctx1': 'q',
+                'ctx2': 'q'
+            }, 'nvidia.com/gpu', {
                 'L4': 0.5
-        }), (None, {
+            }),
+            ({
+                'ctx1': 'q'
+            }, 'nvidia.com/gpu', {
                 'L4': 1
-        })]:
-            with self.subTest(kai_queue=kai_queue), patch(
+            }),
+            ({}, 'nvidia.com/gpu', {
+                'L4': 1
+            }),
+            ({
+                'ctx1': 'q',
+                'ctx2': 'q'
+            }, 'amd.com/gpu', {
+                'L4': 1
+            }),
+        ]:
+            mock_get_gpu_resource_key.return_value = gpu_key
+            with self.subTest(queues=queues, gpu_key=gpu_key), patch(
                     'sky.skypilot_config.get_effective_kai_value',
-                    return_value=kai_queue):
-                feasible = (kubernetes.Kubernetes().
-                            _get_feasible_launchable_resources(requested))
-                self.assertEqual(len(feasible.resources_list), 1)
-                launchable = feasible.resources_list[0]
-                self.assertTrue(launchable.instance_type.endswith('--L4:1'))
-                self.assertEqual(launchable.accelerators, accelerators)
+                    side_effect=lambda key, region, **_: queues.get(region)):
+                launchable = requested
+                for _ in range(2):
+                    feasible = (kubernetes.Kubernetes().
+                                get_feasible_launchable_resources(launchable))
+                    self.assertEqual(len(feasible.resources_list), 1)
+                    launchable = feasible.resources_list[0]
+                    self.assertTrue(launchable.instance_type.endswith('--L4:1'))
+                    self.assertEqual(launchable.accelerators, accelerators)
 
 
 class TestKubernetesDetectNetworkType(unittest.TestCase):
