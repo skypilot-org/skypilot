@@ -105,7 +105,7 @@ if [ "$(printf '%s\n' 2.61 "${INSTALLED_RAY_VERSION}" | sort -V | head -n1)" = "
     echo -e "${RED}Error: Ray ${INSTALLED_RAY_VERSION} requires an auth token, but none is configured.${NC}"
     echo -e "${RED}Do one of the following on every node, and for every Ray client (e.g., ray.init(), ray job submit):${NC}"
     echo -e "${RED}  - Install ray<2.61.${NC}"
-    echo -e "${RED}  - Export RAY_AUTH_MODE=disabled.${NC}"
+    echo -e "${RED}  - Set RAY_AUTH_MODE=disabled in the task's envs, so every node and later exec gets it.${NC}"
     echo -e "${RED}  - Put the same token at ~/.ray/auth_token (see 'ray get-auth-token --generate').${NC}"
     exit 1
 fi

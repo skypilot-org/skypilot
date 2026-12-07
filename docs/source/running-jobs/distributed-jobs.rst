@@ -149,7 +149,7 @@ Executing a distributed Ray program
 **Best practices for Ray on SkyPilot:**
 
 - **Do:** Use SkyPilot's ``~/sky_templates/ray/start_cluster`` script to automatically set up your Ray cluster
-- **Do:** Install ``ray<2.61`` for the script. Ray 2.61+ enables token authentication, which needs the same token on every node and client, or ``RAY_AUTH_MODE=disabled`` set for all of them
+- **Do:** If you install Ray yourself, install ``ray<2.61`` (the script pins it when it installs Ray). Ray 2.61+ enables token authentication, which needs the same token on every node and client, or ``RAY_AUTH_MODE=disabled`` set in the task's ``envs`` for all of them
 - **Do:** Use ``ray.init()`` or ``ray.init(address="localhost:6379")`` for explicit connection
 - **Avoid:** ``ray.init(address="auto")`` - While it typically connects to your user cluster when available, the behavior can be unpredictable
 - **Never:** Call ``ray stop`` - It may interfere with SkyPilot operations
