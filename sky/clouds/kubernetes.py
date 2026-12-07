@@ -1343,6 +1343,13 @@ class Kubernetes(clouds.Cloud):
             raise ValueError(
                 f'kubernetes.kai.preemptibility is set for context {context} '
                 'without kubernetes.kai.queue.')
+        k8s_kai_gpu_fraction = None
+        if (k8s_kai_queue_name is not None and k8s_resource_key is not None and
+                not tpu_requested and resources.accelerators):
+            requested = next(iter(resources.accelerators.values()))
+            if 0 < requested < 1:
+                k8s_kai_gpu_fraction = requested
+                k8s_resource_key = None
         k8s_kai_topology = skypilot_config.get_effective_kai_value(
             'topology',
             region=context,
@@ -1629,6 +1636,7 @@ class Kubernetes(clouds.Cloud):
             'k8s_kai_required_topology_level': k8s_kai_required_level,
             'k8s_kai_preferred_topology_level': k8s_kai_preferred_level,
             'k8s_kai_scheduler_name': kai.SCHEDULER_NAME,
+            'k8s_kai_gpu_fraction': k8s_kai_gpu_fraction,
             # Namespace to run the fusermount-server daemonset in
             'k8s_skypilot_system_namespace': _SKYPILOT_SYSTEM_NAMESPACE,
             'k8s_fusermount_shared_dir': kubernetes_fuse.FUSERMOUNT_SHARED_DIR,
@@ -1908,8 +1916,15 @@ class Kubernetes(clouds.Cloud):
         # We don't set the resources returned with regions, because the
         # optimizer will further find the valid region (context) for the
         # resources.
-        return resources_utils.FeasibleResources(_make([chosen_instance_type]),
-                                                 [], None)
+        launchable = _make([chosen_instance_type])
+        if accelerators is not None and 0 < acc_count < 1 and all(
+                skypilot_config.get_effective_kai_value(
+                    'queue',
+                    region=r.name,
+                    override_configs=resources.cluster_config_overrides)
+                is not None for r in available_regions):
+            launchable = [r.copy(accelerators=accelerators) for r in launchable]
+        return resources_utils.FeasibleResources(launchable, [], None)
 
     @classmethod
     def _check_single_context(cls, context: str) -> Tuple[bool, str]:

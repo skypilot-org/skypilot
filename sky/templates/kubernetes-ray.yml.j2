@@ -378,6 +378,9 @@ available_node_types:
           {% if k8s_kai_queue_name %}
           pod-group-name: {{cluster_name_on_cloud}}
           kai.scheduler/skip-podgrouper: "true"
+          {% if k8s_kai_gpu_fraction %}
+          gpu-fraction: "{{k8s_kai_gpu_fraction}}"
+          {% endif %}
           {% endif %}
           {% if k8s_rdma_networks is defined and k8s_rdma_networks is not none %}
           # Multus attaches one SR-IOV VF per entry, so the list length must

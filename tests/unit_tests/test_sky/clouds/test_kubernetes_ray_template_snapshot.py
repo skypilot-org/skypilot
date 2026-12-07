@@ -126,6 +126,7 @@ def base_variables() -> Dict[str, Any]:
         'k8s_kai_required_topology_level': None,
         'k8s_kai_preferred_topology_level': None,
         'k8s_kai_scheduler_name': 'kai-scheduler',
+        'k8s_kai_gpu_fraction': None,
         'k8s_skypilot_system_namespace': 'skypilot-system',
         'k8s_fusermount_shared_dir': '/var/run/fusermount',
         'k8s_fusermount_setup_command': 'FUSERMOUNT_SETUP_COMMAND',
@@ -327,6 +328,14 @@ CASES: Dict[str, Dict[str, Any]] = {
         'k8s_kai_preferred_topology_level': 'rack',
         'priority_class': 'low-priority',
         'num_nodes': 2,
+    },
+    'kai_gpu_fraction': {
+        'k8s_kai_queue_name': 'team-queue',
+        'k8s_kai_gpu_fraction': 0.5,
+        'accelerator_count': '1',
+        'k8s_acc_label_key': _GPU_LABEL_KEY,
+        'k8s_acc_label_values': ['L4'],
+        'k8s_env_vars': _GPU_ENV_VARS,
     },
     'docker_all': {
         'k8s_enable_docker_all': True,

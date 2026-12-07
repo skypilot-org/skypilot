@@ -2697,6 +2697,9 @@ def _create_pods(region: str, cluster_name: str, cluster_name_on_cloud: str,
             kubernetes_utils.SUPPORTED_GPU_RESOURCE_KEYS['nvidia'], 0) > 0
         # AWS Neuron (Trainium/Inferentia) uses its own resource key.
         needs_neuron = limits.get(kubernetes_utils.NEURON_RESOURCE_KEY, 0) > 0
+    # A KAI GPU fraction requests no GPU resource: KAI binds the GPU itself.
+    if 'gpu-fraction' in (pod_spec['metadata'].get('annotations') or {}):
+        needs_gpus = needs_gpus_nvidia = True
 
     # TPU pods provisioned on GKE use the default containerd runtime.
     # Reference: https://cloud.google.com/kubernetes-engine/docs/how-to/migrate-containerd#overview  # pylint: disable=line-too-long

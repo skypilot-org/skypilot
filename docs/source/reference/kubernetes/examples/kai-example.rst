@@ -139,6 +139,29 @@ the pods, so the ``PriorityClass`` must exist. Unless
 :ref:`kubernetes.kai.preemptibility <config-yaml-kubernetes-kai-preemptibility>`
 is set, a priority below 100 is preemptible.
 
+Sharing a GPU
+-------------
+
+With a KAI queue, a task that asks for part of one GPU gets KAI's
+``gpu-fraction`` annotation instead of a whole ``nvidia.com/gpu``, so KAI can
+place several such pods on one GPU:
+
+.. code-block:: yaml
+
+    resources:
+      infra: k8s
+      accelerators: L4:0.5
+
+* KAI must run with GPU sharing on (``global.gpuSharingMode``). In its default
+  ``NonMemoryEnforced`` mode a pod can still use all of the GPU's memory. To
+  cap each pod at its share, use the ``HamiCore`` mode with
+  `kai-resource-isolator <https://github.com/Project-HAMi/KAI-resource-isolator>`_.
+* Only counts below 1 are shared. ``L4:1.5`` still requests two whole GPUs.
+* The fraction is kept only if every context the task can run in has a KAI
+  queue. Otherwise the task gets a whole GPU, as without KAI.
+* A shared pod requests no ``nvidia.com/gpu``, so a node autoscaler does not
+  add GPU nodes for it. It runs on GPU nodes that already exist.
+
 Eviction and recovery
 ---------------------
 
