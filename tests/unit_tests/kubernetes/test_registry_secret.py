@@ -402,3 +402,144 @@ def test_managed_secrets_given_as_secrets_become_the_docker_login(monkeypatch):
     # Held as a secret, so it is redacted like one the user wrote inline.
     assert constants.DOCKER_PASSWORD_ENV_VAR in task.secrets
     assert constants.DOCKER_PASSWORD_ENV_VAR not in task.envs
+
+
+class _ImageLoginProvider(plugins.ManagedSecretsProvider):
+    """A provider that knows the login for every image it is asked about."""
+
+    def __init__(self):
+        self.asked = []
+
+    async def resolve(self, secret_refs, user_hash, workspace):
+        del user_hash, workspace
+        return plugins.ResolvedSecrets(
+            secrets={
+                constants.DOCKER_USERNAME_ENV_VAR: 'named',
+                constants.DOCKER_PASSWORD_ENV_VAR: 'named-pw',
+                constants.DOCKER_SERVER_ENV_VAR: 'named.example.com',
+            } if any(ref.name == 'my-registry' for ref in secret_refs) else {})
+
+    async def resolve_image_login(self, images, user_hash, workspace):
+        del user_hash, workspace
+        self.asked.append(images)
+        return plugins.ResolvedSecrets(
+            secrets={
+                constants.DOCKER_USERNAME_ENV_VAR: 'robot',
+                constants.DOCKER_PASSWORD_ENV_VAR: 'p@ss:word',
+                constants.DOCKER_SERVER_ENV_VAR: 'registry.example.com',
+            })
+
+
+def _resolve(monkeypatch, provider, task_config):
+    ctx = plugins.ExtensionContext()
+    ctx.register_managed_secrets_provider(provider)
+    monkeypatch.setattr(plugins, 'get_extension_context', lambda: ctx)
+    task = task_lib.Task.from_yaml_config(task_config)
+    dag = dag_lib.Dag()
+    dag.add(task)
+    execution._resolve_managed_secrets(dag)  # pylint: disable=protected-access
+    return task
+
+
+def test_provider_supplies_the_login_for_a_task_image(monkeypatch):
+    provider = _ImageLoginProvider()
+    task = _resolve(
+        monkeypatch, provider, {
+            'resources': {
+                'image_id': 'docker:registry.example.com/team/image:v1'
+            },
+            'run': 'true',
+        })
+
+    assert provider.asked == [['registry.example.com/team/image:v1']]
+    login = list(task.resources)[0].docker_login_config
+    assert (login.username, login.password,
+            login.server) == ('robot', 'p@ss:word', 'registry.example.com')
+    assert constants.DOCKER_PASSWORD_ENV_VAR in task.secrets
+    assert constants.DOCKER_PASSWORD_ENV_VAR not in task.envs
+
+
+def test_provider_is_asked_about_every_candidate_image(monkeypatch):
+    provider = _ImageLoginProvider()
+    _resolve(
+        monkeypatch, provider, {
+            'resources': {
+                'any_of': [{
+                    'image_id': 'docker:registry.example.com/b:v1'
+                }, {
+                    'image_id': 'docker:registry.example.com/a:v1'
+                }]
+            },
+            'run': 'true',
+        })
+
+    assert provider.asked == [[
+        'registry.example.com/a:v1', 'registry.example.com/b:v1'
+    ]]
+
+
+@pytest.mark.parametrize(
+    'task_config',
+    [
+        # No container image.
+        {
+            'run': 'true'
+        },
+        # One candidate does not run in a container image.
+        {
+            'resources': {
+                'any_of': [{
+                    'image_id': 'docker:registry.example.com/a:v1'
+                }, {
+                    'cpus': 2
+                }]
+            },
+            'run': 'true',
+        },
+        # The task brings its own login.
+        {
+            'resources': {
+                'image_id': 'docker:team/image:v1'
+            },
+            'envs': {
+                constants.DOCKER_USERNAME_ENV_VAR: 'me',
+                constants.DOCKER_PASSWORD_ENV_VAR: 'mine',
+                constants.DOCKER_SERVER_ENV_VAR: 'own.example.com',
+            },
+            'run': 'true',
+        },
+        # A referenced secret already resolved to a login.
+        {
+            'resources': {
+                'image_id': 'docker:team/image:v1'
+            },
+            'secrets': ['secrets:my-registry'],
+            'run': 'true',
+        },
+    ])
+def test_provider_is_not_asked_for_an_image_login(monkeypatch, task_config):
+    provider = _ImageLoginProvider()
+    task = _resolve(monkeypatch, provider, task_config)
+
+    assert not provider.asked
+    for resources in task.resources:
+        login = resources.docker_login_config
+        assert login is None or login.username != 'robot'
+
+
+def test_provider_without_image_logins_leaves_the_task_alone(monkeypatch):
+
+    class Provider(plugins.ManagedSecretsProvider):
+
+        async def resolve(self, secret_refs, user_hash, workspace):
+            raise AssertionError('no secret is referenced')
+
+    task = _resolve(monkeypatch, Provider(), {
+        'resources': {
+            'image_id': 'docker:team/image:v1'
+        },
+        'run': 'true',
+    })
+
+    assert list(task.resources)[0].docker_login_config is None
+    assert not task.secrets
