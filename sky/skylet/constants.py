@@ -1006,9 +1006,11 @@ ENV_VAR_SERVER_WORKER_MAX_RSS_MB = (
     f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}WORKER_MAX_RSS_MB')
 # Memory high mark, as a percent of the API server's memory (its cgroup limit,
 # the machine's memory, or SKYPILOT_POD_MEMORY_*_LIMIT). While the container's
-# unreclaimable memory is above it, each executor pool takes a request only if
-# it runs no other, and stops one idle worker at a time; warm start stops 10
-# points below it. 0 (the default) turns this off. Needs Python 3.11+.
+# unreclaimable memory is above it, each executor pool starts a request only if
+# it runs no other (internal daemons start regardless) and stops one idle
+# worker at a time; warm start stops 10 points below it. 0 (the default) turns
+# this off. Holding requests works on any Python; stopping idle workers needs
+# Python 3.11+ and a non-fork start method.
 ENV_VAR_SERVER_MEMORY_HIGH_PERCENT = (
     f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}MEMORY_HIGH_PERCENT')
 

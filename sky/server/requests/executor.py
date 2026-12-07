@@ -136,6 +136,9 @@ _HEAVY_IDLE_POLL_SECONDS = 1.0
 # How long the heavy worker waits after requeueing a request whose user already
 # runs a heavy request of the same name.
 _HEAVY_USER_BUSY_BACKOFF_SECONDS = 1.0
+# How often a dispatcher holding requests for memory takes one from the queue,
+# to start it if it is an internal daemon or put it back otherwise.
+_MEMORY_PAUSE_POLL_SECONDS = 1.0
 
 _REQUEST_THREAD_EXECUTOR_LOCK = threading.Lock()
 # A dedicated thread pool executor for synced requests execution in coroutine to
@@ -654,10 +657,7 @@ class RequestWorker:
         heavy = self.schedule_type == api_requests.ScheduleType.HEAVY
         if heavy:
             self._release_finished_user_locks()
-        if self._paused_by_memory():
-            time.sleep(
-                _HEAVY_IDLE_POLL_SECONDS if heavy else _IDLE_POLL_SECONDS)
-            return
+        paused = self._paused_by_memory()
         user_lock: Optional[locks.DistributedLock] = None
         try:
             request_element = queue.get()
@@ -666,6 +666,13 @@ class RequestWorker:
                     _HEAVY_IDLE_POLL_SECONDS if heavy else _IDLE_POLL_SECONDS)
                 return
             request_id, ignore_return_value, _ = request_element
+            if paused and not daemons.is_daemon_request_id(request_id):
+                # Internal daemons still start, so status refresh and
+                # heartbeats keep running; other requests go back to the
+                # queue, where another server sharing it can take them.
+                queue.put(request_element)
+                time.sleep(_MEMORY_PAUSE_POLL_SECONDS)
+                return
             fields = ['status', 'user_id', 'name'] if heavy else ['status']
             request = api_requests.get_request(request_id, fields=fields)
             assert request is not None, f'Request with ID {request_id} is None'
@@ -722,10 +729,12 @@ class RequestWorker:
     def _paused_by_memory(self) -> bool:
         """Whether to leave requests in the queue because memory is high.
 
-        Above the memory high mark, this worker takes a request only when it
-        runs no other, so requests still make progress. When several API
-        servers share the queue, another server can take them meanwhile. It
-        takes requests normally again once memory is
+        Above the memory high mark, this worker starts a request only when it
+        runs no other, so requests still make progress. Internal daemons start
+        regardless: while paused, the worker takes one queued request every
+        _MEMORY_PAUSE_POLL_SECONDS and puts it back unless it is a daemon.
+        When several API servers share the queue, another server can take the
+        requests meanwhile. It takes requests normally again once memory is
         process.MEMORY_RESUME_MARGIN_PERCENT points below the mark.
         """
         if self._memory_high_percent <= 0:

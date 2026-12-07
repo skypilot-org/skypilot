@@ -1472,6 +1472,34 @@ def test_warm_start_stops_below_the_memory_high_mark(memory_reading):
         executor.shutdown()
 
 
+@requires_warm_start
+def test_warm_start_memory_stop_waits_for_starting_workers(
+        tmp_path, memory_reading):
+    """Memory above the mark stops new worker starts, but warm start ends only
+    once the workers already starting are ready, so that a start failure
+    among them still counts as one."""
+    gate_dir = str(tmp_path)
+    cap = requests_process._WARM_START_MAX_STARTING
+    executor = _pool(cap + 2,
+                     warm_start=True,
+                     memory_high_percent=80,
+                     initializer=gated_start,
+                     initargs=(gate_dir, 60))
+    try:
+        assert _wait_until(lambda: len(_gated_pids(gate_dir, 'started')) == cap)
+        memory_reading['percent'] = 75  # Above the warm-start mark, 80 - 10.
+        assert not _wait_until(lambda: len(executor._processes) > cap,
+                               timeout=0.5)
+        assert executor._warm_start_end is None
+        for pid in _gated_pids(gate_dir, 'started'):
+            open(os.path.join(gate_dir, f'go.{pid}'), 'w',
+                 encoding='utf-8').close()
+        assert _wait_until(lambda: executor._warm_start_end == 'memory')
+        assert len(executor._processes) == cap
+    finally:
+        executor.shutdown()
+
+
 def test_memory_recycling_off_with_fork():
     """Planned exits need a pool that starts workers on demand."""
     executor = PoolExecutor(max_workers=1,

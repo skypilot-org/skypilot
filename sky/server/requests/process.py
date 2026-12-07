@@ -474,17 +474,21 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
                             pool._executor_manager_thread_wakeup.wakeup()
                         break
                 elif memory_full:
-                    self._warm_start_end = 'memory'
-                    # Tasks submitted during warm start did not start any
-                    # workers, so start workers for them now.
-                    self._start_workers_for_waiting_tasks()
-                    pool._executor_manager_thread_wakeup.wakeup()
-                    logger.warning(
-                        f'[{self.name}] Warm start stopped at {started} of '
-                        f'{self.max_workers} workers: memory is above '
-                        f'{warm_start_memory_mark:g}% of the server\'s '
-                        'memory. The rest start on demand.')
-                    return
+                    # Start no more workers, but finish only once those
+                    # already starting are ready, so that a start failure
+                    # among them still counts as one.
+                    if ready >= started:
+                        self._warm_start_end = 'memory'
+                        # Tasks submitted during warm start did not start any
+                        # workers, so start workers for them now.
+                        self._start_workers_for_waiting_tasks()
+                        pool._executor_manager_thread_wakeup.wakeup()
+                        logger.warning(
+                            f'[{self.name}] Warm start stopped at {started} of '
+                            f'{self.max_workers} workers: memory is above '
+                            f'{warm_start_memory_mark:g}% of the server\'s '
+                            'memory. The rest start on demand.')
+                        return
                 elif started - ready < _WARM_START_MAX_STARTING:
                     pool._start_executor_manager_thread()
                     pool._spawn_process()

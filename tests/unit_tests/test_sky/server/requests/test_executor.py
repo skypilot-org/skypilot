@@ -3645,17 +3645,40 @@ def test_requests_wait_in_queue_under_memory_pressure(memory_worker):
     queue = _CountingQueue(('mem-a', False, False), ('mem-b', False, False))
 
     worker.process_request(_DonePool(), queue)  # Runs none: takes mem-a.
-    assert queue.gets == 1 and len(monitors) == 1
-    worker.process_request(_DonePool(), queue)  # mem-a runs: waits.
-    assert queue.gets == 1
+    assert len(monitors) == 1
+    worker.process_request(_DonePool(), queue)  # mem-a runs: mem-b waits.
+    assert len(monitors) == 1
+    assert queue.items == [('mem-b', False, False)]
 
     reading['percent'] = 77  # Below the mark, but not by 5 points.
     worker.process_request(_DonePool(), queue)
-    assert queue.gets == 1
+    assert len(monitors) == 1
+    assert queue.items == [('mem-b', False, False)]
 
     reading['percent'] = 74
     worker.process_request(_DonePool(), queue)
-    assert queue.gets == 2 and len(monitors) == 2
+    assert len(monitors) == 2 and not queue.items
+
+
+def test_daemons_start_while_requests_wait_for_memory(memory_worker):
+    """Requests held for memory go back to the queue, but an internal daemon
+    behind them still starts, so status refresh and heartbeats keep running."""
+    worker, _, monitors = memory_worker
+    daemon_id = server_daemons.INTERNAL_REQUEST_DAEMONS[0].id
+    for request_id in ('mem-f', 'mem-g', daemon_id):
+        _create_pending_request(request_id)
+    queue = _CountingQueue(('mem-f', False, False), ('mem-g', False, False),
+                           (daemon_id, False, True))
+
+    worker.process_request(_DonePool(), queue)  # Runs none: takes mem-f.
+    worker.process_request(_DonePool(), queue)  # mem-g goes back.
+    assert [m[1][0] for m in monitors] == ['mem-f']
+    assert [item[0] for item in queue.items] == [daemon_id, 'mem-g']
+    worker.process_request(_DonePool(), queue)  # The daemon starts.
+    assert [m[1][0] for m in monitors] == ['mem-f', daemon_id]
+    worker.process_request(_DonePool(), queue)  # mem-g still waits.
+    assert [m[1][0] for m in monitors] == ['mem-f', daemon_id]
+    assert [item[0] for item in queue.items] == ['mem-g']
 
 
 def test_memory_read_error_does_not_hold_requests(memory_worker, monkeypatch):
