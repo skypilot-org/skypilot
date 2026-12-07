@@ -2435,14 +2435,15 @@ class TestKubernetesMakeDeployResourcesVariables(unittest.TestCase):
             set_pod_resource_limits_value=False)
         self.resources.instance_type = '4CPU--16GB--L4:1'
         queue = {'queue': 'team-queue'}
+        mock_get_gpu_resource_key.return_value = 'nvidia.com/gpu'
+        self.resources.network_tier = resources_utils.NetworkTier.STANDARD
         cases = [
-            (queue, 0.5, 'nvidia.com/gpu', 0.5, None),
-            (queue, 1, 'nvidia.com/gpu', None, 'nvidia.com/gpu'),
-            ({}, 1, 'nvidia.com/gpu', None, 'nvidia.com/gpu'),
+            (queue, 0.5, 0.5, None),
+            (queue, 1, None, 'nvidia.com/gpu'),
+            ({}, 1, None, 'nvidia.com/gpu'),
         ]
-        for kai, count, gpu_key, fraction, resource_key in cases:
-            with self.subTest(kai=kai, count=count, gpu_key=gpu_key):
-                mock_get_gpu_resource_key.return_value = gpu_key
+        for kai, count, fraction, resource_key in cases:
+            with self.subTest(kai=kai, count=count):
                 self.resources.accelerators = {'L4': count}
                 deploy_vars = self._deploy_vars_with_kai(kai)
                 self.assertEqual(deploy_vars['k8s_kai_gpu_fraction'], fraction)
@@ -2451,18 +2452,18 @@ class TestKubernetesMakeDeployResourcesVariables(unittest.TestCase):
                 self.assertNotIn('NVIDIA_VISIBLE_DEVICES',
                                  deploy_vars['k8s_env_vars'])
         self.resources.accelerators = {'L4': 0.5}
-        for kai, gpu_key, network, match in [
-            ({}, 'nvidia.com/gpu', None, 'needs a KAI queue'),
-            (queue, 'amd.com/gpu', None, 'needs a KAI queue'),
-            (queue, 'nvidia.com/gpu',
-             kubernetes_utils.KubernetesHighPerformanceNetworkType.AWS_EFA,
-             'network_tier'),
+        for kai, gpu_key, tier in [
+            ({}, 'nvidia.com/gpu', None),
+            ({
+                'queue': ''
+            }, 'nvidia.com/gpu', None),
+            (queue, 'amd.com/gpu', None),
+            (queue, 'nvidia.com/gpu', resources_utils.NetworkTier.BEST),
         ]:
-            with self.subTest(kai=kai, gpu_key=gpu_key, network=network):
+            with self.subTest(kai=kai, gpu_key=gpu_key, tier=tier):
                 mock_get_gpu_resource_key.return_value = gpu_key
-                if network is not None:
-                    mock_detect_network_type.return_value = (network, {})
-                with self.assertRaisesRegex(ValueError, match):
+                self.resources.network_tier = tier
+                with self.assertRaisesRegex(ValueError, 'cannot share a GPU'):
                     self._deploy_vars_with_kai(kai)
 
     @patch('sky.skypilot_config.get_effective_queue_name',
@@ -3849,27 +3850,27 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
             sky.clouds.Region('ctx1'),
             sky.clouds.Region('ctx2')
         ]
-        requested = sky.Resources(cloud=kubernetes.Kubernetes(),
-                                  accelerators={'L4': 0.5})
+        both = {'ctx1': 'q', 'ctx2': 'q'}
+        nvidia = 'nvidia.com/gpu'
         for queues, gpu_key, accelerators in [
-            ({
-                'ctx1': 'q',
-                'ctx2': 'q'
-            }, 'nvidia.com/gpu', {
+            (both, nvidia, {
                 'L4': 0.5
             }),
             ({
                 'ctx1': 'q'
-            }, 'nvidia.com/gpu', {
+            }, nvidia, {
                 'L4': 1
             }),
-            ({}, 'nvidia.com/gpu', {
+            ({}, nvidia, {
                 'L4': 1
             }),
             ({
-                'ctx1': 'q',
-                'ctx2': 'q'
-            }, 'amd.com/gpu', {
+                'ctx1': '',
+                'ctx2': ''
+            }, nvidia, {
+                'L4': 1
+            }),
+            (both, 'amd.com/gpu', {
                 'L4': 1
             }),
         ]:
@@ -3877,7 +3878,8 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
             with self.subTest(queues=queues, gpu_key=gpu_key), patch(
                     'sky.skypilot_config.get_effective_kai_value',
                     side_effect=lambda key, region, **_: queues.get(region)):
-                launchable = requested
+                launchable = sky.Resources(cloud=kubernetes.Kubernetes(),
+                                           accelerators={'L4': 0.5})
                 for _ in range(2):
                     feasible = (kubernetes.Kubernetes().
                                 get_feasible_launchable_resources(launchable))
@@ -3885,6 +3887,16 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
                     launchable = feasible.resources_list[0]
                     self.assertTrue(launchable.instance_type.endswith('--L4:1'))
                     self.assertEqual(launchable.accelerators, accelerators)
+        with patch('sky.skypilot_config.get_effective_kai_value',
+                   return_value='q'):
+            mock_get_gpu_resource_key.return_value = nvidia
+            feasible = kubernetes.Kubernetes(
+            ).get_feasible_launchable_resources(
+                sky.Resources(cloud=kubernetes.Kubernetes(),
+                              instance_type='2CPU--8GB--l4:1',
+                              accelerators={'L4': 0.5}))
+            self.assertEqual(feasible.resources_list[0].accelerators,
+                             {'L4': 0.5})
 
 
 class TestKubernetesDetectNetworkType(unittest.TestCase):

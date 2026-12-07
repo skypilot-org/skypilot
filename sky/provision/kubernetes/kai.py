@@ -18,6 +18,7 @@ SCHEDULER_NAME = 'kai-scheduler'
 QUEUE_LABEL = 'kai.scheduler/queue'
 # Names the PodGroup a pod belongs to.
 POD_GROUP_ANNOTATION = 'pod-group-name'
+GPU_FRACTION_ANNOTATION = 'gpu-fraction'
 
 _KAI_GROUP = 'scheduling.run.ai'
 POD_GROUP_API = (_KAI_GROUP, 'v2alpha2')

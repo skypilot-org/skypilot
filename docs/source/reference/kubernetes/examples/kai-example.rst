@@ -162,7 +162,7 @@ place several such pods on one GPU:
   requests two whole GPUs.
 * The fraction is kept only if every context the task can run in has a KAI
   queue. Otherwise the task gets a whole GPU, as without KAI.
-* A shared pod cannot use ``network_tier: best`` or RDMA.
+* A task with ``network_tier: best`` gets a whole GPU.
 * A shared pod requests no ``nvidia.com/gpu``, so a node autoscaler only adds
   GPU nodes for it if KAI's ``global.clusterAutoscaling`` is on.
 

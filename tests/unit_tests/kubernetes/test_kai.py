@@ -3,13 +3,21 @@ import copy
 import datetime
 from types import SimpleNamespace
 
+from kubernetes.client import V1Affinity
+from kubernetes.client import V1Container
 from kubernetes.client import V1ContainerState
 from kubernetes.client import V1ContainerStateRunning
 from kubernetes.client import V1ContainerStateTerminated
 from kubernetes.client import V1ContainerStatus
+from kubernetes.client import V1NodeAffinity
+from kubernetes.client import V1NodeSelector
+from kubernetes.client import V1NodeSelectorRequirement
+from kubernetes.client import V1NodeSelectorTerm
 from kubernetes.client import V1ObjectMeta
 from kubernetes.client import V1Pod
+from kubernetes.client import V1PodSpec
 from kubernetes.client import V1PodStatus
+from kubernetes.client import V1ResourceRequirements
 import pytest
 
 from sky import exceptions
@@ -551,26 +559,21 @@ def test_status_kubernetes_shows_a_kai_gpu_fraction(monkeypatch, annotations,
                                   'skypilot-user': 'u',
                               },
                               annotations=annotations),
-        spec=kubernetes.kubernetes.client.V1PodSpec(
+        spec=V1PodSpec(
             containers=[
-                kubernetes.kubernetes.
-                client.V1Container(name='ray-node',
-                                   resources=kubernetes.kubernetes.client.
-                                   V1ResourceRequirements(requests={
-                                       'cpu': '1',
-                                       'memory': '4G'
-                                   }))
+                V1Container(name='ray-node',
+                            resources=V1ResourceRequirements(requests={
+                                'cpu': '1',
+                                'memory': '4G'
+                            }))
             ],
-            affinity=kubernetes.kubernetes.client.
-            V1Affinity(node_affinity=kubernetes.kubernetes.client.V1NodeAffinity(
-                required_during_scheduling_ignored_during_execution=kubernetes.
-                kubernetes.client.V1NodeSelector(node_selector_terms=[
-                    kubernetes.kubernetes.client.
+            affinity=V1Affinity(node_affinity=V1NodeAffinity(
+                required_during_scheduling_ignored_during_execution=
+                V1NodeSelector(node_selector_terms=[
                     V1NodeSelectorTerm(match_expressions=[
-                        kubernetes.kubernetes.client.V1NodeSelectorRequirement(
-                            key=formatter.get_label_key(),
-                            operator='In',
-                            values=['NVIDIA-L4'])
+                        V1NodeSelectorRequirement(key=formatter.get_label_key(),
+                                                  operator='In',
+                                                  values=['NVIDIA-L4'])
                     ])
                 ])))),
         status=V1PodStatus(phase='Running', start_time=datetime.datetime.now()))
