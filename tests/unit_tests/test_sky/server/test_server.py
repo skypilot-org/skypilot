@@ -2608,6 +2608,33 @@ def test_init_internal_auth_reuses_the_stored_token(monkeypatch):
     assert os.environ[constants.ENV_VAR_SERVER_LOCAL_ONLY] == '1'
 
 
+@pytest.mark.parametrize('deploy,host,auth_env,warns', [
+    (False, '127.0.0.1', constants.ENV_VAR_ENABLE_BASIC_AUTH, True),
+    (False, 'localhost', server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR, True),
+    (False, '127.0.0.1', None, False),
+    (True, '0.0.0.0', constants.ENV_VAR_ENABLE_BASIC_AUTH, False),
+    (False, '0.0.0.0', server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR, False),
+])
+def test_init_internal_auth_warns_auth_on_local_only(monkeypatch, deploy, host,
+                                                     auth_env, warns):
+    for var in (constants.ENV_VAR_INTERNAL_AUTH_TOKEN,
+                constants.ENV_VAR_INTERNAL_AUTH_PORT,
+                constants.ENV_VAR_SERVER_LOCAL_ONLY):
+        monkeypatch.setenv(var, '')
+    monkeypatch.delenv(constants.ENV_VAR_ENABLE_BASIC_AUTH, raising=False)
+    monkeypatch.delenv(server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR,
+                       raising=False)
+    if auth_env is not None:
+        monkeypatch.setenv(auth_env, 'true')
+    monkeypatch.setattr(server.global_user_state, 'get_or_set_system_config',
+                        lambda key, value: value)
+    with mock.patch.object(server, 'logger') as mock_logger:
+        server._init_internal_auth(deploy=deploy, host=host, port=46580)
+    warned = any('--deploy' in str(call.args[0])
+                 for call in mock_logger.warning.call_args_list)
+    assert warned == warns
+
+
 def test_init_internal_auth_runs_before_anything_is_spawned():
     """Workers, serve controllers and HA respawns get the env snapshot taken by
     capture_clean_server_env() or inherit it at spawn, and plugins start daemon
