@@ -798,3 +798,13 @@ def test_kubernetes_ray_template_render_is_deterministic(
     first = _normalize(_render(copy.deepcopy(variables)))
     second = _normalize(_render(copy.deepcopy(variables)))
     assert first == second
+
+
+def test_original_user_annotation_is_escaped() -> None:
+    """A username with YAML-significant characters round-trips verbatim."""
+    user = 'al"ice\\x41 \\N, "k": "v" #c'
+    variables = _build_variables('base_cpu')
+    variables['original_user'] = user
+    pod = yaml.safe_load(_render(
+        variables))['available_node_types']['ray_head_default']['node_config']
+    assert pod['metadata']['annotations']['skypilot-user'] == user

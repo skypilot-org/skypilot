@@ -1130,6 +1130,14 @@ class Resources:
             priority_class = str(priority_class).strip()
             if not priority_class:
                 priority_class = None
+            # Charset-validate: priority_class is interpolated unquoted into the
+            # controller launch script (--priority-class). Allow only letters,
+            # numbers and ._- so no shell metacharacter can reach the script.
+            elif re.fullmatch(r'[A-Za-z0-9._-]+', priority_class) is None:
+                with ux_utils.print_exception_no_traceback():
+                    raise ValueError(
+                        f'Invalid priority_class {priority_class!r}: only '
+                        'letters, numbers, and the characters ._- are allowed.')
         self._priority_class = priority_class
 
     def _set_volumes(

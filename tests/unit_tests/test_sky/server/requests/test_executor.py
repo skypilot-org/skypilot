@@ -12,6 +12,7 @@ import threading
 import time
 from typing import List, Optional
 from unittest import mock
+import uuid
 import weakref
 
 import prometheus_client as prom
@@ -3715,3 +3716,44 @@ def test_worker_max_rss_env(monkeypatch, value, expected):
         assert executor.worker_max_rss_bytes() == expected
     finally:
         executor.worker_max_rss_bytes.cache_clear()
+
+
+def test_sanitize_request_env_vars_drops_malformed_usage_values():
+    """A remote usage-attribution value off its real-client shape is dropped,
+    not forwarded: it could otherwise reach a shell on a cluster (the run id
+    is echoed into a file at first provision)."""
+    good = {
+        usage_constants.USAGE_RUN_ID_ENV_VAR: str(uuid.uuid4()),
+        constants.CLIENT_USER_HASH_ENV_VAR: 'abcd1234',
+        'SKYPILOT_CLIENT_TYPE': 'enterprise-autoupgrade',
+    }
+    assert executor._sanitize_request_env_vars(dict(good),
+                                               from_loopback=False) == good
+    for key in good:
+        for bad in ['x$(touch m)', 'a`id`', "a'b", 'a b', '', '-n']:
+            assert executor._sanitize_request_env_vars(
+                {key: bad}, from_loopback=False) == {}, (key, bad)
+    # The username is not charset-restricted: emails and spaces are legit.
+    user = {constants.USER_ENV_VAR: 'Alice Smith@example.com'}
+    assert executor._sanitize_request_env_vars(dict(user),
+                                               from_loopback=False) == user
+
+
+def test_sanitize_request_env_vars_rejects_control_chars():
+    """A non-loopback request must not forward an allowlisted env value that
+    contains a control character: it could inject extra keys into the
+    controller task's YAML `envs:` block."""
+    user_key = executor.constants.USER_ENV_VAR
+    # A clean allowlisted value passes through.
+    assert executor._sanitize_request_env_vars({user_key: 'alice'},
+                                               from_loopback=False) == {
+                                                   user_key: 'alice'
+                                               }
+    # A control character in an allowlisted value is rejected.
+    for bad in ['bob\nINJECTED: x', 'a\tb', 'a\x00b', 'a\rb']:
+        with pytest.raises(ValueError):
+            executor._sanitize_request_env_vars({user_key: bad},
+                                                from_loopback=False)
+    # A non-allowlisted key is dropped before the check, not raised on.
+    assert executor._sanitize_request_env_vars({'RANDOM_KEY': 'x\ny'},
+                                               from_loopback=False) == {}

@@ -2608,6 +2608,35 @@ def test_init_internal_auth_reuses_the_stored_token(monkeypatch):
     assert os.environ[constants.ENV_VAR_SERVER_LOCAL_ONLY] == '1'
 
 
+@pytest.mark.parametrize('deploy,host,env,warns', [
+    (False, '127.0.0.1', {
+        constants.ENV_VAR_ENABLE_BASIC_AUTH: 'true'
+    }, True),
+    (False, 'localhost', {
+        server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR: 'true'
+    }, True),
+    (False, '127.0.0.1', {}, False),
+    (False, '127.0.0.1', {
+        constants.ENV_VAR_ENABLE_BASIC_AUTH: 'true',
+        constants.SKYPILOT_DISABLE_BASIC_AUTH_MIDDLEWARE: 'true'
+    }, True),
+    (False, '127.0.0.1', {
+        constants.SKYPILOT_DISABLE_BASIC_AUTH_MIDDLEWARE: 'true',
+        server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR: 'true'
+    }, True),
+    (True, '0.0.0.0', {
+        constants.ENV_VAR_ENABLE_BASIC_AUTH: 'true'
+    }, False),
+    (False, '0.0.0.0', {
+        server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR: 'true'
+    }, False),
+])
+def test_warn_if_auth_on_local_only(deploy, host, env, warns):
+    with mock.patch.object(server.common, 'logger') as mock_logger:
+        server.common.warn_if_auth_on_local_only(deploy, host, env)
+    assert mock_logger.warning.called == warns
+
+
 def test_init_internal_auth_runs_before_anything_is_spawned():
     """Workers, serve controllers and HA respawns get the env snapshot taken by
     capture_clean_server_env() or inherit it at spawn, and plugins start daemon
