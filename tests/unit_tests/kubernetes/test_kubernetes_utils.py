@@ -6939,3 +6939,57 @@ def test_get_cluster_uid_rereads_after_kubeconfig_changes(
         os.replace(replacement, kubeconfig)
         assert utils.get_cluster_uid('ctx-a') == 'uid-b'
         assert core.read_namespace.call_count == 2
+
+
+def _install_fake_kubectl(bin_dir) -> None:
+    """Puts a `kubectl` on PATH that prints each argument on its own line."""
+    fake = bin_dir / 'kubectl'
+    fake.write_text(
+        '#!/bin/sh\nfor arg in "$@"; do printf "%s\\n" "$arg"; done\n')
+    fake.chmod(0o755)
+
+
+@pytest.mark.parametrize('context', [
+    'ctx;touch${IFS}{marker};#',
+    'ctx$(touch {marker})',
+    'ctx`touch {marker}`',
+    'ctx && touch {marker}',
+    'arn:aws:eks:us-east-1:123456789012:cluster/my cluster',
+])
+def test_get_kubeconfig_text_for_context_passes_context_verbatim(
+        tmp_path, monkeypatch, context):
+    """A context name reaches kubectl as one argument, never through a shell."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    _install_fake_kubectl(bin_dir)
+    monkeypatch.setenv('PATH', str(bin_dir))
+    marker = tmp_path / 'marker'
+    context = context.replace('{marker}', str(marker))
+
+    text = utils._get_kubeconfig_text_for_context(context)
+
+    assert text.splitlines() == [
+        'config', 'view', '--minify', f'--context={context}'
+    ]
+    assert not marker.exists()
+
+
+def test_get_kubeconfig_text_for_context_without_context(tmp_path, monkeypatch):
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    _install_fake_kubectl(bin_dir)
+    monkeypatch.setenv('PATH', str(bin_dir))
+
+    text = utils._get_kubeconfig_text_for_context(None)
+
+    assert text.splitlines() == ['config', 'view', '--minify']
+
+
+def test_get_kubeconfig_text_for_context_kubectl_missing(tmp_path, monkeypatch):
+    """A missing kubectl raises RuntimeError, as a failed kubectl run does."""
+    empty_dir = tmp_path / 'empty'
+    empty_dir.mkdir()
+    monkeypatch.setenv('PATH', str(empty_dir))
+
+    with pytest.raises(RuntimeError, match='Failed to get kubeconfig text'):
+        utils._get_kubeconfig_text_for_context('ctx')

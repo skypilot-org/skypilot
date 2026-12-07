@@ -4365,20 +4365,27 @@ def _get_kubeconfig_text_for_context(context: Optional[str] = None) -> str:
     The kubeconfig might be multiple files, this function use kubectl to
     handle merging automatically.
     """
-    command = 'kubectl config view --minify'
+    # An argument list, not a shell string: a context name may contain any
+    # character, including ones a shell would interpret.
+    command = ['kubectl', 'config', 'view', '--minify']
     if context is not None:
-        command += f' --context={context}'
+        command.append(f'--context={context}')
 
     # Ensure subprocess inherits the current environment properly
     # This fixes the issue where kubectl can't find ~/.kube/config in API server context
     env = os.environ.copy()
 
-    proc = subprocess.run(command,
-                          shell=True,
-                          check=False,
-                          env=env,
-                          stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE)
+    try:
+        proc = subprocess.run(command,
+                              check=False,
+                              env=env,
+                              stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE)
+    except OSError as e:
+        # E.g. kubectl is not installed. Raise the same error type as a
+        # failed kubectl run, as the shell did when it could not find it.
+        raise RuntimeError(
+            f'Failed to get kubeconfig text for context {context}: {e}') from e
     if proc.returncode != 0:
         raise RuntimeError(
             f'Failed to get kubeconfig text for context {context}: {proc.stderr.decode("utf-8")}'
