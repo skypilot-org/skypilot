@@ -63,8 +63,8 @@ BUDGET_SOURCE_LIMIT = 'limit'
 BUDGET_SOURCE_REQUEST = 'request'
 
 # Share of an enforced budget the server's measured use is kept under.
-# Request debug logs are trimmed above it, and callers that admit new local
-# writes should stay under it too. The rest is left for writes the scan does
+# The local disk GC (local_disk_gc) deletes data above it, and callers that
+# admit new local writes should stay under it too. The rest is left for writes the scan does
 # not measure, such as other files in the container's writable layer.
 BUDGET_FRACTION = 0.9
 

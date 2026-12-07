@@ -1,4 +1,4 @@
-"""Tests for trimming request debug logs under the disk limit."""
+"""Tests for the local disk GC."""
 import os
 import pathlib
 import time
@@ -8,7 +8,7 @@ import pytest
 
 from sky.server import daemons
 from sky.server import local_disk
-from sky.server.requests import debug_log_trim
+from sky.server import local_disk_gc
 from sky.server.requests import payloads
 from sky.server.requests import requests
 from sky.server.requests.requests import RequestStatus
@@ -39,17 +39,36 @@ def isolated_database(tmp_path):
 
 
 def _snapshot(used_bytes: int, charged: bool = True) -> local_disk.Snapshot:
-    root = local_disk.RootUsage(path='/unused',
-                                used_bytes=used_bytes,
-                                files=0,
-                                truncated=False,
-                                mountpoint='/fs')
-    filesystem = local_disk.FilesystemUsage(mountpoint='/fs',
-                                            size_bytes=10 * _LIMIT,
-                                            avail_bytes=5 * _LIMIT,
-                                            charged_to_ephemeral=charged)
-    return local_disk.Snapshot(roots={'request_debug_logs': root},
-                               filesystems={'/fs': filesystem},
+    """A snapshot whose charged use is *used_bytes*.
+
+    The use is under request logs; the debug logs are on the charged
+    filesystem when *charged*, else on a volume that is not charged.
+    """
+
+    def root(mountpoint, root_used_bytes):
+        return local_disk.RootUsage(path='/unused',
+                                    used_bytes=root_used_bytes,
+                                    files=0,
+                                    truncated=False,
+                                    mountpoint=mountpoint)
+
+    def filesystem(mountpoint, is_charged):
+        return local_disk.FilesystemUsage(mountpoint=mountpoint,
+                                          size_bytes=10 * _LIMIT,
+                                          avail_bytes=5 * _LIMIT,
+                                          charged_to_ephemeral=is_charged)
+
+    debug_log_mountpoint = '/fs' if charged else '/volume'
+    roots = {
+        'request_logs': root('/fs', used_bytes),
+        'request_debug_logs': root(debug_log_mountpoint, 0),
+    }
+    filesystems = {
+        '/fs': filesystem('/fs', True),
+        '/volume': filesystem('/volume', False),
+    }
+    return local_disk.Snapshot(roots=roots,
+                               filesystems=filesystems,
                                budget=None,
                                duration_seconds=0.0)
 
@@ -104,7 +123,7 @@ async def test_no_limit_does_nothing(isolated_database, disk):
     disk['used'] = 2 * _LIMIT
     log = _write_log(isolated_database, 'old-req', 3600)
 
-    assert await debug_log_trim.trim_debug_logs() is None
+    assert await local_disk_gc.run_gc() is None
     assert log.exists()
     assert disk['scans'] == 0
 
@@ -117,17 +136,22 @@ async def test_request_only_does_nothing(isolated_database, disk):
     disk['used'] = 2 * _LIMIT
     log = _write_log(isolated_database, 'old-req', 3600)
 
-    assert await debug_log_trim.trim_debug_logs() is None
+    assert await local_disk_gc.run_gc() is None
     assert log.exists()
 
 
 @pytest.mark.asyncio
 async def test_debug_logs_on_a_volume_are_left(isolated_database, disk):
+    """Deleting them would not lower the use counted against the limit."""
     disk['used'] = 2 * _LIMIT
     disk['charged'] = False
     log = _write_log(isolated_database, 'old-req', 3600)
 
-    assert await debug_log_trim.trim_debug_logs() is None
+    result = await local_disk_gc.run_gc()
+
+    assert result is not None
+    assert not result.removed
+    assert result.still_over
     assert log.exists()
 
 
@@ -137,7 +161,7 @@ async def test_under_threshold_deletes_nothing(isolated_database, disk):
     log = _write_log(isolated_database, 'old-req', 3600)
     await _add_request('old-req', RequestStatus.SUCCEEDED)
 
-    result = await debug_log_trim.trim_debug_logs()
+    result = await local_disk_gc.run_gc()
 
     assert result is not None
     assert result.removed_files == 0
@@ -163,7 +187,7 @@ async def test_deletes_oldest_finished_logs_until_under(isolated_database,
     # Over by just more than the oldest finished log: the two oldest go.
     disk['used'] = _TARGET + _allocated(oldest) + 1
 
-    result = await debug_log_trim.trim_debug_logs()
+    result = await local_disk_gc.run_gc()
 
     assert result is not None
     assert not oldest.exists()
@@ -180,7 +204,7 @@ async def test_logs_without_a_request_row_are_deleted(isolated_database, disk):
     orphan = _write_log(isolated_database, 'orphan', 3600)
     disk['used'] = _TARGET + 1
 
-    result = await debug_log_trim.trim_debug_logs()
+    result = await local_disk_gc.run_gc()
 
     assert result is not None
     assert result.removed_files == 1
@@ -195,8 +219,8 @@ async def test_still_over_when_logs_run_out(isolated_database, disk):
     await _add_request('running', RequestStatus.PENDING)
     disk['used'] = 2 * _LIMIT
 
-    with mock.patch.object(debug_log_trim, 'logger') as mock_logger:
-        result = await debug_log_trim.trim_debug_logs()
+    with mock.patch.object(local_disk_gc, 'logger') as mock_logger:
+        result = await local_disk_gc.run_gc()
 
     assert result is not None
     assert result.removed_files == 1
@@ -210,7 +234,7 @@ async def test_still_over_when_logs_run_out(isolated_database, disk):
 @pytest.mark.asyncio
 async def test_works_across_status_query_chunks(isolated_database, disk,
                                                 monkeypatch):
-    monkeypatch.setattr(debug_log_trim, '_QUERY_CHUNK_SIZE', 2)
+    monkeypatch.setattr(local_disk_gc, '_QUERY_CHUNK_SIZE', 2)
     paths = []
     for i in range(5):
         request_id = f'req-{i}'
@@ -219,8 +243,42 @@ async def test_works_across_status_query_chunks(isolated_database, disk,
     # The first chunk is not enough; the second finishes the job.
     disk['used'] = _TARGET + 2 * _allocated(paths[0]) + 1
 
-    result = await debug_log_trim.trim_debug_logs()
+    result = await local_disk_gc.run_gc()
 
     assert result is not None
     assert result.removed_files == 3
     assert [p.exists() for p in paths] == [False, False, False, True, True]
+
+
+@pytest.mark.asyncio
+async def test_reclaimers_run_in_order_until_under(isolated_database, disk,
+                                                   monkeypatch):
+    calls = []
+
+    def reclaimer(name, freed):
+
+        async def reclaim(needed_bytes):
+            calls.append((name, needed_bytes))
+            return 1, freed
+
+        return local_disk_gc._Reclaimer(description=name,
+                                        root='request_debug_logs',
+                                        reclaim=reclaim)
+
+    monkeypatch.setattr(local_disk_gc, '_RECLAIMERS', [
+        reclaimer('first', 300),
+        reclaimer('second', 700),
+        reclaimer('third', 1000),
+    ])
+    disk['used'] = _TARGET + 1000
+
+    with mock.patch.object(local_disk_gc, 'logger') as mock_logger:
+        result = await local_disk_gc.run_gc()
+
+    assert result is not None
+    # Each reclaimer is asked for what is still needed; the third never runs.
+    assert calls == [('first', 1000), ('second', 700)]
+    assert result.removed == {'first': (1, 300), 'second': (1, 700)}
+    assert not result.still_over
+    message = mock_logger.info.call_args[0][0]
+    assert '1 first' in message and '1 second' in message
