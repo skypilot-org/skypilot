@@ -3377,8 +3377,9 @@ Nebius currently offers spot VMs only on GPU platforms, regardless of the
 fallback setting.
 A spot-only task with no eligible offer is
 infeasible. For a mapped offer, Nebius enforces the selected policy even if
-its cap is below the market price. Policy changes apply to new VMs. Restarted
-VMs retain their Nebius pricing model.
+its cap is below the market price. Even when the spot price is at or below the
+cap, the launch can still fail if Nebius has no capacity for the requested VM.
+Policy changes apply to new VMs. Restarted VMs retain their Nebius pricing model.
 For example, if you add workers with a capped policy to a price-taker cluster,
 Nebius can preempt those workers when the spot price exceeds the cap while the
 head keeps running.
