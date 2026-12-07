@@ -126,14 +126,13 @@ export function ServiceAccountsAboveRoleNotice({ accounts, role }) {
   if (!accounts || accounts.length === 0) return null;
   return (
     <div
-      className="border border-yellow-line bg-yellow-tint rounded-md text-xs text-content"
+      className="border border-amber-line bg-amber-tint rounded-md text-sm text-content"
       data-testid="service-accounts-above-role"
     >
-      <div className="px-3 py-2 border-b border-yellow-line">
+      <div className="px-3 py-2 border-b border-amber-line text-amber-fg-stronger">
         These service accounts have a higher role than &quot;{role}&quot; and
-        keep working with it. To take away access through them, lower their role
-        or delete them under Service Accounts. Rotating a token does not stop
-        the account&apos;s running managed jobs.
+        keep it, so anyone with their tokens keeps that access. Under Service
+        Accounts, lower their role to limit it, or delete them to end it.
       </div>
       <ul className="max-h-32 overflow-y-auto divide-y divide-line-subtle">
         {accounts.map((t) => (
@@ -222,7 +221,7 @@ export function BatchRoleDialog({ open, onClose, selectedUsers }) {
 
         {!result && (
           <>
-            <div className="flex flex-col gap-4 py-2">
+            <div className="flex flex-col gap-4 py-4">
               <div className="grid gap-2">
                 <label
                   htmlFor="batch-role-select"
@@ -429,7 +428,7 @@ function WorkspacePickerDialog({
 
         {!result && (
           <>
-            <div className="flex flex-col gap-4 py-2">
+            <div className="flex flex-col gap-4 py-4">
               {loadingWorkspaces && (
                 <div className="flex items-center text-sm text-content-tertiary">
                   <CircularProgress size={14} className="mr-2" />

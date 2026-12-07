@@ -1112,6 +1112,15 @@ def create_service_account_token(
             detail=f'Failed to create service account token: {e}')
 
 
+def _token_denied_detail(action: str, noun: str, auth_user_id: str,
+                         token_info: Dict[str, Any]) -> str:
+    """403 detail once check_service_account_token_permission refused."""
+    if auth_user_id == token_info['creator_user_hash']:
+        return f'Only admins can {action} {noun} with a higher role than yours.'
+    return (f'You can only {action} your own {noun}. Only admins can '
+            f'{action} {noun} owned by other users.')
+
+
 @router.post('/service-account-tokens/delete')
 def delete_service_account_token(
         request: fastapi.Request,
@@ -1136,11 +1145,10 @@ def delete_service_account_token(
     if not permission.permission_service.check_service_account_token_permission(
             auth_user.id, token_info['creator_user_hash'], 'delete',
             token_info['service_account_user_id']):
-        raise fastapi.HTTPException(
-            status_code=403,
-            detail='You can only delete your own tokens. Only admins can '
-            'delete tokens owned by other users or with a higher role than '
-            'yours.')
+        raise fastapi.HTTPException(status_code=403,
+                                    detail=_token_denied_detail(
+                                        'delete', 'tokens', auth_user.id,
+                                        token_info))
 
     # Delete the service account user first, so one with active resources
     # stays. A managed job's token acts as its creator, and a deleted
@@ -1213,11 +1221,10 @@ def update_service_account_role(
     if not permission.permission_service.check_service_account_token_permission(
             auth_user.id, token_info['creator_user_hash'], 'update',
             token_info['service_account_user_id']):
-        raise fastapi.HTTPException(
-            status_code=403,
-            detail='You can only update roles for your own service accounts. '
-            'Only admins can update roles for service accounts owned by other '
-            'users or with a higher role than yours.')
+        raise fastapi.HTTPException(status_code=403,
+                                    detail=_token_denied_detail(
+                                        'update roles for', 'service accounts',
+                                        auth_user.id, token_info))
 
     # Owning a service account does not entitle the caller to raise its role
     # above their own. Kept outside the try below so the 400/403 is not
@@ -1266,11 +1273,10 @@ def rotate_service_account_token(
     if not permission.permission_service.check_service_account_token_permission(
             auth_user.id, token_info['creator_user_hash'], 'delete',
             token_info['service_account_user_id']):
-        raise fastapi.HTTPException(
-            status_code=403,
-            detail='You can only rotate your own tokens. Only admins can '
-            'rotate tokens owned by other users or with a higher role than '
-            'yours.')
+        raise fastapi.HTTPException(status_code=403,
+                                    detail=_token_denied_detail(
+                                        'rotate', 'tokens', auth_user.id,
+                                        token_info))
 
     # Validate expiration if provided (allow 0 as special value for "never
     # expire")

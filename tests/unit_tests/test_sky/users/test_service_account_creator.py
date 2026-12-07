@@ -199,7 +199,8 @@ def test_demoted_creator_cannot_manage_an_account_above_them(client):
     }
     r = _delete_token(client, sa['token_id'], alice)
     assert r.status_code == 403, r.text
-    assert 'higher role than yours' in r.json()['detail']
+    assert r.json()['detail'] == (
+        'Only admins can delete tokens with a higher role than yours.')
     # The account itself keeps working, and an admin still manages it.
     assert _admin_call(client, sa['token']) == 200
     rotated = client.post('/users/service-account-tokens/rotate',

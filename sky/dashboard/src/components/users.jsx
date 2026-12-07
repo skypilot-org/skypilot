@@ -356,6 +356,9 @@ export function canManageServiceAccountToken(roleData, token) {
   );
 }
 
+const SERVICE_ACCOUNT_ABOVE_YOU =
+  "This service account's role is higher than yours. Ask an admin.";
+
 // The server lets any non-viewer create a service account, but only admins
 // can grant the admin role (see _check_role_grantable).
 export function canCreateServiceAccountToken(roleData) {
@@ -1513,53 +1516,57 @@ export function Users() {
             </DialogDescription>
           </DialogHeader>
 
-          {deleteServiceAccounts === null && (
-            <div className="text-sm text-content-tertiary">
-              Loading service accounts...
-            </div>
-          )}
-          {deleteServiceAccounts?.length > 0 && (
-            <div
-              className="border border-line rounded-md text-sm"
-              data-testid="delete-user-service-accounts"
-            >
-              <div className="px-3 py-2 text-xs text-content border-b border-line bg-surface-subtle">
-                Service accounts this user created keep working after the user
-                is deleted.{' '}
-                {deletingSelf
-                  ? 'You cannot delete them here, since you are deleting ' +
-                    'yourself: delete them under Service Accounts first, or ' +
-                    'ask another admin.'
-                  : 'Check the ones to delete too.'}
-              </div>
-              <div className="max-h-40 overflow-y-auto divide-y divide-line-subtle">
-                {deleteServiceAccounts.map((sa) => (
-                  <label
-                    key={sa.token_id}
-                    className="flex items-center gap-2 px-3 py-1.5 cursor-pointer"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checkedServiceAccounts.has(sa.token_id)}
-                      // Deleting yourself ends your login before these run.
-                      disabled={deleteLoading || deletingSelf}
-                      onChange={(e) => {
-                        const next = new Set(checkedServiceAccounts);
-                        if (e.target.checked) next.add(sa.token_id);
-                        else next.delete(sa.token_id);
-                        setCheckedServiceAccounts(next);
-                      }}
-                    />
-                    <span className="truncate">
-                      {sa.service_account_name}
-                      <span className="text-content-faint">
-                        {' '}
-                        ({effectiveRole(sa.service_account_roles)})
-                      </span>
-                    </span>
-                  </label>
-                ))}
-              </div>
+          {deleteServiceAccounts?.length !== 0 && (
+            <div className="flex flex-col gap-4 py-4">
+              {deleteServiceAccounts === null && (
+                <div className="text-sm text-content-tertiary">
+                  Loading service accounts...
+                </div>
+              )}
+              {deleteServiceAccounts?.length > 0 && (
+                <div
+                  className="border border-amber-line rounded-md text-sm"
+                  data-testid="delete-user-service-accounts"
+                >
+                  <div className="px-3 py-2 text-amber-fg-stronger border-b border-amber-line bg-amber-tint">
+                    Service accounts this user created keep working after the
+                    user is deleted.{' '}
+                    {deletingSelf
+                      ? 'You cannot delete them here, since you are deleting ' +
+                        'yourself: delete them under Service Accounts first, or ' +
+                        'ask another admin.'
+                      : 'Check the ones to delete too.'}
+                  </div>
+                  <div className="max-h-40 overflow-y-auto divide-y divide-line-subtle">
+                    {deleteServiceAccounts.map((sa) => (
+                      <label
+                        key={sa.token_id}
+                        className="flex items-center gap-2 px-3 py-1.5 cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checkedServiceAccounts.has(sa.token_id)}
+                          // Deleting yourself ends your login before these run.
+                          disabled={deleteLoading || deletingSelf}
+                          onChange={(e) => {
+                            const next = new Set(checkedServiceAccounts);
+                            if (e.target.checked) next.add(sa.token_id);
+                            else next.delete(sa.token_id);
+                            setCheckedServiceAccounts(next);
+                          }}
+                        />
+                        <span className="truncate">
+                          {sa.service_account_name}
+                          <span className="text-content-faint">
+                            {' '}
+                            ({effectiveRole(sa.service_account_roles)})
+                          </span>
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -2924,10 +2931,14 @@ function UsersTable({
               &quot;?
             </DialogDescription>
           </DialogHeader>
-          <ServiceAccountsAboveRoleNotice
-            accounts={roleChangeConfirm?.accounts}
-            role={roleChangeConfirm?.role || ''}
-          />
+          {roleChangeConfirm?.accounts?.length > 0 && (
+            <div className="flex flex-col gap-4 py-4">
+              <ServiceAccountsAboveRoleNotice
+                accounts={roleChangeConfirm.accounts}
+                role={roleChangeConfirm.role || ''}
+              />
+            </div>
+          )}
           <DialogFooter>
             <Button
               variant="outline"
@@ -3101,6 +3112,10 @@ function ServiceAccountTokensView({
       cancelled = true;
     };
   }, [showCreateDialog, userRoleCache?.role]);
+
+  // Viewers manage no tokens, so they get no action buttons at all.
+  const showServiceAccountActions =
+    Boolean(userRoleCache) && userRoleCache.role !== 'viewer';
 
   // Fetch tokens and related data
   const fetchTokensAndCounts = useCallback(
@@ -3531,7 +3546,7 @@ function ServiceAccountTokensView({
                     <TableCell className="truncate">
                       <div className="flex items-center gap-2">
                         <span className="capitalize">{token.primaryRole}</span>
-                        {canManageServiceAccountToken(userRoleCache, token) && (
+                        {canManageServiceAccountToken(userRoleCache, token) ? (
                           <button
                             onClick={() => openAccessDialog(token)}
                             className="text-blue-fg hover:text-blue-fg-strong p-1"
@@ -3539,6 +3554,16 @@ function ServiceAccountTokensView({
                           >
                             <PenIcon className="h-3 w-3" />
                           </button>
+                        ) : (
+                          showServiceAccountActions && (
+                            <button
+                              disabled
+                              className="text-content-faintest cursor-not-allowed p-1"
+                              title={SERVICE_ACCOUNT_ABOVE_YOU}
+                            >
+                              <PenIcon className="h-3 w-3" />
+                            </button>
+                          )
                         )}
                       </div>
                       <PluginSlot
@@ -3642,8 +3667,8 @@ function ServiceAccountTokensView({
                     </TableCell>
                     <TableCell>
                       <div className="flex items-center space-x-2">
-                        {/* Show rotate button only if the user can manage this token */}
-                        {canManageServiceAccountToken(userRoleCache, token) && (
+                        {/* Greyed out when the account outranks a non-admin creator */}
+                        {canManageServiceAccountToken(userRoleCache, token) ? (
                           <CustomTooltip
                             content={`Rotate token`}
                             className="capitalize text-sm text-muted-foreground"
@@ -3668,9 +3693,18 @@ function ServiceAccountTokensView({
                               <RotateCwIcon className="h-4 w-4" />
                             </button>
                           </CustomTooltip>
+                        ) : (
+                          showServiceAccountActions && (
+                            <button
+                              disabled
+                              className="text-content-faintest cursor-not-allowed inline-flex items-center"
+                              title={SERVICE_ACCOUNT_ABOVE_YOU}
+                            >
+                              <RotateCwIcon className="h-4 w-4" />
+                            </button>
+                          )
                         )}
-                        {/* Show delete button only if the user can manage this token */}
-                        {canManageServiceAccountToken(userRoleCache, token) && (
+                        {canManageServiceAccountToken(userRoleCache, token) ? (
                           <Tooltip
                             content={`Delete ${token.token_name}`}
                             className="capitalize text-sm text-muted-foreground"
@@ -3695,6 +3729,16 @@ function ServiceAccountTokensView({
                               <Trash2Icon className="h-4 w-4" />
                             </button>
                           </Tooltip>
+                        ) : (
+                          showServiceAccountActions && (
+                            <button
+                              disabled
+                              className="text-content-faintest cursor-not-allowed inline-flex items-center"
+                              title={SERVICE_ACCOUNT_ABOVE_YOU}
+                            >
+                              <Trash2Icon className="h-4 w-4" />
+                            </button>
+                          )
                         )}
                       </div>
                     </TableCell>

@@ -235,9 +235,17 @@ class TestServiceAccountDeletionProtection:
         with pytest.raises(fastapi.HTTPException) as exc_info:
             users_server.delete_service_account_token(mock_request, delete_body)
 
-        # Verify permission error
+        # Own token: only its role can be the reason.
         assert exc_info.value.status_code == 403
-        assert "You can only delete your own tokens" in exc_info.value.detail
+        assert exc_info.value.detail == (
+            'Only admins can delete tokens with a higher role than yours.')
+
+        mock_request.state.auth_user.id = 'someone-else'
+        with pytest.raises(fastapi.HTTPException) as exc_info:
+            users_server.delete_service_account_token(mock_request, delete_body)
+        assert exc_info.value.detail == (
+            'You can only delete your own tokens. Only admins can delete '
+            'tokens owned by other users.')
 
     @pytest.mark.asyncio
     @mock.patch('sky.users.server.global_user_state.get_service_account_token')
