@@ -54,16 +54,16 @@ _GRAPHQL_POD = {
 }
 
 
-def _mock_sdk(get_pod):
-    return mock.patch.object(utils.runpod, 'runpod',
-                             mock.MagicMock(get_pod=get_pod))
+def _mock_sdk(run_graphql_query):
+    return mock.patch.object(utils, '_run_graphql_query', run_graphql_query)
 
 
 def test_parse_pod_falls_back_to_graphql_ports():
-    get_pod = mock.MagicMock(return_value=_GRAPHQL_POD)
-    with _mock_sdk(get_pod):
+    query = mock.MagicMock(return_value={'data': {'pod': _GRAPHQL_POD}})
+    with _mock_sdk(query):
         info = utils._parse_pod(_V2_POD_WITHOUT_PORTS)
-    get_pod.assert_called_once_with('b811mqyg4mutl2')
+    query.assert_called_once()
+    assert 'podId: "b811mqyg4mutl2"' in query.call_args[0][0]
     assert info['external_ip'] == '63.141.33.138'
     assert info['ssh_port'] == 22084
     # Only public TCP ports are endpoints; the private HTTP port is skipped.
@@ -89,35 +89,54 @@ def test_parse_pod_uses_v2_ports_without_graphql():
                        'type': 'tcp'
                    }]
                })
-    get_pod = mock.MagicMock()
-    with _mock_sdk(get_pod):
+    query = mock.MagicMock()
+    with _mock_sdk(query):
         info = utils._parse_pod(pod)
-    get_pod.assert_not_called()
+    query.assert_not_called()
     assert info['external_ip'] == '1.2.3.4'
     assert info['ssh_port'] == 10022
 
 
 def test_parse_pod_not_running_skips_graphql():
     pod = dict(_V2_POD_WITHOUT_PORTS, status='CREATED')
-    get_pod = mock.MagicMock()
-    with _mock_sdk(get_pod):
+    query = mock.MagicMock()
+    with _mock_sdk(query):
         info = utils._parse_pod(pod)
-    get_pod.assert_not_called()
+    query.assert_not_called()
     assert 'external_ip' not in info
     assert info['port2endpoint'] == {}
 
 
 def test_parse_pod_graphql_failure_keeps_waiting():
-    get_pod = mock.MagicMock(side_effect=RuntimeError('network down'))
-    with _mock_sdk(get_pod):
+    query = mock.MagicMock(side_effect=RuntimeError('network down'))
+    with _mock_sdk(query):
         info = utils._parse_pod(_V2_POD_WITHOUT_PORTS)
     assert 'external_ip' not in info
     assert info['port2endpoint'] == {}
 
 
 def test_parse_pod_graphql_ports_not_assigned_yet():
-    get_pod = mock.MagicMock(return_value={'runtime': None})
-    with _mock_sdk(get_pod):
+    query = mock.MagicMock(return_value={'data': {'pod': {'runtime': None}}})
+    with _mock_sdk(query):
         info = utils._parse_pod(_V2_POD_WITHOUT_PORTS)
     assert 'external_ip' not in info
     assert info['port2endpoint'] == {}
+
+
+def test_run_graphql_query_imports_graphql_module(monkeypatch):
+    # runpod SDK 2.x only exposes ``runpod.api.graphql`` after an explicit
+    # import, and its ``get_pod`` reads the v2 API instead of GraphQL.
+    graphql = mock.MagicMock()
+    graphql.run_graphql_query.return_value = {'data': {'pod': None}}
+    imported = []
+
+    def _import_module(name):
+        imported.append(name)
+        return graphql
+
+    monkeypatch.setattr(utils.importlib, 'import_module', _import_module)
+    monkeypatch.setattr(utils.runpod, '_get_api_key', lambda: 'test-key')
+    assert utils._run_graphql_query('query { x }') == {'data': {'pod': None}}
+    assert imported == ['runpod.api.graphql']
+    graphql.run_graphql_query.assert_called_once_with('query { x }',
+                                                      api_key='test-key')
