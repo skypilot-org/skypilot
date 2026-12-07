@@ -152,6 +152,14 @@ def test_gpu_operator_cmd_is_rerunnable_and_drops_legacy_service():
     assert deploy._DELETE_LEGACY_DCGM_SERVICE in cmd
 
 
+def test_gpu_operator_cmd_pins_chart_version():
+    """An unpinned chart can ship a dcgm-exporter whose metric names the
+    bundled Grafana dashboards do not query (see #11559)."""
+    cmd = deploy._gpu_operator_install_cmd('')
+    assert (f'nvidia/gpu-operator \\\n'
+            f'    --version {deploy._GPU_OPERATOR_CHART_VERSION} \\\n') in cmd
+
+
 def _fake_run(calls, returncode):
 
     def run(args, **kwargs):

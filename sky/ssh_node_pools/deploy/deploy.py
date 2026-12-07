@@ -1040,6 +1040,13 @@ _GET_HELM = 'sudo -A -E bash ./get_helm.sh'
 _DELETE_LEGACY_DCGM_SERVICE = (
     'kubectl --kubeconfig ~/.kube/config delete service dcgm-exporter '
     '-n gpu-operator --ignore-not-found')
+# The bundled Grafana GPU dashboards query the DCGM metric names and units
+# that dcgm-exporter used up to 4.8.4. dcgm-exporter 4.9.0 renamed them
+# (e.g. DCGM_FI_DEV_GPU_UTIL became DCGM_FI_DEV_GPU_UTIL_RATIO, 0-1 instead
+# of 0-100), and GPU Operator v26.7.3 is the first chart that ships it.
+# v26.7.2 ships dcgm-exporter 4.6.1-4.8.4. Pin it so a new pool does not pick
+# up whatever chart is newest; update the dashboards before raising this.
+_GPU_OPERATOR_CHART_VERSION = 'v26.7.2'
 
 
 def _tcp_forwarding_cmd(askpass_block: str, head_node: str) -> str:
@@ -1074,6 +1081,7 @@ helm repo add nvidia https://helm.ngc.nvidia.com/nvidia --force-update && helm r
 {{ kubectl create namespace gpu-operator --kubeconfig ~/.kube/config || true; }} &&
 {{ sudo -A ln -s /sbin/ldconfig /sbin/ldconfig.real || true; }} &&
 helm upgrade --install gpu-operator -n gpu-operator --create-namespace nvidia/gpu-operator \\
+    --version {_GPU_OPERATOR_CHART_VERSION} \\
     --set 'toolkit.env[0].name=CONTAINERD_CONFIG' \\
     --set 'toolkit.env[0].value=/var/lib/rancher/k3s/agent/etc/containerd/config.toml' \\
     --set 'toolkit.env[1].name=CONTAINERD_SOCKET' \\
