@@ -289,7 +289,7 @@ class TestServiceAccountDeletionProtection:
     async def test_delete_service_account_token_row_already_gone(
             self, mock_delete_token, mock_delete_user, mock_check_permission,
             mock_get_token, mock_request, sample_service_account_token):
-        """Deleting the account already deleted its row: still a success."""
+        """A retried or concurrent delete removed the row first: a success."""
         mock_get_token.return_value = sample_service_account_token
         mock_check_permission.return_value = True
         mock_delete_user.return_value = None

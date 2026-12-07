@@ -69,9 +69,9 @@ export function roleOutranks(role, other) {
 
 /** The role RBAC applies to an account holding `roles`. */
 export function effectiveRole(roles = []) {
-  // The least privileged known role, except that admin wins over viewer.
-  let known = roles.filter((r) => r in ROLE_RANK);
-  if (known.includes('admin')) known = known.filter((r) => r !== 'viewer');
+  // Admin if held, as on the server; otherwise the least privileged known role.
+  if (roles.includes('admin')) return 'admin';
+  const known = roles.filter((r) => r in ROLE_RANK);
   if (known.length === 0) return 'viewer';
   return known.reduce((a, b) => (ROLE_RANK[a] > ROLE_RANK[b] ? a : b));
 }

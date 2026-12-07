@@ -428,7 +428,7 @@ Service accounts and their creators
 A service account does not depend on the user who created it. Its token keeps working, with the service account's own role, after its creator's role is lowered or its creator is deleted.
 
 - **Deleting a user keeps their service accounts.** When an admin deletes a user in the dashboard, the confirmation lists the service accounts that user created, so the admin can delete them too. Deleting a user does revoke tokens that act as the user, such as the tokens of their managed jobs.
-- **A creator cannot manage a service account with a higher role than their own.** Rotating its token, changing its role and deleting it then need an admin. Otherwise a user whose role was lowered could rotate an ``admin`` service account they created and get a fresh ``admin`` token. When an admin lowers a user's role in the dashboard, the confirmation lists the service accounts above the new role, so the admin can rotate their tokens or lower their role.
+- **A creator cannot manage a service account with a higher role than their own.** Rotating its token, changing its role and deleting it then need an admin. Otherwise a user whose role was lowered could rotate an ``admin`` service account they created and get a fresh ``admin`` token. When an admin lowers a user's role in the dashboard, the confirmation lists the service accounts above the new role, so the admin can lower their role or delete them. Rotating a service account's token is not enough: the account's running managed jobs hold their own tokens, which act as the account until their role is lowered or the account is deleted.
 
 .. note::
 

@@ -28,7 +28,7 @@ const ids = (rows) => rows.map((t) => t.service_account_user_id).sort();
 
 test('effectiveRole matches RBAC', () => {
   expect(effectiveRole(['admin', 'viewer'])).toBe('admin');
-  expect(effectiveRole(['admin', 'user'])).toBe('user');
+  expect(effectiveRole(['admin', 'user'])).toBe('admin');
   expect(effectiveRole(['bogus'])).toBe('viewer');
 });
 
