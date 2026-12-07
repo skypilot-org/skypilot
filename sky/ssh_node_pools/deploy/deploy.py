@@ -1040,12 +1040,12 @@ _GET_HELM = 'sudo -A -E bash ./get_helm.sh'
 _DELETE_LEGACY_DCGM_SERVICE = (
     'kubectl --kubeconfig ~/.kube/config delete service dcgm-exporter '
     '-n gpu-operator --ignore-not-found')
-# The bundled Grafana GPU dashboards query the DCGM metric names and units
-# that dcgm-exporter used up to 4.8.4. dcgm-exporter 4.9.0 renamed them
-# (e.g. DCGM_FI_DEV_GPU_UTIL became DCGM_FI_DEV_GPU_UTIL_RATIO, 0-1 instead
-# of 0-100), and GPU Operator v26.7.3 is the first chart that ships it.
-# v26.7.2 ships dcgm-exporter 4.6.1-4.8.4. Pin it so a new pool does not pick
-# up whatever chart is newest; update the dashboards before raising this.
+# Pin the GPU Operator chart so the version a new pool gets, and with it the
+# dcgm-exporter metric names, does not change with each NVIDIA release.
+# dcgm-exporter 4.9.0 (GPU Operator v26.7.3) renamed its default metrics, e.g.
+# DCGM_FI_DEV_GPU_UTIL (0-100) became DCGM_FI_DEV_GPU_UTIL_RATIO (0-1). The
+# bundled Grafana dashboards accept both names, but check them for new renames
+# before raising this. v26.7.2 ships dcgm-exporter 4.6.1-4.8.4.
 _GPU_OPERATOR_CHART_VERSION = 'v26.7.2'
 
 
