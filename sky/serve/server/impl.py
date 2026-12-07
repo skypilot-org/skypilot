@@ -733,6 +733,18 @@ def _up(
             rid = common_utils.get_current_request_id()
             controller_job_id = hash(uuid.UUID(rid).int) & 0x7FFFFFFF
 
+        # The entrypoint is interpolated into a `run: |` shell line of the
+        # controller task YAML. shlex.quote makes it shell-safe, but a raw
+        # newline (or other YAML line break) in it would still dedent out of
+        # the block scalar and inject sibling task keys (secrets, workdir, ...).
+        # A real launch command never carries a control character.
+        entrypoint_cmd = common_utils.get_current_command()
+        if common_utils.contains_control_or_line_break(entrypoint_cmd):
+            with ux_utils.print_exception_no_traceback():
+                raise ValueError(
+                    'The launch command contains a control character and '
+                    'cannot be used to start a service.')
+
         vars_to_fill = {
             'remote_task_yaml_path': remote_tmp_task_yaml_path,
             'local_task_yaml_path': service_file.name,
@@ -743,7 +755,7 @@ def _up(
             'modified_catalogs':
                 service_catalog_common.get_modified_catalog_file_mounts(),
             'consolidation_mode_job_id': controller_job_id,
-            'entrypoint': shlex.quote(common_utils.get_current_command()),
+            'entrypoint': shlex.quote(entrypoint_cmd),
             # The controller may be shared among users, so the creator's user
             # hash has to be passed in explicitly rather than read from the
             # controller's own environment.
@@ -824,9 +836,8 @@ def _up(
             # Manually add the env variables to the run script. Originally
             # this is done in ray jobs submission but now we have to do it
             # manually because there is no ray runtime on the API server.
-            env_cmds = [
-                f'export {k}={v!r}' for k, v in controller_task.envs.items()
-            ]
+            env_cmds = controller_utils.build_env_export_cmds(
+                controller_task.envs)
             run_script = '\n'.join(env_cmds + [run_script])
             # Dump script for high availability recovery.
             serve_state.set_ha_recovery_script(service_name, run_script)

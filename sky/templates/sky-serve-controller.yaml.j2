@@ -39,7 +39,7 @@ file_mounts:
   {{remote_catalog_path}}: {{local_catalog_path}}
   {%- endfor %}
   {%- for controller_file_mount_path, local_file_mount_path in local_to_controller_file_mounts.items() %}
-  {{controller_file_mount_path}}: {{local_file_mount_path}}
+  {{ controller_file_mount_path | sky_yaml_scalar }}: {{ local_file_mount_path | sky_yaml_scalar }}
   {%- endfor %}
   {%- if consolidation_mode_job_id is none %}
   {%- for remote_plugin_wheel_path, local_plugin_wheel_path in plugin_wheel_file_mounts.items() %}
@@ -50,8 +50,8 @@ file_mounts:
   {%- endif %}
   {%- endif %}
 {%- if use_tls %}
-  {{remote_tls_keyfile}}: {{local_tls_keyfile}}
-  {{remote_tls_certfile}}: {{local_tls_certfile}}
+  {{ remote_tls_keyfile | sky_yaml_scalar }}: {{ local_tls_keyfile | sky_yaml_scalar }}
+  {{ remote_tls_certfile | sky_yaml_scalar }}: {{ local_tls_certfile | sky_yaml_scalar }}
 {%- endif %}
 
 run: |
@@ -96,5 +96,5 @@ run: |
 
 envs:
 {%- for env_name, env_value in controller_envs.items() %}
-  {{env_name}}: {{env_value}}
+  {{ env_name | sky_yaml_scalar }}: {{ env_value | sky_yaml_scalar }}
 {%- endfor %}
