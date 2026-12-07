@@ -120,11 +120,11 @@ def test_restart_requires_existing_opt_in(instance_service, mode):
     if mode == 'legacy':
         with pytest.raises(ProvisionUnsupportedError,
                            match='explicit spot pricing opt-in'):
-            utils.start('instance-id')
+            utils.start('instance-id', 'eu-north1')
         instance_service.start.assert_not_called()
         assert instance_service.get.call_count == 1
     else:
-        utils.start('instance-id')
+        utils.start('instance-id', 'eu-north1')
         instance_service.start.assert_called_once()
         assert instance_service.start.call_args.args[0].id == 'instance-id'
     instance_service.update.assert_not_called()
@@ -164,6 +164,7 @@ def test_policy_rejection_ends_attempt(instance_service, monkeypatch, action,
     stopped = compute.Instance(
         metadata=common.ResourceMetadata(id='vm'),
         spec=compute.InstanceSpec(
+            resources=compute.ResourcesSpec(platform='gpu-h100-sxm'),
             preemptible=compute.PreemptibleSpec(),
             spot_pricing_policy=compute.SpotPricingPolicySpec(id='policy')),
         status=compute.InstanceStatus(
@@ -177,9 +178,9 @@ def test_policy_rejection_ends_attempt(instance_service, monkeypatch, action,
 
     expected_error = (RuntimeError if outcome == 'capacity' else
                       exceptions.SpotPriceAboveCapError)
-    with pytest.raises(expected_error, match=message):
+    with pytest.raises(expected_error) as error:
         if action == 'start':
-            utils.start('vm')
+            utils.start('vm', 'eu-north1')
         else:
             utils.launch(cluster_name_on_cloud='cluster',
                          node_type='head',
@@ -194,6 +195,12 @@ def test_policy_rejection_ends_attempt(instance_service, monkeypatch, action,
                          disk_tier=resources_utils.DiskTier.MEDIUM,
                          use_spot=True,
                          spot_pricing_policy_id='policy')
+    if outcome == 'capacity':
+        assert message in str(error.value)
+    else:
+        assert str(error.value) == (
+            'The current spot price exceeds the cap for Nebius pricing policy '
+            'policy on gpu-h100-sxm in eu-north1.')
     request.assert_called_once()
     instance_service.list_operations_by_parent.assert_not_called()
     if outcome != 'immediate_policy':
@@ -219,7 +226,7 @@ def test_restart_waits_for_running_after_operation_succeeds(
     operation.status.return_value = mock.Mock(code=StatusCode.OK)
     monkeypatch.setattr(utils.time, 'sleep', lambda _: None)
 
-    utils.start('vm')
+    utils.start('vm', 'eu-north1')
 
     instance_service.start.assert_called_once()
     assert instance_service.get.call_count == 3

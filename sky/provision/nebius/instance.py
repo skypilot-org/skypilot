@@ -155,7 +155,7 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
     for stopped_instance_id, _ in stopped_instances.items():
         if to_start_count > 0:
             try:
-                utils.start(stopped_instance_id)
+                utils.start(stopped_instance_id, region)
                 resumed_instance_ids.append(stopped_instance_id)
                 to_start_count -= 1
                 if stopped_instances[stopped_instance_id]['name'].endswith(

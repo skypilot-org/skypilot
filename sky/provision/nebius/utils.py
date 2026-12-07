@@ -512,7 +512,8 @@ def stop(instance_id: str) -> None:
             f' to be stopped.')
 
 
-def _raise_if_pricing_policy_rejected(status: Any) -> None:
+def _raise_if_pricing_policy_rejected(status: Any, policy_id: Optional[str],
+                                      platform: str, region: str) -> None:
     # Compute puts this message in BadResourceState, and may leave the
     # top-level status message empty.
     messages = [status.message or '']
@@ -531,10 +532,13 @@ def _raise_if_pricing_policy_rejected(status: Any) -> None:
         if message.startswith(
                 'The max price in the VM\'s pricing policy is lower than '
                 'the current spot price.'):
-            raise exceptions.SpotPriceAboveCapError(message)
+            policy = f' {policy_id}' if policy_id else ''
+            raise exceptions.SpotPriceAboveCapError(
+                f'The current spot price exceeds the cap for Nebius pricing '
+                f'policy{policy} on {platform} in {region}.')
 
 
-def start(instance_id: str) -> None:
+def start(instance_id: str, region: str) -> None:
     service = nebius.compute().InstanceServiceClient(nebius.sdk())
     instance = nebius.sync_call(
         service.get(nebius.compute().GetInstanceRequest(id=instance_id),
@@ -547,12 +551,15 @@ def start(instance_id: str) -> None:
             'its Nebius spec, then retry sky start. Do this for every legacy '
             'preemptible VM in the cluster. SkyPilot does not change pricing '
             'consent automatically.')
+    policy = instance.spec.spot_pricing_policy
+    policy_id = policy.id if policy is not None else None
+    platform = instance.spec.resources.platform
     try:
         operation = nebius.sync_call(
             service.start(
                 nebius.compute().StartInstanceRequest(id=instance_id)))
     except nebius.request_error() as e:
-        _raise_if_pricing_policy_rejected(e.status)
+        _raise_if_pricing_policy_rejected(e.status, policy_id, platform, region)
         raise
     retry_count = 0
     while retry_count < nebius.MAX_RETRIES_TO_INSTANCE_START:
@@ -565,7 +572,8 @@ def start(instance_id: str) -> None:
             nebius.sync_call(operation.update())
             status = operation.status()
             if status is not None and status.code.name != 'OK':
-                _raise_if_pricing_policy_rejected(status)
+                _raise_if_pricing_policy_rejected(status, policy_id, platform,
+                                                  region)
                 raise RuntimeError(
                     f'Nebius VM {instance_id} failed to start: {status}')
         time.sleep(POLL_INTERVAL)
@@ -766,7 +774,9 @@ def launch(cluster_name_on_cloud: str,
                 nebius.sync_call(operation.update())
                 status = operation.status()
                 if status is not None and status.code.name != 'OK':
-                    _raise_if_pricing_policy_rejected(status)
+                    _raise_if_pricing_policy_rejected(status,
+                                                      spot_pricing_policy_id,
+                                                      platform, region)
                     raise RuntimeError(
                         f'Instance {instance_name} failed to start: '
                         f'{status}')
@@ -784,7 +794,8 @@ def launch(cluster_name_on_cloud: str,
                 f' seconds) while waiting for instance {instance_name}'
                 f' to be ready.')
     except nebius.request_error() as e:
-        _raise_if_pricing_policy_rejected(e.status)
+        _raise_if_pricing_policy_rejected(e.status, spot_pricing_policy_id,
+                                          platform, region)
         logger.warning(f'Failed to launch instance {instance_name}: {e}')
         raise e
     return instance_id
