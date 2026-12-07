@@ -95,6 +95,7 @@ from sky.server.auth import oauth2_proxy
 from sky.server.auth import sa_token_cache
 from sky.server.auth import sessions as auth_sessions
 from sky.server.blob import blob_storage as bs
+from sky.server.requests import debug_log_trim
 from sky.server.requests import executor
 from sky.server.requests import log_provider
 from sky.server.requests import payloads
@@ -5186,6 +5187,9 @@ if __name__ == '__main__':
                 background.create_task(metrics.multiproc_reaper_daemon()))
         global_tasks.append(
             background.create_task(requests_lib.requests_gc_daemon()))
+        # Per server: each one's debug logs are on its own disk.
+        global_tasks.append(
+            background.create_task(debug_log_trim.debug_log_trim_daemon()))
         global_tasks.append(
             background.create_task(
                 global_user_state.cluster_event_retention_daemon()))

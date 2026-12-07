@@ -1416,6 +1416,8 @@ To enable debug logging for all requests on server side, set
 Debug level logs for each request are saved to ``~/.sky/api_server/request_debug_logs/<request_id>.log`` on the API server.
 Server-side debug logging does not affect output seen by the clients.
 
+Debug logs are deleted with their request when it expires. If the API server pod declares an ``ephemeral-storage`` limit (``apiService.resources.limits``), each API server also deletes the oldest debug logs of finished requests whenever its local disk use passes 90% of that limit.
+
 Upgrade the API server
 -----------------------
 
