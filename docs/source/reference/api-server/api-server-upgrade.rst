@@ -285,7 +285,7 @@ For deployments with Helm, chart version 0.15.0 also refuses to install or upgra
 
 .. warning::
 
-  **Breaking change in 0.15.0: connections from the API server's own host must authenticate.** On an API server started with ``--deploy`` (as the Helm chart does) or bound to an address other than loopback, a connection from ``127.0.0.1`` without proxy headers such as ``X-Forwarded-For`` used to skip the API server's authentication and run as an administrator. It now goes through the same checks as any other request. This affects, for example, ``kubectl port-forward`` to the API server pod, a reverse proxy or sidecar on the same host, and scripts run on the API server's host.
+  **Breaking change in 0.15.0: connections from the API server's own host must authenticate.** On an API server started with ``--deploy`` (as the Helm chart does) or bound to an address other than loopback, a connection from ``127.0.0.1`` without proxy headers such as ``X-Forwarded-For`` used to skip the API server's authentication. It now goes through the same checks as any other request. This affects, for example, ``kubectl port-forward`` to the API server pod, a reverse proxy or sidecar on the same host, and scripts run on the API server's host.
 
   Before upgrading, make these clients send credentials, such as a :ref:`service account token <service-accounts>`. Even with credentials, they are now treated as remote clients: the API server ignores the environment variables they send (such as ``SKYPILOT_CONFIG``) and their config for server-owned settings (such as ``kubernetes.allowed_contexts``). Set these on the API server instead. Requests the API server makes to itself (its workers and controllers) and health checks are unaffected. A local API server started by ``sky api start`` without ``--deploy`` is also unaffected.
 
@@ -297,7 +297,7 @@ For deployments with Helm, chart version 0.15.0 also refuses to install or upgra
 
 .. warning::
 
-  **Breaking change in 0.15.0: new users get the** ``user`` **role by default.** When :ref:`rbac.default_role <config-yaml-rbac-default-role>` is not set, users that the API server authenticates (through SSO, an auth proxy or the API server's own basic auth) now get the ``user`` role on their first request, and service accounts created without a role get ``user`` when they are created. Previously they got ``admin``. Existing users keep their roles, and requests that reach the API server without authentication still run as ``admin``.
+  **Breaking change in 0.15.0: new users get the** ``user`` **role by default.** When :ref:`rbac.default_role <config-yaml-rbac-default-role>` is not set, users that the API server authenticates (through SSO, an auth proxy or the API server's own basic auth) now get the ``user`` role on their first request, and service accounts created without a role get ``user`` when they are created. Previously they got ``admin``. Existing users keep their roles.
 
   If no user or service account that can still log in holds ``admin``, the first new user who logs in through an auth proxy or OAuth2 Proxy gets ``admin``. To keep giving every new user ``admin``, set ``rbac.default_role: admin`` in the API server's config before upgrading.
 
