@@ -121,7 +121,7 @@ run: |
   ls -l /s3-data-test
   cat /s3-data-file > /dev/null
 
-  # ls -lH /data/fake_imagenet | head -n10
+  # ls -lH /data/sentinel2-granule | head -n10
 
   # sky.egg-info/ should not exists on remote due to the .gitignore
   cd ~/sky_workdir
