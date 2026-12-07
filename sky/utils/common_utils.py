@@ -1397,6 +1397,27 @@ def removeprefix(string: str, prefix: str) -> str:
 _JEMALLOC_PURGE_ALL_ARENAS = b'arena.4096.purge'
 
 
+def get_jemalloc_mallctl(process: Any) -> Optional[Any]:
+    """jemalloc's mallctl() when jemalloc is the process allocator, else None.
+
+    `process` is the process's global symbol namespace, ctypes.CDLL(None).
+    mallctl resolves when jemalloc is the process allocator, for example
+    preloaded with LD_PRELOAD. Check this before calling glibc's malloc
+    functions: with jemalloc preloaded they still resolve, but act on glibc's
+    own, unused heap. The returned function has its argument and result
+    types set.
+    """
+    mallctl = getattr(process, 'mallctl', None)
+    if mallctl is None:
+        return None
+    mallctl.argtypes = [
+        ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_size_t
+    ]
+    mallctl.restype = ctypes.c_int
+    return mallctl
+
+
 @functools.lru_cache(maxsize=1)
 def _get_free_memory_returner() -> Optional[Callable[[], int]]:
     """Returns a function that returns freed heap memory to the OS.
@@ -1408,13 +1429,8 @@ def _get_free_memory_returner() -> Optional[Callable[[], int]]:
     if not sys.platform.startswith('linux'):
         return None
     process = ctypes.CDLL(None)
-    mallctl = getattr(process, 'mallctl', None)
+    mallctl = get_jemalloc_mallctl(process)
     if mallctl is not None:
-        mallctl.argtypes = [
-            ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_size_t
-        ]
-        mallctl.restype = ctypes.c_int
         return lambda: mallctl(_JEMALLOC_PURGE_ALL_ARENAS, None, None, None, 0)
     malloc_trim = getattr(process, 'malloc_trim', None)
     if malloc_trim is None:

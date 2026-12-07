@@ -54,6 +54,7 @@ import threading
 from typing import Any, Callable, Dict, Optional, Set, Tuple
 
 from sky import sky_logging
+from sky.utils import common_utils
 
 logger = sky_logging.init_logger(__name__)
 
@@ -78,7 +79,7 @@ _PROC_STATUS_FIELDS = {
 }
 
 # Lines of CPython's pymalloc statistics (_PyObject_DebugMallocStats, also
-# printed by sys._debugmallocstats()), the same in 3.10 to 3.14:
+# printed by sys._debugmallocstats()), the same in 3.9 to 3.14:
 #   15 arenas * 1048576 bytes/arena    =           15,728,640
 #   # bytes in allocated blocks        =           14,260,704
 _PYMALLOC_ARENA_RE = re.compile(
@@ -92,11 +93,6 @@ _PYMALLOC_STATS_BUFFER_BYTES = 64 * 1024
 # here. With one of them loaded, glibc's mallinfo2() would describe glibc's
 # own, unused heap.
 _OTHER_ALLOCATOR_SYMBOLS = ('tc_malloc', 'mi_malloc')
-
-_MALLCTL_ARGTYPES = [
-    ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-    ctypes.c_size_t
-]
 
 
 class _Mallinfo2(ctypes.Structure):
@@ -144,8 +140,7 @@ def parse_pymalloc_stats(text: str) -> Dict[str, int]:
 
 
 def _jemalloc_reader(mallctl: Any) -> Callable[[], Dict[str, int]]:
-    mallctl.argtypes = _MALLCTL_ARGTYPES
-    mallctl.restype = ctypes.c_int
+    """`mallctl` is from common_utils.get_jemalloc_mallctl()."""
 
     def read_size(name: bytes) -> int:
         value = ctypes.c_size_t(0)
@@ -193,10 +188,11 @@ def detect_allocator(
     """The process allocator's name and a reader of its malloc kinds.
 
     `process` is the process's global symbol namespace, ctypes.CDLL(None).
-    jemalloc is checked first: with it preloaded, glibc's mallinfo2() still
-    resolves but describes glibc's own, unused heap.
+    jemalloc is checked first, with the same check that
+    common_utils.release_memory() uses: with jemalloc preloaded, glibc's
+    mallinfo2() still resolves but describes glibc's own, unused heap.
     """
-    mallctl = getattr(process, 'mallctl', None)
+    mallctl = common_utils.get_jemalloc_mallctl(process)
     if mallctl is not None:
         return ALLOCATOR_JEMALLOC, _jemalloc_reader(mallctl)
     if any(
