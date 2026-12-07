@@ -255,14 +255,16 @@ def test_invalid_spot_pricing(pricing):
 def spot_catalog(monkeypatch):
     rows = [
         ('gpu-other_small', 'west', 1),
+        ('gpu-other_small', 'north', 1),
         ('gpu-h100-sxm_small', 'west', 2),
         ('gpu-h100-sxm_small', 'north', 3),
         ('gpu-h100-sxm_large', 'north', 8),
+        ('gpu-l40s-a_small', 'west', 1),
     ]
     df = pd.DataFrame(rows, columns=['InstanceType', 'Region', 'SpotPrice'])
     df['Price'] = df['SpotPrice'] * 2
-    df['AcceleratorName'] = 'H100'
-    df['AcceleratorCount'] = [1, 1, 1, 8]
+    df['AcceleratorName'] = ['H100', 'H100', 'H100', 'H100', 'H100', 'L40S']
+    df['AcceleratorCount'] = [1, 1, 1, 1, 8, 1]
     df['vCPUs'] = 16
     df['MemoryGiB'] = 200
     monkeypatch.setattr(nebius_catalog, '_get_df', lambda: df)
@@ -289,14 +291,21 @@ def test_skip_filters_before_selecting_cheapest(spot_catalog, accelerators):
     pinned = chosen.copy(region='west')
     rejected = cloud._get_feasible_launchable_resources(pinned)
     assert rejected.resources_list == []
-    assert 'nebius.spot_pricing.fallback' in rejected.hint
+    assert 'nebius.spot_pricing' in rejected.hint
     regular = pinned.copy(use_spot=False)
     assert cloud._get_feasible_launchable_resources(regular).resources_list
 
 
-def test_task_spot_pricing_overrides(spot_catalog):
-    policies = {'west': {'gpu-h100-sxm': 'pricingpolicy-task'}}
-    pricing = dict(policies=policies, fallback='price_taker')
+@pytest.mark.parametrize('fallback', ['price_taker', 'skip'])
+def test_task_spot_pricing_overrides(spot_catalog, fallback):
+    policies = {
+        'west': {
+            'gpu-h100-sxm': 'pricingpolicy-task',
+            'gpu-l40s-a': 'price_taker',
+            'gpu-other': 'skip',
+        }
+    }
+    pricing = dict(policies=policies, fallback=fallback)
     workload = task.Task.from_yaml_config({
         'config': {
             'nebius': {
@@ -308,20 +317,35 @@ def test_task_spot_pricing_overrides(spot_catalog):
                           instance_type='gpu-h100-sxm_small'),
     })
     requested = next(iter(workload.resources))
-    for region, expected_id in [('north', 'pricingpolicy-default'),
-                                ('west', 'pricingpolicy-task'),
-                                ('unmapped', None)]:
-        variables = requested.cloud.make_deploy_resources_variables(
-            requested, resources_utils.ClusterName('cluster', 'cluster'),
+    for region, instance_type, expected_rule in [
+        ('north', 'gpu-h100-sxm_small', 'pricingpolicy-default'),
+        ('west', 'gpu-h100-sxm_small', 'pricingpolicy-task'),
+        ('west', 'gpu-l40s-a_small', 'price_taker'),
+        ('west', 'gpu-other_small', 'skip'),
+        ('north', 'gpu-other_small', fallback),
+    ]:
+        offer = requested.copy(region=region, instance_type=instance_type)
+        feasible = offer.cloud._get_feasible_launchable_resources(offer)
+        assert bool(feasible.resources_list) == (expected_rule != 'skip')
+        variables = offer.cloud.make_deploy_resources_variables(
+            offer, resources_utils.ClusterName('cluster', 'cluster'),
             clouds.Region(region), None, 1)
-        assert variables['spot_pricing'] == {
-            'policy_id': expected_id,
-            'fallback': 'price_taker'
-        }
+        assert variables['spot_pricing'] == expected_rule
+    gpu_request = requested.copy(region='west',
+                                 instance_type=None,
+                                 accelerators='H100:1')
+    feasible = gpu_request.cloud._get_feasible_launchable_resources(gpu_request)
+    assert feasible.resources_list[0].instance_type == 'gpu-h100-sxm_small'
+    regular = requested.copy(region='west',
+                             instance_type='gpu-other_small',
+                             use_spot=False)
+    feasible = regular.cloud._get_feasible_launchable_resources(regular)
+    assert feasible.resources_list
 
 
 @pytest.mark.parametrize('previous_id,new_id', [(None, 'new'), ('old', 'new'),
-                                                ('old', None), (None, None)])
+                                                ('old', 'skip'), ('old', None),
+                                                (None, None)])
 def test_resize_uses_requested_spot_policy(spot_catalog, monkeypatch,
                                            previous_id, new_id):
 
@@ -331,6 +355,7 @@ def test_resize_uses_requested_spot_policy(spot_catalog, monkeypatch,
             overrides = {
                 'nebius': {
                     'spot_pricing': {
+                        'fallback': 'price_taker',
                         'policies': {
                             'west': {
                                 'gpu-h100-sxm': policy_id
@@ -363,9 +388,9 @@ def test_resize_uses_requested_spot_policy(spot_catalog, monkeypatch,
     monkeypatch.setattr(backend, '_handle_resize_pre_provision', resize)
     workload = task.Task(num_nodes=2, resources=resources(new_id))
     expected_id = new_id or previous_id
-    if expected_id is None:
+    if expected_id in (None, 'skip'):
         with pytest.raises(exceptions.ResourcesMismatchError,
-                           match='fallback: skip'):
+                           match='set to skip'):
             backend._check_existing_cluster(workload,
                                             None,
                                             'cluster',
@@ -379,4 +404,4 @@ def test_resize_uses_requested_spot_policy(spot_catalog, monkeypatch,
     variables = plan.resources.cloud.make_deploy_resources_variables(
         plan.resources, resources_utils.ClusterName('cluster', 'cluster'),
         clouds.Region('west'), None, 2)
-    assert variables['spot_pricing']['policy_id'] == expected_id
+    assert variables['spot_pricing'] == expected_id

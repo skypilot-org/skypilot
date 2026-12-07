@@ -52,13 +52,14 @@ def test_a_newly_pending_instance_is_not_progress(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    'policy_id,fallback',
+    'pricing_rule,expected_policy_id',
     [
         (None, None),  # Previously saved node config.
-        ('pricingpolicy-test', 'skip'),
-        (None, 'skip'),
+        ('price_taker', None),
+        ('pricingpolicy-test', 'pricingpolicy-test'),
+        ('skip', None),
     ])
-def test_node_pricing_on_create(monkeypatch, policy_id, fallback):
+def test_node_pricing_on_create(monkeypatch, pricing_rule, expected_policy_id):
     monkeypatch.setattr(instance, '_wait_until_no_pending', mock.Mock())
     monkeypatch.setattr(instance, '_filter_instances', lambda *a, **kw: {})
     launch = mock.Mock(side_effect=['head', 'worker'])
@@ -69,9 +70,8 @@ def test_node_pricing_on_create(monkeypatch, policy_id, fallback):
                        DiskSize=100,
                        UserData='',
                        disk_tier='medium')
-    if fallback is not None:
-        node_config['spot_pricing'] = dict(policy_id=policy_id,
-                                           fallback=fallback)
+    if pricing_rule is not None:
+        node_config['spot_pricing'] = pricing_rule
     config = common.ProvisionConfig(provider_config=dict(project_id='project',
                                                          use_internal_ips=True),
                                     authentication_config={},
@@ -81,9 +81,9 @@ def test_node_pricing_on_create(monkeypatch, policy_id, fallback):
                                     tags={},
                                     resume_stopped_nodes=True,
                                     ports_to_open_on_launch=None)
-    if fallback == 'skip' and policy_id is None:
+    if pricing_rule == 'skip':
         with pytest.raises(exceptions.ResourcesUnavailableError,
-                           match='spot pricing policy'):
+                           match='spot pricing is set to skip'):
             instance.run_instances('north', 'test', 'test', config)
         launch.assert_not_called()
     else:
@@ -92,4 +92,4 @@ def test_node_pricing_on_create(monkeypatch, policy_id, fallback):
         assert [
             call.kwargs['spot_pricing_policy_id']
             for call in launch.call_args_list
-        ] == [policy_id, policy_id]
+        ] == [expected_policy_id, expected_policy_id]

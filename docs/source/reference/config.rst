@@ -3359,8 +3359,10 @@ Default: ``true``.
 
 For Nebius spot launches, map each region and compute platform to an existing
 `Nebius pricing policy <https://docs.nebius.com/signup-billing/manage-pricing-policy>`_
-ID. The policy caps the price per GPU-hour across all
-presets of that platform, including multi-GPU presets.
+ID, ``price_taker`` to accept the market price, or ``skip`` to exclude its spot
+offers. A policy caps the price per GPU-hour across all presets of the platform,
+including multi-GPU presets. A platform entry always overrides the fallback
+in its region.
 
 .. code-block:: yaml
 
@@ -3369,15 +3371,17 @@ presets of that platform, including multi-GPU presets.
         policies:
           eu-north1:
             gpu-h100-sxm: pricingpolicy-<id>
+            gpu-l40s-a: price_taker
         fallback: skip
 
 For an unmapped offer, ``price_taker`` (the default) accepts the current market
 price. With ``skip``, SkyPilot excludes unmapped offers from selection.
+If the task requires Nebius spot VMs and every matching offer is excluded,
+SkyPilot reports that it cannot find matching resources.
 Nebius currently offers spot VMs only on GPU platforms, regardless of the
 fallback setting.
-A spot-only task with no eligible offer is
-infeasible. For a mapped offer, Nebius enforces the selected policy even if
-its cap is below the market price. Even when the spot price is at or below the
+For an offer mapped to a policy ID, Nebius enforces the policy even
+if its cap is below the market price. Even when the spot price is at or below the
 cap, the launch can still fail if Nebius has no capacity for the requested VM.
 Policy changes apply to new VMs. Restarted VMs retain their Nebius pricing model.
 For example, if you add workers with a capped policy to a price-taker cluster,

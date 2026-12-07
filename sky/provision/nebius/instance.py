@@ -144,13 +144,11 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
             'Use "sky down" to terminate the cluster.')
 
     platform, preset = config.node_config['InstanceType'].split('_')
-    pricing = config.node_config.get('spot_pricing', {})
-    policy_id = pricing.get('policy_id')
+    pricing_rule = config.node_config.get('spot_pricing', 'price_taker')
     if (to_start_count > len(stopped_instances) and
-            config.node_config['use_spot'] and
-            pricing.get('fallback') == 'skip' and policy_id is None):
+            config.node_config['use_spot'] and pricing_rule == 'skip'):
         raise exceptions.ResourcesUnavailableError(
-            f'No Nebius spot pricing policy for {platform} in {region}.')
+            f'Nebius spot pricing is set to skip for {platform} in {region}.')
 
     for stopped_instance_id, _ in stopped_instances.items():
         if to_start_count > 0:
@@ -186,7 +184,8 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
             disk_size=config.node_config['DiskSize'],
             user_data=config.node_config['UserData'],
             use_spot=config.node_config['use_spot'],
-            spot_pricing_policy_id=policy_id,
+            spot_pricing_policy_id=(None if pricing_rule == 'price_taker' else
+                                    pricing_rule),
             associate_public_ip_address=(
                 not config.provider_config['use_internal_ips']),
             disk_tier=config.node_config['disk_tier'],

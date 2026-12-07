@@ -5,7 +5,7 @@ import json
 import os
 import tempfile
 import typing
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 from sky import catalog
 from sky import clouds
@@ -35,8 +35,9 @@ _SERVICE_ACCOUNT_DOCS = ('https://docs.skypilot.co/en/latest/cloud-setup/'
 
 logger = sky_logging.init_logger(__name__)
 
-_SPOT_POLICY_HINT = ('With nebius.spot_pricing.fallback set to skip, '
-                     'Nebius spot offers require a matching pricing policy.')
+_SPOT_POLICY_HINT = ('Check nebius.spot_pricing for the region and platform '
+                     'you want to use. To allow spot VMs there, set a pricing '
+                     'policy ID or use price_taker to accept the market price.')
 
 
 def _get_spot_pricing(
@@ -49,12 +50,22 @@ def _get_spot_pricing(
         override_configs=resources.cluster_config_overrides)
 
 
-def _required_spot_policies(
+def _spot_pricing_rule(pricing: Dict[str, Any], region: str,
+                       platform: str) -> str:
+    fallback = pricing.get('fallback', 'price_taker')
+    return pricing.get('policies', {}).get(region, {}).get(platform, fallback)
+
+
+def _get_spot_offer_filter(
     resources: Optional['resources_lib.Resources'],
-) -> Optional[Dict[str, Dict[str, str]]]:
+) -> Optional[Callable[[str, str], bool]]:
     pricing = _get_spot_pricing(resources)
-    return pricing.get('policies',
-                       {}) if pricing.get('fallback') == 'skip' else None
+    if pricing.get('fallback') == 'skip' or any(
+            'skip' in entries.values()
+            for entries in pricing.get('policies', {}).values()):
+        return lambda region, platform: _spot_pricing_rule(
+            pricing, region, platform) != 'skip'
+    return None
 
 
 def _describe_credentials_load_error(e: Exception) -> str:
@@ -225,13 +236,12 @@ class Nebius(clouds.Cloud):
             })
         if needs_new_vms:
             assert launched.region is not None, launched
-            policies = _required_spot_policies(launched)
             platform = launched.instance_type.split('_', 1)[0]
-            if (policies is not None and
-                    platform not in policies.get(launched.region, {})):
+            if _spot_pricing_rule(_get_spot_pricing(launched), launched.region,
+                                  platform) == 'skip':
                 raise exceptions.ResourcesMismatchError(
-                    f'No Nebius spot pricing policy for {platform} in '
-                    f'{launched.region}. Cannot resize with fallback: skip.')
+                    f'Cannot resize: Nebius spot pricing is set to skip for '
+                    f'{platform} in {launched.region}.')
         return launched
 
     @classmethod
@@ -247,7 +257,7 @@ class Nebius(clouds.Cloud):
         assert zone is None, 'Nebius does not support zones.'
         del accelerators, zone  # unused
         regions = nebius_catalog.get_region_zones_for_instance_type(
-            instance_type, use_spot, _required_spot_policies(resources))
+            instance_type, use_spot, _get_spot_offer_filter(resources))
         if region is not None:
             regions = [r for r in regions if r.name == region]
         return regions
@@ -386,10 +396,6 @@ class Nebius(clouds.Cloud):
             acc_dict)
         platform, _ = resources.instance_type.split('_')
 
-        pricing = _get_spot_pricing(resources)
-        policy_id = pricing.get('policies', {}).get(region.name,
-                                                    {}).get(platform)
-
         # Selecting image_family by platform
         # https://docs.nebius.com/compute/storage/boot-disk-images
         if platform.startswith('cpu'):
@@ -484,10 +490,8 @@ class Nebius(clouds.Cloud):
             # Nebius does not support specific zones.
             'zones': None,
             'use_spot': resources.use_spot,
-            'spot_pricing': {
-                'policy_id': policy_id,
-                'fallback': pricing.get('fallback', 'price_taker'),
-            },
+            'spot_pricing': _spot_pricing_rule(_get_spot_pricing(resources),
+                                               region.name, platform),
             'filesystems': resources_vars_fs,
             'network_tier': resources.network_tier,
             'disk_tier': _get_disk_tier(),
@@ -535,15 +539,15 @@ class Nebius(clouds.Cloud):
         self, resources: 'resources_lib.Resources'
     ) -> 'resources_utils.FeasibleResources':
         """Returns a list of feasible resources for the given resources."""
-        policies = _required_spot_policies(resources)
-        hint = _SPOT_POLICY_HINT if policies is not None else None
+        spot_offer_filter = _get_spot_offer_filter(resources)
+        hint = _SPOT_POLICY_HINT if spot_offer_filter is not None else None
         if resources.instance_type is not None:
             assert resources.is_launchable(), resources
             ok, msg = Nebius.check_disk_tier(resources.instance_type,
                                              resources.disk_tier)
             if not ok:
                 return resources_utils.FeasibleResources([], [], msg)
-            if policies is not None and not self.regions_with_offering(
+            if spot_offer_filter is not None and not self.regions_with_offering(
                     resources.instance_type, None, True, resources.region,
                     resources.zone, resources):
                 return resources_utils.FeasibleResources([], [], hint)
@@ -566,7 +570,7 @@ class Nebius(clouds.Cloud):
         if accelerators is None:
             # Return a default instance type
             default_instance_type = nebius_catalog.get_default_instance_type(
-                spot_policies=policies,
+                spot_offer_filter=spot_offer_filter,
                 cpus=resources.cpus,
                 memory=resources.memory,
                 disk_tier=resources.disk_tier,
@@ -596,7 +600,7 @@ class Nebius(clouds.Cloud):
             region=resources.region,
             zone=resources.zone,
             max_hourly_cost=resources.max_hourly_cost,
-            spot_policies=policies)
+            spot_offer_filter=spot_offer_filter)
         if not instance_list:
             return resources_utils.FeasibleResources([], fuzzy_candidate_list,
                                                      hint)
