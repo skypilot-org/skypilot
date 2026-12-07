@@ -1248,6 +1248,8 @@ def _start_api_server(deploy: bool = False,
         # the API server.
         if enable_basic_auth:
             server_env[constants.ENV_VAR_ENABLE_BASIC_AUTH] = 'true'
+        # The server logs it too, but only to its log file in this mode.
+        warn_if_auth_on_local_only(deploy, host, server_env)
         _set_metrics_env_var(server_env, metrics, deploy)
         with open(log_path, 'w', encoding='utf-8') as log_file:
             # Because the log file is opened using a with statement, it may seem
@@ -1508,6 +1510,28 @@ def mount_containment_enforced(deploy: bool, host: str) -> bool:
     except ValueError:
         # A hostname we cannot classify as loopback -> treat as reachable.
         return True
+
+
+def warn_if_auth_on_local_only(deploy: bool, host: str, env: Dict[str,
+                                                                  str]) -> None:
+    """Warn that a local-only server skips the auth it was started with.
+
+    Such a server trusts loopback callers (see `is_trusted_local_request`).
+    """
+    basic_auth = (env.get(constants.ENV_VAR_ENABLE_BASIC_AUTH,
+                          'false').lower() == 'true' and
+                  env.get(constants.SKYPILOT_DISABLE_BASIC_AUTH_MIDDLEWARE,
+                          'false').lower() != 'true')
+    oauth2 = env.get(server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR,
+                     'false') == 'true'
+    if (basic_auth or oauth2) and not mount_containment_enforced(deploy, host):
+        logger.warning(
+            'Basic auth or OAuth2 is enabled, but this API server runs '
+            'without --deploy on a loopback address, so connections from '
+            'this host skip authentication, including connections through a '
+            'reverse proxy on this host that does not add X-Forwarded-For. '
+            'To serve users through a proxy, start the API server with '
+            '--deploy.')
 
 
 def set_mount_containment_enforced(enforced: bool) -> None:

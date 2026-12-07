@@ -1726,7 +1726,7 @@ If all looks good, you can now start using the API server. Refer to :ref:`sky-ap
 
     API server deployment using the above YAML does not have any authentication by default. We recommend adding a authentication layer (e.g., nginx reverse proxy) or using the :ref:`SkyPilot helm chart <sky-api-server-deploy>` on a Kubernetes cluster for a more secure deployment.
 
-    Keep ``--deploy`` if you put a reverse proxy in front of the API server. An API server started without ``--deploy`` on a loopback address lets every connection from its own host skip authentication, including connections through a proxy on that host.
+    Keep ``--deploy`` if you put a reverse proxy in front of the API server. An API server started without ``--deploy`` on a loopback address lets connections from its own host skip authentication, including connections through a proxy on that host that does not add ``X-Forwarded-For``.
 
 .. tip::
 

@@ -5024,17 +5024,7 @@ def _init_internal_auth(deploy: bool, host: str, port: int) -> None:
     os.environ[constants.ENV_VAR_INTERNAL_AUTH_PORT] = str(port)
     local_only = not common.mount_containment_enforced(deploy, host)
     os.environ[constants.ENV_VAR_SERVER_LOCAL_ONLY] = '1' if local_only else '0'
-    basic_auth = os.environ.get(constants.ENV_VAR_ENABLE_BASIC_AUTH,
-                                'false').lower() == 'true'
-    oauth2 = os.environ.get(server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR,
-                            'false') == 'true'
-    if local_only and (basic_auth or oauth2):
-        logger.warning(
-            'Basic auth or OAuth2 is enabled, but this API server was started '
-            'without --deploy on a loopback address, so every connection from '
-            'this host skips authentication, including connections through a '
-            'reverse proxy on this host. To serve users through a proxy, start '
-            'the API server with --deploy.')
+    common.warn_if_auth_on_local_only(deploy, host, dict(os.environ))
 
 
 if __name__ == '__main__':
