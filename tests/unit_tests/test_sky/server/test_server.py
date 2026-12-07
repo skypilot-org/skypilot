@@ -2620,6 +2620,10 @@ def test_init_internal_auth_reuses_the_stored_token(monkeypatch):
         constants.ENV_VAR_ENABLE_BASIC_AUTH: 'true',
         constants.SKYPILOT_DISABLE_BASIC_AUTH_MIDDLEWARE: 'true'
     }, False),
+    (False, '127.0.0.1', {
+        constants.SKYPILOT_DISABLE_BASIC_AUTH_MIDDLEWARE: 'true',
+        server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR: 'true'
+    }, True),
     (True, '0.0.0.0', {
         constants.ENV_VAR_ENABLE_BASIC_AUTH: 'true'
     }, False),
@@ -2633,19 +2637,23 @@ def test_warn_if_auth_on_local_only(deploy, host, env, warns):
     assert mock_logger.warning.called == warns
 
 
-def test_init_internal_auth_warns_from_its_own_env(monkeypatch):
+@pytest.mark.parametrize('basic_auth', [True, False])
+def test_init_internal_auth_warns_from_its_own_env(monkeypatch, basic_auth):
     for var in (constants.ENV_VAR_INTERNAL_AUTH_TOKEN,
                 constants.ENV_VAR_INTERNAL_AUTH_PORT,
                 constants.ENV_VAR_SERVER_LOCAL_ONLY):
         monkeypatch.setenv(var, '')
-    monkeypatch.setenv(constants.ENV_VAR_ENABLE_BASIC_AUTH, 'true')
+    monkeypatch.setenv(constants.ENV_VAR_ENABLE_BASIC_AUTH,
+                       'true' if basic_auth else 'false')
     monkeypatch.delenv(constants.SKYPILOT_DISABLE_BASIC_AUTH_MIDDLEWARE,
+                       raising=False)
+    monkeypatch.delenv(server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR,
                        raising=False)
     monkeypatch.setattr(server.global_user_state, 'get_or_set_system_config',
                         lambda key, value: value)
     with mock.patch.object(server.common, 'logger') as mock_logger:
         server._init_internal_auth(deploy=False, host='127.0.0.1', port=46580)
-    assert mock_logger.warning.called
+    assert mock_logger.warning.called == basic_auth
 
 
 def test_init_internal_auth_runs_before_anything_is_spawned():
