@@ -4819,6 +4819,9 @@ def _record_pod_missing_events(context: Optional[str], namespace: str,
     different callers. A status refresh must not re-report a failure it has
     already reported, so it gates on the flag; a launch that is about to fail
     needs the events whether or not they have been seen before.
+
+    Raises what listing the pod's events raises. Listing the node's events is
+    best effort: on a failure the node's events are skipped.
     """
     logger.debug(f'Analyzing events for pod {pod_name}')
     pod_events = _get_pod_events(context, namespace, pod_name)
@@ -4908,14 +4911,26 @@ def _record_pod_missing_events(context: Optional[str], namespace: str,
                  f'inserted {inserted_pod_events} new pod events '
                  'previously unseen')
 
-    if last_scheduled_node is not None:
+    node_events: Optional[List[Any]] = None
+    if last_scheduled_node is None:
+        logger.debug(f'[pod {pod_name}] could not determine the node '
+                     'the pod was scheduled to')
+    else:
         node_field_selector = ('involvedObject.kind=Node,'
                                f'involvedObject.name={last_scheduled_node}')
-        node_events = reads.core_api(
-            context, consistency=reads.CACHED).list_namespaced_event(
-                namespace,
-                field_selector=node_field_selector,
-                _request_timeout=kubernetes.API_TIMEOUT).items
+        try:
+            node_events = reads.core_api(
+                context, consistency=reads.CACHED).list_namespaced_event(
+                    namespace,
+                    field_selector=node_field_selector,
+                    _request_timeout=kubernetes.API_TIMEOUT).items
+        except Exception as e:  # pylint: disable=broad-except
+            # The pod's own events are recorded already, and a failed node
+            # lookup must not discard them.
+            logger.warning(f'[pod {pod_name}] Failed to list the events of '
+                           f'node {last_scheduled_node}: '
+                           f'{common_utils.format_exception(e)}')
+    if node_events is not None:
         node_events = sorted(
             kubernetes_utils.events_since(node_events, since),
             key=lambda event: event.metadata.creation_timestamp,
@@ -4957,9 +4972,6 @@ def _record_pod_missing_events(context: Optional[str], namespace: str,
                      f'processed {len(node_events)} node events and '
                      f'inserted {inserted_node_events} new node events '
                      'previously unseen')
-    else:
-        logger.debug(f'[pod {pod_name}] could not determine the node '
-                     'the pod was scheduled to')
 
     return [e for e in pod_events if id(e) in current], new_event_inserted
 
@@ -5007,9 +5019,24 @@ def _derive_missing_pod_reason_from_cluster_events(
 def _get_pod_missing_reason(context: Optional[str], namespace: str,
                             cluster_name: str, pod_name: str,
                             first_pod: bool) -> Optional[str]:
-    """Get events for missing pod and write to cluster events."""
-    pod_events, new_event_inserted = _record_pod_missing_events(
-        context, namespace, cluster_name, pod_name, first_pod)
+    """Get events for missing pod and write to cluster events.
+
+    Looking up the events is best effort: they only say why the pod went
+    away. When they cannot be read or recorded, this returns None, and the
+    caller still reports the pod as missing. An error here would fail the
+    caller's whole status check, so a managed job whose pod was preempted
+    would not be recovered for as long as the lookup kept failing -- for
+    example while the API server timed out listing the events of a namespace
+    with many pods.
+    """
+    try:
+        pod_events, new_event_inserted = _record_pod_missing_events(
+            context, namespace, cluster_name, pod_name, first_pod)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(f'Failed to look up why pod {pod_name} is missing; '
+                       'reporting it missing with no reason: '
+                       f'{common_utils.format_exception(e)}')
+        return None
     if not new_event_inserted:
         # If new event is not inserted, there is no useful information to
         # return. Return None.

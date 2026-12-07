@@ -3821,6 +3821,105 @@ class TestGetPodMissingReason:
         assert instance._get_pod_missing_reason('ctx', 'ns', 'cn', 'pod-0',
                                                 True) is None
 
+    @pytest.mark.parametrize(
+        'make_error',
+        [
+            # What an API server answers when listing the events of a large
+            # namespace runs past its own request timeout.
+            lambda: kubernetes.api_exception()
+            (status=504, reason='Gateway Timeout'),
+            # What the client raises when its own timeout fires first.
+            lambda: urllib3.exceptions.MaxRetryError(
+                None, '/api/v1/namespaces/ns/events',
+                urllib3.exceptions.ReadTimeoutError(None, None,
+                                                    'Read timed out.')),
+        ],
+        ids=['server_timeout', 'client_timeout'])
+    def test_a_failed_events_lookup_reports_no_reason(self, monkeypatch,
+                                                      make_error):
+        """The events only explain why the pod went away; failing to read
+        them must not fail the caller, which still has to learn that the pod
+        is gone."""
+        gus = self._setup(monkeypatch, [])
+
+        def fail(*args, **kwargs):
+            del args, kwargs
+            raise make_error()
+
+        monkeypatch.setattr(instance, '_get_pod_events', fail)
+        assert instance._get_pod_missing_reason('ctx', 'ns', 'cn', 'pod-0',
+                                                True) is None
+        gus.add_cluster_event.assert_not_called()
+
+    def test_a_failed_node_lookup_keeps_the_pods_own_reason(self, monkeypatch):
+        gus = self._setup(monkeypatch, [
+            self._make_event(
+                'Stopped', 'Exceeded the PodsReady timeout default/wl', at=20),
+            self._make_event(
+                'Scheduled', 'Successfully assigned ns/pod-0 to n1', at=10),
+        ])
+        api = mock.MagicMock()
+        api.list_namespaced_event.side_effect = kubernetes.api_exception()(
+            status=504, reason='Gateway Timeout')
+        monkeypatch.setattr('sky.adaptors.kubernetes.core_api',
+                            lambda *a, **kw: api)
+        recorded = self._keyed_store(gus)
+        assert instance._get_pod_missing_reason(
+            'ctx', 'ns', 'cn', 'pod-0',
+            True) == ('Stopped by Kueue: Exceeded the PodsReady timeout '
+                      'default/wl')
+        api.list_namespaced_event.assert_called_once()
+        assert recorded == [
+            '[kubernetes pod pod-0] Stopped Exceeded the PodsReady timeout '
+            'default/wl',
+            '[kubernetes pod pod-0] Scheduled Successfully assigned ns/pod-0 '
+            'to n1',
+        ]
+
+
+def test_query_instances_reports_a_pod_missing_when_its_events_time_out(
+        monkeypatch):
+    """A missing pod is reported as gone even when its events cannot be read.
+
+    The status check raised instead, so a managed job whose pod was preempted
+    was never recovered for as long as the events lookup kept timing out.
+    """
+    monkeypatch.setattr(instance, 'list_namespaced_pod', lambda *a, **kw: [])
+    monkeypatch.setattr(
+        'sky.provision.kubernetes.utils.get_namespace_from_config',
+        lambda *args: 'default')
+    monkeypatch.setattr(
+        'sky.provision.kubernetes.utils.get_control_context_from_config',
+        lambda *args: 'test-context')
+
+    def time_out(*args, **kwargs):
+        del args, kwargs
+        raise kubernetes.api_exception()(status=504, reason='Gateway Timeout')
+
+    monkeypatch.setattr(instance, '_get_pod_events', time_out)
+    provider_config = {
+        'namespace': 'default',
+        'services': [{
+            'spec': {
+                'selector': {
+                    'component': 'test-cluster-head'
+                }
+            }
+        }],
+    }
+
+    assert instance.query_instances(
+        cluster_name='test-cluster',
+        cluster_name_on_cloud='test-cluster-on-cloud',
+        provider_config=provider_config,
+        non_terminated_only=False) == {
+            'test-cluster-head': (None, None)
+        }
+    assert instance.query_instances(
+        cluster_name='test-cluster',
+        cluster_name_on_cloud='test-cluster-on-cloud',
+        provider_config=provider_config) == {}
+
 
 # ---------------------------------------------------------------------------
 # Helpers and tests for _condensed_pod_reason()
