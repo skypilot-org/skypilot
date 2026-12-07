@@ -814,6 +814,35 @@ def test_get_prometheus_target_configurable():
             'monitoring', 'prometheus-server', 9090)
 
 
+def test_gpu_metrics_match_patterns_default():
+    with mock.patch.object(utils.skypilot_config,
+                           'get_nested',
+                           side_effect=lambda keys, default: default):
+        assert utils._get_gpu_metrics_match_patterns() == (  # pylint: disable=protected-access
+            utils.GPU_METRICS_MATCH_PATTERNS)
+
+
+def test_get_metrics_for_context_sends_extra_match_patterns():
+    """Configured selectors follow the built-in ones; repeats are dropped."""
+    extra = [
+        '{__name__=~"node_disk_(read|written)_bytes_total"}',
+        utils.GPU_METRICS_MATCH_PATTERNS[0],
+        'node_network_receive_bytes_total{device!="lo"}',
+    ]
+    config = {('metrics', 'prometheus', 'extra_match_patterns'): extra}
+    send_port_forward = mock.AsyncMock(return_value='')
+    with mock.patch.object(utils.skypilot_config,
+                           'get_nested',
+                           side_effect=config.get), \
+         mock.patch.object(utils, 'send_metrics_request_with_port_forward',
+                           send_port_forward):
+        asyncio.run(utils.get_metrics_for_context('ctx-remote'))
+    assert send_port_forward.await_args.kwargs['match_patterns'] == (
+        utils.GPU_METRICS_MATCH_PATTERNS + [extra[0], extra[2]])
+    # The module's list is not changed in place.
+    assert extra[0] not in utils.GPU_METRICS_MATCH_PATTERNS
+
+
 def test_get_metrics_for_context_uses_configured_prometheus_target():
     send_port_forward = mock.AsyncMock(return_value='foo{bar="baz"} 1.0')
     with mock.patch.object(utils, '_get_prometheus_target',

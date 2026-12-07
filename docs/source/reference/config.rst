@@ -3695,6 +3695,9 @@ By default, SkyPilot federates from the Prometheus deployed by the SkyPilot Helm
 ``port``
     Port of the Prometheus service. Default: ``80``.
 
+``extra_match_patterns``
+    Prometheus series selectors to federate in addition to the ones SkyPilot always pulls (GPU metrics from DCGM, CPU and memory, RDMA counters, per-pod CPU and memory). Use it to bring series the bundled dashboards do not use, such as node-exporter's disk and network I/O, into the API server's Prometheus for your own dashboards. Each entry is sent as one ``match[]`` parameter of Prometheus's ``/federate`` endpoint. An invalid selector makes Prometheus reject the whole request, so that context's metrics are missing until it is fixed. Each selector adds to the time and memory of every federation pass, so keep them narrow: name the metrics and exclude virtual network devices. Default: none.
+
 .. code-block:: yaml
 
   metrics:
@@ -3702,6 +3705,17 @@ By default, SkyPilot federates from the Prometheus deployed by the SkyPilot Helm
       namespace: monitoring
       service: prometheus-server
       port: 80
+
+Federating node-exporter's disk, filesystem and network I/O as well:
+
+.. code-block:: yaml
+
+  metrics:
+    prometheus:
+      extra_match_patterns:
+        - '{__name__=~"node_disk_(read|written)_bytes_total|node_disk_io_time_seconds_total"}'
+        - '{__name__=~"node_filesystem_(avail|size)_bytes",fstype!~"tmpfs|overlay"}'
+        - '{__name__=~"node_network_(receive|transmit)_bytes_total",device!~"lo|veth.*|cali.*|flannel.*|cni.*"}'
 
 .. note::
 
