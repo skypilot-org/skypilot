@@ -226,13 +226,14 @@ class Resources:
           memory: the amount of memory in GiB required. If a
             str, must be a string of the form ``'16'`` or ``'16+'``, where
             the ``+`` indicates that the task requires at least 16 GB of memory.
-          head_node_cpus: optional CPU request/limit for a dedicated Ray head
-            node (Kubernetes only). When set with ``head_node_memory``,
+          head_node_cpus: optional CPU request/limit for a dedicated head
+            pod (Kubernetes only). When set with ``head_node_memory``,
             ``num_nodes`` is the worker count and one extra head pod is
-            provisioned. Ray on that head uses ``num-cpus=0`` so Ray CPU
-            tasks do not schedule there; pod CPU still backs management.
-            Setup pins to the head via ``node:<ip>`` (no CPU bundle). Both
-            head fields must be set together.
+            provisioned. SkyPilot's system Ray on that head uses
+            ``num-cpus=0`` so placement-group CPU tasks stay on workers;
+            ``run:`` rank 0 is pinned to the head via ``node:<ip>`` (app
+            drivers / user Ray heads land there). Setup also pins via
+            ``node:<ip>``. Both head fields must be set together.
           head_node_memory: optional memory (GiB) request/limit for the
             dedicated head node. See ``head_node_cpus``.
           accelerators: the accelerators required. If a str, must be

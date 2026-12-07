@@ -7336,6 +7336,8 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
         codegen = self._get_task_codegen_class(handle)
 
         codegen.add_prologue(job_id)
+        # Single-node path: a dedicated head with no workers is not a
+        # supported shape (num_nodes is the worker count).
         codegen.add_setup(
             1,
             resources_dict,
@@ -7343,6 +7345,7 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
             env_vars=task_env_vars,
             log_dir=log_dir,
             setup_cmd=self._setup_cmd,
+            dedicated_app_head=False,
         )
 
         codegen.add_task(1,
@@ -7395,6 +7398,9 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                         tpu_env_by_ip[info.internal_ip] = env
             codegen.set_per_ip_env_vars(tpu_env_by_ip)
 
+        dedicated_app_head = (handle.launched_resources is not None and
+                              handle.launched_resources.has_separate_head()
+                              is True)
         codegen.add_prologue(job_id)
         codegen.add_setup(
             num_actual_nodes,
@@ -7403,6 +7409,7 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
             env_vars=task_env_vars,
             log_dir=log_dir,
             setup_cmd=self._setup_cmd,
+            dedicated_app_head=dedicated_app_head,
         )
 
         codegen.add_task(num_actual_nodes,

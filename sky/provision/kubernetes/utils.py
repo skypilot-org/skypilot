@@ -634,9 +634,9 @@ def num_task_nodes(
 
     * Multi-host GKE TPU slice on Kubernetes: one task node (one slice) has
       one pod per VM.
-    * Dedicated thin head (``head_node_cpus``): ``launched_nodes`` includes
-      the CPU-only head, which does not host Ray CPU tasks; task nodes are
-      the workers only.
+    * Dedicated app head (``head_node_cpus``): ``launched_nodes`` includes
+      the CPU-only head. Worker placement-group slots are workers only;
+      ``run:`` rank 0 still executes on the head via ``node:<ip>``.
 
     Use this wherever the node count is shown next to or multiplied with
     ``launched_resources``.

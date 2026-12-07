@@ -51,11 +51,11 @@ In the above,
 
 .. note::
 
-   On **Kubernetes**, you can optionally give the Ray head a different
+   On **Kubernetes**, you can optionally give the head pod a different
    CPU/memory shape than the workers with ``resources.head_node_cpus`` and
    ``resources.head_node_memory``. In that mode, ``num_nodes`` is the
-   **worker** count and SkyPilot adds one thin head pod. See
-   :ref:`kubernetes-thin-head`.
+   **worker** count, SkyPilot adds one head pod, and ``run:`` rank 0 lands
+   on that head. See :ref:`kubernetes-thin-head`.
 
 .. note::
 

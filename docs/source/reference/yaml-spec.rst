@@ -198,8 +198,8 @@ A task can set this to a smaller value than the size of a cluster.
 When :ref:`resources.head_node_cpus <yaml-spec-resources-head-node-cpus>` and
 :ref:`resources.head_node_memory <yaml-spec-resources-head-node-memory>` are
 both set (Kubernetes only), ``num_nodes`` is the **worker** count. SkyPilot
-provisions ``num_nodes + 1`` pods: one dedicated thin head plus
-``num_nodes`` workers. See :ref:`kubernetes-thin-head`.
+provisions ``num_nodes + 1`` pods: one dedicated app head (``run:`` rank 0)
+plus ``num_nodes`` workers. See :ref:`kubernetes-thin-head`.
 
 
 .. _yaml-spec-job:
@@ -557,7 +557,7 @@ OR
 ``resources.head_node_cpus``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-CPU request for a **dedicated thin Ray head** pod (optional; Kubernetes only).
+CPU request for a **dedicated app head** pod (optional; Kubernetes only).
 
 Must be set together with :ref:`resources.head_node_memory
 <yaml-spec-resources-head-node-memory>`. When both are set:
@@ -568,10 +568,10 @@ Must be set together with :ref:`resources.head_node_memory
 - Worker pods use :ref:`resources.cpus <yaml-spec-resources-cpus>` /
   :ref:`resources.memory <yaml-spec-resources-memory>`.
 - The head pod uses ``head_node_cpus`` / ``head_node_memory`` for **both**
-  Kubernetes requests and limits (Guaranteed QoS / management headroom).
-  Ray on the head advertises ``num-cpus=0`` so Ray CPU tasks are not
-  scheduled there; setup pins to the head via ``node:<ip>`` (no CPU
-  bundle). Pod CPU/memory still backs GCS/driver/etc.
+  Kubernetes requests and limits (Guaranteed QoS). SkyPilot's system Ray on
+  the head advertises ``num-cpus=0`` so placement-group CPU tasks stay on
+  workers. ``run:`` **rank 0** (and setup) pin to the head via ``node:<ip>``
+  so user drivers / user Ray heads land on the sized head pod.
 
 Format matches :ref:`resources.cpus <yaml-spec-resources-cpus>`
 (``<count>`` or ``<count>+``).
@@ -595,7 +595,7 @@ Unsupported on non-Kubernetes clouds in this version (raises an error).
 ``resources.head_node_memory``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Memory (GiB) for the dedicated thin Ray head pod (optional; Kubernetes only).
+Memory (GiB) for the dedicated app head pod (optional; Kubernetes only).
 
 Must be set together with :ref:`resources.head_node_cpus
 <yaml-spec-resources-head-node-cpus>`. See that field for semantics, requests

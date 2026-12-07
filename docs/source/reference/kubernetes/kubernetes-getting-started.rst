@@ -566,11 +566,12 @@ Behavior:
   worker shape. Workers follow the normal ``set_pod_resource_limits`` behavior.
 * **Kubernetes only.** Other clouds reject these fields until a VM head-shape
   API exists.
-* **Ray.** The head advertises ``num-cpus=0`` so Ray CPU tasks stay on
-  workers. Setup places on every alive node (including the head) by
-  pinning to ``node:<ip>`` resources rather than a CPU placement-group
-  bundle. ``head_node_cpus`` / ``head_node_memory`` still size the pod for
-  management (GCS, driver, object store).
+* **Ray.** SkyPilot's system Ray on the head advertises ``num-cpus=0`` so
+  placement-group CPU tasks stay on workers. Setup and ``run:`` rank 0
+  pin to the head via ``node:<ip>`` (not a CPU placement-group bundle),
+  so user drivers and user Ray heads run on the sized head pod.
+  ``head_node_cpus`` / ``head_node_memory`` size that pod (GCS, driver,
+  object store).
 
 See also :ref:`resources.head_node_cpus <yaml-spec-resources-head-node-cpus>`
 in the YAML spec.
