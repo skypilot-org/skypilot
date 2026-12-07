@@ -28,6 +28,7 @@ import {
   isServiceAccountTokensPaginationAvailable,
   deleteServiceAccountToken,
   effectiveRole,
+  roleOutranks,
   serviceAccountsCreatedBy,
   serviceAccountsAboveRole,
 } from '@/data/connectors/users';
@@ -86,7 +87,7 @@ import {
   BatchRoleDialog,
   BatchAddToWorkspacesDialog,
   BatchRemoveFromWorkspacesDialog,
-  CappedServiceAccountsNotice,
+  ServiceAccountsAboveRoleNotice,
 } from '@/components/users-batch-dialogs';
 import { PluginSlot } from '@/plugins/PluginSlot';
 import { useTableColumns } from '@/plugins/PluginProvider';
@@ -343,11 +344,16 @@ const SuccessDisplay = ({ message, onDismiss }) => {
 };
 
 // Mirrors check_service_account_token_permission on the server: admins can
-// manage any token, other users only their own, and viewers none.
+// manage any token, other users only their own that do not outrank them, and
+// viewers none.
 export function canManageServiceAccountToken(roleData, token) {
   if (!roleData || !token) return false;
   if (roleData.role === 'admin') return true;
-  return roleData.role !== 'viewer' && token.creator_user_hash === roleData.id;
+  return (
+    roleData.role !== 'viewer' &&
+    token.creator_user_hash === roleData.id &&
+    !roleOutranks(effectiveRole(token.service_account_roles), roleData.role)
+  );
 }
 
 // The server lets any non-viewer create a service account, but only admins
@@ -407,6 +413,8 @@ export function Users() {
   const [checkedServiceAccounts, setCheckedServiceAccounts] = useState(
     new Set()
   );
+  const deletingSelf =
+    Boolean(userToDelete) && userToDelete.userId === userRoleCache?.id;
   const [createSuccess, setCreateSuccess] = useState(null);
   const [createError, setCreateError] = useState(null);
   const [basicAuthEnabled, setBasicAuthEnabled] = useState(undefined);
@@ -1517,7 +1525,12 @@ export function Users() {
             >
               <div className="px-3 py-2 text-xs text-content border-b border-line bg-surface-subtle">
                 Service accounts this user created keep working after the user
-                is deleted. Check the ones to delete too.
+                is deleted.{' '}
+                {deletingSelf
+                  ? 'You cannot delete them here, since you are deleting ' +
+                    'yourself: delete them under Service Accounts first, or ' +
+                    'ask another admin.'
+                  : 'Check the ones to delete too.'}
               </div>
               <div className="max-h-40 overflow-y-auto divide-y divide-line-subtle">
                 {deleteServiceAccounts.map((sa) => (
@@ -1528,7 +1541,8 @@ export function Users() {
                     <input
                       type="checkbox"
                       checked={checkedServiceAccounts.has(sa.token_id)}
-                      disabled={deleteLoading}
+                      // Deleting yourself ends your login before these run.
+                      disabled={deleteLoading || deletingSelf}
                       onChange={(e) => {
                         const next = new Set(checkedServiceAccounts);
                         if (e.target.checked) next.add(sa.token_id);
@@ -1600,7 +1614,7 @@ function UsersTable({
   const [editingUserId, setEditingUserId] = useState(null);
   const [currentEditingRole, setCurrentEditingRole] = useState('');
   // A role change waiting for confirmation: { userId, role, accounts }.
-  const [roleCapConfirm, setRoleCapConfirm] = useState(null);
+  const [roleChangeConfirm, setRoleChangeConfirm] = useState(null);
 
   // Multi-select state for batch operations on users.
   // Only enabled when the current user is an admin (the checkbox column is
@@ -2240,7 +2254,7 @@ function UsersTable({
       setCreateError(new Error('User ID or role is missing.'));
       return;
     }
-    // Service accounts above the new role are refused until it changes back.
+    // Service accounts above the new role keep it: let the admin review them.
     const tokens = await getServiceAccountTokens().catch(() => []);
     const accounts = serviceAccountsAboveRole(
       tokens,
@@ -2248,7 +2262,7 @@ function UsersTable({
       currentEditingRole
     );
     if (accounts.length > 0) {
-      setRoleCapConfirm({ userId, role: currentEditingRole, accounts });
+      setRoleChangeConfirm({ userId, role: currentEditingRole, accounts });
       return;
     }
     await saveRole(userId, currentEditingRole);
@@ -2897,28 +2911,28 @@ function UsersTable({
         </div>
       </Card>
       <Dialog
-        open={roleCapConfirm !== null}
+        open={roleChangeConfirm !== null}
         onOpenChange={(open) => {
-          if (!open) setRoleCapConfirm(null);
+          if (!open) setRoleChangeConfirm(null);
         }}
       >
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>Change role</DialogTitle>
             <DialogDescription>
-              Change this user&apos;s role to &quot;{roleCapConfirm?.role}
+              Change this user&apos;s role to &quot;{roleChangeConfirm?.role}
               &quot;?
             </DialogDescription>
           </DialogHeader>
-          <CappedServiceAccountsNotice
-            accounts={roleCapConfirm?.accounts}
-            role={roleCapConfirm?.role || ''}
+          <ServiceAccountsAboveRoleNotice
+            accounts={roleChangeConfirm?.accounts}
+            role={roleChangeConfirm?.role || ''}
           />
           <DialogFooter>
             <Button
               variant="outline"
               onClick={() => {
-                setRoleCapConfirm(null);
+                setRoleChangeConfirm(null);
                 handleCancelEdit();
               }}
             >
@@ -2926,8 +2940,8 @@ function UsersTable({
             </Button>
             <Button
               onClick={() => {
-                const { userId, role } = roleCapConfirm;
-                setRoleCapConfirm(null);
+                const { userId, role } = roleChangeConfirm;
+                setRoleChangeConfirm(null);
                 saveRole(userId, role);
               }}
               className="bg-sky-solid text-white hover:bg-sky-solid-hover"

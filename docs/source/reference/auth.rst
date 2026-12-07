@@ -425,18 +425,16 @@ To call the API server over HTTP without the CLI or the SDK, send the token as a
 Service accounts and their creators
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-A service account does not depend on the user who created it:
+A service account does not depend on the user who created it. Its token keeps working, with the service account's own role, after its creator's role is lowered or its creator is deleted.
 
-- **Deleting a user keeps their service accounts.** Their tokens keep working. When an admin deletes a user in the dashboard, the confirmation lists the service accounts that user created, so the admin can delete them too. Deleting a user does revoke tokens that act as the user, such as the tokens of their managed jobs.
-- **A service account cannot outrank its creator.** While a service account has a higher role than the current role of its creator, its token is refused with ``403``. This also applies through a chain: a service account created by another service account is compared against every creator above it that still exists. The token works again once the creator's role is raised back, or once the service account's role is lowered. Setting a service account's role above a creator's current role is rejected with ``400``. When an admin lowers a user's role in the dashboard, the confirmation lists the service accounts this will affect. A service account that created other service accounts cannot be deleted until those are deleted, so deleting it cannot lift the cap on them. A service account whose creator is a deleted service account (for example, one deleted before this rule existed) is refused with ``403``; an admin should delete it.
-
-The second rule matters because the creator can rotate their own service account tokens: without it, a user whose role was lowered could keep using a token with their old role. It also covers a user recreated with the same name and a lower role.
+- **Deleting a user keeps their service accounts.** When an admin deletes a user in the dashboard, the confirmation lists the service accounts that user created, so the admin can delete them too. Deleting a user does revoke tokens that act as the user, such as the tokens of their managed jobs.
+- **A creator cannot manage a service account with a higher role than their own.** Rotating its token, changing its role and deleting it then need an admin. Otherwise a user whose role was lowered could rotate an ``admin`` service account they created and get a fresh ``admin`` token. When an admin lowers a user's role in the dashboard, the confirmation lists the service accounts above the new role, so the admin can rotate their tokens or lower their role.
 
 .. note::
 
-  User IDs are derived from the username. A user recreated with the same name as a deleted user is treated as the creator of the deleted user's remaining service accounts: they can list, rotate, change the role of, and delete them. Once that user exists again, the old service accounts are again capped at that user's current role. Before recreating a deleted username, an admin should review or delete that user's old service accounts in **Users > Service Accounts**.
+  User IDs are derived from the username. A user recreated with the same name as a deleted user is treated as the creator of the deleted user's remaining service accounts, within the rule above. Before recreating a deleted username, an admin should review or delete that user's old service accounts in **Users > Service Accounts**.
 
-For automation that must keep working when people change roles or leave, have an admin create the service account. With the default ``SKYPILOT_SA_AUTH_CACHE_TTL_SECONDS``, changes take effect on each API server process within about 10 seconds.
+For automation that must keep working when people change roles or leave, have an admin create the service account.
 
 Example: GitHub actions (CI/CD)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

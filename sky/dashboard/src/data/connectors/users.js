@@ -62,6 +62,11 @@ export async function deleteServiceAccountToken(tokenId) {
 
 const ROLE_RANK = { admin: 0, user: 1, viewer: 2 };
 
+/** Whether `role` is more privileged than `other` (unknown: viewer). */
+export function roleOutranks(role, other) {
+  return (ROLE_RANK[role] ?? 2) < (ROLE_RANK[other] ?? 2);
+}
+
 /** The role RBAC applies to an account holding `roles`. */
 export function effectiveRole(roles = []) {
   // The least privileged known role, except that admin wins over viewer.
@@ -89,8 +94,8 @@ export function serviceAccountsCreatedBy(tokens, userIds) {
 
 /**
  * Service account tokens under `userIds` (including those their service
- * accounts created) whose role is higher than `role`. The server refuses
- * these while any creator above them holds `role`.
+ * accounts created) whose role is higher than `role`: tokens a user with
+ * `role` may still hold copies of.
  */
 export function serviceAccountsAboveRole(tokens, userIds, role) {
   const rows = serviceAccountRows(tokens);
@@ -111,8 +116,8 @@ export function serviceAccountsAboveRole(tokens, userIds, role) {
     }
     frontier = next;
   }
-  return found.filter(
-    (t) => ROLE_RANK[effectiveRole(t.service_account_roles)] < ROLE_RANK[role]
+  return found.filter((t) =>
+    roleOutranks(effectiveRole(t.service_account_roles), role)
   );
 }
 

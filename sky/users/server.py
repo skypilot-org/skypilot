@@ -83,17 +83,6 @@ def _check_role_grantable(role: str, caller_user_id: str) -> None:
             status_code=403, detail='Only admins can grant the admin role.')
 
 
-def _creator_role_error(user_id: str, role: str) -> Optional[str]:
-    """Why service account `user_id` cannot be given `role`, or None."""
-    if not models.User(id=user_id).is_service_account():
-        return None
-    creator_role = token_service.creator_role_outranked(user_id, role)
-    if creator_role is None:
-        return None
-    return (f'Role {role!r} exceeds the current role {creator_role!r} of a '
-            'creator of this service account.')
-
-
 def _clamped_default_role(caller_user_id: str) -> str:
     """The default role to seed a service account with, capped at the caller's.
 
@@ -528,10 +517,6 @@ def user_update(request: fastapi.Request,
             status_code=400,
             detail=f'Cannot update password for internal '
             f'API server user {user_info.name}')
-    if role and need_update_role:
-        error = _creator_role_error(user_info.id, role)
-        if error is not None:
-            raise fastapi.HTTPException(status_code=400, detail=error)
 
     # When demoting from admin to a non-admin role, ensure the user has no
     # active resources in private workspaces they will lose access to.
@@ -661,10 +646,6 @@ def user_batch_update(request: fastapi.Request,
                 # Already in the desired role; record as success no-op.
                 done.add(user_id)
                 continue
-            error = _creator_role_error(user_info.id, role)
-            if error is not None:
-                failed.append({'user_id': user_id, 'error': error})
-                continue
             # When demoting from admin to a non-admin role (user / viewer),
             # ensure the user has no active resources in private workspaces
             # they will lose implicit access to. Reuse the per-batch
@@ -722,20 +703,6 @@ def _delete_user(user_id: str) -> None:
         raise fastapi.HTTPException(status_code=400,
                                     detail=f'Cannot delete internal '
                                     f'API server user {user_info.name}')
-
-    # Deleting a service account in the middle of a chain would lift the cap
-    # its creators put on the ones below it.
-    if user_info.is_service_account():
-        children = [
-            row['token_name'] for row in
-            global_user_state.get_child_service_account_tokens(user_id)
-        ]
-        if children:
-            raise fastapi.HTTPException(
-                status_code=400,
-                detail=f'Service account {user_info.name} created other '
-                f'service accounts ({", ".join(sorted(children))}). Delete the '
-                'service accounts it created first.')
 
     # Check for active clusters and managed jobs owned by the user
     try:
@@ -1163,11 +1130,13 @@ def delete_service_account_token(
 
     # Check permissions using Casbin policy system
     if not permission.permission_service.check_service_account_token_permission(
-            auth_user.id, token_info['creator_user_hash'], 'delete'):
+            auth_user.id, token_info['creator_user_hash'], 'delete',
+            token_info['service_account_user_id']):
         raise fastapi.HTTPException(
             status_code=403,
             detail='You can only delete your own tokens. Only admins can '
-            'delete tokens owned by other users.')
+            'delete tokens owned by other users or with a higher role than '
+            'yours.')
 
     # Delete the service account user first, so one with active resources
     # stays. A managed job's token acts as its creator, and a deleted
@@ -1200,7 +1169,8 @@ def get_service_account_role(
 
     # Check permissions - only creator or admin can view roles
     if not permission.permission_service.check_service_account_token_permission(
-            auth_user.id, token_info['creator_user_hash'], 'view'):
+            auth_user.id, token_info['creator_user_hash'], 'view',
+            token_info['service_account_user_id']):
         raise fastapi.HTTPException(
             status_code=403,
             detail='You can only view roles for your own service accounts. '
@@ -1237,24 +1207,22 @@ def update_service_account_role(
 
     # Check permissions - only creator or admin can update roles
     if not permission.permission_service.check_service_account_token_permission(
-            auth_user.id, token_info['creator_user_hash'], 'update'):
+            auth_user.id, token_info['creator_user_hash'], 'update',
+            token_info['service_account_user_id']):
         raise fastapi.HTTPException(
             status_code=403,
             detail='You can only update roles for your own service accounts. '
             'Only admins can update roles for service accounts owned by other '
-            'users.')
+            'users or with a higher role than yours.')
 
     # Owning a service account does not entitle the caller to raise its role
     # above their own. Kept outside the try below so the 400/403 is not
     # swallowed into a 500 by the broad handler.
     _check_role_grantable(role_body.role, auth_user.id)
-    service_account_user_id = token_info['service_account_user_id']
-    error = _creator_role_error(service_account_user_id, role_body.role)
-    if error is not None:
-        raise fastapi.HTTPException(status_code=400, detail=error)
 
     try:
         # Update service account role
+        service_account_user_id = token_info['service_account_user_id']
         permission.permission_service.update_role(service_account_user_id,
                                                   role_body.role)
 
@@ -1292,11 +1260,13 @@ def rotate_service_account_token(
 
     # Check permissions - same as delete permission (only creator or admin)
     if not permission.permission_service.check_service_account_token_permission(
-            auth_user.id, token_info['creator_user_hash'], 'delete'):
+            auth_user.id, token_info['creator_user_hash'], 'delete',
+            token_info['service_account_user_id']):
         raise fastapi.HTTPException(
             status_code=403,
             detail='You can only rotate your own tokens. Only admins can '
-            'rotate tokens owned by other users.')
+            'rotate tokens owned by other users or with a higher role than '
+            'yours.')
 
     # Validate expiration if provided (allow 0 as special value for "never
     # expire")

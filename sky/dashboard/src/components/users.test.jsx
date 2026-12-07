@@ -181,6 +181,16 @@ describe('canManageServiceAccountToken', () => {
   it('denies when the role is not loaded yet', () => {
     expect(canManageServiceAccountToken(null, token)).toBe(false);
   });
+
+  it('denies a creator whose role is now below the account', () => {
+    const adminAccount = { ...token, service_account_roles: ['admin'] };
+    expect(
+      canManageServiceAccountToken({ role: 'user', id: 'alice' }, adminAccount)
+    ).toBe(false);
+    expect(
+      canManageServiceAccountToken({ role: 'admin', id: 'alice' }, adminAccount)
+    ).toBe(true);
+  });
 });
 
 // The server lets any non-viewer create a service account, capped at the

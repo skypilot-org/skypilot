@@ -64,13 +64,6 @@ def background(monkeypatch):
         coro.close()
 
 
-@pytest.fixture(autouse=True)
-def no_creator_chain(monkeypatch):
-    """The SAs here have no creators; see test_sa_creator_cap."""
-    monkeypatch.setattr(token_service_lib, 'load_creator_chain',
-                        lambda principal_id: [])
-
-
 async def _run_background(pending) -> None:
     while pending:
         await pending.pop(0)

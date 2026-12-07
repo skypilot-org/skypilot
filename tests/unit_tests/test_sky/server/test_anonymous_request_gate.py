@@ -120,7 +120,7 @@ def test_authenticated_request_passes(client, monkeypatch, explicit_proxy):
             'token_id': 'tok-1',
             'expires_at': None,
             'last_used_at': 2**40,
-        }, server.models.User(id='sa-123', name='ci-bot'), []))
+        }, server.models.User(id='sa-123', name='ci-bot')))
     monkeypatch.setattr(server.permission.permission_service, 'get_user_roles',
                         lambda user_id: ['user'])
     monkeypatch.setattr(server.permission.permission_service,

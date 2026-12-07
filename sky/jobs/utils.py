@@ -378,10 +378,13 @@ def cleanup_expired_api_access_tokens() -> int:
     a controller crash mid-cleanup, or that were issued by older code
     paths, are still reaped once their TTL passes.
 
-    Only self-issued rows (creator == principal, as job tokens are) are
-    removed. A row that defines a service account is kept even if its name
-    has this shape, since that service account may still have job tokens or
-    service accounts of its own.
+    Limitation: a user could in principle create a custom service-account
+    token whose name happens to match `managed-job-<anything>-<8 hex>` and
+    let it expire. The daemon would treat such a token as a leaked
+    managed-job token and remove it once expired. The prefix + 8-hex-char
+    suffix combination makes accidental collisions unlikely in practice,
+    but custom token names should avoid this shape if expired tokens are
+    meant to be retained for audit.
 
     Returns the number of tokens removed.
     """
@@ -397,10 +400,6 @@ def cleanup_expired_api_access_tokens() -> int:
             # Prefix matched but the suffix does not look like a managed-job
             # dag_uuid; leave it alone to avoid touching user-created tokens
             # that happen to share the prefix.
-            continue
-        if token.get('creator_user_hash') != token.get(
-                'service_account_user_id'):
-            # Not a job token: it defines a service account.
             continue
         token_id = token['token_id']
         try:

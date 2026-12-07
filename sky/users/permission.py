@@ -970,21 +970,6 @@ class PermissionService:
             return [system_role]
         return self._ensure_enforcer().get_roles_for_user(user_id)
 
-    def recognized_roles_in_memory(self, user_id: str) -> List[str]:
-        """`roles_in_memory`, without names the policy does not know."""
-        return _recognized_roles(self.roles_in_memory(user_id))
-
-    def roles_probing_unknown(self, user_id: str) -> List[str]:
-        """`roles_in_memory`, reloading once for a principal with no
-        recognized role here, as `check_endpoint_permission` does.
-
-        Blocking. Call from a worker thread.
-        """
-        roles = self.roles_in_memory(user_id)
-        if _recognized_roles(roles):
-            return roles
-        return self._probe_unknown_principal(user_id)
-
     def get_users_for_role(self, role: str) -> List[str]:
         """Get all users for a role."""
         self._load_policy_no_lock()
@@ -1812,9 +1797,9 @@ class PermissionService:
                      f'workspace={workspace_name}, result={result}')
         return result
 
-    def check_service_account_token_permission(self, user_id: str,
-                                               token_owner_id: str,
-                                               action: str) -> bool:
+    def check_service_account_token_permission(
+            self, user_id: str, token_owner_id: str, action: str,
+            service_account_user_id: str) -> bool:
         """Check service account token permission.
 
         This method checks if a user has permission to perform an action on
@@ -1824,12 +1809,11 @@ class PermissionService:
             user_id: The ID of the user requesting the action
             token_owner_id: The ID of the user who owns the token
             action: The action being performed (e.g., 'delete', 'view')
+            service_account_user_id: The ID the token acts as
 
         Returns:
             True if the user has permission, False otherwise
         """
-        del action
-
         user_roles = self.get_user_roles(user_id)
         # Admin can manage any token — check this first so a user
         # holding both admin and viewer isn't blocked by the viewer rule.
@@ -1840,12 +1824,20 @@ class PermissionService:
         if rbac.RoleName.VIEWER.value in user_roles:
             return False
 
-        # Users can always manage their own tokens
-        if user_id == token_owner_id:
-            return True
-
         # Regular users cannot manage tokens owned by others
-        return False
+        if user_id != token_owner_id:
+            return False
+
+        # Nor their own once the account outranks them (e.g. after their role
+        # was lowered): rotating it would hand them its role back.
+        if action == 'view':
+            return True
+        account_roles = self.get_user_roles(service_account_user_id)
+        account_role = (rbac.RoleName.ADMIN.value
+                        if rbac.RoleName.ADMIN.value in account_roles else
+                        rbac.least_privileged_role(account_roles))
+        return not rbac.outranks(account_role,
+                                 rbac.least_privileged_role(user_roles))
 
     def add_workspace_policy(self, workspace_name: str,
                              users: List[str]) -> None:

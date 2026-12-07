@@ -121,18 +121,19 @@ SelectedUsersPanel.propTypes = {
   includeRole: PropTypes.bool,
 };
 
-/** Service accounts a role change will cap, or nothing if there are none. */
-export function CappedServiceAccountsNotice({ accounts, role }) {
+/** Service accounts that will outrank their creator after a role change. */
+export function ServiceAccountsAboveRoleNotice({ accounts, role }) {
   if (!accounts || accounts.length === 0) return null;
   return (
     <div
       className="border border-yellow-line bg-yellow-tint rounded-md text-xs text-content"
-      data-testid="capped-service-accounts"
+      data-testid="service-accounts-above-role"
     >
       <div className="px-3 py-2 border-b border-yellow-line">
-        These service accounts have a higher role than &quot;{role}&quot;. They
-        will be refused until their creator&apos;s role is raised back or their
-        own role is lowered.
+        These service accounts have a higher role than &quot;{role}&quot; and
+        keep it. Their creator will no longer be able to manage them. To take
+        away that access, rotate their tokens or lower their role under Service
+        Accounts.
       </div>
       <ul className="max-h-32 overflow-y-auto divide-y divide-line-subtle">
         {accounts.map((t) => (
@@ -150,7 +151,7 @@ export function CappedServiceAccountsNotice({ accounts, role }) {
   );
 }
 
-CappedServiceAccountsNotice.propTypes = {
+ServiceAccountsAboveRoleNotice.propTypes = {
   accounts: PropTypes.array,
   role: PropTypes.string.isRequired,
 };
@@ -175,7 +176,7 @@ export function BatchRoleDialog({ open, onClose, selectedUsers }) {
     }
   }, [open]);
 
-  const cappedAccounts = useMemo(
+  const accountsAboveRole = useMemo(
     () =>
       serviceAccountsAboveRole(
         tokens,
@@ -248,8 +249,8 @@ export function BatchRoleDialog({ open, onClose, selectedUsers }) {
                 </Select>
               </div>
               <SelectedUsersPanel selectedUsers={selectedUsers} includeRole />
-              <CappedServiceAccountsNotice
-                accounts={cappedAccounts}
+              <ServiceAccountsAboveRoleNotice
+                accounts={accountsAboveRole}
                 role={role}
               />
               {error && <div className="text-sm text-red-fg">{error}</div>}
