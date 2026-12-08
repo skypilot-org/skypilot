@@ -1572,7 +1572,7 @@ class TestProvisionTimeoutPassthrough:
                                                        hold=True)
         held_job_check.assert_called_once_with(
             mock_client, mock_client.submit_job.return_value, 'test-held',
-            'gpu', 2, 1, 8)
+            'gpu', 2, 1, 8, {})
         mock_wait_for_job_nodes.assert_called_once()
 
     @staticmethod
@@ -1694,7 +1694,7 @@ class TestProvisionTimeoutPassthrough:
                                                        mock.ANY,
                                                        hold=True)
         held_job_check.assert_called_once_with(mock_client, '78', 'test-held',
-                                               'gpu', 2, 1, 8)
+                                               'gpu', 2, 1, 8, {})
         mock_record_allocation.assert_called_once_with('test-held',
                                                        'test-slurm', '78')
         mock_wait_for_job_nodes.assert_called_once_with(mock_client, '78', 120,

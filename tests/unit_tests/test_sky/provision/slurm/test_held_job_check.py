@@ -1,9 +1,10 @@
 """Tests for verifying a held Slurm job before it is released.
 
-Slurm can adjust a job at submission (e.g. raise its CPUs per task when the
-job's memory exceeds MaxMemPerCPU). The job would then run, and be accounted,
-on resources that were not requested, so it is submitted held, compared with
-the request, and only released if Slurm kept it.
+Slurm can adjust a job at submission (e.g. raise its CPUs per task, or on
+Slurm <= 24.11.0 without --ntasks-per-node its per-node CPU minimum, when
+the job's memory exceeds MaxMemPerCPU). The job would then run, and be
+accounted, on resources that were not requested, so it is submitted held,
+compared with the request, and only released if Slurm kept it.
 """
 from unittest import mock
 
@@ -12,9 +13,27 @@ import pytest
 from sky import exceptions
 from sky.provision.slurm import instance as slurm_instance
 
+# For _client(min_cpus_node=...): a Slurm output without the field.
+_NO_MIN_CPUS_NODE = object()
+
+# Options that legitimately set the per-node CPU minimum (MinCPUsNode);
+# an underscore spelling is normalized like _build_custom_sbatch_directives
+# normalizes it.
+_MIN_CPUS_NODE_OPTIONS = [
+    'ntasks',
+    'ntasks-per-node',
+    'ntasks_per_node',
+    'ntasks-per-socket',
+    'ntasks-per-core',
+    'ntasks-per-gpu',
+    'ntasks-per-tres',
+    'mincpus',
+]
+
 
 def _client(cpus_per_task='4',
             num_nodes='1',
+            min_cpus_node=None,
             job_state='PENDING',
             reason='JobHeldUser',
             priority=None):
@@ -22,8 +41,7 @@ def _client(cpus_per_task='4',
         # A held job has priority 0.
         held = reason in ('JobHeldUser', 'JobHeldAdmin')
         priority = '0' if held else '4294'
-    client = mock.Mock()
-    client.get_job_fields.return_value = {
+    fields = {
         'JobId': '123',
         'JobState': job_state,
         'Reason': reason,
@@ -31,13 +49,25 @@ def _client(cpus_per_task='4',
         'CPUs/Task': cpus_per_task,
         'NumNodes': num_nodes,
     }
+    if min_cpus_node is None:
+        # The batch script sends no --ntasks* options, so Slurm reports the
+        # CPUs per task as the per-node minimum.
+        min_cpus_node = cpus_per_task
+    if min_cpus_node is not _NO_MIN_CPUS_NODE:
+        fields['MinCPUsNode'] = min_cpus_node
+    client = mock.Mock()
+    client.get_job_fields.return_value = fields
     return client
 
 
-def _check(client, cpus_per_task=4, num_nodes=1, memory=64):
+def _check(client,
+           cpus_per_task=4,
+           num_nodes=1,
+           memory=64,
+           sbatch_options=None):
     slurm_instance._release_if_request_kept(client, '123', 'my-cluster',
                                             'batch', cpus_per_task, num_nodes,
-                                            memory)
+                                            memory, sbatch_options or {})
 
 
 # --- A held job that Slurm kept is released. ---
@@ -99,6 +129,128 @@ def test_raised_cpus_without_a_memory_request_names_no_memory(memory):
     assert '8 CPUs per task instead of the 4 requested' in message
     assert 'memory' not in message
     assert 'MaxMemPerCPU' not in message
+
+
+# --- A raised per-node CPU minimum is refused the same way. ---
+
+
+def test_raised_min_cpus_node_cancel_and_refuse_with_a_fix():
+    # Slurm <= 24.11.0 raises MinCPUsNode, not CPUs/Task, when no
+    # --ntasks-per-node is set: without the check, the job would run on,
+    # and be billed for, CPUs that were not requested.
+    client = _client(cpus_per_task='2', min_cpus_node='4')
+    with pytest.raises(exceptions.ProvisionUnsupportedError) as e:
+        _check(client, cpus_per_task=2, memory=8)
+    client.cancel_job.assert_called_once_with('123')
+    client.release_job.assert_not_called()
+    message = str(e.value)
+    assert '4 CPUs per node instead of the 2 requested' in message
+    assert 'CPUs per task' not in message
+    assert "the job's memory (8 GB)" in message
+    assert '--cpus 4' in message
+
+
+def test_matching_min_cpus_node_is_released():
+    client = _client(cpus_per_task='4', min_cpus_node='4')
+    _check(client)
+    client.release_job.assert_called_once_with('123')
+    client.cancel_job.assert_not_called()
+
+
+def test_absent_min_cpus_node_is_released():
+    # A Slurm output without the field cannot be checked: no regression.
+    client = _client(min_cpus_node=_NO_MIN_CPUS_NODE)
+    _check(client)
+    client.release_job.assert_called_once_with('123')
+    client.cancel_job.assert_not_called()
+
+
+def test_smaller_min_cpus_node_is_released():
+    # Only a greater value is an over-allocation.
+    client = _client(min_cpus_node='2')
+    _check(client)
+    client.release_job.assert_called_once_with('123')
+    client.cancel_job.assert_not_called()
+
+
+@pytest.mark.parametrize('min_cpus_node', ['N/A', ''])
+def test_unparseable_min_cpus_node_is_refused_and_cancelled(min_cpus_node):
+    client = _client(min_cpus_node=min_cpus_node)
+    with pytest.raises(exceptions.ProvisionUnsupportedError) as e:
+        _check(client)
+    assert 'Could not read the shape' in str(e.value)
+    assert 'Slurm job 123 was cancelled before it started.' in str(e.value)
+    client.cancel_job.assert_called_once_with('123')
+    client.release_job.assert_not_called()
+
+
+@pytest.mark.parametrize('cpus_per_task, min_cpus_node, suggested', [
+    ('8', '8', '--cpus 8'),
+    ('6', '8', '--cpus 8'),
+    ('8', '6', '--cpus 8'),
+])
+def test_raised_cpus_and_min_cpus_node_list_both_changes(
+        cpus_per_task, min_cpus_node, suggested):
+    # Newer Slurm can raise both; the hint names the larger value, once.
+    client = _client(cpus_per_task=cpus_per_task, min_cpus_node=min_cpus_node)
+    with pytest.raises(exceptions.ProvisionUnsupportedError) as e:
+        _check(client)
+    message = str(e.value)
+    assert (f'{cpus_per_task} CPUs per task instead of the 4 requested'
+            in message)
+    assert (f'{min_cpus_node} CPUs per node instead of the 4 requested'
+            in message)
+    assert message.count('MaxMemPerCPU') == 1
+    assert suggested in message
+    client.cancel_job.assert_called_once_with('123')
+    client.release_job.assert_not_called()
+
+
+@pytest.mark.parametrize('memory', [0, None, 'not-a-number'])
+def test_raised_min_cpus_node_without_a_memory_request_names_no_memory(memory):
+    # Without --mem, MaxMemPerCPU cannot be the cause, so the hint is left
+    # out.
+    client = _client(min_cpus_node='8')
+    with pytest.raises(exceptions.ProvisionUnsupportedError) as e:
+        _check(client, memory=memory)
+    message = str(e.value)
+    assert '8 CPUs per node instead of the 4 requested' in message
+    assert 'memory' not in message
+    assert 'MaxMemPerCPU' not in message
+
+
+# --- User sbatch options may set the per-node minimum themselves. ---
+
+
+@pytest.mark.parametrize('option', _MIN_CPUS_NODE_OPTIONS)
+def test_option_setting_min_cpus_node_makes_a_raise_pass(option):
+    # E.g. --ntasks-per-node=2 legitimately doubles the per-node minimum.
+    client = _client(min_cpus_node='8')
+    _check(client, sbatch_options={option: 2})
+    client.release_job.assert_called_once_with('123')
+    client.cancel_job.assert_not_called()
+
+
+@pytest.mark.parametrize('option', _MIN_CPUS_NODE_OPTIONS)
+def test_option_setting_min_cpus_node_does_not_excuse_raised_cpus(option):
+    # The CPUs per task is compared whatever the options say.
+    client = _client(cpus_per_task='8')
+    with pytest.raises(exceptions.ProvisionUnsupportedError,
+                       match='8 CPUs per task instead of the 4 requested'):
+        _check(client, sbatch_options={option: 2})
+    client.cancel_job.assert_called_once_with('123')
+    client.release_job.assert_not_called()
+
+
+@pytest.mark.parametrize('value', [None, False])
+def test_unset_option_does_not_skip_the_min_cpus_node_check(value):
+    # None/False means the option is not emitted, so it does not count.
+    client = _client(min_cpus_node='8')
+    with pytest.raises(exceptions.ProvisionUnsupportedError,
+                       match='8 CPUs per node instead of the 4 requested'):
+        _check(client, sbatch_options={'ntasks-per-node': value})
+    client.cancel_job.assert_called_once_with('123')
+    client.release_job.assert_not_called()
 
 
 def test_changed_node_count_cancels_and_refuses():

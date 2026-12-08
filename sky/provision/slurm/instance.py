@@ -102,6 +102,21 @@ _SBATCH_PROTECTED_OPTIONS = frozenset({
     # a user hold would be released along with it.
     'hold',
 })
+# sbatch options that set the per-node CPU minimum Slurm reports as
+# MinCPUsNode: --ntasks* multiply it by the tasks per node, and --mincpus
+# sets it outright. They are not protected, so a user may set them, and a
+# MinCPUsNode above the CPUs per task is then the requested shape, not a
+# changed one. Keys are spelled as _build_custom_sbatch_directives
+# normalizes them (underscores become hyphens).
+_SBATCH_MIN_CPUS_NODE_OPTIONS = frozenset({
+    'ntasks',
+    'ntasks-per-node',
+    'ntasks-per-socket',
+    'ntasks-per-core',
+    'ntasks-per-gpu',
+    'ntasks-per-tres',
+    'mincpus',
+})
 # Merged into the --gres directive SkyPilot writes for the GPUs, so that
 # non-GPU GRES (e.g. local scratch disk) can be requested alongside them.
 _SBATCH_GRES_OPTION = 'gres'
@@ -332,6 +347,22 @@ def _requested_memory_gb(memory: Any) -> float:
         return 0.0
 
 
+def _min_cpus_node_set_by_user(sbatch_options: Dict[str, Any]) -> bool:
+    """Whether user sbatch options set the per-node CPU minimum themselves.
+
+    Slurm reports the minimum as MinCPUsNode, which options such as
+    --ntasks-per-node or --mincpus raise legitimately (see
+    _SBATCH_MIN_CPUS_NODE_OPTIONS), so a value above the CPUs per task is
+    then not a changed shape. A value of None or False means the option is
+    not emitted, so it does not count as set.
+    """
+    for key, value in sbatch_options.items():
+        if (key.replace('_', '-') in _SBATCH_MIN_CPUS_NODE_OPTIONS and
+                value not in (None, False)):
+            return True
+    return False
+
+
 def _cancel_quietly(client: 'slurm.SlurmClient',
                     job_id: str,
                     warn: bool = True) -> bool:
@@ -420,20 +451,28 @@ class _Refusal(Exception):
 
 def _release_if_request_kept(client: 'slurm.SlurmClient', job_id: str,
                              cluster_name: str, partition: str,
-                             cpus_per_task: int, num_nodes: int,
-                             memory: Any) -> None:
+                             cpus_per_task: int, num_nodes: int, memory: Any,
+                             sbatch_options: Dict[str, Any]) -> None:
     """Release a held job only if Slurm kept the requested shape.
 
     Slurm can adjust a job at submission: when the requested memory exceeds
-    MaxMemPerCPU, it raises the CPUs per task. The job would then run, and be
-    accounted for, on resources the user never asked for. A held job already
-    shows Slurm's adjusted shape and cannot start, so it is compared with the
-    request here: if Slurm kept it, the job is released (or, if Slurm already
-    dropped the hold, kept as it is); otherwise it is cancelled and the launch
-    refused, before anything is allocated.
+    MaxMemPerCPU, it raises the CPUs per task, or, on Slurm <= 24.11.0
+    without --ntasks-per-node, the per-node CPU minimum (MinCPUsNode)
+    instead. The job would then run, and be accounted for, on resources the
+    user never asked for. A held job already shows Slurm's adjusted shape
+    and cannot start, so it is compared with the request here: if Slurm
+    kept it, the job is released (or, if Slurm already dropped the hold,
+    kept as it is); otherwise it is cancelled and the launch refused,
+    before anything is allocated.
 
     Whatever stops the release, including a Ctrl-C, the job is cancelled
     rather than left behind, unless it is no longer pending or running.
+
+    Args:
+        sbatch_options: The user's slurm.sbatch_options. Options that set
+            the per-node CPU minimum (see _SBATCH_MIN_CPUS_NODE_OPTIONS)
+            make a raised MinCPUsNode part of the requested shape, so it is
+            then not compared.
 
     Raises:
         exceptions.ProvisionUnsupportedError: Slurm changed the request, or
@@ -447,7 +486,8 @@ def _release_if_request_kept(client: 'slurm.SlurmClient', job_id: str,
     try:
         try:
             _verify_and_release(client, job_id, cluster_name, partition,
-                                cpus_per_task, num_nodes, memory)
+                                cpus_per_task, num_nodes, memory,
+                                sbatch_options)
         except _Refusal as refusal:
             outcome = ''
             if refusal.known_state is not None:
@@ -483,13 +523,21 @@ def _is_user_held(fields: Dict[str, str]) -> bool:
 
 def _verify_and_release(client: 'slurm.SlurmClient', job_id: str,
                         cluster_name: str, partition: str, cpus_per_task: int,
-                        num_nodes: int, memory: Any) -> None:
+                        num_nodes: int, memory: Any,
+                        sbatch_options: Dict[str, Any]) -> None:
     """Check a submitted job's state and shape in one read, then release it.
 
-    The job was submitted held. If it still is, its CPUs per task and node
-    count are compared with the request, and it is released if they match.
-    If Slurm already let it go (e.g. a job_submit plugin dropped the hold),
-    there is nothing to release, but the shape is checked all the same.
+    The job was submitted held. If it still is, its CPUs per task, per-node
+    CPU minimum (MinCPUsNode) and node count are compared with the request,
+    and it is released if they match. If Slurm already let it go (e.g. a
+    job_submit plugin dropped the hold), there is nothing to release, but
+    the shape is checked all the same.
+
+    Args:
+        sbatch_options: The user's slurm.sbatch_options; options that set
+            the per-node CPU minimum (see _min_cpus_node_set_by_user) make
+            a raised MinCPUsNode part of the requested shape, so it is then
+            not compared.
 
     Raises:
         _Refusal: The job is not to be released, with what to raise instead.
@@ -533,6 +581,15 @@ def _verify_and_release(client: 'slurm.SlurmClient', job_id: str,
         slurm_cpus_per_task = _plain_count(fields.get('CPUs/Task', ''))
         slurm_num_nodes = fields.get('NumNodes', '')
         slurm_node_range = _node_count_range(slurm_num_nodes)
+        # On Slurm <= 24.11.0, a memory request above MaxMemPerCPU raises
+        # MinCPUsNode rather than CPUs/Task when no --ntasks-per-node is
+        # set, so the per-node minimum is checked as well. An output
+        # without the field cannot be checked, and options the user set may
+        # raise it legitimately.
+        slurm_min_cpus_node = None
+        if ('MinCPUsNode' in fields and
+                not _min_cpus_node_set_by_user(sbatch_options)):
+            slurm_min_cpus_node = _plain_count(fields['MinCPUsNode'])
     except ValueError as e:
         raise _Refusal(exceptions.ProvisionUnsupportedError,
                        f'Could not read the shape Slurm gave job {job_id} '
@@ -550,18 +607,29 @@ def _verify_and_release(client: 'slurm.SlurmClient', job_id: str,
     if slurm_node_range != (num_nodes, num_nodes):
         changes.append(f'{slurm_num_nodes} nodes instead of the {num_nodes} '
                        'requested')
+    # A smaller MinCPUsNode is not an over-allocation, so only a greater one
+    # is a changed shape.
+    min_cpus_node_raised = (slurm_min_cpus_node is not None and
+                            slurm_min_cpus_node > cpus_per_task)
+    if min_cpus_node_raised:
+        changes.append(f'{slurm_min_cpus_node} CPUs per node instead of the '
+                       f'{cpus_per_task} requested')
     if changes:
         hint = ''
         # Only a --mem request can make Slurm raise the CPUs for MaxMemPerCPU;
         # without one (the batch script then sends no --mem) the cause is
         # something else, and naming the memory would mislead.
-        if slurm_cpus_per_task > cpus_per_task and _requested_memory_gb(memory):
+        if ((slurm_cpus_per_task > cpus_per_task or min_cpus_node_raised) and
+                _requested_memory_gb(memory)):
             memory_gb = common_utils.format_float(_requested_memory_gb(memory))
+            # Newer Slurm raises both; the larger value is the one that fits
+            # the memory under MaxMemPerCPU.
+            raised_cpus = max(slurm_cpus_per_task, slurm_min_cpus_node or 0)
             hint = (f' This usually means that the job\'s memory '
                     f'({memory_gb} GB) exceeds what {cpus_per_task} CPUs may '
                     f'use under MaxMemPerCPU, set for partition {partition!r} '
                     f'or for the whole cluster. Request --cpus '
-                    f'{slurm_cpus_per_task}, or less --memory.')
+                    f'{raised_cpus}, or less --memory.')
         # Pending (held or not), it has not started: Slurm would run it so.
         verb = 'would run' if state == 'PENDING' else 'runs'
         raise _Refusal(exceptions.ProvisionUnsupportedError,
@@ -1843,7 +1911,7 @@ touch {sky_cluster_home_dir}/.hushlogin
                                hold=True)
     _release_if_request_kept(client, job_id, cluster_name, partition,
                              math.ceil(float(resources['cpus'])), num_nodes,
-                             resources['memory'])
+                             resources['memory'], sbatch_options)
     logger.debug(f'Successfully submitted Slurm job {job_id} to partition '
                  f'{partition} for cluster {cluster_name_on_cloud} '
                  f'with {num_nodes} nodes')
