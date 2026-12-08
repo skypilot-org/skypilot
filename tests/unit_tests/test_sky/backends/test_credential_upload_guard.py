@@ -382,6 +382,35 @@ class TestSubmit:
         # A job cannot move, so its pinned cloud is all that counts.
         _submit(_task(clouds.GCP()), client_config=_ri('aws', _LC))
 
+    @pytest.mark.parametrize('allowed_clouds', [None, ['aws', 'gcp', 'modal']])
+    def test_a_service_cannot_move_to_a_disabled_cloud(self, server_config,
+                                                       caller, allowed_clouds):
+        caller(False)
+        config = {
+            **_ri('aws', _SA),
+            'active_workspace': 'ws-a',
+            'workspaces': {
+                'ws-a': {
+                    'aws': {
+                        'disabled': True
+                    }
+                }
+            },
+        }
+        if allowed_clouds is not None:
+            config['allowed_clouds'] = allowed_clouds
+        # Modal is still on, and its S3 mounts would get the AWS credentials.
+        server_config(config)
+        with pytest.raises(exceptions.InvalidCloudConfigs, match='for AWS'):
+            _submit(_task(clouds.GCP()),
+                    client_config=_ri('aws', _LC),
+                    any_cloud=True)
+        config['workspaces']['ws-a']['modal'] = {'disabled': True}
+        server_config(config)
+        _submit(_task(clouds.GCP()),
+                client_config=_ri('aws', _LC),
+                any_cloud=True)
+
     def test_a_task_override_of_no_upload_is_not_refused(
             self, server_config, caller):
         # Launch keeps a plain NO_UPLOAD whatever the task says.

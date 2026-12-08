@@ -1088,11 +1088,12 @@ def _refuse_loosening_credential_upload_at_submit(task: 'task_lib.Task',
             default_value=None,
             override_configs=overrides)
 
-    # A client cannot change it, and a service keeps the one sent at `up`.
-    allowed = [
-        c.lower()
-        for c in skypilot_config.get_nested(('allowed_clouds',), None) or []
-    ]
+    # Where an update can move a service: its controller gets this config, so
+    # the server's allowlist less the clouds its workspace disables.
+    allowed = {
+        c.lower() for c in sky_check._get_workspace_allowed_clouds(  # pylint: disable=protected-access
+            skypilot_config.get_active_workspace())
+    }
     loosened = []
     for cloud_str, cloud in registry.CLOUD_REGISTRY.items():
         if isinstance(cloud, clouds.Kubernetes):
@@ -1125,8 +1126,7 @@ def _refuse_loosening_credential_upload_at_submit(task: 'task_lib.Task',
             # A Modal service can get S3 mounts, so it can use AWS's too.
             reach = {cloud_str, 'modal'} if isinstance(
                 cloud, clouds.AWS) else {cloud_str}
-            if pinned_elsewhere and not (any_cloud and
-                                         (not allowed or reach & set(allowed))):
+            if pinned_elsewhere and not (any_cloud and reach & allowed):
                 continue
             # An update that moves it re-checks its new task's overrides.
             overrides = (None if pinned_elsewhere else
