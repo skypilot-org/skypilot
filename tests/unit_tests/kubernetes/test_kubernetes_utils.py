@@ -5084,6 +5084,33 @@ class TestAdjustResourcesToAllocatable:
         assert result == (4.0, 16.0)
 
     @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_exact_allocatable_fit_still_clamps(self, mock_nodes):
+        """A request exactly matching allocatable must clamp: a zero-slack
+        fit leaves no room for the system daemon pods allocatable does not
+        account for. This preserves the unconditional exact-match clamp
+        for nodes where allocatable equals capacity (no kubelet
+        reservations configured)."""
+        mock_nodes.return_value = [
+            # No kubelet reservations: allocatable == capacity.
+            _make_node('8', '32Gi', '8', '32Gi'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(8.0, 32.0, 'ctx')
+        assert cpus == pytest.approx(8 - 8 * 0.1)
+        assert mem == pytest.approx(32 - 32 * 0.05)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_small_shortfall_clamps(self, mock_nodes):
+        """A shortfall smaller than the comparison tolerance must still
+        clamp: the pod strictly does not fit, and passing through would
+        leave it certainly unschedulable."""
+        mock_nodes.return_value = [
+            _make_node('8', '32Gi', '7995m', '31.99Gi'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(8.0, 32.0, 'ctx')
+        assert cpus == pytest.approx(7.995 - 8 * 0.1)
+        assert mem < 32.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
     def test_request_beyond_capacity_not_clamped(self, mock_nodes):
         """A resource no node is big enough to host is never clamped:
         shrinking it cannot make the pod schedulable, and the original

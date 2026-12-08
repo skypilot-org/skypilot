@@ -3420,12 +3420,15 @@ def adjust_resources_to_allocatable(
         return cpus, mem
 
     # If any node can fit the unclamped request within its allocatable
-    # CPU and memory, the scheduler can place the pod there without
-    # clamping. Note allocatable, not capacity: a request that falls in
-    # the gap between the two does not fit even though the node is
-    # nominally bigger. A cordoned node accepts no new pods, so it
-    # cannot vouch for the request fitting -- but it is still part of
-    # the clamping below.
+    # CPU and memory with slack to spare, the scheduler can place the
+    # pod there without clamping. Note allocatable, not capacity: a
+    # request that falls in the gap between the two does not fit even
+    # though the node is nominally bigger. And note the slack: an exact
+    # fit (allocatable == request) leaves no room for the system daemon
+    # pods allocatable does not account for, so it must clamp like any
+    # other shortfall. A cordoned node accepts no new pods, so it cannot
+    # vouch for the request fitting -- but it is still part of the
+    # clamping below.
     min_clamp_cpu: Optional[float] = None
     min_clamp_mem: Optional[float] = None
     for node in candidate_nodes:
@@ -3440,8 +3443,8 @@ def adjust_resources_to_allocatable(
         node_alloc_mem = parse_memory_resource(node.status.allocatable.get(
             'memory', '0'),
                                                unit='G')
-        if (not node.is_cordoned() and node_alloc_cpu >= cpus - 0.01 and
-                node_alloc_mem >= mem - 0.01):
+        if (not node.is_cordoned() and node_alloc_cpu > cpus + 0.01 and
+                node_alloc_mem > mem + 0.01):
             return cpus, mem
         # A node too small to ever host the pod is not a target, so it
         # does not inform the clamp.
@@ -3449,13 +3452,14 @@ def adjust_resources_to_allocatable(
             continue
         # Collect allocatable values independently: a node contributes
         # its clamp for each resource whose request does not fit within
-        # its allocatable. This covers both exact capacity matches and
-        # requests falling between allocatable and capacity.
-        if node_alloc_cpu < cpus - 0.01:
+        # its allocatable with slack to spare. This covers exact capacity
+        # matches, exact allocatable fits, and requests falling between
+        # allocatable and capacity.
+        if node_alloc_cpu <= cpus + 0.01:
             clamp_cpu = node_alloc_cpu - node_cap_cpu * 0.1
             if min_clamp_cpu is None or clamp_cpu < min_clamp_cpu:
                 min_clamp_cpu = clamp_cpu
-        if node_alloc_mem < mem - 0.01:
+        if node_alloc_mem <= mem + 0.01:
             clamp_mem = node_alloc_mem - node_cap_mem * 0.05
             if min_clamp_mem is None or clamp_mem < min_clamp_mem:
                 min_clamp_mem = clamp_mem
