@@ -731,7 +731,7 @@ def _wait_for_job_nodes(
     last_state = None
     interval = poll_interval
 
-    while timeout < 0 or time.time() - start_time < timeout:
+    while True:
         state = client.get_job_state(job_id)
 
         if state != last_state:
@@ -757,6 +757,9 @@ def _wait_for_job_nodes(
         if client.check_job_has_nodes(job_id):
             logger.debug(f'Job {job_id} has nodes allocated')
             return
+        # Checked after the node check so the round at the deadline counts.
+        if timeout >= 0 and time.time() - start_time >= timeout:
+            break
 
         if state in ('PENDING', 'CONFIGURING') and on_pending is not None:
             try:
@@ -1454,12 +1457,12 @@ def _create_virtual_instance(
 
     provision_timeout: int = provider_config['provision_timeout']
     # Clusters provisioned before these keys existed fall back to defaults.
-    poll_interval = provider_config.get(
-        'poll_interval', slurm_utils.DEFAULT_POLL_INTERVAL_SECONDS)
-    max_poll_interval = max(
-        poll_interval,
-        provider_config.get('max_poll_interval',
-                            slurm_utils.DEFAULT_MAX_POLL_INTERVAL_SECONDS))
+    max_poll_interval = provider_config.get(
+        'max_poll_interval', slurm_utils.DEFAULT_MAX_POLL_INTERVAL_SECONDS)
+    poll_interval = min(
+        max_poll_interval,
+        provider_config.get('poll_interval',
+                            slurm_utils.DEFAULT_POLL_INTERVAL_SECONDS))
     wait_str = ('indefinitely'
                 if provision_timeout < 0 else f'for {provision_timeout}s')
     logger.debug(f'Waiting {wait_str} for '

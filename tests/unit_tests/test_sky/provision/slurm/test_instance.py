@@ -714,6 +714,10 @@ class TestWaitForJobNodesPolling:
         with pytest.raises(TimeoutError):
             self._wait(['PENDING'] * 10, timeout=10)
 
+    def test_checks_nodes_at_deadline(self):
+        # Polls at 0, 2, 6 and 10 s; nodes granted by the last, at the deadline.
+        assert self._wait(['PENDING'] * 4, timeout=10) == [2, 4, 4]
+
 
 class TestDrainSlurmWorkloadSteps:
     """Tests the pre-snapshot Slurm step drain."""
