@@ -992,15 +992,8 @@ ENV_VAR_SERVER_JOBS_CONTROLLERS = (
 ENV_VAR_SERVER_UVICORN_WORKER_MEM_GB = (
     f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}UVICORN_WORKER_MEM_GB')
 # Memory one long, short or heavy request executor process is expected to
-# hold, in GB, overriding the built-in estimates
-# (`sky.server.config.LONG_WORKER_MEM_GB` and friends). The pool sizes the
-# server derives from pod memory divide by these, so raising one gives fewer
-# workers of that kind and lowering it gives more. Pools pinned with
-# SKYPILOT_SERVER_LONG_WORKERS / SKYPILOT_SERVER_SHORT_WORKERS /
-# SKYPILOT_SERVER_HEAVY_WORKERS keep their size, but their estimate still
-# counts against the memory left for the other pools and, in consolidation
-# mode, for the controllers. A value that is not a positive number is refused
-# at startup.
+# hold, in GB, overriding the built-in estimates in `sky.server.config`. The
+# pool sizes derived from pod memory follow them.
 ENV_VAR_SERVER_LONG_WORKER_MEM_GB = (
     f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}LONG_WORKER_MEM_GB')
 ENV_VAR_SERVER_SHORT_WORKER_MEM_GB = (

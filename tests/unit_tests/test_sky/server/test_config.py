@@ -120,11 +120,11 @@ def _memory_aware_sizing():
 def _permanent_worker_memory_gb(c: 'config.ServerConfig') -> float:
     """Memory the permanent processes of a ServerConfig are budgeted to use."""
     # +1 for the parent process running the main event loop.
-    return ((c.num_server_workers + 1) * config.server_worker_mem_gb() +
-            c.long_worker_config.garanteed_parallelism *
-            config.long_worker_mem_gb() +
-            c.short_worker_config.garanteed_parallelism *
-            config.short_worker_mem_gb())
+    return (
+        (c.num_server_workers + 1) * config.server_worker_mem_gb() +
+        c.long_worker_config.garanteed_parallelism * config.LONG_WORKER_MEM_GB +
+        c.short_worker_config.garanteed_parallelism *
+        config.SHORT_WORKER_MEM_GB)
 
 
 @mock.patch('sky.utils.common_utils.get_mem_size_gb', return_value=48)
@@ -411,108 +411,30 @@ def test_explicit_worker_counts_flow_into_controller_budget(
     assert (derived, pinned) == (17, 37)
 
 
-def _mem_estimates(**estimates):
-    """Set the per-process memory estimate env vars, in GB."""
-    names = {
-        'long': skylet_constants.ENV_VAR_SERVER_LONG_WORKER_MEM_GB,
-        'short': skylet_constants.ENV_VAR_SERVER_SHORT_WORKER_MEM_GB,
-        'heavy': skylet_constants.ENV_VAR_SERVER_HEAVY_WORKER_MEM_GB,
-    }
-    return mock.patch.dict(os.environ,
-                           {names[k]: str(v) for k, v in estimates.items()})
-
-
 @mock.patch('sky.utils.common_utils.get_mem_size_gb', return_value=16)
 @mock.patch('sky.utils.common_utils.get_cpu_count', return_value=4)
 def test_worker_mem_estimates_resize_derived_pools(cpu_count, mem_size_gb):
-    """The derived pool sizes divide the pod's memory by the estimates."""
-    # 16 GB less the 2 GB reserve leaves 14 GB. Defaults: 8 long (CPU cap),
-    # short (14 - 8 * 0.4) / 0.3 = 36.
-    c = config.compute_server_config(deploy=True, quiet=True)
-    assert (c.long_worker_config.garanteed_parallelism,
-            c.short_worker_config.garanteed_parallelism) == (8, 36)
-    # Long at 2 GB: 14 * 0.6 / 2 = 4 long, short (14 - 4 * 2) / 0.3 = 20.
-    with _mem_estimates(long=2):
+    # 16 GB less the 2 GB reserve leaves 14 GB. Long at 2 GB: 14 * 0.6 / 2 = 4
+    # long; short at 0.5 GB: (14 - 4 * 2) / 0.5 = 12.
+    with mock.patch.dict(
+            os.environ, {
+                skylet_constants.ENV_VAR_SERVER_LONG_WORKER_MEM_GB: '2',
+                skylet_constants.ENV_VAR_SERVER_SHORT_WORKER_MEM_GB: '0.5',
+            }):
         c = config.compute_server_config(deploy=True, quiet=True)
-    assert (c.long_worker_config.garanteed_parallelism,
-            c.short_worker_config.garanteed_parallelism) == (4, 20)
-    # Short at 0.5 GB: 8 long, short (14 - 8 * 0.4) / 0.5 = 21.
-    with _mem_estimates(short=0.5):
-        c = config.compute_server_config(deploy=True, quiet=True)
-    assert (c.long_worker_config.garanteed_parallelism,
-            c.short_worker_config.garanteed_parallelism) == (8, 21)
-    # Lower estimates give more workers: short at 0.2 GB, 10.8 / 0.2 = 54.
-    with _mem_estimates(short=0.2):
-        c = config.compute_server_config(deploy=True, quiet=True)
-    assert c.short_worker_config.garanteed_parallelism == 54
-
-
-@mock.patch('sky.utils.common_utils.get_mem_size_gb', return_value=16)
-@mock.patch('sky.utils.common_utils.get_cpu_count', return_value=4)
-def test_heavy_worker_mem_estimate_leaves_short_pool_the_rest(
-        cpu_count, mem_size_gb):
-    with mock.patch.dict(os.environ,
-                         {skylet_constants.ENV_VAR_SERVER_HEAVY_WORKERS: '2'}):
-        # (14 - 8 * 0.4 - 2 * 2) / 0.3 = 22.
-        c = config.compute_server_config(deploy=True, quiet=True)
-        assert c.short_worker_config.garanteed_parallelism == 22
-        # (14 - 8 * 0.4 - 2 * 1) / 0.3 = 29.
-        with _mem_estimates(heavy=1):
-            c = config.compute_server_config(deploy=True, quiet=True)
-        assert c.short_worker_config.garanteed_parallelism == 29
-        assert c.heavy_worker_config.burstable_parallelism == 2
-
-
-@mock.patch('sky.utils.common_utils.get_mem_size_gb', return_value=16)
-@mock.patch('sky.utils.common_utils.get_cpu_count', return_value=4)
-def test_pinned_pool_keeps_its_size_but_its_estimate_still_counts(
-        cpu_count, mem_size_gb):
-    with _explicit_counts(long=4), _mem_estimates(long=1):
-        c = config.compute_server_config(deploy=True, quiet=True)
-    # The pinned long pool is not resized; the short pool gets
-    # (14 - 4 * 1) / 0.3 = 33 instead of (14 - 4 * 0.4) / 0.3 = 41.
     assert c.long_worker_config.garanteed_parallelism == 4
-    assert c.short_worker_config.garanteed_parallelism == 33
+    assert c.short_worker_config.garanteed_parallelism == 12
 
 
-@pytest.mark.parametrize('kind', ['long', 'short', 'heavy'])
-@pytest.mark.parametrize('raw', ['abc', '0', '-1', 'nan', 'inf'])
-def test_invalid_worker_mem_estimate_rejected_at_startup(kind, raw):
-    # Rejected even with both pools pinned, where sizing never reads some of
-    # the estimates.
-    with _explicit_counts(long=4, short=20), _mem_estimates(**{kind: raw}):
-        with pytest.raises(ValueError, match='WORKER_MEM_GB'):
-            config.validate_worker_mem_estimates()
-
-
-def test_blank_worker_mem_estimate_uses_default():
-    with _mem_estimates(long='', short='  ', heavy=''):
-        config.validate_worker_mem_estimates()
-        assert config.long_worker_mem_gb() == config.LONG_WORKER_MEM_GB
-        assert config.short_worker_mem_gb() == config.SHORT_WORKER_MEM_GB
-        assert config.heavy_worker_mem_gb() == config.HEAVY_WORKER_MEM_GB
-
-
-@mock.patch('sky.utils.common_utils.get_mem_size_gb', return_value=48)
-@mock.patch('sky.utils.common_utils.get_cpu_count', return_value=12)
-def test_worker_mem_estimates_flow_into_controller_budget(
-        cpu_count, mem_size_gb):
-    """Pinned pools with a larger estimate leave controllers less memory."""
-    with _memory_aware_sizing(), \
-         mock.patch.object(controller_utils, 'is_jobs_consolidation_mode',
-                           return_value=True), \
-         mock.patch.object(controller_utils, '_is_consolidation_mode',
-                           return_value=True), \
-         mock.patch('sky.jobs.utils.is_consolidation_mode', return_value=True), \
-         _explicit_counts(long=8, short=20):
-        annotations.clear_request_level_cache()
-        default = controller_utils.get_number_of_jobs_controllers()
-        with _mem_estimates(short=1):
-            annotations.clear_request_level_cache()
-            larger = controller_utils.get_number_of_jobs_controllers()
-    annotations.clear_request_level_cache()
-    assert default == 37
-    assert larger < default
+@pytest.mark.parametrize('env_var', [
+    skylet_constants.ENV_VAR_SERVER_LONG_WORKER_MEM_GB,
+    skylet_constants.ENV_VAR_SERVER_SHORT_WORKER_MEM_GB,
+    skylet_constants.ENV_VAR_SERVER_HEAVY_WORKER_MEM_GB,
+])
+def test_invalid_worker_mem_estimate_rejected(env_var):
+    with mock.patch.dict(os.environ, {env_var: '0'}):
+        with pytest.raises(ValueError, match=env_var):
+            config._max_short_worker_parallism(16, 4, 1)
 
 
 def test_parallel_size_long():

@@ -276,44 +276,21 @@ def server_worker_mem_gb() -> float:
 
 
 def long_worker_mem_gb() -> float:
-    """Memory one long request executor process is expected to hold, in GB.
-
-    Raises:
-        ValueError: if the override is set but is not a positive number.
-    """
+    """Assumed memory of one long executor process, in GB."""
     return _worker_mem_gb(constants.ENV_VAR_SERVER_LONG_WORKER_MEM_GB,
                           LONG_WORKER_MEM_GB)
 
 
 def short_worker_mem_gb() -> float:
-    """Memory one short request executor process is expected to hold, in GB.
-
-    Raises:
-        ValueError: if the override is set but is not a positive number.
-    """
+    """Assumed memory of one short executor process, in GB."""
     return _worker_mem_gb(constants.ENV_VAR_SERVER_SHORT_WORKER_MEM_GB,
                           SHORT_WORKER_MEM_GB)
 
 
 def heavy_worker_mem_gb() -> float:
-    """Memory one heavy request process is expected to hold, in GB.
-
-    Raises:
-        ValueError: if the override is set but is not a positive number.
-    """
+    """Assumed memory of one heavy executor process, in GB."""
     return _worker_mem_gb(constants.ENV_VAR_SERVER_HEAVY_WORKER_MEM_GB,
                           HEAVY_WORKER_MEM_GB)
-
-
-def validate_worker_mem_estimates() -> None:
-    """Checks the long, short and heavy overrides; called once at startup.
-
-    Raises:
-        ValueError: if an override is set but is not a positive number.
-    """
-    long_worker_mem_gb()
-    short_worker_mem_gb()
-    heavy_worker_mem_gb()
 
 
 def _worker_mem_gb(env_var: str, default: float) -> float:
