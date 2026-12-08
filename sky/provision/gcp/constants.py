@@ -387,14 +387,20 @@ VM_MINIMAL_PERMISSIONS = [
     'compute.subnetworks.useExternalIp',
     'compute.projects.get',
     'compute.zoneOperations.get',
-    'iam.roles.get',
     # We now skip the check for `iam.serviceAccounts.actAs` permission for
     # simplicity as it can be granted at the service-account level.
     # Check: sky.provision.gcp.config::_is_permission_satisfied
     # 'iam.serviceAccounts.actAs',
-    'iam.serviceAccounts.get',
     'serviceusage.services.use',
     'resourcemanager.projects.get',
+]
+
+# Permissions only needed when SkyPilot looks up or configures the default
+# skypilot-v1 / ray-autoscaler-v1 service account. Not needed when an existing
+# service account email is configured via gcp.remote_identity.
+SERVICE_ACCOUNT_SETUP_PERMISSIONS = [
+    'iam.roles.get',
+    'iam.serviceAccounts.get',
     'resourcemanager.projects.getIamPolicy',
 ]
 

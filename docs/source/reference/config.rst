@@ -1591,7 +1591,15 @@ Example:
 
 Identity to use for GCP instances (optional).
 
-Please refer to the aws.remote_identity section above for more details.
+Accepts ``LOCAL_CREDENTIALS``, ``SERVICE_ACCOUNT``, ``NO_UPLOAD``, or an
+existing GCP service account email (as a string or a list of
+``{cluster-name-glob: service-account-email}`` mappings). When an existing
+service account email is specified, SkyPilot attaches it directly to launched
+instances without creating ``skypilot-v1`` or modifying project IAM policies,
+and does not upload local GCP credentials.
+
+Please refer to the :ref:`aws.remote_identity <config-yaml-aws-remote-identity>`
+section above for more details on modes and cluster-name pattern matching.
 
 Default: ``LOCAL_CREDENTIALS``.
 

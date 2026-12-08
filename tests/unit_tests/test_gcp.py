@@ -383,11 +383,12 @@ def test_gcp_get_usable_vpc_and_subnet_shared_vpc_with_subnet_names(
 def test_gcp_minimal_compute_permissions_skip_firewall_for_custom_subnet():
 
     def get_effective_region_config_side_effect(cloud,
-                                                region,
                                                 keys,
+                                                region=None,
                                                 default_value=None,
+                                                override_configs=None,
                                                 **kwargs):
-        del cloud, region, kwargs
+        del cloud, region, override_configs, kwargs
         if keys == ('subnet_names',):
             return ['train-subnet']
         return default_value
@@ -404,11 +405,12 @@ def test_gcp_minimal_compute_permissions_skip_firewall_for_custom_subnet():
 def test_gcp_minimal_compute_permissions_include_firewall_for_empty_subnets():
 
     def get_effective_region_config_side_effect(cloud,
-                                                region,
                                                 keys,
+                                                region=None,
                                                 default_value=None,
+                                                override_configs=None,
                                                 **kwargs):
-        del cloud, region, kwargs
+        del cloud, region, override_configs, kwargs
         if keys == ('subnet_names',):
             return []
         return default_value
@@ -595,3 +597,184 @@ class TestIsReservationBound:
             zone='us-central1-a',
             filter='name=my-dense-res',
         )
+
+
+class TestGCPCustomRemoteIdentity:
+    """Tests for custom GCP service accounts via gcp.remote_identity."""
+
+    @pytest.mark.parametrize('value', [
+        None,
+        '',
+        'LOCAL_CREDENTIALS',
+        'SERVICE_ACCOUNT',
+        'NO_UPLOAD',
+        'local_credentials',
+        'service_account',
+        'no_upload',
+    ])
+    def test_resolve_custom_service_account_returns_none_for_modes(self, value):
+        assert gcp_utils.resolve_custom_service_account(value) is None
+
+    def test_resolve_custom_service_account_returns_email(self):
+        email = 'worker-sa@my-project.iam.gserviceaccount.com'
+        assert gcp_utils.resolve_custom_service_account(email) == email
+
+    @pytest.mark.parametrize('remote_identity_config', [
+        'worker-sa@my-project.iam.gserviceaccount.com',
+        [
+            {
+                'sky-serve-*': 'ctrl-sa@my-project.iam.gserviceaccount.com'
+            },
+            {
+                '*': 'worker-sa@my-project.iam.gserviceaccount.com'
+            },
+        ],
+    ])
+    def test_minimal_compute_permissions_skip_sa_setup_for_custom_sa(
+            self, remote_identity_config):
+
+        def workspace_config_side_effect(cloud,
+                                         keys,
+                                         region=None,
+                                         default_value=None,
+                                         **kwargs):
+            del cloud, region, kwargs
+            if keys == ('remote_identity',):
+                return remote_identity_config
+            return default_value
+
+        with patch.object(skypilot_config,
+                          'get_effective_workspace_region_config',
+                          side_effect=workspace_config_side_effect):
+            permissions = gcp_utils.get_minimal_compute_permissions()
+
+        for perm in gcp_constants.SERVICE_ACCOUNT_SETUP_PERMISSIONS:
+            assert perm not in permissions
+
+    @pytest.mark.parametrize('remote_identity_config', [
+        None,
+        'LOCAL_CREDENTIALS',
+        'SERVICE_ACCOUNT',
+        'NO_UPLOAD',
+        'service_account',
+        [{
+            'sky-serve-*': 'ctrl-sa@my-project.iam.gserviceaccount.com'
+        }],
+        [
+            {
+                'sky-serve-*': 'SERVICE_ACCOUNT'
+            },
+            {
+                '*': 'worker-sa@my-project.iam.gserviceaccount.com'
+            },
+        ],
+    ])
+    def test_minimal_compute_permissions_include_sa_setup_when_needed(
+            self, remote_identity_config):
+
+        def workspace_config_side_effect(cloud,
+                                         keys,
+                                         region=None,
+                                         default_value=None,
+                                         **kwargs):
+            del cloud, region, kwargs
+            if keys == ('remote_identity',):
+                return remote_identity_config
+            return default_value
+
+        with patch.object(skypilot_config,
+                          'get_effective_workspace_region_config',
+                          side_effect=workspace_config_side_effect):
+            permissions = gcp_utils.get_minimal_compute_permissions()
+
+        for perm in gcp_constants.SERVICE_ACCOUNT_SETUP_PERMISSIONS:
+            assert perm in permissions
+
+    def test_configure_iam_role_uses_custom_sa_for_compute_vm(self):
+        email = 'worker-sa@my-project.iam.gserviceaccount.com'
+        config = common.ProvisionConfig(
+            provider_config={
+                'project_id': 'my-project',
+                'remote_identity': email,
+            },
+            authentication_config={},
+            docker_config={},
+            node_config={'machineType': 'n1-standard-4'},
+            count=1,
+            tags={},
+            resume_stopped_nodes=False,
+            ports_to_open_on_launch=None,
+        )
+        crm = MagicMock()
+        iam = MagicMock()
+
+        iam_role = gcp_config._configure_iam_role(config, crm, iam)
+
+        assert iam_role == {
+            'serviceAccounts': [{
+                'email': email,
+                'scopes': ['https://www.googleapis.com/auth/cloud-platform'],
+            }]
+        }
+        crm.assert_not_called()
+        iam.assert_not_called()
+
+    def test_configure_iam_role_uses_custom_sa_for_tpu_vm(self):
+        email = 'tpu-sa@my-project.iam.gserviceaccount.com'
+        config = common.ProvisionConfig(
+            provider_config={
+                'project_id': 'my-project',
+                'remote_identity': email,
+                gcp_constants.HAS_TPU_PROVIDER_FIELD: True,
+            },
+            authentication_config={},
+            docker_config={},
+            node_config={'acceleratorType': 'v4-8'},
+            count=1,
+            tags={},
+            resume_stopped_nodes=False,
+            ports_to_open_on_launch=None,
+        )
+        crm = MagicMock()
+        iam = MagicMock()
+
+        iam_role = gcp_config._configure_iam_role(config, crm, iam)
+
+        assert iam_role == {
+            'serviceAccount': {
+                'email': email,
+                'scope': ['https://www.googleapis.com/auth/cloud-platform'],
+            }
+        }
+        crm.assert_not_called()
+        iam.assert_not_called()
+
+    def test_configure_iam_role_lowercase_mode_keeps_default_sa_path(
+            self, monkeypatch):
+        config = common.ProvisionConfig(
+            provider_config={
+                'project_id': 'my-project',
+                'remote_identity': 'service_account',
+            },
+            authentication_config={},
+            docker_config={},
+            node_config={'machineType': 'n1-standard-4'},
+            count=1,
+            tags={},
+            resume_stopped_nodes=False,
+            ports_to_open_on_launch=None,
+        )
+        default_email = 'skypilot-v1@my-project.iam.gserviceaccount.com'
+        mock_get_sa = MagicMock(return_value={
+            'email': default_email,
+            'projectId': 'my-project',
+        })
+        monkeypatch.setattr(gcp_config, '_get_service_account', mock_get_sa)
+        monkeypatch.setattr(gcp_config, '_is_permission_satisfied',
+                            lambda *args, **kwargs: (True, {}))
+
+        iam_role = gcp_config._configure_iam_role(config, MagicMock(),
+                                                  MagicMock())
+
+        mock_get_sa.assert_called_once()
+        assert iam_role['serviceAccounts'][0]['email'] == default_email

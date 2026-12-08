@@ -932,6 +932,31 @@ def test_replace_yaml_dicts_records_cluster_uid_on_relaunch(
     assert yaml_utils.read_yaml_str(out)['provider']['cluster_uid'] == expected
 
 
+def test_replace_yaml_dicts_preserves_provider_remote_identity_on_restart():
+    """Restarting an existing cluster keeps its original provider.remote_identity."""
+    new_yaml = ('cluster_name: c\n'
+                'provider:\n'
+                '  type: external\n'
+                '  module: sky.provision.gcp\n'
+                '  project_id: new-project\n'
+                '  remote_identity: new-sa@proj.iam.gserviceaccount.com\n')
+    old_yaml = ('cluster_name: c\n'
+                'provider:\n'
+                '  type: external\n'
+                '  module: sky.provision.gcp\n'
+                '  project_id: old-project\n'
+                '  remote_identity: old-sa@proj.iam.gserviceaccount.com\n')
+
+    out = backend_utils._replace_yaml_dicts(  # pylint: disable=protected-access
+        new_yaml,
+        old_yaml,
+        backend_utils._RAY_YAML_KEYS_TO_RESTORE_FOR_BACK_COMPATIBILITY,  # pylint: disable=protected-access
+        backend_utils._RAY_YAML_KEYS_TO_RESTORE_EXCEPTIONS)  # pylint: disable=protected-access
+    provider = yaml_utils.read_yaml_str(out)['provider']
+    assert provider['remote_identity'] == 'old-sa@proj.iam.gserviceaccount.com'
+    assert provider['project_id'] == 'old-project'
+
+
 def test_replace_yaml_dicts_preserves_old_subfield_on_restart():
     """Existing cluster restart keeps old sibling subfields, takes new GroupName."""
     new_yaml = ('cluster_name: c\n'

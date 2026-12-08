@@ -1066,6 +1066,33 @@ class TestGCPSchema(unittest.TestCase):
         with self.assertRaises(jsonschema.exceptions.ValidationError):
             jsonschema.validate(instance=config, schema=self.gcp_schema)
 
+    def test_gcp_remote_identity_enum_values(self):
+        """Test that GCP accepts enum values for remote_identity."""
+        for value in ['LOCAL_CREDENTIALS', 'SERVICE_ACCOUNT', 'NO_UPLOAD']:
+            config = {'remote_identity': value}
+            jsonschema.validate(instance=config, schema=self.gcp_schema)
+
+    def test_gcp_remote_identity_custom_service_account(self):
+        """Test that GCP accepts a custom service account email."""
+        config = {
+            'remote_identity': 'my-worker@my-project.iam.gserviceaccount.com'
+        }
+        jsonschema.validate(instance=config, schema=self.gcp_schema)
+
+    def test_gcp_remote_identity_cluster_pattern_list(self):
+        """Test that GCP accepts cluster-name pattern matching."""
+        config = {
+            'remote_identity': [
+                {
+                    'sky-serve-controller-*': 'ctrl@my-project.iam.gserviceaccount.com'
+                },
+                {
+                    '*': 'worker@my-project.iam.gserviceaccount.com'
+                },
+            ]
+        }
+        jsonschema.validate(instance=config, schema=self.gcp_schema)
+
 
 class TestAzureSchema(unittest.TestCase):
     """Tests for the Azure config schema."""

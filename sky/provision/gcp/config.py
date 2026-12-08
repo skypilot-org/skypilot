@@ -323,16 +323,42 @@ def _is_permission_satisfied(service_account, crm, iam, required_permissions,
     return False, policy
 
 
+def _build_service_account_config(
+        email: str, node_config: Dict[str, Any]) -> Dict[str, Any]:
+    account_dict: Dict[str, Any] = {
+        'email': email,
+        # NOTE: The amount of access is determined by the scope + IAM
+        # role of the service account. Even if the cloud-platform scope
+        # gives (scope) access to the whole cloud-platform, the service
+        # account is limited by the IAM rights specified below.
+        'scopes': ['https://www.googleapis.com/auth/cloud-platform'],
+    }
+    if (instance_utils.get_node_type(node_config) ==
+            instance_utils.GCPNodeType.TPU):
+        # SKY: The API for TPU VM is slightly different from normal compute
+        # instances.
+        # See https://cloud.google.com/tpu/docs/reference/rest/v2alpha1/projects.locations.nodes#Node # pylint: disable=line-too-long
+        account_dict['scope'] = account_dict.pop('scopes')
+        return {'serviceAccount': account_dict}
+    return {'serviceAccounts': [account_dict]}
+
+
 def _configure_iam_role(config: common.ProvisionConfig, crm, iam) -> dict:
     """Setup a gcp service account with IAM roles.
 
-    Creates a gcp service account and binds IAM roles which allow it to control
-    storage/compute services. Specifically, the head node needs to have
-    an IAM role that allows it to create further gce instances and store items
-    in google cloud storage.
-
-    TODO: Allow the name/id of the service account to be configured
+    When a custom service account email is set via provider.remote_identity,
+    attaches it as-is without looking up, creating, or modifying IAM policies.
+    Otherwise ensures the default SkyPilot service account exists with the
+    required IAM roles.
     """
+    custom_sa_email = gcp_utils.resolve_custom_service_account(
+        config.provider_config.get('remote_identity'))
+    if custom_sa_email is not None:
+        logger.info('_configure_iam_role: Using custom service account '
+                    f'{custom_sa_email}.')
+        return _build_service_account_config(custom_sa_email,
+                                             config.node_config)
+
     project_id = config.provider_config['project_id']
     email = constants.SKYPILOT_SERVICE_ACCOUNT_EMAIL_TEMPLATE.format(
         account_id=constants.SKYPILOT_SERVICE_ACCOUNT_ID,
@@ -395,27 +421,8 @@ def _configure_iam_role(config: common.ProvisionConfig, crm, iam) -> dict:
                     f'Adding roles to service account {email}...')
         _add_iam_policy_binding(service_account, policy, crm, iam)
 
-    account_dict = {
-        'email': service_account['email'],
-        # NOTE: The amount of access is determined by the scope + IAM
-        # role of the service account. Even if the cloud-platform scope
-        # gives (scope) access to the whole cloud-platform, the service
-        # account is limited by the IAM rights specified below.
-        'scopes': ['https://www.googleapis.com/auth/cloud-platform'],
-    }
-    iam_role: Dict[str, Any]
-    if (instance_utils.get_node_type(
-            config.node_config) == instance_utils.GCPNodeType.TPU):
-        # SKY: The API for TPU VM is slightly different from normal compute
-        # instances.
-        # See https://cloud.google.com/tpu/docs/reference/rest/v2alpha1/projects.locations.nodes#Node # pylint: disable=line-too-long
-        account_dict['scope'] = account_dict['scopes']
-        account_dict.pop('scopes')
-        iam_role = {'serviceAccount': account_dict}
-    else:
-        iam_role = {'serviceAccounts': [account_dict]}
-
-    return iam_role
+    return _build_service_account_config(service_account['email'],
+                                         config.node_config)
 
 
 AllowedList = TypedDict('AllowedList', {'IPProtocol': str, 'ports': List[str]})
