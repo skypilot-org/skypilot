@@ -294,25 +294,27 @@ def available_bytes() -> Optional[int]:
     if measured is None:
         return None
     _, headroom = measured
-    return max(headroom, 0)
+    return None if headroom is None else max(headroom, 0)
 
 
-def _budget_headroom() -> Optional[Tuple[int, int]]:
+def _budget_headroom() -> Optional[Tuple[int, Optional[int]]]:
     """Returns (allowance, headroom) against the declared budget.
 
     The headroom is the allowance minus measured use and reservations, and
-    is negative when use is already over the allowance. None as for
-    available_bytes().
+    is negative when use is already over the allowance. It is None when the
+    walk was partial, as for available_bytes(); the allowance comes from
+    the declaration alone, so it is known then too. Returns None when no
+    budget is declared.
     """
     declared = budget()
     if declared is None:
         return None
-    snapshot = scan()
-    if snapshot.truncated:
-        return None
     allowance = declared.total_bytes
     if declared.enforced:
         allowance = int(allowance * BUDGET_FRACTION)
+    snapshot = scan()
+    if snapshot.truncated:
+        return allowance, None
     with _reserved_lock:
         used = snapshot.used_bytes + _reserved_bytes
     return allowance, allowance - used
@@ -354,10 +356,12 @@ def _nearest_existing(path: str) -> str:
 class PathRoom:
     """Room for a write at one path; see room_for_path()."""
     # Bytes still writable by the tightest boundary that applies. Negative
-    # when use is already over the budget's allowance.
+    # when use is already over the budget's allowance. Only the
+    # filesystem's free space when the budget's use could not be measured.
     headroom_bytes: int
     # The budget allowance the path counts against: set only when the path
-    # is charged to this container and a budget is declared.
+    # is charged to this container and a budget is declared, whether or not
+    # its use could be measured.
     allowance_bytes: Optional[int]
 
     @property
@@ -384,7 +388,8 @@ def room_for_path(path: str) -> Optional[PathRoom]:
         measured = _budget_headroom()
         if measured is not None:
             allowance, budget_headroom = measured
-            headroom = min(headroom, budget_headroom)
+            if budget_headroom is not None:
+                headroom = min(headroom, budget_headroom)
     return PathRoom(headroom_bytes=headroom, allowance_bytes=allowance)
 
 

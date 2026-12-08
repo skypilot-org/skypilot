@@ -609,6 +609,25 @@ def test_a_truncated_walk_reports_no_budget_bound(roots, monkeypatch):
     assert local_disk.available_bytes() is None
 
 
+def test_a_truncated_walk_still_reports_the_allowance(monkeypatch):
+    """Admission still knows the allowance, bounded by free space alone."""
+    monkeypatch.setenv(local_disk.EPHEMERAL_STORAGE_LIMIT_ENV_VAR, str(1024**3))
+    monkeypatch.setattr(local_disk, 'scan',
+                        lambda *a, **k: _truncated_snapshot())
+    filesystem = local_disk.FilesystemUsage(mountpoint='/fs',
+                                            size_bytes=1024**4,
+                                            avail_bytes=4096,
+                                            charged_to_ephemeral=True)
+    monkeypatch.setattr(local_disk, '_filesystem_usage',
+                        lambda paths: {'/fs': filesystem})
+
+    room = local_disk.room_for_path('/fs/target')
+
+    assert room == local_disk.PathRoom(
+        headroom_bytes=4096,
+        allowance_bytes=int(1024**3 * local_disk.BUDGET_FRACTION))
+
+
 def _truncated_snapshot():
     usage = local_disk.RootUsage(path='/x',
                                  used_bytes=1024,
