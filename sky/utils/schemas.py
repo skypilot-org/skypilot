@@ -2131,6 +2131,9 @@ def get_config_schema():
                 'type': 'integer',
                 'minimum': 0,
             },
+            'network_check': {
+                'type': 'boolean',
+            },
         },
     }
 

@@ -45,6 +45,7 @@ Below is the configuration syntax and some example values. See detailed explanat
     :ref:`status_check <config-yaml-jobs-status-check>`:
       min_elapsed_seconds: 60
       min_retries: 5
+      :ref:`network_check <config-yaml-jobs-status-check-network-check>`: true
     :ref:`max_launching_jobs_per_user <config-yaml-jobs-max-launching-jobs-per-user>`: 200
     :ref:`allow_event_callback <config-yaml-jobs-allow-event-callback>`: false
     controller:
@@ -519,6 +520,27 @@ Example:
     status_check:
       min_elapsed_seconds: 600
       min_retries: 10
+
+.. _config-yaml-jobs-status-check-network-check:
+
+``jobs.status_check.network_check``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Whether the managed jobs controller checks its own network connection before each status check of a job (optional).
+
+The check sends an HTTPS ``HEAD`` request to ``https://8.8.8.8``, and to ``https://1.1.1.1`` if that fails. It does not use an HTTP proxy. If neither address answers, the controller assumes its own network is down, skips that status check and tries again about 15 seconds later, so that a network outage on the controller is not mistaken for a failed job. One successful check is shared by all jobs in a controller process for one status-check interval.
+
+On a network that blocks outbound traffic to these addresses, the check always fails and the controller never checks its jobs: they show ``RUNNING`` after they finish, and preemptions and failures are not recovered. Set this to ``false`` on such networks. The controller then checks job status directly. A status check that fails on a network error is handled like any other failed status check, within the ``min_elapsed_seconds`` and ``min_retries`` budgets above.
+
+Default: ``true``.
+
+Example:
+
+.. code-block:: yaml
+
+  jobs:
+    status_check:
+      network_check: false
 
 .. _config-yaml-jobs-max-launching-jobs-per-user:
 

@@ -48,6 +48,7 @@ from sky.skylet import constants
 from sky.skylet import job_lib
 from sky.utils import common
 from sky.utils import common_utils
+from sky.utils import schemas
 from sky.utils import status_lib
 from sky.utils.db import db_utils
 from sky.utils.plugin_extensions import LogDeliverySource
@@ -3677,6 +3678,83 @@ class TestNetworkCheckOncePerGap:
             results = asyncio.run(run_loops())
         assert results == [None, None, None]
         assert check.await_count == 1
+
+
+class TestNetworkCheckOptOut:
+    """Tests for jobs.status_check.network_check.
+
+    The network check sends HTTPS requests to fixed public addresses. On a
+    network that blocks them it always fails, and a monitor loop that
+    requires it never polls its job. Setting the key to false skips the
+    check, so the loop polls its job directly.
+    """
+
+    @staticmethod
+    def _config(value):
+        """A get_nested that answers jobs.status_check.network_check with
+        value (None: unset) and every other key with its default."""
+
+        def get_nested(keys, default_value=None, **_):
+            if keys == ('jobs', 'status_check', 'network_check'):
+                return default_value if value is None else value
+            return default_value
+
+        return patch('sky.jobs.controller.skypilot_config.get_nested',
+                     side_effect=get_nested)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('value', [None, True])
+    async def test_check_runs_by_default(self, value):
+        check = AsyncMock(side_effect=exceptions.NetworkError('down'))
+        with self._config(value), \
+             patch.object(controller_module.backend_utils,
+                          'async_check_network_connection',
+                          new=check):
+            with pytest.raises(exceptions.NetworkError):
+                await controller_module.check_network_connection()
+        assert check.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_disabled_check_sends_nothing_and_never_fails(self):
+        """With the check off, a loop returns at once even where the check
+        would fail, and leaves the process's shared check state alone."""
+        check = AsyncMock(side_effect=exceptions.NetworkError('down'))
+        with self._config(False), \
+             patch.object(controller_module.backend_utils,
+                          'async_check_network_connection',
+                          new=check):
+            for _ in range(3):
+                await controller_module.check_network_connection()
+        assert check.await_count == 0
+        assert controller_module._network_check_ok_at is None
+        assert controller_module._network_check_in_flight is None
+
+    @pytest.mark.asyncio
+    async def test_setting_is_read_at_call_time(self):
+        """The key is read on every call, so each loop follows the config of
+        the job it monitors, as the other jobs.status_check keys do."""
+        check = AsyncMock()
+        with patch.object(controller_module.backend_utils,
+                          'async_check_network_connection',
+                          new=check):
+            with self._config(False):
+                await controller_module.check_network_connection()
+            assert check.await_count == 0
+            with self._config(True):
+                await controller_module.check_network_connection()
+        assert check.await_count == 1
+
+    def test_schema_accepts_the_key(self):
+        config = {'jobs': {'status_check': {'network_check': False}}}
+        common_utils.validate_schema(config, schemas.get_config_schema(),
+                                     'Invalid config: ')
+        with pytest.raises(ValueError):
+            common_utils.validate_schema(
+                {'jobs': {
+                    'status_check': {
+                        'network_check': 'no'
+                    }
+                }}, schemas.get_config_schema(), 'Invalid config: ')
 
 
 class TestAddK8sAnnotations:

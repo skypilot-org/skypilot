@@ -125,6 +125,22 @@ _network_check_in_flight: Optional['asyncio.Task[None]'] = None
 _network_check_ok_at: Optional[float] = None
 
 
+def _network_check_enabled() -> bool:
+    """Whether monitor loops check the network before they poll their job.
+
+    The check sends HTTPS requests to fixed public addresses (see
+    backend_utils.async_check_network_connection). On a network that blocks
+    them it always fails, and a loop that requires it never polls its job.
+    jobs.status_check.network_check: false turns the check off. A poll that
+    then fails on a network error is handled like any other failed poll: it
+    is retried within the jobs.status_check budgets before the job is
+    recovered. Read on every call, like the other jobs.status_check keys,
+    so it follows the config of the job whose loop calls it.
+    """
+    return skypilot_config.get_nested(('jobs', 'status_check', 'network_check'),
+                                      True)
+
+
 def _network_check_is_fresh() -> bool:
     """Whether the last successful network check can stand in for a new one.
 
@@ -174,8 +190,13 @@ async def check_network_connection() -> None:
     A recovery strategy that owns its monitor loop
     (StrategyExecutor.monitor_task) should check the network through this
     function as well, so that its loops share the process's check.
+
+    Returns at once, without sending a request, when
+    jobs.status_check.network_check is false (see _network_check_enabled).
     """
     global _network_check_in_flight
+    if not _network_check_enabled():
+        return
     if _network_check_is_fresh():
         return
     check = _network_check_in_flight
@@ -1646,7 +1667,9 @@ class JobController:
                     logger.info(
                         'Network is not available. Retrying again in about '
                         f'{managed_job_utils.JOB_STATUS_CHECK_GAP_SECONDS} '
-                        'seconds.')
+                        'seconds. If this network blocks outbound HTTPS to '
+                        'the public addresses the check uses, set '
+                        'jobs.status_check.network_check: false.')
                     continue
 
             # A runtime observation can preserve a viable allocation even when
