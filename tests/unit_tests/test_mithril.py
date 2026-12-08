@@ -391,10 +391,11 @@ class TestMithrilLimitPrice:
                             lambda: {'it_1': {
                                 'name': 'h100-80gb.sxm.1x'
                             }})
-        monkeypatch.setattr(mithril_utils, 'get_spot_availability', lambda: [{
-            'region': 'us-central2-a',
-            'instance_type': 'it_1'
-        }])
+        monkeypatch.setattr(
+            mithril_utils, 'get_spot_availability', lambda: [{
+                'region': 'us-central2-a',
+                'instance_type': 'it_1'
+            }])
         monkeypatch.setattr(mithril_utils, '_make_request', fake_request)
         monkeypatch.setattr(mithril_utils, 'wait_for_bid',
                             lambda *args, **kwargs: ['inst_1'])
