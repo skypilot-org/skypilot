@@ -173,6 +173,8 @@ def base_variables() -> Dict[str, Any]:
         'k8s_enable_docker_all': False,
         'k8s_enable_docker_build': False,
         'k8s_docker_config_dict': None,
+        # --- Resources.make_deploy_variables ---
+        'docker_login_config': None,
         # --- backend_utils.write_cluster_config ---
         'cluster_name_on_cloud': 'sky-cluster-abc123',
         'num_nodes': 1,
@@ -482,6 +484,15 @@ CASES: Dict[str, Dict[str, Any]] = {
         },
         'preemption_hook_timeout': 300,
         'k8s_apt_mirrors': ['mirror.example.com', 'mirror2.example.com'],
+    },
+    # A password that would break the YAML if it were not quoted.
+    'docker_login': {
+        'image_id': 'registry.example.com/team/image:v1',
+        'docker_login_config': {
+            'username': 'robot$puller',
+            'password': 'p@ss: "word" #1\n{{x}}',
+            'server': 'registry.example.com',
+        },
     },
 }
 
