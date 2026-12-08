@@ -2331,3 +2331,124 @@ def test_gpu_metrics_passes_the_snapshot_to_slurm_federation(monkeypatch):
     assert [c.args[0] for c in fetch.call_args_list] == ['c1', 'c2']
     assert all(
         c.kwargs['federated'] == ['c1', 'c2'] for c in fetch.call_args_list)
+
+
+# ── memory breakdown ────────────────────────────────────────────────
+
+
+def _clone_gauge(gauge):
+    """A gauge like `gauge`, created under the current ValueClass."""
+    # pylint: disable=protected-access
+    return prom.Gauge(gauge._name,
+                      gauge._documentation,
+                      gauge._labelnames,
+                      multiprocess_mode=gauge._multiprocess_mode,
+                      registry=None)
+
+
+def test_memory_breakdown_gauges_sum_over_live_processes(tmp_path, monkeypatch):
+    """Without a pid label, each process's bytes and its 1 in the processes
+    gauge are summed per type, and a dead process drops out."""
+    monkeypatch.setenv('PROMETHEUS_MULTIPROC_DIR', str(tmp_path))
+    current_pid = {'value': 1001}
+    monkeypatch.setattr(
+        prom_values, 'ValueClass',
+        prom_values.MultiProcessValue(lambda: current_pid['value']))
+    monkeypatch.setattr(
+        metrics.metrics_utils, 'SKY_APISERVER_PROCESS_MEMORY_BREAKDOWN_BYTES',
+        _clone_gauge(
+            metrics_utils.SKY_APISERVER_PROCESS_MEMORY_BREAKDOWN_BYTES))
+    monkeypatch.setattr(
+        metrics.metrics_utils,
+        'SKY_APISERVER_PROCESS_MEMORY_BREAKDOWN_PROCESSES',
+        _clone_gauge(
+            metrics_utils.SKY_APISERVER_PROCESS_MEMORY_BREAKDOWN_PROCESSES))
+    mib = 1024 * 1024
+    samples = {
+        1001: ('worker:short', 'jemalloc', {
+            'rss_anon': 400 * mib,
+            'malloc_free': 50 * mib
+        }),
+        1002: ('worker:short', 'jemalloc', {
+            'rss_anon': 900 * mib,
+            'malloc_free': 300 * mib
+        }),
+        1003: ('server', 'jemalloc', {
+            'rss_anon': 700 * mib
+        }),
+    }
+    for pid, (process_type, allocator, values) in samples.items():
+        current_pid['value'] = pid
+        monkeypatch.setattr(metrics.memory_breakdown.SAMPLER,
+                            'sample',
+                            lambda a=allocator, v=values: (a, dict(v)))
+        metrics._report_memory_breakdown(process_type)
+
+    def value(name, **labels):
+        registry = CollectorRegistry()
+        multiprocess.MultiProcessCollector(registry, path=str(tmp_path))
+        return registry.get_sample_value(
+            f'sky_apiserver_process_memory_breakdown_{name}', labels)
+
+    assert value('bytes', type='worker:short', kind='rss_anon') == 1300 * mib
+    assert value('bytes', type='worker:short', kind='malloc_free') == 350 * mib
+    assert value('processes', type='worker:short', allocator='jemalloc') == 2
+    assert value('bytes', type='server', kind='rss_anon') == 700 * mib
+    assert value('processes', type='server', allocator='jemalloc') == 1
+
+    multiprocess.mark_process_dead(1002, str(tmp_path))
+    assert value('bytes', type='worker:short', kind='rss_anon') == 400 * mib
+    assert value('processes', type='worker:short', allocator='jemalloc') == 1
+
+
+def test_memory_breakdown_gauges_have_no_pid_label():
+    for gauge in (
+            metrics_utils.SKY_APISERVER_PROCESS_MEMORY_BREAKDOWN_BYTES,
+            metrics_utils.SKY_APISERVER_PROCESS_MEMORY_BREAKDOWN_PROCESSES):
+        # pylint: disable=protected-access
+        assert 'pid' not in gauge._labelnames
+        assert gauge._multiprocess_mode == 'livesum'
+
+
+def test_report_memory_breakdown_never_raises(monkeypatch):
+
+    def broken_sample():
+        raise RuntimeError('boom')
+
+    monkeypatch.setattr(metrics.memory_breakdown.SAMPLER, 'sample',
+                        broken_sample)
+    metrics._report_memory_breakdown('worker:long')
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_process_monitor_samples_the_memory_breakdown_once_a_minute(
+        monkeypatch, enabled):
+    """The breakdown is sampled 5 s after start and then every 60 s, not at
+    every 1 s RSS sample, and only with metrics enabled."""
+    clock = {'now': 1000.0}
+    stop = threading.Event()
+    reported_at = []
+
+    class FakeProcess:
+
+        def memory_info(self):
+            return types.SimpleNamespace(rss=1)
+
+        def cpu_times(self):
+            return types.SimpleNamespace(user=0.0, system=0.0)
+
+    def fake_sleep(_):
+        clock['now'] += 1
+        if clock['now'] >= 1000 + 200:
+            stop.set()
+
+    monkeypatch.setattr(metrics.psutil, 'Process', lambda pid: FakeProcess())
+    monkeypatch.setattr(
+        metrics, 'time',
+        types.SimpleNamespace(time=lambda: clock['now'], sleep=fake_sleep))
+    monkeypatch.setattr(metrics.metrics_utils, 'METRICS_ENABLED', enabled)
+    monkeypatch.setattr(
+        metrics, '_report_memory_breakdown',
+        lambda process_type: reported_at.append(clock['now'] - 1000))
+    metrics.process_monitor('worker:short', stop)
+    assert reported_at == ([5, 65, 125, 185] if enabled else [])

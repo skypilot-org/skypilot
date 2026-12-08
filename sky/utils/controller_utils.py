@@ -6,6 +6,7 @@ import hashlib
 import os
 import pathlib
 import re
+import shlex
 import tempfile
 import typing
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -676,6 +677,20 @@ def shared_controller_vars_to_fill(
             skypilot_config.ENV_VAR_SKYPILOT_CONFIG] = remote_user_config_path
     vars_to_fill['controller_envs'].update(env_vars)
     return vars_to_fill
+
+
+def build_env_export_cmds(envs: Dict[str, Any]) -> List[str]:
+    """Builds shlex-quoted `export` lines for the controller run script.
+
+    Used by the consolidation-mode path, which prepends these to the run script
+    executed inside the API server process. shlex.quote (not repr()): repr() of
+    a value containing ' and no " emits double quotes, inside which the shell
+    expands $(...). str() guards a YAML-sourced numeric env value.
+    """
+    return [
+        f'export {shlex.quote(str(k))}={shlex.quote(str(v))}'
+        for k, v in envs.items()
+    ]
 
 
 def controller_only_vars_to_fill(controller: Controllers) -> Dict[str, str]:

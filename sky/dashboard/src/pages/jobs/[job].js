@@ -491,6 +491,10 @@ function JobDetails({
                   jobId: parseInt(Array.isArray(jobId) ? jobId[0] : jobId),
                   jobName: detailJobData.name,
                   jobStatus,
+                  // Every task's status: for a job group, jobStatus follows
+                  // the primary tasks only, while auxiliary tasks may still
+                  // be running.
+                  taskStatuses: allTasks.map((t) => t.status),
                   isTask: !!taskContext,
                   onRefresh: handleManualRefresh,
                 }}

@@ -664,8 +664,11 @@ class CommandRunner:
         if remote_rsync_command is not None:
             rsync_command.append(
                 f'--rsync-path={shlex.quote(remote_rsync_command)}')
+        # Quoted because the command is run by a shell: a Kubernetes
+        # destination includes the context name, which may contain shell
+        # syntax.
         maybe_dest_prefix = ('' if node_destination is None else
-                             f'{node_destination}:')
+                             f'{shlex.quote(node_destination)}:')
 
         # `timeout`, when set, bounds the total wall-clock time of the rsync
         # including all retries and backoff waits, rather than each individual
@@ -1911,7 +1914,10 @@ class KubernetesCommandRunner(CommandRunner):
             skip_num_lines=skip_num_lines,
             source_bashrc=source_bashrc,
             run_in_background=run_in_background)
-        command = kubectl_base_command + [
+        # The command is joined into a string and run by a shell below, so
+        # quote each argument: the context, namespace and pod names come from
+        # the kubeconfig and the cluster and may contain shell syntax.
+        command = [shlex.quote(arg) for arg in kubectl_base_command] + [
             # It is important to use /bin/bash -c here to make sure we quote the
             # command to be run properly. Otherwise, directly appending commands
             # after '--' will not work for some commands, such as '&&', '>' etc.
@@ -2417,8 +2423,9 @@ class SlurmCommandRunner(SlurmLoginNodeCommandRunner):
 job_id=$(echo "$1" | cut -d+ -f1)
 node_list=$(echo "$1" | cut -d+ -f2)
 shift
-exec {ssh_command} srun --unbuffered --quiet --overlap {extra_srun_args}\\
-    --jobid="$job_id" --nodelist="$node_list" --nodes=1 --ntasks=1 "$@"
+exec {ssh_command} srun --propagate=NONE --unbuffered --quiet --overlap \\
+    {extra_srun_args} --jobid="$job_id" --nodelist="$node_list" \\
+    --nodes=1 --ntasks=1 "$@"
 """
             encoded_info = f'{self.job_id}+{self.slurm_node}'
             with tempfile.NamedTemporaryFile(mode='w',
@@ -2447,7 +2454,8 @@ exec {ssh_command} srun --unbuffered --quiet --overlap {extra_srun_args}\\
                                    f'{common_utils.exception_to_string(e)}')
             return
 
-        rsync_command = ('srun --unbuffered --quiet --overlap --chdir=/tmp '
+        rsync_command = ('srun --propagate=NONE --unbuffered --quiet --overlap '
+                         '--chdir=/tmp '
                          f'{extra_srun_args}'
                          f'--jobid={shlex.quote(self.job_id)} '
                          f'--nodelist={shlex.quote(self.slurm_node)} '
@@ -2505,7 +2513,10 @@ exec {ssh_command} srun --unbuffered --quiet --overlap {extra_srun_args}\\
                          f'{cmd}')
             extra_srun_args = ''
 
-        srun_cmd = ('srun --unbuffered --quiet --overlap --chdir=/tmp '
+        # --propagate=NONE: srun runs on the login node, whose resource
+        # limits (e.g. a low `ulimit -u`) must not be copied into the step.
+        srun_cmd = ('srun --propagate=NONE --unbuffered --quiet --overlap '
+                    '--chdir=/tmp '
                     f'--jobid={self.job_id} '
                     f'--nodelist={self.slurm_node} '
                     f'--nodes=1 --ntasks=1 {extra_srun_args}'
