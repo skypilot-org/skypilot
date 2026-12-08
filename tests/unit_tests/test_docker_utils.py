@@ -423,6 +423,31 @@ def test_failed_apt_update_does_not_stop_the_install(tmp_path):
     assert set(_PACKAGES) <= image.installed()
 
 
+def test_release_without_fuse3_keeps_fuse(tmp_path):
+    # Ubuntu 18.04 has `fuse` but no `fuse3` package.
+    image = _FakeImage(tmp_path)
+    result = image.run(SKY_FAKE_APT_UNAVAILABLE='fuse3')
+    assert result.returncode == 0, result.stderr
+    assert set(_PACKAGES) <= image.installed()
+    assert image.has_python3()
+    assert 'fuse' in image.installed()
+    assert 'fuse3' not in image.installed()
+
+
+def test_release_without_fuse3_and_only_fuse_missing(tmp_path):
+    image = _FakeImage(tmp_path, installed=_PACKAGES, python3_on_path=True)
+    result = image.run(SKY_FAKE_APT_UNAVAILABLE='fuse3')
+    assert result.returncode == 0, result.stderr
+    assert 'fuse' in image.installed()
+
+
+def test_failed_fuse_install_fails_the_setup(tmp_path):
+    image = _FakeImage(tmp_path)
+    result = image.run(SKY_FAKE_APT_UNAVAILABLE='fuse')
+    assert result.returncode != 0
+    assert not set(_PACKAGES) & image.installed()
+
+
 def test_failed_install_fails_the_setup(tmp_path):
     image = _FakeImage(tmp_path)
     result = image.run(SKY_FAKE_APT_UNAVAILABLE=_PACKAGES[0])

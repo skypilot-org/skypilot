@@ -17,7 +17,8 @@ Only the behaviour the SkyPilot container setup relies on is emulated:
 * ``apt-get [OPTIONS] update`` succeeds unless SKY_FAKE_APT_UPDATE_FAILS is
   set. ``apt-get [OPTIONS] install PKG...`` installs the packages with
   their dependencies from ``_DEPENDS``. Packages listed in
-  SKY_FAKE_APT_UNAVAILABLE cannot be located and fail the call.
+  SKY_FAKE_APT_UNAVAILABLE cannot be located and fail the call. With ``-s``
+  the call reports the same result but changes nothing.
 * ``fuse`` and ``fuse3`` break each other, as on Ubuntu 22.04+ and Debian
   12: asking for both in one call fails, and installing one removes the
   other (its library dependency stays, so ``libfuse2`` survives a later
@@ -102,9 +103,12 @@ def _dpkg(args: List[str]) -> int:
 
 def _apt_get(args: List[str]) -> int:
     positional = []
+    simulate = False
     i = 0
     while i < len(args):
         arg = args[i]
+        if arg in ('-s', '--simulate', '--dry-run'):
+            simulate = True
         if arg == '-o' or (arg.startswith('-') and arg[-1] == 'o' and
                            not arg.startswith('--')):
             i += 2  # `-o Key=Value` and combined forms like `-yo`.
@@ -117,7 +121,12 @@ def _apt_get(args: List[str]) -> int:
         return 1
     command, packages = positional[0], positional[1:]
     with open(os.environ['SKY_FAKE_APT_LOG'], 'a', encoding='utf-8') as f:
-        f.write(json.dumps({'command': command, 'packages': packages}) + '\n')
+        f.write(
+            json.dumps({
+                'command': command,
+                'packages': packages,
+                'simulate': simulate
+            }) + '\n')
 
     if command == 'update':
         if os.environ.get('SKY_FAKE_APT_UPDATE_FAILS'):
@@ -136,6 +145,8 @@ def _apt_get(args: List[str]) -> int:
         print('E: Unable to correct problems, you have held broken packages.',
               file=sys.stderr)
         return 100
+    if simulate:
+        return 0
 
     db = _load()
     for pkg in packages:

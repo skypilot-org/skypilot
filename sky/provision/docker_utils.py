@@ -61,6 +61,9 @@ CONTAINER_PACKAGES = 'rsync curl wget patch openssh-server'
 #   `fuse` first and then `fuse3` with the rest. apt's Breaks resolution then
 #   removes the `fuse` package but keeps `libfuse2`, so both ABIs end up
 #   available. The two apt calls are deliberate: one call for both fails.
+#   Ubuntu 18.04 has no `fuse3` package, and asking apt for a package it
+#   cannot locate fails the whole call, so `fuse3` is requested only when a
+#   simulated install (`apt-get -s`) finds it; otherwise `fuse` stays.
 # * The lock serialises concurrent setups (e.g. several SkyPilot processes
 #   provisioning the same node). `apt-get update` failing is tolerated
 #   because it fails as a whole when any one configured repository is
@@ -86,13 +89,18 @@ CONTAINER_PACKAGES_INSTALL_SCRIPT = (
     'installed "$pkg" || missing="$missing $pkg"; done; '
     'command -v python3 >/dev/null 2>&1 || missing="$missing python3-pip"; '
     'fuse_first=""; '
-    'if ! installed fuse && ! installed fuse3; then '
-    'fuse_first=fuse; missing="$missing fuse3"; fi; '
+    'if ! installed fuse && ! installed fuse3; then fuse_first=fuse; fi; '
     'if [ -z "$fuse_first$missing" ]; then exit 0; fi; '
-    '{ apt-get -yq update || echo "apt-get update failed; '
-    'continuing with the existing package index"; } && '
-    '{ [ -z "$fuse_first" ] || '
-    'apt-get -o DPkg::Options::=--force-confnew install -y $fuse_first; } && '
+    'apt-get -yq update || echo "apt-get update failed; '
+    'continuing with the existing package index"; '
+    'if [ -n "$fuse_first" ]; then '
+    'apt-get -o DPkg::Options::=--force-confnew install -y $fuse_first '
+    '|| exit $?; '
+    'if apt-get -s install fuse3 >/dev/null 2>&1; then '
+    'missing="$missing fuse3"; '
+    'else echo "fuse3 is not available from the configured repositories; '
+    'keeping fuse"; fi; fi; '
+    '[ -z "$missing" ] || '
     'apt-get -o DPkg::Options::=--force-confnew install -y $missing')
 CONTAINER_PACKAGES_INSTALL_CMD = (
     f'bash -lc {shlex.quote(CONTAINER_PACKAGES_INSTALL_SCRIPT)}')
