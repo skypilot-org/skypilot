@@ -18,7 +18,9 @@ _NO_MIN_CPUS_NODE = object()
 
 # Options that legitimately set the per-node CPU minimum (MinCPUsNode);
 # an underscore spelling is normalized like _build_custom_sbatch_directives
-# normalizes it.
+# normalizes it. gpus-per-task and tres-per-task make Slurm infer the tasks
+# per node from the per-node GPU count, multiplying the CPUs per task into
+# the minimum.
 _MIN_CPUS_NODE_OPTIONS = [
     'ntasks',
     'ntasks-per-node',
@@ -27,6 +29,10 @@ _MIN_CPUS_NODE_OPTIONS = [
     'ntasks-per-core',
     'ntasks-per-gpu',
     'ntasks-per-tres',
+    'gpus-per-task',
+    'gpus_per_task',
+    'tres-per-task',
+    'tres_per_task',
     'mincpus',
 ]
 
@@ -34,6 +40,7 @@ _MIN_CPUS_NODE_OPTIONS = [
 def _client(cpus_per_task='4',
             num_nodes='1',
             min_cpus_node=None,
+            over_subscribe='OK',
             job_state='PENDING',
             reason='JobHeldUser',
             priority=None):
@@ -48,6 +55,8 @@ def _client(cpus_per_task='4',
         'Priority': priority,
         'CPUs/Task': cpus_per_task,
         'NumNodes': num_nodes,
+        # 'NO' is the whole-node case; anything else shares nodes.
+        'OverSubscribe': over_subscribe,
     }
     if min_cpus_node is None:
         # The batch script sends no --ntasks* options, so Slurm reports the
@@ -249,6 +258,90 @@ def test_unset_option_does_not_skip_the_min_cpus_node_check(value):
     with pytest.raises(exceptions.ProvisionUnsupportedError,
                        match='8 CPUs per node instead of the 4 requested'):
         _check(client, sbatch_options={'ntasks-per-node': value})
+    client.cancel_job.assert_called_once_with('123')
+    client.release_job.assert_not_called()
+
+
+@pytest.mark.parametrize('value', [None, False])
+def test_unset_gpus_per_task_does_not_skip_the_min_cpus_node_check(value):
+    client = _client(min_cpus_node='8')
+    with pytest.raises(exceptions.ProvisionUnsupportedError,
+                       match='8 CPUs per node instead of the 4 requested'):
+        _check(client, sbatch_options={'gpus-per-task': value})
+    client.cancel_job.assert_called_once_with('123')
+    client.release_job.assert_not_called()
+
+
+# --- A whole-node job is not checked for its CPU counts. ---
+
+
+def test_whole_node_job_with_raised_min_cpus_node_is_released():
+    # Slurm <= 24.11.0 raises MinCPUsNode for a per-node --mem under a per-CPU
+    # MaxMemPerCPU even when the job gets whole nodes (OverSubscribe=NO: user
+    # --exclusive, or an exclusive partition). An exclusive job is allocated
+    # and billed for every CPU on each node either way.
+    client = _client(min_cpus_node='8', over_subscribe='NO')
+    _check(client)
+    client.release_job.assert_called_once_with('123')
+    client.cancel_job.assert_not_called()
+
+
+def test_whole_node_job_with_raised_cpus_per_task_is_released():
+    # Slurm 25.05 also raises CPUs/Task there.
+    client = _client(cpus_per_task='8', over_subscribe='NO')
+    _check(client)
+    client.release_job.assert_called_once_with('123')
+    client.cancel_job.assert_not_called()
+
+
+def test_whole_node_job_with_unparseable_cpus_is_released():
+    # The CPU fields are not even parsed for a whole-node job.
+    client = _client(cpus_per_task='N/A',
+                     min_cpus_node='N/A',
+                     over_subscribe='NO')
+    _check(client)
+    client.release_job.assert_called_once_with('123')
+    client.cancel_job.assert_not_called()
+
+
+def test_whole_node_job_with_changed_node_count_is_refused():
+    # The node count is the job's shape whatever its exclusivity.
+    client = _client(num_nodes='2', over_subscribe='NO')
+    with pytest.raises(exceptions.ProvisionUnsupportedError,
+                       match='2 nodes instead of the 1 requested'):
+        _check(client)
+    client.cancel_job.assert_called_once_with('123')
+    client.release_job.assert_not_called()
+
+
+def test_whole_node_job_with_unparseable_node_count_is_refused():
+    client = _client(num_nodes='2+', over_subscribe='NO')
+    with pytest.raises(exceptions.ProvisionUnsupportedError,
+                       match='Could not read the shape'):
+        _check(client)
+    client.cancel_job.assert_called_once_with('123')
+    client.release_job.assert_not_called()
+
+
+@pytest.mark.parametrize('over_subscribe', ['USER', 'MCS', 'TOPO', 'OK', 'YES'])
+def test_sharing_job_with_raised_min_cpus_node_is_refused(over_subscribe):
+    # --exclusive=user/mcs/topo prints USER/MCS/TOPO and is not whole-node;
+    # nor are OK, YES or a missing field.
+    client = _client(min_cpus_node='8', over_subscribe=over_subscribe)
+    with pytest.raises(exceptions.ProvisionUnsupportedError,
+                       match='8 CPUs per node instead of the 4 requested'):
+        _check(client)
+    client.cancel_job.assert_called_once_with('123')
+    client.release_job.assert_not_called()
+
+
+def test_job_without_over_subscribe_field_is_checked_for_cpus():
+    # Older Slurm, or a field dropped from the output: not whole-node.
+    client = _client(min_cpus_node='8', over_subscribe=None)
+    del client.get_job_fields.return_value['OverSubscribe']
+    with pytest.raises(exceptions.ProvisionUnsupportedError,
+                       match='8 CPUs per node instead of the 4 requested'):
+        _check(client)
     client.cancel_job.assert_called_once_with('123')
     client.release_job.assert_not_called()
 
