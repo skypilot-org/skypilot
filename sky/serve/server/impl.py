@@ -645,8 +645,9 @@ def _up(
 ) -> Tuple[str, str]:
     """``up`` after the admin policy is applied."""
     noun = 'pool' if pool else 'service'
-    backend_utils.check_request_keeps_server_credentials(
-        dag.tasks[:1], mutated_user_config)
+    backend_utils.check_request_keeps_server_credentials(dag.tasks[:1],
+                                                         mutated_user_config,
+                                                         any_cloud=True)
     dag.resolve_and_validate_volumes()
     dag.pre_mount_volumes()
     task = dag.tasks[0]

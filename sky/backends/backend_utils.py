@@ -1067,8 +1067,8 @@ def _reachable_identities(value: Any, default: str) -> List[Tuple[str, Any]]:
     return reachable
 
 
-def _refuse_loosening_credential_upload_at_submit(
-        task: 'task_lib.Task') -> None:
+def _refuse_loosening_credential_upload_at_submit(task: 'task_lib.Task',
+                                                  any_cloud: bool) -> None:
     """Submit-time counterpart of `_refuse_loosening_credential_upload`, for
     every cloud but Kubernetes and SSH (see Kubernetes'
     check_request_keeps_server_identity).
@@ -1110,12 +1110,18 @@ def _refuse_loosening_credential_upload_at_submit(
         if all(identity == lc for _, identity in server_identities):
             continue
         for resources in task.resources:
-            if (resources.cloud is not None and
-                    not resources.cloud.is_same_cloud(cloud)):
+            # Modal S3 mounts copy the AWS credentials into a Modal Secret.
+            pinned_elsewhere = (resources.cloud is not None and
+                                not resources.cloud.is_same_cloud(cloud) and
+                                not (isinstance(cloud, clouds.AWS) and
+                                     isinstance(resources.cloud, clouds.Modal)))
+            if pinned_elsewhere and not any_cloud:
                 continue
-            identities = _reachable_identities(
-                requested(cloud_str, resources.cluster_config_overrides),
-                default)
+            # An update that moves it re-checks its new task's overrides.
+            overrides = (None if pinned_elsewhere else
+                         resources.cluster_config_overrides)
+            identities = _reachable_identities(requested(cloud_str, overrides),
+                                               default)
             if (identities != server_identities and
                     any(identity == lc for _, identity in identities)):
                 loosened.append(cloud)
@@ -1124,23 +1130,25 @@ def _refuse_loosening_credential_upload_at_submit(
         raise _credential_loosening_error(loosened)
 
 
-def check_request_keeps_server_credentials(
-        tasks: Iterable['task_lib.Task'],
-        config: Optional[config_utils.Config] = None) -> None:
+def check_request_keeps_server_credentials(tasks: Iterable['task_lib.Task'],
+                                           config: Optional[
+                                               config_utils.Config] = None,
+                                           any_cloud: bool = False) -> None:
     """Raises if a non-admin's managed job or service would upload the API
     server's credentials where the server's own config would not.
 
     Checked when it is submitted: its config travels to its controller, which
     reads it as its server config, so its launches are not refused there.
     `config` is the config the controller gets (the admin policy's output);
-    it is checked as the requester's own.
+    it is checked as the requester's own. `any_cloud` ignores the clouds the
+    tasks pin, for services: an update can change them but not the config.
     """
     with (skypilot_config.replace_skypilot_config_in_process(config)
           if config is not None else contextlib.nullcontext()):
         clouds.Kubernetes.check_request_keeps_server_identity()
         for task in tasks:
             clouds.Kubernetes.check_task_keeps_server_identity(task)
-            _refuse_loosening_credential_upload_at_submit(task)
+            _refuse_loosening_credential_upload_at_submit(task, any_cloud)
 
 
 # TODO: too many things happening here - leaky abstraction. Refactor.

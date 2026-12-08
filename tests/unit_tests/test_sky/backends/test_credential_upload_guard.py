@@ -13,6 +13,7 @@ from sky import clouds
 from sky import exceptions
 from sky import skypilot_config
 from sky.backends import backend_utils
+from sky.provision.modal import modal_utils
 from sky.serve.server import impl as serve_impl
 from sky.skylet import constants
 from sky.users import permission
@@ -308,7 +309,7 @@ def _task(cloud=None, task_config=None):
     return task
 
 
-def _submit(task, client_config=None, policy=None):
+def _submit(task, client_config=None, policy=None, any_cloud=False):
     with mock.patch.object(clouds.Kubernetes,
                            'existing_allowed_contexts',
                            return_value=[_CTX]), \
@@ -320,7 +321,8 @@ def _submit(task, client_config=None, policy=None):
             config = skypilot_config.to_dict()
             for cloud, values in policy.items():
                 config.setdefault(cloud, {}).update(values)
-        backend_utils.check_request_keeps_server_credentials([task], config)
+        backend_utils.check_request_keeps_server_credentials(
+            [task], config, any_cloud=any_cloud)
 
 
 class TestSubmit:
@@ -346,6 +348,26 @@ class TestSubmit:
             _submit(_task(clouds.Azure(), _ri('azure', _LC)))
         # Pinned elsewhere, Azure is not the launch cloud.
         _submit(_task(clouds.GCP(), _ri('azure', _LC)))
+
+    def test_modal_counts_as_an_aws_cluster(self, server_config, caller):
+        # Its S3 mounts copy the AWS credentials into a Modal Secret, which a
+        # dedicated controller would allow.
+        server_config(_ri('aws', _SA))
+        caller(False)
+        with pytest.raises(exceptions.InvalidCloudConfigs, match='for AWS'):
+            _submit(_task(clouds.Modal()), client_config=_ri('aws', _LC))
+        _submit(_task(clouds.GCP()), client_config=_ri('aws', _LC))
+
+    def test_a_service_is_checked_for_every_cloud(self, server_config, caller):
+        # An update can move it to AWS, but keeps the config sent at `up`.
+        server_config(_ri('aws', _SA))
+        caller(False)
+        with pytest.raises(exceptions.InvalidCloudConfigs, match='for AWS'):
+            _submit(_task(clouds.GCP()),
+                    client_config=_ri('aws', _LC),
+                    any_cloud=True)
+        # The task's own overrides travel with its cloud, and are re-checked.
+        _submit(_task(clouds.GCP(), _ri('aws', _LC)), any_cloud=True)
 
     def test_a_task_override_of_no_upload_is_not_refused(
             self, server_config, caller):
@@ -444,4 +466,44 @@ def test_serve_up_checks_the_policy_output():
                            side_effect=_Checked) as check:
         with pytest.raises(_Checked):
             serve_impl._up(dag, mutated, 'svc', False, None)  # pylint: disable=protected-access
-    check.assert_called_once_with(['first'], mutated)
+    check.assert_called_once_with(['first'], mutated, any_cloud=True)
+
+
+class TestModalS3Mount:
+    """An S3 mount on Modal copies the API server's AWS keys into a Secret."""
+
+    @pytest.fixture(autouse=True)
+    def _has_credentials(self, monkeypatch):
+        monkeypatch.setattr(modal_utils, '_has_aws_credentials', lambda: True)
+
+    def _mount(self, client_config=None, workspace=None):
+        with skypilot_config.local_active_workspace_ctx(
+                workspace or constants.SKYPILOT_DEFAULT_WORKSPACE), \
+                skypilot_config.override_skypilot_config(client_config):
+            modal_utils._check_bucket_mount_credentials('S3')  # pylint: disable=protected-access
+
+    def test_a_non_admin_cannot_loosen(self, server_config, caller):
+        server_config(_ri('aws', _SA))
+        caller(False)
+        with pytest.raises(exceptions.ResourcesUnavailableError,
+                           match='must not be copied'):
+            self._mount(client_config=_ri('aws', _LC))
+
+    def test_an_admin_can(self, server_config, caller):
+        server_config(_ri('aws', _SA))
+        caller(True)
+        self._mount(client_config=_ri('aws', _LC))
+
+    def test_the_default_allows_it(self, server_config, caller):
+        server_config({})
+        caller(False)
+        self._mount()
+        with pytest.raises(exceptions.ResourcesUnavailableError):
+            self._mount(client_config=_ri('aws', _NO_UPLOAD))
+
+    def test_the_workspace_value_counts(self, server_config, caller):
+        server_config(TestLaunch._WORKSPACES)  # pylint: disable=protected-access
+        caller(False)
+        self._mount(workspace='ws-b')
+        with pytest.raises(exceptions.ResourcesUnavailableError):
+            self._mount(client_config=_ri('aws', _LC), workspace='ws-a')
