@@ -5045,6 +5045,75 @@ class TestAdjustResourcesToAllocatable:
         assert cpus < 128.0
         assert mem < 1024.0
 
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_allocatable_capacity_gap_clamps(self, mock_nodes):
+        """A request falling between a node's allocatable and capacity
+        must clamp: the node is nominally bigger than the request, but
+        the pod cannot fit within allocatable."""
+        mock_nodes.return_value = [
+            _make_node('128', '1024Gi', '120', '950Gi'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(125.0, 960.0, 'ctx')
+        # 120 - 128 * 0.1 = 107.2
+        assert cpus == pytest.approx(107.2)
+        # 950 - 1024 * 0.05 = 898.8
+        assert mem == pytest.approx(898.8)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_allocatable_gap_clamps_per_resource(self, mock_nodes):
+        """In the gap, each resource clamps independently: a resource
+        that already fits within allocatable is left unchanged."""
+        mock_nodes.return_value = [
+            _make_node('128', '1024Gi', '120', '950Gi'),
+        ]
+        # CPU is in the gap (120 < 125 < 128); memory fits within
+        # allocatable (900 < 950).
+        cpus, mem = utils.adjust_resources_to_allocatable(125.0, 900.0, 'ctx')
+        assert cpus == pytest.approx(107.2)
+        assert mem == 900.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_fitting_larger_node_skips_clamping(self, mock_nodes):
+        """A node whose allocatable fits the request returns it
+        unchanged, even if another node cannot fit it."""
+        mock_nodes.return_value = [
+            _make_node('8', '32Gi', '7.91', '28Gi'),
+            _make_node('128', '1024Gi', '120', '950Gi'),
+        ]
+        result = utils.adjust_resources_to_allocatable(4.0, 16.0, 'ctx')
+        assert result == (4.0, 16.0)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_request_beyond_capacity_not_clamped(self, mock_nodes):
+        """A resource no node is big enough to host is never clamped:
+        shrinking it cannot make the pod schedulable, and the original
+        request must be allowed to fail over."""
+        mock_nodes.return_value = [
+            _make_node('128', '1024Gi', '120', '950Gi'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(200.0, 900.0, 'ctx')
+        assert cpus == 200.0
+        # Memory fits within allocatable, so it is left unchanged too.
+        assert mem == 900.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_node_too_small_in_one_dimension_does_not_contribute(
+            self, mock_nodes):
+        """A node whose capacity cannot accommodate the request in both
+        dimensions can never host the pod, so it must not inform the
+        clamp even for the dimension it does fit."""
+        mock_nodes.return_value = [
+            # Exact CPU match with heavy overhead, but memory capacity
+            # far below the request: not a target.
+            _make_node('8', '1Gi', '4000m', '900Mi', name='small-mem'),
+            _make_node('8', '32Gi', '7910m', '28Gi', name='exact'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(8.0, 32.0, 'ctx')
+        # Clamp comes only from the exact node: 7.91 - 8 * 0.1 = 7.11.
+        # Had the small-memory node contributed, CPU would be 4 - 0.8.
+        assert cpus == pytest.approx(7.11)
+        assert mem == pytest.approx(28 - 32 * 0.05)
+
 
 class TestAdjustResourcesToAllocatableAccelerators:
     """Accelerator-aware node filtering in adjust_resources_to_allocatable."""
@@ -5107,6 +5176,37 @@ class TestAdjustResourcesToAllocatableAccelerators:
                 accelerator_type='H100',
                 accelerator_count=8)
         assert result == (128.0, 1024.0)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_gpu_node_allocatable_gap_clamps(self, mock_nodes):
+        """Regression test: the GPU node matches memory exactly but
+        exceeds the CPU request only in total capacity, with allocatable
+        CPU below it. The request must clamp even though no candidate
+        node has exactly-matching CPU capacity -- pre-fix, only a
+        foreign CPU-only node exactly matching the CPU request could
+        accidentally supply that clamp."""
+        mock_nodes.return_value = [
+            _make_node('10',
+                       '32Gi',
+                       '7910m',
+                       '30Gi',
+                       labels={'accelerator': 'H100'},
+                       gpu_allocatable='8',
+                       name='h100-node'),
+            # CPU-only node exactly matching the CPU request: excluded
+            # by the accelerator filter, it must not inform the clamp.
+            _make_node('8', '64Gi', '7910m', '62Gi', name='cpu-node'),
+        ]
+        with self._patch_gpu_labels(['H100']), self._patch_gpu_resource_key():
+            cpus, mem = utils.adjust_resources_to_allocatable(
+                8.0, 32.0, 'ctx', accelerator_type='H100', accelerator_count=8)
+        # 7.91 - 10 * 0.1 = 6.91
+        assert cpus == pytest.approx(6.91)
+        # 30 - 32 * 0.05 = 28.4
+        assert mem == pytest.approx(28.4)
+        # The clamped pod fits within the GPU node's allocatable.
+        assert cpus <= 7.91
+        assert mem <= 30.0
 
     @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
     def test_gpu_request_ignores_other_gpu_skus(self, mock_nodes):

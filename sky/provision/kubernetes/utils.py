@@ -3355,12 +3355,13 @@ def adjust_resources_to_allocatable(
     tpu_multi_host_shape: Optional[TPUMultiHostShape] = None,
 ) -> Tuple[float, float]:
     """Clamps resource requests to the minimum allocatable values across
-    nodes whose capacity matches the request.
+    nodes that can host the pod.
 
     Each K8s node reserves resources for system services (kubelet,
     kube-system pods, eviction thresholds). When a user requests
-    resources that match a node's total capacity, the pod may fail to
-    schedule because the allocatable amount is less than capacity.
+    resources that match a node's total capacity -- or fall between its
+    allocatable and its capacity -- the pod fails to schedule because
+    the allocatable amount is less than the request.
 
     Only nodes the pod can actually schedule on take part in the check:
     nodes that are ready, and -- when the request asks for accelerators --
@@ -3373,13 +3374,18 @@ def adjust_resources_to_allocatable(
     capacity-to-allocatable overhead is a static property of the node's
     shape that holds again once it is uncordoned.
 
-    CPU and memory are evaluated independently. A node contributes its
-    allocatable CPU if its CPU capacity matches the request, and its
-    allocatable memory if its memory capacity matches the request.
-    Nodes that don't match either resource are ignored. The final
-    clamped values are the minimums across all contributing nodes for
-    each resource, ensuring the pod can schedule on the node with the
-    most system overhead.
+    If any candidate node can fit the unclamped request within its
+    allocatable CPU and memory, the request is returned unchanged: the
+    user gets the full resources they asked for. Otherwise, a node
+    contributes to the clamp only if its capacity can accommodate the
+    request in both dimensions -- a node too small to ever host the pod
+    is not a target -- and it contributes for each resource whose
+    request exceeds its allocatable. The final clamped values are the
+    minimums across all contributing nodes for each resource, ensuring
+    the pod can schedule on the node with the most system overhead. A
+    resource no candidate node is big enough to host is never clamped:
+    the pod then cannot schedule however small it is shrunk, and the
+    unmodified request must be allowed to fail over to other clouds.
 
     Args:
         cpus: Requested CPU count.
@@ -3413,11 +3419,13 @@ def adjust_resources_to_allocatable(
         # on.
         return cpus, mem
 
-    # If any node has strictly more capacity than requested for both
+    # If any node can fit the unclamped request within its allocatable
     # CPU and memory, the scheduler can place the pod there without
-    # clamping. A cordoned node accepts no new pods, so it cannot vouch
-    # for the request fitting -- but it is still part of the exact-match
-    # clamping below.
+    # clamping. Note allocatable, not capacity: a request that falls in
+    # the gap between the two does not fit even though the node is
+    # nominally bigger. A cordoned node accepts no new pods, so it
+    # cannot vouch for the request fitting -- but it is still part of
+    # the clamping below.
     min_clamp_cpu: Optional[float] = None
     min_clamp_mem: Optional[float] = None
     for node in candidate_nodes:
@@ -3427,25 +3435,28 @@ def adjust_resources_to_allocatable(
             node.status.capacity.get('memory', '0'),
             unit='G',
         )
-        if (not node.is_cordoned() and node_cap_cpu > cpus + 0.01 and
-                node_cap_mem > mem + 0.01):
+        node_alloc_cpu = parse_cpu_or_gpu_resource_to_float(
+            node.status.allocatable.get('cpu', '0'))
+        node_alloc_mem = parse_memory_resource(node.status.allocatable.get(
+            'memory', '0'),
+                                               unit='G')
+        if (not node.is_cordoned() and node_alloc_cpu >= cpus - 0.01 and
+                node_alloc_mem >= mem - 0.01):
             return cpus, mem
-        # Collect allocatable values independently from exact-match
-        # nodes: a node contributes its allocatable CPU if its CPU
-        # capacity matches the request, and likewise for memory.
-        cpu_matches = abs(node_cap_cpu - cpus) < 0.01
-        mem_matches = abs(node_cap_mem - mem) < 0.01
-        if cpu_matches:
-            alloc_cpu = parse_cpu_or_gpu_resource_to_float(
-                node.status.allocatable.get('cpu', '0'))
-            clamp_cpu = alloc_cpu - node_cap_cpu * 0.1
+        # A node too small to ever host the pod is not a target, so it
+        # does not inform the clamp.
+        if (node_cap_cpu < cpus - 0.01 or node_cap_mem < mem - 0.01):
+            continue
+        # Collect allocatable values independently: a node contributes
+        # its clamp for each resource whose request does not fit within
+        # its allocatable. This covers both exact capacity matches and
+        # requests falling between allocatable and capacity.
+        if node_alloc_cpu < cpus - 0.01:
+            clamp_cpu = node_alloc_cpu - node_cap_cpu * 0.1
             if min_clamp_cpu is None or clamp_cpu < min_clamp_cpu:
                 min_clamp_cpu = clamp_cpu
-        if mem_matches:
-            alloc_mem = parse_memory_resource(node.status.allocatable.get(
-                'memory', '0'),
-                                              unit='G')
-            clamp_mem = alloc_mem - node_cap_mem * 0.05
+        if node_alloc_mem < mem - 0.01:
+            clamp_mem = node_alloc_mem - node_cap_mem * 0.05
             if min_clamp_mem is None or clamp_mem < min_clamp_mem:
                 min_clamp_mem = clamp_mem
 
