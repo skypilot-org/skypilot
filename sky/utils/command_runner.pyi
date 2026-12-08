@@ -24,6 +24,10 @@ ALIAS_SUDO_TO_EMPTY_FOR_ROOT_CMD: str
 DEFAULT_SSH_CONTROL_NAME: str
 
 
+def validate_username_is_shell_safe(user: str, kind: str) -> None:
+    ...
+
+
 def wrap_command_as_user(argv: List[str],
                          user: str,
                          use_sudo: bool = ...) -> str:

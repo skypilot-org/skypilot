@@ -1,6 +1,7 @@
 """Util constants/functions for the backends."""
 import asyncio
 import collections
+import contextlib
 from datetime import datetime
 from datetime import timezone
 import enum
@@ -22,8 +23,8 @@ import tempfile
 import threading
 import time
 import typing
-from typing import (Any, Callable, Deque, Dict, IO, Iterator, List, Optional,
-                    Sequence, Set, Tuple, TypeVar, Union)
+from typing import (Any, Callable, Deque, Dict, IO, Iterable, Iterator, List,
+                    Optional, Sequence, Set, Tuple, TypeVar, Union)
 import uuid
 
 import aiohttp
@@ -48,6 +49,7 @@ from sky.adaptors import common as adaptors_common
 from sky.jobs import utils as managed_job_utils
 from sky.provision import common as provision_common
 from sky.provision import instance_setup
+from sky.provision.kubernetes import constants as k8s_constants
 from sky.provision.kubernetes import instance as k8s_instance
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.provision.modal import modal_utils
@@ -57,11 +59,14 @@ from sky.skylet import autostop_lib
 from sky.skylet import constants
 from sky.skylet import runtime_utils
 from sky.usage import usage_lib
+from sky.users import permission
+from sky.users import rbac
 from sky.utils import auth_utils
 from sky.utils import cluster_utils
 from sky.utils import command_runner
 from sky.utils import common
 from sky.utils import common_utils
+from sky.utils import config_utils
 from sky.utils import context as context_lib
 from sky.utils import context_utils
 from sky.utils import controller_utils
@@ -203,7 +208,7 @@ _RAY_VERSION_KEY = 'sky_ray_version'
 # cluster is on 2.9.3 -- the pinned version had not changed in 2.5 years.
 # TODO(hailong): one-shot migration constant; drop it once no marker-less
 # clusters remain (every cluster launched from this release on carries one).
-_LEGACY_RAY_VERSION = '2.9.3'
+_LEGACY_RAY_VERSION = constants.SKY_LEGACY_RAY_VERSION
 # For these keys, don't use the old yaml's version and instead use the new yaml's.
 #  - zone: The zone field of the old yaml may be '1a,1b,1c' (AWS) while the actual
 #    zone of the launched cluster is '1a'. If we restore, then on capacity errors
@@ -296,12 +301,6 @@ _TUNNEL_OUTPUT_TAIL_LINES = 100
 
 def _caller_is_viewer() -> bool:
     """Return True iff the executor worker is acting for a viewer user."""
-    # pylint: disable=import-outside-toplevel
-    # In-function import to avoid pulling the permission service into
-    # processes that never need it (e.g. the controller image's CLI
-    # entry point), which would also drag in casbin's import cost.
-    from sky.users import permission
-    from sky.users import rbac as rbac_mod
     user_id = os.environ.get(constants.USER_ID_ENV_VAR)
     if not user_id:
         return False
@@ -314,8 +313,8 @@ def _caller_is_viewer() -> bool:
     except Exception:  # pylint: disable=broad-except
         return False
     # Admin wins over viewer when both roles are present.
-    return (rbac_mod.RoleName.VIEWER.value in roles and
-            rbac_mod.RoleName.ADMIN.value not in roles)
+    return (rbac.RoleName.VIEWER.value in roles and
+            rbac.RoleName.ADMIN.value not in roles)
 
 
 def is_command_length_over_limit(command: str, quote_levels: int = 2) -> bool:
@@ -441,9 +440,9 @@ def _optimize_file_mounts(tmp_yaml_path: str) -> None:
         # cp <local_src> <local_runtime_files_dir>/<unique name of local_src>.
         full_local_src = str(pathlib.Path(local_src).expanduser())
         unique_name = local_source_to_unique_name[local_src]
-        # !r to add quotes for paths containing spaces.
         subprocess.run(
-            f'cp -r {full_local_src!r} {local_runtime_files_dir}/{unique_name}',
+            f'cp -r {shlex.quote(full_local_src)} '
+            f'{local_runtime_files_dir}/{unique_name}',
             shell=True,
             check=True)
 
@@ -473,7 +472,7 @@ def path_size_megabytes(path: str) -> int:
                 shlex.quote(str(resolved_path / command_runner.GIT_EXCLUDE)))
     rsync_command = (f'rsync {command_runner.RSYNC_DISPLAY_OPTION} '
                      f'{rsync_filter} '
-                     f'{git_exclude_filter} --dry-run {path!r}')
+                     f'{git_exclude_filter} --dry-run {shlex.quote(path)}')
     rsync_output = ''
     try:
         # rsync sometimes fails `--dry-run` for MacOS' rsync build, however this function is only used to display
@@ -813,12 +812,14 @@ def get_expirable_clouds(
 
         local_credential_expiring = cloud.can_credential_expire()
         if isinstance(remote_identities, str):
-            if remote_identities == local_credentials_value and local_credential_expiring:
+            if schemas.canonical_remote_identity(
+                    remote_identities
+            ) == local_credentials_value and local_credential_expiring:
                 expirable_clouds.append(cloud)
         elif isinstance(remote_identities, list):
             for profile in remote_identities:
-                if list(profile.values(
-                ))[0] == local_credentials_value and local_credential_expiring:
+                if schemas.canonical_remote_identity(list(profile.values(
+                ))[0]) == local_credentials_value and local_credential_expiring:
                     expirable_clouds.append(cloud)
                     break
     return expirable_clouds
@@ -867,6 +868,300 @@ def _reject_not_ready_volume(volume_name: str, record: Dict[str, Any],
         f'or {remove_hint}.')
 
 
+def _check_cluster_queue(cloud: str, queue: Optional[str]) -> None:
+    """Checks that the queue a cluster will run in is allowed."""
+    try:
+        skypilot_config.check_active_workspace_queue(cloud, queue)
+    except ValueError as e:
+        with ux_utils.print_exception_no_traceback():
+            raise exceptions.QueueNotAllowedError(str(e)) from None
+
+
+def _credential_upload_identity(
+        cloud: clouds.Cloud, region: clouds.Region, cluster_name: str,
+        to_provision: 'resources_lib.Resources',
+        server_only: bool) -> Tuple[str, Set[clouds.Cloud]]:
+    """The launch cloud's remote identity, and the clouds whose local
+    credentials are not uploaded to the cluster.
+
+    With `server_only`, from the server's own config: no client layer, task
+    override or admin policy output.
+    """
+    # Remote identity handling can have 4 cases:
+    # 1. LOCAL_CREDENTIALS (default for most clouds): Upload local credentials
+    # 2. SERVICE_ACCOUNT: SkyPilot creates and manages a service account
+    # 3. Custom service account: Use specified service account
+    # 4. NO_UPLOAD: Do not upload any credentials
+    #
+    # We need to upload credentials only if LOCAL_CREDENTIALS is specified. In
+    # other cases, we exclude the cloud from credential file uploads after
+    # running required checks.
+    excluded_clouds: Set[clouds.Cloud] = set()
+
+    def get_remote_identity(cloud_str: str,
+                            override_configs: Optional[Dict[str, Any]]) -> Any:
+        if server_only:
+            return skypilot_config.get_server_workspace_region_config(
+                cloud=cloud_str,
+                region=region.name,
+                keys=('remote_identity',),
+                default_value=None)
+        return skypilot_config.get_effective_workspace_region_config(
+            cloud=cloud_str,
+            region=region.name,
+            keys=('remote_identity',),
+            default_value=None,
+            override_configs=override_configs)
+
+    remote_identity_config = get_remote_identity(
+        str(cloud).lower(), to_provision.cluster_config_overrides)
+    remote_identity = schemas.get_default_remote_identity(str(cloud).lower())
+    if isinstance(remote_identity_config, str):
+        remote_identity = remote_identity_config
+    if isinstance(remote_identity_config, list):
+        # Some clouds (e.g., AWS) support specifying multiple service accounts
+        # chosen based on the cluster name. Do the matching here to pick the
+        # correct one.
+        for profile in remote_identity_config:
+            if fnmatch.fnmatchcase(cluster_name, list(profile.keys())[0]):
+                remote_identity = list(profile.values())[0]
+                break
+    # The templates compare the identity exactly.
+    remote_identity = schemas.canonical_remote_identity(remote_identity)
+    if (not server_only and isinstance(cloud, clouds.Kubernetes) and
+            not isinstance(to_provision.kubernetes_identity, str) and
+            not common.is_controller_name(cluster_name) and
+            clouds.Kubernetes.task_requests_none(
+                region.name, to_provision.cluster_config_overrides)):
+        # The task's NONE beats a per-context identity here too: a pod with no
+        # API identity must not be handed the kubeconfig either. A fixed
+        # in-process identity and controllers ignore it, as in
+        # make_deploy_resources_variables.
+        remote_identity = schemas.RemoteIdentityOptions.NONE.value
+    if remote_identity != schemas.RemoteIdentityOptions.LOCAL_CREDENTIALS.value:
+        # If LOCAL_CREDENTIALS is not specified, we add the cloud to the
+        # excluded_clouds set, but we must also check if the cloud supports
+        # service accounts.
+        if remote_identity == schemas.RemoteIdentityOptions.NO_UPLOAD.value:
+            # If NO_UPLOAD is specified, fall back to default remote identity
+            # for downstream logic but add it to excluded_clouds to skip
+            # credential file uploads.
+            remote_identity = schemas.get_default_remote_identity(
+                str(cloud).lower())
+        elif (not server_only and
+              not cloud.supports_service_account_on_remote()):
+            raise exceptions.InvalidCloudConfigs(
+                'remote_identity: SERVICE_ACCOUNT is specified in '
+                f'{skypilot_config.loaded_config_path!r} for {cloud}, but it '
+                'is not supported by this cloud. Remove the config or set: '
+                '`remote_identity: LOCAL_CREDENTIALS`.')
+        if isinstance(cloud, clouds.Kubernetes):
+            allowed_contexts = skypilot_config.get_workspace_cloud(
+                'kubernetes').get('allowed_contexts', None)
+            if allowed_contexts is None:
+                allowed_contexts = skypilot_config.get_effective_region_config(
+                    cloud='kubernetes',
+                    region=None,
+                    keys=('allowed_contexts',),
+                    default_value=None)
+            # Exclude both Kubernetes and SSH explicitly since:
+            # 1. isinstance(cloud, clouds.Kubernetes) matches both (SSH
+            #    inherits from Kubernetes)
+            # 2. Both share the same get_credential_file_mounts() which
+            #    returns the kubeconfig. So if we don't exclude both, the
+            #    unexcluded one will upload the kubeconfig.
+            # TODO(romilb): This is a workaround. The right long-term fix
+            # is to have SSH Node Pools use its own kubeconfig instead of
+            # sharing the global kubeconfig at ~/.kube/config. In the
+            # interim, SSH Node Pools' get_credential_file_mounts can filter
+            # contexts starting with ssh- and create a temp kubeconfig
+            # to upload.
+            # When allowed_contexts is not set, or when it is set for a
+            # non-controller cluster, we exclude kubeconfig upload. Controller
+            # clusters need kubeconfig to manage other K8s clusters.
+            is_controller = controller_utils.Controllers.from_name(
+                cluster_name, expect_exact_match=False) is not None
+            if allowed_contexts is None or not is_controller:
+                excluded_clouds.add(clouds.Kubernetes())
+                excluded_clouds.add(clouds.SSH())
+        else:
+            excluded_clouds.add(cloud)
+
+    for cloud_str, cloud_obj in registry.CLOUD_REGISTRY.items():
+        remote_identity_config = get_remote_identity(cloud_str.lower(), None)
+        if (schemas.canonical_remote_identity(remote_identity_config) ==
+                schemas.RemoteIdentityOptions.NO_UPLOAD.value):
+            excluded_clouds.add(cloud_obj)
+
+    return remote_identity, excluded_clouds
+
+
+def _credential_loosening_error(
+        loosened: Iterable[clouds.Cloud]) -> exceptions.InvalidCloudConfigs:
+    names = sorted({str(c) for c in loosened})
+    keys = ', '.join(f'`{name.lower()}.remote_identity`' for name in names)
+    return exceptions.InvalidCloudConfigs(
+        '`remote_identity` in your config would upload the API server\'s '
+        f'credentials for {", ".join(names)} to your clusters, which the API '
+        'server\'s config does not; only an admin can set that, in the API '
+        f'server\'s config. Remove {keys} from your client config or task\'s '
+        '`config:`, or ask an admin if an admin policy sets it.')
+
+
+def _refuse_loosening_credential_upload(
+        cloud: clouds.Cloud, region: clouds.Region, cluster_name: str,
+        to_provision: 'resources_lib.Resources',
+        excluded_clouds: Set[clouds.Cloud]) -> None:
+    """Raises if a non-admin's config uploads the API server's credentials
+    for a cloud where the server's own config would not.
+
+    Raises:
+        exceptions.InvalidCloudConfigs: if it does.
+    """
+    _, server_excluded = _credential_upload_identity(cloud,
+                                                     region,
+                                                     cluster_name,
+                                                     to_provision,
+                                                     server_only=True)
+    loosened = [
+        c for c in server_excluded
+        if not clouds.cloud_in_iterable(c, excluded_clouds)
+    ]
+    if clouds.Kubernetes.uploads_kubeconfig(server_excluded):
+        # Kubernetes and SSH share the kubeconfig: the server sends it anyway.
+        loosened = [c for c in loosened if not isinstance(c, clouds.Kubernetes)]
+    if not loosened or permission.caller_is_admin():
+        return
+    if not all(isinstance(c, clouds.Kubernetes) for c in loosened):
+        raise _credential_loosening_error(loosened)
+    if isinstance(cloud, clouds.Kubernetes):
+        raise exceptions.InvalidCloudConfigs(
+            '`remote_identity: LOCAL_CREDENTIALS` would upload the API '
+            f'server\'s kubeconfig to your cluster on {cloud} '
+            f'({region.name}); only an admin can set it, in the API server\'s '
+            'config.')
+    raise exceptions.InvalidCloudConfigs(
+        '`remote_identity: NO_UPLOAD` is set for Kubernetes on the API '
+        'server, so its kubeconfig is not uploaded to clusters; your config '
+        'cannot override it.')
+
+
+def _reachable_identities(value: Any, default: str) -> List[Tuple[str, Any]]:
+    """(cluster name pattern, identity) pairs of a `remote_identity` value
+    that some cluster name can reach, in match order.
+    """
+    if isinstance(value, list):
+        choices = [(str(pattern), identity)
+                   for profile in value
+                   for pattern, identity in profile.items()]
+    elif value is None:
+        choices = []
+    else:
+        choices = [('*', value)]
+    choices.append(('*', default))  # An unmatched name gets the default.
+    reachable = []
+    for pattern, identity in choices:
+        reachable.append((pattern, schemas.canonical_remote_identity(identity)))
+        if pattern == '*':
+            break
+    return reachable
+
+
+def _refuse_loosening_credential_upload_at_submit(task: 'task_lib.Task',
+                                                  any_cloud: bool) -> None:
+    """Submit-time counterpart of `_refuse_loosening_credential_upload`, for
+    every cloud but Kubernetes and SSH (see Kubernetes'
+    check_request_keeps_server_identity).
+
+    The cluster names the controller will pick are unknown here, so a
+    cluster-name list counts as uploading if any name may get
+    LOCAL_CREDENTIALS.
+    """
+    lc = schemas.RemoteIdentityOptions.LOCAL_CREDENTIALS.value
+    no_upload = schemas.RemoteIdentityOptions.NO_UPLOAD.value
+
+    def requested(cloud_str: str, overrides: Optional[Dict[str, Any]]) -> Any:
+        return skypilot_config.get_effective_workspace_region_config(
+            cloud=cloud_str,
+            region=None,
+            keys=('remote_identity',),
+            default_value=None,
+            override_configs=overrides)
+
+    # Where an update can move a service: its controller gets this config, so
+    # the server's allowlist less the clouds its workspace disables.
+    allowed = {
+        c.lower() for c in sky_check._get_workspace_allowed_clouds(  # pylint: disable=protected-access
+            skypilot_config.get_active_workspace())
+    }
+    loosened = []
+    for cloud_str, cloud in registry.CLOUD_REGISTRY.items():
+        if isinstance(cloud, clouds.Kubernetes):
+            continue
+        cloud_str = cloud_str.lower()
+        server = skypilot_config.get_server_workspace_region_config(
+            cloud=cloud_str, region=None, keys=('remote_identity',))
+        # Every cluster on another cloud, as at launch: task overrides do not
+        # count, and only a plain NO_UPLOAD keeps the credentials.
+        if (schemas.canonical_remote_identity(server) == no_upload and
+                schemas.canonical_remote_identity(requested(
+                    cloud_str, None)) != no_upload):
+            loosened.append(cloud)
+            continue
+        if schemas.canonical_remote_identity(server) == no_upload:
+            continue  # Kept off clusters on this cloud too, as at launch.
+        # Clusters on this cloud upload them for LOCAL_CREDENTIALS.
+        default = schemas.get_default_remote_identity(cloud_str)
+        server_identities = _reachable_identities(server, default)
+        if all(identity == lc for _, identity in server_identities):
+            continue
+        for resources in task.resources:
+            # Modal's S3 mounts copy the AWS credentials into a Modal Secret.
+            # Any task may get one: jobs turn local file mounts into bucket
+            # mounts after this check.
+            pinned_elsewhere = (resources.cloud is not None and
+                                not resources.cloud.is_same_cloud(cloud) and
+                                not (isinstance(cloud, clouds.AWS) and
+                                     isinstance(resources.cloud, clouds.Modal)))
+            # A Modal service can get S3 mounts, so it can use AWS's too.
+            reach = {cloud_str, 'modal'} if isinstance(
+                cloud, clouds.AWS) else {cloud_str}
+            if pinned_elsewhere and not (any_cloud and reach & allowed):
+                continue
+            # An update that moves it re-checks its new task's overrides.
+            overrides = (None if pinned_elsewhere else
+                         resources.cluster_config_overrides)
+            identities = _reachable_identities(requested(cloud_str, overrides),
+                                               default)
+            if (identities != server_identities and
+                    any(identity == lc for _, identity in identities)):
+                loosened.append(cloud)
+                break
+    if loosened and not permission.caller_is_admin():
+        raise _credential_loosening_error(loosened)
+
+
+def check_request_keeps_server_credentials(tasks: Iterable['task_lib.Task'],
+                                           config: Optional[
+                                               config_utils.Config] = None,
+                                           any_cloud: bool = False) -> None:
+    """Raises if a non-admin's managed job or service would upload the API
+    server's credentials where the server's own config would not.
+
+    Checked when it is submitted only: its config travels to its controller,
+    whose launches skip the launch-time check (see `write_cluster_config`).
+    `config` is the config the controller gets (the admin policy's output);
+    it is checked as the requester's own. `any_cloud` ignores the clouds the
+    tasks pin, for services: an update can change them but not the config.
+    """
+    with (skypilot_config.replace_skypilot_config_in_process(config)
+          if config is not None else contextlib.nullcontext()):
+        clouds.Kubernetes.check_request_keeps_server_identity()
+        for task in tasks:
+            clouds.Kubernetes.check_task_keeps_server_identity(task)
+            _refuse_loosening_credential_upload_at_submit(task, any_cloud)
+
+
 # TODO: too many things happening here - leaky abstraction. Refactor.
 @timeline.event
 def write_cluster_config(
@@ -884,8 +1179,12 @@ def write_cluster_config(
     storage_mounts: Optional[Dict[str, Any]] = None,
     cloud_specific_failover_overrides: Optional[Dict[str, Any]] = None,
     extra_template_variables: Optional[Dict[str, Any]] = None,
+    launched_by_controller: bool = False,
 ) -> Dict[str, str]:
     """Fills in cluster configuration templates and writes them out.
+
+    `launched_by_controller`: a jobs or serve controller's launch, whose
+    credential upload was checked when the job or service was submitted.
 
     Returns:
         Dict with the following keys:
@@ -933,6 +1232,13 @@ def write_cluster_config(
             cluster_name,
             cluster_name_on_cloud,
         ), region, zones, num_nodes, dryrun, volume_mounts)
+    if isinstance(cloud, clouds.Slurm):
+        sbatch_options: Dict[str, Any] = typing.cast(
+            Dict[str, Any],
+            resources_vars.get('sbatch_options') or {})
+        _check_cluster_queue(
+            'slurm',
+            sbatch_options.get('qos') or sbatch_options.get('q'))
     config_dict = {}
 
     specific_reservations = set(
@@ -942,103 +1248,12 @@ def write_cluster_config(
             keys=('specific_reservations',),
             default_value=set()))
 
-    # Remote identity handling can have 4 cases:
-    # 1. LOCAL_CREDENTIALS (default for most clouds): Upload local credentials
-    # 2. SERVICE_ACCOUNT: SkyPilot creates and manages a service account
-    # 3. Custom service account: Use specified service account
-    # 4. NO_UPLOAD: Do not upload any credentials
-    #
-    # We need to upload credentials only if LOCAL_CREDENTIALS is specified. In
-    # other cases, we exclude the cloud from credential file uploads after
-    # running required checks.
     assert cluster_name is not None
-    excluded_clouds: Set[clouds.Cloud] = set()
-    remote_identity_config = skypilot_config.get_effective_workspace_region_config(
-        cloud=str(cloud).lower(),
-        region=region.name,
-        keys=('remote_identity',),
-        default_value=None,
-        override_configs=to_provision.cluster_config_overrides)
-    remote_identity = schemas.get_default_remote_identity(str(cloud).lower())
-    if isinstance(remote_identity_config, str):
-        remote_identity = remote_identity_config
-    if isinstance(remote_identity_config, list):
-        # Some clouds (e.g., AWS) support specifying multiple service accounts
-        # chosen based on the cluster name. Do the matching here to pick the
-        # correct one.
-        for profile in remote_identity_config:
-            if fnmatch.fnmatchcase(cluster_name, list(profile.keys())[0]):
-                remote_identity = list(profile.values())[0]
-                break
-    if (isinstance(cloud, clouds.Kubernetes) and
-            not isinstance(to_provision.kubernetes_identity, str) and
-            not common.is_controller_name(cluster_name) and
-            clouds.Kubernetes.task_requests_none(
-                region.name, to_provision.cluster_config_overrides)):
-        # The task's NONE beats a per-context identity here too: a pod with no
-        # API identity must not be handed the kubeconfig either. A fixed
-        # in-process identity and controllers ignore it, as in
-        # make_deploy_resources_variables.
-        remote_identity = schemas.RemoteIdentityOptions.NONE.value
-    if remote_identity != schemas.RemoteIdentityOptions.LOCAL_CREDENTIALS.value:
-        # If LOCAL_CREDENTIALS is not specified, we add the cloud to the
-        # excluded_clouds set, but we must also check if the cloud supports
-        # service accounts.
-        if remote_identity == schemas.RemoteIdentityOptions.NO_UPLOAD.value:
-            # If NO_UPLOAD is specified, fall back to default remote identity
-            # for downstream logic but add it to excluded_clouds to skip
-            # credential file uploads.
-            remote_identity = schemas.get_default_remote_identity(
-                str(cloud).lower())
-        elif not cloud.supports_service_account_on_remote():
-            raise exceptions.InvalidCloudConfigs(
-                'remote_identity: SERVICE_ACCOUNT is specified in '
-                f'{skypilot_config.loaded_config_path!r} for {cloud}, but it '
-                'is not supported by this cloud. Remove the config or set: '
-                '`remote_identity: LOCAL_CREDENTIALS`.')
-        if isinstance(cloud, clouds.Kubernetes):
-            allowed_contexts = skypilot_config.get_workspace_cloud(
-                'kubernetes').get('allowed_contexts', None)
-            if allowed_contexts is None:
-                allowed_contexts = skypilot_config.get_effective_region_config(
-                    cloud='kubernetes',
-                    region=None,
-                    keys=('allowed_contexts',),
-                    default_value=None)
-            # Exclude both Kubernetes and SSH explicitly since:
-            # 1. isinstance(cloud, clouds.Kubernetes) matches both (SSH
-            #    inherits from Kubernetes)
-            # 2. Both share the same get_credential_file_mounts() which
-            #    returns the kubeconfig. So if we don't exclude both, the
-            #    unexcluded one will upload the kubeconfig.
-            # TODO(romilb): This is a workaround. The right long-term fix
-            # is to have SSH Node Pools use its own kubeconfig instead of
-            # sharing the global kubeconfig at ~/.kube/config. In the
-            # interim, SSH Node Pools' get_credential_file_mounts can filter
-            # contexts starting with ssh- and create a temp kubeconfig
-            # to upload.
-            # When allowed_contexts is not set, or when it is set for a
-            # non-controller cluster, we exclude kubeconfig upload. Controller
-            # clusters need kubeconfig to manage other K8s clusters.
-            is_controller = controller_utils.Controllers.from_name(
-                cluster_name, expect_exact_match=False) is not None
-            if allowed_contexts is None or not is_controller:
-                excluded_clouds.add(clouds.Kubernetes())
-                excluded_clouds.add(clouds.SSH())
-        else:
-            excluded_clouds.add(cloud)
-
-    for cloud_str, cloud_obj in registry.CLOUD_REGISTRY.items():
-        remote_identity_config = skypilot_config.get_effective_workspace_region_config(
-            cloud=cloud_str.lower(),
-            region=region.name,
-            keys=('remote_identity',),
-            default_value=None)
-        if remote_identity_config:
-            if (remote_identity_config ==
-                    schemas.RemoteIdentityOptions.NO_UPLOAD.value):
-                excluded_clouds.add(cloud_obj)
-
+    remote_identity, excluded_clouds = _credential_upload_identity(
+        cloud, region, cluster_name, to_provision, server_only=False)
+    if not launched_by_controller:
+        _refuse_loosening_credential_upload(cloud, region, cluster_name,
+                                            to_provision, excluded_clouds)
     credentials = sky_check.get_cloud_credential_file_mounts(excluded_clouds)
 
     logging_agent = logs.get_logging_agent(cloud=str(cloud).lower(),
@@ -1422,6 +1637,9 @@ def write_cluster_config(
             'ray_installation_commands':
                 (constants.RAY_INSTALLATION_COMMANDS.replace(
                     '{ray_version}', ray_version)),
+            'ray_installed_check_command':
+                (constants.SKY_RAY_INSTALLED_CHECK_CMD.replace(
+                    '{ray_version}', ray_version)),
             'skypilot_wheel_installation_commands':
                 constants.SKYPILOT_WHEEL_INSTALLATION_COMMANDS.replace(
                     '{sky_wheel_hash}',
@@ -1525,6 +1743,10 @@ def write_cluster_config(
 
         pod_config: Dict[str, Any] = combined_yaml_obj['available_node_types'][
             'ray_head_default']['node_config']
+        _check_cluster_queue(cloud.canonical_name(),
+                             (pod_config.get('metadata') or {}).get(
+                                 'labels',
+                                 {}).get(k8s_constants.KUEUE_QUEUE_NAME_LABEL))
         # Check pod spec only. For high availability controllers, we deploy pvc & deployment for the controller. Read kubernetes-ray.yml.j2 for more details.
         pod_config.pop('deployment_spec', None)
         pod_config.pop('pvc_spec', None)
@@ -2961,6 +3183,23 @@ def _get_terminated_cluster_reason(
             cause = f'Reported failure: {reported}'
 
     launched_at = record.get('launched_at')
+    if cause is None and is_k8s and launched_at is not None:
+        # A terminating pod can report its cause before it disappears, even
+        # when Kubernetes retains no event explaining its deletion.
+        try:
+            events = global_user_state.get_cluster_events(
+                cluster_name=None,
+                cluster_hash=record['cluster_hash'],
+                event_type=global_user_state.ClusterEventType.TERMINAL,
+                include_timestamps=True,
+                limit=1)
+            since = launched_at - kubernetes_utils.POD_EVENT_CLOCK_SKEW_SECONDS
+            if events and int(events[0]['transitioned_at']) >= since:
+                cause = str(events[0]['reason']) or None
+        except Exception as e:  # pylint: disable=broad-except
+            logger.debug(f'Failed to read the terminal event for '
+                         f'{handle.cluster_name!r}: {e}')
+
     # Autodown is likely only if it could have fired (the cluster is older
     # than its idle limit) and nothing says it did not. A missing Kubernetes
     # breadcrumb argues against it, but the lookup can miss, so the configured
@@ -3801,6 +4040,20 @@ def _update_cluster_status(
             include_user_info=include_user_info,
             summary_response=summary_response)
 
+    # Already recorded as STOPPED and still stopped: only record that the
+    # status was checked. This relies on STOPPED being written only by
+    # remove_cluster(terminate=False) via the post_teardown_cleanup() below,
+    # which removes the SSH config, clears the cached IPs and closes the usage
+    # interval. Anything else that records STOPPED must do the same cleanup,
+    # or refresh will never redo it.
+    if not to_terminate and status == status_lib.ClusterStatus.STOPPED:
+        global_user_state.set_cluster_status(cluster_name,
+                                             status_lib.ClusterStatus.STOPPED)
+        return global_user_state.get_cluster_from_name(
+            cluster_name,
+            include_user_info=include_user_info,
+            summary_response=summary_response)
+
     backend = backends.CloudVmRayBackend()
     if to_terminate:
         # A refresh re-entering after a failed cleanup has already recorded
@@ -4323,15 +4576,17 @@ class CloudFilter(enum.Enum):
     LOCAL = 'local'
 
 
-def _get_glob_clusters(
-        clusters: List[str],
-        silent: bool = False,
-        workspaces_filter: Optional[Set[str]] = None) -> List[str]:
+def _get_glob_clusters(clusters: List[str],
+                       silent: bool = False,
+                       workspaces_filter: Optional[Set[str]] = None,
+                       exclude_managed_clusters: bool = False) -> List[str]:
     """Returns a list of clusters that match the glob pattern."""
     glob_clusters = []
     for cluster in clusters:
         glob_cluster = global_user_state.get_glob_cluster_names(
-            cluster, workspaces_filter=workspaces_filter)
+            cluster,
+            workspaces_filter=workspaces_filter,
+            exclude_managed_clusters=exclude_managed_clusters)
         if len(glob_cluster) == 0 and not silent:
             logger.info(f'Cluster {cluster} not found.')
         glob_clusters.extend(glob_cluster)
@@ -4532,6 +4787,8 @@ def get_clusters(
     include_credentials: bool = False,
     summary_response: bool = False,
     include_handle: bool = True,
+    limit: Optional[int] = None,
+    after: Optional[Tuple[int, str]] = None,
     # Internal only:
     # pylint: disable=invalid-name
     _include_is_managed: bool = False,
@@ -4552,6 +4809,10 @@ def get_clusters(
             return clusters from the current user.
         include_credentials: If True, include ssh credentials in the records of
             the clusters the current user owns.
+        limit: If provided, return at most this many clusters, newest launch
+            first.
+        after: If provided, only clusters after this (launched_at, name), the
+            last cluster of the previous page.
         _include_is_managed: Whether to force include clusters created by the
             controller.
 
@@ -4577,6 +4838,8 @@ def get_clusters(
             logger.debug('Suppressing include_credentials for viewer caller')
             include_credentials = False
 
+    exclude_managed_clusters = not (_include_is_managed or
+                                    env_options.Options.SHOW_DEBUG_INFO.get())
     if cluster_names is not None:
         if isinstance(cluster_names, str):
             cluster_names = [cluster_names]
@@ -4589,14 +4852,14 @@ def get_clusters(
                 non_glob_cluster_names.append(cluster_name)
         cluster_names = non_glob_cluster_names
         if glob_cluster_names:
+            # Otherwise a pattern also matching a managed cluster would
+            # report it as not found below.
             cluster_names += _get_glob_clusters(
                 glob_cluster_names,
                 silent=True,
-                workspaces_filter=accessible_workspaces)
+                workspaces_filter=accessible_workspaces,
+                exclude_managed_clusters=exclude_managed_clusters)
 
-    exclude_managed_clusters = False
-    if not (_include_is_managed or env_options.Options.SHOW_DEBUG_INFO.get()):
-        exclude_managed_clusters = True
     user_hashes_filter = None
     if not all_users:
         user_hashes_filter = {common_utils.get_current_user().id}
@@ -4605,13 +4868,16 @@ def get_clusters(
         user_hashes_filter=user_hashes_filter,
         workspaces_filter=accessible_workspaces,
         cluster_names=cluster_names,
-        summary_response=summary_response)
+        summary_response=summary_response,
+        limit=limit,
+        after=after)
 
     yellow = colorama.Fore.YELLOW
     bright = colorama.Style.BRIGHT
     reset = colorama.Style.RESET_ALL
 
-    if cluster_names is not None:
+    # A page holds only some of the named clusters.
+    if cluster_names is not None and limit is None:
         record_names = {record['name'] for record in records}
         not_found_clusters = ux_utils.get_non_matched_query(
             cluster_names, record_names)

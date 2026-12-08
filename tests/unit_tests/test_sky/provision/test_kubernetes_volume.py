@@ -2,11 +2,19 @@
 from types import SimpleNamespace
 from unittest import mock
 
+import common_test_fixtures
 import pytest
 
 from sky import models
 from sky.provision.kubernetes import config as k8s_config
 from sky.provision.kubernetes import volume as volume_provision
+
+
+@pytest.fixture(autouse=True)
+def _reads_via_client(monkeypatch):
+    # The tests fake the client through volume_provision.kubernetes.
+    common_test_fixtures.route_kube_reads(monkeypatch,
+                                          lambda: volume_provision.kubernetes)
 
 
 def _make_pvc_config(use_existing: bool) -> models.VolumeConfig:

@@ -2,6 +2,7 @@ import configparser
 import contextlib
 import enum
 import functools
+import hashlib
 import inspect
 import json
 import os
@@ -1630,6 +1631,42 @@ RESTORE_API_SERVER_CONFIG = (
     f'{SKY_API_RESTART}')
 
 
+def assert_header_user_role_cmd(email: str, role: str) -> str:
+    """Shell command asserting the auth-proxy identity `email` has `role`.
+
+    Its first request with the header creates it and seeds its role.
+    """
+    base_url = ENDPOINT.rsplit('/api/health', 1)[0]
+    # The name check: /users/role answers admin for a caller without the
+    # header too.
+    return (f'r=$(curl -sS -H "X-Auth-Request-Email: {email}" '
+            f'{base_url}/users/role); echo "$r"; '
+            f'echo "$r" | python3 -c "import sys, json; '
+            f'd = json.load(sys.stdin); '
+            f"assert (d.get('name'), d.get('role')) == ({email!r}, {role!r}), "
+            f'd"')
+
+
+def promote_header_user_to_admin_cmd(email: str) -> str:
+    """Shell command creating the auth-proxy identity `email` as an admin.
+
+    The promotion is sent without the header, as the local unauthenticated
+    caller, which is admin.
+    """
+    base_url = ENDPOINT.rsplit('/api/health', 1)[0]
+    user_id = hashlib.md5(
+        email.encode(),
+        usedforsecurity=False).hexdigest()[:common_utils.USER_HASH_LENGTH]
+    body = json.dumps({'user_id': user_id, 'role': 'admin'})
+    return (f'curl -sS -o /dev/null -H "X-Auth-Request-Email: {email}" '
+            f'{base_url}/users/role && '
+            f'code=$(curl -sS -o /dev/null -w "%{{http_code}}" -X POST '
+            f'-H "Content-Type: application/json" -d \'{body}\' '
+            f'{base_url}/users/update); echo "promote {email}: HTTP $code"; '
+            f'[ "$code" = 200 ] || exit 1; '
+            f'{assert_header_user_role_cmd(email, "admin")}')
+
+
 def _get_controller_pod_name(controller_name: str) -> str:
     return (
         'kubectl get pods -l app -o custom-columns=NAME:.metadata.name,'
@@ -1677,9 +1714,11 @@ def server_side_is_consolidation_mode() -> bool:
             text=True,
             check=False,
         )
-        # If we see a jobs controller cluster, consolidation is off.
+        # If we see a jobs controller cluster, consolidation is off. Match the
+        # table row: with SKYPILOT_DEBUG=1, the config dump can print
+        # 'sky-jobs-controller-' on stdout before the table.
         for line in result.stdout.splitlines():
-            if 'sky-jobs-controller-' in line:
+            if line.startswith('sky-jobs-controller-'):
                 return False
         # No controller cluster found. Check if managed jobs work (i.e.
         # consolidation mode is active) by checking if jobs queue succeeds.
@@ -1846,7 +1885,8 @@ def wait_for_managed_job_status_sdk(job_name: Optional[str] = None,
             sky.jobs.queue_v2(refresh=False,
                               all_users=all_users,
                               job_ids=None if job_id is None else [job_id],
-                              fields=['job_id', 'job_name', 'status']))[0]
+                              fields=['job_id', 'job_name', 'status'],
+                              include_counts=False))[0]
         if job_id is None:
             matches = [j for j in jobs_list if j['job_name'] == job_name]
         else:
@@ -1859,6 +1899,51 @@ def wait_for_managed_job_status_sdk(job_name: Optional[str] = None,
         time.sleep(5)
     raise TimeoutError(f'Timeout waiting for job {job_name or job_id} to reach '
                        f'{target_statuses}')
+
+
+def wait_for_managed_job_recovery_count(
+        job_name: str,
+        min_recovery_count: int,
+        timeout: int = 360) -> Generator[str, None, None]:
+    """Wait until a managed job has recovered at least a number of times.
+
+    Prefer this over waiting for the ``RECOVERING`` status when a recovery
+    can be fast: on Kubernetes a job can go ``RECOVERING`` and back to
+    ``RUNNING`` within a few seconds, so the status can come and go between
+    two polls of the queue. The recovery count only goes up, so a poll
+    cannot miss it. It is incremented when a recovery completes.
+
+    Job names are not unique: as in ``wait_for_managed_job_status_sdk``, the
+    newest exactly-matching job is tracked.
+
+    A generator, to be used as a callable test command: it yields one line
+    per poll for the test log, and raises ``TimeoutError`` on timeout.
+    """
+    start_time = time.time()
+    while time.time() - start_time < timeout:
+        jobs_list = sky.get(
+            sky.jobs.queue_v2(
+                refresh=False,
+                fields=['job_id', 'job_name', 'status', 'recovery_count']))[0]
+        matches = [j for j in jobs_list if j['job_name'] == job_name]
+        if matches:
+            newest_job_id = max(j['job_id'] for j in matches)
+            # One record per task: a recovery of any task of the job counts.
+            tasks = [j for j in matches if j['job_id'] == newest_job_id]
+            recovery_count = sum(j.get('recovery_count') or 0 for j in tasks)
+            statuses = [str(j['status']) for j in tasks]
+            if recovery_count >= min_recovery_count:
+                yield (f'Job {job_name} (ID {newest_job_id}) has recovered '
+                       f'{recovery_count} time(s); status: {statuses}')
+                return
+            yield (f'Waiting for job {job_name} (ID {newest_job_id}) to '
+                   f'recover {min_recovery_count} time(s); recovery count: '
+                   f'{recovery_count}, status: {statuses}')
+        else:
+            yield f'Waiting for job {job_name} to appear in the queue'
+        time.sleep(2)
+    raise TimeoutError(f'Timeout after {timeout} seconds waiting for job '
+                       f'{job_name} to recover {min_recovery_count} time(s)')
 
 
 def unprovisionable_storage_class_name(test_name: str) -> str:
