@@ -1,4 +1,5 @@
 """Kubernetes instance provisioning."""
+import contextvars
 import copy
 import datetime
 import functools
@@ -4804,6 +4805,26 @@ def _event_pod_uid(event: Any) -> Optional[str]:
     return uid if isinstance(uid, str) else None
 
 
+class _MissingPodLookupPass:
+    """State shared by the lookups of one _get_missing_pod_reasons call."""
+
+    def __init__(self) -> None:
+        # Set when listing a node's events fails. The node events of the pods
+        # looked up after that are then not listed.
+        self.node_lookup_failed = False
+
+
+# The _get_missing_pod_reasons call in progress, or None outside one. Its
+# lookups reach _record_pod_missing_events through _get_pod_missing_reason,
+# which may be wrapped by code that relies on its signature, so the pass is not
+# an argument. _get_missing_pod_reasons sets it before its loop and resets it
+# after; the lookups run synchronously in the same thread, so they read the
+# value it set.
+_missing_pod_lookup_pass: contextvars.ContextVar[
+    Optional[_MissingPodLookupPass]] = contextvars.ContextVar(
+        'missing_pod_lookup_pass', default=None)
+
+
 def _record_pod_missing_events(context: Optional[str], namespace: str,
                                cluster_name: str, pod_name: str,
                                first_pod: bool) -> Tuple[List[Any], bool]:
@@ -4820,7 +4841,8 @@ def _record_pod_missing_events(context: Optional[str], namespace: str,
 
     Raises what listing the pod's events, or reading and recording cluster
     events, raises. Listing the node's events is best effort: on a failure the
-    node's events are skipped.
+    node's events are skipped, and within one _get_missing_pod_reasons call so
+    are the node events of the pods looked up after it.
     """
     logger.debug(f'Analyzing events for pod {pod_name}')
     pod_events = _get_pod_events(context, namespace, pod_name)
@@ -4911,9 +4933,17 @@ def _record_pod_missing_events(context: Optional[str], namespace: str,
                  'previously unseen')
 
     node_events: Optional[List[Any]] = None
+    lookup_pass = _missing_pod_lookup_pass.get()
     if last_scheduled_node is None:
         logger.debug(f'[pod {pod_name}] could not determine the node '
                      'the pod was scheduled to')
+    elif lookup_pass is not None and lookup_pass.node_lookup_failed:
+        # Every node lookup lists events in the same namespace, so after one
+        # failed the others would most likely fail the same way, each only
+        # after its own timeout.
+        logger.debug(f'[pod {pod_name}] not listing the events of node '
+                     f'{last_scheduled_node}: listing node events already '
+                     'failed for another missing pod')
     else:
         node_field_selector = ('involvedObject.kind=Node,'
                                f'involvedObject.name={last_scheduled_node}')
@@ -4929,6 +4959,8 @@ def _record_pod_missing_events(context: Optional[str], namespace: str,
             logger.warning(f'[pod {pod_name}] Failed to list the events of '
                            f'node {last_scheduled_node}: '
                            f'{common_utils.format_exception(e)}')
+            if lookup_pass is not None:
+                lookup_pass.node_lookup_failed = True
     if node_events is not None:
         node_events = sorted(
             kubernetes_utils.events_since(node_events, since),
@@ -5063,29 +5095,37 @@ def _get_missing_pod_reasons(context: Optional[str], namespace: str,
 
     Every lookup lists events in the same namespace, so once one fails the
     others would most likely fail the same way, each only after its own
-    timeout. After the first failure the remaining pods are not looked up.
+    timeout. After the first failure the remaining pods are not looked up. The
+    same goes for the events of the nodes the pods ran on: after listing one
+    node's events fails, the remaining pods' nodes are not looked up, while
+    each pod's own events still are.
     """
     reasons: Dict[str, Optional[str]] = {}
     lookup_failed = False
-    for i, pod_name in enumerate(pod_names):
-        if lookup_failed:
-            reasons[pod_name] = None
-            continue
-        try:
-            reasons[pod_name] = _get_pod_missing_reason(context,
-                                                        namespace,
-                                                        cluster_name,
-                                                        pod_name,
-                                                        first_pod=i == 0)
-        except Exception as e:  # pylint: disable=broad-except
-            skipped = len(pod_names) - i - 1
-            not_looked_up = (f', and not looking up the other {skipped} '
-                             'missing pod(s)' if skipped else '')
-            logger.warning(f'Failed to look up why pod {pod_name} is missing; '
-                           f'reporting it missing with no reason{not_looked_up}'
-                           f': {common_utils.format_exception(e)}')
-            reasons[pod_name] = None
-            lookup_failed = True
+    token = _missing_pod_lookup_pass.set(_MissingPodLookupPass())
+    try:
+        for i, pod_name in enumerate(pod_names):
+            if lookup_failed:
+                reasons[pod_name] = None
+                continue
+            try:
+                reasons[pod_name] = _get_pod_missing_reason(context,
+                                                            namespace,
+                                                            cluster_name,
+                                                            pod_name,
+                                                            first_pod=i == 0)
+            except Exception as e:  # pylint: disable=broad-except
+                skipped = len(pod_names) - i - 1
+                not_looked_up = (f', and not looking up the other {skipped} '
+                                 'missing pod(s)' if skipped else '')
+                logger.warning(
+                    f'Failed to look up why pod {pod_name} is missing; '
+                    f'reporting it missing with no reason{not_looked_up}'
+                    f': {common_utils.format_exception(e)}')
+                reasons[pod_name] = None
+                lookup_failed = True
+    finally:
+        _missing_pod_lookup_pass.reset(token)
     return reasons
 
 

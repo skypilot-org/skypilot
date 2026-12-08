@@ -3907,6 +3907,72 @@ class TestGetPodMissingReason:
             'to n1',
         ]
 
+    def _setup_scheduled_pods_with_failing_node_lookups(self, monkeypatch):
+        """Each pod's own events read fine and name a node of its own; every
+        listing of a node's events times out."""
+        gus = self._setup(monkeypatch, [])
+        looked_up = []
+
+        def get_pod_events(context, namespace, pod_name):
+            del context, namespace
+            looked_up.append(pod_name)
+            return [
+                self._make_event('Stopped',
+                                 'Exceeded the PodsReady timeout default/wl',
+                                 at=20),
+                self._make_event('Scheduled',
+                                 f'Successfully assigned ns/{pod_name} to '
+                                 f'node-of-{pod_name}',
+                                 at=10),
+            ]
+
+        monkeypatch.setattr(instance, '_get_pod_events', get_pod_events)
+        api = mock.MagicMock()
+        api.list_namespaced_event.side_effect = kubernetes.api_exception()(
+            status=504, reason='Gateway Timeout')
+        monkeypatch.setattr('sky.adaptors.kubernetes.core_api',
+                            lambda *a, **kw: api)
+        return gus, api, looked_up
+
+    def test_node_lookups_stop_after_the_first_failure(self, monkeypatch):
+        """The node lookups list events in the same namespace too, so after
+        one fails the remaining pods' nodes are not looked up. Each pod's own
+        events are still read and recorded, and give its reason."""
+        gus, api, looked_up = (
+            self._setup_scheduled_pods_with_failing_node_lookups(monkeypatch))
+        recorded = self._keyed_store(gus)
+        pod_names = ['pod-0', 'pod-1', 'pod-2']
+        stopped = 'Stopped by Kueue: Exceeded the PodsReady timeout default/wl'
+        assert instance._get_missing_pod_reasons(
+            'ctx', 'ns', 'cn',
+            pod_names) == {name: stopped for name in pod_names}
+        assert looked_up == pod_names
+        api.list_namespaced_event.assert_called_once()
+        assert api.list_namespaced_event.call_args.kwargs['field_selector'] == (
+            'involvedObject.kind=Node,involvedObject.name=node-of-pod-0')
+        assert recorded == [
+            line for name in pod_names for line in (
+                f'[kubernetes pod {name}] Stopped Exceeded the PodsReady '
+                'timeout default/wl',
+                f'[kubernetes pod {name}] Scheduled Successfully assigned '
+                f'ns/{name} to node-of-{name}',
+            )
+        ]
+
+    def test_a_failed_node_lookup_affects_only_its_own_call(self, monkeypatch):
+        """A later status refresh tries the node lookup again, and a lookup
+        made outside _get_missing_pod_reasons is not affected at all."""
+        _, api, _ = self._setup_scheduled_pods_with_failing_node_lookups(
+            monkeypatch)
+        for _ in range(2):
+            instance._get_missing_pod_reasons('ctx', 'ns', 'cn',
+                                              ['pod-0', 'pod-1'])
+        assert api.list_namespaced_event.call_count == 2
+        assert instance._missing_pod_lookup_pass.get() is None
+        instance._get_pod_missing_reason('ctx', 'ns', 'cn', 'pod-2', True)
+        instance._get_pod_missing_reason('ctx', 'ns', 'cn', 'pod-3', False)
+        assert api.list_namespaced_event.call_count == 4
+
 
 @pytest.mark.parametrize('pod_names', [
     ['test-cluster-head'],
