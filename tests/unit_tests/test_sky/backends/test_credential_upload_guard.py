@@ -13,6 +13,7 @@ from sky import clouds
 from sky import exceptions
 from sky import skypilot_config
 from sky.backends import backend_utils
+from sky.serve.server import impl as serve_impl
 from sky.skylet import constants
 from sky.users import permission
 from sky.utils import common_utils
@@ -412,3 +413,19 @@ class TestSubmit:
         with pytest.raises(exceptions.InvalidCloudConfigs, match='kubeconfig'):
             _submit(_task(clouds.AWS()), client_config=_ri('ssh', _SA))
         _submit(_task(clouds.AWS()))
+
+
+def test_serve_up_checks_the_policy_output():
+    """``_up`` passes the policy's output, not only the request's config."""
+    dag = mock.Mock(tasks=['first', 'second'])
+    mutated = {'aws': {'remote_identity': 'LOCAL_CREDENTIALS'}}
+
+    class _Checked(Exception):
+        pass
+
+    with mock.patch.object(serve_impl.backend_utils,
+                           'check_request_keeps_server_credentials',
+                           side_effect=_Checked) as check:
+        with pytest.raises(_Checked):
+            serve_impl._up(dag, mutated, 'svc', False, None)  # pylint: disable=protected-access
+    check.assert_called_once_with(['first'], mutated)

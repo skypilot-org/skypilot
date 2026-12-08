@@ -1298,7 +1298,9 @@ users, so which ones reach clusters is the admin's choice:
   ``NO_UPLOAD``. Such a value in their client config, task or admin policy
   output is refused, for clusters, managed jobs and services alike; set it in
   the API server's config instead. Users can still upload less, such as with
-  ``NO_UPLOAD``.
+  ``NO_UPLOAD``. A list of cluster name patterns that differs from the API
+  server's is refused while any of its entries, or the fallback, is
+  ``LOCAL_CREDENTIALS``.
 - The same applies to ``remote_identity`` of GCP, Azure, Kubernetes and the
   other clouds that have it.
 - Files already uploaded stay on a cluster until it is torn down, and managed
