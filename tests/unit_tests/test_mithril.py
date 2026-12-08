@@ -4,9 +4,13 @@ import os
 
 import pytest
 
+import sky
 from sky import clouds
+from sky import skypilot_config
 from sky.clouds import mithril
 from sky.provision.mithril import utils as mithril_utils
+from sky.server import plugins
+from sky.skylet import constants
 
 
 class TestMithrilCredentialsPath:
@@ -403,3 +407,26 @@ class TestMithrilLimitPrice:
         [(method, endpoint, payload)] = requests
         assert (method, endpoint) == ('POST', '/v2/spot/bids')
         assert payload['limit_price'] == expected
+
+    def test_task_override_wins_over_server_config(self, monkeypatch):
+        # Deserialize as the API server does, with strict schema validation.
+        monkeypatch.setenv(constants.ENV_VAR_IS_SKYPILOT_SERVER, 'true')
+        monkeypatch.setattr(plugins, '_plugins_loaded', True)
+        [resources] = list(
+            sky.Resources.from_yaml_config({
+                '_cluster_config_overrides': {
+                    'mithril': {
+                        'limit_price': 2.5
+                    }
+                }
+            }))
+        with skypilot_config.override_skypilot_config(
+            {'mithril': {
+                'limit_price': 4.0
+            }}):
+            assert skypilot_config.get_effective_region_config(
+                cloud='mithril',
+                region='us-central2-a',
+                keys=('limit_price',),
+                default_value=mithril_utils.DEFAULT_LIMIT_PRICE,
+                override_configs=resources.cluster_config_overrides) == 2.5
