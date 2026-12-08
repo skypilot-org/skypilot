@@ -3568,6 +3568,79 @@ def test_eager_workers_warns_without_memory_aware_sizing(
         executor.eager_workers_enabled.cache_clear()
 
 
+class _BreakablePool:
+    """Hands out futures that the test fails, as a broken worker pool does."""
+
+    def __init__(self):
+        self.futures: List[concurrent.futures.Future] = []
+
+    def submit_until_success(self, fn, *args, **kwargs):
+        del fn, args, kwargs
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        self.futures.append(fut)
+        return fut
+
+
+class _SingleItemQueue:
+
+    def __init__(self, item):
+        self._item = item
+
+    def get(self):
+        item, self._item = self._item, None
+        return item
+
+
+@pytest.mark.parametrize('recreated', [False, True])
+def test_broken_pool_spares_a_recreated_request(pause_harness, monkeypatch,
+                                                recreated):
+    """A broken pool fails and re-queues only the row its run started from.
+
+    Another API server sharing the request table can take over a request
+    while it still runs here and create its row again under the same id
+    (internal daemons are handed over this way during a rolling update).
+    When this server's pool then breaks, failing that row would mark the
+    other server's live run FAILED, and re-queueing it would start a second
+    copy.
+    """
+    monitors = []
+    real_thread = executor.threading.Thread
+
+    def _thread_factory(*args, **kwargs):
+        if kwargs.get('target') == pause_harness.worker.handle_task_result:
+            monitors.append(kwargs['args'])
+            return mock.Mock()
+        return real_thread(*args, **kwargs)
+
+    monkeypatch.setattr(executor.threading, 'Thread', _thread_factory)
+    request_id = pause_harness.request_id
+    request_element = (request_id, False, True)
+    pool = _BreakablePool()
+
+    pause_harness.worker.process_request(pool,
+                                         _SingleItemQueue(request_element))
+    assert len(pool.futures) == 1 and len(monitors) == 1
+
+    if recreated:
+        # The other server's row: same id, later created_at, running there.
+        with requests_lib.update_request(request_id) as request_task:
+            assert request_task is not None
+            request_task.created_at += 60
+    pool.futures[0].set_exception(
+        concurrent.futures.process.BrokenProcessPool('worker died'))
+    pause_harness.worker.handle_task_result(*monitors[0])
+
+    request = requests_lib.get_request(request_id)
+    assert request is not None
+    if recreated:
+        assert request.status == requests_lib.RequestStatus.RUNNING
+        assert request.get_error() is None
+        assert pause_harness.queue_items == []
+    else:
+        assert request.status == requests_lib.RequestStatus.FAILED
+        assert pause_harness.queue_items == [request_element]
+
+
 def test_sanitize_request_env_vars_drops_malformed_usage_values():
     """A remote usage-attribution value off its real-client shape is dropped,
     not forwarded: it could otherwise reach a shell on a cluster (the run id

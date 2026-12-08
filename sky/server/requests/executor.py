@@ -615,11 +615,15 @@ class RequestWorker:
                     _HEAVY_IDLE_POLL_SECONDS if heavy else _IDLE_POLL_SECONDS)
                 return
             request_id, ignore_return_value, _ = request_element
-            fields = ['status', 'user_id', 'name'] if heavy else ['status']
+            fields = ['status', 'created_at']
+            if heavy:
+                fields += ['user_id', 'name']
             request = api_requests.get_request(request_id, fields=fields)
             assert request is not None, f'Request with ID {request_id} is None'
             if request.status == api_requests.RequestStatus.CANCELLED:
                 return
+            # Identifies the row this run starts from; see handle_task_result.
+            created_at = request.created_at
             if heavy:
                 may_run, user_lock = self._lock_user(request.user_id,
                                                      request.name)
@@ -644,7 +648,8 @@ class RequestWorker:
             # Monitor the result of the request execution.
             try:
                 threading.Thread(target=self.handle_task_result,
-                                 args=(fut, request_element, user_lock),
+                                 args=(fut, request_element, user_lock,
+                                       created_at),
                                  daemon=True).start()
             except Exception:  # pylint: disable=broad-except
                 # handle_task_result owns the matching increment, so a thread
@@ -677,11 +682,21 @@ class RequestWorker:
             return
         self._executors_gauge().inc()
 
-    def handle_task_result(
-            self,
-            fut: concurrent.futures.Future,
-            request_element: Tuple[str, bool, bool],
-            user_lock: Optional[locks.DistributedLock] = None) -> None:
+    def handle_task_result(self,
+                           fut: concurrent.futures.Future,
+                           request_element: Tuple[str, bool, bool],
+                           user_lock: Optional[locks.DistributedLock] = None,
+                           created_at: Optional[float] = None) -> None:
+        """Record the outcome of a request run.
+
+        Args:
+            fut: The future of the run.
+            request_element: The queue element the run was started from.
+            user_lock: The user lock the run holds, if any.
+            created_at: ``created_at`` of the request row when the run was
+                started. If the pool breaks, the request is failed and
+                re-queued only while its row still has this value.
+        """
         try:
             try:
                 fut.result()
@@ -699,11 +714,16 @@ class RequestWorker:
             # killed.
             request_id, _, retryable = request_element
             # Ensure the request status; a cancelled request stays cancelled.
-            api_requests.set_request_failed_if_active(request_id, e)
+            # Another server sharing the request table may have taken over
+            # the request and created its row again (e.g. an internal daemon
+            # handed over during a rolling update). Failing or re-queueing
+            # that row would hit the other server's run, so leave it alone.
+            failed = api_requests.set_request_failed_if_active(
+                request_id, e, created_at=created_at)
             logger.error(
                 f'Request {request_id} failed to get processed '
                 f'{common_utils.format_exception(e, use_bracket=True)}')
-            if retryable:
+            if retryable and failed:
                 # If the request is retryable and disrupted by broken
                 # process pool, reschedule it immediately to get it
                 # retried in the new process pool.
