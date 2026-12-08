@@ -114,6 +114,9 @@ def validate_username_is_shell_safe(user: str, kind: str) -> None:
 # `_auto_retry` and turn a wedged command into a much longer stall.
 TIMEOUT_RETURNCODE = 124
 
+# Each '/**/' in a gitignore rule doubles the number of rsync filters.
+_MAX_EXPANDED_GLOBSTARS = 6
+
 
 def _gitignore_to_rsync_patterns(pattern: bytes) -> List[bytes]:
     """Rewrite a gitignore pattern so that rsync matches the same paths."""
@@ -131,8 +134,18 @@ def _gitignore_to_rsync_patterns(pattern: bytes) -> List[bytes]:
         # of the .gitignore file. Rsync only anchors on a leading slash.
         pattern = b'/' + pattern
     # Git's '/**/' also matches zero directories, while rsync's needs at least
-    # one, so emit both forms.
-    first, *rest = pattern.split(b'/**/')
+    # one, so emit both forms. A trailing '/' only marks a directory rule and
+    # is not part of such a segment.
+    suffix = b'/' if pattern.endswith(b'/') else b''
+    first, *rest = pattern[:len(pattern) - len(suffix)].split(b'/**/')
+    if len(rest) > _MAX_EXPANDED_GLOBSTARS:
+        # The filters are passed on the command line, so they cannot all be
+        # listed. Fail rather than sync a different set of files than git.
+        raise ValueError(
+            f'Cannot sync: the {constants.GIT_IGNORE_FILE} rule '
+            f'{os.fsdecode(pattern)!r} has more than {_MAX_EXPANDED_GLOBSTARS} '
+            '"/**/" segments, which is not supported together with "!" rules. '
+            'Simplify the rule.')
     patterns = [first]
     for part in rest:
         patterns = [
@@ -140,7 +153,7 @@ def _gitignore_to_rsync_patterns(pattern: bytes) -> List[bytes]:
             for head in patterns
             for separator in (b'/**/', b'/')
         ]
-    return patterns
+    return [item + suffix for item in patterns]
 
 
 def _negation_rsync_filters(ignore_path: Optional[pathlib.Path]) -> List[str]:

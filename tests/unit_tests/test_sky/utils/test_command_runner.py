@@ -2220,6 +2220,14 @@ class TestRsyncIgnoreRegression:
         pytest.param('*\n!**/\n!keep\n', {'keep', 'src/keep', 'src/other'},
                      {'keep', 'src/keep'},
                      id='reinclude-all-directories'),
+        pytest.param('logs/**/\n!logs/keep.log\n',
+                     {'logs/keep.log', 'logs/archive/old.log'},
+                     {'logs/keep.log'},
+                     id='directory-only-double-star'),
+        pytest.param('*.py\n!a/**/b/**/c/**/d/**/keep.py\n',
+                     {'a/x/b/y/c/d/keep.py', 'a/b/c/d/other.py'},
+                     {'a/x/b/y/c/d/keep.py'},
+                     id='mixed-depth-double-stars'),
         pytest.param('data/\n!data/keep.json\n', {'data/keep.json'},
                      set(),
                      id='excluded-directory-stays-excluded'),
@@ -2235,6 +2243,15 @@ class TestRsyncIgnoreRegression:
 
         for filename in files:
             assert (target / filename).exists() == (filename in expected)
+
+    def test_gitignore_too_many_double_stars_fails(self, tmp_path):
+        rule = '/**/'.join('abcdefgh')
+        (tmp_path / '.gitignore').write_text(f'{rule}\n!keep\n',
+                                             encoding='utf-8')
+
+        with pytest.raises(ValueError, match='Simplify the rule'):
+            # pylint: disable-next=protected-access
+            command_runner._negation_rsync_filters(tmp_path / '.gitignore')
 
     @pytest.mark.parametrize('ignore_location', ['parent', 'global'])
     def test_git_rules_outside_source_do_not_exclude_files(
