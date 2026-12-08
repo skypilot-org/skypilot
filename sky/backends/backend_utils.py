@@ -1004,7 +1004,8 @@ def _credential_loosening_error(
         '`remote_identity` in your config would upload the API server\'s '
         f'credentials for {", ".join(names)} to your clusters, which the API '
         'server\'s config does not; only an admin can set that, in the API '
-        f'server\'s config. Remove {keys} from your config.')
+        f'server\'s config. Remove {keys} from your client config or task\'s '
+        '`config:`, or ask an admin if an admin policy sets it.')
 
 
 def _refuse_loosening_credential_upload(

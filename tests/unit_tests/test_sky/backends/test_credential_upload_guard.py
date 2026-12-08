@@ -147,6 +147,22 @@ class TestLaunch:
         assert _uploads(clouds.AWS(),
                         _launch(**_ON_GCP, client_config=_ri('aws', _LC)))
 
+    @pytest.mark.parametrize('controller_env', [
+        constants.IS_SKYPILOT_SERVE_CONTROLLER,
+        constants.OVERRIDE_CONSOLIDATION_MODE
+    ])
+    def test_a_controllers_own_server_is_not_checked(self, server_config,
+                                                     caller, monkeypatch,
+                                                     controller_env):
+        # A dedicated controller's server: the job was checked at submit.
+        # A consolidated controller's launches reach the main server instead,
+        # without this env, and are checked as above.
+        server_config(_ri('aws', _NO_UPLOAD))
+        caller(False)
+        monkeypatch.setenv(controller_env, 'false')
+        assert _uploads(clouds.AWS(),
+                        _launch(**_ON_GCP, client_config=_ri('aws', _LC)))
+
     def test_the_launch_clouds_identity_holds(self, server_config, caller):
         server_config(_ri('gcp', _SA))
         caller(False)

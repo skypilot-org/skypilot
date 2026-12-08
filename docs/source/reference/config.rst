@@ -1303,8 +1303,12 @@ users, so which ones reach clusters is the admin's choice:
   ``LOCAL_CREDENTIALS``.
 - The same applies to ``remote_identity`` of GCP, Azure, Kubernetes and the
   other clouds that have it.
-- Files already uploaded stay on a cluster until it is torn down, and managed
-  jobs and services keep the config they were submitted with.
+- Files already uploaded stay on a cluster until it is torn down. Managed jobs
+  and services on a dedicated controller keep the config they were submitted
+  with. In consolidation mode (:ref:`for jobs <jobs-consolidation-mode>`, or
+  ``serve.controller.consolidation_mode`` for services), their launches go
+  through the API server and are checked too, so a job or service
+  whose config loosens the server's fails at its next launch or recovery.
 - ``NO_UPLOAD`` keeps a cloud's credentials off clusters on other clouds only
   as a plain value, not inside a list.
 - Clouds without a ``remote_identity`` setting (for example Lambda or RunPod)
