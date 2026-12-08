@@ -1064,6 +1064,8 @@ class TestProvisionExistingClusterError:
                             classmethod(lambda cls: False))
         monkeypatch.setattr(clouds.AWS, 'get_accelerators_from_instance_type',
                             classmethod(lambda cls, instance_type: None))
+        monkeypatch.setattr(clouds.AWS, 'get_vcpus_mem_from_instance_type',
+                            classmethod(lambda cls, instance_type: (2, 8)))
         launched = resources.Resources(cloud=clouds.AWS(),
                                        instance_type='m5.large',
                                        region='us-east-1',
