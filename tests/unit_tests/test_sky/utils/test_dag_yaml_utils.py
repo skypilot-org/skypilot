@@ -4,6 +4,7 @@ import pytest
 
 from sky import dag as dag_lib
 from sky import task as task_lib
+from sky.jobs.server import core as jobs_core
 from sky.utils import dag_utils
 
 
@@ -332,3 +333,71 @@ run: echo world
         assert dag2.execution == dag_lib.DagExecution.SERIAL
         assert dag2.name == 'my-pipeline'
         assert len(dag2.tasks) == 2
+
+
+def test_load_chain_dag_does_not_reject_legacy_names():
+    """The shared chain-dag loader also reloads already-stored dags for job
+    recovery (jobs/controller.py, recovery_strategy.py). It must not reject a
+    name that predates name validation, or recovery of such a job would break.
+    """
+    tasks = '\n---\nname: task1\nrun: echo hi\n'
+    for name in ['exp_', 'a___b', 'x@y', '训练', 123]:
+        dag = dag_utils.load_chain_dag_from_yaml_str(f'name: {name}{tasks}')
+        assert dag.name == name
+
+
+def test_launch_dag_name_rejects_shell_metacharacters():
+    """A pipeline header name (dag.name) flows into the controller launch-script
+    file path; the launch path validates it so shell metacharacters cannot reach
+    the script. A header-only name otherwise skips task-name validation."""
+    for bad in ['bad$(id)', 'a; id', 'a`id`', 'a b', 'a/b', 'a\nb']:
+        with pytest.raises(ValueError):
+            jobs_core._validate_launch_dag_name(bad)
+    # Legit, numeric, and absent names are accepted (no raise).
+    jobs_core._validate_launch_dag_name('my-pipeline.v2')
+    jobs_core._validate_launch_dag_name(123)
+    jobs_core._validate_launch_dag_name(None)
+
+
+def _job_group_yaml(name):
+    return (f'name: {name}\nexecution: parallel\n'
+            '---\nname: trainer\nrun: echo hi\n')
+
+
+def test_job_group_loader_accepts_names_launch_validator_rejects():
+    """A job group validates its own name (alphanumeric + '-'/'_'), accepting
+    names the stricter pipeline validator rejects. The launch path skips the
+    pipeline validator for job groups, so these must load and keep their name.
+    """
+    for name in ['train_', 'a___b', '训练', '-x']:
+        dag = dag_utils.load_dag_from_yaml_str(_job_group_yaml(name))
+        assert dag.is_job_group() is True
+        assert dag.name == name
+        # These are exactly the names the pipeline-only validator would reject,
+        # which is why the launch path must skip it for job groups.
+        with pytest.raises(ValueError):
+            jobs_core._validate_launch_dag_name(name)
+
+
+def test_job_group_loader_rejects_injection_names():
+    """Skipping the pipeline validator for job groups is safe because the job
+    group loader already rejects shell/path metacharacters in the group name,
+    which is the value interpolated into the controller launch-script paths.
+    """
+    # (A newline in the name is rejected even earlier, when the YAML header
+    # fails to parse, so it never reaches the group validator.)
+    for bad in ['bad$(id)', 'a; id', 'a`id`', 'a b', 'a/b', 'a.b']:
+        with pytest.raises(ValueError):
+            dag_utils.load_dag_from_yaml_str(_job_group_yaml(bad))
+
+
+def test_job_group_loader_rejects_non_string_names():
+    """A list/dict job group name must be rejected, not silently accepted. The
+    character check iterates the name, and a list/dict is iterable, so without an
+    explicit type check ``all(...)`` would pass and leave an unusable name that
+    the launch path (which trusts this validation for job groups) never catches.
+    """
+    for bad in ('name:\n  - a\n  - b\n', 'name:\n  k: v\n'):
+        yaml_str = bad + 'execution: parallel\n---\nname: trainer\nrun: echo hi\n'
+        with pytest.raises(ValueError):
+            dag_utils.load_dag_from_yaml_str(yaml_str)

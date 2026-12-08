@@ -52,14 +52,21 @@ class RetryContext:
         # already-printed lines when the server replays from the beginning
         # on retry.
         self.line_processed = 0
-        # `progress_count` is a monotonically increasing counter of lines
-        # streamed across all retry attempts. Used by retry_transient_errors
-        # to detect whether a retried function made forward progress
-        # (regardless of whether the stream is resumable). Without this,
+        # `progress_count` counts messages (lines and heartbeats) streamed
+        # across all retry attempts; `stream_response` takes back an
+        # attempt's count when that attempt only replayed a finished stream.
+        # Used by retry_transient_errors to detect whether a retried function
+        # made forward progress (regardless of whether the stream is
+        # resumable). Without this,
         # non-resumable streams (e.g. `sky jobs logs --controller` with the
         # default --tail 1000) never reset the consecutive-failure counter
         # when the server replays content on each retry.
         self.progress_count = 0
+        # `furthest_line` is the most lines a stream that ended on its own
+        # has carried, so a later attempt that only replays them is not
+        # counted as progress. -1 until a stream has ended on its own, so the
+        # first one (even with no lines) is progress.
+        self.furthest_line = -1
 
 
 _RETRY_CONTEXT: contextvars.ContextVar[Optional[RetryContext]] = (

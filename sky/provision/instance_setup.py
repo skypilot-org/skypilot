@@ -411,8 +411,8 @@ def _set_usage_run_id_cmd() -> str:
         f'cat {usage_constants.USAGE_RUN_ID_FILE} 2> /dev/null || '
         # The run id is retrieved locally for the current run, so that the
         # remote cluster will be set with the same run id as the initial
-        # launch operation.
-        f'echo "{usage_lib.messages.usage.run_id}" > '
+        # launch operation. Quoted: the run id can come from a remote client.
+        f'echo {shlex.quote(usage_lib.messages.usage.run_id)} > '
         f'{usage_constants.USAGE_RUN_ID_FILE}')
 
 

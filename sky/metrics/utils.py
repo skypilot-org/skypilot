@@ -449,6 +449,61 @@ SKY_APISERVER_PROCESS_CPU_TOTAL = prom.Gauge(
     multiprocess_mode='liveall',
 )
 
+# What fills the resident memory of the API server's processes (uvicorn
+# servers and request workers), sampled about once a minute by each process
+# (sky.server.memory_breakdown). There is no pid label: a server can run 100+
+# workers, so the bytes are summed over the live processes of each `type`
+# ('server', 'worker:long', 'worker:short', 'worker:heavy'), and
+# sky_apiserver_process_memory_breakdown_processes counts them, for a
+# per-process average. Values of `kind`:
+#   rss_anon, rss_file, rss_shmem: RssAnon, RssFile and RssShmem from
+#     /proc/<pid>/status, which add up to RSS. rss_file is file-backed pages
+#     (loaded code, shared libraries, mapped files); rss_anon is private
+#     memory, which includes all the kinds below.
+#   pymalloc_arena: CPython pymalloc arenas (objects of 512 bytes or less)
+#     currently allocated; pools never used in an arena are not resident.
+#   pymalloc_block: bytes in pymalloc blocks allocated to live objects.
+#   malloc_allocated: live malloc allocations (larger Python objects,
+#     C-extension buffers). jemalloc: stats.allocated; glibc: mallinfo2()
+#     uordblks + hblkhd.
+#   malloc_free: memory that was freed but that malloc has not returned to the
+#     OS. jemalloc: stats.resident - stats.metadata - stats.allocated (free
+#     parts of partly used pages and dirty pages not purged yet; jemalloc's
+#     metadata is left out because it is counted as resident even where it
+#     was never touched); glibc: mallinfo2() fordblks, which still counts
+#     pages malloc_trim() returned, so an upper bound.
+# A kind a process cannot read is left out of its sum (rss_* off Linux,
+# malloc_* with allocator="none").
+SKY_APISERVER_PROCESS_MEMORY_BREAKDOWN_BYTES = prom.Gauge(
+    'sky_apiserver_process_memory_breakdown_bytes',
+    'Resident memory of API server processes by what fills it, in bytes, '
+    'summed over the live processes of each type that report it (divide by '
+    'sky_apiserver_process_memory_breakdown_processes for a per-process '
+    'average). kind: rss_anon, rss_file, rss_shmem = RssAnon, RssFile, '
+    'RssShmem from /proc/<pid>/status (they add up to RSS; rss_file is loaded '
+    'code and mapped files); pymalloc_arena = CPython pymalloc arenas (objects '
+    'of 512 bytes or less) currently allocated; pymalloc_block = bytes in '
+    'pymalloc blocks allocated to live objects; malloc_allocated = live malloc '
+    'allocations (jemalloc stats.allocated, glibc mallinfo2 uordblks+hblkhd); '
+    'malloc_free = memory freed but not returned to the OS by malloc (jemalloc '
+    'stats.resident-stats.metadata-stats.allocated; glibc mallinfo2 '
+    'fordblks, incl. pages already trimmed).',
+    ['type', 'kind'],
+    multiprocess_mode='livesum',
+)
+
+# Live processes of each type that reported a memory breakdown, by the
+# allocator their malloc kinds came from: 'jemalloc', 'glibc' (mallinfo2), or
+# 'none' (no malloc kinds). Each process sets 1, so the sum is a count.
+SKY_APISERVER_PROCESS_MEMORY_BREAKDOWN_PROCESSES = prom.Gauge(
+    'sky_apiserver_process_memory_breakdown_processes',
+    'Live API server processes of each type that report '
+    'sky_apiserver_process_memory_breakdown_bytes, by the allocator their '
+    'malloc kinds come from (jemalloc, glibc, or none)',
+    ['type', 'allocator'],
+    multiprocess_mode='livesum',
+)
+
 SKY_APISERVER_REQUEST_MEMORY_USAGE_BYTES = prom.Histogram(
     'sky_apiserver_request_memory_usage_bytes',
     'Peak memory usage of requests', ['name'],
@@ -2269,6 +2324,28 @@ _NODE_RDMA_METRICS = (
     'node_infiniband_rate_bytes_per_second',
 )
 
+# AWS EFA hardware counters (node_amazonefa_*), one per EFA device port.
+# Joined to DCGM series on (cluster, node) by the GPU dashboard RDMA panels.
+_NODE_EFA_METRICS = (
+    'node_amazonefa_tx_bytes',
+    'node_amazonefa_rx_bytes',
+    'node_amazonefa_rdma_read_bytes',
+    'node_amazonefa_rdma_read_resp_bytes',
+    'node_amazonefa_rdma_write_bytes',
+    'node_amazonefa_rdma_write_recv_bytes',
+    'node_amazonefa_send_bytes',
+    'node_amazonefa_recv_bytes',
+    'node_amazonefa_rx_drops',
+    'node_amazonefa_rdma_read_wr_err',
+    'node_amazonefa_rdma_write_wr_err',
+    'node_amazonefa_retrans_bytes',
+    'node_amazonefa_retrans_pkts',
+    'node_amazonefa_retrans_timeout_events',
+    'node_amazonefa_impaired_remote_conn_events',
+    'node_amazonefa_unresponsive_remote_events',
+    'node_amazonefa_rate_bytes_per_second',
+)
+
 # Series federated from each context's Prometheus by /gpu-metrics: DCGM, host
 # CPU/memory, node RDMA throughput, errors and link changes, kube_pod_labels,
 # and cAdvisor container metrics (per-pod CPU/Memory in the Telemetry section
@@ -2279,6 +2356,7 @@ GPU_METRICS_MATCH_PATTERNS = [
     'kube_pod_labels',
     'node_cpu_seconds_total{mode="idle"}',
     '{__name__=~"' + '|'.join(_NODE_RDMA_METRICS) + '"}',
+    '{__name__=~"' + '|'.join(_NODE_EFA_METRICS) + '"}',
     # Link drops of the RDMA network interfaces (rdma* for RoCE, ib* for
     # InfiniBand), one per drop. A flapping RoCE port leaves
     # node_infiniband_link_downed_total at 0; this is what rises.

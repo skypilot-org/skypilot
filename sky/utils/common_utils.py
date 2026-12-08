@@ -1110,6 +1110,74 @@ def get_cleaned_username(username: str = '') -> str:
     return username
 
 
+# C0 controls, DEL, the C1 control block (U+0080-U+009F, which includes NEL
+# U+0085), and the two YAML line-break code points U+2028/U+2029. A value
+# carrying any of these can break out of a YAML scalar or a shell line when
+# interpolated into a rendered launch script.
+_CONTROL_OR_LINE_BREAK_CHARS = frozenset([chr(c) for c in range(0x20)] +
+                                         [chr(0x7f)] +
+                                         [chr(c) for c in range(0x80, 0xa0)] +
+                                         [chr(0x2028), chr(0x2029)])
+
+
+def contains_control_or_line_break(value: str) -> bool:
+    """Whether ``value`` carries a control char or a YAML line-break code point.
+
+    Used at trust boundaries to reject strings that would otherwise escape a
+    YAML scalar or a shell line once rendered into a controller launch script.
+    """
+    return any(c in _CONTROL_OR_LINE_BREAK_CHARS for c in value)
+
+
+def _yaml_scalar_unsafe_codepoint(codepoint: int) -> bool:
+    """Whether a code point, left raw in a double-quoted YAML scalar, would make
+    PyYAML's reader reject the whole stream or act as a YAML line break.
+
+    PyYAML allows only tab/LF/CR, U+0020-U+007E, U+0085, U+00A0-U+D7FF,
+    U+E000-U+FFFD and U+10000-U+10FFFF in the stream; U+0085/U+2028/U+2029 are
+    additionally line breaks that would escape the scalar. ``json.dumps``
+    already escapes U+0000-U+001F, so this is the remainder it leaves raw.
+    """
+    return (0x7f <= codepoint <= 0x9f or 0xd800 <= codepoint <= 0xdfff or
+            codepoint in (0x2028, 0x2029, 0xfffe, 0xffff))
+
+
+def _sky_yaml_scalar(value: Any) -> str:
+    """A YAML-safe JSON scalar for an untrusted string in a rendered template.
+
+    Like Jinja's ``tojson`` but ``ensure_ascii=False`` so a non-BMP character
+    (e.g. an emoji in a username) stays itself instead of becoming the
+    surrogate pair ``ensure_ascii`` emits, which PyYAML rejects at load. Every
+    other code point that would make PyYAML's reader reject the stream, or act
+    as a YAML line break, is escaped back to a backslash-u escape so the scalar
+    loads cleanly and cannot break out of its key/value. The goal is
+    containment, not a guaranteed byte-for-byte round-trip: a lone surrogate
+    (e.g. from a YAML ``"\\ud800"`` escape) escapes to ``\\udXXX`` and still
+    fails under the libyaml ``CSafeLoader``, which is an acceptable load-time
+    error rather than an injection.
+    """
+    text = json.dumps(value, ensure_ascii=False)
+    return ''.join('\\u%04x' %
+                   ord(ch) if _yaml_scalar_unsafe_codepoint(ord(ch)) else ch
+                   for ch in text)
+
+
+_sky_jinja_env = None
+
+
+def _get_sky_jinja_env() -> 'jinja2.Environment':
+    """A cached Jinja environment carrying SkyPilot's custom filters.
+
+    Built lazily so ``jinja2`` stays a lazy import (CLI import time).
+    """
+    global _sky_jinja_env
+    if _sky_jinja_env is None:
+        env = jinja2.Environment()
+        env.filters['sky_yaml_scalar'] = _sky_yaml_scalar
+        _sky_jinja_env = env
+    return _sky_jinja_env
+
+
 def fill_template(template_ref: str, variables: Dict[str, Any],
                   output_path: str) -> None:
     """Create a file from a Jinja template.
@@ -1133,7 +1201,7 @@ def fill_template(template_ref: str, variables: Dict[str, Any],
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
     # Write out yaml config.
-    j2_template = jinja2.Template(template)
+    j2_template = _get_sky_jinja_env().from_string(template)
     content = j2_template.render(**variables)
     with open(output_path, 'w', encoding='utf-8') as fout:
         fout.write(content)
@@ -1397,6 +1465,27 @@ def removeprefix(string: str, prefix: str) -> str:
 _JEMALLOC_PURGE_ALL_ARENAS = b'arena.4096.purge'
 
 
+def get_jemalloc_mallctl(process: Any) -> Optional[Any]:
+    """jemalloc's mallctl() when jemalloc is the process allocator, else None.
+
+    `process` is the process's global symbol namespace, ctypes.CDLL(None).
+    mallctl resolves when jemalloc is the process allocator, for example
+    preloaded with LD_PRELOAD. Check this before calling glibc's malloc
+    functions: with jemalloc preloaded they still resolve, but act on glibc's
+    own, unused heap. The returned function has its argument and result
+    types set.
+    """
+    mallctl = getattr(process, 'mallctl', None)
+    if mallctl is None:
+        return None
+    mallctl.argtypes = [
+        ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_size_t
+    ]
+    mallctl.restype = ctypes.c_int
+    return mallctl
+
+
 @functools.lru_cache(maxsize=1)
 def _get_free_memory_returner() -> Optional[Callable[[], int]]:
     """Returns a function that returns freed heap memory to the OS.
@@ -1408,13 +1497,8 @@ def _get_free_memory_returner() -> Optional[Callable[[], int]]:
     if not sys.platform.startswith('linux'):
         return None
     process = ctypes.CDLL(None)
-    mallctl = getattr(process, 'mallctl', None)
+    mallctl = get_jemalloc_mallctl(process)
     if mallctl is not None:
-        mallctl.argtypes = [
-            ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_size_t
-        ]
-        mallctl.restype = ctypes.c_int
         return lambda: mallctl(_JEMALLOC_PURGE_ALL_ARENAS, None, None, None, 0)
     malloc_trim = getattr(process, 'malloc_trim', None)
     if malloc_trim is None:

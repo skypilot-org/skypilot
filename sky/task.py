@@ -81,6 +81,12 @@ def _is_valid_name(name: Optional[str]) -> bool:
     return bool(re.fullmatch(_VALID_NAME_REGEX, name))
 
 
+# Public aliases so other modules (e.g. dag_utils, for pipeline header names)
+# validate names against the same single rule as task names.
+is_valid_name = _is_valid_name
+VALID_NAME_DESCR = _VALID_NAME_DESCR
+
+
 def _fill_in_env_vars(
     yaml_field: Dict[str, Any],
     task_envs: Dict[str, str],
