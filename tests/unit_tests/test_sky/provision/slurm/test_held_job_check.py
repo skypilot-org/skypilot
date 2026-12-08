@@ -272,7 +272,7 @@ def test_unset_gpus_per_task_does_not_skip_the_min_cpus_node_check(value):
     client.release_job.assert_not_called()
 
 
-# --- A whole-node job is not checked for its CPU counts. ---
+# --- A whole-node job skips the per-node CPU minimum. ---
 
 
 def test_whole_node_job_with_raised_min_cpus_node_is_released():
@@ -286,22 +286,37 @@ def test_whole_node_job_with_raised_min_cpus_node_is_released():
     client.cancel_job.assert_not_called()
 
 
-def test_whole_node_job_with_raised_cpus_per_task_is_released():
-    # Slurm 25.05 also raises CPUs/Task there.
+def test_whole_node_job_with_unparseable_min_cpus_node_is_released():
+    # MinCPUsNode is not parsed for a whole-node job, so an unparseable
+    # value does not refuse it.
+    client = _client(min_cpus_node='N/A', over_subscribe='NO')
+    _check(client)
+    client.release_job.assert_called_once_with('123')
+    client.cancel_job.assert_not_called()
+
+
+def test_whole_node_job_with_raised_cpus_per_task_is_refused():
+    # The batch script's srun calls do not pass -c, so a raised CPUs/Task
+    # that does not match SLURM_TRES_PER_TASK makes them fail (Slurm 25.05+):
+    # the job is refused rather than released to die at its first srun.
     client = _client(cpus_per_task='8', over_subscribe='NO')
-    _check(client)
-    client.release_job.assert_called_once_with('123')
-    client.cancel_job.assert_not_called()
+    with pytest.raises(exceptions.ProvisionUnsupportedError) as e:
+        _check(client)
+    message = str(e.value)
+    assert '8 CPUs per task instead of the 4 requested' in message
+    assert '--cpus 8' in message
+    client.cancel_job.assert_called_once_with('123')
+    client.release_job.assert_not_called()
 
 
-def test_whole_node_job_with_unparseable_cpus_is_released():
-    # The CPU fields are not even parsed for a whole-node job.
-    client = _client(cpus_per_task='N/A',
-                     min_cpus_node='N/A',
-                     over_subscribe='NO')
-    _check(client)
-    client.release_job.assert_called_once_with('123')
-    client.cancel_job.assert_not_called()
+def test_whole_node_job_with_unparseable_cpus_per_task_is_refused():
+    # CPUs/Task is parsed and compared even for a whole-node job.
+    client = _client(cpus_per_task='N/A', over_subscribe='NO')
+    with pytest.raises(exceptions.ProvisionUnsupportedError,
+                       match='Could not read the shape'):
+        _check(client)
+    client.cancel_job.assert_called_once_with('123')
+    client.release_job.assert_not_called()
 
 
 def test_whole_node_job_with_changed_node_count_is_refused():
