@@ -258,9 +258,17 @@ apiService:
   # that matches the API server pods automatically, and
   # matchLabelKeys=[pod-template-hash] so each rollout spreads its new
   # pods independently of the pods it replaces (Kubernetes 1.27+).
+  # A pod that cannot be spread stays Pending.
   # Example: "topology.kubernetes.io/zone"
   # @schema type: [string, null]
   topologySpreadTopologyKey: null
+
+  # Like topologySpreadTopologyKey, but a preference: the pod is scheduled
+  # even when the spread cannot be satisfied (whenUnsatisfiable=ScheduleAnyway).
+  # Both keys may be set, e.g. hard on zone and soft on hostname.
+  # Example: "kubernetes.io/hostname"
+  # @schema type: [string, null]
+  topologySpreadPreferredTopologyKey: null
 
 # Authentication configuration for the API server
 # Refer to https://docs.skypilot.co/en/latest/reference/auth.html for more details.

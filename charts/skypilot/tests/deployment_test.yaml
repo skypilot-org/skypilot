@@ -1407,3 +1407,67 @@ tests:
               labelSelector:
                 matchLabels:
                   app: RELEASE-NAME-api
+
+  - it: should render a ScheduleAnyway entry when topologySpreadPreferredTopologyKey is set
+    set:
+      apiService.topologySpreadPreferredTopologyKey: kubernetes.io/hostname
+    capabilities:
+      majorVersion: 1
+      minorVersion: 27
+    asserts:
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints
+          value:
+            - maxSkew: 1
+              topologyKey: kubernetes.io/hostname
+              whenUnsatisfiable: ScheduleAnyway
+              labelSelector:
+                matchLabels:
+                  app: RELEASE-NAME-api
+              matchLabelKeys:
+                - pod-template-hash
+
+  - it: should omit matchLabelKeys from the ScheduleAnyway entry before Kubernetes 1.27
+    set:
+      apiService.topologySpreadPreferredTopologyKey: kubernetes.io/hostname
+    capabilities:
+      majorVersion: 1
+      minorVersion: 26
+    asserts:
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints
+          value:
+            - maxSkew: 1
+              topologyKey: kubernetes.io/hostname
+              whenUnsatisfiable: ScheduleAnyway
+              labelSelector:
+                matchLabels:
+                  app: RELEASE-NAME-api
+
+  - it: should render the hard entry first when both spread keys are set
+    set:
+      apiService.topologySpreadTopologyKey: kubernetes.io/hostname
+      apiService.topologySpreadPreferredTopologyKey: topology.kubernetes.io/zone
+    capabilities:
+      majorVersion: 1
+      minorVersion: 27
+    asserts:
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints
+          value:
+            - maxSkew: 1
+              topologyKey: kubernetes.io/hostname
+              whenUnsatisfiable: DoNotSchedule
+              labelSelector:
+                matchLabels:
+                  app: RELEASE-NAME-api
+              matchLabelKeys:
+                - pod-template-hash
+            - maxSkew: 1
+              topologyKey: topology.kubernetes.io/zone
+              whenUnsatisfiable: ScheduleAnyway
+              labelSelector:
+                matchLabels:
+                  app: RELEASE-NAME-api
+              matchLabelKeys:
+                - pod-template-hash
