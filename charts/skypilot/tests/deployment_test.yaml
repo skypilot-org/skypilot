@@ -1471,3 +1471,19 @@ tests:
                   app: RELEASE-NAME-api
               matchLabelKeys:
                 - pod-template-hash
+
+  - it: should fail when both spread keys are the same label
+    set:
+      apiService.topologySpreadTopologyKey: kubernetes.io/hostname
+      apiService.topologySpreadPreferredTopologyKey: kubernetes.io/hostname
+    asserts:
+      - failedTemplate:
+          errorMessage: "apiService.topologySpreadTopologyKey and apiService.topologySpreadPreferredTopologyKey must differ. The hard spread already covers the soft one on the same label; unset topologySpreadPreferredTopologyKey."
+
+  - it: should render a numeric-looking topology key as a string
+    set:
+      apiService.topologySpreadPreferredTopologyKey: "123"
+    asserts:
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].topologyKey
+          value: "123"

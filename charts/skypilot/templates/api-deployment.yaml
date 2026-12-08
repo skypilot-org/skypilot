@@ -962,6 +962,10 @@ spec:
       {{- end }}
       {{- include "skypilot.apiPodScheduling" . }}
       {{- $spread := list }}
+      {{- if and .Values.apiService.topologySpreadTopologyKey (eq (toString .Values.apiService.topologySpreadTopologyKey) (toString .Values.apiService.topologySpreadPreferredTopologyKey)) }}
+      {{- /* Helm 3 strategic-merge upgrades key these entries by topologyKey alone, so a same-key pair would lose one entry. */}}
+      {{- fail "apiService.topologySpreadTopologyKey and apiService.topologySpreadPreferredTopologyKey must differ. The hard spread already covers the soft one on the same label; unset topologySpreadPreferredTopologyKey." }}
+      {{- end }}
       {{- with .Values.apiService.topologySpreadTopologyKey }}
       {{- $spread = append $spread (list . "DoNotSchedule") }}
       {{- end }}
@@ -972,7 +976,7 @@ spec:
       topologySpreadConstraints:
       {{- range $spread }}
         - maxSkew: 1
-          topologyKey: {{ index . 0 }}
+          topologyKey: {{ index . 0 | quote }}
           whenUnsatisfiable: {{ index . 1 }}
           labelSelector:
             matchLabels:

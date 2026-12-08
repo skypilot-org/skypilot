@@ -987,7 +987,7 @@ Default: ``null``
 ``apiService.topologySpreadPreferredTopologyKey``
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Like :ref:`apiService.topologySpreadTopologyKey <helm-values-apiService-topologySpreadTopologyKey>`, but the spread is a preference (``whenUnsatisfiable: ScheduleAnyway``): the pod is scheduled even when it cannot be spread. Both keys can be set, for example a hard spread across zones and a soft spread across nodes.
+Like :ref:`apiService.topologySpreadTopologyKey <helm-values-apiService-topologySpreadTopologyKey>`, but the spread is a preference (``whenUnsatisfiable: ScheduleAnyway``): the pod is scheduled even when it cannot be spread. Both keys can be set to different labels, for example a hard spread across zones and a soft spread across nodes.
 
 Default: ``null``
 
