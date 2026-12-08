@@ -368,6 +368,11 @@ class TestSubmit:
                     any_cloud=True)
         # The task's own overrides travel with its cloud, and are re-checked.
         _submit(_task(clouds.GCP(), _ri('aws', _LC)), any_cloud=True)
+        # It cannot move to a cloud the server does not allow.
+        server_config({**_ri('aws', _SA), 'allowed_clouds': ['gcp']})
+        _submit(_task(clouds.GCP()),
+                client_config=_ri('aws', _LC),
+                any_cloud=True)
 
     def test_a_task_override_of_no_upload_is_not_refused(
             self, server_config, caller):

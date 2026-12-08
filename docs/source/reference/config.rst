@@ -1292,15 +1292,15 @@ Supported values:
 The credential files uploaded are the API server's own, shared by all of its
 users, so which ones reach clusters is the admin's choice:
 
-- A user who is not an admin cannot upload a cloud's credentials that the API
-  server's config does not, for example with ``LOCAL_CREDENTIALS`` where the
-  server sets ``SERVICE_ACCOUNT``, or by overriding the server's
-  ``NO_UPLOAD``. Such a value in their client config, task or admin policy
-  output is refused, for clusters, managed jobs and services alike; set it in
-  the API server's config instead. Users can still upload less, such as with
-  ``NO_UPLOAD``. A list of cluster name patterns that differs from the API
-  server's is refused while any of its entries, or the fallback, is
-  ``LOCAL_CREDENTIALS``.
+- A user who is not an admin cannot upload a cloud's credential files that the
+  API server's config does not (see the exceptions below), for example with
+  ``LOCAL_CREDENTIALS`` where the server sets ``SERVICE_ACCOUNT``, or by
+  overriding the server's ``NO_UPLOAD``. Such a value in their client config,
+  task or admin policy output is refused, for clusters, managed jobs and
+  services alike; set it in the API server's config instead. Users can still
+  upload less, such as with ``NO_UPLOAD``. A list of cluster name patterns
+  that differs from the API server's is refused while any of its entries, or
+  the fallback, is ``LOCAL_CREDENTIALS``.
 - The same applies to ``remote_identity`` of GCP, Azure, Kubernetes and the
   other clouds that have it.
 - Files already uploaded stay on a cluster until it is torn down. Managed jobs
@@ -1316,6 +1316,11 @@ users, so which ones reach clusters is the admin's choice:
   uploaded whenever the API server has them. So is ``~/.aws/credentials`` when
   it has a ``nebius`` profile, unless Nebius is excluded too. To keep them off
   clusters, do not store them on the API server.
+- Storage mounts can carry the API server's keys too, whatever
+  ``remote_identity`` says: an S3 or Azure Blob mount in ``MOUNT_CACHED`` mode
+  writes its static AWS keys or Azure storage account key into the cluster's
+  rclone config, and a GCS mount on Modal uses the HMAC keys set for the API
+  server.
 
 ---
 

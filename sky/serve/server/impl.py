@@ -1084,7 +1084,8 @@ def update(
     # in the CLI. This is to ensure that we apply the policy to the final DAG
     # and get the mutated config.
     # TODO(cblmemo,zhwu): If a user sets a new skypilot_config, the update
-    # will not apply the config.
+    # will not apply the config. If it does, check that config here with
+    # `any_cloud=True`, as `_up` does.
     dag, mutated_user_config = admin_policy_utils.apply(
         task,
         request_name=request_names.AdminPolicyRequestName.SERVE_UPDATE,

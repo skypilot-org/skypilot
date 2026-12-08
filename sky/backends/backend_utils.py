@@ -1088,6 +1088,11 @@ def _refuse_loosening_credential_upload_at_submit(task: 'task_lib.Task',
             default_value=None,
             override_configs=overrides)
 
+    # A client cannot change it, and a service keeps the one sent at `up`.
+    allowed = [
+        c.lower()
+        for c in skypilot_config.get_nested(('allowed_clouds',), None) or []
+    ]
     loosened = []
     for cloud_str, cloud in registry.CLOUD_REGISTRY.items():
         if isinstance(cloud, clouds.Kubernetes):
@@ -1110,12 +1115,15 @@ def _refuse_loosening_credential_upload_at_submit(task: 'task_lib.Task',
         if all(identity == lc for _, identity in server_identities):
             continue
         for resources in task.resources:
-            # Modal S3 mounts copy the AWS credentials into a Modal Secret.
+            # Modal's S3 mounts copy the AWS credentials into a Modal Secret.
+            # Any task may get one: jobs turn local file mounts into bucket
+            # mounts after this check.
             pinned_elsewhere = (resources.cloud is not None and
                                 not resources.cloud.is_same_cloud(cloud) and
                                 not (isinstance(cloud, clouds.AWS) and
                                      isinstance(resources.cloud, clouds.Modal)))
-            if pinned_elsewhere and not any_cloud:
+            if pinned_elsewhere and not (any_cloud and
+                                         (not allowed or cloud_str in allowed)):
                 continue
             # An update that moves it re-checks its new task's overrides.
             overrides = (None if pinned_elsewhere else
