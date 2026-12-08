@@ -73,6 +73,12 @@ CONTAINER_PACKAGES = 'rsync curl wget patch openssh-server'
 #   package it could not get.
 # * `--force-confnew` suppresses the fuse configuration prompt.
 #
+# The script runs in a plain `bash -c`, not a nested login shell:
+# `DockerInitializer._run` already wraps it in an interactive login shell,
+# and a second, non-interactive login shell would reset PATH on Debian
+# (/etc/profile sets it) without re-reading a ~/.bashrc that returns early
+# when not interactive, hiding a `python3` such an image puts on PATH there.
+#
 # `${Status}` must reach dpkg-query literally: the backslash keeps the
 # inner shell from expanding it. A package whose files were removed but
 # whose config files remain (`deinstall ok config-files`) counts as
@@ -103,7 +109,7 @@ CONTAINER_PACKAGES_INSTALL_SCRIPT = (
     '[ -z "$missing" ] || '
     'apt-get -o DPkg::Options::=--force-confnew install -y $missing')
 CONTAINER_PACKAGES_INSTALL_CMD = (
-    f'bash -lc {shlex.quote(CONTAINER_PACKAGES_INSTALL_SCRIPT)}')
+    f'bash -c {shlex.quote(CONTAINER_PACKAGES_INSTALL_SCRIPT)}')
 
 # Install AWS CLI v2 (not v1 from pip) as it's required for ECR authentication
 # AWS CLI v2 is installed as a standalone binary, not a Python package. See:

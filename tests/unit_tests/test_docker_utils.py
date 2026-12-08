@@ -223,7 +223,7 @@ def test_initialize_runs_container_packages_install():
         f'({docker_utils.CONTAINER_PACKAGES_INSTALL_CMD})'), wrapped
     # The script itself must survive the quoting unchanged.
     assert shlex.split(docker_utils.CONTAINER_PACKAGES_INSTALL_CMD) == [
-        'bash', '-lc', docker_utils.CONTAINER_PACKAGES_INSTALL_SCRIPT
+        'bash', '-c', docker_utils.CONTAINER_PACKAGES_INSTALL_SCRIPT
     ]
 
 
