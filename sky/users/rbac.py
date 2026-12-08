@@ -540,7 +540,7 @@ def _get_config_roles() -> Dict[str, Any]:
 
 
 def get_viewer_allowlist(
-    plugin_allowlist: Optional[List[Dict[str, Any]]] = None
+    plugin_allowlist: Optional[List[Dict[str, str]]] = None
 ) -> List[Dict[str, str]]:
     """Get the viewer role's endpoint allowlist.
 
@@ -588,7 +588,7 @@ def get_viewer_allowlist(
 
 
 def get_read_only_endpoints(
-    plugin_allowlist: Optional[List[Dict[str, Any]]] = None
+    plugin_allowlist: Optional[List[Dict[str, str]]] = None
 ) -> List[Dict[str, str]]:
     """Get the endpoints that only read, for workspace-access purposes.
 

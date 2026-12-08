@@ -463,11 +463,6 @@ class PermissionService:
         # (`RBACRule.workspace_independent`). See
         # `is_workspace_independent_endpoint`.
         self._workspace_independent_rules: Set[Tuple[str, str]] = set()
-        # (path pattern, method, permissions) of plugin viewer-allowlist
-        # entries that holders of any of those permissions read without the
-        # workspace check (`RBACRule.workspace_independent` on a
-        # `viewer_allowlist` entry). See `_independent_read_permissions`.
-        self._independent_reads: List[Tuple[str, str, FrozenSet[str]]] = []
         # user_id -> when this worker last reloaded on their behalf. See
         # `_probe_unknown_principal`.
         self._no_role_probe_cache: Dict[str, float] = {}
@@ -732,10 +727,6 @@ class PermissionService:
         self._read_only_endpoints = [(rule['path'], rule['method'])
                                      for rule in rbac.get_read_only_endpoints(
                                          plugin_allowlist=plugin_viewer_allow)]
-        self._independent_reads = [(str(rule['path']), str(rule['method']),
-                                    frozenset(rule['read_permissions']))
-                                   for rule in plugin_viewer_allow
-                                   if rule.get('read_permissions')]
         self._build_user_block_rules()
         self._read_only_endpoint_cache = {}
         self._workspace_independent_cache = {}
@@ -1686,38 +1677,6 @@ class PermissionService:
         self._read_only_endpoint_cache[key] = result
         return result
 
-    def _independent_read_permissions(self, path: str,
-                                      method: str) -> Optional[FrozenSet[str]]:
-        """Permissions whose holders (any one of them) read this endpoint
-        without the workspace check: the union over the plugin viewer
-        allowlist entries matching (path, method) that mark it so, or None
-        if none matches."""
-        names: Set[str] = set()
-        for rule_path, rule_method, required in self._independent_reads:
-            if rule_method == method and casbin_util.key_match2(
-                    path, rule_path):
-                names |= required
-        return frozenset(names) if names else None
-
-    def _holds_any(self, user_id: str, roles: List[str], names: FrozenSet[str],
-                   path: str, method: str) -> bool:
-        """Whether a user (not an admin, not a viewer) holds any of `names`,
-        by the authorizer. A failure counts as not holding them."""
-        if (rbac.RoleName.ADMIN.value in roles or
-                rbac.RoleName.USER.value not in roles or
-                rbac.RoleName.VIEWER.value in roles):
-            return False
-        authorizer = _permission_authorizer
-        if authorizer is None:
-            return False
-        try:
-            return any(
-                authorizer(user_id, name) is True for name in sorted(names))
-        except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f'Permission authorizer failed for {method} {path}; '
-                           f'keeping the workspace check: {e}')
-            return False
-
     def _declared_workspace_independent(self, path: str, method: str) -> bool:
         """Whether every declared user-role blocklist rule matching
         (path, method) names a permission and marks the route
@@ -1734,19 +1693,15 @@ class PermissionService:
         return matched
 
     def is_workspace_independent_endpoint(self, path: str, method: str) -> bool:
-        """Whether this endpoint is infrastructure work an admin delegated,
-        or a read the holders of that work need.
+        """Whether this endpoint is infrastructure work an admin delegated.
 
-        True, while a permission authorizer is registered, for:
-        - an admin-only route whose matching user-role blocklist rules all
-          name a permission and are marked workspace-independent
-          (`RBACRule.workspace_independent`). A route that names a permission
-          but acts inside a workspace keeps the workspace check, and a
-          viewer-allowlisted route never qualifies this way;
-        - a read a plugin's viewer allowlist marks for permission holders
-          (`_independent_read_permissions`).
-        Always-write endpoints never qualify. Whether a given request skips
-        the workspace check also depends on the caller
+        True for an admin-only route whose matching user-role blocklist rules
+        all name a permission and are marked workspace-independent
+        (`RBACRule.workspace_independent`), while a permission authorizer is
+        registered. A route that names a permission but acts inside a
+        workspace keeps the workspace check. Always-write endpoints and
+        viewer-allowlisted routes never qualify. Whether a given request
+        skips the workspace check also depends on the caller
         (`may_skip_workspace_check`).
         """
         if _permission_authorizer is None:
@@ -1756,10 +1711,9 @@ class PermissionService:
         cached = self._workspace_independent_cache.get(key)
         if cached is not None:
             return cached
-        result = (not rbac.is_always_write_endpoint(path, method) and (
-            (not self._is_viewer_allowed(path, method) and
-             self._declared_workspace_independent(path, method)) or
-            self._independent_read_permissions(path, method) is not None))
+        result = (not rbac.is_always_write_endpoint(path, method) and
+                  not self._is_viewer_allowed(path, method) and
+                  self._declared_workspace_independent(path, method))
         if (len(self._workspace_independent_cache) >=
                 _READ_ONLY_ENDPOINT_CACHE_MAX):
             self._workspace_independent_cache = {}
@@ -1773,11 +1727,6 @@ class PermissionService:
         (`is_workspace_independent_endpoint`), and the caller is an admin or
         a user the authorizer confirms holds every permission naming it.
 
-        On a read a plugin marks for permission holders
-        (`_independent_read_permissions`), only a user (not an admin, and not
-        a viewer) the authorizer confirms holds any one of its permissions
-        skips: admins, other users and viewers read it as before.
-
         Decided from the caller, not only from the endpoint, so a request that
         reached the route some other way keeps its workspace check. Reads
         in-memory roles and asks the authorizer; only for delegated routes.
@@ -1785,9 +1734,6 @@ class PermissionService:
         if not self.is_workspace_independent_endpoint(path, method):
             return False
         roles = self.roles_in_memory(user_id)
-        read_names = self._independent_read_permissions(path, method)
-        if read_names is not None:
-            return self._holds_any(user_id, roles, read_names, path, method)
         if rbac.RoleName.ADMIN.value in roles:
             return True
         if (rbac.RoleName.USER.value not in roles or

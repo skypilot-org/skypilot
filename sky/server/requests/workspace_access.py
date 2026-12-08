@@ -30,10 +30,6 @@ names a permission and sets ``RBACRule.workspace_independent``). Called by an
 admin, or by a user the permission authorizer confirms holds every permission
 it names, it needs ``none``: it is not checked against the active workspace.
 Anyone else who reaches it, and any delegated route not so marked, keeps the
-classification below. Likewise a read the holders of that work need (a
-plugin ``viewer_allowlist`` entry that names permissions and sets
-``workspace_independent``): called by a user who holds one of its
-permissions, it needs ``none``. Admins, other users and viewers keep the
 classification below.
 
 Mutating an *existing* resource is deliberately not what this classifies:
@@ -81,9 +77,7 @@ def for_current_request(skip_workspace_check: bool = False) -> str:
         skip_workspace_check: Decided by the caller off the event loop
             (`executor._may_skip_workspace_check`): an authenticated admin, or
             a user the permission authorizer confirms holds the permission
-            naming this delegated route, or, on a read a plugin marks for
-            permission holders, a user who holds one of its permissions.
-            Only then is the result ``none``.
+            naming this delegated route. Only then is the result ``none``.
 
     Returns:
         `WORKSPACE_ACTION_NONE`, `WORKSPACE_ACTION_READ` or
