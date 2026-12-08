@@ -5268,6 +5268,9 @@ class TestKubernetesRdmaMode(unittest.TestCase):
             node.status.allocatable = alloc
             # adjust_resources_to_allocatable() reads capacity as well.
             node.status.capacity = dict(alloc)
+            # ... and only considers nodes that are ready and not cordoned.
+            node.is_ready.return_value = True
+            node.is_cordoned.return_value = False
             node_mocks.append(node)
 
         from sky.provision.kubernetes.utils import (
