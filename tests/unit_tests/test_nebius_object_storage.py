@@ -1,4 +1,5 @@
 """Nebius Object Storage reads ~/.nebius/s3.* first, then ~/.aws."""
+import os
 import pathlib
 import subprocess
 from unittest import mock
@@ -122,6 +123,29 @@ def test_session_client_resource_follow_the_files(home):
     assert seen() == ('OWNKEY', _OWN_ENDPOINT, _OWN_ENDPOINT)
     (home / '.nebius/s3.credentials').unlink()
     assert seen() == ('LEGACYKEY', _LEGACY_ENDPOINT, _LEGACY_ENDPOINT)
+
+
+def test_session_client_resource_follow_a_key_rotation(home):
+    _own(home)
+
+    def seen():
+        return (nebius.get_nebius_credentials(nebius.session()).access_key,
+                nebius.client('s3')._request_signer._credentials.access_key,
+                nebius.resource(
+                    's3').meta.client._request_signer._credentials.access_key,
+                nebius.client('s3').meta.endpoint_url)
+
+    assert seen() == ('OWNKEY', 'OWNKEY', 'OWNKEY', _OWN_ENDPOINT)
+    # Same paths, same sizes: only the stat stamp tells the caches apart.
+    credentials = home / '.nebius/s3.credentials'
+    config = home / '.nebius/s3.config'
+    _write(credentials, _credentials('NEWKEY'))
+    _write(config, _config(_OWN_ENDPOINT.replace('own', 'new')))
+    for path in (credentials, config):
+        mtime = path.stat().st_mtime_ns + 10**9
+        os.utime(path, ns=(mtime, mtime))
+    new_endpoint = _OWN_ENDPOINT.replace('own', 'new')
+    assert seen() == ('NEWKEY', 'NEWKEY', 'NEWKEY', new_endpoint)
 
 
 def _nebius_only_mounts():

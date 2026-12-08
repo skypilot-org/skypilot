@@ -526,17 +526,30 @@ def storage_credentials_env() -> str:
             f'AWS_CONFIG_FILE={files[1]} ')
 
 
+def _storage_cache_key() -> Tuple[Optional[Tuple[str, str]], Optional[tuple]]:
+    """(files, stamp) for the SDK caches; stamp changes when a file changes."""
+    files = storage_credential_files()
+    if files is None:
+        return None, None
+    try:
+        stats = [os.stat(os.path.expanduser(path)) for path in files]
+    except OSError:
+        return files, None
+    return files, tuple((s.st_ino, s.st_mtime_ns, s.st_size) for s in stats)
+
+
 def session():
     """Create an AWS session for Nebius Object Storage."""
-    return _session(storage_credential_files())
+    return _session(*_storage_cache_key())
 
 
 # lru_cache() is thread-safe and it will return the same session object
-# for different threads. Keyed on the files, so new files take effect without
-# a restart; new keys inside the same files still need one.
+# for different threads. Keyed on the files and their stat stamp, so new or
+# rewritten files take effect without a restart.
 # Reference: https://docs.python.org/3/library/functools.html#functools.lru_cache # pylint: disable=line-too-long
 @annotations.lru_cache(scope='global')
-def _session(files: Optional[Tuple[str, str]]):
+def _session(files: Optional[Tuple[str, str]], stamp: Optional[tuple]):
+    del stamp  # Cache key only.
     # Creating the session object is not thread-safe for boto3,
     # so we add a reentrant lock to synchronize the session creation.
     # Reference: https://github.com/boto/boto3/issues/1592
@@ -563,16 +576,17 @@ def resource(resource_name: str, **kwargs):
         resource_name: Nebius resource name (e.g., 's3').
         kwargs: Other options.
     """
-    return _resource(storage_credential_files(), resource_name, **kwargs)
+    return _resource(*_storage_cache_key(), resource_name, **kwargs)
 
 
 @annotations.lru_cache(scope='global')
-def _resource(files: Optional[Tuple[str, str]], resource_name: str, **kwargs):
+def _resource(files: Optional[Tuple[str, str]], stamp: Optional[tuple],
+              resource_name: str, **kwargs):
     # Need to use the resource retrieved from the per-thread session
     # to avoid thread-safety issues (Directly creating the client
     # with boto3.resource() is not thread-safe).
     # Reference: https://stackoverflow.com/a/59635814
-    return _session(files).resource(resource_name, **kwargs)
+    return _session(files, stamp).resource(resource_name, **kwargs)
 
 
 def client(service_name: str):
@@ -581,16 +595,17 @@ def client(service_name: str):
     Args:
         service_name: Nebius service name (e.g., 's3').
     """
-    return _client(storage_credential_files(), service_name)
+    return _client(*_storage_cache_key(), service_name)
 
 
 @annotations.lru_cache(scope='global')
-def _client(files: Optional[Tuple[str, str]], service_name: str):
+def _client(files: Optional[Tuple[str, str]], stamp: Optional[tuple],
+            service_name: str):
     # Need to use the client retrieved from the per-thread session
     # to avoid thread-safety issues (Directly creating the client
     # with boto3.client() is not thread-safe).
     # Reference: https://stackoverflow.com/a/59635814
-    return _session(files).client(service_name)
+    return _session(files, stamp).client(service_name)
 
 
 @common.load_lazy_modules(_LAZY_MODULES)
