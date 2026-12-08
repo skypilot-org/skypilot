@@ -1,6 +1,7 @@
 """Util constants/functions for the backends."""
 import asyncio
 import collections
+import contextlib
 from datetime import datetime
 from datetime import timezone
 import enum
@@ -22,8 +23,8 @@ import tempfile
 import threading
 import time
 import typing
-from typing import (Any, Callable, Deque, Dict, IO, Iterator, List, Optional,
-                    Sequence, Set, Tuple, TypeVar, Union)
+from typing import (Any, Callable, Deque, Dict, IO, Iterable, Iterator, List,
+                    Optional, Sequence, Set, Tuple, TypeVar, Union)
 import uuid
 
 import aiohttp
@@ -65,6 +66,7 @@ from sky.utils import cluster_utils
 from sky.utils import command_runner
 from sky.utils import common
 from sky.utils import common_utils
+from sky.utils import config_utils
 from sky.utils import context as context_lib
 from sky.utils import context_utils
 from sky.utils import controller_utils
@@ -810,12 +812,14 @@ def get_expirable_clouds(
 
         local_credential_expiring = cloud.can_credential_expire()
         if isinstance(remote_identities, str):
-            if remote_identities == local_credentials_value and local_credential_expiring:
+            if schemas.canonical_remote_identity(
+                    remote_identities
+            ) == local_credentials_value and local_credential_expiring:
                 expirable_clouds.append(cloud)
         elif isinstance(remote_identities, list):
             for profile in remote_identities:
-                if list(profile.values(
-                ))[0] == local_credentials_value and local_credential_expiring:
+                if schemas.canonical_remote_identity(list(profile.values(
+                ))[0]) == local_credentials_value and local_credential_expiring:
                     expirable_clouds.append(cloud)
                     break
     return expirable_clouds
@@ -922,6 +926,8 @@ def _credential_upload_identity(
             if fnmatch.fnmatchcase(cluster_name, list(profile.keys())[0]):
                 remote_identity = list(profile.values())[0]
                 break
+    # The templates compare the identity exactly.
+    remote_identity = schemas.canonical_remote_identity(remote_identity)
     if (not server_only and isinstance(cloud, clouds.Kubernetes) and
             not isinstance(to_provision.kubernetes_identity, str) and
             not common.is_controller_name(cluster_name) and
@@ -983,34 +989,50 @@ def _credential_upload_identity(
 
     for cloud_str, cloud_obj in registry.CLOUD_REGISTRY.items():
         remote_identity_config = get_remote_identity(cloud_str.lower(), None)
-        if remote_identity_config:
-            if (remote_identity_config ==
-                    schemas.RemoteIdentityOptions.NO_UPLOAD.value):
-                excluded_clouds.add(cloud_obj)
+        if (schemas.canonical_remote_identity(remote_identity_config) ==
+                schemas.RemoteIdentityOptions.NO_UPLOAD.value):
+            excluded_clouds.add(cloud_obj)
 
     return remote_identity, excluded_clouds
 
 
-def _refuse_loosening_kubeconfig_upload(
+def _credential_loosening_error(
+        loosened: Iterable[clouds.Cloud]) -> exceptions.InvalidCloudConfigs:
+    names = sorted({str(c) for c in loosened})
+    keys = ', '.join(f'`{name.lower()}.remote_identity`' for name in names)
+    return exceptions.InvalidCloudConfigs(
+        '`remote_identity` in your config would upload the API server\'s '
+        f'credentials for {", ".join(names)} to your clusters, which the API '
+        'server\'s config does not; only an admin can set that, in the API '
+        f'server\'s config. Remove {keys} from your config.')
+
+
+def _refuse_loosening_credential_upload(
         cloud: clouds.Cloud, region: clouds.Region, cluster_name: str,
         to_provision: 'resources_lib.Resources',
         excluded_clouds: Set[clouds.Cloud]) -> None:
-    """Raises if a non-admin's config uploads the API server's kubeconfig
-    where the server's own config would not.
+    """Raises if a non-admin's config uploads the API server's credentials
+    for a cloud where the server's own config would not.
 
     Raises:
         exceptions.InvalidCloudConfigs: if it does.
     """
-    if not clouds.Kubernetes.uploads_kubeconfig(excluded_clouds):
-        return
     _, server_excluded = _credential_upload_identity(cloud,
                                                      region,
                                                      cluster_name,
                                                      to_provision,
                                                      server_only=True)
-    if (clouds.Kubernetes.uploads_kubeconfig(server_excluded) or
-            permission.caller_is_admin()):
+    loosened = [
+        c for c in server_excluded
+        if not clouds.cloud_in_iterable(c, excluded_clouds)
+    ]
+    if clouds.Kubernetes.uploads_kubeconfig(server_excluded):
+        # Kubernetes and SSH share the kubeconfig: the server sends it anyway.
+        loosened = [c for c in loosened if not isinstance(c, clouds.Kubernetes)]
+    if not loosened or permission.caller_is_admin():
         return
+    if not all(isinstance(c, clouds.Kubernetes) for c in loosened):
+        raise _credential_loosening_error(loosened)
     if isinstance(cloud, clouds.Kubernetes):
         raise exceptions.InvalidCloudConfigs(
             '`remote_identity: LOCAL_CREDENTIALS` would upload the API '
@@ -1021,6 +1043,103 @@ def _refuse_loosening_kubeconfig_upload(
         '`remote_identity: NO_UPLOAD` is set for Kubernetes on the API '
         'server, so its kubeconfig is not uploaded to clusters; your config '
         'cannot override it.')
+
+
+def _reachable_identities(value: Any, default: str) -> List[Tuple[str, Any]]:
+    """(cluster name pattern, identity) pairs of a `remote_identity` value
+    that some cluster name can reach, in match order.
+    """
+    if isinstance(value, list):
+        choices = [(str(pattern), identity)
+                   for profile in value
+                   for pattern, identity in profile.items()]
+    elif value is None:
+        choices = []
+    else:
+        choices = [('*', value)]
+    choices.append(('*', default))  # An unmatched name gets the default.
+    reachable = []
+    for pattern, identity in choices:
+        reachable.append((pattern, schemas.canonical_remote_identity(identity)))
+        if pattern == '*':
+            break
+    return reachable
+
+
+def _refuse_loosening_credential_upload_at_submit(
+        task: 'task_lib.Task') -> None:
+    """Submit-time counterpart of `_refuse_loosening_credential_upload`, for
+    every cloud but Kubernetes and SSH (see Kubernetes'
+    check_request_keeps_server_identity).
+
+    The cluster names the controller will pick are unknown here, so a
+    cluster-name list counts as uploading if any name may get
+    LOCAL_CREDENTIALS.
+    """
+    lc = schemas.RemoteIdentityOptions.LOCAL_CREDENTIALS.value
+    no_upload = schemas.RemoteIdentityOptions.NO_UPLOAD.value
+
+    def requested(cloud_str: str, overrides: Optional[Dict[str, Any]]) -> Any:
+        return skypilot_config.get_effective_workspace_region_config(
+            cloud=cloud_str,
+            region=None,
+            keys=('remote_identity',),
+            default_value=None,
+            override_configs=overrides)
+
+    loosened = []
+    for cloud_str, cloud in registry.CLOUD_REGISTRY.items():
+        if isinstance(cloud, clouds.Kubernetes):
+            continue
+        cloud_str = cloud_str.lower()
+        server = skypilot_config.get_server_workspace_region_config(
+            cloud=cloud_str, region=None, keys=('remote_identity',))
+        # Every cluster on another cloud, as at launch: task overrides do not
+        # count, and only a plain NO_UPLOAD keeps the credentials.
+        if (schemas.canonical_remote_identity(server) == no_upload and
+                schemas.canonical_remote_identity(requested(
+                    cloud_str, None)) != no_upload):
+            loosened.append(cloud)
+            continue
+        if schemas.canonical_remote_identity(server) == no_upload:
+            continue  # Kept off clusters on this cloud too, as at launch.
+        # Clusters on this cloud upload them for LOCAL_CREDENTIALS.
+        default = schemas.get_default_remote_identity(cloud_str)
+        server_identities = _reachable_identities(server, default)
+        if all(identity == lc for _, identity in server_identities):
+            continue
+        for resources in task.resources:
+            if (resources.cloud is not None and
+                    not resources.cloud.is_same_cloud(cloud)):
+                continue
+            identities = _reachable_identities(
+                requested(cloud_str, resources.cluster_config_overrides),
+                default)
+            if (identities != server_identities and
+                    any(identity == lc for _, identity in identities)):
+                loosened.append(cloud)
+                break
+    if loosened and not permission.caller_is_admin():
+        raise _credential_loosening_error(loosened)
+
+
+def check_request_keeps_server_credentials(
+        tasks: Iterable['task_lib.Task'],
+        config: Optional[config_utils.Config] = None) -> None:
+    """Raises if a non-admin's managed job or service would upload the API
+    server's credentials where the server's own config would not.
+
+    Checked when it is submitted: its config travels to its controller, which
+    reads it as its server config, so its launches are not refused there.
+    `config` is the config the controller gets (the admin policy's output);
+    it is checked as the requester's own.
+    """
+    with (skypilot_config.replace_skypilot_config_in_process(config)
+          if config is not None else contextlib.nullcontext()):
+        clouds.Kubernetes.check_request_keeps_server_identity()
+        for task in tasks:
+            clouds.Kubernetes.check_task_keeps_server_identity(task)
+            _refuse_loosening_credential_upload_at_submit(task)
 
 
 # TODO: too many things happening here - leaky abstraction. Refactor.
@@ -1108,7 +1227,7 @@ def write_cluster_config(
     assert cluster_name is not None
     remote_identity, excluded_clouds = _credential_upload_identity(
         cloud, region, cluster_name, to_provision, server_only=False)
-    _refuse_loosening_kubeconfig_upload(cloud, region, cluster_name,
+    _refuse_loosening_credential_upload(cloud, region, cluster_name,
                                         to_provision, excluded_clouds)
     credentials = sky_check.get_cloud_credential_file_mounts(excluded_clouds)
 

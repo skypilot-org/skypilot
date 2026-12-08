@@ -659,10 +659,8 @@ def _submit(tmp_path, blob_id, bucket):
                            'is_consolidation_mode', return_value=True), \
          mock.patch.object(jobs_core.global_user_state,
                            'cluster_with_name_exists', return_value=False), \
-         mock.patch.object(jobs_core.clouds.Kubernetes,
-                           'check_request_keeps_server_identity'), \
-         mock.patch.object(jobs_core.clouds.Kubernetes,
-                           'check_task_keeps_server_identity'), \
+         mock.patch.object(jobs_core.backend_utils,
+                           'check_request_keeps_server_credentials'), \
          mock.patch.object(jobs_core.controller_utils,
                            'get_controller_resources', return_value=[]), \
          mock.patch.object(jobs_core, '_warn_file_mounts_rolling_update'), \

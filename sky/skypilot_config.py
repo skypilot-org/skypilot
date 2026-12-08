@@ -136,9 +136,10 @@ class ConfigContext:
         self.config = config
         self.config_path = config_path
         self.config_overridden = config_overridden
-        # While a request overrides the config: the server's own config, before
-        # the client's layer was merged in. Settings the client must not
-        # weaken are read from here.
+        # The server's own config, before any client layer or admin policy
+        # output. Set by the outermost override_skypilot_config or
+        # replace_skypilot_config*, never replaced by a nested one. Settings
+        # a requester must not weaken are read from here.
         self.server_config: Optional[config_utils.Config] = None
         # Generation of the server config cache entry `config` came from,
         # see `_swap_in_server_config`.
@@ -1365,6 +1366,20 @@ def override_skypilot_config(
             _active_workspace_context.workspace = prior_workspace
 
 
+def _pin_server_config(
+        config: config_utils.Config) -> Optional[config_utils.Config]:
+    """Keeps `config` as the server config while the loaded config is
+    replaced, unless an outer block already set one, so an admin policy's
+    output never reads as the server's own config. Returns the value to
+    restore.
+    """
+    ctx = _get_config_context()
+    outer = ctx.server_config
+    if outer is None:
+        ctx.server_config = config
+    return outer
+
+
 @contextlib.contextmanager
 def replace_skypilot_config_in_process(
         new_configs: config_utils.Config) -> Iterator[None]:
@@ -1380,10 +1395,12 @@ def replace_skypilot_config_in_process(
     if new_configs == original_config:
         yield
         return
+    outer_server_config = _pin_server_config(original_config)
     _set_loaded_config(new_configs)
     try:
         yield
     finally:
+        _get_config_context().server_config = outer_server_config
         _set_loaded_config(original_config)
 
 
@@ -1400,6 +1417,7 @@ def replace_skypilot_config(new_configs: config_utils.Config) -> Iterator[None]:
     original_config_path = loaded_config_path_serialized()
     original_env_var = os.environ.get(ENV_VAR_SKYPILOT_CONFIG)
     if new_configs != original_config:
+        outer_server_config = _pin_server_config(original_config)
         try:
             # Modify the global config of current process or context
             _set_loaded_config(new_configs)
@@ -1421,6 +1439,7 @@ def replace_skypilot_config(new_configs: config_utils.Config) -> Iterator[None]:
             # `reload_config()` reads the temporary file instead of the real
             # config, so leaving it in place makes every later config reload
             # in this process or context see the replacement config.
+            _get_config_context().server_config = outer_server_config
             _set_loaded_config(original_config)
             _set_loaded_config_path_serialized(original_config_path)
             if original_env_var:

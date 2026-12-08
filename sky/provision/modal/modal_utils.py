@@ -74,7 +74,8 @@ def _check_bucket_mount_credentials(store_type: str) -> None:
             default_value=schemas.get_default_remote_identity('aws'))
         local_credentials = (
             schemas.RemoteIdentityOptions.LOCAL_CREDENTIALS.value)
-        if remote_identity != local_credentials:
+        if (schemas.canonical_remote_identity(remote_identity) !=
+                local_credentials):
             reason = ('`aws.remote_identity` is not LOCAL_CREDENTIALS, so the '
                       'AWS credentials must not be copied to a cluster.')
         elif not _has_aws_credentials():

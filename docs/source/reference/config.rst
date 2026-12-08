@@ -1287,6 +1287,32 @@ Supported values:
 
 ---
 
+**With a remote API server**
+
+The credential files uploaded are the API server's own, shared by all of its
+users, so which ones reach clusters is the admin's choice:
+
+- A user who is not an admin cannot upload a cloud's credentials that the API
+  server's config does not, for example with ``LOCAL_CREDENTIALS`` where the
+  server sets ``SERVICE_ACCOUNT``, or by overriding the server's
+  ``NO_UPLOAD``. Such a value in their client config, task or admin policy
+  output is refused, for clusters, managed jobs and services alike; set it in
+  the API server's config instead. Users can still upload less, such as with
+  ``NO_UPLOAD``.
+- The same applies to ``remote_identity`` of GCP, Azure, Kubernetes and the
+  other clouds that have it.
+- Files already uploaded stay on a cluster until it is torn down, and managed
+  jobs and services keep the config they were submitted with.
+- ``NO_UPLOAD`` keeps a cloud's credentials off clusters on other clouds only
+  as a plain value, not inside a list.
+- Clouds without a ``remote_identity`` setting (for example Lambda or RunPod)
+  and the Cloudflare R2, CoreWeave, VAST Data and Hugging Face credentials are
+  uploaded whenever the API server has them. So is ``~/.aws/credentials`` when
+  it has a ``nebius`` profile, unless Nebius is excluded too. To keep them off
+  clusters, do not store them on the API server.
+
+---
+
 **Example configuration**
 
 .. code-block:: yaml
@@ -1902,7 +1928,9 @@ With a remote API server, a user who is not an admin cannot make the API
 server's kubeconfig reach clusters that the server's own config does not send
 it to, such as with ``LOCAL_CREDENTIALS`` or by overriding the server's
 ``NO_UPLOAD``. Such a value in their client config, task or admin policy
-output is refused; set it in the API server's config instead.
+output is refused; set it in the API server's config instead. See
+:ref:`aws.remote_identity <config-yaml-aws-remote-identity>` for the other
+clouds.
 
 .. _config-yaml-kubernetes-allowed-contexts:
 

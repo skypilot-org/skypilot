@@ -14,7 +14,6 @@ import colorama
 import filelock
 
 from sky import backends
-from sky import clouds
 from sky import exceptions
 from sky import execution
 from sky import global_user_state
@@ -646,8 +645,8 @@ def _up(
 ) -> Tuple[str, str]:
     """``up`` after the admin policy is applied."""
     noun = 'pool' if pool else 'service'
-    clouds.Kubernetes.check_request_keeps_server_identity()
-    clouds.Kubernetes.check_task_keeps_server_identity(dag.tasks[0])
+    backend_utils.check_request_keeps_server_credentials(
+        dag.tasks[:1], mutated_user_config)
     dag.resolve_and_validate_volumes()
     dag.pre_mount_volumes()
     task = dag.tasks[0]
@@ -1126,8 +1125,8 @@ def _update(
     """``update`` after the admin policy is applied."""
     noun = 'pool' if pool else 'service'
     capnoun = noun.capitalize()
-    clouds.Kubernetes.check_request_keeps_server_identity()
-    clouds.Kubernetes.check_task_keeps_server_identity(task)
+    # An update keeps the service's config (the policy's output is not sent).
+    backend_utils.check_request_keeps_server_credentials([task])
     if pool:
         _maybe_display_run_warning(task)
         # Use dummy run script for pool.

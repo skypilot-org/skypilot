@@ -206,6 +206,7 @@ def _match_remote_identity(remote_identity: Any,
         remote_identity = next(
             (sa_name for pattern, sa_name in remote_identity.items()
              if fnmatch.fnmatchcase(context or '', str(pattern))), None)
+    remote_identity = schemas.canonical_remote_identity(remote_identity)
     # NONE is case-insensitive: a security setting must not silently become
     # a service account named `none`.
     none = schemas.RemoteIdentityOptions.NONE.value
