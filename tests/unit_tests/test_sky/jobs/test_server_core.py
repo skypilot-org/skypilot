@@ -387,7 +387,7 @@ class _Proceeded(Exception):
     """Raised by the step after the pool check, to stop there."""
 
 
-def _launch_on_pool(consolidated, refusal):
+def _launch_on_pool(consolidated, refusal, pool='p'):
     task = sky.Task(run='echo')
     with mock.patch.object(jobs_core.managed_job_utils,
                            'is_consolidation_mode',
@@ -403,7 +403,7 @@ def _launch_on_pool(consolidated, refusal):
             jobs_core._launch(task,
                               dag_utils.convert_entrypoint_to_dag(task), {},
                               name=None,
-                              pool='p',
+                              pool=pool,
                               num_jobs=None,
                               stream_logs=False,
                               file_mounts_blob_id=None,
@@ -436,6 +436,17 @@ def test_remote_controller_checks_on_submission():
     error, check, _ = _launch_on_pool(False, (False, None))
     assert isinstance(error, _Proceeded)
     check.assert_not_called()
+
+
+@pytest.mark.parametrize('pool', ["p'; touch /tmp/x; '", 'p\nx', 'p q', 7])
+def test_launch_rejects_an_unsafe_pool_name(pool):
+    # The pool name reaches the controller launch script. Without consolidation
+    # nothing else checks it before the script runs.
+    error, check, refuse = _launch_on_pool(False, None, pool=pool)
+    assert isinstance(error, ValueError)
+    assert 'Invalid pool name' in str(error)
+    check.assert_not_called()
+    refuse.assert_not_called()
 
 
 _NAMES = {

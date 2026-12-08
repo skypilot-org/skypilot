@@ -858,6 +858,112 @@ def test_kubernetes_runner_rsync_does_not_set_exec_container_envvar_by_default(
     assert 'SKYPILOT_K8S_EXEC_CONTAINER=' not in captured['command']
 
 
+# Context names come from the kubeconfig and may contain shell syntax.
+_CONTEXTS_WITH_SHELL_SYNTAX = [
+    'ctx;touch {marker};#',
+    'ctx$(touch {marker})',
+    'ctx`touch {marker}`',
+    "ctx'; touch {marker}; '",
+    'ctx"; touch {marker}; "',
+    'arn:aws:eks:us-east-1:123456789012:cluster/my cluster',
+]
+
+
+def _install_arg_printer(bin_dir, name: str, output_file=None) -> None:
+    """Puts an executable on PATH that prints each argument on its own line."""
+    redirect = f' > {shlex.quote(str(output_file))}' if output_file else ''
+    script = bin_dir / name
+    script.write_text(
+        '#!/bin/sh\n'
+        f'for arg in "$@"; do printf "%s\\n" "$arg"; done{redirect}\n')
+    script.chmod(0o755)
+
+
+@pytest.mark.parametrize('context', _CONTEXTS_WITH_SHELL_SYNTAX)
+def test_kubernetes_runner_run_passes_context_verbatim(tmp_path, monkeypatch,
+                                                       context) -> None:
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    _install_arg_printer(bin_dir, 'kubectl')
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    marker = tmp_path / 'marker'
+    context = context.replace('{marker}', str(marker))
+
+    runner = command_runner.KubernetesCommandRunner((('ns', context), 'pod'))
+    try:
+        returncode, stdout, stderr = runner.run('echo hello',
+                                                require_outputs=True,
+                                                stream_logs=False,
+                                                separate_stderr=True)
+    finally:
+        assert not marker.exists()
+    assert returncode == 0, stderr
+    args = stdout.splitlines()
+    assert args[args.index('--context') + 1] == context
+    assert args[args.index('-n') + 1] == 'ns'
+
+
+@pytest.mark.parametrize('context', _CONTEXTS_WITH_SHELL_SYNTAX)
+def test_kubernetes_runner_rsync_passes_destination_verbatim(
+        tmp_path, monkeypatch, context) -> None:
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    args_file = tmp_path / 'rsync-args'
+    _install_arg_printer(bin_dir, 'rsync', args_file)
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    # A relative marker: the destination encodes '/' as %2F, which would
+    # change an absolute marker path in an injected command.
+    monkeypatch.chdir(tmp_path)
+    marker = tmp_path / 'marker'
+    context = context.replace('{marker}', 'marker')
+    source = tmp_path / 'src'
+    source.mkdir()
+
+    runner = command_runner.KubernetesCommandRunner((('ns', context), 'pod'))
+    try:
+        runner.rsync(str(source), '/dst', up=True, stream_logs=False)
+    finally:
+        assert not marker.exists()
+    encoded = (f'ns+{context}'.replace('@', '%40').replace(':', '%3A').replace(
+        '/', '%2F').replace('+', '%2B'))
+    assert args_file.read_text().splitlines()[-1] == f'pod@{encoded}:/dst'
+
+
+@pytest.mark.parametrize('context', _CONTEXTS_WITH_SHELL_SYNTAX)
+@pytest.mark.parametrize('openrsync_form', [False, True])
+def test_rsync_helper_passes_context_verbatim(tmp_path, monkeypatch, context,
+                                              openrsync_form) -> None:
+    """rsync_helper.sh decodes the destination rsync gives it and runs kubectl
+    with eval, so the values must be quoted for eval."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    _install_arg_printer(bin_dir, 'kubectl')
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    marker = tmp_path / 'marker'
+    context = context.replace('{marker}', str(marker))
+    encoded = (f'ns+{context}'.replace('@', '%40').replace(':', '%3A').replace(
+        '/', '%2F').replace('+', '%2B'))
+    helper = os.path.join(os.path.dirname(command_runner.__file__),
+                          'kubernetes', 'rsync_helper.sh')
+    destination = ([f'pod@{encoded}']
+                   if openrsync_form else ['-l', 'pod', encoded])
+
+    try:
+        proc = subprocess.run(
+            ['bash', helper, *destination, 'rsync', '--server', '.'],
+            capture_output=True,
+            text=True,
+            check=False)
+    finally:
+        assert not marker.exists()
+    assert proc.returncode == 0, proc.stderr
+    args = proc.stdout.splitlines()
+    assert args[:7] == [
+        'exec', 'pod/pod', '-n', 'ns', '-c', 'ray-node', f'--context={context}'
+    ]
+    assert args[-3:] == ['rsync', '--server', '.']
+
+
 def test_get_pod_primary_container_prefers_ray_node() -> None:
     from sky.provision.kubernetes import utils as kubernetes_utils
 

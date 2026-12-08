@@ -77,7 +77,7 @@ class ManagedSecretsProvider(abc.ABC):
         user_hash: str,
         workspace: str,
     ) -> 'ResolvedSecrets':
-        """Resolve secret references to env vars and file mounts.
+        """Resolve secret references to env vars, secrets and file mounts.
 
         Args:
             secret_refs: List of ManagedSecretRef from the task YAML.
@@ -85,9 +85,37 @@ class ManagedSecretsProvider(abc.ABC):
             workspace: The workspace name for scoping.
 
         Returns:
-            ResolvedSecrets with env_vars and file_mounts populated.
+            ResolvedSecrets with env_vars, secrets and file_mounts populated.
         """
         raise NotImplementedError
+
+    async def resolve_image_login(
+        self,
+        images: List[str],
+        user_hash: str,
+        workspace: str,
+    ) -> 'ResolvedSecrets':
+        """Resolve a registry login for a task's container images.
+
+        Called for a task that runs in a container image and brings no
+        docker login of its own, so that a provider holding registry
+        credentials can supply the one for the image's registry. Optional:
+        by default no login is supplied.
+
+        Args:
+            images: The distinct container images the task may run in, as
+                written in ``image_id`` without the ``docker:`` prefix. More
+                than one when the task lists several candidate resources.
+            user_hash: The user hash for scoping.
+            workspace: The workspace name for scoping.
+
+        Returns:
+            ResolvedSecrets whose ``secrets`` hold the docker login variables
+            (SKYPILOT_DOCKER_USERNAME, SKYPILOT_DOCKER_PASSWORD and
+            SKYPILOT_DOCKER_SERVER), or an empty one to leave the task as is.
+        """
+        del images, user_hash, workspace  # Unused.
+        return ResolvedSecrets()
 
 
 @dataclasses.dataclass
@@ -103,6 +131,9 @@ class ResolvedSecrets:
     env_vars: Dict[str, str] = dataclasses.field(default_factory=dict)
     file_mounts: List[ResolvedFileMount] = dataclasses.field(
         default_factory=list)
+    # Like env_vars, but applied as task secrets: redacted wherever the task
+    # is shown or stored. Last, so positional construction keeps its meaning.
+    secrets: Dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 class ExtensionContext:
