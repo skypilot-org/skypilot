@@ -4063,15 +4063,38 @@ def test_kubernetes_pod_failed_mount_escalation():
         smoke_tests_utils.run_one_test(test)
 
 
+def _remove_image_from_kind_nodes_cmd(image: str) -> str:
+    """Best-effort removal of `image` from the current kind cluster's nodes.
+
+    A kind cluster that is reused across test runs keeps the image from the
+    previous run. The pod still pulls (SkyPilot sets imagePullPolicy: Always),
+    but with every layer cached the pull is only a manifest check that can
+    finish in well under a second, between two polls of the provisioner, so
+    the 'Pulling' pending reason is never logged. Removing the image first
+    makes every run download it, which keeps the pods in 'Pulling' long
+    enough to be seen. This is a no-op when the current context is not a
+    kind cluster.
+    """
+    return ('ctx=$(kubectl config current-context 2>/dev/null); '
+            'case "$ctx" in kind-*) '
+            'for n in $(docker ps --format "{{.Names}}" --filter '
+            '"label=io.x-k8s.kind.cluster=${ctx#kind-}" 2>/dev/null); do '
+            f'docker exec "$n" crictl rmi docker.io/{image} >/dev/null 2>&1 '
+            f'&& echo "Removed cached {image} from node $n"; '
+            'done;; esac; true')
+
+
 @pytest.mark.kubernetes
 def test_kubernetes_pod_long_image_pull():
     """Ensure kubelet image pulling events are surfaced in provision logs."""
     name = smoke_tests_utils.get_cluster_name()
+    # Use a large image, for example CUDA runtime.
+    image = 'nvidia/cuda:13.0.1-runtime-ubuntu24.04'
     test = smoke_tests_utils.Test(
         'kubernetes_pod_long_image_pull',
         [
-            # Use a large image, for example CUDA runtime.
-            f'sky launch -y -c {name} --infra kubernetes --num-nodes 3 --image-id docker:nvidia/cuda:13.0.1-runtime-ubuntu24.04',
+            _remove_image_from_kind_nodes_cmd(image),
+            f'sky launch -y -c {name} --infra kubernetes --num-nodes 3 --image-id docker:{image}',
             f's=$(sky logs --provision {name} --no-follow 2>&1); echo "$s"; echo; '
             f'echo "$s" | grep "is pending: Pulling: Pulling image"'
         ],
