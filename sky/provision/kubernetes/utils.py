@@ -4468,7 +4468,8 @@ def is_kubeconfig_exec_auth(
         region=context,
         keys=('remote_identity',),
         default_value=schemas.get_default_remote_identity('kubernetes'))
-    if ('exec' in user_details.get('user', {}) and remote_identity
+    if ('exec' in user_details.get('user', {}) and
+            schemas.canonical_remote_identity(remote_identity)
             == schemas.RemoteIdentityOptions.LOCAL_CREDENTIALS.value):
         ctx_name = context_obj['name']
         exec_msg = ('exec-based authentication is used for '
