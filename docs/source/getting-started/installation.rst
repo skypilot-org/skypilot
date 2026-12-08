@@ -887,16 +887,24 @@ SkyPilot can download/upload data to Nebius buckets and mount them as local file
   # Install boto
   pip install boto3
   # Configure your Nebius Object Storage credentials
-  aws configure --profile nebius
+  AWS_SHARED_CREDENTIALS_FILE=~/.nebius/s3.credentials AWS_CONFIG_FILE=~/.nebius/s3.config aws configure --profile nebius
 
 In the prompt, enter your Nebius Access Key ID and Secret Access Key (see `instructions to generate Nebius credentials <https://docs.nebius.com/object-storage/quickstart#env-configure>`_). Select :code:`auto` for the default region and :code:`json` for the default output format.
 
 .. code-block:: bash
 
+  export AWS_SHARED_CREDENTIALS_FILE=~/.nebius/s3.credentials AWS_CONFIG_FILE=~/.nebius/s3.config
   aws configure set aws_access_key_id $NB_ACCESS_KEY_AWS_ID --profile nebius
   aws configure set aws_secret_access_key $NB_SECRET_ACCESS_KEY --profile nebius
   aws configure set region <REGION> --profile nebius
   aws configure set endpoint_url <ENDPOINT>  --profile nebius
+  unset AWS_SHARED_CREDENTIALS_FILE AWS_CONFIG_FILE
+
+SkyPilot keeps these keys in their own files, so they are not mixed with your AWS credentials, and the Nebius credentials it uploads to clusters never include ``~/.aws``.
+
+.. note::
+
+  A ``nebius`` profile in ``~/.aws/credentials`` and ``~/.aws/config`` also works, as in earlier versions. When both are set up, SkyPilot uses ``~/.nebius/s3.credentials`` and ``~/.nebius/s3.config``. With ``~/.aws``, SkyPilot uploads all of ``~/.aws`` to clusters with the Nebius credentials, including any AWS keys.
 
 Together AI
 ~~~~~~~~~~~

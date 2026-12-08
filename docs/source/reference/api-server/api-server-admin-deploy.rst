@@ -671,6 +671,16 @@ Following tabs describe how to configure credentials for different clouds on the
               --from-file=serviceaccount-1-credentials.json=$HOME/.nebius/serviceaccount-1-credentials.json \
               --from-file=serviceaccount-2-credentials.json=$HOME/.nebius/serviceaccount-2-credentials.json
 
+        To use Nebius Object Storage, add its credential files to the same secret (see the Nebius section of :doc:`/getting-started/installation`):
+
+        .. code-block:: bash
+
+            kubectl create secret generic nebius-credentials \
+              --namespace $NAMESPACE \
+              --from-file=credentials.json=$HOME/.nebius/credentials.json \
+              --from-file=s3.credentials=$HOME/.nebius/s3.credentials \
+              --from-file=s3.config=$HOME/.nebius/s3.config
+
 
         .. code-block:: yaml
 
