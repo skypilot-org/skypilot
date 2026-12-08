@@ -1556,6 +1556,24 @@ def get_default_remote_identity(cloud: str) -> str:
     return RemoteIdentityOptions.LOCAL_CREDENTIALS.value
 
 
+_CANONICAL_REMOTE_IDENTITIES = frozenset(
+    option.value for option in (RemoteIdentityOptions.LOCAL_CREDENTIALS,
+                                RemoteIdentityOptions.SERVICE_ACCOUNT,
+                                RemoteIdentityOptions.NO_UPLOAD))
+
+
+def canonical_remote_identity(value: Any) -> Any:
+    """`value` with an option name upper-cased, as the schema accepts any case.
+
+    Custom names and non-strings are returned unchanged. NONE is not
+    included: it exists for Kubernetes only, where the caller handles it; for
+    other clouds `none` is a role name.
+    """
+    if isinstance(value, str) and value.upper() in _CANONICAL_REMOTE_IDENTITIES:
+        return value.upper()
+    return value
+
+
 _CAPABILITIES_SCHEMA = {
     'capabilities': {
         'type': 'array',
@@ -1639,6 +1657,16 @@ _SBATCH_OPTIONS_SCHEMA = {
     },
 }
 
+# The queues a workspace's jobs can use. Unset means any queue.
+_ALLOWED_QUEUES_SCHEMA = {
+    'type': 'array',
+    'items': {
+        'type': 'string',
+        # One queue name per entry.
+        'pattern': r'^[^,\s]+$',
+    },
+}
+
 # `quota.queue` names the QOS a job is submitted with (`sbatch --qos`) and
 # `quota.account` the account it is charged to (`sbatch --account`), mirroring
 # `kubernetes.quota.queue`. Permissive so plugins can layer their own
@@ -1658,6 +1686,7 @@ _SLURM_QUOTA_SCHEMA = {
             'type': 'string',
             'minLength': 1,
         },
+        'allowed_queues': _ALLOWED_QUEUES_SCHEMA,
     },
 }
 
@@ -2554,6 +2583,9 @@ def get_config_schema():
                             'image_tag_gpu': {
                                 'type': 'string',
                             },
+                            'oci_config_profile': {
+                                'type': 'string',
+                            },
                             'vcn_ocid': {
                                 'type': 'string',
                             },
@@ -2970,6 +3002,7 @@ def get_config_schema():
                                 'queue': {
                                     'type': 'string',
                                 },
+                                'allowed_queues': _ALLOWED_QUEUES_SCHEMA,
                             },
                         },
                         'context_configs': {

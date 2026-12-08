@@ -6,6 +6,7 @@ import hashlib
 import os
 import pathlib
 import re
+import shlex
 import tempfile
 import typing
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -408,7 +409,7 @@ def _get_cloud_dependencies_installation_commands(
                 '  ARCH="amd64"; '
                 'fi && '
                 '(command -v kubectl &>/dev/null || '
-                '(curl -s -LO "https://dl.k8s.io/release/v1.31.6'
+                '(curl -s -LO "https://dl.k8s.io/release/v1.35.10'
                 '/bin/linux/$ARCH/kubectl" && '
                 'sudo install -o root -g root -m 0755 '
                 'kubectl /usr/local/bin/kubectl)) && '
@@ -626,7 +627,8 @@ def shared_controller_vars_to_fill(
         if workspace is not None:
             # This config is replayed on recovery; pin the id, which an admin
             # policy may have set as a name, so it is never re-resolved as a
-            # name another workspace may have taken since.
+            # name another workspace may have taken since. The pool check
+            # (serve_utils.get_pool_refusal) also relies on it being an id.
             local_user_config['active_workspace'] = (
                 skypilot_config.resolve_workspace_ref(workspace, workspaces))
         if controller.value.controller_type == 'jobs':
@@ -676,6 +678,20 @@ def shared_controller_vars_to_fill(
             skypilot_config.ENV_VAR_SKYPILOT_CONFIG] = remote_user_config_path
     vars_to_fill['controller_envs'].update(env_vars)
     return vars_to_fill
+
+
+def build_env_export_cmds(envs: Dict[str, Any]) -> List[str]:
+    """Builds shlex-quoted `export` lines for the controller run script.
+
+    Used by the consolidation-mode path, which prepends these to the run script
+    executed inside the API server process. shlex.quote (not repr()): repr() of
+    a value containing ' and no " emits double quotes, inside which the shell
+    expands $(...). str() guards a YAML-sourced numeric env value.
+    """
+    return [
+        f'export {shlex.quote(str(k))}={shlex.quote(str(v))}'
+        for k, v in envs.items()
+    ]
 
 
 def controller_only_vars_to_fill(controller: Controllers) -> Dict[str, str]:
@@ -1558,6 +1574,8 @@ def _get_total_usable_memory_mb(pool: bool, consolidation_mode: bool) -> float:
     used += ((config.short_worker_config.garanteed_parallelism +
               config.short_worker_config.burstable_parallelism) *
              server_config.SHORT_WORKER_MEM_GB * 1024)
+    used += (config.heavy_worker_config.burstable_parallelism *
+             server_config.HEAVY_WORKER_MEM_GB * 1024)
     if env_options.Options.MEMORY_AWARE_WORKER_SIZING.get():
         # Server workers are resident too, and the parent process with them.
         used += ((config.num_server_workers + 1) *

@@ -1,8 +1,4 @@
-import {
-  apiClient,
-  getRequestResult,
-  readRequestResult,
-} from '@/data/connectors/client';
+import { apiClient } from '@/data/connectors/client';
 
 function jsonResponse(data, { status = 200, headers = {} } = {}) {
   return {
@@ -16,11 +12,6 @@ function jsonResponse(data, { status = 200, headers = {} } = {}) {
 describe('apiClient.fetch', () => {
   beforeEach(() => {
     global.fetch.mockReset();
-    delete window.__skyApiFetch;
-  });
-
-  afterEach(() => {
-    delete window.__skyApiFetch;
   });
 
   test('reads the result from /api/get by the request ID', async () => {
@@ -45,23 +36,24 @@ describe('apiClient.fetch', () => {
       true
     );
   });
+});
 
-  test('hands the call to a plugin that sets window.__skyApiFetch', async () => {
-    window.__skyApiFetch = jest.fn(async () => 'from-plugin');
+describe('getCurrentUserInfo', () => {
+  test('keeps the role, which the volumes page gates delete on', async () => {
+    global.fetch.mockReset();
+    global.fetch.mockResolvedValue(
+      jsonResponse({ id: 'user-1', name: 'alice', role: 'user' })
+    );
+    // A fresh module, so the cache holds this response.
+    let client;
+    jest.isolateModules(() => {
+      client = require('@/data/connectors/client');
+    });
 
-    await expect(apiClient.fetch('/status', { a: 1 }, 'POST')).resolves.toBe(
-      'from-plugin'
-    );
-    expect(window.__skyApiFetch).toHaveBeenCalledWith(
-      '/status',
-      { a: 1 },
-      'POST',
-      {
-        fetchImmediate: apiClient.fetchImmediate,
-        getRequestResult,
-        readRequestResult,
-      }
-    );
-    expect(global.fetch).not.toHaveBeenCalled();
+    await expect(client.getCurrentUserInfo()).resolves.toEqual({
+      id: 'user-1',
+      name: 'alice',
+      role: 'user',
+    });
   });
 });

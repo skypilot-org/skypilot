@@ -54,3 +54,18 @@ def test_raise_nofile_limit_reaches_target():
     process_hard = _process_hard_nofile_limit()
     hard = _TARGET * 2 if process_hard < 0 else process_hard
     assert _raise_nofile_limit(soft=1024, hard=hard) == (_TARGET, hard)
+
+
+def test_set_usage_run_id_cmd_does_not_expand_run_id(tmp_path, monkeypatch):
+    """A client-supplied run id is written literally, never shell-expanded."""
+    marker = tmp_path / 'marker'
+    run_id = f'x$(touch {marker})`touch {marker}`"\'; touch {marker}'
+    monkeypatch.setattr(instance_setup.usage_lib.messages.usage, 'run_id',
+                        run_id)
+    (tmp_path / '.sky').mkdir()
+    subprocess.run(
+        ['bash', '-c', instance_setup._set_usage_run_id_cmd()],
+        env={'HOME': str(tmp_path)},
+        check=True)
+    assert not marker.exists()
+    assert (tmp_path / '.sky' / 'usage_run_id').read_text() == run_id + '\n'
