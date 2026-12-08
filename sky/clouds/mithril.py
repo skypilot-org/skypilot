@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 from sky import catalog
 from sky import clouds
+from sky import skypilot_config
 from sky.provision.mithril import utils as mithril_utils
 from sky.utils import registry
 from sky.utils import resources_utils
@@ -314,6 +315,13 @@ class Mithril(clouds.Cloud):
             'region': region.name,
             'mithril_profile': profile,
             'mithril_project_id': project_id,
+            'mithril_limit_price': skypilot_config.get_effective_region_config(
+                cloud='mithril',
+                region=region.name,
+                keys=('limit_price',),
+                default_value=mithril_utils.DEFAULT_LIMIT_PRICE,
+                override_configs=resources.cluster_config_overrides,
+            ),
         }
 
         if acc_dict is not None:

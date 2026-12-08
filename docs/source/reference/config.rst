@@ -280,6 +280,9 @@ Below is the configuration syntax and some example values. See detailed explanat
     :ref:`domain <config-yaml-nebius-domain>`: api.nebius.cloud:443
     :ref:`security_group_name <config-yaml-nebius-security-group-name>`: my-sg
 
+  :ref:`mithril <config-yaml-mithril>`:
+    :ref:`limit_price <config-yaml-mithril-limit-price>`: 4.0
+
   :ref:`vast <config-yaml-vast>`:
     :ref:`datacenter_only <config-yaml-vast-datacenter-only>`: true
     :ref:`create_instance_kwargs <config-yaml-vast-create-instance-kwargs>`:
@@ -3414,6 +3417,34 @@ Example:
       - my-training-*: my-training-sg
       - sky-serve-controller-*: my-serving-sg
       - "*": my-default-sg
+
+.. _config-yaml-mithril:
+
+``mithril``
+~~~~~~~~~~~
+
+Advanced Mithril configuration (optional).
+
+.. _config-yaml-mithril-limit-price:
+
+``mithril.limit_price``
+~~~~~~~~~~~~~~~~~~~~~~~
+
+The limit price of each spot bid, in dollars per hour per instance (optional).
+A bid pays the market price up to this limit and is preempted when the market
+price rises above it, so a lower limit caps spend at the cost of more
+preemption. It applies to the whole instance, whatever its GPU count: on an
+8-GPU instance, ``32.0`` is $4.00 per GPU-hour. This config can be overridden
+per task via :ref:`config flag <config-client-cli-flag>`.
+
+Default: ``32.0``
+
+Example:
+
+.. code-block:: yaml
+
+  mithril:
+    limit_price: 4.0
 
 .. _config-yaml-vast:
 
