@@ -115,19 +115,32 @@ def validate_username_is_shell_safe(user: str, kind: str) -> None:
 TIMEOUT_RETURNCODE = 124
 
 
-def _gitignore_to_rsync_pattern(pattern: bytes) -> bytes:
+def _gitignore_to_rsync_patterns(pattern: bytes) -> List[bytes]:
     """Rewrite a gitignore pattern so that rsync matches the same paths."""
     # Git drops trailing spaces unless they are escaped.
     if not pattern.endswith(b'\\ '):
         pattern = pattern.rstrip(b' ')
-    # '**/foo' matches at any depth, including the root.
+    # '**/' alone matches every directory.
+    if pattern == b'**/':
+        return [b'*/']
     if pattern.startswith(b'**/'):
-        return pattern[len(b'**/'):]
-    # A slash before the end anchors a gitignore pattern to the directory of
-    # the .gitignore file. Rsync only anchors on a leading slash.
-    if b'/' in pattern.rstrip(b'/') and not pattern.startswith(b'/'):
-        return b'/' + pattern
-    return pattern
+        # '**/foo' matches at any depth, including the root.
+        pattern = pattern[len(b'**/'):]
+    elif b'/' in pattern.rstrip(b'/') and not pattern.startswith(b'/'):
+        # A slash before the end anchors a gitignore pattern to the directory
+        # of the .gitignore file. Rsync only anchors on a leading slash.
+        pattern = b'/' + pattern
+    # Git's '/**/' also matches zero directories, while rsync's needs at least
+    # one, so emit both forms.
+    first, *rest = pattern.split(b'/**/')
+    patterns = [first]
+    for part in rest:
+        patterns = [
+            head + separator + part
+            for head in patterns
+            for separator in (b'/**/', b'/')
+        ]
+    return patterns
 
 
 def _negation_rsync_filters(ignore_path: Optional[pathlib.Path]) -> List[str]:
@@ -145,17 +158,18 @@ def _negation_rsync_filters(ignore_path: Optional[pathlib.Path]) -> List[str]:
         # Preserve the original dir-merge behavior when no negations are used.
         return []
     is_gitignore = ignore_path.name == constants.GIT_IGNORE_FILE
-    rules = []
+    rules: List[bytes] = []
     # Rsync uses the first matching rule; negations use the last.
     for pattern in reversed(patterns):
         action = b'- '
         if pattern.startswith(b'!'):
             action = b'+ '
             pattern = pattern[1:]
-        if is_gitignore:
-            pattern = _gitignore_to_rsync_pattern(pattern)
-        if pattern:
-            rules.append(action + pattern)
+        if not pattern:
+            continue
+        translated = (_gitignore_to_rsync_patterns(pattern)
+                      if is_gitignore else [pattern])
+        rules.extend(action + item for item in translated if item)
     return [f'--filter={shlex.quote(os.fsdecode(rule))}' for rule in rules]
 
 
