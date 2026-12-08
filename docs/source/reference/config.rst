@@ -532,6 +532,8 @@ The check sends an HTTPS ``HEAD`` request to ``https://8.8.8.8``, and to ``https
 
 On a network that blocks outbound traffic to these addresses, the check always fails and the controller never checks its jobs: they show ``RUNNING`` after they finish, and preemptions and failures are not recovered. Set this to ``false`` on such networks. The controller then checks job status directly. A status check that fails on a network error is handled like any other failed status check, within the ``min_elapsed_seconds`` and ``min_retries`` budgets above.
 
+The setting applies to jobs submitted after it is set. Jobs that are already running keep checking.
+
 Default: ``true``.
 
 Example:
