@@ -595,8 +595,8 @@ class TestJobsLaunch:
     _IN_REQUEST = 'sky.data.storage.common_utils.is_in_request_context'
     _ACCESS = 'sky.workspaces.core.get_workspace_access_sets'
     _ACTIVE = 'sky.data.storage.skypilot_config.get_active_workspace'
-    _NEXT_STEP = ('sky.jobs.server.core.clouds.Kubernetes.'
-                  'check_request_keeps_server_identity')
+    _NEXT_STEP = ('sky.jobs.server.core.backend_utils.'
+                  'check_request_keeps_server_credentials')
 
     @staticmethod
     def _launch(storage_name=None, source=None, persistent=False):
@@ -740,8 +740,8 @@ class TestServeUpdate:
 
     _ACTIVE = 'sky.serve.server.impl.skypilot_config.get_active_workspace'
     # The first step after the workspace check.
-    _NEXT_STEP = ('sky.serve.server.impl.clouds.Kubernetes.'
-                  'check_request_keeps_server_identity')
+    _NEXT_STEP = ('sky.serve.server.impl.backend_utils.'
+                  'check_request_keeps_server_credentials')
 
     @contextlib.contextmanager
     def _env(self, record, active, routed=None):
@@ -893,10 +893,8 @@ class TestServeStorage:
                         })), \
              mock.patch('sky.serve.server.impl.serve_utils.'
                         'validate_service_task'), \
-             mock.patch('sky.serve.server.impl.clouds.Kubernetes.'
-                        'check_request_keeps_server_identity'), \
-             mock.patch('sky.serve.server.impl.clouds.Kubernetes.'
-                        'check_task_keeps_server_identity'), \
+             mock.patch('sky.serve.server.impl.backend_utils.'
+                        'check_request_keeps_server_credentials'), \
              mock.patch('sky.serve.server.impl.controller_utils.'
                         'get_controller_for_pool'), \
              mock.patch('sky.serve.server.impl.backend_utils.'

@@ -1163,6 +1163,7 @@ class RetryingVmProvisioner(object):
                         storage_mounts=task.storage_mounts,
                         cloud_specific_failover_overrides=failover_overrides,
                         extra_template_variables=extra_vars,
+                        launched_by_controller=bool(self._is_managed),
                     )
                 except exceptions.ResourcesUnavailableError as e:
                     # Failed due to catalog issue, e.g. image not found, or
