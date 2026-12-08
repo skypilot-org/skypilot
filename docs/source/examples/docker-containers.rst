@@ -113,7 +113,7 @@ Private registries
 
 .. note::
 
-    These instructions do not apply if you use SkyPilot to launch on Kubernetes clusters. Instead, see :ref:`Using Images from Private Repositories in Kubernetes<kubernetes-custom-images-private-repos>` for more.
+    On Kubernetes, the ``SKYPILOT_DOCKER_*`` variables below work the same way when a password is given: SkyPilot creates an image pull secret for the cluster and removes it when the cluster is terminated. To share one credential across all users of a cluster instead, see :ref:`Using Images from Private Repositories in Kubernetes<kubernetes-custom-images-private-repos>`.
 
 .. note::
 
