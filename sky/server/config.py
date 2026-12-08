@@ -271,10 +271,55 @@ def server_worker_mem_gb() -> float:
     Raises:
         ValueError: if the override is set but is not a positive number.
     """
-    env_var = constants.ENV_VAR_SERVER_UVICORN_WORKER_MEM_GB
+    return _worker_mem_gb(constants.ENV_VAR_SERVER_UVICORN_WORKER_MEM_GB,
+                          SERVER_WORKER_MEM_GB)
+
+
+def long_worker_mem_gb() -> float:
+    """Memory one long request executor process is expected to hold, in GB.
+
+    Raises:
+        ValueError: if the override is set but is not a positive number.
+    """
+    return _worker_mem_gb(constants.ENV_VAR_SERVER_LONG_WORKER_MEM_GB,
+                          LONG_WORKER_MEM_GB)
+
+
+def short_worker_mem_gb() -> float:
+    """Memory one short request executor process is expected to hold, in GB.
+
+    Raises:
+        ValueError: if the override is set but is not a positive number.
+    """
+    return _worker_mem_gb(constants.ENV_VAR_SERVER_SHORT_WORKER_MEM_GB,
+                          SHORT_WORKER_MEM_GB)
+
+
+def heavy_worker_mem_gb() -> float:
+    """Memory one heavy request process is expected to hold, in GB.
+
+    Raises:
+        ValueError: if the override is set but is not a positive number.
+    """
+    return _worker_mem_gb(constants.ENV_VAR_SERVER_HEAVY_WORKER_MEM_GB,
+                          HEAVY_WORKER_MEM_GB)
+
+
+def validate_worker_mem_estimates() -> None:
+    """Checks the long, short and heavy overrides; called once at startup.
+
+    Raises:
+        ValueError: if an override is set but is not a positive number.
+    """
+    long_worker_mem_gb()
+    short_worker_mem_gb()
+    heavy_worker_mem_gb()
+
+
+def _worker_mem_gb(env_var: str, default: float) -> float:
     raw = os.environ.get(env_var)
     if raw is None or not raw.strip():
-        return SERVER_WORKER_MEM_GB
+        return default
     try:
         mem_gb = float(raw)
     except ValueError:
@@ -365,7 +410,7 @@ def _max_long_worker_parallism(cpu_count: int,
     available_mem = max(0, mem_size_gb - _min_avail_mem_gb())
     cpu_based_max_parallel = cpu_count * _CPU_MULTIPLIER_FOR_LONG_WORKERS
     mem_based_max_parallel = int(available_mem * _MAX_MEM_PERCENT_FOR_BLOCKING /
-                                 LONG_WORKER_MEM_GB)
+                                 long_worker_mem_gb())
     n = max(_MIN_LONG_WORKERS,
             min(cpu_based_max_parallel, mem_based_max_parallel))
     if local:
@@ -388,10 +433,11 @@ def _max_short_worker_parallism(mem_size_gb: float,
     """Max parallelism for short workers."""
     # Reserve memory for long and heavy workers and min available memory.
     reserved_mem = (_min_avail_mem_gb() +
-                    (long_worker_parallism * LONG_WORKER_MEM_GB) +
-                    (heavy_worker_parallelism * HEAVY_WORKER_MEM_GB))
+                    (long_worker_parallism * long_worker_mem_gb()) +
+                    (heavy_worker_parallelism * heavy_worker_mem_gb()))
     available_mem = max(0, mem_size_gb - reserved_mem)
-    n = max(_get_min_short_workers(), int(available_mem / SHORT_WORKER_MEM_GB))
+    n = max(_get_min_short_workers(),
+            int(available_mem / short_worker_mem_gb()))
     return n
 
 

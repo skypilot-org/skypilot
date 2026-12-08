@@ -5176,6 +5176,7 @@ if __name__ == '__main__':
     # controller pool starts from a background thread that retries on errors,
     # and compute_server_config() does not check the short-pool floor.
     server_config.validate_explicit_worker_counts()
+    server_config.validate_worker_mem_estimates()
     controller_utils.explicit_jobs_controllers()
 
     config = server_config.compute_server_config(
