@@ -12,6 +12,7 @@ import threading
 import time
 from typing import List, Optional
 from unittest import mock
+import uuid
 import weakref
 
 import prometheus_client as prom
@@ -1594,6 +1595,47 @@ def test_override_env_applied_for_client_request(stub_override_request_env_deps,
             body, request_id='not-a-daemon-uuid', request_name='sky.launch'):
         expected = 100 * 1024 * 1024 if is_loopback else 300 * 1024**3
         assert os.environ['SKYPILOT_POD_MEMORY_BYTES_LIMIT'] == str(expected)
+
+
+# A controller sends its job file's contents as the override.
+@pytest.mark.parametrize('override', [{}, {
+    'vast': {
+        'remote_identity': 'LOCAL_CREDENTIALS'
+    }
+}])
+def test_controller_launch_reads_its_job_config_as_server_config(
+        stub_override_request_env_deps, isolated_config_env, monkeypatch,
+        tmp_path, override):
+    """A consolidated controller's launch names its job's config file, which
+    loads as the whole config, server layer included: a job is checked when
+    it is submitted, not again against a server config changed since."""
+    server_file = tmp_path / 'server.yaml'
+    server_file.write_text('vast:\n  remote_identity: NO_UPLOAD\n')
+    job_file = tmp_path / 'job.yaml'
+    job_file.write_text('vast:\n  remote_identity: LOCAL_CREDENTIALS\n')
+    monkeypatch.setattr('sky.skypilot_config._GLOBAL_CONFIG_PATH',
+                        str(server_file))
+    monkeypatch.setenv(constants.ENV_VAR_IS_SKYPILOT_SERVER, 'true')
+    monkeypatch.setattr('sky.server.common.reload_for_new_request',
+                        lambda **kwargs: skypilot_config.reload_config())
+    body = payloads.RequestBody(env_vars={
+        skypilot_config.ENV_VAR_SKYPILOT_CONFIG: str(job_file),
+        constants.USER_ID_ENV_VAR: 'client-user-id',
+        constants.USER_ENV_VAR: 'client-user',
+    },
+                                override_skypilot_config=override,
+                                override_skypilot_config_path=None)
+    body.from_loopback = True
+    keys = ('remote_identity',)
+
+    with executor.override_request_env_and_config(
+            body, request_id='not-a-daemon-uuid', request_name='sky.launch'):
+        assert skypilot_config.get_nested(('vast',) + keys,
+                                          None) == 'LOCAL_CREDENTIALS'
+        server_value = skypilot_config.get_server_region_config('vast', keys)
+    assert server_value == 'LOCAL_CREDENTIALS'
+    assert skypilot_config._get_config_context().server_config is None  # pylint: disable=protected-access
+    skypilot_config.reload_config()
 
 
 @pytest.mark.parametrize('server_value', [None, '8'])
@@ -3565,3 +3607,117 @@ def test_eager_workers_warns_without_memory_aware_sizing(
                    for w in warnings) is warns
     finally:
         executor.eager_workers_enabled.cache_clear()
+
+
+class _BreakablePool:
+    """Hands out futures that the test fails, as a broken worker pool does."""
+
+    def __init__(self):
+        self.futures: List[concurrent.futures.Future] = []
+
+    def submit_until_success(self, fn, *args, **kwargs):
+        del fn, args, kwargs
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        self.futures.append(fut)
+        return fut
+
+
+class _SingleItemQueue:
+
+    def __init__(self, item):
+        self._item = item
+
+    def get(self):
+        item, self._item = self._item, None
+        return item
+
+
+@pytest.mark.parametrize('recreated', [False, True])
+def test_broken_pool_spares_a_recreated_request(pause_harness, monkeypatch,
+                                                recreated):
+    """A broken pool fails and re-queues only the row its run started from.
+
+    Another API server sharing the request table can take over a request
+    while it still runs here and create its row again under the same id
+    (internal daemons are handed over this way during a rolling update).
+    When this server's pool then breaks, failing that row would mark the
+    other server's live run FAILED, and re-queueing it would start a second
+    copy.
+    """
+    monitors = []
+    real_thread = executor.threading.Thread
+
+    def _thread_factory(*args, **kwargs):
+        if kwargs.get('target') == pause_harness.worker.handle_task_result:
+            monitors.append(kwargs['args'])
+            return mock.Mock()
+        return real_thread(*args, **kwargs)
+
+    monkeypatch.setattr(executor.threading, 'Thread', _thread_factory)
+    request_id = pause_harness.request_id
+    request_element = (request_id, False, True)
+    pool = _BreakablePool()
+
+    pause_harness.worker.process_request(pool,
+                                         _SingleItemQueue(request_element))
+    assert len(pool.futures) == 1 and len(monitors) == 1
+
+    if recreated:
+        # The other server's row: same id, later created_at, running there.
+        with requests_lib.update_request(request_id) as request_task:
+            assert request_task is not None
+            request_task.created_at += 60
+    pool.futures[0].set_exception(
+        concurrent.futures.process.BrokenProcessPool('worker died'))
+    pause_harness.worker.handle_task_result(*monitors[0])
+
+    request = requests_lib.get_request(request_id)
+    assert request is not None
+    if recreated:
+        assert request.status == requests_lib.RequestStatus.RUNNING
+        assert request.get_error() is None
+        assert pause_harness.queue_items == []
+    else:
+        assert request.status == requests_lib.RequestStatus.FAILED
+        assert pause_harness.queue_items == [request_element]
+
+
+def test_sanitize_request_env_vars_drops_malformed_usage_values():
+    """A remote usage-attribution value off its real-client shape is dropped,
+    not forwarded: it could otherwise reach a shell on a cluster (the run id
+    is echoed into a file at first provision)."""
+    good = {
+        usage_constants.USAGE_RUN_ID_ENV_VAR: str(uuid.uuid4()),
+        constants.CLIENT_USER_HASH_ENV_VAR: 'abcd1234',
+        'SKYPILOT_CLIENT_TYPE': 'enterprise-autoupgrade',
+    }
+    assert executor._sanitize_request_env_vars(dict(good),
+                                               from_loopback=False) == good
+    for key in good:
+        for bad in ['x$(touch m)', 'a`id`', "a'b", 'a b', '', '-n']:
+            assert executor._sanitize_request_env_vars(
+                {key: bad}, from_loopback=False) == {}, (key, bad)
+    # The username is not charset-restricted: emails and spaces are legit.
+    user = {constants.USER_ENV_VAR: 'Alice Smith@example.com'}
+    assert executor._sanitize_request_env_vars(dict(user),
+                                               from_loopback=False) == user
+
+
+def test_sanitize_request_env_vars_rejects_control_chars():
+    """A non-loopback request must not forward an allowlisted env value that
+    contains a control character: it could inject extra keys into the
+    controller task's YAML `envs:` block."""
+    user_key = executor.constants.USER_ENV_VAR
+    # A clean allowlisted value passes through.
+    assert executor._sanitize_request_env_vars({user_key: 'alice'},
+                                               from_loopback=False) == {
+                                                   user_key: 'alice'
+                                               }
+    # A control character in an allowlisted value is rejected.
+    for bad in ['bob\nINJECTED: x', 'a\tb', 'a\x00b', 'a\rb']:
+        with pytest.raises(ValueError):
+            executor._sanitize_request_env_vars({user_key: bad},
+                                                from_loopback=False)
+    # A non-allowlisted key is dropped before the check, not raised on.
+    assert executor._sanitize_request_env_vars({'RANDOM_KEY': 'x\ny'},
+                                               from_loopback=False) == {}

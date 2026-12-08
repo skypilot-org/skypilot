@@ -1556,6 +1556,24 @@ def get_default_remote_identity(cloud: str) -> str:
     return RemoteIdentityOptions.LOCAL_CREDENTIALS.value
 
 
+_CANONICAL_REMOTE_IDENTITIES = frozenset(
+    option.value for option in (RemoteIdentityOptions.LOCAL_CREDENTIALS,
+                                RemoteIdentityOptions.SERVICE_ACCOUNT,
+                                RemoteIdentityOptions.NO_UPLOAD))
+
+
+def canonical_remote_identity(value: Any) -> Any:
+    """`value` with an option name upper-cased, as the schema accepts any case.
+
+    Custom names and non-strings are returned unchanged. NONE is not
+    included: it exists for Kubernetes only, where the caller handles it; for
+    other clouds `none` is a role name.
+    """
+    if isinstance(value, str) and value.upper() in _CANONICAL_REMOTE_IDENTITIES:
+        return value.upper()
+    return value
+
+
 _CAPABILITIES_SCHEMA = {
     'capabilities': {
         'type': 'array',
