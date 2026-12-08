@@ -383,8 +383,11 @@ class TestSubmit:
         _submit(_task(clouds.GCP()), client_config=_ri('aws', _LC))
 
     @pytest.mark.parametrize('allowed_clouds', [None, ['aws', 'gcp', 'modal']])
+    # `serve up` checks the admin policy's output, a config of its own.
+    @pytest.mark.parametrize('policy', [None, {}])
     def test_a_service_cannot_move_to_a_disabled_cloud(self, server_config,
-                                                       caller, allowed_clouds):
+                                                       caller, allowed_clouds,
+                                                       policy):
         caller(False)
         config = {
             **_ri('aws', _SA),
@@ -404,11 +407,13 @@ class TestSubmit:
         with pytest.raises(exceptions.InvalidCloudConfigs, match='for AWS'):
             _submit(_task(clouds.GCP()),
                     client_config=_ri('aws', _LC),
+                    policy=policy,
                     any_cloud=True)
         config['workspaces']['ws-a']['modal'] = {'disabled': True}
         server_config(config)
         _submit(_task(clouds.GCP()),
                 client_config=_ri('aws', _LC),
+                policy=policy,
                 any_cloud=True)
 
     def test_a_task_override_of_no_upload_is_not_refused(
