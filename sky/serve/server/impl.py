@@ -1575,12 +1575,15 @@ def status(
         if isinstance(service_names, str):
             service_names = [service_names]
 
-    try:
-        backend_utils.check_network_connection()
-    except exceptions.NetworkError as e:
-        with ux_utils.print_exception_no_traceback():
-            raise RuntimeError(f'Failed to refresh {noun}s status '
-                               'due to network error.') from e
+    # Pools run on the jobs controller, so pool status follows the jobs
+    # controller's network check setting. Services always check.
+    if not pool or controller_utils.jobs_network_check_enabled():
+        try:
+            backend_utils.check_network_connection()
+        except exceptions.NetworkError as e:
+            with ux_utils.print_exception_no_traceback():
+                raise RuntimeError(f'Failed to refresh {noun}s status '
+                                   'due to network error.') from e
 
     controller_type = controller_utils.get_controller_for_pool(pool)
     handle = backend_utils.is_controller_accessible(

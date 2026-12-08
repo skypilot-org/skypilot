@@ -3756,6 +3756,131 @@ class TestNetworkCheckOptOut:
                     }
                 }}, schemas.get_config_schema(), 'Invalid config: ')
 
+    @staticmethod
+    def _make_controller():
+        """A JobController without __init__ (which needs a DB)."""
+        controller = JobController.__new__(JobController)
+        controller._job_id = 1
+        controller._pool = None
+        controller._backend = MagicMock()
+        controller.download_log_and_stream = MagicMock()
+        controller._get_cluster_job_exit_codes = AsyncMock(return_value=[])
+        controller._cleanup_cluster = AsyncMock()
+        return controller
+
+    @staticmethod
+    def _make_task():
+        task = MagicMock()
+        task.name = 'test-task'
+        task.num_nodes = 1
+        return task
+
+    @pytest.mark.asyncio
+    async def test_loop_with_check_off_polls_through_transient_errors(self):
+        """With the check off and the check failing on every call, the
+        monitor loop never calls it, retries transient poll errors within
+        the status-check budgets, and records the job's success: no failure
+        and no recovery."""
+        job_status = AsyncMock(side_effect=[(None, 'connection refused')] * 3 +
+                               [(job_lib.JobStatus.SUCCEEDED, None)])
+        executor = MagicMock()
+        check = AsyncMock(side_effect=exceptions.NetworkError('down'))
+        sleeps = 0
+
+        async def bounded_sleep(_):
+            # A loop that skips every poll would otherwise spin forever.
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps > 50:
+                raise AssertionError('the monitor loop never finished')
+
+        with self._config(False), \
+             patch('asyncio.sleep', new=bounded_sleep), \
+             patch.object(controller_module.backend_utils,
+                          'async_check_network_connection', new=check), \
+             patch('sky.jobs.utils.get_job_status', new=job_status), \
+             patch('sky.jobs.utils.try_to_get_job_end_time',
+                   return_value=12345.0), \
+             patch('sky.jobs.controller._download_logs_from_named_cluster',
+                   return_value=True), \
+             patch('sky.backends.backend_utils.refresh_cluster_status_handle',
+                   return_value=(status_lib.ClusterStatus.UP, MagicMock())), \
+             patch('sky.jobs.state.set_succeeded_async',
+                   new=AsyncMock()) as set_succeeded, \
+             patch('sky.jobs.state.set_failed_async',
+                   new=AsyncMock()) as set_failed:
+            succeeded = await self._make_controller()._monitor_one_task(
+                task_id=0,
+                task=self._make_task(),
+                cluster_name='test-cluster',
+                executor=executor,
+                callback_func=MagicMock(),
+            )
+        assert succeeded is True
+        assert check.await_count == 0
+        assert job_status.await_count == 4
+        set_succeeded.assert_awaited_once()
+        set_failed.assert_not_awaited()
+        executor.recover.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_loop_with_check_on_never_polls_while_check_fails(self):
+        """By default, a loop whose network check always fails never polls
+        its job: the case the setting exists for."""
+        job_status = AsyncMock(return_value=(job_lib.JobStatus.SUCCEEDED, None))
+        sleeps = 0
+
+        async def fake_sleep(_):
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps > 10:
+                raise asyncio.CancelledError()
+
+        check = AsyncMock(side_effect=exceptions.NetworkError('down'))
+        with self._config(None), \
+             patch('asyncio.sleep', new=fake_sleep), \
+             patch.object(controller_module.backend_utils,
+                          'async_check_network_connection', new=check), \
+             patch('sky.jobs.utils.get_job_status', new=job_status):
+            with pytest.raises(asyncio.CancelledError):
+                await self._make_controller()._monitor_one_task(
+                    task_id=0,
+                    task=self._make_task(),
+                    cluster_name='test-cluster',
+                    executor=MagicMock(),
+                    callback_func=MagicMock(),
+                )
+        assert check.await_count > 1
+        assert job_status.await_count == 0
+
+    @pytest.mark.parametrize('pool,value,expect_check', [
+        (True, None, True),
+        (True, False, False),
+        (False, False, True),
+    ])
+    def test_pool_status_follows_the_setting(self, pool, value, expect_check):
+        """Pools run on the jobs controller, so pool status skips its
+        synchronous network check when the setting is off. Service status
+        always checks."""
+        # pylint: disable=import-outside-toplevel
+        from sky.serve.server import impl as serve_impl
+
+        check = MagicMock(side_effect=exceptions.NetworkError('down'))
+        with self._config(value), \
+             patch.object(serve_impl.backend_utils,
+                          'check_network_connection', new=check), \
+             patch.object(serve_impl.backend_utils,
+                          'is_controller_accessible',
+                          side_effect=RuntimeError('reached controller')):
+            with pytest.raises(RuntimeError) as exc_info:
+                serve_impl.status(pool=pool)
+        if expect_check:
+            check.assert_called_once()
+            assert 'due to network error' in str(exc_info.value)
+        else:
+            check.assert_not_called()
+            assert 'reached controller' in str(exc_info.value)
+
 
 class TestAddK8sAnnotations:
     """Tests for _add_k8s_annotations.

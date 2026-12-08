@@ -1697,6 +1697,22 @@ def effective_jobs_consolidation_mode() -> bool:
     return _read_jobs_consolidation_signal()
 
 
+def jobs_network_check_enabled() -> bool:
+    """Whether managed jobs check the network before reading job status.
+
+    The check sends HTTPS requests to fixed public addresses (see
+    backend_utils.async_check_network_connection). On a network that blocks
+    them it always fails. jobs.status_check.network_check: false turns it off
+    for the jobs controller's monitor loops (see
+    sky.jobs.controller.check_network_connection) and for pool status, since
+    pools run on the jobs controller. Read on every call, like the other
+    jobs.status_check keys, so it follows the config in effect: the config a
+    job was submitted with, or the config of the request.
+    """
+    return skypilot_config.get_nested(('jobs', 'status_check', 'network_check'),
+                                      True)
+
+
 def is_jobs_consolidation_mode(
         extra_validator: Optional[Callable[[bool], None]] = None) -> bool:
     """Return effective jobs-controller consolidation state.

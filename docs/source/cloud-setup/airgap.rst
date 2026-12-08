@@ -42,6 +42,10 @@ Because different tools and libraries use different environment variable names w
 
 This configuration directs SkyPilot pods to use the corporate proxy for outbound traffic.
 
+.. note::
+
+    Before each status check of a managed job, the jobs controller checks its own network connection with an HTTPS request to ``https://8.8.8.8`` or ``https://1.1.1.1``. This check does not use an HTTP proxy. If the controller cannot reach these addresses directly, set :ref:`jobs.status_check.network_check <config-yaml-jobs-status-check-network-check>` to ``false``; otherwise the controller skips every status check of its jobs.
+
 .. _airgap-aws-ssm:
 
 AWS SSM

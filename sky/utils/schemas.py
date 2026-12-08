@@ -2117,7 +2117,9 @@ def get_config_schema():
     # consecutive failures of its job-status check before treating the job as
     # unhealthy and recovering it. Recovery is only triggered once *both*
     # budgets are exhausted; see
-    # sky.jobs.utils.TransientStatusCheckWindow.
+    # sky.jobs.utils.TransientStatusCheckWindow. network_check turns off the
+    # network check the controller runs before each job-status check; see
+    # sky.utils.controller_utils.jobs_network_check_enabled.
     jobs_status_check_schema = {
         'type': 'object',
         'required': [],

@@ -530,9 +530,11 @@ Whether the managed jobs controller checks its own network connection before eac
 
 The check sends an HTTPS ``HEAD`` request to ``https://8.8.8.8``, and to ``https://1.1.1.1`` if that fails. It does not use an HTTP proxy. If neither address answers, the controller assumes its own network is down, skips that status check and tries again about 15 seconds later, so that a network outage on the controller is not mistaken for a failed job. One successful check is shared by all jobs in a controller process for one status-check interval.
 
-On a network that blocks outbound traffic to these addresses, the check always fails and the controller never checks its jobs: they show ``RUNNING`` after they finish, and preemptions and failures are not recovered. Set this to ``false`` on such networks. The controller then checks job status directly. A status check that fails on a network error is handled like any other failed status check, within the ``min_elapsed_seconds`` and ``min_retries`` budgets above.
+On a network that blocks outbound traffic to these addresses, the check always fails and the controller never checks its jobs: they show ``RUNNING`` after they finish, and preemptions and failures are not recovered. ``sky jobs pool status`` runs the same check and fails with ``Failed to refresh pools status due to network error``. Set this to ``false`` on such networks. The controller then checks job status directly, and ``sky jobs pool status`` skips the check. ``sky serve status`` still runs it.
 
-The setting applies to jobs submitted after it is set. Jobs that are already running keep checking.
+With the check off, a status check that fails on a network error is handled like any other failed status check, within the ``min_elapsed_seconds`` and ``min_retries`` budgets above. An outage of the controller's own network that lasts longer than both budgets is then treated like an unhealthy job, and the controller recovers it. If such outages are expected, raise the budgets as well.
+
+The setting applies to jobs submitted after it is set. Jobs that are already running keep checking. To apply it to a job that is already running, cancel the job and submit it again.
 
 Default: ``true``.
 
