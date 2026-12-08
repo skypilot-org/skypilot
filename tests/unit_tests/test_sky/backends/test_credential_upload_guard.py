@@ -373,6 +373,12 @@ class TestSubmit:
         _submit(_task(clouds.GCP()),
                 client_config=_ri('aws', _LC),
                 any_cloud=True)
+        # Moved to Modal, its S3 mounts would get the AWS credentials.
+        server_config({**_ri('aws', _SA), 'allowed_clouds': ['gcp', 'modal']})
+        with pytest.raises(exceptions.InvalidCloudConfigs, match='for AWS'):
+            _submit(_task(clouds.GCP()),
+                    client_config=_ri('aws', _LC),
+                    any_cloud=True)
 
     def test_a_task_override_of_no_upload_is_not_refused(
             self, server_config, caller):

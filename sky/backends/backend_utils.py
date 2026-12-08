@@ -1122,8 +1122,11 @@ def _refuse_loosening_credential_upload_at_submit(task: 'task_lib.Task',
                                 not resources.cloud.is_same_cloud(cloud) and
                                 not (isinstance(cloud, clouds.AWS) and
                                      isinstance(resources.cloud, clouds.Modal)))
+            # A Modal service can get S3 mounts, so it can use AWS's too.
+            reach = {cloud_str, 'modal'} if isinstance(
+                cloud, clouds.AWS) else {cloud_str}
             if pinned_elsewhere and not (any_cloud and
-                                         (not allowed or cloud_str in allowed)):
+                                         (not allowed or reach & set(allowed))):
                 continue
             # An update that moves it re-checks its new task's overrides.
             overrides = (None if pinned_elsewhere else
