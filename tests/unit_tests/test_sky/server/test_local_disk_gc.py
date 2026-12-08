@@ -5,6 +5,7 @@ import time
 from unittest import mock
 import zipfile
 
+import fastapi
 import pytest
 
 from sky.server import daemons
@@ -377,15 +378,9 @@ def test_reclaim_of_nothing_does_nothing(isolated_database, disk):
     assert disk['scans'] == 0
 
 
-@pytest.mark.asyncio
-async def test_finished_debug_logs_make_room_for_an_extraction(
-        isolated_database, tmp_path, monkeypatch):
-    """An upload that would not fit is admitted once the GC makes room.
-
-    Runs the real accounting: the debug logs are the only root, and the
-    limit leaves too little room for the extraction until the succeeded
-    requests' logs are deleted.
-    """
+@pytest.fixture()
+def real_accounting(isolated_database, monkeypatch):
+    """The real accounting, with the debug logs as the only root."""
     monkeypatch.setattr(local_disk, 'local_roots',
                         lambda: {'request_debug_logs': str(isolated_database)})
     monkeypatch.setattr(local_disk, '_charged_to_ephemeral',
@@ -393,6 +388,29 @@ async def test_finished_debug_logs_make_room_for_an_extraction(
     monkeypatch.setattr(local_disk, '_reserved_bytes', 0)
     monkeypatch.delenv(local_disk.EPHEMERAL_STORAGE_REQUEST_ENV_VAR,
                        raising=False)
+
+
+def _set_allowance(monkeypatch, allowance_bytes: int) -> None:
+    """Declares a limit whose allowance is about *allowance_bytes*."""
+    limit = int(allowance_bytes / local_disk.BUDGET_FRACTION) + 1
+    monkeypatch.setenv(local_disk.EPHEMERAL_STORAGE_LIMIT_ENV_VAR, str(limit))
+
+
+def _write_upload(tmp_path: pathlib.Path, size: int) -> pathlib.Path:
+    zip_path = tmp_path / 'upload.zip'
+    with zipfile.ZipFile(zip_path, 'w') as zipf:
+        zipf.writestr('payload.bin', b'\0' * size)
+    return zip_path
+
+
+@pytest.mark.asyncio
+async def test_finished_debug_logs_make_room_for_an_extraction(
+        isolated_database, real_accounting, tmp_path, monkeypatch):
+    """An upload that would not fit is admitted once the GC makes room.
+
+    The limit leaves too little room for the extraction until the
+    succeeded requests' logs are deleted.
+    """
     failed = _write_log(isolated_database, 'failed', 5000)
     first = _write_log(isolated_database, 'first', 4000)
     second = _write_log(isolated_database, 'second', 3000)
@@ -403,11 +421,8 @@ async def test_finished_debug_logs_make_room_for_an_extraction(
     await _add_request('running', RequestStatus.RUNNING)
     used = local_disk.scan().used_bytes
     # The allowance leaves 32 KiB, and the extraction needs 128 KiB.
-    limit = int((used + 32 * 1024) / local_disk.BUDGET_FRACTION) + 1
-    monkeypatch.setenv(local_disk.EPHEMERAL_STORAGE_LIMIT_ENV_VAR, str(limit))
-    zip_path = tmp_path / 'upload.zip'
-    with zipfile.ZipFile(zip_path, 'w') as zipf:
-        zipf.writestr('payload.bin', b'\0' * 128 * 1024)
+    _set_allowance(monkeypatch, used + 32 * 1024)
+    zip_path = _write_upload(tmp_path, 128 * 1024)
     target = tmp_path / 'out'
     target.mkdir()
 
@@ -418,3 +433,45 @@ async def test_finished_debug_logs_make_room_for_an_extraction(
     assert not second.exists()
     assert failed.exists()
     assert running.exists()
+
+
+@pytest.mark.asyncio
+async def test_room_is_made_for_use_already_over_the_allowance(
+        isolated_database, real_accounting, tmp_path, monkeypatch):
+    """The GC frees the overage as well as the extraction's size."""
+    first = _write_log(isolated_database, 'first', 4000)
+    second = _write_log(isolated_database, 'second', 3000)
+    third = _write_log(isolated_database, 'third', 2000)
+    for request_id in ('first', 'second', 'third'):
+        await _add_request(request_id, RequestStatus.SUCCEEDED)
+    used = local_disk.scan().used_bytes
+    # Use is 32 KiB over the allowance, and the extraction needs 64 KiB:
+    # one 64 KiB log is not enough, two are.
+    _set_allowance(monkeypatch, used - 32 * 1024)
+    zip_path = _write_upload(tmp_path, 64 * 1024)
+    target = tmp_path / 'out'
+    target.mkdir()
+
+    await server.unzip_file(zip_path, target)
+
+    assert (target / 'payload.bin').stat().st_size == 64 * 1024
+    assert not first.exists()
+    assert not second.exists()
+    assert third.exists()
+
+
+@pytest.mark.asyncio
+async def test_an_extraction_larger_than_the_allowance_deletes_nothing(
+        isolated_database, real_accounting, tmp_path, monkeypatch):
+    log = _write_log(isolated_database, 'done', 4000)
+    await _add_request('done', RequestStatus.SUCCEEDED)
+    _set_allowance(monkeypatch, 64 * 1024)
+    zip_path = _write_upload(tmp_path, 128 * 1024)
+    target = tmp_path / 'out'
+    target.mkdir()
+
+    with pytest.raises(fastapi.HTTPException) as exc_info:
+        await server.unzip_file(zip_path, target)
+
+    assert exc_info.value.status_code == 507
+    assert log.exists()

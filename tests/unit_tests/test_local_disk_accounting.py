@@ -481,30 +481,43 @@ def test_a_destination_not_charged_to_this_container_ignores_the_budget(
     """
     monkeypatch.setattr(local_disk, '_charged_to_ephemeral',
                         lambda mountpoint, sources, device: False)
-    monkeypatch.setattr(local_disk, 'available_bytes', lambda *a, **k: 0)
+    monkeypatch.setattr(local_disk, '_budget_headroom', lambda: (4096, 0))
 
     assert local_disk.available_for_path(str(tmp_path)) > 0
+    room = local_disk.room_for_path(str(tmp_path))
+    assert room is not None
+    assert room.allowance_bytes is None
 
 
 def test_a_charged_destination_is_bounded_by_the_budget_too(
         tmp_path, monkeypatch):
     monkeypatch.setattr(local_disk, '_charged_to_ephemeral',
                         lambda mountpoint, sources, device: True)
-    monkeypatch.setattr(local_disk, 'available_bytes', lambda *a, **k: 4096)
+    monkeypatch.setattr(local_disk, '_budget_headroom', lambda: (8192, 4096))
 
     assert local_disk.available_for_path(str(tmp_path)) == 4096
+    room = local_disk.room_for_path(str(tmp_path))
+    assert room == local_disk.PathRoom(headroom_bytes=4096,
+                                       allowance_bytes=8192)
 
 
-@pytest.mark.parametrize('charged', [True, False])
-def test_a_path_is_charged_when_its_filesystem_is(tmp_path, monkeypatch,
-                                                  charged):
-    monkeypatch.setattr(local_disk, '_charged_to_ephemeral',
-                        lambda mountpoint, sources, device: charged)
+def test_headroom_over_the_allowance_is_negative(roots, monkeypatch):
+    """Admission must see how far over use is, not only that it is."""
+    present, _ = roots
+    _write(str(present / 'a.log'), 64 * 1024)
+    used = local_disk.scan().used_bytes
+    limit = int((used - 8192) / local_disk.BUDGET_FRACTION)
+    monkeypatch.setenv(local_disk.EPHEMERAL_STORAGE_LIMIT_ENV_VAR, str(limit))
+    allowance = int(limit * local_disk.BUDGET_FRACTION)
 
-    assert local_disk.is_path_charged_to_ephemeral(str(tmp_path)) is charged
-    # An extraction target may not have been created yet.
-    assert local_disk.is_path_charged_to_ephemeral(
-        str(tmp_path / 'not' / 'created')) is charged
+    room = local_disk.room_for_path(str(present))
+
+    assert room is not None
+    assert room.allowance_bytes == allowance
+    assert room.headroom_bytes == allowance - used < 0
+    assert room.available_bytes == 0
+    assert local_disk.available_for_path(str(present)) == 0
+    assert local_disk.available_bytes() == 0
 
 
 def test_availability_resolves_a_path_that_does_not_exist_yet(

@@ -2389,24 +2389,36 @@ def _admit_extraction(members: List[zipfile.ZipInfo], target_dir: pathlib.Path):
 
     Before refusing, it asks the local disk GC to make room, e.g. by
     deleting debug logs of finished requests, if the destination counts
-    against this container's ephemeral storage.
+    against this container's ephemeral storage. An extraction larger than
+    the whole allowance is refused without deleting anything, since no
+    amount of room would admit it.
 
     The space stays reserved for as long as the extraction is writing, so
     a concurrent one measures against what is left rather than against
     the same free space.
     """
     needed = _on_disk_bytes(members)
-    available = local_disk.available_for_path(str(target_dir))
-    if (available is not None and needed > available and
-            local_disk.is_path_charged_to_ephemeral(str(target_dir)) and
-            local_disk_gc.reclaim(needed - available) > 0):
-        available = local_disk.available_for_path(str(target_dir))
-    if available is not None and needed > available:
+    room = local_disk.room_for_path(str(target_dir))
+    if room is not None and room.allowance_bytes is not None:
+        if needed > room.allowance_bytes:
+            raise fastapi.HTTPException(
+                status_code=507,
+                detail=(f'Extracting this upload needs {_gb(needed)} of '
+                        f'disk under {target_dir}, more than the '
+                        f'{_gb(room.allowance_bytes)} this server allows '
+                        'for local data. Upload fewer or smaller files.'))
+        # The headroom is negative when use is already over the allowance,
+        # so the shortfall also covers that overage.
+        if (needed > room.available_bytes and
+                local_disk_gc.reclaim(needed - room.headroom_bytes) > 0):
+            room = local_disk.room_for_path(str(target_dir))
+    if room is not None and needed > room.available_bytes:
         raise fastapi.HTTPException(
             status_code=507,
             detail=(f'Extracting this upload needs {_gb(needed)} of disk '
-                    f'under {target_dir}, but only {_gb(available)} is '
-                    'available there. Upload fewer or smaller files.'))
+                    f'under {target_dir}, but only '
+                    f'{_gb(room.available_bytes)} is available there. Upload '
+                    'fewer or smaller files.'))
     with local_disk.reserve(needed):
         yield
 

@@ -36,7 +36,7 @@ import errno
 import os
 import threading
 import time
-from typing import Dict, Generator, List, Optional
+from typing import Dict, Generator, List, Optional, Tuple
 
 from sky import sky_logging
 from sky.server import constants as server_constants
@@ -290,6 +290,20 @@ def available_bytes() -> Optional[int]:
     check against, and when the walk behind the used-bytes term was
     partial: subtracting a partial total would overstate what is left.
     """
+    measured = _budget_headroom()
+    if measured is None:
+        return None
+    _, headroom = measured
+    return max(headroom, 0)
+
+
+def _budget_headroom() -> Optional[Tuple[int, int]]:
+    """Returns (allowance, headroom) against the declared budget.
+
+    The headroom is the allowance minus measured use and reservations, and
+    is negative when use is already over the allowance. None as for
+    available_bytes().
+    """
     declared = budget()
     if declared is None:
         return None
@@ -301,7 +315,7 @@ def available_bytes() -> Optional[int]:
         allowance = int(allowance * BUDGET_FRACTION)
     with _reserved_lock:
         used = snapshot.used_bytes + _reserved_bytes
-    return max(allowance - used, 0)
+    return allowance, allowance - used
 
 
 @contextlib.contextmanager
@@ -336,8 +350,23 @@ def _nearest_existing(path: str) -> str:
     return current
 
 
-def available_for_path(path: str) -> Optional[int]:
-    """Bytes writable at *path*, by whichever boundary applies to it.
+@dataclasses.dataclass(frozen=True)
+class PathRoom:
+    """Room for a write at one path; see room_for_path()."""
+    # Bytes still writable by the tightest boundary that applies. Negative
+    # when use is already over the budget's allowance.
+    headroom_bytes: int
+    # The budget allowance the path counts against: set only when the path
+    # is charged to this container and a budget is declared.
+    allowance_bytes: Optional[int]
+
+    @property
+    def available_bytes(self) -> int:
+        return max(self.headroom_bytes, 0)
+
+
+def room_for_path(path: str) -> Optional[PathRoom]:
+    """Room for a write at *path*, by whichever boundary applies to it.
 
     A destination the platform does not charge to this container -- a
     persistent volume, say -- is bounded by the free space on its own
@@ -349,23 +378,20 @@ def available_for_path(path: str) -> Optional[int]:
     if not filesystems:
         return None
     filesystem = next(iter(filesystems.values()))
-    bounds = [filesystem.avail_bytes]
+    headroom = filesystem.avail_bytes
+    allowance = None
     if filesystem.charged_to_ephemeral:
-        against_budget = available_bytes()
-        if against_budget is not None:
-            bounds.append(against_budget)
-    return min(bounds)
+        measured = _budget_headroom()
+        if measured is not None:
+            allowance, budget_headroom = measured
+            headroom = min(headroom, budget_headroom)
+    return PathRoom(headroom_bytes=headroom, allowance_bytes=allowance)
 
 
-def is_path_charged_to_ephemeral(path: str) -> bool:
-    """Whether writes at *path* count against this container's budget.
-
-    False for a persistent volume, and when the filesystem holding *path*
-    cannot be determined.
-    """
-    filesystems = _filesystem_usage([_nearest_existing(path)])
-    return any(
-        filesystem.charged_to_ephemeral for filesystem in filesystems.values())
+def available_for_path(path: str) -> Optional[int]:
+    """Bytes writable at *path*; see room_for_path(). Never negative."""
+    room = room_for_path(path)
+    return None if room is None else room.available_bytes
 
 
 def used_for_path(path: str) -> Optional[int]:
