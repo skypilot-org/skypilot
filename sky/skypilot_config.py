@@ -1381,21 +1381,6 @@ def _pin_server_config(
 
 
 @contextlib.contextmanager
-def pin_server_config(config: Optional[config_utils.Config]) -> Iterator[None]:
-    """Reads `config` as the server's own config inside the block, unless an
-    outer block already pinned one. A no-op for None.
-    """
-    if config is None:
-        yield
-        return
-    outer = _pin_server_config(config)
-    try:
-        yield
-    finally:
-        _get_config_context().server_config = outer
-
-
-@contextlib.contextmanager
 def replace_skypilot_config_in_process(
         new_configs: config_utils.Config) -> Iterator[None]:
     """Replaces the loaded config for the current process or context only.

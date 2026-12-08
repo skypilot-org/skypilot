@@ -84,7 +84,8 @@ def _launch(cloud,
             client_config=None,
             task_config=None,
             policy=None,
-            workspace=None):
+            workspace=None,
+            launched_by_controller=False):
     """Runs write_cluster_config up to the credential upload; returns the
     clouds whose credentials stay on the server."""
     to_provision = mock.MagicMock()
@@ -110,7 +111,8 @@ def _launch(cloud,
                 wheel_hash='h',
                 region=clouds.Region(name=region),
                 zones=None,
-                dryrun=True)
+                dryrun=True,
+                launched_by_controller=launched_by_controller)
 
     with mock.patch('sky.check.get_cloud_credential_file_mounts',
                     side_effect=capture), \
@@ -157,7 +159,7 @@ class TestLaunch:
                                                      controller_env):
         # A dedicated controller's server: the job was checked at submit.
         # A consolidated controller's launches reach the main server instead,
-        # without this env, and are checked as above.
+        # where their job's config reads as the server's (see test_executor).
         server_config(_ri('aws', _NO_UPLOAD))
         caller(False)
         monkeypatch.setenv(controller_env, 'false')
@@ -188,6 +190,20 @@ class TestLaunch:
                     task_config=_ri('azure', _LC))
         assert not _uploads(clouds.Azure(),
                             _launch(cloud=clouds.Azure(), region='eastus'))
+
+    def test_a_controllers_launch_is_not_checked(self, server_config, caller):
+        # Checked when its job or service was submitted. In consolidation
+        # mode the job's config, client layer included, reads as the server's,
+        # so a task override that undoes the user's own tightening would
+        # otherwise be refused at every launch.
+        server_config(_ri('azure', _SA))
+        caller(False)
+        assert _uploads(
+            clouds.Azure(),
+            _launch(cloud=clouds.Azure(),
+                    region='eastus',
+                    task_config=_ri('azure', _LC),
+                    launched_by_controller=True))
 
     def test_the_shared_kubeconfig_is_not_loosened_by_one_of_two(
             self, server_config, caller):

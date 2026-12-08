@@ -1179,8 +1179,12 @@ def write_cluster_config(
     storage_mounts: Optional[Dict[str, Any]] = None,
     cloud_specific_failover_overrides: Optional[Dict[str, Any]] = None,
     extra_template_variables: Optional[Dict[str, Any]] = None,
+    launched_by_controller: bool = False,
 ) -> Dict[str, str]:
     """Fills in cluster configuration templates and writes them out.
+
+    `launched_by_controller`: a jobs or serve controller's launch, whose
+    credential upload was checked when the job or service was submitted.
 
     Returns:
         Dict with the following keys:
@@ -1247,8 +1251,9 @@ def write_cluster_config(
     assert cluster_name is not None
     remote_identity, excluded_clouds = _credential_upload_identity(
         cloud, region, cluster_name, to_provision, server_only=False)
-    _refuse_loosening_credential_upload(cloud, region, cluster_name,
-                                        to_provision, excluded_clouds)
+    if not launched_by_controller:
+        _refuse_loosening_credential_upload(cloud, region, cluster_name,
+                                            to_provision, excluded_clouds)
     credentials = sky_check.get_cloud_credential_file_mounts(excluded_clouds)
 
     logging_agent = logs.get_logging_agent(cloud=str(cloud).lower(),

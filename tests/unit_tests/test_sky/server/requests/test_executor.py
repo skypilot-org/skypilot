@@ -1597,22 +1597,18 @@ def test_override_env_applied_for_client_request(stub_override_request_env_deps,
         assert os.environ['SKYPILOT_POD_MEMORY_BYTES_LIMIT'] == str(expected)
 
 
-@pytest.mark.parametrize('controller_env', [
-    None, constants.OVERRIDE_CONSOLIDATION_MODE,
-    constants.IS_SKYPILOT_SERVE_CONTROLLER
-])
 # A controller sends its job file's contents as the override.
 @pytest.mark.parametrize('override', [{}, {
     'vast': {
         'remote_identity': 'LOCAL_CREDENTIALS'
     }
 }])
-def test_request_config_file_is_not_the_server_config(
+def test_controller_launch_reads_its_job_config_as_server_config(
         stub_override_request_env_deps, isolated_config_env, monkeypatch,
-        tmp_path, controller_env, override):
+        tmp_path, override):
     """A consolidated controller's launch names its job's config file, which
-    loads as the whole config; the server's own config still reads as the
-    server layer. A controller's own API server keeps the old reading."""
+    loads as the whole config, server layer included: a job is checked when
+    it is submitted, not again against a server config changed since."""
     server_file = tmp_path / 'server.yaml'
     server_file.write_text('vast:\n  remote_identity: NO_UPLOAD\n')
     job_file = tmp_path / 'job.yaml'
@@ -1620,8 +1616,6 @@ def test_request_config_file_is_not_the_server_config(
     monkeypatch.setattr('sky.skypilot_config._GLOBAL_CONFIG_PATH',
                         str(server_file))
     monkeypatch.setenv(constants.ENV_VAR_IS_SKYPILOT_SERVER, 'true')
-    if controller_env is not None:
-        monkeypatch.setenv(controller_env, 'true')
     monkeypatch.setattr('sky.server.common.reload_for_new_request',
                         lambda **kwargs: skypilot_config.reload_config())
     body = payloads.RequestBody(env_vars={
@@ -1639,8 +1633,7 @@ def test_request_config_file_is_not_the_server_config(
         assert skypilot_config.get_nested(('vast',) + keys,
                                           None) == 'LOCAL_CREDENTIALS'
         server_value = skypilot_config.get_server_region_config('vast', keys)
-    assert server_value == ('NO_UPLOAD'
-                            if controller_env is None else 'LOCAL_CREDENTIALS')
+    assert server_value == 'LOCAL_CREDENTIALS'
     assert skypilot_config._get_config_context().server_config is None  # pylint: disable=protected-access
     skypilot_config.reload_config()
 

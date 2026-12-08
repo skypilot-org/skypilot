@@ -1104,7 +1104,6 @@ def override_request_env_and_config(
     original_env = os.environ.copy()
     # Auth already holds the user's row and role; see stamp_request_body.
     authenticated = getattr(request_body, 'authenticated', False)
-    own_server_config: Optional[config_utils.Config] = None
     try:
         if is_daemon:
             # The SkyPilot system user is already upserted at scheduling
@@ -1133,15 +1132,6 @@ def override_request_env_and_config(
             # can reach os.environ and the subprocesses launched from it.
             request_body.env_vars = _sanitize_request_env_vars(
                 request_body.env_vars, from_loopback)
-            if (skypilot_config.ENV_VAR_SKYPILOT_CONFIG in request_body.env_vars
-                    and os.environ.get(constants.OVERRIDE_CONSOLIDATION_MODE) is
-                    None and os.environ.get(
-                        constants.IS_SKYPILOT_SERVE_CONTROLLER) is None):
-                # E.g. a consolidated controller's launch: the job's config
-                # then loads as the whole config. Checks must still compare
-                # against this server's own, loaded before the request's env.
-                skypilot_config.reload_config()
-                own_server_config = skypilot_config.to_dict()
             os.environ.update(request_body.env_vars)
             # Note: may be overridden by AuthProxyMiddleware.
             # TODO(zhwu): we need to make the entire request a context
@@ -1173,11 +1163,10 @@ def override_request_env_and_config(
             f'override path: {request_body.override_skypilot_config_path}')
         # A new request: forget any workspace left on this (reused) thread.
         skypilot_config.clear_active_workspace()
-        with skypilot_config.pin_server_config(
-                own_server_config), skypilot_config.override_skypilot_config(
-                    request_body.override_skypilot_config,
-                    request_body.override_skypilot_config_path,
-                    from_loopback=from_loopback):
+        with skypilot_config.override_skypilot_config(
+                request_body.override_skypilot_config,
+                request_body.override_skypilot_config_path,
+                from_loopback=from_loopback):
             # Skip permission check for sky.workspaces.get request
             # as it is used to determine which workspaces the user
             # has access to.
