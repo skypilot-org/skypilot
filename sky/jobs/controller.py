@@ -1658,8 +1658,9 @@ class JobController:
                         f'{managed_job_utils.JOB_STATUS_CHECK_GAP_SECONDS} '
                         'seconds. If this network blocks outbound HTTPS to '
                         'the public addresses the check uses, set '
-                        'jobs.status_check.network_check: false (applies to '
-                        'jobs submitted after it is set).')
+                        'jobs.status_check.network_check: false in the API '
+                        "server's config (applies to jobs submitted after it "
+                        'is set).')
                     continue
 
             # A runtime observation can preserve a viable allocation even when

@@ -48,8 +48,10 @@ from sky.skylet import constants
 from sky.skylet import job_lib
 from sky.utils import common
 from sky.utils import common_utils
+from sky.utils import controller_utils
 from sky.utils import schemas
 from sky.utils import status_lib
+from sky.utils import yaml_utils
 from sky.utils.db import db_utils
 from sky.utils.plugin_extensions import LogDeliverySource
 
@@ -3755,6 +3757,40 @@ class TestNetworkCheckOptOut:
                         'network_check': 'no'
                     }
                 }}, schemas.get_config_schema(), 'Invalid config: ')
+
+    @pytest.mark.parametrize('server_value,client_value,expected', [
+        (False, True, False),
+        (None, False, True),
+    ])
+    def test_only_the_server_config_sets_it(self, tmp_path, monkeypatch,
+                                            server_value, client_value,
+                                            expected):
+        # Whether the controller can reach the check's addresses depends on
+        # the server's network, so the server drops a client's value and the
+        # request (and each job submitted in it) uses the server's.
+        server_config = {'jobs': {'status_check': {'min_retries': 5}}}
+        if server_value is not None:
+            server_config['jobs']['status_check']['network_check'] = (
+                server_value)
+        config_path = tmp_path / 'config.yaml'
+        config_path.write_text(yaml_utils.dump_yaml_str(server_config))
+        monkeypatch.setenv(skypilot_config.ENV_VAR_SKYPILOT_CONFIG,
+                           str(config_path))
+        skypilot_config.reload_config()
+        try:
+            client_config = {
+                'jobs': {
+                    'status_check': {
+                        'network_check': client_value
+                    }
+                }
+            }
+            with skypilot_config.override_skypilot_config(client_config,
+                                                          from_loopback=False):
+                assert controller_utils.jobs_network_check_enabled() is expected
+        finally:
+            monkeypatch.delenv(skypilot_config.ENV_VAR_SKYPILOT_CONFIG)
+            skypilot_config.reload_config()
 
     @staticmethod
     def _make_controller():

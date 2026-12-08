@@ -1707,7 +1707,10 @@ def jobs_network_check_enabled() -> bool:
     sky.jobs.controller.check_network_connection) and for pool status, since
     pools run on the jobs controller. Read on every call, like the other
     jobs.status_check keys, so it follows the config in effect: the config a
-    job was submitted with, or the config of the request.
+    job was submitted with, or the config of the request. It is a server
+    setting: the API server drops a client's value (see
+    constants.SKIPPED_CLIENT_OVERRIDE_KEYS), so both come from the API
+    server's config.
     """
     return skypilot_config.get_nested(('jobs', 'status_check', 'network_check'),
                                       True)
