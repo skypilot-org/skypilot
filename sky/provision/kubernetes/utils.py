@@ -3464,8 +3464,14 @@ def adjust_resources_to_allocatable(
             if min_clamp_mem is None or clamp_mem < min_clamp_mem:
                 min_clamp_mem = clamp_mem
 
-    adjusted_cpus = min_clamp_cpu or cpus
-    adjusted_mem = min_clamp_mem or mem
+    # Round clamped values to millicpu precision: Kubernetes quantities
+    # carry at most three decimal places, and floating-point subtraction
+    # artifacts (e.g. 115.15999999999999) would otherwise leak into the
+    # pod spec -- where a limit rounded back to three decimals can land
+    # below the request, which the API server rejects.
+    adjusted_cpus = round(min_clamp_cpu,
+                          3) if min_clamp_cpu is not None else cpus
+    adjusted_mem = round(min_clamp_mem, 3) if min_clamp_mem is not None else mem
 
     assert adjusted_cpus > 0.0, 'Adjusted cpu should be greater than 0.'
     assert adjusted_mem > 0.0, 'Adjusted memory should be greater than 0.'

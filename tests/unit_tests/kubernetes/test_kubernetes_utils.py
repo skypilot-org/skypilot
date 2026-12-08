@@ -5099,6 +5099,19 @@ class TestAdjustResourcesToAllocatable:
         assert mem == pytest.approx(32 - 32 * 0.05)
 
     @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_clamp_output_has_milli_precision(self, mock_nodes):
+        """Clamped values must carry at most three decimal places:
+        Kubernetes quantities support milli precision, and floating
+        point subtraction artifacts (127.96 - 12.8 = 115.15999...)
+        must not leak into the pod spec."""
+        mock_nodes.return_value = [
+            _make_node('128', '1024Gi', '127.96', '1000Gi'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(128.0, 1024.0, 'ctx')
+        assert cpus == 115.16
+        assert mem == 948.8
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
     def test_small_shortfall_clamps(self, mock_nodes):
         """A shortfall smaller than the comparison tolerance must still
         clamp: the pod strictly does not fit, and passing through would
