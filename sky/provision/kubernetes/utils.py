@@ -3279,31 +3279,61 @@ def get_node_snapshot_label_keys(context: str) -> List[str]:
     return sorted(keys)
 
 
+@dataclasses.dataclass
+class AcceleratorNodeFilterResult:
+    """Nodes of a cluster partitioned by an accelerator request.
+
+    Attributes:
+        labeled_nodes: Nodes carrying the requested accelerator's node
+            label -- the accelerator type is present on them. For a
+            multi-host TPU slice request, the ready VMs of a slice of the
+            requested shape.
+        candidate_nodes: The subset of labeled_nodes that can host the
+            requested accelerator count: at least acc_count for GPUs,
+            exactly acc_count chips for a single-host TPU request (which
+            never lands on one VM of a multi-host slice). For a multi-host
+            slice request, the same nodes as labeled_nodes.
+        acc_type: The accelerator type after TPU name normalization.
+        acc_count: The accelerator count after TPU name normalization.
+    """
+    labeled_nodes: List['V1Node']
+    candidate_nodes: List['V1Node']
+    acc_type: str
+    acc_count: int
+
+
 def _filter_nodes_by_accelerator(
     context: Optional[str],
-    nodes: List[V1Node],
-    acc_type: str,
-    acc_count: int,
+    nodes: List['V1Node'],
+    acc_type: Optional[str],
+    acc_count: Optional[int],
     tpu_multi_host_shape: Optional[TPUMultiHostShape] = None,
-) -> List[V1Node]:
+) -> AcceleratorNodeFilterResult:
     """Filters nodes down to the ones a pod requesting acc_type:acc_count
     can actually schedule on.
 
-    Mirrors the candidate-node selection in check_instance_fits(): a node
-    must carry the accelerator's node label, and must have enough of the
-    accelerator resource -- at least acc_count for GPUs, exactly acc_count
-    chips for a single-host TPU request (which never lands on one VM of a
+    This is the candidate-node selection shared by check_instance_fits()
+    and adjust_resources_to_allocatable(): a node must carry the
+    accelerator's node label, and must have enough of the accelerator
+    resource -- at least acc_count for GPUs, exactly acc_count chips for
+    a single-host TPU request (which never lands on one VM of a
     multi-host slice).
 
-    Returns an empty list when no node can host the request, e.g. when the
-    cluster does not have the requested accelerator, or when the nodes that
-    have it do not exist yet because an autoscaler has not provisioned them.
+    The caller is expected to pass nodes that are scheduling candidates
+    already (e.g. ready nodes); this function does not filter on
+    readiness, so that callers can decide how to treat cordoned or
+    not-ready nodes.
+
+    Raises:
+        exceptions.ResourcesUnavailableError: The accelerator type is
+            not present on the cluster at all, or its node labels are
+            missing.
     """
     if tpu_multi_host_shape is not None:
         # A multi-host slice request runs one pod per VM of the slice, so
-        # the candidates are the ready VMs of a slice of that shape.
+        # the candidates are the VMs of a slice of that shape.
         shape = tpu_multi_host_shape
-        return [
+        slice_nodes = [
             node for node in nodes if node.metadata.labels.get(
                 GKELabelFormatter.TPU_LABEL_KEY) == shape.accelerator and
             node.metadata.labels.get(GKELabelFormatter.TPU_TOPOLOGY_LABEL_KEY)
@@ -3311,20 +3341,23 @@ def _filter_nodes_by_accelerator(
                 GKELabelFormatter.ACCELERATOR_COUNT_LABEL_KEY) == str(
                     shape.chips_per_vm)
         ]
+        return AcceleratorNodeFilterResult(labeled_nodes=slice_nodes,
+                                           candidate_nodes=slice_nodes,
+                                           acc_type=shape.accelerator,
+                                           acc_count=shape.chips_per_vm)
+    assert acc_type is not None and acc_count is not None, (acc_type, acc_count)
     if is_tpu_on_gke(acc_type):
         # Nodes carry the GKE label value (e.g. tpu-v6e-slice), so a GCP
         # TPU name (e.g. tpu-v6e-4) must be normalized before the label
         # lookup below, or no node matches.
         acc_type, acc_count = normalize_tpu_accelerator(acc_type, acc_count)
-    try:
-        gpu_label_key, gpu_label_values, _, _ = (
-            get_accelerator_label_key_values(context, acc_type, acc_count))
-    except exceptions.ResourcesUnavailableError:
-        # The accelerator is not on the cluster at all (or its node labels
-        # are missing), so no node can host the pod.
-        return []
+    gpu_label_key, gpu_label_values, _, _ = (get_accelerator_label_key_values(
+        context, acc_type, acc_count))
     if gpu_label_key is None or gpu_label_values is None:
-        return []
+        return AcceleratorNodeFilterResult(labeled_nodes=[],
+                                           candidate_nodes=[],
+                                           acc_type=acc_type,
+                                           acc_count=acc_count)
     labeled_nodes = [
         node for node in nodes if gpu_label_key in node.metadata.labels and
         node.metadata.labels[gpu_label_key] in gpu_label_values
@@ -3332,17 +3365,22 @@ def _filter_nodes_by_accelerator(
     if is_tpu_on_gke(acc_type):
         # A single-host TPU request needs a node with exactly acc_count
         # chips, and never runs on one VM of a multi-host slice.
-        return [
+        candidate_nodes = [
             node for node in labeled_nodes
             if not is_multi_host_tpu(node.metadata.labels) and int(
                 node.metadata.labels.get(
                     GKELabelFormatter.ACCELERATOR_COUNT_LABEL_KEY, '0')) ==
             acc_count
         ]
-    return [
-        node for node in labeled_nodes if get_node_accelerator_count(
-            context, node.status.allocatable) >= acc_count
-    ]
+    else:
+        candidate_nodes = [
+            node for node in labeled_nodes if get_node_accelerator_count(
+                context, node.status.allocatable) >= acc_count
+        ]
+    return AcceleratorNodeFilterResult(labeled_nodes=labeled_nodes,
+                                       candidate_nodes=candidate_nodes,
+                                       acc_type=acc_type,
+                                       acc_count=acc_count)
 
 
 def adjust_resources_to_allocatable(
@@ -3409,10 +3447,16 @@ def adjust_resources_to_allocatable(
     if accelerator_type is not None:
         assert accelerator_count is not None, (accelerator_type,
                                                accelerator_count)
-        candidate_nodes = _filter_nodes_by_accelerator(context, candidate_nodes,
-                                                       accelerator_type,
-                                                       accelerator_count,
-                                                       tpu_multi_host_shape)
+        try:
+            candidate_nodes = _filter_nodes_by_accelerator(
+                context, candidate_nodes, accelerator_type, accelerator_count,
+                tpu_multi_host_shape).candidate_nodes
+        except exceptions.KubeAPIUnreachableError:
+            raise
+        except exceptions.ResourcesUnavailableError:
+            # The accelerator is not on the cluster at all (or its node
+            # labels are missing), so no node can host the pod.
+            candidate_nodes = []
     if not candidate_nodes:
         # No node can host the pod right now (e.g. the accelerator nodes
         # are yet to be autoscaled), so there is nothing to base a clamp
@@ -3577,23 +3621,26 @@ def check_instance_fits(
                        'podslices are currently not unsupported.')
 
     nodes = get_kubernetes_nodes(context=context, consistency=reads.CACHED)
-    k8s_instance_type = KubernetesInstanceType.\
-        from_instance_type(instance)
+    k8s_instance_type = KubernetesInstanceType.from_instance_type(instance)
     acc_type = k8s_instance_type.accelerator_type
     acc_count = k8s_instance_type.accelerator_count
+    ready_nodes = [node for node in nodes if node.is_ready()]
+    if tpu_multi_host_shape is not None or acc_type is not None:
+        try:
+            filter_result = _filter_nodes_by_accelerator(
+                context,
+                ready_nodes,
+                acc_type,
+                acc_count,
+                tpu_multi_host_shape=tpu_multi_host_shape)
+        except exceptions.KubeAPIUnreachableError:
+            raise
+        except exceptions.ResourcesUnavailableError as e:
+            # If GPU not found, return empty list and error message.
+            return False, str(e)
     if tpu_multi_host_shape is not None:
-        # A multi-host slice request runs one pod per VM of the slice, so
-        # look for ready VMs of a slice of that shape.
         shape = tpu_multi_host_shape
-        candidate_nodes = [
-            node for node in nodes
-            if node.is_ready() and node.metadata.labels.get(
-                GKELabelFormatter.TPU_LABEL_KEY) == shape.accelerator and
-            node.metadata.labels.get(GKELabelFormatter.TPU_TOPOLOGY_LABEL_KEY)
-            == shape.topology and node.metadata.labels.get(
-                GKELabelFormatter.ACCELERATOR_COUNT_LABEL_KEY) == str(
-                    shape.chips_per_vm)
-        ]
+        candidate_nodes = filter_result.candidate_nodes
         if not candidate_nodes:
             return False, (
                 f'No ready nodes of a multi-host {shape.accelerator} '
@@ -3608,27 +3655,10 @@ def check_instance_fits(
         # if so, check if CPU and memory requirements on the specific node are
         # met.
         assert acc_count is not None, (acc_type, acc_count)
-        if is_tpu_on_gke(acc_type):
-            # Nodes carry the GKE label value (e.g. tpu-v6e-slice), so a GCP
-            # TPU name (e.g. tpu-v6e-4) must be normalized before the label
-            # lookup below, or no node matches.
-            acc_type, acc_count = normalize_tpu_accelerator(acc_type, acc_count)
-        try:
-            gpu_label_key, gpu_label_values, _, _ = (
-                get_accelerator_label_key_values(context, acc_type, acc_count))
-            if gpu_label_values is None:
-                gpu_label_values = []
-        except exceptions.KubeAPIUnreachableError:
-            raise
-        except exceptions.ResourcesUnavailableError as e:
-            # If GPU not found, return empty list and error message.
-            return False, str(e)
-        # Get the set of nodes that have the GPU type
-        gpu_nodes = [
-            node for node in nodes
-            if node.is_ready() and gpu_label_key in node.metadata.labels and
-            node.metadata.labels[gpu_label_key] in gpu_label_values
-        ]
+        acc_type = filter_result.acc_type
+        acc_count = filter_result.acc_count
+        # Nodes carrying the accelerator's label.
+        gpu_nodes = filter_result.labeled_nodes
         if not gpu_nodes:
             return False, f'No ready GPU nodes found with {acc_type} on the cluster'
         if is_tpu_on_gke(acc_type):
@@ -3639,10 +3669,7 @@ def check_instance_fits(
                 return fits, reason
         else:
             # Check if any of the GPU nodes have sufficient number of GPUs.
-            gpu_nodes = [
-                node for node in gpu_nodes if get_node_accelerator_count(
-                    context, node.status.allocatable) >= acc_count
-            ]
+            gpu_nodes = filter_result.candidate_nodes
             if not gpu_nodes:
                 return False, (
                     f'No GPU nodes found with {acc_count} or more GPUs.')
@@ -3657,7 +3684,7 @@ def check_instance_fits(
             f'memory (>= {k8s_instance_type.memory} G)'
             f'{ephemeral_storage_reason}. ')
     else:
-        candidate_nodes = [node for node in nodes if node.is_ready()]
+        candidate_nodes = ready_nodes
         if not candidate_nodes:
             return False, 'No ready nodes found in the cluster.'
         ephemeral_storage_reason = (
