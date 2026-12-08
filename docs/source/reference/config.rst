@@ -1298,28 +1298,11 @@ users, so which ones reach clusters is the admin's choice:
   overriding the server's ``NO_UPLOAD``. Such a value in their client config,
   task or admin policy output is refused, for clusters, managed jobs and
   services alike; set it in the API server's config instead. Users can still
-  upload less, such as with ``NO_UPLOAD``. A list of cluster name patterns
-  that differs from the API server's is refused while any of its entries, or
-  the fallback, is ``LOCAL_CREDENTIALS``.
+  upload less, such as with ``NO_UPLOAD``.
 - The same applies to ``remote_identity`` of GCP, Azure, Kubernetes and the
   other clouds that have it.
-- Managed jobs and services are checked when they are submitted. They keep
-  the config they were submitted with, so their later launches and
-  recoveries are not checked again for credential uploads, also after the
-  API server's config changes. Files already uploaded stay on a cluster
-  until it is torn down.
 - ``NO_UPLOAD`` keeps a cloud's credentials off clusters on other clouds only
   as a plain value, not inside a list.
-- Clouds without a ``remote_identity`` setting (for example Lambda or RunPod)
-  and the Cloudflare R2, CoreWeave, VAST Data and Hugging Face credentials are
-  uploaded whenever the API server has them. So is ``~/.aws/credentials`` when
-  it has a ``nebius`` profile, unless Nebius is excluded too. To keep them off
-  clusters, do not store them on the API server.
-- Storage mounts can carry the API server's keys too, whatever
-  ``remote_identity`` says: an S3 or Azure Blob mount in ``MOUNT_CACHED`` mode
-  writes its static AWS keys or Azure storage account key into the cluster's
-  rclone config, and a GCS mount on Modal uses the HMAC keys set for the API
-  server.
 
 ---
 
