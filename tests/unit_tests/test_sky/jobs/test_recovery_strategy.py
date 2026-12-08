@@ -2465,3 +2465,41 @@ def test_fixed_submit_reasons_are_exempt_from_the_metric_cap():
         with metrics_utils._launch_retry_kinds_lock:
             metrics_utils._launch_retry_kinds.clear()
             metrics_utils._launch_retry_kinds.update(saved)
+
+
+@pytest.mark.asyncio
+async def test_launch_instance_links_filter_by_cluster_name_on_cloud(
+        monkeypatch):
+    """Instance links must filter by the name the VMs are labeled with.
+
+    The cloud label/tag holds cluster_name_on_cloud, which is truncated and
+    hashed for long names, so a link built from the display name matches no
+    instances.
+    """
+    from sky.provision import common as provision_common
+
+    executor = _make_launch_executor()
+    _patch_launch_environment(monkeypatch)
+    executor._await_launch_request = mock.AsyncMock(return_value=None)
+    executor.cluster_name = 'a-very-long-managed-job-name-train-b1-16'
+    name_on_cloud = 'a-very-long-mana-90-68589c4a'
+    handle = types.SimpleNamespace(
+        cluster_name=executor.cluster_name,
+        cluster_name_on_cloud=name_on_cloud,
+        cached_cluster_info=provision_common.ClusterInfo(
+            instances={},
+            head_instance_id=None,
+            provider_name='gcp',
+            provider_config={'project_id': 'my-project'}))
+    monkeypatch.setattr(recovery_strategy.global_user_state,
+                        'get_handle_from_cluster_name', lambda name: handle)
+    update_links = mock.AsyncMock()
+    monkeypatch.setattr(recovery_strategy.state, 'update_links_async',
+                        update_links)
+
+    await executor._launch(max_retry=1, raise_on_failure=True)
+
+    update_links.assert_awaited_once()
+    url = update_links.await_args.args[2]['GCP Instances']
+    assert f'ray-cluster-name_3A{name_on_cloud}_5C' in url
+    assert executor.cluster_name not in url

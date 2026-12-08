@@ -1229,9 +1229,9 @@ class RecipeCreateBody(RequestBody):
         # Fallback to 'local' for unauthenticated local servers
         kwargs['user_id'] = self.env_vars.get(constants.USER_ID_ENV_VAR,
                                               'local')
-        # Use owner_name if provided (for unauthenticated users), else use env
-        # var.
-        if self.owner_name:
+        # owner_name is only honored for unauthenticated callers; a signed-in
+        # caller is always recorded under their own name.
+        if self.owner_name and not self.authenticated:
             kwargs['user_name'] = self.owner_name
         else:
             kwargs['user_name'] = self.env_vars.get(constants.USER_ENV_VAR,

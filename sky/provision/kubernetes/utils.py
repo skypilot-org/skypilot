@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import threading
@@ -4341,7 +4342,8 @@ def is_kubeconfig_exec_auth(
         region=context,
         keys=('remote_identity',),
         default_value=schemas.get_default_remote_identity('kubernetes'))
-    if ('exec' in user_details.get('user', {}) and remote_identity
+    if ('exec' in user_details.get('user', {}) and
+            schemas.canonical_remote_identity(remote_identity)
             == schemas.RemoteIdentityOptions.LOCAL_CREDENTIALS.value):
         ctx_name = context_obj['name']
         exec_msg = ('exec-based authentication is used for '
@@ -4365,20 +4367,27 @@ def _get_kubeconfig_text_for_context(context: Optional[str] = None) -> str:
     The kubeconfig might be multiple files, this function use kubectl to
     handle merging automatically.
     """
-    command = 'kubectl config view --minify'
+    # An argument list, not a shell string: a context name may contain any
+    # character, including ones a shell would interpret.
+    command = ['kubectl', 'config', 'view', '--minify']
     if context is not None:
-        command += f' --context={context}'
+        command.append(f'--context={context}')
 
     # Ensure subprocess inherits the current environment properly
     # This fixes the issue where kubectl can't find ~/.kube/config in API server context
     env = os.environ.copy()
 
-    proc = subprocess.run(command,
-                          shell=True,
-                          check=False,
-                          env=env,
-                          stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE)
+    try:
+        proc = subprocess.run(command,
+                              check=False,
+                              env=env,
+                              stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE)
+    except OSError as e:
+        # E.g. kubectl is not installed. Raise the same error type as a
+        # failed kubectl run, as the shell did when it could not find it.
+        raise RuntimeError(
+            f'Failed to get kubeconfig text for context {context}: {e}') from e
     if proc.returncode != 0:
         raise RuntimeError(
             f'Failed to get kubeconfig text for context {context}: {proc.stderr.decode("utf-8")}'
@@ -4754,19 +4763,23 @@ def construct_ssh_jump_command(private_key_path: str,
         proxy_cmd_path = os.path.expanduser(proxy_cmd_path)
         # adding execution permission to the proxy command script
         os.chmod(proxy_cmd_path, os.stat(proxy_cmd_path).st_mode | 0o111)
-        kube_context_flag = f'-c {current_kube_context} ' if (
-            current_kube_context is not None) else ''
-        kube_namespace_flag = f'-n {current_kube_namespace} ' if (
-            current_kube_namespace is not None) else ''
+        proxy_cmd_args = [proxy_cmd_path]
+        if current_kube_context is not None:
+            proxy_cmd_args += ['-c', current_kube_context]
+        if current_kube_namespace is not None:
+            proxy_cmd_args += ['-n', current_kube_namespace]
         # Pass hostNetwork as a flag: it's known statically here, so the
         # proxy script avoids a per-connection `kubectl get pod` probe
         # (zero extra kubectl calls on the common non-hostNetwork path).
-        host_network_flag = '-N ' if host_network else ''
-        ssh_jump_proxy_command += (f' -o ProxyCommand=\'{proxy_cmd_path} '
-                                   f'{kube_context_flag}'
-                                   f'{kube_namespace_flag}'
-                                   f'{host_network_flag}'
-                                   f'{proxy_cmd_target_pod}\'')
+        if host_network:
+            proxy_cmd_args.append('-N')
+        proxy_cmd_args.append(str(proxy_cmd_target_pod))
+        # ssh runs the ProxyCommand with a shell, and the context name may
+        # contain shell syntax, so quote each argument and then the whole
+        # option value. For names without shell syntax this produces the
+        # same string as before.
+        proxy_cmd = ' '.join(shlex.quote(arg) for arg in proxy_cmd_args)
+        ssh_jump_proxy_command += f' -o ProxyCommand={shlex.quote(proxy_cmd)}'
     return ssh_jump_proxy_command
 
 

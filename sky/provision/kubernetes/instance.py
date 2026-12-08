@@ -24,6 +24,7 @@ from sky.provision.kubernetes import host_network_ports
 from sky.provision.kubernetes import host_network_probe
 from sky.provision.kubernetes import kai
 from sky.provision.kubernetes import reads
+from sky.provision.kubernetes import registry_secret
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.provision.kubernetes import volume
 from sky.utils import command_runner
@@ -2549,6 +2550,16 @@ def _create_pods(region: str, cluster_name: str, cluster_name_on_cloud: str,
         kai.ensure_pod_group(context, namespace, cluster_name_on_cloud,
                              provider_config, config.node_config, config.count)
 
+    # Added here, not in the template: pod_config replaces imagePullSecrets
+    # rather than merging it, and this one must stack with whatever an
+    # administrator configured there.
+    pull_secret_name = registry_secret.ensure(context, namespace,
+                                              cluster_name_on_cloud,
+                                              provider_config)
+    if pull_secret_name is not None:
+        registry_secret.add_to_pod_spec(pod_spec, pull_secret_name, context,
+                                        namespace)
+
     ephemeral_volumes = provider_config.get('ephemeral_volume_infos')
     if ephemeral_volumes:
         inject_ephemeral_volumes(pod_spec, ephemeral_volumes)
@@ -3290,6 +3301,8 @@ def terminate_instances(
         # For high availability controllers, terminate the deployment
         logger.debug(f'Terminating deployment {cluster_name_on_cloud}')
         _terminate_deployment(cluster_name_on_cloud, namespace, context)
+        registry_secret.delete(context, namespace, cluster_name_on_cloud,
+                               provider_config)
         return
 
     if worker_only and kai.uses_kai(provider_config):
@@ -3318,6 +3331,8 @@ def terminate_instances(
         # Only do this when terminating the entire cluster, not when
         # terminating workers only (head services should remain).
         _delete_cluster_services(cluster_name_on_cloud, namespace, context)
+        registry_secret.delete(context, namespace, cluster_name_on_cloud,
+                               provider_config)
 
 
 def cleanup_cluster_resources(
@@ -3338,6 +3353,8 @@ def cleanup_cluster_resources(
     namespace = kubernetes_utils.get_namespace_from_config(provider_config)
     context = kubernetes_utils.get_control_context_from_config(provider_config)
     _delete_cluster_services(cluster_name_on_cloud, namespace, context)
+    registry_secret.delete(context, namespace, cluster_name_on_cloud,
+                           provider_config)
     if kai.uses_kai(provider_config):
         kai.delete_pod_group(context, namespace, cluster_name_on_cloud)
 
