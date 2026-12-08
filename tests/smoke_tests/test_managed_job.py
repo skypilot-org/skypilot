@@ -31,6 +31,7 @@ import tempfile
 import textwrap
 import time
 from typing import Dict, List, Optional
+import uuid
 
 import jinja2
 import pytest
@@ -813,30 +814,52 @@ def test_managed_jobs_recovery_kubernetes_multinode():
     name = smoke_tests_utils.get_cluster_name()
     name_on_cloud = common_utils.make_cluster_name_on_cloud(
         name, jobs.JOBS_CLUSTER_NAME_PREFIX_LENGTH, add_user_hash=False)
-    # Match a short stable prefix of the test cluster name against the
-    # `skypilot-cluster-name` annotation column (which always holds the full
-    # untruncated cluster name). Two reasons:
-    #   1. The annotation always preserves the full name, so the
-    #      `-cloud-cmd` exclusion below is reliable even when the user hash
-    #      is long enough (e.g. 19 chars for service accounts) that
-    #      `<test>-cloud-cmd` gets truncated past the 42-char K8s limit and
-    #      the `-cloud-cmd` suffix disappears from the pod name.
-    #   2. A short prefix is robust against provisioning backends that
-    #      rewrite the cluster name with their own truncation rule, where
-    #      `name_on_cloud` (computed with the local truncation rule) is no
-    #      longer a prefix of the actual cluster name.
-    # Excluding cloud-cmd is critical: the kubectl command runs from inside
-    # the cloud-cmd pod via `sky exec`, so a stray match would self-kill the
-    # helper pod and fail the test with exit code 137.
-    stable_prefix = name_on_cloud[:15]
+    # Select the pods of this test's own job only: match the job's cluster
+    # name, `<job name>-<job id>` (generate_managed_job_cluster_name()),
+    # exactly against the `skypilot-cluster-name` annotation column, which
+    # always holds the full untruncated cluster name.
+    #   1. A prefix of the name is not enough. Tests that run at the same
+    #      time in one namespace share it (e.g. `t-jobs-recovery-...`), and
+    #      their jobs can have the same job ID when each test has its own API
+    #      server. This test then deleted the pod of another test, and timed
+    #      out waiting for its own job to recover.
+    #   2. Pod names cannot be matched instead: with a user hash that is long
+    #      enough (e.g. 19 chars for service accounts) they are truncated
+    #      past the 42-char K8s limit.
+    # The exact match also leaves out the cloud-cmd helper pod, whose cluster
+    # is `<name>-cloud-cmd`. That is critical: the kubectl command runs from
+    # inside the cloud-cmd pod via `sky exec`, so a stray match would
+    # self-kill the helper pod and fail the test with exit code 137.
+    # If no pod matches, `kubectl delete pod` gets an empty name and fails the
+    # test at this step.
+    get_job_id_cmd = (f'sky jobs queue | grep {name} | head -1 | '
+                      'awk \'{print $1}\'')
     _get_job_pods = (
         'kubectl get pods -l skypilot-cluster-name --no-headers -o custom-columns='
         '"NAME:.metadata.name,CLUSTER:.metadata.annotations.skypilot-cluster-name" | '
-        f'grep -- "{stable_prefix}" | grep -v -- "-cloud-cmd" | '
-        'awk \'{print $1}\' | sort')
-    terminate_head_cmd = f'{_get_job_pods} | head -1 | xargs kubectl delete pod'
-    terminate_worker_cmd = (
-        f'{_get_job_pods} | tail -1 | xargs kubectl delete pod')
+        f'awk -v cluster="{name_on_cloud}-$MANAGED_JOB_ID" '
+        '\'$2 == cluster {print $1}\' | sort')
+
+    def _terminate_job_pod_cmd(pick_pod: str) -> str:
+        # `pick_pod` picks one of the job's sorted pods: the head pod is the
+        # first one, a worker pod the last one. MANAGED_JOB_ID is looked up
+        # here, where `sky` talks to the API server, and passed on to where
+        # kubectl runs.
+        delete_pod_cmd = (f'pod=$({_get_job_pods} | {pick_pod}); '
+                          'echo "Pod to delete: $pod"; '
+                          'kubectl delete pod "$pod"')
+        return (f'export MANAGED_JOB_ID=$({get_job_id_cmd}); '
+                'echo "Managed job ID: $MANAGED_JOB_ID"; ' +
+                smoke_tests_utils.run_cloud_cmd_on_cluster(
+                    name, cmd=delete_pod_cmd, envs={'MANAGED_JOB_ID'}))
+
+    terminate_head_cmd = _terminate_job_pod_cmd('head -1')
+    terminate_worker_cmd = _terminate_job_pod_cmd('tail -1')
+    # Time for the controller to notice the lost pod (interval, job status
+    # check and cluster status check; it should discover the termination
+    # immediately, well within the retries of a transient error) plus the
+    # time to bring the job back.
+    recovery_timeout = managed_jobs_utils.JOB_STATUS_CHECK_GAP_SECONDS * 3 + 200
     test = smoke_tests_utils.Test(
         'managed_jobs_recovery_kubernetes',
         [
@@ -849,32 +872,22 @@ def test_managed_jobs_recovery_kubernetes_multinode():
                 timeout=300),
             f'RUN_ID=$(sky jobs logs -n {name} --no-follow | grep SKYPILOT_TASK_ID | cut -d: -f2); echo "$RUN_ID" | tee /tmp/{name}-run-id',
             # Terminate the cluster manually.
-            smoke_tests_utils.run_cloud_cmd_on_cluster(name,
-                                                       cmd=terminate_head_cmd),
-            smoke_tests_utils.
-            get_cmd_wait_until_managed_job_status_contains_matching_job_name(
-                job_name=name,
-                job_status=[sky.ManagedJobStatus.RECOVERING],
-                # This involves interval, job status check and cluster status
-                # check, but should be significantly shorter than the timeout of
-                # a transient error retries, as the controller should discover
-                # the cluster termination immediately.
-                timeout=managed_jobs_utils.JOB_STATUS_CHECK_GAP_SECONDS * 3,
-                gap_seconds=2),
+            terminate_head_cmd,
+            # Wait for the recovery count, not for the RECOVERING status: here
+            # the status can last only a few seconds and come and go between
+            # two polls of the queue, which failed this test although the job
+            # had recovered.
+            lambda: smoke_tests_utils.wait_for_managed_job_recovery_count(
+                name, min_recovery_count=1, timeout=recovery_timeout),
             smoke_tests_utils.
             get_cmd_wait_until_managed_job_status_contains_matching_job_name(
                 job_name=name,
                 job_status=[sky.ManagedJobStatus.RUNNING],
                 timeout=200),
             f'RUN_ID=$(cat /tmp/{name}-run-id); echo "$RUN_ID"; sky jobs logs -n {name} --no-follow | grep SKYPILOT_TASK_ID: | grep "$RUN_ID"',
-            smoke_tests_utils.run_cloud_cmd_on_cluster(
-                name, cmd=terminate_worker_cmd),
-            smoke_tests_utils.
-            get_cmd_wait_until_managed_job_status_contains_matching_job_name(
-                job_name=name,
-                job_status=[sky.ManagedJobStatus.RECOVERING],
-                timeout=managed_jobs_utils.JOB_STATUS_CHECK_GAP_SECONDS * 3,
-                gap_seconds=2),
+            terminate_worker_cmd,
+            lambda: smoke_tests_utils.wait_for_managed_job_recovery_count(
+                name, min_recovery_count=2, timeout=recovery_timeout),
             smoke_tests_utils.
             get_cmd_wait_until_managed_job_status_contains_matching_job_name(
                 job_name=name,
@@ -2073,6 +2086,80 @@ def test_managed_jobs_remote_identity_none(generic_cloud: str):
         env=smoke_tests_utils.LOW_CONTROLLER_RESOURCE_ENV,
         timeout=20 * 60)
     smoke_tests_utils.run_one_test(test)
+
+
+@pytest.mark.kubernetes
+@pytest.mark.managed_jobs
+@pytest.mark.no_remote_server
+@pytest.mark.no_dependency  # Restarts the API server.
+def test_managed_jobs_admin_local_credentials_default_role_user():
+    """An admin's managed job may set remote_identity: LOCAL_CREDENTIALS
+    while rbac.default_role is user.
+
+    The controller's own API server seeds the job's user with the default
+    role, so it must not re-check the admin-only setting there; that was done
+    at submit. Otherwise the job retries forever and never starts. The new
+    user is seeded as admin on this server before the restart.
+    """
+    name = smoke_tests_utils.get_cluster_name()
+    user_name = f'lc-admin-{uuid.uuid4().hex[:8]}'
+    user_hash = uuid.uuid4().hex[:common_utils.USER_HASH_LENGTH]
+    as_user = (f'export {constants.USER_ID_ENV_VAR}="{user_hash}"; '
+               f'export {constants.USER_ENV_VAR}="{user_name}"; ')
+    low_resource_config = smoke_tests_utils.LOW_CONTROLLER_RESOURCE_ENV[
+        skypilot_config.ENV_VAR_GLOBAL_CONFIG]
+    server_config = yaml_utils.read_yaml(low_resource_config)
+    server_config['rbac'] = {'default_role': 'user'}
+    with tempfile.NamedTemporaryFile(prefix='server_config_',
+                                     suffix='.yaml',
+                                     delete=False,
+                                     mode='w') as f:
+        server_config_path = f.name
+    yaml_utils.dump_yaml(server_config_path, server_config)
+    # Only the controller's decision is under test, not what gets uploaded.
+    with tempfile.NamedTemporaryFile(prefix='task_',
+                                     suffix='.yaml',
+                                     delete=False,
+                                     mode='w') as f:
+        f.write(
+            textwrap.dedent("""\
+                config:
+                  kubernetes:
+                    remote_identity: LOCAL_CREDENTIALS
+                run: echo ok
+                """))
+        task_yaml = f.name
+    wait_succeeded = (
+        smoke_tests_utils.
+        get_cmd_wait_until_managed_job_status_contains_matching_job_name(
+            job_name=name,
+            job_status=[sky.ManagedJobStatus.SUCCEEDED],
+            timeout=600))
+    test = smoke_tests_utils.Test(
+        'managed_jobs_admin_local_credentials_default_role_user',
+        [
+            # Seeded with the default role, which is admin until the restart.
+            smoke_tests_utils.restart_api_server_with_config(
+                low_resource_config) + f' && {as_user}sky status',
+            smoke_tests_utils.restart_api_server_with_config(
+                server_config_path),
+            f'{as_user}sky jobs launch -n {name} --infra kubernetes '
+            f'{smoke_tests_utils.LOW_RESOURCE_ARG} -y -d {task_yaml}',
+            # On failure, show why: a refusal is only in the controller log.
+            # A subshell, since the wait exits on its timeout.
+            f'{as_user}( {wait_succeeded} ) || '
+            f'{{ sky jobs logs --controller -n {name} --no-follow | tail -40; '
+            'false; }',
+        ],
+        (f'{as_user}sky jobs cancel -y -n {name}; '
+         f'{smoke_tests_utils.RESTORE_API_SERVER_CONFIG}'),
+        env=smoke_tests_utils.LOW_CONTROLLER_RESOURCE_ENV,
+        timeout=25 * 60)
+    try:
+        smoke_tests_utils.run_one_test(test)
+    finally:
+        os.unlink(server_config_path)
+        os.unlink(task_yaml)
 
 
 # Only run this test on Kubernetes since this test relies on
@@ -3992,8 +4079,10 @@ def test_managed_jobs_log_tail_cleanup(generic_cloud: str):
                                 text=True,
                                 timeout=60,
                                 check=False)
+        # Match the table row: with SKYPILOT_DEBUG=1, the config dump can
+        # print 'sky-jobs-controller-' on stdout before the table.
         for line in result.stdout.splitlines():
-            if 'sky-jobs-controller-' in line:
+            if line.startswith('sky-jobs-controller-'):
                 return line.split()[0]
         raise RuntimeError('No jobs controller found in sky status.')
 
@@ -5301,8 +5390,10 @@ def test_managed_jobs_emergency_recovery(generic_cloud: str):
                                     text=True,
                                     timeout=60,
                                     check=False).stdout
+        # Match the table row: with SKYPILOT_DEBUG=1, the config dump can
+        # print 'sky-jobs-controller-' on stdout before the table.
         for line in status_out.splitlines():
-            if 'sky-jobs-controller-' in line:
+            if line.startswith('sky-jobs-controller-'):
                 controller = line.split()[0]
                 break
         if controller is None:

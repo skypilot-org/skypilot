@@ -1721,9 +1721,10 @@ def test_modal_s3_mount_respects_aws_remote_identity(monkeypatch,
                                                      remote_identity,
                                                      credentials, reason):
     """An S3 mount copies the API server's AWS keys into a Modal Secret."""
-    monkeypatch.setattr(
-        modal_utils.skypilot_config, 'get_effective_region_config',
-        lambda cloud, region, keys, default_value: remote_identity)
+    monkeypatch.setattr(modal_utils.skypilot_config,
+                        'get_effective_workspace_region_config',
+                        lambda **kwargs: remote_identity)
+    monkeypatch.setattr(modal_utils.permission, 'caller_is_admin', lambda: True)
 
     def get_credentials():
         if isinstance(credentials, Exception):

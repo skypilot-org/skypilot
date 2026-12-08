@@ -7,6 +7,7 @@ import copy
 import datetime
 import os
 import re
+import subprocess
 import tempfile
 from typing import Optional
 import unittest
@@ -27,12 +28,14 @@ from sky.provision.kubernetes import utils
 from sky.skylet import constants
 from sky.utils import annotations
 
+pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
+
 
 # Test for exception on permanent errors like 401 (Unauthorized)
 def test_get_kubernetes_nodes():
-    with patch('sky.provision.kubernetes.utils.kubernetes.core_api'
-              ) as mock_core_api:
-        mock_core_api.return_value.list_node.side_effect = kubernetes.client.rest.ApiException(
+    with patch('sky.provision.kubernetes.utils.kubernetes.api_client'
+              ) as mock_api_client:
+        mock_api_client.return_value.call_api.side_effect = kubernetes.client.rest.ApiException(
             status=401)
         with pytest.raises(exceptions.KubeAPIUnreachableError):
             utils.get_kubernetes_nodes(context='test')
@@ -321,10 +324,10 @@ def test_get_kubernetes_node_info():
                    return_value=(collections.defaultdict(int, {mock_gpu_node_1.metadata.name: 2}), {})):
         node_info = utils.get_kubernetes_node_info()
         assert isinstance(node_info, models.KubernetesNodesInfo)
-        # Multi-host TPU node should be excluded
+        # A VM of a multi-host TPU slice is not listed per node.
         assert len(node_info.node_info_dict) == 1
         assert 'node-3' not in node_info.node_info_dict
-        assert '(Note: Multi-host TPUs are detected' in node_info.hint
+        assert 'multi-host TPU slices are not listed' in node_info.hint
 
     # Test case 4: Empty cluster
     with mock.patch('sky.provision.kubernetes.utils.get_kubernetes_nodes',
@@ -1343,8 +1346,8 @@ def test_heterogenous_gpu_detection():
     with mock.patch('sky.clouds.cloud_in_iterable', return_value=True), \
          mock.patch('sky.provision.kubernetes.utils.get_current_kube_config_context_name', return_value='doesntexist'), \
          mock.patch('sky.clouds.Kubernetes.existing_allowed_contexts', return_value=['doesntexist']), \
-         mock.patch('sky.provision.kubernetes.utils.check_credentials', return_value=[True]), \
-         mock.patch('sky.provision.kubernetes.utils.detect_accelerator_resource', return_value=True), \
+         mock.patch('sky.provision.kubernetes.utils.check_credentials', return_value=(True, None)), \
+         mock.patch('sky.provision.kubernetes.utils.detect_accelerator_resource', return_value=(True, {'nvidia.com/gpu'})), \
          mock.patch('sky.provision.kubernetes.utils.detect_gpu_label_formatter', return_value=[utils.GKELabelFormatter(), None]), \
          mock.patch('sky.provision.kubernetes.utils.get_kubernetes_nodes', return_value=[mock_node1, mock_node2]), \
          mock.patch('sky.provision.kubernetes.utils.get_allocated_resources_by_node', return_value=({mock_node1.metadata.name: 1, mock_node2.metadata.name: 0}, {})), \
@@ -2132,6 +2135,95 @@ def test_combine_pod_config_fields_kubernetes_cloud():
             'node_config']
         assert 'nodeSelector' in node_config['spec']
         assert node_config['spec']['nodeSelector']['gpu'] == 'true'
+
+
+@pytest.fixture
+def pod_config_hooks(monkeypatch):
+    hooks = []
+    monkeypatch.setattr(utils, '_POD_CONFIG_HOOKS', hooks)
+    return hooks
+
+
+def _cluster_yaml_with_pod():
+    return {
+        'available_node_types': {
+            'ray_head_default': {
+                'node_config': {
+                    'spec': {
+                        'containers': [{
+                            'name': 'ray',
+                            'image': 'rayproject/ray:nightly'
+                        }]
+                    }
+                }
+            }
+        }
+    }
+
+
+def _combine_with_user_pod_config(cluster_yaml_obj, cluster_config_overrides,
+                                  context):
+    user_pod_config = {'spec': {'nodeSelector': {'gpu': 'true'}}}
+
+    def _side_effect(cloud, region, keys, default_value):
+        if keys == ('pod_config',):
+            return copy.deepcopy(user_pod_config)
+        return default_value
+
+    with patch('sky.skypilot_config.get_effective_region_config',
+               side_effect=_side_effect):
+        return utils.combine_pod_config_fields(cluster_yaml_obj,
+                                               cluster_config_overrides,
+                                               context=context)
+
+
+def test_pod_config_hook_edits_merged_config(pod_config_hooks):
+    seen = []
+
+    def add_toleration(cluster_yaml_obj, cluster_config_overrides, context):
+        spec = cluster_yaml_obj['available_node_types']['ray_head_default'][
+            'node_config']['spec']
+        # The user's pod_config is merged before hooks run.
+        seen.append(
+            (dict(spec['nodeSelector']), cluster_config_overrides, context))
+        spec.setdefault('tolerations', []).append({
+            'key': 'example.com/taint',
+            'operator': 'Exists'
+        })
+
+    utils.register_pod_config_hook(add_toleration)
+    cluster_yaml_obj = _cluster_yaml_with_pod()
+    overrides = {'kubernetes': {'pod_config': {}}}
+    result = _combine_with_user_pod_config(cluster_yaml_obj, overrides,
+                                           'my-context')
+
+    assert seen == [({'gpu': 'true'}, overrides, 'my-context')]
+    spec = result['available_node_types']['ray_head_default']['node_config'][
+        'spec']
+    assert spec['tolerations'] == [{
+        'key': 'example.com/taint',
+        'operator': 'Exists'
+    }]
+    # The input is left as it was.
+    assert cluster_yaml_obj == _cluster_yaml_with_pod()
+
+
+def test_pod_config_hooks_run_in_registration_order(pod_config_hooks):
+    order = []
+    utils.register_pod_config_hook(lambda *args: order.append('first'))
+    utils.register_pod_config_hook(lambda *args: order.append('second'))
+    _combine_with_user_pod_config(_cluster_yaml_with_pod(), {}, None)
+    assert order == ['first', 'second']
+
+
+def test_register_pod_config_hook_is_idempotent(pod_config_hooks):
+
+    def hook(cluster_yaml_obj, cluster_config_overrides, context):
+        pass
+
+    utils.register_pod_config_hook(hook)
+    utils.register_pod_config_hook(hook)
+    assert pod_config_hooks == [hook]
 
 
 def test_ssh_cloud_uses_ssh_config_for_provision_timeout():
@@ -6848,3 +6940,130 @@ def test_get_cluster_uid_rereads_after_kubeconfig_changes(
         os.replace(replacement, kubeconfig)
         assert utils.get_cluster_uid('ctx-a') == 'uid-b'
         assert core.read_namespace.call_count == 2
+
+
+def _install_fake_kubectl(bin_dir) -> None:
+    """Puts a `kubectl` on PATH that prints each argument on its own line."""
+    fake = bin_dir / 'kubectl'
+    fake.write_text(
+        '#!/bin/sh\nfor arg in "$@"; do printf "%s\\n" "$arg"; done\n')
+    fake.chmod(0o755)
+
+
+@pytest.mark.parametrize('context', [
+    'ctx;touch${IFS}{marker};#',
+    'ctx$(touch {marker})',
+    'ctx`touch {marker}`',
+    'ctx && touch {marker}',
+    'arn:aws:eks:us-east-1:123456789012:cluster/my cluster',
+])
+def test_get_kubeconfig_text_for_context_passes_context_verbatim(
+        tmp_path, monkeypatch, context):
+    """A context name reaches kubectl as one argument, never through a shell."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    _install_fake_kubectl(bin_dir)
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    marker = tmp_path / 'marker'
+    context = context.replace('{marker}', str(marker))
+
+    try:
+        text = utils._get_kubeconfig_text_for_context(context)
+    finally:
+        assert not marker.exists()
+    assert text.splitlines() == [
+        'config', 'view', '--minify', f'--context={context}'
+    ]
+
+
+def _write_script(path, body: str) -> None:
+    path.write_text(body)
+    path.chmod(0o755)
+
+
+@pytest.mark.parametrize('context', [
+    'ctx;touch {marker};#',
+    'ctx$(touch {marker})',
+    'ctx`touch {marker}`',
+    "ctx'; touch {marker}; '",
+    'arn:aws:eks:us-east-1:123456789012:cluster/my cluster',
+])
+def test_ssh_jump_proxy_command_passes_context_verbatim(tmp_path, monkeypatch,
+                                                        context):
+    """The ProxyCommand passes the context name to the proxy script as one
+    argument, through both shells that run it: the one that runs the outer
+    ssh command and the one ssh runs the ProxyCommand with."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    # A fake ssh that runs its ProxyCommand option the way ssh does.
+    _write_script(
+        bin_dir / 'ssh', '#!/bin/sh\n'
+        'for arg in "$@"; do\n'
+        '  case "$arg" in ProxyCommand=*) exec /bin/sh -c "${arg#ProxyCommand=}";; esac\n'
+        'done\n'
+        'exit 1\n')
+    proxy_script = tmp_path / 'proxy.sh'
+    _write_script(
+        proxy_script,
+        '#!/bin/sh\nfor arg in "$@"; do printf "%s\\n" "$arg"; done\n')
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    marker = tmp_path / 'marker'
+    context = context.replace('{marker}', str(marker))
+
+    command = utils.construct_ssh_jump_command('key',
+                                               '127.0.0.1',
+                                               proxy_cmd_path=str(proxy_script),
+                                               proxy_cmd_target_pod='pod',
+                                               current_kube_context=context,
+                                               current_kube_namespace='ns')
+    try:
+        proc = subprocess.run(['/bin/sh', '-c', command],
+                              capture_output=True,
+                              text=True,
+                              check=False)
+    finally:
+        assert not marker.exists()
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.splitlines() == ['-c', context, '-n', 'ns', 'pod']
+
+
+def test_ssh_jump_proxy_command_unchanged_for_plain_names(tmp_path):
+    """Names without shell syntax give the same command as before quoting."""
+    proxy_script = tmp_path / 'proxy.sh'
+    _write_script(proxy_script, '#!/bin/sh\n')
+
+    command = utils.construct_ssh_jump_command('key',
+                                               '127.0.0.1',
+                                               ssh_jump_user='sky',
+                                               proxy_cmd_path=str(proxy_script),
+                                               proxy_cmd_target_pod='pod',
+                                               current_kube_context='my-ctx',
+                                               current_kube_namespace='default',
+                                               host_network=True)
+
+    assert command == ('ssh -tt -i key -o StrictHostKeyChecking=no '
+                       '-o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes '
+                       r'-W \[%h\]:%p sky@127.0.0.1 '
+                       f"-o ProxyCommand='{proxy_script} -c my-ctx "
+                       "-n default -N pod'")
+
+
+def test_get_kubeconfig_text_for_context_without_context(tmp_path, monkeypatch):
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    _install_fake_kubectl(bin_dir)
+    monkeypatch.setenv('PATH', str(bin_dir))
+
+    text = utils._get_kubeconfig_text_for_context(None)
+
+    assert text.splitlines() == ['config', 'view', '--minify']
+
+
+def test_get_kubeconfig_text_for_context_kubectl_missing(tmp_path, monkeypatch):
+    """A missing kubectl raises RuntimeError, as a failed kubectl run does."""
+    empty_dir = tmp_path / 'empty'
+    empty_dir.mkdir()
+    monkeypatch.setenv('PATH', str(empty_dir))
+
+    with pytest.raises(RuntimeError, match='Failed to get kubeconfig text'):
+        utils._get_kubeconfig_text_for_context('ctx')

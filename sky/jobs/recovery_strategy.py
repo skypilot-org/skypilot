@@ -65,6 +65,7 @@ PRECHECK_FAILURES = (
     exceptions.StorageSpecError,
     exceptions.StorageError,
     exceptions.VolumeNotReadyError,
+    exceptions.QueueNotAllowedError,
 )
 
 # The precheck failures that fail the job even when raise_on_failure is False,
@@ -75,6 +76,7 @@ TERMINAL_PRECHECK_FAILURES = (
     exceptions.InvalidClusterNameError,
     exceptions.ResourcesMismatchError,
     exceptions.StorageSpecError,
+    exceptions.QueueNotAllowedError,
 )
 
 # Waiting time for job from INIT/PENDING to RUNNING
@@ -1880,10 +1882,13 @@ class StrategyExecutor:
                                         handle, 'cached_cluster_info') and
                                         handle.cached_cluster_info is not None):
                                     cluster_info = handle.cached_cluster_info
-                                    instance_links = (instance_links_utils.
-                                                      generate_instance_links(
-                                                          cluster_info,
-                                                          self.cluster_name))
+                                    # Instances are tagged with the name
+                                    # on the cloud, not the display name.
+                                    instance_links = (
+                                        instance_links_utils.
+                                        generate_instance_links(
+                                            cluster_info,
+                                            handle.cluster_name_on_cloud))
                                     if instance_links:
                                         # Store instance links directly in
                                         # database

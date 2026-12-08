@@ -33,7 +33,9 @@ from sky.server import constants as server_constants
 from sky.server import container_memory
 from sky.server import local_disk
 from sky.server import loop_stall
+from sky.server import memory_breakdown
 from sky.server import middleware_utils
+from sky.server.auth import loopback
 from sky.skylet import runtime_utils
 from sky.utils import annotations
 from sky.utils import common
@@ -1806,7 +1808,7 @@ class _FederationTargets:
         skypilot_config.reload_config()
         annotations.clear_request_level_cache()
         contexts = [
-            ctx for ctx in core.get_all_contexts()
+            ctx for ctx in core.get_every_workspace_contexts()
             if kubernetes_utils.known_unreachable_reason(ctx) is None
         ]
         _, remote_contexts = metrics_utils.split_local_remote_contexts(contexts)
@@ -1918,9 +1920,9 @@ def gpu_metrics_debug() -> dict:
     default_path = os.path.expanduser('~/.kube/config')
 
     # Check what contexts are visible before and after cache clear
-    pre_clear_contexts = core.get_all_contexts()
+    pre_clear_contexts = core.get_every_workspace_contexts()
     annotations.clear_request_level_cache()
-    post_clear_contexts = core.get_all_contexts()
+    post_clear_contexts = core.get_every_workspace_contexts()
 
     # Check kubeconfig file existence
     if kubeconfig_env != 'NOT_SET':
@@ -2046,7 +2048,10 @@ async def gpu_metrics() -> fastapi.Response:
         asyncio.create_task(
             asyncio.wait_for(
                 metrics_utils.get_metrics_for_slurm_cluster(
-                    name, stats=stats, timeout=_PER_CONTEXT_TIMEOUT_SECONDS),
+                    name,
+                    stats=stats,
+                    timeout=_PER_CONTEXT_TIMEOUT_SECONDS,
+                    federated=slurm_clusters),
                 timeout=_PER_CONTEXT_TIMEOUT_SECONDS,
             )) for name, stats in zip(slurm_clusters, slurm_stats)
     ]
@@ -2226,6 +2231,18 @@ def _get_user_label(request: fastapi.Request) -> str:
     if auth_user is not None and auth_user.name:
         return auth_user.name
     return 'anonymous'
+
+
+def _get_auth_source_label(request: fastapi.Request) -> str:
+    """How the request got its identity (SKY_APISERVER_REQUEST_AUTH_TOTAL)."""
+    source = getattr(request.state, 'auth_source', None)
+    if source is not None:
+        return source
+    if getattr(request.state, 'auth_user', None) is not None:
+        return metrics_utils.AUTH_SOURCE_OTHER
+    if loopback.is_trusted_local_request(request):
+        return metrics_utils.AUTH_SOURCE_LOOPBACK
+    return metrics_utils.AUTH_SOURCE_NONE
 
 
 # Prefixes that bound the `path` label of an unrouted request -- one a
@@ -2468,6 +2485,13 @@ class PrometheusMiddleware:
             user=user, method=method, status=status_code_group).inc()
         middleware_utils.record_rejection(request.scope, status_code,
                                           middleware_utils.REJECTION_KIND_HTTP)
+        # Only requests that matched a route: a middleware's own 401 or
+        # redirect did not proceed, and a router 404 has no `endpoint`. Health
+        # probes carry no identity and would swamp `none`.
+        if ('endpoint' in request.scope and
+                not raw_path.startswith('/api/health')):
+            metrics_utils.SKY_APISERVER_REQUEST_AUTH_TOTAL.labels(
+                source=_get_auth_source_label(request)).inc()
         if _is_streaming_api(raw_path):
             # Exclude streaming APIs, the duration is not meaningful.
             # TODO(aylei): measure the duration of async execution instead.
@@ -2544,6 +2568,38 @@ def _record_caller_usage(request: fastapi.Request,
 
 
 peak_rss_bytes = 0
+# The latest RSS sample. A request's peak uses this, not peak_rss_bytes, so it
+# does not include a spike from an earlier request in the same 30 s window.
+latest_rss_bytes = 0
+
+# The memory breakdown (sky_apiserver_process_memory_breakdown_*) is sampled
+# this long after process_monitor starts, then at this interval. It reads
+# allocator statistics, so it runs far less often than the 1 s RSS sample.
+_MEMORY_BREAKDOWN_FIRST_SAMPLE_SECONDS = 5
+_MEMORY_BREAKDOWN_INTERVAL_SECONDS = 60
+# Whether a failure to report the memory breakdown was logged already.
+_memory_breakdown_error_logged = False
+
+
+def _report_memory_breakdown(process_type: str) -> None:
+    """Sets this process's memory breakdown gauges. Never raises."""
+    global _memory_breakdown_error_logged
+    try:
+        result = memory_breakdown.SAMPLER.sample()
+        if result is None:
+            return
+        allocator, values = result
+        if not values:
+            return
+        for kind, value in values.items():
+            metrics_utils.SKY_APISERVER_PROCESS_MEMORY_BREAKDOWN_BYTES.labels(
+                type=process_type, kind=kind).set(value)
+        metrics_utils.SKY_APISERVER_PROCESS_MEMORY_BREAKDOWN_PROCESSES.labels(
+            type=process_type, allocator=allocator).set(1)
+    except Exception as e:  # pylint: disable=broad-except
+        if not _memory_breakdown_error_logged:
+            _memory_breakdown_error_logged = True
+            logger.debug(f'Failed to report the memory breakdown: {e}')
 
 
 def process_monitor(process_type: str, stop: threading.Event):
@@ -2551,13 +2607,18 @@ def process_monitor(process_type: str, stop: threading.Event):
     proc = psutil.Process(pid)
     last_bucket_end = time.time()
     bucket_peak = 0
-    global peak_rss_bytes
+    next_breakdown = time.time() + _MEMORY_BREAKDOWN_FIRST_SAMPLE_SECONDS
+    global peak_rss_bytes, latest_rss_bytes
     while not stop.is_set():
         if time.time() - last_bucket_end >= 30:
             # Reset peak RSS for the next time bucket.
             last_bucket_end = time.time()
             bucket_peak = 0
-        peak_rss_bytes = max(bucket_peak, proc.memory_info().rss)
+        # Keep the highest RSS seen in the current 30 s window, so a scrape
+        # reports the window's peak rather than the latest 1 s sample.
+        latest_rss_bytes = proc.memory_info().rss
+        bucket_peak = max(bucket_peak, latest_rss_bytes)
+        peak_rss_bytes = bucket_peak
         metrics_utils.SKY_APISERVER_PROCESS_PEAK_RSS.labels(
             pid=pid, type=process_type).set(peak_rss_bytes)
         ctimes = proc.cpu_times()
@@ -2569,4 +2630,7 @@ def process_monitor(process_type: str, stop: threading.Event):
                                                              type=process_type,
                                                              mode='system').set(
                                                                  ctimes.system)
+        if metrics_utils.METRICS_ENABLED and time.time() >= next_breakdown:
+            next_breakdown = time.time() + _MEMORY_BREAKDOWN_INTERVAL_SECONDS
+            _report_memory_breakdown(process_type)
         time.sleep(1)

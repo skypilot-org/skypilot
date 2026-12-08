@@ -21,12 +21,14 @@
 
 import os
 import pathlib
+import secrets
 import shlex
 import tempfile
 import textwrap
 from typing import Dict, List, Optional
 
 import jinja2
+from passlib import context as passlib_context
 import pytest
 from smoke_tests import smoke_tests_utils
 from smoke_tests.docker import docker_utils
@@ -918,6 +920,7 @@ def test_slurm_container_autodown(generic_cloud: str):
 @pytest.mark.no_hyperbolic  # Hyperbolic has low availability of T4 GPUs
 @pytest.mark.no_seeweb  # Seeweb does not have T4 gpus
 @pytest.mark.resource_heavy
+@pytest.mark.no_dependency  # Restarts the API server, which needs server dependencies.
 def test_multi_echo(generic_cloud: str):
     name = smoke_tests_utils.get_cluster_name()
     use_spot = True
@@ -997,13 +1000,28 @@ def test_multi_echo(generic_cloud: str):
                 cluster_name=name)
 
     # Build commands list - skip API server restart for remote server tests
-    commands = []
+    restart = []
+    auth_prefix = ''
     if not is_remote:
         # TODO(aylei): also test local API server after we have rate limit in local mode
-        # Use deploy mode to avoid ulimited concurrency requests exhausts the CPU
-        commands.append('sky api stop && sky api start --deploy')
+        # Use deploy mode to avoid ulimited concurrency requests exhausts the CPU.
+        # A --deploy server with auth on admits loopback callers only with
+        # credentials, so bootstrap a basic-auth admin and send them. Random
+        # per run: the server binds 0.0.0.0 and the account outlives the test,
+        # and the bootstrap skips a user name that already exists.
+        user = f'multiecho-{secrets.token_hex(4)}'
+        password = secrets.token_hex(16)
+        # Low rounds: the server verifies the hash on every request.
+        pw_hash = passlib_context.CryptContext(['bcrypt'],
+                                               bcrypt__rounds=4).hash(password)
+        restart.append(
+            f'export {constants.ENV_VAR_ENABLE_BASIC_AUTH}=true && '
+            f'export {constants.SKYPILOT_INITIAL_BASIC_AUTH}=\'{user}:{pw_hash}\' && '
+            'sky api stop && sky api start --deploy')
+        auth_prefix = (f'export {constants.SKY_API_SERVER_URL_ENV_VAR}='
+                       f'http://{user}:{password}@127.0.0.1:46580; ')
 
-    commands.extend([
+    commands = [
         f'python examples/multi_echo.py {name} {generic_cloud} {int(use_spot)} {accelerator}',
         wait_for_no_failures,
         # Make sure that our job scheduler is fast enough to have at least
@@ -1013,26 +1031,26 @@ def test_multi_echo(generic_cloud: str):
         f's=$(sky queue {name}); echo "$s"; echo; echo; echo "$s" | grep "FAILED" && exit 1 || true',
         # This is to make sure we can finish job 32 before the test timeout.
         f'until sky logs {name} 32 --status; do echo "Waiting for job 32 to finish..."; sleep 10; done',
-    ])
+    ] + [
+        # Ensure jobs succeeded.
+        smoke_tests_utils.
+        get_cmd_wait_until_job_status_contains_matching_job_id(
+            cluster_name=name,
+            job_id=i + 1,
+            job_status=[sky.JobStatus.SUCCEEDED],
+            timeout=120) for i in range(32)
+    ] + [
+        # ssh record will only be created on cli command like sky status on client side.
+        f'sky status {name}',
+        # Ensure monitor/autoscaler didn't crash on the 'assert not
+        # unfulfilled' error.  If process not found, grep->ssh returns 1.
+        f'ssh {name} \'ps aux | grep "[/]"monitor.py\''
+    ]
 
     test = smoke_tests_utils.Test(
         'multi_echo',
-        commands +
-        # Ensure jobs succeeded.
-        [
-            smoke_tests_utils.
-            get_cmd_wait_until_job_status_contains_matching_job_id(
-                cluster_name=name,
-                job_id=i + 1,
-                job_status=[sky.JobStatus.SUCCEEDED],
-                timeout=120) for i in range(32)
-        ] + [
-            # ssh record will only be created on cli command like sky status on client side.
-            f'sky status {name}',
-            # Ensure monitor/autoscaler didn't crash on the 'assert not
-            # unfulfilled' error.  If process not found, grep->ssh returns 1.
-            f'ssh {name} \'ps aux | grep "[/]"monitor.py\''
-        ],
+        restart + [auth_prefix + cmd for cmd in commands],
+        # The teardown restarts a local-only server, which needs no credentials.
         (f'sky down -y {name}' if is_remote else
          f'{skypilot_config.ENV_VAR_GLOBAL_CONFIG}=${skypilot_config.ENV_VAR_GLOBAL_CONFIG}_ORIGINAL sky api stop && '
          f'{skypilot_config.ENV_VAR_GLOBAL_CONFIG}=${skypilot_config.ENV_VAR_GLOBAL_CONFIG}_ORIGINAL sky api start; '
@@ -4045,15 +4063,38 @@ def test_kubernetes_pod_failed_mount_escalation():
         smoke_tests_utils.run_one_test(test)
 
 
+def _remove_image_from_kind_nodes_cmd(image: str) -> str:
+    """Best-effort removal of `image` from the current kind cluster's nodes.
+
+    A kind cluster that is reused across test runs keeps the image from the
+    previous run. The pod still pulls (SkyPilot sets imagePullPolicy: Always),
+    but with every layer cached the pull is only a manifest check that can
+    finish in well under a second, between two polls of the provisioner, so
+    the 'Pulling' pending reason is never logged. Removing the image first
+    makes every run download it, which keeps the pods in 'Pulling' long
+    enough to be seen. This is a no-op when the current context is not a
+    kind cluster.
+    """
+    return ('ctx=$(kubectl config current-context 2>/dev/null); '
+            'case "$ctx" in kind-*) '
+            'for n in $(docker ps --format "{{.Names}}" --filter '
+            '"label=io.x-k8s.kind.cluster=${ctx#kind-}" 2>/dev/null); do '
+            f'docker exec "$n" crictl rmi docker.io/{image} >/dev/null 2>&1 '
+            f'&& echo "Removed cached {image} from node $n"; '
+            'done;; esac; true')
+
+
 @pytest.mark.kubernetes
 def test_kubernetes_pod_long_image_pull():
     """Ensure kubelet image pulling events are surfaced in provision logs."""
     name = smoke_tests_utils.get_cluster_name()
+    # Use a large image, for example CUDA runtime.
+    image = 'nvidia/cuda:13.0.1-runtime-ubuntu24.04'
     test = smoke_tests_utils.Test(
         'kubernetes_pod_long_image_pull',
         [
-            # Use a large image, for example CUDA runtime.
-            f'sky launch -y -c {name} --infra kubernetes --num-nodes 3 --image-id docker:nvidia/cuda:13.0.1-runtime-ubuntu24.04',
+            _remove_image_from_kind_nodes_cmd(image),
+            f'sky launch -y -c {name} --infra kubernetes --num-nodes 3 --image-id docker:{image}',
             f's=$(sky logs --provision {name} --no-follow 2>&1); echo "$s"; echo; '
             f'echo "$s" | grep "is pending: Pulling: Pulling image"'
         ],
@@ -4237,6 +4278,7 @@ def _volume_tags_cmd(region: str, name_on_cloud: str, must_be_tagged: bool,
 
 @pytest.mark.aws
 @pytest.mark.no_remote_server  # Restarts the API server to declare a workspace.
+@pytest.mark.no_dependency  # Restarts the API server, which needs server dependencies.
 def test_aws_volume_tagging_degrades_without_permission():
     """`sky launch` must survive credentials that cannot tag EBS volumes.
 

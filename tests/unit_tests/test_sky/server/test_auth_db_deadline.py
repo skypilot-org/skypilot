@@ -174,7 +174,7 @@ class TestBasicAuthDeadline:
         middleware = server.BasicAuthMiddleware(app=mock.Mock())
 
         with mock.patch.object(server.loopback,
-                               'is_loopback_request',
+                               'is_trusted_local_request',
                                return_value=False), \
                 mock.patch('sky.global_user_state.get_user_by_name',
                            _slow([])):
@@ -195,7 +195,7 @@ class TestBasicAuthDeadline:
         middleware = server.BasicAuthMiddleware(app=mock.Mock())
 
         with mock.patch.object(server.loopback,
-                               'is_loopback_request',
+                               'is_trusted_local_request',
                                return_value=False), \
                 mock.patch('sky.global_user_state.get_user_by_name',
                            _slow([])):
@@ -272,6 +272,36 @@ class TestAuthProxyDeadline:
 
         _assert_retryable_timeout_503(response)
         assert not call_next_sentinel.reached
+
+
+class TestAuthProxyUserIdConflict:
+
+    @pytest.mark.asyncio
+    async def test_colliding_user_is_409_and_not_authenticated(
+            self, mock_request, call_next_sentinel):
+        proxy_config = mock.Mock()
+        proxy_config.enabled = True
+        with mock.patch.object(server.server_config,
+                               'load_external_proxy_config',
+                               return_value=proxy_config):
+            middleware = server.AuthProxyMiddleware(app=mock.Mock())
+
+        conflict = exceptions.UserIdConflictError('u-1', 'alice', 'mallory')
+        with mock.patch.object(
+                server,
+                '_extract_user_from_header',
+                return_value=models.User(id='u-1', name='mallory')), \
+                mock.patch('sky.global_user_state.add_or_update_user',
+                           side_effect=conflict):
+            response = await middleware.dispatch(mock_request,
+                                                 call_next_sentinel)
+
+        assert response.status_code == 409
+        assert b'alice' not in response.body
+        assert not call_next_sentinel.reached
+        assert mock_request.state.auth_user is None
+        assert mock_request.state.reject_reason == \
+            middleware_utils.REJECT_REASON_USER_ID_CONFLICT
 
 
 async def _seed_times_out(func, *args):
@@ -366,7 +396,8 @@ class TestAuthProxyRoleRepair:
                 mock.patch('sky.users.permission.permission_service'
                           ) as perm_service:
             await middleware.dispatch(mock_request, call_next_sentinel)
-        seed.assert_called_once_with('u-1')
+        # A login seed is the one that may make the first admin.
+        seed.assert_called_once_with('u-1', bootstrap_admin=True)
         perm_service.queue_role_repair.assert_not_called()
 
     @pytest.mark.asyncio
@@ -680,9 +711,7 @@ class TestServerSideTimeoutMapping:
         'pgcode',
         [
             '23505',  # unique_violation: a real data error
-            '08006',  # connection_failure
             '40P01',  # deadlock_detected
-            None,  # driver error with no SQLSTATE (e.g. socket EBADF)
         ])
     async def test_other_db_errors_still_propagate_unchanged(
             self, monkeypatch, pgcode):
@@ -691,6 +720,42 @@ class TestServerSideTimeoutMapping:
         with pytest.raises(sqlalchemy.exc.OperationalError) as excinfo:
             await db_lookup.call_with_deadline(_raises_db_error(pgcode))
         assert not isinstance(excinfo.value, asyncio.TimeoutError)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'pgcode',
+        [
+            '08006',  # connection_failure
+            None,  # no reply from the server: refused, reset, closed
+        ])
+    async def test_unreachable_database_becomes_timeout_error(
+            self, monkeypatch, pgcode):
+        """A lost or refused connection is the database being unavailable,
+        so the caller answers the deadline path's 503, not a 401."""
+        monkeypatch.setattr(db_lookup, 'AUTH_DB_TIMEOUT_SECONDS', 5)
+        with pytest.raises(db_lookup.AuthDBUnavailableError) as excinfo:
+            await db_lookup.call_with_deadline(
+                _raises_db_error(pgcode,
+                                 'server closed the connection unexpectedly'))
+        assert isinstance(excinfo.value, asyncio.TimeoutError)
+        assert isinstance(excinfo.value.__cause__,
+                          sqlalchemy.exc.OperationalError)
+
+    @pytest.mark.asyncio
+    async def test_invalidated_connection_becomes_timeout_error(
+            self, monkeypatch):
+        """SQLAlchemy's own disconnect detection, whatever the error class."""
+        monkeypatch.setattr(db_lookup, 'AUTH_DB_TIMEOUT_SECONDS', 5)
+
+        def _call(*args, **kwargs):
+            del args, kwargs
+            raise sqlalchemy.exc.InterfaceError(
+                'SELECT 1', {},
+                _PgError(None, 'connection already closed'),
+                connection_invalidated=True)
+
+        with pytest.raises(db_lookup.AuthDBUnavailableError):
+            await db_lookup.call_with_deadline(_call)
 
     @pytest.mark.asyncio
     async def test_non_db_errors_still_propagate_unchanged(self, monkeypatch):
@@ -874,9 +939,11 @@ class TestAuthDBTimeoutCounter:
     async def test_other_db_errors_are_not_counted(self, monkeypatch,
                                                    clear_timeouts, pgcode):
         """Only timeouts. A unique violation or a dropped connection is a
-        different problem and must not dilute this counter."""
+        different problem and must not dilute this counter, even though a
+        dropped connection gets the same 503."""
         monkeypatch.setattr(db_lookup, 'AUTH_DB_TIMEOUT_SECONDS', 5)
-        with pytest.raises(sqlalchemy.exc.OperationalError):
+        with pytest.raises((sqlalchemy.exc.OperationalError,
+                            db_lookup.AuthDBUnavailableError)):
             await db_lookup.call_with_deadline(_raises_db_error(pgcode))
         assert _timeouts() == 0.0
 
@@ -989,7 +1056,7 @@ class TestHealthProbeTimeoutIsOnlyVisibleHere:
         middleware = server.BasicAuthMiddleware(app=mock.Mock())
 
         with mock.patch.object(server.loopback,
-                               'is_loopback_request',
+                               'is_trusted_local_request',
                                return_value=False), \
                 mock.patch('sky.global_user_state.get_user_by_name',
                            _slow([])):

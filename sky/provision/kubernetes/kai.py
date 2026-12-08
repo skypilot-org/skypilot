@@ -11,6 +11,7 @@ from sky import exceptions
 from sky.adaptors import kubernetes
 from sky.provision import constants as provision_constants
 from sky.provision.kubernetes import constants as k8s_constants
+from sky.provision.kubernetes import reads
 from sky.provision.kubernetes import utils as kubernetes_utils
 
 SCHEDULER_NAME = 'kai-scheduler'
@@ -138,7 +139,8 @@ def ensure_pod_group(context: Optional[str], namespace: str,
                 f'or namespace {namespace!r} does not exist.') from e
         if e.status != 409 or not live_pods:
             raise
-        existing = _get_pod_group(context, namespace, cluster_name_on_cloud)
+        existing = _get_pod_group(context, namespace, cluster_name_on_cloud,
+                                  reads.FRESH)
         if existing is None:
             raise
         # The running pods keep their settings, so the gang cannot change them.
@@ -204,8 +206,9 @@ def _get_cluster_object(context: Optional[str], api: Tuple[str, str],
         exceptions.ProvisionUnsupportedError: SkyPilot may not read it.
     """
     try:
-        return kubernetes.custom_objects_api(context).get_cluster_custom_object(
-            *api, plural, name, _request_timeout=kubernetes.API_TIMEOUT)
+        return reads.custom_objects_api(
+            context, consistency=reads.FRESH).get_cluster_custom_object(
+                *api, plural, name, _request_timeout=kubernetes.API_TIMEOUT)
     except kubernetes.api_exception() as e:
         if e.status == 404:
             return None
@@ -216,11 +219,11 @@ def _get_cluster_object(context: Optional[str], api: Tuple[str, str],
         raise
 
 
-def _get_pod_group(context: Optional[str], namespace: str,
-                   name: str) -> Optional[Dict[str, Any]]:
+def _get_pod_group(context: Optional[str], namespace: str, name: str,
+                   consistency: reads.Consistency) -> Optional[Dict[str, Any]]:
     try:
-        return kubernetes.custom_objects_api(
-            context).get_namespaced_custom_object(
+        return reads.custom_objects_api(
+            context, consistency=consistency).get_namespaced_custom_object(
                 *POD_GROUP_API,
                 namespace,
                 'podgroups',
@@ -245,10 +248,11 @@ def eviction_reason(context: Optional[str], namespace: str, pod_name: str,
     pod_ref = re.compile(rf'(?<![\w.-]){re.escape(f"{namespace}/{pod_name}")}'
                          r'(?![\w-]|\.[\w-])')
     try:
-        events = kubernetes.core_api(context).list_namespaced_event(
-            namespace,
-            field_selector='involvedObject.kind=PodGroup,reason=Evict',
-            _request_timeout=kubernetes.API_TIMEOUT).items
+        events = reads.core_api(
+            context, consistency=reads.CACHED).list_namespaced_event(
+                namespace,
+                field_selector='involvedObject.kind=PodGroup,reason=Evict',
+                _request_timeout=kubernetes.API_TIMEOUT).items
         for event in kubernetes_utils.events_since(events, since):
             # The first line names the pod; a reclaim adds lines describing
             # the queues.
@@ -258,7 +262,7 @@ def eviction_reason(context: Optional[str], namespace: str, pod_name: str,
             # A PodGroup of the same name from an earlier launch has its own
             # UID, and its evictions are not this pod's.
             pod_group = _get_pod_group(context, namespace,
-                                       event.involved_object.name)
+                                       event.involved_object.name, reads.CACHED)
             if (pod_group is None or
                     pod_group['metadata']['uid'] != event.involved_object.uid):
                 continue
@@ -269,6 +273,7 @@ def eviction_reason(context: Optional[str], namespace: str, pod_name: str,
             label = (f'KAI evicted the pod ({action})'
                      if action else 'KAI evicted the pod')
             return f'{label}: {summary.rstrip(".")}'
-    except (kubernetes.api_exception(), kubernetes.urllib3_http_error()):
+    except (kubernetes.api_exception(), kubernetes.urllib3_http_error(),
+            exceptions.KubeAPIUnreachableError):
         return None
     return None

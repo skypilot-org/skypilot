@@ -1416,6 +1416,8 @@ To enable debug logging for all requests on server side, set
 Debug level logs for each request are saved to ``~/.sky/api_server/request_debug_logs/<request_id>.log`` on the API server.
 Server-side debug logging does not affect output seen by the clients.
 
+Debug logs are deleted with their request when it expires. If the API server pod declares an ``ephemeral-storage`` limit (``apiService.resources.limits``), each API server also deletes the oldest debug logs of finished requests whenever its local disk use passes 90% of that limit.
+
 Upgrade the API server
 -----------------------
 
@@ -1626,9 +1628,23 @@ The same approach also applies when you have a ingress-nginx controller deployed
     helm upgrade --install $RELEASE_NAME skypilot/skypilot-nightly --devel \
         --namespace $NAMESPACE \
         --set ingress-nginx.enabled=false \
-        --set ingress.path=/skypilot
+        --set ingress.path=/skypilot \
+        --set ingress.authCredentials=$AUTH_STRING
 
 It is a good practice to specify a unique :ref:`ingress.path <helm-values-ingress-path>` too in this case, to avoid conflicts with other backends hosted on the same ingress controller.
+
+.. note::
+
+    When authentication is enforced on the ingress (basic auth or OAuth2 Proxy), the chart adds a shared secret header through the ``nginx.ingress.kubernetes.io/configuration-snippet`` annotation, and the API server rejects requests that do not carry it (see :ref:`ingress.upstreamAuthEnabled <helm-values-ingress-upstreamAuthEnabled>`). The ingress-nginx controller installed by this chart allows snippet annotations. If you reuse a controller you manage yourself, make sure it allows them too:
+
+    .. code-block:: bash
+
+        # On the existing ingress-nginx controller's helm release
+        --set controller.allowSnippetAnnotations=true
+        # ingress-nginx >= 1.12 also gates snippets by risk level
+        --set controller.config.annotations-risk-level=Critical
+
+    Otherwise, the controller's admission webhook rejects the SkyPilot ingress, or every request through it fails with ``401``. If you cannot allow snippet annotations, set :ref:`ingress.upstreamAuthEnabled <helm-values-ingress-upstreamAuthEnabled>` to ``false``; the API server then accepts requests that bypass the ingress (for example, from other pods in the cluster), so restrict access to the API server Service in another way, such as :ref:`networkPolicy.enabled <helm-values-networkPolicy-enabled>`.
 
 .. _sky-api-server-custom-ingress:
 
@@ -1710,7 +1726,7 @@ If all looks good, you can now start using the API server. Refer to :ref:`sky-ap
 
 .. note::
 
-    API server deployment using the above YAML does not have any authentication by default. We recommend adding a authentication layer (e.g., nginx reverse proxy) or using the :ref:`SkyPilot helm chart <sky-api-server-deploy>` on a Kubernetes cluster for a more secure deployment.
+    API server deployment using the above YAML does not have any authentication by default. We recommend using the :ref:`SkyPilot helm chart <sky-api-server-deploy>` on a Kubernetes cluster for a more secure deployment.
 
 .. tip::
 
