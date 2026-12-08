@@ -2422,16 +2422,12 @@ def inject_allowed_nodes_affinity(
     node_affinity = affinity.setdefault('nodeAffinity', {})
     required = node_affinity.setdefault(
         'requiredDuringSchedulingIgnoredDuringExecution', {})
-    existing_terms = required.get('nodeSelectorTerms', [])
-
-    base_terms = existing_terms if existing_terms else [{}]
-    new_terms = []
-    for expr in allowed_exprs:
-        for term in base_terms:
-            new_term = copy.deepcopy(term)
-            new_term.setdefault('matchExpressions', []).append(expr)
-            new_terms.append(new_term)
-    required['nodeSelectorTerms'] = new_terms
+    config_utils.merge_k8s_configs(
+        required, {
+            'nodeSelectorTerms': [{
+                'matchExpressions': [expr]
+            } for expr in allowed_exprs]
+        })
 
     return pod_spec
 

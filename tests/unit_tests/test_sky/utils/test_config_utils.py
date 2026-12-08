@@ -260,16 +260,16 @@ def test_merge_k8s_configs_ands_required_node_affinity_terms():
         'matchExpressions': [pool_b, not_bad],
         'matchFields': [by_name]
     }]
-    # Nothing to AND with: the other side is kept as is.
-    assert merged_terms([], [{
-        'matchExpressions': [not_bad]
+    for empty in ([], [{}], [{"matchExpressions": []}]):
+        populated = [{"matchExpressions": [gpu]}]
+        assert merged_terms(empty, populated) == []
+        assert merged_terms(populated, empty) == []
+    assert merged_terms([{}, {
+        "matchExpressions": [gpu]
+    }], [{
+        "matchExpressions": [not_bad]
     }]) == [{
-        'matchExpressions': [not_bad]
-    }]
-    assert merged_terms([{
-        'matchExpressions': [gpu]
-    }], []) == [{
-        'matchExpressions': [gpu]
+        "matchExpressions": [gpu, not_bad]
     }]
 
 

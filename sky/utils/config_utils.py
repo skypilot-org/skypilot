@@ -457,14 +457,20 @@ def merge_k8s_configs(
                         else:
                             base_config[key].append(
                                 copy.deepcopy(override_item))
-            elif key == 'nodeSelectorTerms' and base_config[key] and value:
+            elif key == 'nodeSelectorTerms':
                 # Kubernetes ORs these terms and ANDs the requirements inside
                 # one, so appending would let a node that matches a base term
                 # skip the override. Pair every base term with every override
                 # term so a node has to match both.
                 anded_terms = []
                 for base_term in base_config[key]:
+                    if not (base_term.get('matchExpressions') or
+                            base_term.get('matchFields')):
+                        continue
                     for override_term in value:
+                        if not (override_term.get('matchExpressions') or
+                                override_term.get('matchFields')):
+                            continue
                         anded_terms.append({
                             field: copy.deepcopy(
                                 base_term.get(field, []) +
