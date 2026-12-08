@@ -59,7 +59,10 @@ import {
 import { getClusters } from '@/data/connectors/clusters';
 import { getManagedJobs } from '@/data/connectors/jobs';
 import { apiClient } from '@/data/connectors/client';
-import { getDashboardConfig } from '@/data/connectors/dashboard_config';
+import {
+  getDashboardConfig,
+  invalidateDashboardConfig,
+} from '@/data/connectors/dashboard_config';
 import {
   getSSHNodePools,
   updateSSHNodePools,
@@ -194,8 +197,9 @@ const CleanUtilizationBar = ({
     value > 0 ? (
       <Tooltip
         placement="top"
+        disableAnimation
         content={
-          <span className="px-2 py-1 text-xs text-white bg-gray-800 dark:bg-gray-700 rounded whitespace-nowrap">
+          <span className="px-2 py-1 text-xs bg-tooltip text-tooltip-foreground rounded whitespace-nowrap">
             {value.toLocaleString()} {label}
           </span>
         }
@@ -424,6 +428,60 @@ export function sortContextsByLoadState(
     .map((context, index) => ({ context, index, rank: rank(context) }))
     .sort((a, b) => a.rank - b.rank || a.index - b.index)
     .map(({ context }) => context);
+}
+
+/**
+ * The "(workspaces: a, b, ...)" text under a context name. It is capped at
+ * two lines; when the names don't fit, it ends in an ellipsis with a
+ * "Show more" button below it that expands the full list in place.
+ */
+function ContextWorkspaces({ workspaces, workspaceName }) {
+  const textRef = React.useRef(null);
+  const [expanded, setExpanded] = useState(false);
+  const [overflows, setOverflows] = useState(false);
+  const text = `(workspaces: ${workspaces.map(workspaceName).join(', ')})`;
+
+  // Show the button only when the collapsed text is actually cut off.
+  React.useLayoutEffect(() => {
+    const el = textRef.current;
+    if (!el || expanded) return undefined;
+    let active = true;
+    const check = () => {
+      if (active) setOverflows(el.scrollHeight > el.clientHeight + 1);
+    };
+    check();
+    // A late web font can change the line count without resizing the
+    // clamped box, so check again once fonts finish loading.
+    document.fonts?.ready.then(check);
+    const observer =
+      typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(check);
+    observer?.observe(el);
+    return () => {
+      active = false;
+      observer?.disconnect();
+    };
+  }, [text, expanded]);
+
+  return (
+    <div className="text-sm text-content-tertiary mt-1.5">
+      <div
+        ref={textRef}
+        className={`break-words ${expanded ? '' : 'line-clamp-2'}`}
+      >
+        {text}
+      </div>
+      {(overflows || expanded) && (
+        <button
+          type="button"
+          className="mt-0.5 text-blue-fg hover:underline"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          {expanded ? 'Show less' : 'Show more'}
+        </button>
+      )}
+    </div>
+  );
 }
 
 // Reusable component for infrastructure sections (SSH Node Pool or Kubernetes)
@@ -966,10 +1024,10 @@ export function InfrastructureSection({
                             )}
                           </div>
                           {workspaces.length > 0 && (
-                            <div className="text-sm text-content-tertiary mt-1.5">
-                              (workspaces:{' '}
-                              {workspaces.map(workspaceName).join(', ')})
-                            </div>
+                            <ContextWorkspaces
+                              workspaces={workspaces}
+                              workspaceName={workspaceName}
+                            />
                           )}
                         </td>
                         <td
@@ -1179,10 +1237,10 @@ export function InfrastructureSection({
                         </span>
                       </div>
                       {workspaces.length > 0 && (
-                        <div className="text-sm text-content-tertiary mt-1.5 truncate">
-                          (workspaces:{' '}
-                          {workspaces.map(workspaceName).join(', ')})
-                        </div>
+                        <ContextWorkspaces
+                          workspaces={workspaces}
+                          workspaceName={workspaceName}
+                        />
                       )}
                     </div>
                     <PluginSlot
@@ -1374,7 +1432,8 @@ export function ContextDetails({
     }
   }, []);
 
-  // Fetch the server-detected local contexts (cached per session).
+  // Fetch the server-detected local contexts (cached per session; Refresh
+  // clears the cache and bumps the trigger).
   useEffect(() => {
     let cancelled = false;
     getDashboardConfig().then((config) => {
@@ -1385,7 +1444,7 @@ export function ContextDetails({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [gpuMetricsRefreshTrigger]);
 
   // The local cluster's series carry no cluster label; ^$ matches only
   // the missing/empty label. External clusters match their context name.
@@ -3471,8 +3530,8 @@ export function GPUs() {
     // `getWorkspaceContexts` reads `getEnabledCloudsBatch` internally
     // through the cache; without this invalidation, re-running
     // `getWorkspaceContexts` after Refresh sees a stale batch and
-    // reports outdated context lists. invalidateFunction clears every
-    // (workspaces, expand) variant in one call.
+    // reports outdated context lists. invalidateFunction clears both
+    // expand variants in one call.
     dashboardCache.invalidateFunction(getEnabledCloudsBatch);
     dashboardCache.invalidate(getCloudInfrastructure, [false]); // Keep for backwards compatibility
     dashboardCache.invalidate(getSSHNodePools);
@@ -3480,6 +3539,8 @@ export function GPUs() {
     dashboardCache.invalidate(getSlurmClusterNames);
     // One cache entry per cluster; invalidateFunction clears every variant.
     dashboardCache.invalidateFunction(getSlurmClusterInfrastructure);
+    // Local contexts change with workspace grants and context detection.
+    invalidateDashboardConfig();
 
     // Increment GPU metrics refresh trigger to force iframe reload
     setGpuMetricsRefreshTrigger((prev) => prev + 1);

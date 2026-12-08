@@ -27,6 +27,8 @@ import functools
 import inspect
 import multiprocessing
 import os
+import queue as queue_lib
+import re
 import signal
 import sys
 import threading
@@ -56,6 +58,7 @@ from sky.server import plugins
 from sky.server import versions
 from sky.server.auth import loopback
 from sky.server.requests import event_loop
+from sky.server.requests import heavy_requests
 from sky.server.requests import payloads
 from sky.server.requests import preconditions
 from sky.server.requests import process
@@ -73,6 +76,7 @@ from sky.utils import config_utils
 from sky.utils import context
 from sky.utils import context_utils
 from sky.utils import env_options
+from sky.utils import locks
 from sky.utils import subprocess_utils
 from sky.utils import tempstore
 from sky.utils import timeline
@@ -122,6 +126,14 @@ _AUTH_THREADS_WARM = 8
 # Max length of the retry reason in a request's backoff status message; the
 # reason comes from the exception message, so truncate to keep it readable.
 _RETRY_STATUS_MSG_REASON_MAX_LEN = 200
+
+# How long a request worker waits before polling its empty queue again.
+_IDLE_POLL_SECONDS = 0.1
+# Heavy requests take seconds to minutes, so their queue is polled less often.
+_HEAVY_IDLE_POLL_SECONDS = 1.0
+# How long the heavy worker waits after requeueing a request whose user already
+# runs a heavy request of the same name.
+_HEAVY_USER_BUSY_BACKOFF_SECONDS = 1.0
 
 _REQUEST_THREAD_EXECUTOR_LOCK = threading.Lock()
 # A dedicated thread pool executor for synced requests execution in coroutine to
@@ -189,6 +201,26 @@ def set_execution_policy(policy: Optional[ExecutionPolicy]) -> None:
     """
     global _execution_policy
     _execution_policy = policy
+
+
+_sync_call_max_limit: Optional[int] = None
+
+
+def set_sync_calls(max_limit: Optional[int]) -> None:
+    """Advertises in /api/health that this process answers sync calls.
+
+    Clients then send server_constants.SYNC_CALL_HEADER, and a request with a
+    `limit` argument is answered in the response only when the limit is at most
+    max_limit. None stops advertising. Must be called in every API server
+    process that answers sync calls, e.g. from a plugin's install().
+    """
+    global _sync_call_max_limit
+    _sync_call_max_limit = max_limit
+
+
+def get_sync_call_max_limit() -> Optional[int]:
+    """The max_limit set by set_sync_calls, or None."""
+    return _sync_call_max_limit
 
 
 def run_request_inline(
@@ -334,6 +366,34 @@ class RequestQueue:
 _queue_factory: Optional[queue_base.QueueBackendFactory] = None
 
 
+@functools.lru_cache(maxsize=1)
+def eager_workers_enabled() -> bool:
+    """Whether executor pools start all their workers at boot (warm start).
+
+    True when SKYPILOT_EAGER_EXECUTOR_WORKERS is set, unless the state DB is
+    Postgres without a connection pooler: then every started worker keeps its
+    own DB connections, which could exhaust the database. Cached per process.
+    """
+    if not env_options.Options.EAGER_EXECUTOR_WORKERS.get():
+        return False
+    if (os.environ.get(constants.ENV_VAR_DB_CONNECTION_URI) and
+            not db_utils.pooler_configured()):
+        logger.warning(
+            f'{env_options.Options.EAGER_EXECUTOR_WORKERS.env_key} is set, '
+            'but the Postgres state DB is not behind a connection pooler '
+            f'({constants.ENV_VAR_DB_POOL_HOSTPORT} or '
+            f'{constants.ENV_VAR_DB_POOL_CONNECTION_URI}); executor workers '
+            'will start on demand.')
+        return False
+    if not env_options.Options.MEMORY_AWARE_WORKER_SIZING.get():
+        logger.warning(
+            f'{env_options.Options.EAGER_EXECUTOR_WORKERS.env_key} starts '
+            'every executor worker, but '
+            f'{env_options.Options.MEMORY_AWARE_WORKER_SIZING.env_key} is off, '
+            'so the pools may not fit in memory once all workers are up.')
+    return True
+
+
 def executor_initializer(proc_group: str,
                          clean_env: Optional[Dict[str, str]] = None):
     setproctitle.setproctitle(f'SkyPilot:executor:{proc_group}:'
@@ -476,6 +536,10 @@ class RequestWorker:
             config.num_db_connections_per_worker)
         self._thread: Optional[threading.Thread] = None
         self._cancel_event = threading.Event()
+        # Locks of heavy requests that finished. A lock is released by the
+        # thread that acquired it, since file locks are held per thread.
+        self._finished_user_locks: queue_lib.SimpleQueue = (
+            queue_lib.SimpleQueue())
 
     def __str__(self) -> str:
         return f'Worker(schedule_type={self.schedule_type.value})'
@@ -493,18 +557,80 @@ class RequestWorker:
             self._cancel_event.set()
             self._thread.join()
 
+    def _executors_gauge(self) -> Any:
+        if self.schedule_type == api_requests.ScheduleType.LONG:
+            return metrics_utils.SKY_APISERVER_LONG_EXECUTORS
+        if self.schedule_type == api_requests.ScheduleType.SHORT:
+            return metrics_utils.SKY_APISERVER_SHORT_EXECUTORS
+        return metrics_utils.SKY_APISERVER_HEAVY_EXECUTORS
+
+    def _release_user_lock(self, lock: locks.DistributedLock) -> None:
+        try:
+            lock.release()
+        except Exception as e:  # pylint: disable=broad-except
+            logger.error(f'[{self}] Failed to release {lock.lock_id}: '
+                         f'{common_utils.format_exception(e)}')
+
+    def _release_finished_user_locks(self) -> None:
+        while True:
+            try:
+                lock = self._finished_user_locks.get_nowait()
+            except queue_lib.Empty:
+                return
+            self._release_user_lock(lock)
+
+    def _lock_user(
+            self, user_id: str,
+            request_name: str) -> Tuple[bool, Optional[locks.DistributedLock]]:
+        """Locks the user's heavy requests of a name.
+
+        Returns:
+            Whether the request may run, and the lock it holds. A request runs
+            without the lock when the lock fails for another reason than
+            being held: the pool still bounds it, and requeueing it would
+            retry for as long as the failure lasts.
+        """
+        lock_id = heavy_requests.user_lock_id(user_id, request_name)
+        try:
+            lock = locks.get_lock(lock_id)
+            lock.acquire(blocking=False)
+        except locks.LockTimeout:
+            return False, None
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f'[{self}] Running without lock {lock_id}: '
+                           f'{common_utils.format_exception(e)}')
+            return True, None
+        return True, lock
+
     def process_request(self, executor: process.BurstableExecutor,
                         queue: RequestQueue) -> None:
+        heavy = self.schedule_type == api_requests.ScheduleType.HEAVY
+        if heavy:
+            self._release_finished_user_locks()
+        user_lock: Optional[locks.DistributedLock] = None
         try:
             request_element = queue.get()
             if request_element is None:
-                time.sleep(0.1)
+                time.sleep(
+                    _HEAVY_IDLE_POLL_SECONDS if heavy else _IDLE_POLL_SECONDS)
                 return
             request_id, ignore_return_value, _ = request_element
-            request = api_requests.get_request(request_id, fields=['status'])
+            fields = ['status', 'created_at']
+            if heavy:
+                fields += ['user_id', 'name']
+            request = api_requests.get_request(request_id, fields=fields)
             assert request is not None, f'Request with ID {request_id} is None'
             if request.status == api_requests.RequestStatus.CANCELLED:
                 return
+            # Identifies the row this run starts from; see handle_task_result.
+            created_at = request.created_at
+            if heavy:
+                may_run, user_lock = self._lock_user(request.user_id,
+                                                     request.name)
+                if not may_run:
+                    queue.put(request_element)
+                    time.sleep(_HEAVY_USER_BUSY_BACKOFF_SECONDS)
+                    return
             del request
             logger.info(f'[{self}] Submitting request: {request_id}')
             # Start additional process to run the request, so that it can be
@@ -518,14 +644,12 @@ class RequestWorker:
                 self.num_db_connections_per_worker)
             # Decrement the free executor count when a request starts
             if metrics_utils.METRICS_ENABLED:
-                if self.schedule_type == api_requests.ScheduleType.LONG:
-                    metrics_utils.SKY_APISERVER_LONG_EXECUTORS.dec()
-                elif self.schedule_type == api_requests.ScheduleType.SHORT:
-                    metrics_utils.SKY_APISERVER_SHORT_EXECUTORS.dec()
+                self._executors_gauge().dec()
             # Monitor the result of the request execution.
             try:
                 threading.Thread(target=self.handle_task_result,
-                                 args=(fut, request_element),
+                                 args=(fut, request_element, user_lock,
+                                       created_at),
                                  daemon=True).start()
             except Exception:  # pylint: disable=broad-except
                 # handle_task_result owns the matching increment, so a thread
@@ -533,6 +657,8 @@ class RequestWorker:
                 # the process.
                 self._mark_executor_free()
                 raise
+            # handle_task_result hands the lock back once the request ends.
+            user_lock = None
 
             logger.info(f'[{self}] Submitted request: {request_id}')
         except (Exception, SystemExit) as e:  # pylint: disable=broad-except
@@ -541,6 +667,9 @@ class RequestWorker:
                 f'[{self}] Error processing request: '
                 f'{request_id if "request_id" in locals() else ""} '
                 f'{common_utils.format_exception(e, use_bracket=True)}')
+        finally:
+            if user_lock is not None:
+                self._release_user_lock(user_lock)
 
     def _mark_executor_free(self) -> None:
         """Increment the free-executor gauge for this worker's schedule type.
@@ -551,13 +680,23 @@ class RequestWorker:
         """
         if not metrics_utils.METRICS_ENABLED:
             return
-        if self.schedule_type == api_requests.ScheduleType.LONG:
-            metrics_utils.SKY_APISERVER_LONG_EXECUTORS.inc()
-        elif self.schedule_type == api_requests.ScheduleType.SHORT:
-            metrics_utils.SKY_APISERVER_SHORT_EXECUTORS.inc()
+        self._executors_gauge().inc()
 
-    def handle_task_result(self, fut: concurrent.futures.Future,
-                           request_element: Tuple[str, bool, bool]) -> None:
+    def handle_task_result(self,
+                           fut: concurrent.futures.Future,
+                           request_element: Tuple[str, bool, bool],
+                           user_lock: Optional[locks.DistributedLock] = None,
+                           created_at: Optional[float] = None) -> None:
+        """Record the outcome of a request run.
+
+        Args:
+            fut: The future of the run.
+            request_element: The queue element the run was started from.
+            user_lock: The user lock the run holds, if any.
+            created_at: ``created_at`` of the request row when the run was
+                started. If the pool breaks, the request is failed and
+                re-queued only while its row still has this value.
+        """
         try:
             try:
                 fut.result()
@@ -568,16 +707,23 @@ class RequestWorker:
                 # during the wait, instead of staying decremented until the
                 # request finishes or reschedules.
                 self._mark_executor_free()
+                if user_lock is not None:
+                    self._finished_user_locks.put(user_lock)
         except concurrent.futures.process.BrokenProcessPool as e:
             # Happens when the worker process dies unexpectedly, e.g. OOM
             # killed.
             request_id, _, retryable = request_element
-            # Ensure the request status.
-            api_requests.set_request_failed(request_id, e)
+            # Ensure the request status; a cancelled request stays cancelled.
+            # Another server sharing the request table may have taken over
+            # the request and created its row again (e.g. an internal daemon
+            # handed over during a rolling update). Failing or re-queueing
+            # that row would hit the other server's run, so leave it alone.
+            failed = api_requests.set_request_failed_if_active(
+                request_id, e, created_at=created_at)
             logger.error(
                 f'Request {request_id} failed to get processed '
                 f'{common_utils.format_exception(e, use_bracket=True)}')
-            if retryable:
+            if retryable and failed:
                 # If the request is retryable and disrupted by broken
                 # process pool, reschedule it immediately to get it
                 # retried in the new process pool.
@@ -709,18 +855,15 @@ class RequestWorker:
             executor = process.BurstableExecutor(
                 garanteed_workers=self.garanteed_parallelism,
                 burst_workers=self.burstable_parallelism,
+                warm_start=eager_workers_enabled(),
+                name=proc_group,
                 initializer=executor_initializer,
                 initargs=(proc_group, clean_env_module.get_clean_server_env()))
             # Initialize the appropriate gauge for the number of free executors
             total_executors = (self.garanteed_parallelism +
                                self.burstable_parallelism)
             if metrics_utils.METRICS_ENABLED:
-                if self.schedule_type == api_requests.ScheduleType.LONG:
-                    metrics_utils.SKY_APISERVER_LONG_EXECUTORS.set(
-                        total_executors)
-                elif self.schedule_type == api_requests.ScheduleType.SHORT:
-                    metrics_utils.SKY_APISERVER_SHORT_EXECUTORS.set(
-                        total_executors)
+                self._executors_gauge().set(total_executors)
             while not self._cancel_event.is_set():
                 self.process_request(executor, queue)
         # TODO(aylei): better to distinct between KeyboardInterrupt and SIGTERM.
@@ -832,7 +975,7 @@ _REQUEST_ENV_VARS_DENYLIST = frozenset({
     kubernetes_adaptor.IN_CLUSTER_CONTEXT_NAME_ENV_VAR,
 })
 
-# The only env vars honored from a request that did not come from loopback:
+# The only env vars honored from a request that is not a trusted local one:
 # identity, usage attribution and this request's own logging. Every other var
 # configures the server itself and must come from the server.
 _REMOTE_REQUEST_ENV_VARS = frozenset({
@@ -847,6 +990,17 @@ _REMOTE_REQUEST_ENV_VARS = frozenset({
     env_options.Options.SUPPRESS_SENSITIVE_LOG.env_key,
     env_options.Options.SHOW_DEBUG_INFO.env_key,
 })
+
+# Usage-attribution values have a fixed shape from every real client (uuid4,
+# 8-hex hash, short client tag). A remote value that does not fit is dropped
+# rather than forwarded, so no later shell or template sink ever sees it.
+_REMOTE_REQUEST_ENV_VALUE_CHECKS: Dict[str, Callable[[str], bool]] = {
+    usage_constants.USAGE_RUN_ID_ENV_VAR: lambda v: re.fullmatch(
+        r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', v) is not None,
+    constants.CLIENT_USER_HASH_ENV_VAR: common_utils.is_valid_user_hash,
+    'SKYPILOT_CLIENT_TYPE': lambda v: re.fullmatch(
+        r'[A-Za-z0-9][A-Za-z0-9._-]{0,31}', v) is not None,
+}
 
 
 def _sanitize_request_env_vars(env_vars: Dict[str, str],
@@ -872,14 +1026,31 @@ def _sanitize_request_env_vars(env_vars: Dict[str, str],
       deployed or network-reachable server they are dropped.
     - Everything else is dropped.
 
-    That is for a request from loopback (the local API server, or a
-    controller calling its own server). A request from anywhere else keeps
+    That is for a trusted local request: the server's own process tree, or a
+    loopback caller of a local-only server. Any other request keeps
     only _REMOTE_REQUEST_ENV_VARS: config paths such as SKYPILOT_CONFIG and
     any other server setting must come from the server, not from a client.
     """
     if not from_loopback:
-        return {
+        allowed = {
             k: v for k, v in env_vars.items() if k in _REMOTE_REQUEST_ENV_VARS
+        }
+        # Defense in depth: these values (identity, usage attribution) flow into
+        # the controller launch script, including the controller task's YAML
+        # `envs:` block, which already escapes them via the sky_yaml_scalar
+        # filter. Reject a value carrying a control or line-break character here
+        # too, as a second layer, rather than forward it.
+        for k, v in allowed.items():
+            if isinstance(
+                    v, str) and common_utils.contains_control_or_line_break(v):
+                raise ValueError(
+                    f'Request environment variable {k!r} contains a control '
+                    'character and will not be forwarded to the server.')
+        return {
+            k: v
+            for k, v in allowed.items()
+            if k not in _REMOTE_REQUEST_ENV_VALUE_CHECKS or
+            (isinstance(v, str) and _REMOTE_REQUEST_ENV_VALUE_CHECKS[k](v))
         }
     # On a loopback single-user server the client and server are the same
     # user, so credential overrides are same-user and allowed; on a deployed or
@@ -966,12 +1137,16 @@ def override_request_env_and_config(
             # TODO(zhwu): we need to make the entire request a context
             # available to the entire request execution, so that we can
             # access info like user through the execution.
+            # No user_type: this is the only writer of a type-NULL user, which
+            # `permission.seed_new_user_role` reads as never authenticated.
             user = models.User(
                 id=request_body.env_vars[constants.USER_ID_ENV_VAR],
                 name=request_body.env_vars[constants.USER_ENV_VAR])
             if not authenticated:
-                _, user = global_user_state.add_or_update_user(user,
-                                                               return_user=True)
+                # Client-asserted identity: it may rename only rows no login
+                # created; a logged-in user's row keeps its name.
+                _, user = global_user_state.add_or_update_user(
+                    user, return_user=True, allow_rename=True)
                 _seed_role_if_missing(user.id)
             using_remote_api_server = request_body.using_remote_api_server
 
@@ -986,6 +1161,8 @@ def override_request_env_and_config(
             sync_refresh=sync_refresh)
         logger.debug(
             f'override path: {request_body.override_skypilot_config_path}')
+        # A new request: forget any workspace left on this (reused) thread.
+        skypilot_config.clear_active_workspace()
         with skypilot_config.override_skypilot_config(
                 request_body.override_skypilot_config,
                 request_body.override_skypilot_config_path,
@@ -1225,6 +1402,8 @@ def _request_execution_wrapper(request_id: str,
             original_stderr = None
 
     request_name = None
+    # A heavy request runs in a process of its own, which exits afterwards.
+    one_request_process = False
     # Set _in_request_execution inside the try so `finally` always clears it,
     # even if a SIGTERM lands before any wrapper code runs.
     global _in_request_execution  # pylint: disable=global-statement
@@ -1249,6 +1428,8 @@ def _request_execution_wrapper(request_id: str,
             request_task.status_msg = None
             func = request_task.entrypoint
             request_name = request_task.name
+            one_request_process = (
+                request_task.schedule_type == api_requests.ScheduleType.HEAVY)
 
         # Store copies of the original stdout and stderr file descriptors
         # We do this in two steps because we should make sure to restore the
@@ -1345,16 +1526,18 @@ def _request_execution_wrapper(request_id: str,
         try:
             # Capture the peak RSS while the request's result is still
             # referenced.
-            peak_rss = max(proc.memory_info().rss, metrics_lib.peak_rss_bytes)
+            peak_rss = max(proc.memory_info().rss, metrics_lib.latest_rss_bytes)
             # Unreference the request's payload and result before
             # release_memory() so that their memory can be returned too.
             return_value = request_task = None
             # Clear request level cache to release all memory used by the
             # request.
             annotations.clear_request_level_cache()
-            _maybe_release_memory(proc)
+            if not one_request_process:
+                _maybe_release_memory(proc)
             if request_name is not None:
-                _record_memory_metrics(request_name, proc, rss_begin, peak_rss)
+                _record_memory_metrics(request_name, proc, rss_begin, peak_rss,
+                                       one_request_process)
         except Exception as e:  # pylint: disable=broad-except
             logger.error(f'Failed to record memory metrics: '
                          f'{common_utils.format_exception(e)}')
@@ -1398,9 +1581,20 @@ def _maybe_release_memory(proc: psutil.Process) -> None:
 _first_request = True
 
 
-def _record_memory_metrics(request_name: str, proc: psutil.Process,
-                           rss_begin: int, peak_rss: int) -> None:
-    """Record the memory metrics for a request."""
+def _record_memory_metrics(request_name: str,
+                           proc: psutil.Process,
+                           rss_begin: int,
+                           peak_rss: int,
+                           one_request_process: bool = False) -> None:
+    """Record the memory metrics for a request.
+
+    A process that runs one request records its peak, which includes loading
+    the sky core modules, and no RSS increment, which it returns on exit.
+    """
+    if one_request_process:
+        metrics_utils.SKY_APISERVER_REQUEST_MEMORY_USAGE_BYTES.labels(
+            name=request_name).observe(max(peak_rss - rss_begin, 0))
+        return
     # Do not record full memory delta for the first request as it
     # will loads the sky core modules and make the memory usage
     # estimation inaccurate.
@@ -1645,10 +1839,10 @@ def stamp_request_body(request_body: payloads.RequestBody,
                 f'Invalid user id: {user_id!r}.')
     if is_skypilot_system:
         user_id = constants.SKYPILOT_SYSTEM_USER_ID
-        global_user_state.add_or_update_user(
-            models.User(id=user_id,
-                        name=user_id,
-                        user_type=models.UserType.SYSTEM.value))
+        system_user = models.User(id=user_id,
+                                  name=user_id,
+                                  user_type=models.UserType.SYSTEM.value)
+        global_user_state.add_or_update_user(system_user, allow_rename=True)
     # Capture the client's API version from the FastAPI dispatch context
     # into the request body so it survives the process boundary into the
     # worker that runs the request. APIVersionMiddleware set the
@@ -1664,7 +1858,7 @@ def stamp_request_body(request_body: payloads.RequestBody,
     # visible, and stamp it so the worker can enforce it. Overwrite
     # unconditionally — a client-supplied value must never be trusted.
     request_body.workspace_access = workspace_access.for_current_request()
-    # Same again for whether the request came from loopback; it decides which
+    # Same again for whether this is a trusted local request; it decides which
     # client env vars and config overrides the worker honors.
     request_body.from_loopback = loopback.get_request_from_loopback()
     impersonator = caller_usage.impersonator()
@@ -1762,6 +1956,10 @@ async def schedule_request_async(
     """
     caller_usage.mark_request_scheduled()
     user_id = stamp_request_body(request_body, auth_user, is_skypilot_system)
+    if (schedule_type == api_requests.ScheduleType.SHORT and
+            heavy_requests.enabled() and
+            heavy_requests.is_heavy(request_name, request_body)):
+        schedule_type = api_requests.ScheduleType.HEAVY
     mode = ExecutionMode.QUEUE
     if (_execution_policy is not None and precondition is None and
             not retryable):
@@ -1922,4 +2120,15 @@ def start(
                                  config=config.short_worker_config)
     short_worker.run_in_background()
     workers.append(short_worker)
+
+    # Start a worker for heavy requests. With the heavy pool disabled it still
+    # runs one process at a time, for requests queued while it was enabled.
+    heavy_config = dataclasses.replace(
+        config.heavy_worker_config,
+        burstable_parallelism=max(
+            1, config.heavy_worker_config.burstable_parallelism))
+    heavy_worker = RequestWorker(schedule_type=api_requests.ScheduleType.HEAVY,
+                                 config=heavy_config)
+    heavy_worker.run_in_background()
+    workers.append(heavy_worker)
     return queue_server, workers

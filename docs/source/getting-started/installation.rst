@@ -6,12 +6,14 @@
 Installation
 ============
 
+SkyPilot can be set up with the steps below, or you can ask your AI agent (Claude Code, Codex, etc.) to do it for you:
+
+.. code-block:: text
+
+   Read https://docs.skypilot.ai/en/latest/getting-started/installation.html.md and set up SkyPilot for me, including the SkyPilot skill.
+
 Install SkyPilot
 ----------------
-
-.. tip::
-
-   To use SkyPilot with AI agent (Claude Code, Codex, etc.), install :ref:`SkyPilot Skill <skill>` to give your agent full SkyPilot expertise.
 
 SkyPilot supports installation with ``uv`` or ``pip``.
 
@@ -67,6 +69,16 @@ SkyPilot supports installation with ``uv`` or ``pip``.
       # install dependencies for the clouds you want to use
       pip install "skypilot[kubernetes,aws,gcp]"
 
+.. note::
+
+  ``pip install skypilot`` installs the SkyPilot client only, which can connect
+  to a :ref:`remote API server <sky-api-server-remote>`.
+
+  To run SkyPilot on your own machine, which starts a local API server, install
+  it with the clouds you want to use, e.g.
+  ``pip install "skypilot[kubernetes,aws,gcp]"``. Every cloud extra includes the
+  API server; to install the API server without any cloud, use
+  ``pip install "skypilot[server]"``.
 
 .. dropdown:: Install SkyPilot from nightly build or source
 
@@ -136,6 +148,21 @@ SkyPilot supports installation with ``uv`` or ``pip``.
 
 Alternatively, we also provide a :ref:`Docker image <docker-image>` as a quick way to try out SkyPilot.
 
+.. _install-skill:
+
+Install SkyPilot skill
+----------------------
+
+The :ref:`SkyPilot skill <skill>` teaches your AI agent (Claude Code, Codex, etc.) how to launch clusters, run jobs, and serve models with SkyPilot.
+
+Just tell your agent:
+
+.. code-block:: text
+
+   Fetch and follow https://docs.skypilot.ai/en/latest/getting-started/skill.html.md to install the SkyPilot skill.
+
+Restart the agent afterwards so it loads the skill.
+
 Run locally or connect to a remote API server
 ---------------------------------------------
 
@@ -194,9 +221,27 @@ If your team has set up a :ref:`SkyPilot remote API server <sky-api-server>`, co
 
 .. code-block:: shell
 
-  sky api login
+  sky api login -e <API_SERVER_ENDPOINT>
 
 There is no need to install any dependencies locally.
+
+.. tip::
+
+  On a machine without a browser (an SSH session, a container, or an AI agent), add ``--no-browser``:
+
+  .. code-block:: shell
+
+    # AI agents: run this in the background, then show the printed URL to the
+    # user right away. It blocks until they click Authorize (up to 5 minutes).
+    sky api login -e <API_SERVER_ENDPOINT> --no-browser
+
+  SkyPilot prints a URL. Open it in a browser on any device and click **Authorize**; the command finishes once you do.
+
+  If it times out, run it again. If it instead prints a ``/token`` URL and asks you to paste a token (older API servers), open that URL, copy the token, and pass it on stdin:
+
+  .. code-block:: shell
+
+    echo <TOKEN> | sky api login -e <API_SERVER_ENDPOINT> --no-browser
 
 See :ref:`sky-api-server-connect` for more details.
 
@@ -1017,6 +1062,23 @@ The :code:`~/.oci/config` file should contain the following fields:
   # Note that we should avoid using full home path for the key_file configuration, e.g. use ~/.oci instead of /home/username/.oci
   key_file=~/.oci/oci_api_key.pem
 
+Profiles created by :code:`oci session authenticate` (session-token authentication, the usual choice for federated / SSO logins) are supported too. Such a profile has no :code:`user`; instead it carries :code:`security_token_file` and a session :code:`key_file` (with that key's :code:`fingerprint`), and SkyPilot signs requests with the session token just like :code:`oci --auth security_token` does. The CLI writes absolute paths, for example:
+
+.. code-block:: text
+
+  [DEFAULT]
+  fingerprint=aa:bb:cc:dd:ee:ff:gg:hh:ii:jj:kk:ll:mm:nn:oo:pp
+  key_file=/home/username/.oci/sessions/DEFAULT/oci_api_key.pem
+  tenancy=ocid1.tenancy.oc1..aaaaaaaa
+  region=us-sanjose-1
+  security_token_file=/home/username/.oci/sessions/DEFAULT/token
+
+There is no need to edit these paths: when the files are under your home directory, SkyPilot copies them to the same place under the home directory on the cluster and adjusts the paths in the copied config.
+
+Session tokens expire after about an hour. Run :code:`oci session refresh --profile <name>` (or :code:`oci session authenticate` again) before launching; :code:`sky check oci` reports an expired token. The token is copied to the cluster together with the config and is not refreshed there, so operations the cluster runs on its own behalf stop working once that copy has expired: autostop, and, for a :ref:`managed jobs <managed-jobs>` or :ref:`SkyServe <sky-serve>` controller, launching, recovering and tearing down OCI clusters. SkyPilot warns when a controller is launched with such a profile; use an API-key profile for long-running controllers.
+
+To use a profile other than :code:`DEFAULT`, set :code:`oci_config_profile` in :code:`~/.sky/config.yaml` (see below).
+
 By default, the provisioned nodes will be in the root `compartment <https://docs.oracle.com/en/cloud/foundation/cloud_architecture/governance/compartments.html>`__. To specify the `compartment <https://docs.oracle.com/en/cloud/foundation/cloud_architecture/governance/compartments.html>`_ other than root, create/edit the file :code:`~/.sky/config.yaml`, put the compartment's OCID there, as the following:
 
 .. code-block:: text
@@ -1025,6 +1087,8 @@ By default, the provisioned nodes will be in the root `compartment <https://docs
     region_configs:
       default:
         compartment_ocid: ocid1.compartment.oc1..aaaaaaaa......
+        # Optional: the ~/.oci/config profile to use (defaults to DEFAULT).
+        oci_config_profile: DEFAULT
 
 OCI also offers `Object Storage <https://www.oracle.com/cloud/storage/object-storage/>`__, which supports both a native API and an `S3-compatible API <https://docs.oracle.com/en-us/iaas/Content/Object/Tasks/s3compatibleapi.htm>`__.
 SkyPilot can download/upload data to OCI buckets and mount them as local filesystem on clusters launched by SkyPilot. To set up OCI Object Storage, first create a `Customer Secret Key <https://docs.oracle.com/en-us/iaas/Content/Identity/Tasks/managingcredentials.htm#create-secret-key>`_ from the OCI console.

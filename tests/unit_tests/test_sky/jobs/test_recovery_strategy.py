@@ -375,6 +375,41 @@ async def test_launch_parks_and_reattaches_without_teardown(monkeypatch):
     executor._cleanup_cluster.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ('recorded_blob_id', 'needs_local', 'launched_blob_id'),
+    [
+        # Staged to a bucket at submit: no blob was recorded.
+        (None, False, None),
+        # No bucket: the sources are inside the blob.
+        ('b' * 64, True, 'b' * 64),
+        # Recorded before submit stopped recording blobs of staged jobs.
+        ('b' * 64, False, None),
+    ])
+@pytest.mark.asyncio
+async def test_launch_passes_the_blob_only_when_sources_are_local(
+        monkeypatch, recorded_blob_id, needs_local, launched_blob_id):
+    executor = _make_launch_executor()
+    executor.file_mounts_blob_id = recorded_blob_id
+    patches = _patch_launch_environment(monkeypatch)
+    executor._await_launch_request = mock.AsyncMock(return_value=None)
+    monkeypatch.setattr(recovery_strategy.server_common,
+                        'dag_requires_local_file_mounts',
+                        lambda dag: needs_local)
+    resolve_blob_dir = mock.MagicMock()
+    monkeypatch.setattr(recovery_strategy.server_common, 'resolve_blob_dir',
+                        resolve_blob_dir)
+
+    await executor._launch(max_retry=1, raise_on_failure=True)
+
+    assert (patches.sdk_launch.call_args.kwargs['_file_mounts_blob_id'] ==
+            launched_blob_id)
+    if launched_blob_id is None:
+        resolve_blob_dir.assert_not_called()
+    else:
+        resolve_blob_dir.assert_called_once()
+        assert resolve_blob_dir.call_args.args[0] == launched_blob_id
+
+
 @pytest.mark.asyncio
 async def test_launch_skips_api_start_inside_api_server(monkeypatch):
     """A consolidation-mode controller (IS_SKYPILOT_SERVER set) must not call
@@ -2044,6 +2079,25 @@ async def test_infeasible_request_fails_prechecks(monkeypatch):
         await executor._launch(max_retry=None, raise_on_failure=True)
 
 
+@pytest.mark.parametrize('raise_on_failure', [True, False])
+@pytest.mark.asyncio
+async def test_queue_not_allowed_fails_prechecks(monkeypatch, raise_on_failure):
+    """A disallowed queue fails the launch, in recovery too, without retry."""
+    executor = _make_launch_executor()
+    _patch_launch_environment(monkeypatch)
+    executor._await_launch_request = mock.AsyncMock(side_effect=[
+        _through_request_store(
+            exceptions.QueueNotAllowedError(
+                "Queue 'b' is not allowed in workspace 'w'."))
+    ])
+
+    with pytest.raises(exceptions.ProvisionPrechecksError) as e:
+        await executor._launch(max_retry=None,
+                               raise_on_failure=raise_on_failure)
+
+    assert "Queue 'b' is not allowed" in str(e.value.reasons[0])
+
+
 @pytest.mark.asyncio
 async def test_pool_no_cluster_is_not_an_unknown_error(monkeypatch):
     """The commonest benign state must not read as an unknown launch error.
@@ -2411,3 +2465,41 @@ def test_fixed_submit_reasons_are_exempt_from_the_metric_cap():
         with metrics_utils._launch_retry_kinds_lock:
             metrics_utils._launch_retry_kinds.clear()
             metrics_utils._launch_retry_kinds.update(saved)
+
+
+@pytest.mark.asyncio
+async def test_launch_instance_links_filter_by_cluster_name_on_cloud(
+        monkeypatch):
+    """Instance links must filter by the name the VMs are labeled with.
+
+    The cloud label/tag holds cluster_name_on_cloud, which is truncated and
+    hashed for long names, so a link built from the display name matches no
+    instances.
+    """
+    from sky.provision import common as provision_common
+
+    executor = _make_launch_executor()
+    _patch_launch_environment(monkeypatch)
+    executor._await_launch_request = mock.AsyncMock(return_value=None)
+    executor.cluster_name = 'a-very-long-managed-job-name-train-b1-16'
+    name_on_cloud = 'a-very-long-mana-90-68589c4a'
+    handle = types.SimpleNamespace(
+        cluster_name=executor.cluster_name,
+        cluster_name_on_cloud=name_on_cloud,
+        cached_cluster_info=provision_common.ClusterInfo(
+            instances={},
+            head_instance_id=None,
+            provider_name='gcp',
+            provider_config={'project_id': 'my-project'}))
+    monkeypatch.setattr(recovery_strategy.global_user_state,
+                        'get_handle_from_cluster_name', lambda name: handle)
+    update_links = mock.AsyncMock()
+    monkeypatch.setattr(recovery_strategy.state, 'update_links_async',
+                        update_links)
+
+    await executor._launch(max_retry=1, raise_on_failure=True)
+
+    update_links.assert_awaited_once()
+    url = update_links.await_args.args[2]['GCP Instances']
+    assert f'ray-cluster-name_3A{name_on_cloud}_5C' in url
+    assert executor.cluster_name not in url

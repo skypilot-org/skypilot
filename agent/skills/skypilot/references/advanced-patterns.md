@@ -379,7 +379,7 @@ envs:
   HF_HUB_ENABLE_HF_TRANSFER: "1"
 
 setup: |
-  pip install "ray[default,train]" torch transformers
+  pip install "ray[default,train]<2.61" torch transformers
 
 run: |
   head_ip=$(echo "$SKYPILOT_NODE_IPS" | head -n1)
@@ -1260,7 +1260,7 @@ Connect to a remote API server:
 sky api login -e https://skypilot.example.com
 
 # Service account token login
-sky api login -e https://skypilot.example.com --token sky_abc123...
+sky api login -e https://skypilot.example.com --token "${TOKEN:?set TOKEN first}"
 ```
 
 Check the current connection:

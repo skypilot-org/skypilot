@@ -3,7 +3,11 @@ import datetime
 from typing import Optional
 from unittest import mock
 
+import pytest
+
 from sky.provision.kubernetes import instance as k8s_instance
+
+pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
 
 _PROVIDER_CONFIG = {'namespace': 'sky-ns', 'context': 'my-ctx'}
 

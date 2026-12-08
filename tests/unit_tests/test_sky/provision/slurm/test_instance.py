@@ -2089,8 +2089,8 @@ def test_create_keeps_staging_and_readiness_in_native_lifecycle(
                                     prev_cluster_ever_up=restoring)
     client = mock.MagicMock()
     client.query_jobs.side_effect = [[], ['123'] if existing else []]
+    client.get_job_fields.return_value = {'JobState': 'RUNNING'}
     client.get_job_nodes.return_value = (['node'], ['10.0.0.1'])
-    client.submit_job.return_value = '123'
     client.get_remote_home_dir.return_value = '/home/owner'
     runner = mock.MagicMock()
     runner.get_remote_home_dir.return_value = '/home/different-login'
@@ -2115,29 +2115,13 @@ def test_create_keeps_staging_and_readiness_in_native_lifecycle(
     wait_nodes = mock.Mock(side_effect=lambda *_a, **_k: events.append('nodes'))
     ready = mock.Mock(side_effect=lambda *_: events.append('ready'))
     monkeypatch.setattr(instance, '_wait_for_job_ready', ready)
+    check = mock.Mock(side_effect=lambda *_: events.append('check'))
+    monkeypatch.setattr(instance, '_release_if_request_kept', check)
     renderer = mock.Mock(
         side_effect=lambda **_: events.append('render') or '#!/bin/bash\n')
     stage = mock.Mock(side_effect=lambda *_: events.append('stage'))
-    prepared = []
-    prepare = instance.prepare_provision_script_inputs
-
-    def capture_prepare(*args, **kwargs):
-        result = prepare(*args, **kwargs)
-        prepared.append(result)
-        return result
-
-    monkeypatch.setattr(instance, 'prepare_provision_script_inputs',
-                        capture_prepare)
-    submitted_argv = []
-
-    def submit(partition, _name, path):
-        events.append('submit')
-        submitted_argv.append(
-            instance.slurm.SlurmClient.build_submit_command(
-                partition, path, client.get_remote_home_dir()))
-        return '123'
-
-    client.submit_job.side_effect = submit
+    client.submit_job.side_effect = lambda *_, **_kwargs: (events.append(
+        'submit') or '123')
 
     record = instance.create_virtual_instance(
         'test',
@@ -2152,28 +2136,30 @@ def test_create_keeps_staging_and_readiness_in_native_lifecycle(
 
     assert record.head_instance_id == 'job123-node'
     wait_nodes.assert_called_once_with(client, '123', 60, 'dev', mock.ANY)
-    ready.assert_called_once_with(
-        runner, client, '123',
-        '/shared/sky/.sky_clusters/test/.sky_sbatch_ready',
-        '/shared/sky/.sky_provision/slurm-123.out')
     if existing:
-        assert events == ['nodes', 'ready']
+        assert events == ['nodes']
         renderer.assert_not_called()
         stage.assert_not_called()
         client.submit_job.assert_not_called()
+        ready.assert_not_called()
+        check.assert_not_called()
         assert record.created_instance_ids == []
-        assert prepared == []
         client.get_remote_home_dir.assert_not_called()
     else:
         expected = ['render'] + (['cleanup'] if restoring else [])
-        assert events == expected + ['stage', 'submit', 'nodes', 'ready']
+        assert events == expected + [
+            'stage', 'submit', 'check', 'nodes', 'ready'
+        ]
+        ready.assert_called_once_with(
+            runner, client, '123',
+            '/shared/sky/.sky_clusters/test/.sky_sbatch_ready',
+            '/shared/sky/.sky_provision/slurm-123.out')
+        client.submit_job.assert_called_once_with(
+            'dev', 'test', '/shared/sky/.sky_provision/test.sh', hold=True)
         stage.assert_called_once_with(runner, '/shared/sky/.sky_clusters/test')
-        inputs, argv = prepared[0]
-        assert renderer.call_args.kwargs == {
-            **inputs, 'snapshot_manifest': {} if restoring else None
-        }
-        assert inputs['remote_home_dir'] == '/home/owner'
-        assert submitted_argv == [argv]
+        assert renderer.call_args.kwargs['snapshot_manifest'] == (
+            {} if restoring else None)
+        assert renderer.call_args.kwargs['remote_home_dir'] == '/home/owner'
         runner.get_remote_home_dir.assert_not_called()
 
 
@@ -2184,12 +2170,108 @@ def test_accelerator_count_is_shared_with_provisioner_policy(raw, expected):
                                           }) == expected
 
 
-def test_preview_and_submission_share_submit_argv():
-    assert instance.slurm.SlurmClient.build_submit_command(
-        'dev', '/shared/sky/provision script.sh', '/home/test user') == [
-            'sbatch', '--partition=dev', '--chdir=/home/test user',
-            '/shared/sky/provision script.sh'
-        ]
+@pytest.mark.parametrize('slurm_cpus', [2, 4])
+def test_preview_matches_uploaded_script_and_held_submission(
+        monkeypatch, slurm_cpus):
+    provider = dict(_PROVIDER_CONFIG,
+                    cluster='test',
+                    partition='dev',
+                    provision_timeout=60,
+                    sky_base_dir='/shared/sky')
+    config = common.ProvisionConfig(provider_config=provider,
+                                    authentication_config={},
+                                    docker_config={},
+                                    node_config={
+                                        'cpus': '1.25',
+                                        'memory': 8,
+                                        'sbatch_options': {
+                                            'account': 'research'
+                                        }
+                                    },
+                                    count=2,
+                                    tags={},
+                                    resume_stopped_nodes=False,
+                                    ports_to_open_on_launch=None)
+    client = instance.slurm.SlurmClient(ssh_host='localhost',
+                                        ssh_port=22,
+                                        ssh_user='testuser')
+    monkeypatch.setattr(client, 'get_remote_home_dir',
+                        lambda: '/home/test user')
+    monkeypatch.setattr(client, 'query_jobs', lambda *_: [])
+    monkeypatch.setattr(
+        client, 'get_job_nodes', lambda *_:
+        (['node1', 'node2'], ['10.0.0.1', '10.0.0.2']))
+    run_slurm = mock.Mock(side_effect=[
+        (0, 'Submitted batch job 123\n', ''),
+        (0, f'JobState=PENDING Reason=JobHeldUser Priority=0 NumNodes=2-2 '
+         f'CPUs/Task={slurm_cpus} MinCPUsNode=2\n', ''),
+        (0, '', ''),
+    ])
+    monkeypatch.setattr(client, '_run_slurm_cmd', run_slurm)
+    runner = mock.Mock()
+    runner.run.return_value = (0, '', '')
+    runner.command_as_user.side_effect = shlex.join
+    uploaded = {}
+
+    def capture_upload(src, dst, *, up, stream_logs):
+        assert up and not stream_logs
+        uploaded[dst] = Path(src).read_text()
+
+    runner.rsync.side_effect = capture_upload
+    make_runner = mock.Mock(return_value=runner)
+    monkeypatch.setattr(instance, '_make_login_node_runner', make_runner)
+    monkeypatch.setattr(instance, '_resolve_skypilot_runtime_dir',
+                        lambda *_: '/tmp/runtime')
+    monkeypatch.setattr(instance.slurm_utils, 'get_proctrack_type',
+                        lambda _: 'cgroup')
+    record_allocation = mock.Mock()
+    monkeypatch.setattr(instance, '_record_allocation', record_allocation)
+    monkeypatch.setattr(instance, '_record_nodes_allocated', mock.Mock())
+    wait_nodes = mock.Mock()
+    partition = instance.slurm.SlurmPartition('dev', False, 3600, None)
+
+    inputs, preview_argv = instance.prepare_provision_script_inputs(
+        'test', config, client=client, partition_info=partition)
+    preview_script = instance.render_provision_script(**inputs)
+
+    assert preview_argv == [
+        'sbatch', '--partition=dev', '--chdir=/home/test user', '--hold',
+        '/shared/sky/.sky_provision/test.sh'
+    ]
+    assert '#SBATCH --nodes=2\n' in preview_script
+    assert '#SBATCH --cpus-per-task=2\n' in preview_script
+    assert '#SBATCH --account=research\n' in preview_script
+    make_runner.assert_not_called()
+    run_slurm.assert_not_called()
+
+    def launch():
+        return instance.create_virtual_instance('test',
+                                                'test',
+                                                'test',
+                                                config,
+                                                client=client,
+                                                wait_for_job_nodes=wait_nodes,
+                                                partition_info=partition)
+
+    check_shape = mock.call(['scontrol', 'show', 'job', '--oneliner', '123'])
+    if slurm_cpus == 2:
+        record = launch()
+        assert record.created_instance_ids == ['job123-node1', 'job123-node2']
+        final_cmd = ['scontrol', 'release', '123']
+        wait_nodes.assert_called_once()
+    else:
+        with pytest.raises(exceptions.ProvisionUnsupportedError,
+                           match='4 CPUs per task instead of the 2 requested'):
+            launch()
+        final_cmd = ['scancel', '123']
+        record_allocation.assert_not_called()
+        wait_nodes.assert_not_called()
+
+    assert run_slurm.call_args_list == [
+        mock.call(preview_argv), check_shape,
+        mock.call(final_cmd)
+    ]
+    assert uploaded == {preview_argv[-1]: preview_script}
 
 
 def test_startup_error_transport_round_trips():
@@ -2283,7 +2365,7 @@ def test_preview_preparation_resolves_native_paths_without_lifecycle_writes(
         '/shared/sky', 'test', 'a' * 32)
     assert 'snapshot_manifest' not in inputs
     assert argv == [
-        'sbatch', '--partition=dev', '--chdir=/home/test',
+        'sbatch', '--partition=dev', '--chdir=/home/test', '--hold',
         '/shared/sky/.sky_provision/test.sh'
     ]
     runner.run.assert_not_called()
@@ -2295,9 +2377,8 @@ def test_preview_preparation_resolves_native_paths_without_lifecycle_writes(
     'container_prolog', 'container_init_prefix', 'container_init_suffix',
     'apt_install', 'runtime_setup'
 ])
-@pytest.mark.parametrize('terminated', [False, True])
-def test_renderer_requires_newline_terminated_trusted_fragments(
-        field, terminated):
+@pytest.mark.parametrize('fragment', ['', 'true', 'true\n'])
+def test_renderer_validates_trusted_fragments(field, fragment):
     inputs = dict(cluster_name_on_cloud='test',
                   resources={
                       'cpus': 1,
@@ -2312,14 +2393,17 @@ def test_renderer_requires_newline_terminated_trusted_fragments(
                   sky_base_dir='/shared/sky',
                   skypilot_runtime_dir='/tmp/runtime',
                   snapshot_dir='/shared/snapshot')
-    inputs[field] = 'true\n' if terminated else 'true'
-    if terminated:
-        assert instance.render_provision_script(
-            **inputs).startswith('#!/bin/bash\n')
-    else:
+    inputs[field] = fragment
+    if field == 'apt_install' and not fragment:
+        with pytest.raises(ValueError, match='apt_install must not be empty'):
+            instance.render_provision_script(**inputs)
+    elif fragment and not fragment.endswith('\n'):
         with pytest.raises(ValueError,
                            match=f'{field} must end with a newline'):
             instance.render_provision_script(**inputs)
+    else:
+        assert instance.render_provision_script(
+            **inputs).startswith('#!/bin/bash\n')
 
 
 @pytest.mark.parametrize('status', ['installed', 'config-files', 'absent'])
@@ -2361,3 +2445,8 @@ def test_package_fragment_receives_only_missing_packages(
         assert 'INSTALL: rsync\n' in completed.stdout
     else:
         assert 'INSTALL:' not in completed.stdout
+
+
+def test_srun_on_node_does_not_propagate_login_limits():
+    argv = shlex.split(instance._srun_on_node('123', 'node1', 'true'))
+    assert argv[:2] == ['srun', '--propagate=NONE']

@@ -36,7 +36,7 @@ import errno
 import os
 import threading
 import time
-from typing import Dict, Generator, List, Optional
+from typing import Dict, Generator, List, Optional, Tuple
 
 from sky import sky_logging
 from sky.server import constants as server_constants
@@ -61,6 +61,13 @@ EPHEMERAL_STORAGE_REQUEST_ENV_VAR = (
 # against a request would reach zero with room to spare.
 BUDGET_SOURCE_LIMIT = 'limit'
 BUDGET_SOURCE_REQUEST = 'request'
+
+# Share of an enforced budget the server's measured use is kept under.
+# Write admission (available_bytes) admits writes up to it, and the local disk
+# GC (local_disk_gc) deletes data above it. The rest is left for writes the
+# scan does not measure, such as other files in the container's writable
+# layer.
+BUDGET_FRACTION = 0.9
 
 # Work bounds for one scan of one root. The scan is on the metrics refresh
 # path, so it must finish in bounded time no matter how many files a root
@@ -277,21 +284,40 @@ def budget() -> Optional[Budget]:
 def available_bytes() -> Optional[int]:
     """Bytes still writable before this container reaches its budget.
 
-    Measures against the declared allowance -- the limit if there is one,
-    otherwise the request -- so a caller can refuse work that would not
-    fit. Returns None when there is no allowance to check against, and
-    when the walk behind the used-bytes term was partial: subtracting a
-    partial total would overstate what is left.
+    Measures against the declared allowance -- BUDGET_FRACTION of the limit
+    if there is one, otherwise the whole request -- so a caller can refuse
+    work that would not fit. Returns None when there is no allowance to
+    check against, and when the walk behind the used-bytes term was
+    partial: subtracting a partial total would overstate what is left.
+    """
+    measured = _budget_headroom()
+    if measured is None:
+        return None
+    _, headroom = measured
+    return None if headroom is None else max(headroom, 0)
+
+
+def _budget_headroom() -> Optional[Tuple[int, Optional[int]]]:
+    """Returns (allowance, headroom) against the declared budget.
+
+    The headroom is the allowance minus measured use and reservations, and
+    is negative when use is already over the allowance. It is None when the
+    walk was partial, as for available_bytes(); the allowance comes from
+    the declaration alone, so it is known then too. Returns None when no
+    budget is declared.
     """
     declared = budget()
     if declared is None:
         return None
+    allowance = declared.total_bytes
+    if declared.enforced:
+        allowance = int(allowance * BUDGET_FRACTION)
     snapshot = scan()
     if snapshot.truncated:
-        return None
+        return allowance, None
     with _reserved_lock:
         used = snapshot.used_bytes + _reserved_bytes
-    return max(declared.total_bytes - used, 0)
+    return allowance, allowance - used
 
 
 @contextlib.contextmanager
@@ -326,8 +352,25 @@ def _nearest_existing(path: str) -> str:
     return current
 
 
-def available_for_path(path: str) -> Optional[int]:
-    """Bytes writable at *path*, by whichever boundary applies to it.
+@dataclasses.dataclass(frozen=True)
+class PathRoom:
+    """Room for a write at one path; see room_for_path()."""
+    # Bytes still writable by the tightest boundary that applies. Negative
+    # when use is already over the budget's allowance. Only the
+    # filesystem's free space when the budget's use could not be measured.
+    headroom_bytes: int
+    # The budget allowance the path counts against: set only when the path
+    # is charged to this container and a budget is declared, whether or not
+    # its use could be measured.
+    allowance_bytes: Optional[int]
+
+    @property
+    def available_bytes(self) -> int:
+        return max(self.headroom_bytes, 0)
+
+
+def room_for_path(path: str) -> Optional[PathRoom]:
+    """Room for a write at *path*, by whichever boundary applies to it.
 
     A destination the platform does not charge to this container -- a
     persistent volume, say -- is bounded by the free space on its own
@@ -339,12 +382,21 @@ def available_for_path(path: str) -> Optional[int]:
     if not filesystems:
         return None
     filesystem = next(iter(filesystems.values()))
-    bounds = [filesystem.avail_bytes]
+    headroom = filesystem.avail_bytes
+    allowance = None
     if filesystem.charged_to_ephemeral:
-        against_budget = available_bytes()
-        if against_budget is not None:
-            bounds.append(against_budget)
-    return min(bounds)
+        measured = _budget_headroom()
+        if measured is not None:
+            allowance, budget_headroom = measured
+            if budget_headroom is not None:
+                headroom = min(headroom, budget_headroom)
+    return PathRoom(headroom_bytes=headroom, allowance_bytes=allowance)
+
+
+def available_for_path(path: str) -> Optional[int]:
+    """Bytes writable at *path*; see room_for_path(). Never negative."""
+    room = room_for_path(path)
+    return None if room is None else room.available_bytes
 
 
 def used_for_path(path: str) -> Optional[int]:
