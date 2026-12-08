@@ -2196,6 +2196,39 @@ class TestRsyncIgnoreRegression:
         assert not (target / 'data').exists()
         assert (target / 'keep.txt').read_text() == 'payload'
 
+    @pytest.mark.parametrize('rules,files,expected', [
+        pytest.param('*.json\n!src/schema.json\n',
+                     {'src/schema.json', 'generated.json', 'a/src/schema.json'},
+                     {'src/schema.json'},
+                     id='slash-anchors-to-root'),
+        pytest.param('scripts/*\n!scripts/entrypoint.sh\n',
+                     {'scripts/entrypoint.sh', 'scripts/secret.txt'},
+                     {'scripts/entrypoint.sh'},
+                     id='reinclude-within-excluded-contents'),
+        pytest.param('*.log\n!keep.log  \n',
+                     {'keep.log', 'sub/keep.log', 'sub/a.log'},
+                     {'keep.log', 'sub/keep.log'},
+                     id='basename-matches-any-depth'),
+        pytest.param('*.log\n!**/keep.log\n',
+                     {'keep.log', 'sub/keep.log', 'a.log'},
+                     {'keep.log', 'sub/keep.log'},
+                     id='leading-double-star'),
+        pytest.param('data/\n!data/keep.json\n', {'data/keep.json'},
+                     set(),
+                     id='excluded-directory-stays-excluded'),
+    ])
+    def test_gitignore_negation(self, tmp_path, rules, files, expected):
+        source = tmp_path / 'source'
+        self._write(source, '.gitignore', rules)
+        for filename in files:
+            self._write(source, filename)
+        self._git(source, 'init', '-q')
+
+        target = self._sync(source, tmp_path / 'target')
+
+        for filename in files:
+            assert (target / filename).exists() == (filename in expected)
+
     @pytest.mark.parametrize('ignore_location', ['parent', 'global'])
     def test_git_rules_outside_source_do_not_exclude_files(
             self, tmp_path, ignore_location):

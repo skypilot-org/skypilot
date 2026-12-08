@@ -75,7 +75,8 @@ RSYNC_DISPLAY_OPTION = '-Pavz'
 #     subdir downwards
 # Note that "-" is mandatory for rsync and means all patterns in the ignore
 # files are treated as *exclude* patterns.  Non-exclude patterns, e.g., "!
-# do_not_exclude" doesn't work, even though git allows it.
+# do_not_exclude" doesn't work, even though git allows it. For uploads,
+# _negation_rsync_filters() handles them for the root ignore file.
 # TODO(cooperc): Avoid using this, and prefer utils in storage_utils instead for
 # consistency between bucket upload and rsync.
 RSYNC_FILTER_SKYIGNORE = f'--filter=\'dir-merge,- {constants.SKY_IGNORE_FILE}\''
@@ -114,14 +115,28 @@ def validate_username_is_shell_safe(user: str, kind: str) -> None:
 TIMEOUT_RETURNCODE = 124
 
 
-def _skyignore_rsync_filters(
-        skyignore_path: Optional[pathlib.Path]) -> List[str]:
-    """Translate root skyignore negations while leaving matching to rsync."""
-    if skyignore_path is None or not skyignore_path.is_file():
+def _gitignore_to_rsync_pattern(pattern: bytes) -> bytes:
+    """Rewrite a gitignore pattern so that rsync matches the same paths."""
+    # Git drops trailing spaces unless they are escaped.
+    if not pattern.endswith(b'\\ '):
+        pattern = pattern.rstrip(b' ')
+    # '**/foo' matches at any depth, including the root.
+    if pattern.startswith(b'**/'):
+        return pattern[len(b'**/'):]
+    # A slash before the end anchors a gitignore pattern to the directory of
+    # the .gitignore file. Rsync only anchors on a leading slash.
+    if b'/' in pattern.rstrip(b'/') and not pattern.startswith(b'/'):
+        return b'/' + pattern
+    return pattern
+
+
+def _negation_rsync_filters(ignore_path: Optional[pathlib.Path]) -> List[str]:
+    """Translate root ignore file negations, leaving matching to rsync."""
+    if ignore_path is None or not ignore_path.is_file():
         return []
     # Preserve filename bytes, including spaces and Unicode line separators.
     # Only LF and CRLF delimit rules; rsync does not require UTF-8 input.
-    lines = skyignore_path.read_bytes().split(b'\n')
+    lines = ignore_path.read_bytes().split(b'\n')
     patterns = [line[:-1] if line.endswith(b'\r') else line for line in lines]
     patterns = [line for line in patterns if line and not line.startswith(b'#')]
     if not any(
@@ -129,15 +144,18 @@ def _skyignore_rsync_filters(
             for pattern in patterns):
         # Preserve the original dir-merge behavior when no negations are used.
         return []
+    is_gitignore = ignore_path.name == constants.GIT_IGNORE_FILE
     rules = []
-    # Rsync uses the first matching rule; skyignore negations use the last.
+    # Rsync uses the first matching rule; negations use the last.
     for pattern in reversed(patterns):
+        action = b'- '
         if pattern.startswith(b'!'):
+            action = b'+ '
             pattern = pattern[1:]
-            if pattern:
-                rules.append(b'+ ' + pattern)
-        else:
-            rules.append(b'- ' + pattern)
+        if is_gitignore:
+            pattern = _gitignore_to_rsync_pattern(pattern)
+        if pattern:
+            rules.append(action + pattern)
     return [f'--filter={shlex.quote(os.fsdecode(rule))}' for rule in rules]
 
 
@@ -642,10 +660,12 @@ class CommandRunner:
         # The source is a local path, so we need to resolve it.
         resolved_source = pathlib.Path(source).expanduser().resolve()
         skyignore_path = resolved_source / constants.SKY_IGNORE_FILE
+        ignore_path = skyignore_path
         filter_index = len(rsync_command)
         if skyignore_path.exists():
             rsync_command.append(RSYNC_FILTER_SKYIGNORE)
         else:
+            ignore_path = resolved_source / constants.GIT_IGNORE_FILE
             rsync_command.append(RSYNC_FILTER_GITIGNORE)
             if up:
                 # Build --exclude-from argument.
@@ -727,8 +747,8 @@ class CommandRunner:
         backoff = common_utils.Backoff(initial_backoff=5, max_backoff_factor=5)
         assert max_retry > 0, f'max_retry {max_retry} must be positive.'
         timed_out = False
-        rsync_command[filter_index:filter_index] = _skyignore_rsync_filters(
-            skyignore_path if up else None)
+        rsync_command[filter_index:filter_index] = _negation_rsync_filters(
+            ignore_path if up else None)
         command = ' '.join(rsync_command)
         logger.debug(f'Running rsync command: {command}')
         while max_retry >= 0:
