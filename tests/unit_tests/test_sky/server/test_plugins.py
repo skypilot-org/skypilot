@@ -364,6 +364,65 @@ def test_load_plugin_viewer_allowlist(monkeypatch, tmp_path):
     assert plugins.get_plugin_viewer_allowlist() == result
 
 
+def test_load_plugin_viewer_allowlist_marks_holder_reads(monkeypatch, tmp_path):
+    """An entry naming permissions and workspace_independent carries
+    read_permissions; a half-marked or non-plain entry stays a plain read."""
+    module_name = 'sky_test_viewer_allowlist_reads_plugin'
+
+    class ReadsPlugin(plugins.BasePlugin):
+
+        @property
+        def viewer_allowlist(self):
+            return [
+                plugins.RBACRule(path='/plugins/api/nodes/inventory',
+                                 method='POST',
+                                 permission=['node.uncordon', 'node.cordon'],
+                                 workspace_independent=True),
+                # Permission without workspace_independent: ignored.
+                plugins.RBACRule(path='/plugins/api/nodes/metrics',
+                                 method='POST',
+                                 permission='node.cordon'),
+                # Not a plain plugin path: ignored.
+                plugins.RBACRule(path='/plugins/*',
+                                 method='GET',
+                                 permission='node.cordon',
+                                 workspace_independent=True),
+            ]
+
+        def install(self, extension_context):
+            pass
+
+    ReadsPlugin.__module__ = module_name
+    module = types.ModuleType(module_name)
+    module.ReadsPlugin = ReadsPlugin
+    monkeypatch.setitem(sys.modules, module_name, module)
+    config_path = tmp_path / 'plugins.yaml'
+    config_path.write_text(
+        yaml.safe_dump({'plugins': [{
+            'class': f'{module_name}.ReadsPlugin'
+        }]}))
+    monkeypatch.setenv(plugins._PLUGINS_CONFIG_ENV_VAR, str(config_path))
+    monkeypatch.setattr(plugins, '_PLUGIN_VIEWER_ALLOWLIST', [])
+
+    result = plugins.load_plugin_viewer_allowlist()
+
+    assert result == [
+        {
+            'path': '/plugins/api/nodes/inventory',
+            'method': 'POST',
+            'read_permissions': ['node.cordon', 'node.uncordon'],
+        },
+        {
+            'path': '/plugins/api/nodes/metrics',
+            'method': 'POST'
+        },
+        {
+            'path': '/plugins/*',
+            'method': 'GET'
+        },
+    ]
+
+
 def test_load_plugin_viewer_allowlist_default_empty(monkeypatch, tmp_path):
     """Plugins that do not override viewer_allowlist contribute nothing."""
     module_name = 'sky_test_viewer_allowlist_default_plugin'

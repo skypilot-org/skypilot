@@ -6,7 +6,9 @@ route is let through for a user only if every blocklist rule matching the
 request names permissions and the user holds all of them. A route whose
 rules also set `workspace_independent` is admin work on infrastructure: a
 request from an admin or a holder skips the active-workspace check. A route
-that names a permission without it keeps the check.
+that names a permission without it keeps the check. A read a plugin's viewer
+allowlist marks for permission holders skips the check for a user who holds
+any one of its permissions; admins, other users and viewers keep it.
 """
 import asyncio
 import os
@@ -77,7 +79,8 @@ def _service(engine,
              monkeypatch,
              plugin_rules,
              undeclared_rows=(),
-             complete=True):
+             complete=True,
+             reads=()):
     """A service over a real enforcer whose stored policy matches
     `plugin_rules` (list of (path, method, permission) or
     (path, method, permission, workspace_independent)), like startup does.
@@ -85,7 +88,10 @@ def _service(engine,
 
     `undeclared_rows` are (path, method) blocklist rows stored but not
     declared by any plugin this process loaded (a plugin that failed to load
-    here, or a row another replica wrote)."""
+    here, or a row another replica wrote).
+
+    `reads` are (path, method, permissions) viewer-allowlist entries a plugin
+    marks for permission holders (`read_permissions`)."""
     service = permission.PermissionService()
     service.enforcer = casbin.SyncedEnforcer(
         _MODEL_PATH,
@@ -107,7 +113,12 @@ def _service(engine,
             'permission': rule[2],
             'workspace_independent': len(rule) > 3 and rule[3],
         } for rule in plugin_rules])
-    monkeypatch.setattr(service, '_get_plugin_viewer_allowlist', lambda: [])
+    monkeypatch.setattr(
+        service, '_get_plugin_viewer_allowlist', lambda: [{
+            'path': path,
+            'method': method,
+            'read_permissions': list(names),
+        } for path, method, names in reads])
     monkeypatch.setattr(service, '_plugin_rbac_rules_complete',
                         lambda: complete)
     monkeypatch.setattr(service, '_lazy_initialize', lambda: None)
@@ -454,6 +465,81 @@ class TestMaySkipWorkspaceCheck:
             'u1', '/plugins/api/nodes/n1/cordon', 'POST')
 
 
+INVENTORY = '/plugins/api/nodes/inventory'
+NODE_PERMISSIONS = ['node.cordon', 'node.uncordon']
+
+
+class TestHolderReads:
+    """A read a plugin marks for the holders of the work it delegates."""
+
+    def _service(self, engine, monkeypatch):
+        return _service(engine,
+                        monkeypatch, [(CORDON, 'POST', 'node.cordon', True)],
+                        reads=[(INVENTORY, 'POST', NODE_PERMISSIONS)])
+
+    def test_a_holder_reads_without_the_workspace_check(self, engine,
+                                                        monkeypatch, grants):
+        held, _ = grants
+        held['u1'] = {'node.cordon'}
+        service = self._service(engine, monkeypatch)
+        assert service.is_workspace_independent_endpoint(INVENTORY, 'POST')
+        assert service.may_skip_workspace_check('u1', INVENTORY, 'POST')
+
+    def test_any_one_permission_is_enough(self, engine, monkeypatch, grants):
+        held, _ = grants
+        held['u1'] = {'node.uncordon'}
+        service = self._service(engine, monkeypatch)
+        assert service.may_skip_workspace_check('u1', INVENTORY, 'POST')
+
+    def test_admins_other_users_and_viewers_keep_the_check(
+            self, engine, monkeypatch, grants):
+        held, _ = grants
+        # Even holding the permission, a viewer stays read-only and checked.
+        held['v1'] = {'node.cordon'}
+        service = self._service(engine, monkeypatch)
+        for user_id in ('adm', 'u2', 'v1'):
+            assert not service.may_skip_workspace_check(user_id, INVENTORY,
+                                                        'POST'), user_id
+
+    def test_an_unmarked_read_keeps_the_check(self, engine, monkeypatch,
+                                              grants):
+        held, _ = grants
+        held['u1'] = {'node.cordon'}
+        service = self._service(engine, monkeypatch)
+        assert not service.is_workspace_independent_endpoint(
+            '/plugins/api/nodes/metrics', 'POST')
+        assert not service.may_skip_workspace_check(
+            'u1', '/plugins/api/nodes/metrics', 'POST')
+        # Only the marked method.
+        assert not service.may_skip_workspace_check('u1', INVENTORY, 'GET')
+
+    def test_without_an_authorizer_nothing_changes(self, engine, monkeypatch):
+        monkeypatch.setattr(permission, '_permission_authorizer', None)
+        service = self._service(engine, monkeypatch)
+        assert not service.is_workspace_independent_endpoint(INVENTORY, 'POST')
+        assert not service.may_skip_workspace_check('u1', INVENTORY, 'POST')
+
+    def test_an_authorizer_failure_keeps_the_check(self, engine, monkeypatch):
+
+        def broken(user_id, name):
+            raise RuntimeError('down')
+
+        monkeypatch.setattr(permission, '_permission_authorizer', broken)
+        service = self._service(engine, monkeypatch)
+        assert not service.may_skip_workspace_check('u1', INVENTORY, 'POST')
+
+    def test_the_delegated_write_is_unchanged(self, engine, monkeypatch,
+                                              grants):
+        """Marking reads changes nothing for the delegated route itself."""
+        held, _ = grants
+        held['u1'] = {'node.cordon'}
+        service = self._service(engine, monkeypatch)
+        skip = service.may_skip_workspace_check
+        assert skip('u1', '/plugins/api/nodes/n1/cordon', 'POST')
+        assert skip('adm', '/plugins/api/nodes/n1/cordon', 'POST')
+        assert not skip('u2', '/plugins/api/nodes/n1/cordon', 'POST')
+
+
 class TestBlockRules:
 
     def test_built_in_rules_name_no_permission(self, engine, monkeypatch):
@@ -676,3 +762,59 @@ def test_a_delegated_request_from_dispatch_to_execution(engine, monkeypatch,
     access, _ = dispatch_and_run('u2')
     assert access == 'write'
     assert checks == ['write']
+
+
+def test_a_holder_read_from_dispatch_to_execution(engine, monkeypatch, grants):
+    """A marked read through the real permission service, the stamp and the
+    executor: a holder in no workspace runs it without a workspace check;
+    an admin and a user without the permission keep today's read check."""
+    held, _ = grants
+    held['u1'] = {'node.cordon'}
+    service = _service(engine,
+                       monkeypatch, [(CORDON, 'POST', 'node.cordon', True)],
+                       reads=[(INVENTORY, 'POST', NODE_PERMISSIONS)])
+    service._viewer_allowlist.append((INVENTORY, 'POST'))  # pylint: disable=protected-access
+    service._read_only_endpoints.append((INVENTORY, 'POST'))  # pylint: disable=protected-access
+    monkeypatch.setattr(executor.permission, 'permission_service', service)
+    monkeypatch.setattr(workspace_access.permission, 'permission_service',
+                        service)
+    monkeypatch.setattr('sky.server.common.reload_for_new_request', mock.Mock())
+    monkeypatch.setattr('sky.global_user_state.add_or_update_user',
+                        lambda user, return_user=False, **kwargs: (True, user)
+                        if return_user else True)
+    monkeypatch.setattr('sky.global_user_state.get_user',
+                        lambda user_id: models.User(id=user_id, name=user_id))
+    checks = []
+    monkeypatch.setattr(
+        'sky.workspaces.core.reject_request_for_unauthorized_workspace',
+        lambda *args, **kwargs: checks.append(args[1]))
+    monkeypatch.setattr('sky.workspaces.core.resolve_workspace_for_user',
+                        lambda *args, **kwargs: mock.Mock(workspace=None))
+
+    def run_as(user_id):
+        token = workspace_access._request_endpoint.set((INVENTORY, 'POST'))  # pylint: disable=protected-access
+        try:
+            caller = models.User(id=user_id, name=user_id)
+            skip = asyncio.run(executor._may_skip_workspace_check(caller))  # pylint: disable=protected-access
+            body = payloads.RequestBody(
+                env_vars={
+                    constants.USER_ID_ENV_VAR: user_id,
+                    constants.USER_ENV_VAR: user_id,
+                })
+            executor.stamp_request_body(body,
+                                        auth_user=caller,
+                                        skip_workspace_check=skip)
+            with executor.override_request_env_and_config(
+                    body,
+                    request_id='not-a-daemon-uuid',
+                    request_name='plugins.gpu_inventory'):
+                return body.workspace_access
+        finally:
+            workspace_access._request_endpoint.reset(token)  # pylint: disable=protected-access
+
+    assert run_as('u1') == 'none'
+    assert not checks
+    assert run_as('u2') == 'read'
+    assert checks == ['read']
+    assert run_as('adm') == 'read'
+    assert checks == ['read', 'read']

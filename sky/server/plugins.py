@@ -253,6 +253,13 @@ class RBACRule:
             blocklist rule matching it sets this. Leave it unset for a route
             that acts inside a workspace: the workspace check then applies to
             holders and admins as before.
+
+            On a `viewer_allowlist` entry that names a `permission`, it marks
+            a read that holders of that permission need for the work it
+            delegates (the views behind it): a user the authorizer confirms
+            holds any one of the named permissions reads the route without the
+            workspace check. Admins, other users and viewers keep the check.
+            The same path rules as for `permission` apply.
     """
     path: str
     method: str
@@ -777,6 +784,32 @@ def _rule_workspace_independent(class_path: str, rule: RBACRule,
     return True
 
 
+def _independent_read_permissions(class_path: str,
+                                  rule: RBACRule) -> Optional[List[str]]:
+    """For a viewer-allowlist entry: the permissions whose holders (any one of
+    them) read the route without the workspace check, or None.
+
+    Honored only on an entry that names a permission, sets
+    `workspace_independent` and is on a plain plugin path; otherwise the
+    fields are ignored with a warning and the entry stays a plain read.
+    """
+    rule_permission = getattr(rule, 'permission', None)
+    independent = getattr(rule, 'workspace_independent', False) is True
+    if rule_permission is None and not independent:
+        return None
+    names = (_permission_names(rule_permission)
+             if rule_permission is not None else None)
+    if (not independent or names is None or not isinstance(rule.path, str) or
+            not _PERMISSION_RULE_PATH.fullmatch(rule.path)):
+        logger.warning(f'Ignoring permission {rule_permission!r} and '
+                       f'workspace_independent on viewer allowlist entry '
+                       f'{rule.method} {rule.path} from {class_path}: an '
+                       'entry needs both, on a plain plugin path '
+                       '(/plugins/<name>/...).')
+        return None
+    return names
+
+
 def get_plugin_user_rules() -> List[Dict[str, Any]]:
     """User-role blocklist rules from plugins, each with its permission.
 
@@ -813,10 +846,10 @@ def get_plugin_rbac_rules() -> Dict[str, List[Dict[str, str]]]:
     return _PLUGIN_RBAC_RULES
 
 
-_PLUGIN_VIEWER_ALLOWLIST: List[Dict[str, str]] = []
+_PLUGIN_VIEWER_ALLOWLIST: List[Dict[str, Any]] = []
 
 
-def load_plugin_viewer_allowlist() -> List[Dict[str, str]]:
+def load_plugin_viewer_allowlist() -> List[Dict[str, Any]]:
     """Load viewer-allowlist entries from plugins without calling install().
 
     Mirrors `load_plugin_rbac_rules`: instantiates each configured
@@ -829,7 +862,8 @@ def load_plugin_viewer_allowlist() -> List[Dict[str, str]]:
 
     Returns:
         Flat list of `{path, method}` records to add to the viewer
-        allowlist.
+        allowlist. An entry that marks a read for permission holders
+        (`RBACRule.workspace_independent`) also carries `read_permissions`.
     """
     global _PLUGIN_VIEWER_ALLOWLIST
 
@@ -837,7 +871,7 @@ def load_plugin_viewer_allowlist() -> List[Dict[str, str]]:
     if not config:
         return []
 
-    allowlist: List[Dict[str, str]] = []
+    allowlist: List[Dict[str, Any]] = []
 
     for plugin_config in config.get('plugins', []):
         class_path = plugin_config['class']
@@ -857,10 +891,15 @@ def load_plugin_viewer_allowlist() -> List[Dict[str, str]]:
             plugin = plugin_cls(**parameters)
 
             for rule in plugin.viewer_allowlist:
-                allowlist.append({
+                entry: Dict[str, Any] = {
                     'path': rule.path,
                     'method': rule.method,
-                })
+                }
+                read_permissions = _independent_read_permissions(
+                    class_path, rule)
+                if read_permissions is not None:
+                    entry['read_permissions'] = read_permissions
+                allowlist.append(entry)
                 logger.debug(f'Collected viewer allowlist entry from '
                              f'{class_path}: {rule.method} {rule.path}')
         except Exception as e:  # pylint: disable=broad-except
@@ -871,7 +910,7 @@ def load_plugin_viewer_allowlist() -> List[Dict[str, str]]:
     return allowlist
 
 
-def get_plugin_viewer_allowlist() -> List[Dict[str, str]]:
+def get_plugin_viewer_allowlist() -> List[Dict[str, Any]]:
     """Return the cached viewer-allowlist entries collected from plugins."""
     return _PLUGIN_VIEWER_ALLOWLIST
 
