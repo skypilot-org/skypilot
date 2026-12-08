@@ -109,9 +109,10 @@ With SkyServe, roll out new adapters with `sky serve update tml serve.sky.yaml`.
 
 ### Require an API key
 
-By default anyone who can reach port 8000 can use the endpoint. To require a key, pass one as a secret and send it with each request:
+By default anyone who can reach port 8000 can use the endpoint. To require a key, pass one as a secret and send it with each request. If a server without a key is already running on the cluster, cancel it first; otherwise it keeps serving without a key while the new one waits for the GPU:
 
 ```bash
+sky cancel -y tml-serve --all   # only if a server is already running
 export VLLM_API_KEY=$(openssl rand -hex 16)
 sky launch -c tml-serve serve.sky.yaml --secret VLLM_API_KEY=$VLLM_API_KEY
 
