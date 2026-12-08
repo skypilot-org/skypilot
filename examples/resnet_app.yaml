@@ -48,6 +48,11 @@ run: |
   # --data_dir=null trains on synthetic in-memory images, so the example
   # needs no dataset. (gs://cloud-tpu-test-datasets, which this used to read,
   # no longer allows public reads.)
+  # The synthetic stream never ends, and --mode=train still evaluates the
+  # final checkpoint with no step limit (EvalSpec(steps=None)), so cap the
+  # evaluation at 10 batches or the job would never finish.
+  sed -i 's/steps=None, start_delay_secs=1e9/steps=10, start_delay_secs=1e9/' \
+      models/official/resnet/resnet_main.py
   python -u models/official/resnet/resnet_main.py --use_tpu=False \
       --mode=train --train_batch_size=64 --train_steps=250 \
       --iterations_per_loop=125 \
