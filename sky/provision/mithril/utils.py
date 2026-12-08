@@ -24,6 +24,8 @@ requests = adaptors_common.LazyImport('requests')
 yaml = adaptors_common.LazyImport('yaml')
 
 DEFAULT_API_URL = 'https://api.mithril.ai'
+# Spot bid limit, $/hour per instance, when `mithril.limit_price` is unset.
+DEFAULT_LIMIT_PRICE = 32.0
 
 # Environment variable names for config overrides
 ENV_API_KEY = 'MITHRIL_API_KEY'
@@ -539,8 +541,13 @@ def launch_instances(
     region: Optional[str],
     ssh_keys: List[str],
     instance_quantity: int = 1,
+    limit_price: float = DEFAULT_LIMIT_PRICE,
 ) -> Tuple[str, List[str]]:
     """Launch instances by creating a spot bid and waiting for them to be ready.
+
+    Args:
+        limit_price: The most the bid pays, in $/hour per instance; the bid
+            pays the market price up to this and is preempted above it.
 
     Returns:
         Tuple of (bid_id, list of instance_ids)
@@ -583,8 +590,7 @@ def launch_instances(
         'project': config['project_id'],
         'region': region,
         'instance_type': instance_type_fid,
-        # TODO(oliviert): Support configurable limit price
-        'limit_price': '$32.00',
+        'limit_price': f'${limit_price:.2f}',
         'instance_quantity': instance_quantity,
         'name': name,
         'launch_specification': {
