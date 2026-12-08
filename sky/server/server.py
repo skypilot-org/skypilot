@@ -1940,39 +1940,35 @@ def _kubernetes_scope(
     return scope, current
 
 
+def _resolve_visible_context(visible_contexts: AbstractSet[str],
+                             name: str) -> Optional[str]:
+    # Parses the kubeconfig: run it off the event loop.
+    return kubernetes_utils.resolve_context_name(
+        name, kubernetes_utils.get_all_kube_context_names(), visible_contexts)
+
+
 async def _resolve_context_display_name(
         visible_contexts: Optional[AbstractSet[str]], name: str) -> str:
     """Resolves a context display name among the contexts the caller reads.
 
-    Only the caller's own contexts are considered and named, so a display
-    name neither reaches nor reveals a context the caller cannot see. A name
-    that is not the display name of exactly one of them is returned as is,
-    for the visibility check to judge.
+    Only the caller's own contexts are candidates, so a display name neither
+    reaches nor reveals a context the caller cannot see. A name that does not
+    resolve is returned as is, for the visibility check to judge; so is the
+    name of a context the caller cannot read, which takes precedence over a
+    display name as it does when resources are validated.
 
-    A context name takes precedence over a display name, as it does when
-    resources are validated: the name of a context the caller cannot read is
-    returned as is (and so not found), rather than resolved to a readable
-    context that has it as its display name.
+    Raises:
+        fastapi.HTTPException: 400 if the name is the display name of
+            several of the caller's contexts.
     """
     if visible_contexts is None or name in visible_contexts:
         return name
-    display_names = kubernetes_utils.get_context_display_names()
-    matches = sorted(context for context in visible_contexts
-                     if display_names.get(context) == name)
-    if not matches:
-        return name
-    # Parses the kubeconfig: keep it off the event loop.
-    kube_contexts = await asyncio.to_thread(
-        kubernetes_utils.get_all_kube_context_names)
-    if name in kube_contexts:
-        return name
-    if len(matches) > 1:
-        raise fastapi.HTTPException(
-            status_code=400,
-            detail=(f'Display name {name!r} is used by multiple contexts: '
-                    f'{", ".join(matches)}. Specify the context name '
-                    f'instead, e.g. --infra k8s/{matches[0]}'))
-    return matches[0]
+    try:
+        resolved = await asyncio.to_thread(_resolve_visible_context,
+                                           visible_contexts, name)
+    except ValueError as e:
+        raise fastapi.HTTPException(status_code=400, detail=str(e)) from e
+    return name if resolved is None else resolved
 
 
 async def _require_visible_kubernetes_context(

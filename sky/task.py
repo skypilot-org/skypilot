@@ -1198,14 +1198,6 @@ class Task:
         for res in self.resources:
             for key, (vol_name, vol_req) in topology.items():
                 req = getattr(res, key)
-                if (key == 'region' and req is not None and
-                        vol_req is not None and
-                        isinstance(res.cloud, clouds.Kubernetes) and
-                        not isinstance(res.cloud, clouds.SSH)):
-                    # The resources are not validated yet, so the region may
-                    # be a context display name, while a volume records the
-                    # context name.
-                    req = clouds.Kubernetes.resolve_context(str(req))
                 if (req is not None and vol_req is not None and
                         str(req) != vol_req):
                     raise exceptions.VolumeTopologyConflictError(

@@ -5536,31 +5536,37 @@ def format_context_with_display_name(context: str) -> str:
     return f'{display_name} ({context})'
 
 
-def resolve_context_name(name: str, all_contexts: List[str],
-                         allowed_contexts: List[str]) -> Optional[str]:
+def resolve_context_name(name: str, all_contexts: Iterable[str],
+                         candidate_contexts: Iterable[str]) -> Optional[str]:
     """Resolves a context name or a display name to a context name.
 
-    A context name always takes precedence over a display name.
+    This is the only place a display name is matched: callers differ in the
+    contexts they pass and in how they report a name that does not resolve.
+
+    A context name always takes precedence over a display name, including
+    the name of a context that is not a candidate: it is returned as is, for
+    the caller to allow or reject, and never resolved to another context that
+    has it as its display name.
 
     Args:
         name: A context name or a display name.
         all_contexts: All context names that exist.
-        allowed_contexts: The contexts whose display names can be used.
+        candidate_contexts: The contexts whose display names can be used,
+            i.e. the ones the caller may use or read. Only these are named
+            in the error.
 
     Returns:
         The context name, or None if `name` is neither a context name nor
-        the display name of an allowed context.
+        the display name of a candidate context.
 
     Raises:
-        ValueError: if `name` is the display name of several contexts.
+        ValueError: if `name` is the display name of several candidates.
     """
     if name in all_contexts:
         return name
     display_names = get_context_display_names()
-    matches = [
-        context for context in allowed_contexts
-        if display_names.get(context) == name
-    ]
+    matches = sorted(context for context in candidate_contexts
+                     if display_names.get(context) == name)
     if len(matches) > 1:
         raise ValueError(
             f'Display name {name!r} is used by multiple contexts: '

@@ -18,7 +18,6 @@ from sky import sky_logging
 from sky import skypilot_config
 from sky import task as task_lib
 from sky.adaptors import common as adaptors_common
-from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.server import plugin_hooks
 from sky.server import versions
 from sky.server.requests import request_names
@@ -314,16 +313,9 @@ def _user_set_cache_volumes(task: 'task_lib.Task') -> Set[str]:
                 not isinstance(resources.cloud, clouds.Kubernetes)):
             continue
         overrides = resources.cluster_config_overrides
-        # A resource pinned to a context provisions only there. The region is
-        # still as the user wrote it, so it may be a context display name
-        # (resolved when the resources are validated): check every context it
-        # can resolve to.
+        # A resource pinned to a context provisions only there.
         if resources.region is not None:
             contexts: Set[Optional[str]] = {resources.region}
-            contexts.update(
-                context for context, display_name in
-                kubernetes_utils.get_context_display_names().items()
-                if display_name == resources.region)
         else:
             contexts = configured | set(
                 overrides.get('kubernetes', {}).get('context_configs', {}))
@@ -341,6 +333,43 @@ def _user_set_cache_volumes(task: 'task_lib.Task') -> Set[str]:
             if name is not None and name != server_name:
                 names.add(name)
     return names
+
+
+def _resolve_context_display_names(
+        entrypoint: Union['dag_lib.Dag', 'task_lib.Task']) -> None:
+    """Replaces Kubernetes context display names in the resources, in place.
+
+    A region may name a context by its display name
+    (`kubernetes.context_configs.<context>.display_name`). It is resolved
+    here, before anything reads the resources, so that the volume and queue
+    checks, the admin policy and everything after them see the context name
+    on every request, whatever the user typed.
+
+    Raises:
+        ValueError: if a region is the display name of several contexts.
+    """
+    tasks = ([entrypoint]
+             if isinstance(entrypoint, task_lib.Task) else entrypoint.tasks)
+    for task in tasks:
+        resolved = []
+        changed = False
+        for resources in task.resources:
+            region = resources.region
+            # SSH node pools are Kubernetes contexts without display names.
+            if (region is not None and
+                    isinstance(resources.cloud, clouds.Kubernetes) and
+                    not isinstance(resources.cloud, clouds.SSH)):
+                try:
+                    context = clouds.Kubernetes.resolve_context(region)
+                except ValueError as e:
+                    with ux_utils.print_exception_no_traceback():
+                        raise e
+                if context != region:
+                    resources = resources.copy(region=context)
+                    changed = True
+            resolved.append(resources)
+        if changed:
+            task.set_resources(type(task.resources)(resolved))
 
 
 def _check_user_named_volumes(
@@ -431,6 +460,9 @@ def apply(
     check = (not at_client_side and
              request_name not in _VOLUME_CHECK_EXEMPT_REQUESTS)
     queues = []
+    if not at_client_side:
+        # A client has no kubeconfig of the server to resolve against.
+        _resolve_context_display_names(entrypoint)
     if check:
         _check_user_named_volumes(entrypoint)
         # Read before the policy, which may change the tasks in place: queues

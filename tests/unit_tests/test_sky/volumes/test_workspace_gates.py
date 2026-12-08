@@ -294,31 +294,156 @@ def test_cache_volume_is_checked_only_on_a_pinned_context(
         assert admin_policy_utils._user_set_cache_volumes(task) == expected
 
 
+def _display_name_contexts(monkeypatch, allowed=('ctx1', 'ctx2')):
+    monkeypatch.setattr(
+        'sky.provision.kubernetes.utils.get_all_kube_context_names',
+        lambda: ['ctx1', 'ctx2', 'ctx3'])
+    monkeypatch.setattr(clouds.Kubernetes, 'existing_allowed_contexts',
+                        classmethod(lambda cls, silent=False: list(allowed)))
+
+
 @pytest.mark.parametrize('context, expected', [('ctx1', {'theirs'}),
                                                ('ctx2', set())])
 def test_cache_volume_is_checked_on_a_context_pinned_by_display_name(
-        server_docker_config, context, expected):
-    """The region is a display name until the resources are validated, so
-    the check covers the context it resolves to."""
+        server_docker_config, monkeypatch, context, expected):
+    """The display name is resolved before the check, which then covers the
+    context the task provisions on, and only that one."""
+    _display_name_contexts(monkeypatch)
     task = sky.Task(run='echo hi')
     task.set_resources(sky.Resources(infra='k8s/train'))
-    client = {
+    context_configs = {'ctx1': {'display_name': 'train'}}
+    context_configs.setdefault(context, {}).update(_docker('theirs'))
+    client = {'kubernetes': {'context_configs': context_configs}}
+    with skypilot_config.override_skypilot_config(client, from_loopback=False):
+        admin_policy_utils._resolve_context_display_names(task)
+        assert [r.region for r in task.resources] == ['ctx1']
+        assert admin_policy_utils._user_set_cache_volumes(task) == expected
+
+
+class _RecordRegions(admin_policy.AdminPolicy):
+    seen = []
+
+    @classmethod
+    def validate_and_mutate(cls, user_request):
+        cls.seen.append(sorted(r.region for r in user_request.task.resources))
+        return admin_policy.MutatedUserRequest(user_request.task,
+                                               user_request.skypilot_config)
+
+
+def _display_name_config(display_names):
+    return {
         'kubernetes': {
             'context_configs': {
-                'ctx1': {
-                    'display_name': 'train'
-                },
-                context: _docker('theirs'),
+                context: {
+                    'display_name': name
+                } for context, name in display_names.items()
             }
         }
     }
-    if context == 'ctx1':
-        client['kubernetes']['context_configs']['ctx1'] = {
-            'display_name': 'train',
-            **_docker('theirs')
-        }
-    with skypilot_config.override_skypilot_config(client, from_loopback=False):
-        assert admin_policy_utils._user_set_cache_volumes(task) == expected
+
+
+@pytest.mark.parametrize('request_name', [
+    _Requests.CLUSTER_LAUNCH, _Requests.JOBS_LAUNCH, _Requests.VALIDATE,
+    _Requests.SERVE_UP
+])
+def test_admin_policy_sees_the_context_name_not_the_display_name(
+        monkeypatch, request_name):
+    """Whatever the request, the policy gets what `sky launch` validates to:
+    a policy written against a context name cannot be sidestepped by naming
+    the context by its display name."""
+    _display_name_contexts(monkeypatch)
+    monkeypatch.setattr(admin_policy_utils, '_get_policy_impl',
+                        lambda _: _RecordRegions())
+    monkeypatch.setattr(_RecordRegions, 'seen', [])
+    task = sky.Task(run='echo hi')
+    task.set_resources({
+        sky.Resources(infra='k8s/train'),
+        sky.Resources(infra='k8s/ctx2'),
+        sky.Resources(infra='aws/us-east-1'),
+    })
+    with skypilot_config.override_skypilot_config(_display_name_config(
+        {'ctx1': 'train'}),
+                                                  from_loopback=False):
+        dag, _ = admin_policy_utils.apply(task, request_name)
+    assert _RecordRegions.seen == [['ctx1', 'ctx2', 'us-east-1']]
+    assert isinstance(dag.tasks[0].resources, set)
+    assert sorted(r.region for r in dag.tasks[0].resources) == [
+        'ctx1', 'ctx2', 'us-east-1'
+    ]
+
+
+def test_display_name_is_not_resolved_at_client_side(monkeypatch):
+    """The client has no kubeconfig of the server: the server resolves."""
+    _display_name_contexts(monkeypatch)
+    task = sky.Task(run='echo hi')
+    task.set_resources(sky.Resources(infra='k8s/train'))
+    with skypilot_config.override_skypilot_config(_display_name_config(
+        {'ctx1': 'train'}),
+                                                  from_loopback=False):
+        admin_policy_utils.apply(task,
+                                 _Requests.CLUSTER_LAUNCH,
+                                 at_client_side=True)
+    assert [r.region for r in task.resources] == ['train']
+
+
+def test_ambiguous_display_name_is_rejected_before_the_policy(monkeypatch):
+    _display_name_contexts(monkeypatch)
+    monkeypatch.setattr(admin_policy_utils, '_get_policy_impl',
+                        lambda _: _RecordRegions())
+    monkeypatch.setattr(_RecordRegions, 'seen', [])
+    task = sky.Task(run='echo hi')
+    task.set_resources(sky.Resources(infra='k8s/shared'))
+    with skypilot_config.override_skypilot_config(_display_name_config({
+            'ctx1': 'shared',
+            'ctx2': 'shared'
+    }),
+                                                  from_loopback=False):
+        with pytest.raises(ValueError, match='used by multiple contexts'):
+            admin_policy_utils.apply(task, _Requests.JOBS_LAUNCH)
+    assert not _RecordRegions.seen
+
+
+def test_display_name_of_a_context_not_allowed_is_left_to_validation(
+        monkeypatch):
+    """ctx3 is not allowed in the workspace: its display name stays as typed
+    and is rejected as an unknown context when the resources are validated."""
+    _display_name_contexts(monkeypatch)
+    task = sky.Task(run='echo hi')
+    task.set_resources(sky.Resources(infra='k8s/other'))
+    with skypilot_config.override_skypilot_config(_display_name_config(
+        {'ctx3': 'other'}),
+                                                  from_loopback=False):
+        admin_policy_utils.apply(task, _Requests.CLUSTER_LAUNCH)
+        assert [r.region for r in task.resources] == ['other']
+        with pytest.raises(ValueError, match='not found in kubeconfig'):
+            task.validate()
+
+
+def test_volume_topology_is_compared_by_context_name(monkeypatch):
+    """A task pinned by display name to a volume's own context launches;
+    one pinned to another context conflicts."""
+    _display_name_contexts(monkeypatch)
+    monkeypatch.setattr(workspaces_core, 'check_volume_write_permission',
+                        lambda user, name: None)
+    record = _volume_record('default')
+    # As a volume records its cloud.
+    record['handle'].cloud = str(clouds.Kubernetes())
+    monkeypatch.setattr(global_user_state, 'get_volume_by_name',
+                        lambda name: record)
+    config = _display_name_config({'ctx1': 'train', 'ctx2': 'other'})
+    for infra, conflict in (('k8s/train', False), ('k8s/other', True)):
+        task = sky.Task(run='echo hi')
+        task.set_resources(sky.Resources(infra=infra))
+        task.set_volumes({'/mnt': 'vol'})
+        with skypilot_config.override_skypilot_config(config,
+                                                      from_loopback=False):
+            dag, _ = admin_policy_utils.apply(task, _Requests.CLUSTER_LAUNCH)
+            if conflict:
+                with pytest.raises(exceptions.VolumeTopologyConflictError):
+                    dag.resolve_and_validate_volumes()
+            else:
+                dag.resolve_and_validate_volumes()
+                assert [r.region for r in dag.tasks[0].resources] == ['ctx1']
 
 
 def test_cache_volume_is_not_checked_for_other_clouds(server_docker_config):

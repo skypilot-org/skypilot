@@ -2080,6 +2080,7 @@ class Kubernetes(clouds.Cloud):
         """
         all_contexts = kubernetes_utils.get_all_kube_context_names()
         if name in all_contexts:
+            # Skip listing the allowed contexts.
             return name
         context = kubernetes_utils.resolve_context_name(
             name, all_contexts,

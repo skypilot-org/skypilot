@@ -949,36 +949,6 @@ def test_resolve_volumes_override_topology():
             assert r.zone == 'a'
 
 
-@pytest.mark.parametrize('resolved, conflict', [('ctx-a', False),
-                                                ('ctx-b', True)])
-def test_resolve_volumes_kubernetes_context_display_name(resolved, conflict):
-    """A region given as a context display name is compared by context."""
-    from sky import clouds
-    t = task.Task()
-    t._volumes = {'/mnt': 'vol1'}
-    # The resources are not validated yet: the region is the display name.
-    t.resources = [
-        make_mock_resource(cloud=clouds.Kubernetes(), region='training-prod')
-    ]
-    with mock.patch('sky.global_user_state.get_volume_by_name') as get_vol, \
-         mock.patch.object(clouds.Kubernetes, 'resolve_context',
-                           return_value=resolved) as resolve_context:
-        get_vol.return_value = {
-            'handle': make_mock_volume_config(name='vol1',
-                                              cloud='Kubernetes',
-                                              region='ctx-a',
-                                              zone=None)
-        }
-        if conflict:
-            with pytest.raises(exceptions.VolumeTopologyConflictError):
-                t.resolve_and_validate_volumes()
-        else:
-            t.resolve_and_validate_volumes()
-            # The resources are pinned to the context name.
-            assert [r.region for r in t.resources] == ['ctx-a']
-        resolve_context.assert_called_once_with('training-prod')
-
-
 def test_resolve_volumes_ephemeral_volume_success():
     """Test resolving ephemeral volume with 'size' field."""
     t = task.Task()
