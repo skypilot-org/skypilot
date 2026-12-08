@@ -2318,13 +2318,19 @@ def _write_zip(path: pathlib.Path, member_bytes: int) -> None:
         zipf.writestr('payload.bin', b'\0' * member_bytes)
 
 
+def _room(headroom_bytes: int, allowance_bytes=None):
+    """Room at a destination; an allowance means it is charged to us."""
+    return server.local_disk.PathRoom(headroom_bytes=headroom_bytes,
+                                      allowance_bytes=allowance_bytes)
+
+
 @pytest.mark.asyncio
 async def test_unzip_refuses_an_extraction_that_would_not_fit(
         tmp_path, monkeypatch):
     zip_path = tmp_path / 'upload.zip'
     _write_zip(zip_path, 4096)
-    monkeypatch.setattr(server.local_disk, 'available_for_path',
-                        lambda path: 1024)
+    monkeypatch.setattr(server.local_disk, 'room_for_path',
+                        lambda path: _room(1024))
     target = tmp_path / 'out'
     target.mkdir()
 
@@ -2341,8 +2347,8 @@ async def test_unzip_refuses_an_extraction_that_would_not_fit(
 async def test_unzip_proceeds_when_the_extraction_fits(tmp_path, monkeypatch):
     zip_path = tmp_path / 'upload.zip'
     _write_zip(zip_path, 4096)
-    monkeypatch.setattr(server.local_disk, 'available_for_path',
-                        lambda path: 1024**3)
+    monkeypatch.setattr(server.local_disk, 'room_for_path',
+                        lambda path: _room(1024**3))
     target = tmp_path / 'out'
     target.mkdir()
 
@@ -2352,12 +2358,117 @@ async def test_unzip_proceeds_when_the_extraction_fits(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_unzip_makes_room_before_refusing(tmp_path, monkeypatch):
+    """The local disk GC can free what an extraction needs."""
+    headroom = [1024]
+    asked = []
+
+    def reclaim(needed_bytes):
+        asked.append(needed_bytes)
+        headroom[0] = 1024**3
+        return needed_bytes
+
+    monkeypatch.setattr(server.local_disk, 'room_for_path',
+                        lambda path: _room(headroom[0], 1024**3))
+    monkeypatch.setattr(server.local_disk_gc, 'reclaim', reclaim)
+    zip_path = tmp_path / 'upload.zip'
+    _write_zip(zip_path, 4096)
+    target = tmp_path / 'out'
+    target.mkdir()
+
+    await server.unzip_file(zip_path, target)
+
+    assert asked == [server._EXTRACT_BLOCK_BYTES - 1024]
+    assert (target / 'payload.bin').stat().st_size == 4096
+
+
+@pytest.mark.asyncio
+async def test_unzip_refuses_when_reclaiming_frees_too_little(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(server.local_disk, 'room_for_path',
+                        lambda path: _room(1024, 1024**3))
+    monkeypatch.setattr(server.local_disk_gc, 'reclaim', lambda needed: 512)
+    zip_path = tmp_path / 'upload.zip'
+    _write_zip(zip_path, 4096)
+    target = tmp_path / 'out'
+    target.mkdir()
+
+    with pytest.raises(fastapi.HTTPException) as exc_info:
+        await server.unzip_file(zip_path, target)
+
+    assert exc_info.value.status_code == 507
+    assert list(target.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_unzip_does_not_reclaim_for_a_destination_on_a_volume(
+        tmp_path, monkeypatch):
+    """Deleting local data would not give a volume more room."""
+    reclaim = mock.Mock(return_value=1024**3)
+    monkeypatch.setattr(server.local_disk, 'room_for_path',
+                        lambda path: _room(1024))
+    monkeypatch.setattr(server.local_disk_gc, 'reclaim', reclaim)
+    zip_path = tmp_path / 'upload.zip'
+    _write_zip(zip_path, 4096)
+    target = tmp_path / 'out'
+    target.mkdir()
+
+    with pytest.raises(fastapi.HTTPException) as exc_info:
+        await server.unzip_file(zip_path, target)
+
+    assert exc_info.value.status_code == 507
+    reclaim.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unzip_reclaims_the_overage_too(tmp_path, monkeypatch):
+    """Above the allowance, the extraction alone is not enough to free."""
+    overage = 70 * 1024**2
+    asked = []
+    monkeypatch.setattr(server.local_disk, 'room_for_path',
+                        lambda path: _room(-overage, 900 * 1024**2))
+    monkeypatch.setattr(server.local_disk_gc, 'reclaim',
+                        lambda needed: asked.append(needed) or 0)
+    zip_path = tmp_path / 'upload.zip'
+    _write_zip(zip_path, 4096)
+    target = tmp_path / 'out'
+    target.mkdir()
+
+    with pytest.raises(fastapi.HTTPException) as exc_info:
+        await server.unzip_file(zip_path, target)
+
+    assert exc_info.value.status_code == 507
+    assert asked == [server._EXTRACT_BLOCK_BYTES + overage]
+
+
+@pytest.mark.asyncio
+async def test_unzip_refuses_more_than_the_allowance_without_reclaiming(
+        tmp_path, monkeypatch):
+    """No amount of room would admit it, so nothing is deleted."""
+    reclaim = mock.Mock(return_value=1024**3)
+    monkeypatch.setattr(server.local_disk, 'room_for_path',
+                        lambda path: _room(1024, 2048))
+    monkeypatch.setattr(server.local_disk_gc, 'reclaim', reclaim)
+    zip_path = tmp_path / 'upload.zip'
+    _write_zip(zip_path, 4096)
+    target = tmp_path / 'out'
+    target.mkdir()
+
+    with pytest.raises(fastapi.HTTPException) as exc_info:
+        await server.unzip_file(zip_path, target)
+
+    assert exc_info.value.status_code == 507
+    assert 'allows for local data' in exc_info.value.detail
+    reclaim.assert_not_called()
+    assert list(target.iterdir()) == []
+
+
+@pytest.mark.asyncio
 async def test_unzip_proceeds_when_no_budget_is_declared(tmp_path, monkeypatch):
     """With no budget exposed there is nothing to check against."""
     zip_path = tmp_path / 'upload.zip'
     _write_zip(zip_path, 4096)
-    monkeypatch.setattr(server.local_disk, 'available_for_path',
-                        lambda path: None)
+    monkeypatch.setattr(server.local_disk, 'room_for_path', lambda path: None)
     target = tmp_path / 'out'
     target.mkdir()
 
@@ -2436,8 +2547,8 @@ async def test_unzip_refuses_an_archive_of_tiny_files_that_would_not_fit(
     target = tmp_path / 'out'
     target.mkdir()
     # Well above the 64 apparent bytes, well below the 64 blocks on disk.
-    monkeypatch.setattr(server.local_disk, 'available_for_path',
-                        lambda path: 16 * 1024)
+    monkeypatch.setattr(server.local_disk, 'room_for_path',
+                        lambda path: _room(16 * 1024))
 
     with pytest.raises(fastapi.HTTPException) as exc_info:
         await server.unzip_file(zip_path, target)
@@ -2449,8 +2560,8 @@ async def test_unzip_refuses_an_archive_of_tiny_files_that_would_not_fit(
 async def test_unzip_holds_its_space_while_it_writes(tmp_path, monkeypatch):
     """A concurrent extraction must measure against what is left."""
     held = []
-    monkeypatch.setattr(server.local_disk, 'available_for_path',
-                        lambda path: 1024**3)
+    monkeypatch.setattr(server.local_disk, 'room_for_path',
+                        lambda path: _room(1024**3))
     monkeypatch.setattr(server.local_disk, 'reserve',
                         lambda n: held.append(n) or contextlib.nullcontext())
     zip_path = tmp_path / 'upload.zip'
