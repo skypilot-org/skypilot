@@ -3279,11 +3279,80 @@ def get_node_snapshot_label_keys(context: str) -> List[str]:
     return sorted(keys)
 
 
+def _filter_nodes_by_accelerator(
+    context: Optional[str],
+    nodes: List[V1Node],
+    acc_type: str,
+    acc_count: int,
+    tpu_multi_host_shape: Optional[TPUMultiHostShape] = None,
+) -> List[V1Node]:
+    """Filters nodes down to the ones a pod requesting acc_type:acc_count
+    can actually schedule on.
+
+    Mirrors the candidate-node selection in check_instance_fits(): a node
+    must carry the accelerator's node label, and must have enough of the
+    accelerator resource -- at least acc_count for GPUs, exactly acc_count
+    chips for a single-host TPU request (which never lands on one VM of a
+    multi-host slice).
+
+    Returns an empty list when no node can host the request, e.g. when the
+    cluster does not have the requested accelerator, or when the nodes that
+    have it do not exist yet because an autoscaler has not provisioned them.
+    """
+    if tpu_multi_host_shape is not None:
+        # A multi-host slice request runs one pod per VM of the slice, so
+        # the candidates are the ready VMs of a slice of that shape.
+        shape = tpu_multi_host_shape
+        return [
+            node for node in nodes if node.metadata.labels.get(
+                GKELabelFormatter.TPU_LABEL_KEY) == shape.accelerator and
+            node.metadata.labels.get(GKELabelFormatter.TPU_TOPOLOGY_LABEL_KEY)
+            == shape.topology and node.metadata.labels.get(
+                GKELabelFormatter.ACCELERATOR_COUNT_LABEL_KEY) == str(
+                    shape.chips_per_vm)
+        ]
+    if is_tpu_on_gke(acc_type):
+        # Nodes carry the GKE label value (e.g. tpu-v6e-slice), so a GCP
+        # TPU name (e.g. tpu-v6e-4) must be normalized before the label
+        # lookup below, or no node matches.
+        acc_type, acc_count = normalize_tpu_accelerator(acc_type, acc_count)
+    try:
+        gpu_label_key, gpu_label_values, _, _ = (
+            get_accelerator_label_key_values(context, acc_type, acc_count))
+    except exceptions.ResourcesUnavailableError:
+        # The accelerator is not on the cluster at all (or its node labels
+        # are missing), so no node can host the pod.
+        return []
+    if gpu_label_key is None or gpu_label_values is None:
+        return []
+    labeled_nodes = [
+        node for node in nodes if gpu_label_key in node.metadata.labels and
+        node.metadata.labels[gpu_label_key] in gpu_label_values
+    ]
+    if is_tpu_on_gke(acc_type):
+        # A single-host TPU request needs a node with exactly acc_count
+        # chips, and never runs on one VM of a multi-host slice.
+        return [
+            node for node in labeled_nodes
+            if not is_multi_host_tpu(node.metadata.labels) and int(
+                node.metadata.labels.get(
+                    GKELabelFormatter.ACCELERATOR_COUNT_LABEL_KEY, '0')) ==
+            acc_count
+        ]
+    return [
+        node for node in labeled_nodes if get_node_accelerator_count(
+            context, node.status.allocatable) >= acc_count
+    ]
+
+
 def adjust_resources_to_allocatable(
     cpus: float,
     mem: float,
     context: Optional[str],
     dryrun: bool = False,
+    accelerator_type: Optional[str] = None,
+    accelerator_count: Optional[int] = None,
+    tpu_multi_host_shape: Optional[TPUMultiHostShape] = None,
 ) -> Tuple[float, float]:
     """Clamps resource requests to the minimum allocatable values across
     nodes whose capacity matches the request.
@@ -3292,6 +3361,17 @@ def adjust_resources_to_allocatable(
     kube-system pods, eviction thresholds). When a user requests
     resources that match a node's total capacity, the pod may fail to
     schedule because the allocatable amount is less than capacity.
+
+    Only nodes the pod can actually schedule on take part in the check:
+    nodes that are ready, and -- when the request asks for accelerators --
+    nodes matching the requested accelerator type and count. On a
+    heterogeneous cluster (e.g. CPU-only nodes next to GPU nodes, or
+    mixed GPU SKUs with different CPU/memory capacities), a larger node
+    the pod can never land on must not vouch for the request fitting
+    without clamping. A cordoned node cannot prove the pod fits either --
+    it accepts no new pods -- but it still informs the clamp, since its
+    capacity-to-allocatable overhead is a static property of the node's
+    shape that holds again once it is uncordoned.
 
     CPU and memory are evaluated independently. A node contributes its
     allocatable CPU if its CPU capacity matches the request, and its
@@ -3306,6 +3386,10 @@ def adjust_resources_to_allocatable(
         mem: Requested memory in GB.
         context: Kubernetes context.
         dryrun: Is a dry run.
+        accelerator_type: The accelerator type requested by the pod, if any.
+        accelerator_count: The number of accelerators requested by the pod.
+        tpu_multi_host_shape: The multi-host TPU slice shape requested, if
+            any.
 
     Returns:
         Tuple of (adjusted_cpus, adjusted_mem).
@@ -3313,21 +3397,38 @@ def adjust_resources_to_allocatable(
     if dryrun:
         return cpus, mem
     nodes = get_kubernetes_nodes(context=context, consistency=reads.CACHED)
-    ready_nodes = [n for n in nodes if n.is_ready()]
+    # A pod does not schedule on a node that is not ready, so such a node
+    # says nothing about whether the request fits.
+    candidate_nodes = [n for n in nodes if n.is_ready()]
+    if accelerator_type is not None:
+        assert accelerator_count is not None, (accelerator_type,
+                                               accelerator_count)
+        candidate_nodes = _filter_nodes_by_accelerator(context, candidate_nodes,
+                                                       accelerator_type,
+                                                       accelerator_count,
+                                                       tpu_multi_host_shape)
+    if not candidate_nodes:
+        # No node can host the pod right now (e.g. the accelerator nodes
+        # are yet to be autoscaled), so there is nothing to base a clamp
+        # on.
+        return cpus, mem
 
     # If any node has strictly more capacity than requested for both
     # CPU and memory, the scheduler can place the pod there without
-    # clamping.
+    # clamping. A cordoned node accepts no new pods, so it cannot vouch
+    # for the request fitting -- but it is still part of the exact-match
+    # clamping below.
     min_clamp_cpu: Optional[float] = None
     min_clamp_mem: Optional[float] = None
-    for node in ready_nodes:
+    for node in candidate_nodes:
         node_cap_cpu = parse_cpu_or_gpu_resource_to_float(
             node.status.capacity.get('cpu', '0'))
         node_cap_mem = parse_memory_resource(
             node.status.capacity.get('memory', '0'),
             unit='G',
         )
-        if (node_cap_cpu > cpus + 0.01 and node_cap_mem > mem + 0.01):
+        if (not node.is_cordoned() and node_cap_cpu > cpus + 0.01 and
+                node_cap_mem > mem + 0.01):
             return cpus, mem
         # Collect allocatable values independently from exact-match
         # nodes: a node contributes its allocatable CPU if its CPU

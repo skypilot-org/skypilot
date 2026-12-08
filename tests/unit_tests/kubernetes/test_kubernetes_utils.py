@@ -4876,26 +4876,33 @@ def _make_node(cpu_cap: str,
                mem_cap: str,
                cpu_alloc: str,
                mem_alloc: str,
-               ready: bool = True) -> utils.V1Node:
+               ready: bool = True,
+               labels: Optional[dict] = None,
+               gpu_allocatable: Optional[str] = None,
+               unschedulable: bool = False,
+               name: str = 'node') -> utils.V1Node:
     """Helper to build a V1Node for adjust_resources_to_allocatable tests."""
+    allocatable = {
+        'cpu': cpu_alloc,
+        'memory': mem_alloc,
+    }
+    if gpu_allocatable is not None:
+        allocatable['nvidia.com/gpu'] = gpu_allocatable
     return utils.V1Node(
-        metadata=utils.V1ObjectMeta(name='node', labels={}),
+        metadata=utils.V1ObjectMeta(name=name, labels=labels or {}),
         status=utils.V1NodeStatus(
             capacity={
                 'cpu': cpu_cap,
                 'memory': mem_cap
             },
-            allocatable={
-                'cpu': cpu_alloc,
-                'memory': mem_alloc
-            },
+            allocatable=allocatable,
             addresses=[],
             conditions=[
                 utils.V1NodeCondition(type='Ready',
                                       status='True' if ready else 'False')
             ],
         ),
-        spec=utils.V1NodeSpec(unschedulable=False, taints=[]),
+        spec=utils.V1NodeSpec(unschedulable=unschedulable, taints=[]),
     )
 
 
@@ -5005,6 +5012,277 @@ class TestAdjustResourcesToAllocatable:
         ]
         result = utils.adjust_resources_to_allocatable(4.0, 16.0, 'ctx')
         assert result == (4.0, 16.0)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_cordoned_larger_node_does_not_skip_clamping(self, mock_nodes):
+        """A larger cordoned node must not vouch for the request fitting."""
+        mock_nodes.return_value = [
+            _make_node('128', '1024Gi', '127.96', '1000Gi', name='exact'),
+            _make_node('192',
+                       '1536Gi',
+                       '191.96',
+                       '1500Gi',
+                       unschedulable=True,
+                       name='cordoned'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(128.0, 1024.0, 'ctx')
+        assert cpus < 128.0
+        assert mem < 1024.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_cordoned_exact_match_node_still_clamps(self, mock_nodes):
+        """A cordoned node cannot prove the pod fits, but its
+        capacity-to-allocatable overhead still informs the clamp."""
+        mock_nodes.return_value = [
+            _make_node('128',
+                       '1024Gi',
+                       '127.96',
+                       '1000Gi',
+                       unschedulable=True,
+                       name='cordoned'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(128.0, 1024.0, 'ctx')
+        assert cpus < 128.0
+        assert mem < 1024.0
+
+
+class TestAdjustResourcesToAllocatableAccelerators:
+    """Accelerator-aware node filtering in adjust_resources_to_allocatable."""
+
+    @staticmethod
+    def _patch_gpu_labels(label_values):
+        return patch(
+            'sky.provision.kubernetes.utils.'
+            'get_accelerator_label_key_values',
+            return_value=('accelerator', label_values, None, None))
+
+    @staticmethod
+    def _patch_gpu_resource_key():
+        return patch('sky.provision.kubernetes.utils.get_gpu_resource_key',
+                     return_value='nvidia.com/gpu')
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_gpu_request_clamps_despite_larger_cpu_only_nodes(self, mock_nodes):
+        """The SKY-8269 scenario: larger CPU-only nodes must not bypass the
+        clamp for a GPU request."""
+        mock_nodes.return_value = [
+            _make_node('128',
+                       '1024Gi',
+                       '127.96',
+                       '1000Gi',
+                       labels={'accelerator': 'H100'},
+                       gpu_allocatable='8',
+                       name='h100-node'),
+            _make_node('192', '1536Gi', '191.96', '1500Gi', name='cpu-node'),
+        ]
+        with self._patch_gpu_labels(['H100']), self._patch_gpu_resource_key():
+            cpus, mem = utils.adjust_resources_to_allocatable(
+                128.0,
+                1024.0,
+                'ctx',
+                accelerator_type='H100',
+                accelerator_count=8)
+        # 127.96 - 128 * 0.1 = 115.16
+        assert cpus < 128.0
+        assert mem < 1024.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_gpu_request_skips_clamping_when_matching_node_is_larger(
+            self, mock_nodes):
+        """A larger node with the requested GPU still skips clamping."""
+        mock_nodes.return_value = [
+            _make_node('192',
+                       '1536Gi',
+                       '191.96',
+                       '1500Gi',
+                       labels={'accelerator': 'H100'},
+                       gpu_allocatable='8',
+                       name='big-h100-node'),
+        ]
+        with self._patch_gpu_labels(['H100']), self._patch_gpu_resource_key():
+            result = utils.adjust_resources_to_allocatable(
+                128.0,
+                1024.0,
+                'ctx',
+                accelerator_type='H100',
+                accelerator_count=8)
+        assert result == (128.0, 1024.0)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_gpu_request_ignores_other_gpu_skus(self, mock_nodes):
+        """Mixed GPU SKUs: larger nodes of a different GPU type must not
+        bypass clamping."""
+        mock_nodes.return_value = [
+            _make_node('128',
+                       '1024Gi',
+                       '127.96',
+                       '1000Gi',
+                       labels={'accelerator': 'H100'},
+                       gpu_allocatable='8',
+                       name='h100-node'),
+            _make_node('192',
+                       '1536Gi',
+                       '191.96',
+                       '1500Gi',
+                       labels={'accelerator': 'B200'},
+                       gpu_allocatable='8',
+                       name='b200-node'),
+        ]
+        with self._patch_gpu_labels(['H100']), self._patch_gpu_resource_key():
+            cpus, mem = utils.adjust_resources_to_allocatable(
+                128.0,
+                1024.0,
+                'ctx',
+                accelerator_type='H100',
+                accelerator_count=8)
+        assert cpus < 128.0
+        assert mem < 1024.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_gpu_count_excludes_nodes_with_fewer_gpus(self, mock_nodes):
+        """Nodes with the right GPU type but too few GPUs are excluded."""
+        mock_nodes.return_value = [
+            _make_node('128',
+                       '1024Gi',
+                       '127.96',
+                       '1000Gi',
+                       labels={'accelerator': 'H100'},
+                       gpu_allocatable='2',
+                       name='small-h100-node'),
+        ]
+        with self._patch_gpu_labels(['H100']), self._patch_gpu_resource_key():
+            # No node can host 8 GPUs, so there is nothing to base a clamp
+            # on and the request is returned unchanged.
+            result = utils.adjust_resources_to_allocatable(
+                128.0,
+                1024.0,
+                'ctx',
+                accelerator_type='H100',
+                accelerator_count=8)
+        assert result == (128.0, 1024.0)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_gpu_request_unavailable_accelerator_returns_original(
+            self, mock_nodes):
+        """If the accelerator is not on the cluster at all, no clamping."""
+        mock_nodes.return_value = [
+            _make_node('128', '1024Gi', '127.96', '1000Gi', name='cpu-node'),
+        ]
+        with patch(
+                'sky.provision.kubernetes.utils.'
+                'get_accelerator_label_key_values',
+                side_effect=exceptions.ResourcesUnavailableError('not found')):
+            result = utils.adjust_resources_to_allocatable(
+                128.0,
+                1024.0,
+                'ctx',
+                accelerator_type='H100',
+                accelerator_count=8)
+        assert result == (128.0, 1024.0)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_tpu_single_host_exact_chip_count(self, mock_nodes):
+        """A single-host TPU request only matches nodes with exactly the
+        requested chip count, never VMs of a multi-host slice."""
+        tpu_labels = {
+            'cloud.google.com/gke-tpu-accelerator': 'tpu-v6e-slice',
+        }
+        mock_nodes.return_value = [
+            # Single-host 4-chip VM: exact match for the request.
+            _make_node('100',
+                       '400Gi',
+                       '99.9',
+                       '390Gi',
+                       labels={
+                           **tpu_labels,
+                           'cloud.google.com/gke-tpu-topology': '2x2',
+                           'cloud.google.com/gke-accelerator-count': '4',
+                       },
+                       name='tpu-4chip'),
+            # Single-host 8-chip VM: larger, but wrong chip count.
+            _make_node('200',
+                       '800Gi',
+                       '199.9',
+                       '790Gi',
+                       labels={
+                           **tpu_labels,
+                           'cloud.google.com/gke-tpu-topology': '2x4',
+                           'cloud.google.com/gke-accelerator-count': '8',
+                       },
+                       name='tpu-8chip'),
+            # VM of a multi-host 2x4 slice: right chip count, wrong kind.
+            _make_node('200',
+                       '800Gi',
+                       '199.9',
+                       '790Gi',
+                       labels={
+                           **tpu_labels,
+                           'cloud.google.com/gke-tpu-topology': '2x4',
+                           'cloud.google.com/gke-accelerator-count': '4',
+                       },
+                       name='tpu-slice-vm'),
+        ]
+        with patch(
+                'sky.provision.kubernetes.utils.'
+                'get_accelerator_label_key_values',
+                return_value=('cloud.google.com/gke-tpu-accelerator',
+                              ['tpu-v6e-slice'
+                              ], 'cloud.google.com/gke-tpu-topology', '2x2')):
+            cpus, mem = utils.adjust_resources_to_allocatable(
+                100.0,
+                400.0,
+                'ctx',
+                accelerator_type='tpu-v6e-slice',
+                accelerator_count=4)
+        # Only the 4-chip single-host VM is a candidate; the larger nodes
+        # must not bypass clamping.
+        assert cpus < 100.0
+        assert mem < 400.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_tpu_multi_host_shape_filters_slice_vms(self, mock_nodes):
+        """A multi-host slice request matches only the slice's VMs."""
+        tpu_labels = {
+            'cloud.google.com/gke-tpu-accelerator': 'tpu-v6e-slice',
+        }
+        mock_nodes.return_value = [
+            # VM of the requested 2x4 slice: exact CPU/memory match.
+            _make_node('100',
+                       '400Gi',
+                       '99.9',
+                       '390Gi',
+                       labels={
+                           **tpu_labels,
+                           'cloud.google.com/gke-tpu-topology': '2x4',
+                           'cloud.google.com/gke-accelerator-count': '4',
+                       },
+                       name='tpu-slice-vm'),
+            # Single-host 8-chip VM: larger, but not part of a 2x4 slice
+            # of 4-chip VMs... it is single-host because chips == topology.
+            _make_node('200',
+                       '800Gi',
+                       '199.9',
+                       '790Gi',
+                       labels={
+                           **tpu_labels,
+                           'cloud.google.com/gke-tpu-topology': '2x4',
+                           'cloud.google.com/gke-accelerator-count': '8',
+                       },
+                       name='tpu-8chip'),
+        ]
+        shape = utils.TPUMultiHostShape(accelerator='tpu-v6e-slice',
+                                        chips_in_slice=8,
+                                        topology='2x4',
+                                        chips_per_vm=4)
+        cpus, mem = utils.adjust_resources_to_allocatable(
+            100.0,
+            400.0,
+            'ctx',
+            accelerator_type='tpu-v6e-slice',
+            accelerator_count=8,
+            tpu_multi_host_shape=shape)
+        assert cpus < 100.0
+        assert mem < 400.0
 
 
 class TestGetNamespace:
