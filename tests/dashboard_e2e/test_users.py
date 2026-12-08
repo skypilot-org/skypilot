@@ -297,8 +297,8 @@ def test_filter_users_by_name_and_role(make_user, make_basic_user, open_as, uid,
 
     page.get_by_role('combobox', name='Filter Property').click()
     expect(page.get_by_role('option'),
-           'the filter must offer Name, GPU, Infra, User ID and Role'
-          ).to_have_text(['Name', 'GPU', 'Infra', 'User ID', 'Role'])
+           'the filter must offer Name, GPU, User ID and Role'
+          ).to_have_text(['Name', 'GPU', 'User ID', 'Role'])
     page.get_by_role('option', name='Role', exact=True).click()
     box.fill('viewer')
     box.press('Enter')
