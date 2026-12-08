@@ -1308,7 +1308,9 @@ users, so which ones reach clusters is the admin's choice:
   with. In consolidation mode (:ref:`for jobs <jobs-consolidation-mode>`, or
   ``serve.controller.consolidation_mode`` for services), their launches go
   through the API server and are checked too, so a job or service
-  whose config loosens the server's fails at its next launch or recovery.
+  whose config loosens the server's cannot launch or recover. The refused
+  launch is retried like one that found no resources, so cancel the job or
+  tear down the service and submit it again without the loosened setting.
 - ``NO_UPLOAD`` keeps a cloud's credentials off clusters on other clouds only
   as a plain value, not inside a list.
 - Clouds without a ``remote_identity`` setting (for example Lambda or RunPod)

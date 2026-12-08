@@ -1601,9 +1601,15 @@ def test_override_env_applied_for_client_request(stub_override_request_env_deps,
     None, constants.OVERRIDE_CONSOLIDATION_MODE,
     constants.IS_SKYPILOT_SERVE_CONTROLLER
 ])
+# A controller sends its job file's contents as the override.
+@pytest.mark.parametrize('override', [{}, {
+    'vast': {
+        'remote_identity': 'LOCAL_CREDENTIALS'
+    }
+}])
 def test_request_config_file_is_not_the_server_config(
         stub_override_request_env_deps, isolated_config_env, monkeypatch,
-        tmp_path, controller_env):
+        tmp_path, controller_env, override):
     """A consolidated controller's launch names its job's config file, which
     loads as the whole config; the server's own config still reads as the
     server layer. A controller's own API server keeps the old reading."""
@@ -1618,12 +1624,13 @@ def test_request_config_file_is_not_the_server_config(
         monkeypatch.setenv(controller_env, 'true')
     monkeypatch.setattr('sky.server.common.reload_for_new_request',
                         lambda **kwargs: skypilot_config.reload_config())
-    body = payloads.RequestBody(
-        env_vars={
-            skypilot_config.ENV_VAR_SKYPILOT_CONFIG: str(job_file),
-            constants.USER_ID_ENV_VAR: 'client-user-id',
-            constants.USER_ENV_VAR: 'client-user',
-        })
+    body = payloads.RequestBody(env_vars={
+        skypilot_config.ENV_VAR_SKYPILOT_CONFIG: str(job_file),
+        constants.USER_ID_ENV_VAR: 'client-user-id',
+        constants.USER_ENV_VAR: 'client-user',
+    },
+                                override_skypilot_config=override,
+                                override_skypilot_config_path=None)
     body.from_loopback = True
     keys = ('remote_identity',)
 

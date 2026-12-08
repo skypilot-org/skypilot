@@ -379,6 +379,8 @@ class TestSubmit:
             _submit(_task(clouds.GCP()),
                     client_config=_ri('aws', _LC),
                     any_cloud=True)
+        # A job cannot move, so its pinned cloud is all that counts.
+        _submit(_task(clouds.GCP()), client_config=_ri('aws', _LC))
 
     def test_a_task_override_of_no_upload_is_not_refused(
             self, server_config, caller):
