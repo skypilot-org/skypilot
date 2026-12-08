@@ -1597,6 +1597,47 @@ def test_override_env_applied_for_client_request(stub_override_request_env_deps,
         assert os.environ['SKYPILOT_POD_MEMORY_BYTES_LIMIT'] == str(expected)
 
 
+@pytest.mark.parametrize('controller_env', [
+    None, constants.OVERRIDE_CONSOLIDATION_MODE,
+    constants.IS_SKYPILOT_SERVE_CONTROLLER
+])
+def test_request_config_file_is_not_the_server_config(
+        stub_override_request_env_deps, isolated_config_env, monkeypatch,
+        tmp_path, controller_env):
+    """A consolidated controller's launch names its job's config file, which
+    loads as the whole config; the server's own config still reads as the
+    server layer. A controller's own API server keeps the old reading."""
+    server_file = tmp_path / 'server.yaml'
+    server_file.write_text('vast:\n  remote_identity: NO_UPLOAD\n')
+    job_file = tmp_path / 'job.yaml'
+    job_file.write_text('vast:\n  remote_identity: LOCAL_CREDENTIALS\n')
+    monkeypatch.setattr('sky.skypilot_config._GLOBAL_CONFIG_PATH',
+                        str(server_file))
+    monkeypatch.setenv(constants.ENV_VAR_IS_SKYPILOT_SERVER, 'true')
+    if controller_env is not None:
+        monkeypatch.setenv(controller_env, 'true')
+    monkeypatch.setattr('sky.server.common.reload_for_new_request',
+                        lambda **kwargs: skypilot_config.reload_config())
+    body = payloads.RequestBody(
+        env_vars={
+            skypilot_config.ENV_VAR_SKYPILOT_CONFIG: str(job_file),
+            constants.USER_ID_ENV_VAR: 'client-user-id',
+            constants.USER_ENV_VAR: 'client-user',
+        })
+    body.from_loopback = True
+    keys = ('remote_identity',)
+
+    with executor.override_request_env_and_config(
+            body, request_id='not-a-daemon-uuid', request_name='sky.launch'):
+        assert skypilot_config.get_nested(('vast',) + keys,
+                                          None) == 'LOCAL_CREDENTIALS'
+        server_value = skypilot_config.get_server_region_config('vast', keys)
+    assert server_value == ('NO_UPLOAD'
+                            if controller_env is None else 'LOCAL_CREDENTIALS')
+    assert skypilot_config._get_config_context().server_config is None  # pylint: disable=protected-access
+    skypilot_config.reload_config()
+
+
 @pytest.mark.parametrize('server_value', [None, '8'])
 def test_client_cannot_override_auth_db_timeout(stub_override_request_env_deps,
                                                 monkeypatch, server_value):
