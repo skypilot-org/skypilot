@@ -192,10 +192,7 @@ class TestLaunch:
                             _launch(cloud=clouds.Azure(), region='eastus'))
 
     def test_a_controllers_launch_is_not_checked(self, server_config, caller):
-        # Checked when its job or service was submitted. In consolidation
-        # mode the job's config, client layer included, reads as the server's,
-        # so a task override that undoes the user's own tightening would
-        # otherwise be refused at every launch.
+        # Checked when its job or service was submitted, not again here.
         server_config(_ri('azure', _SA))
         caller(False)
         assert _uploads(

@@ -1305,8 +1305,8 @@ users, so which ones reach clusters is the admin's choice:
   other clouds that have it.
 - Managed jobs and services are checked when they are submitted. They keep
   the config they were submitted with, so their later launches and
-  recoveries are not checked again, also after the API server's config
-  changes. Files already uploaded stay on a cluster until it is torn down.
+  recoveries are not checked again for credential uploads, also after the
+  API server's config changes. Files already uploaded stay on a cluster until it is torn down.
 - ``NO_UPLOAD`` keeps a cloud's credentials off clusters on other clouds only
   as a plain value, not inside a list.
 - Clouds without a ``remote_identity`` setting (for example Lambda or RunPod)

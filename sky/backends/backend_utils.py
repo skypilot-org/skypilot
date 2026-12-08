@@ -1148,8 +1148,8 @@ def check_request_keeps_server_credentials(tasks: Iterable['task_lib.Task'],
     """Raises if a non-admin's managed job or service would upload the API
     server's credentials where the server's own config would not.
 
-    Checked when it is submitted: its config travels to its controller, which
-    reads it as its server config, so its launches are not refused there.
+    Checked when it is submitted only: its config travels to its controller,
+    whose launches skip the launch-time check (see `write_cluster_config`).
     `config` is the config the controller gets (the admin policy's output);
     it is checked as the requester's own. `any_cloud` ignores the clouds the
     tasks pin, for services: an update can change them but not the config.
