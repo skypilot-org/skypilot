@@ -4809,6 +4809,10 @@ def get_clusters(
                 kubernetes_utils.get_region_display_name(
                     handle.launched_resources.cloud,
                     handle.launched_resources.region))
+            record['region_display_name_ambiguous'] = (
+                kubernetes_utils.is_region_display_name_ambiguous(
+                    handle.launched_resources.cloud,
+                    handle.launched_resources.region))
             record['cpus'] = (f'{handle.launched_resources.cpus}'
                               if handle.launched_resources.cpus else None)
             record['memory'] = (f'{handle.launched_resources.memory}'

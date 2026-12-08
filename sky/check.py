@@ -1024,6 +1024,16 @@ def _format_context_details(cloud: Union[str, sky_clouds.Cloud],
                 f'{str_to_format}'
                 f'{colorama.Style.RESET_ALL}')
 
+    def _yellow_color(str_to_format: str) -> str:
+        return (f'{colorama.Fore.LIGHTYELLOW_EX}'
+                f'{str_to_format}'
+                f'{colorama.Style.RESET_ALL}')
+
+    is_kubernetes = not isinstance(cloud_type,
+                                   (sky_clouds.SSH, sky_clouds.Slurm))
+    all_kube_contexts = (kubernetes_utils.get_all_kube_context_names()
+                         if is_kubernetes else [])
+
     # Format the context info with consistent styling
     contexts_formatted = []
     for i, context in enumerate(filtered_contexts):
@@ -1051,6 +1061,15 @@ def _format_context_details(cloud: Union[str, sky_clouds.Cloud],
                         '`sky ssh up --infra '
                         f'{common_utils.removeprefix(context, "ssh-")}` '
                         'to set up.'))
+        if is_kubernetes:
+            shadowed = kubernetes_utils.get_shadowed_display_name(
+                context, all_kube_contexts)
+            if shadowed is not None:
+                text_suffix += _yellow_color(
+                    f' Warning: display name {shadowed!r} is also the name '
+                    f'of a context, so `--infra k8s/{shadowed}` selects '
+                    'that context. Use a different display name, or '
+                    f'`--infra k8s/{context}`.')
         contexts_formatted.append(
             f'\n    {symbol}{cleaned_context}{text_suffix}')
     if isinstance(cloud_type, sky_clouds.SSH):

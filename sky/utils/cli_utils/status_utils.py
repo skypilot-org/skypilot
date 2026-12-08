@@ -384,7 +384,10 @@ def _get_infra(cluster_record: _ClusterRecord, truncate: bool = True) -> str:
             # If launched_resources is None, try to get infra from the record
             return cluster_record.get('infra', '-')
         return handle.launched_resources.infra.formatted_str(
-            truncate, display_name=cluster_record.get('region_display_name'))
+            truncate,
+            display_name=cluster_record.get('region_display_name'),
+            display_name_ambiguous=bool(
+                cluster_record.get('region_display_name_ambiguous')))
     return '-'
 
 

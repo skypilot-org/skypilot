@@ -124,6 +124,17 @@ class TestInfraUtils(unittest.TestCase):
         # Long display names are truncated like regions.
         self.assertEqual(info.formatted_str(display_name='x' * 26),
                          'Kubernetes (' + 'x' * 11 + '...' + 'x' * 11 + ')')
+        # A display name shared with another region is shown with the
+        # region, to tell them apart.
+        self.assertEqual(
+            info.formatted_str(display_name='shared',
+                               display_name_ambiguous=True),
+            'Kubernetes (shared, cluster-a1b2c3d4)')
+        self.assertEqual(
+            info.formatted_str(truncate=False,
+                               display_name='shared',
+                               display_name_ambiguous=True),
+            'Kubernetes (shared, cluster-a1b2c3d4)')
         # No display name: unchanged.
         self.assertEqual(info.formatted_str(display_name=None),
                          'Kubernetes (cluster-a1b2c3d4)')

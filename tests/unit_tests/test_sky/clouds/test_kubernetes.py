@@ -5812,6 +5812,31 @@ class TestKubernetesContextDisplayName(unittest.TestCase):
             kubernetes_utils.get_region_display_name('aws', 'ctx-a'))
         self.assertIsNone(kubernetes_utils.get_region_display_name(None, None))
 
+    def test_shared_display_name_is_ambiguous(self):
+        names = kubernetes_utils.get_context_display_names()
+        self.assertEqual(names['ctx-b'], names['ctx-c'])
+        for context in ('ctx-b', 'ctx-c'):
+            self.assertTrue(
+                kubernetes_utils.is_region_display_name_ambiguous(
+                    self.cloud, context))
+        # A unique display name, no display name, another cloud.
+        for cloud, context in ((self.cloud, 'ctx-a'), (self.cloud, 'ctx-e'),
+                               ('aws', 'ctx-b'), (None, None)):
+            self.assertFalse(
+                kubernetes_utils.is_region_display_name_ambiguous(
+                    cloud, context))
+
+    def test_display_name_shadowed_by_context_name(self):
+        # ctx-d is labelled 'ctx-a', which is the name of another context.
+        self.assertEqual(
+            kubernetes_utils.get_shadowed_display_name('ctx-d', self._ALL),
+            'ctx-a')
+        # Not the name of a context, or no display name.
+        self.assertIsNone(
+            kubernetes_utils.get_shadowed_display_name('ctx-a', self._ALL))
+        self.assertIsNone(
+            kubernetes_utils.get_shadowed_display_name('ctx-e', self._ALL))
+
 
 class TestKubernetesValidateRegionZoneWithoutDisplayNames(unittest.TestCase):
     """Without display names, the error message is unchanged."""

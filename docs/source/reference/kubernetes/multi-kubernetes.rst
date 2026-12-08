@@ -226,9 +226,11 @@ A few things to note:
 * Task YAMLs and scripts that should keep working after a display name changes should use the
   context name.
 * If a name is both a context name and the display name of another context, it refers to the
-  context with that name.
+  context with that name. ``sky check`` warns about such a display name.
 * Two contexts may have the same display name; the context name shown next to it tells them
-  apart. Using such a display name in ``--infra`` is an error that lists the matching contexts.
+  apart, also where only the display name is shown otherwise, e.g.
+  ``Kubernetes (shared, cluster-a1b2c3d4)`` in ``sky status``. Using such a display name in
+  ``--infra`` is an error that lists the matching contexts.
 * JSON output and the API keep returning the context name. ``sky status -o json`` returns the
   display name in the additional ``region_display_name`` field.
 * With a remote API server, set the display name in the server's config, so that all users and

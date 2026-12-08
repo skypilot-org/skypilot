@@ -63,7 +63,9 @@ def _format_infra(resources: 'resources_lib.Resources') -> str:
     """Formats the infra of resources as CLOUD (REGION/ZONE)."""
     return resources.infra.formatted_str(
         display_name=kubernetes_utils.get_region_display_name(
-            resources.cloud, resources.region))
+            resources.cloud, resources.region),
+        display_name_ambiguous=kubernetes_utils.
+        is_region_display_name_ambiguous(resources.cloud, resources.region))
 
 
 def _is_dag_resources_ordered(dag: 'dag_lib.Dag') -> bool:

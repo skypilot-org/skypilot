@@ -148,6 +148,9 @@ class StatusResponse(ResponseBaseModel):
     # The display name configured for the region, if any. Only set for
     # Kubernetes contexts with kubernetes.context_configs.<ctx>.display_name.
     region_display_name: Optional[str] = None
+    # Whether another context has the same display name, in which case the
+    # region is shown with it.
+    region_display_name_ambiguous: bool = False
     cpus: Optional[str] = None
     memory: Optional[str] = None
     accelerators: Optional[str] = None

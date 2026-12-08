@@ -249,7 +249,9 @@ def _format_provision_failure_blocks(
     for resource, exception in resource_exceptions.items():
         infra = resource.infra.formatted_str(
             display_name=kubernetes_utils.get_region_display_name(
-                resource.cloud, resource.region))
+                resource.cloud, resource.region),
+            display_name_ambiguous=kubernetes_utils.
+            is_region_display_name_ambiguous(resource.cloud, resource.region))
         resource_str = resources_utils.format_resource(resource,
                                                        simplified_only=True)[0]
         reason = str(exception)

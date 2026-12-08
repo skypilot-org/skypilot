@@ -5528,6 +5528,40 @@ def get_region_display_name(cloud: Any, region: Optional[str]) -> Optional[str]:
     return get_context_display_name(region)
 
 
+def is_region_display_name_ambiguous(cloud: Any, region: Optional[str]) -> bool:
+    """Returns whether another context has the display name of this region.
+
+    A display name shared by several contexts does not tell them apart, so
+    it is shown together with the context name. All configured display names
+    are compared, which only reads the config.
+    """
+    display_name = get_region_display_name(cloud, region)
+    if display_name is None:
+        return False
+    return any(
+        other_display_name == display_name and context != region
+        for context, other_display_name in get_context_display_names().items())
+
+
+def get_shadowed_display_name(context: str,
+                              all_contexts: Iterable[str]) -> Optional[str]:
+    """Returns the display name of a context if a context name shadows it.
+
+    A context name takes precedence over a display name, so a display name
+    that is also the name of another context selects that context instead,
+    e.g. in `--infra k8s/<name>`.
+
+    Args:
+        context: The context whose display name is checked.
+        all_contexts: All context names that exist.
+    """
+    display_name = get_context_display_name(context)
+    if (display_name is None or display_name == context or
+            display_name not in all_contexts):
+        return None
+    return display_name
+
+
 def format_context_with_display_name(context: str) -> str:
     """Formats a context for people: `<display name> (<context>)`."""
     display_name = get_context_display_name(context)

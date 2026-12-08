@@ -639,6 +639,31 @@ def test_context_details_show_display_name(monkeypatch):
     assert '└── ctx-b: enabled.' in details
 
 
+def test_context_details_warn_on_shadowed_display_name(monkeypatch):
+    """A display name that is another context's name gets a warning."""
+    monkeypatch.setattr(sky_clouds.Kubernetes, 'existing_allowed_contexts',
+                        staticmethod(lambda: ['ctx-a', 'ctx-b']))
+    monkeypatch.setattr(sky_check.kubernetes_utils,
+                        'get_all_kube_context_names',
+                        lambda: ['ctx-a', 'ctx-b', 'training-prod'])
+    monkeypatch.setattr(sky_check.kubernetes_utils, 'get_context_display_names',
+                        lambda: {
+                            'ctx-a': 'training-prod',
+                            'ctx-b': 'dev'
+                        })
+    lines = strip_ansi(
+        sky_check._format_context_details(sky_clouds.Kubernetes(),
+                                          show_details=True,
+                                          ctx2text={
+                                              'ctx-a': 'enabled.',
+                                              'ctx-b': 'enabled.'
+                                          })).splitlines()
+    shadowed = next(line for line in lines if '(ctx-a)' in line)
+    assert "Warning: display name 'training-prod' is also the name" in shadowed
+    assert '`--infra k8s/ctx-a`' in shadowed
+    assert 'Warning' not in next(line for line in lines if '(ctx-b)' in line)
+
+
 def test_ssh_details_list_only_allowed_pools():
     # A pool this workspace does not allow may belong to a workspace the
     # caller cannot see, so it is not listed at all.
