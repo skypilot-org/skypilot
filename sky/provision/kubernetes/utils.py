@@ -3454,24 +3454,28 @@ def adjust_resources_to_allocatable(
         # its clamp for each resource whose request does not fit within
         # its allocatable with slack to spare. This covers exact capacity
         # matches, exact allocatable fits, and requests falling between
-        # allocatable and capacity.
+        # allocatable and capacity. Clamps are rounded to millicpu
+        # precision: Kubernetes quantities carry at most three decimal
+        # places, and floating-point subtraction artifacts (e.g.
+        # 115.15999999999999) would otherwise leak into the pod spec --
+        # where a limit rounded back to three decimals can land below
+        # the request, which the API server rejects. A node so heavily
+        # reserved that the headroom alone consumes its allocatable
+        # cannot host anything meaningful, so it does not inform the
+        # clamp either.
         if node_alloc_cpu <= cpus + 0.01:
-            clamp_cpu = node_alloc_cpu - node_cap_cpu * 0.1
-            if min_clamp_cpu is None or clamp_cpu < min_clamp_cpu:
+            clamp_cpu = round(node_alloc_cpu - node_cap_cpu * 0.1, 3)
+            if clamp_cpu > 0.0 and (min_clamp_cpu is None or
+                                    clamp_cpu < min_clamp_cpu):
                 min_clamp_cpu = clamp_cpu
         if node_alloc_mem <= mem + 0.01:
-            clamp_mem = node_alloc_mem - node_cap_mem * 0.05
-            if min_clamp_mem is None or clamp_mem < min_clamp_mem:
+            clamp_mem = round(node_alloc_mem - node_cap_mem * 0.05, 3)
+            if clamp_mem > 0.0 and (min_clamp_mem is None or
+                                    clamp_mem < min_clamp_mem):
                 min_clamp_mem = clamp_mem
 
-    # Round clamped values to millicpu precision: Kubernetes quantities
-    # carry at most three decimal places, and floating-point subtraction
-    # artifacts (e.g. 115.15999999999999) would otherwise leak into the
-    # pod spec -- where a limit rounded back to three decimals can land
-    # below the request, which the API server rejects.
-    adjusted_cpus = round(min_clamp_cpu,
-                          3) if min_clamp_cpu is not None else cpus
-    adjusted_mem = round(min_clamp_mem, 3) if min_clamp_mem is not None else mem
+    adjusted_cpus = min_clamp_cpu or cpus
+    adjusted_mem = min_clamp_mem or mem
 
     assert adjusted_cpus > 0.0, 'Adjusted cpu should be greater than 0.'
     assert adjusted_mem > 0.0, 'Adjusted memory should be greater than 0.'

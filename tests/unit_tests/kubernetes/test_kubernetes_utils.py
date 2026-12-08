@@ -5112,6 +5112,22 @@ class TestAdjustResourcesToAllocatable:
         assert mem == 948.8
 
     @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_nonpositive_clamp_is_not_contributed(self, mock_nodes):
+        """A node so heavily reserved that the headroom alone consumes
+        its allocatable cannot host anything: its clamp would not be
+        positive, so it must not inform the clamp -- and must not abort
+        the launch via the positivity assert."""
+        mock_nodes.return_value = [
+            # CPU allocatable below the 10% capacity headroom.
+            _make_node('8', '32Gi', '500m', '28Gi'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(8.0, 32.0, 'ctx')
+        # No valid CPU clamp contributor: the request passes through so
+        # it can fail over, while memory still clamps.
+        assert cpus == 8.0
+        assert mem == pytest.approx(28 - 32 * 0.05)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
     def test_small_shortfall_clamps(self, mock_nodes):
         """A shortfall smaller than the comparison tolerance must still
         clamp: the pod strictly does not fit, and passing through would
