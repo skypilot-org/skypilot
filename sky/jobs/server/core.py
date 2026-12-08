@@ -20,7 +20,6 @@ import colorama
 from pydantic import SecretStr as _SecretStr
 
 from sky import backends
-from sky import clouds
 from sky import core
 from sky import exceptions
 from sky import execution
@@ -1208,9 +1207,8 @@ def _launch(
         for storage in (task_.storage_mounts or {}).values():
             storage.check_accessible()
     if pool is None:  # A pool job launches no cluster of its own.
-        clouds.Kubernetes.check_request_keeps_server_identity()
-        for task_ in dag.tasks:
-            clouds.Kubernetes.check_task_keeps_server_identity(task_)
+        backend_utils.check_request_keeps_server_credentials(
+            dag.tasks, mutated_user_config)
     # TODO(aylei): use consolidated job controller instead of performing
     # pre-mount operations when submitting jobs.
     dag.pre_mount_volumes()
