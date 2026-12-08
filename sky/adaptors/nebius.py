@@ -533,7 +533,7 @@ def session():
 
 # lru_cache() is thread-safe and it will return the same session object
 # for different threads. Keyed on the files, so new files take effect without
-# a restart.
+# a restart; new keys inside the same files still need one.
 # Reference: https://docs.python.org/3/library/functools.html#functools.lru_cache # pylint: disable=line-too-long
 @annotations.lru_cache(scope='global')
 def _session(files: Optional[Tuple[str, str]]):

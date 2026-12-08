@@ -688,7 +688,7 @@ Following tabs describe how to configure credentials for different clouds on the
                   credentials_file_path: ~/.nebius/serviceaccount-2-credentials.json
                   tenant_id: tenant-52czfp5clbtq0er1ol
 
-        To use Nebius Object Storage, add its credential files to the same secret (see the Nebius section of :doc:`/getting-started/installation`):
+        To use Nebius Object Storage, include its credential files in the same secret (see the Nebius section of :doc:`/getting-started/installation`). If the secret already exists, delete it first or add ``--dry-run=client -o yaml | kubectl apply -f -`` to the command below:
 
         .. code-block:: bash
 

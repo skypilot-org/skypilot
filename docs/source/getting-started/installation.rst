@@ -904,7 +904,7 @@ SkyPilot keeps these keys in their own files, so they are not mixed with your AW
 
 .. note::
 
-  A ``nebius`` profile in ``~/.aws/credentials`` and ``~/.aws/config`` also works, as in earlier versions. When both are set up, SkyPilot uses ``~/.nebius/s3.credentials`` and ``~/.nebius/s3.config``. With ``~/.aws``, SkyPilot uploads all of ``~/.aws`` to clusters with the Nebius credentials, including any AWS keys.
+  A ``nebius`` profile in ``~/.aws/credentials`` and ``~/.aws/config`` also works, as in earlier versions. When both are set up, SkyPilot uses ``~/.nebius/s3.credentials`` and ``~/.nebius/s3.config``. With ``~/.aws``, SkyPilot uploads ``~/.aws/credentials`` and ``~/.aws/config`` to clusters with the Nebius credentials, including any AWS keys in them.
 
 Together AI
 ~~~~~~~~~~~
