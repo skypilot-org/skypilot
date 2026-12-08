@@ -3459,6 +3459,46 @@ class TestCheckInstanceFits:
             assert reason is not None
             assert 'Requested TPU type was not found' in reason
 
+    def test_gpu_instance_mixed_sku_ignores_larger_other_gpu_node(self):
+        """Larger nodes of another GPU SKU cannot satisfy CPU/mem or GPU count."""
+        a100_node = self._create_mock_node(
+            name='a100-node',
+            cpu_capacity='128',
+            memory_capacity='1024Gi',
+            labels={'skypilot.co/accelerator': 'a100'},
+            gpu_allocatable='8')
+        h100_node = self._create_mock_node(
+            name='h100-node',
+            cpu_capacity='32',
+            memory_capacity='128Gi',
+            labels={'skypilot.co/accelerator': 'h100'},
+            gpu_allocatable='4')
+
+        with mock.patch(
+                'sky.provision.kubernetes.utils.get_kubernetes_nodes',
+                return_value=[a100_node, h100_node]), mock.patch(
+                    'sky.provision.kubernetes.utils.'
+                    'get_accelerator_label_key_values',
+                    return_value=('skypilot.co/accelerator', ['h100'], None,
+                                  None)
+                ), mock.patch(
+                    'sky.provision.kubernetes.utils.get_node_accelerator_count',
+                    side_effect=lambda _ctx, alloc: int(
+                        alloc.get('nvidia.com/gpu', 0))):
+            # A100 node has 128 CPUs / 1024Gi, but H100 node only has 32 / 128Gi.
+            fits, reason = utils.check_instance_fits('test-context',
+                                                     '64CPU--256GB--H100:4')
+            assert fits is False
+            assert reason is not None
+            assert 'GPU nodes with H100 do not have enough CPU' in reason
+
+            # A100 node has 8 GPUs, but H100 node only has 4 GPUs.
+            fits, reason = utils.check_instance_fits('test-context',
+                                                     '16CPU--64GB--H100:8')
+            assert fits is False
+            assert reason is not None
+            assert 'No GPU nodes found with 8 or more GPUs.' in reason
+
 
 class TestV1Node(unittest.TestCase):
     """Tests for V1Node dataclass and its methods."""
