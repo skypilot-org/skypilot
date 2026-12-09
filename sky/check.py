@@ -361,7 +361,9 @@ def check_capabilities(
             c for c in config_allowed_cloud_names
             if c not in workspace_disabled_clouds
         ]
-        if persist:
+        # Only a run over every cloud may record the config it saw: a scoped
+        # one would cancel the full refresh a config change is still due.
+        if persist and clouds is None:
             global_user_state.set_allowed_clouds(
                 [c for c in config_allowed_cloud_names], current_workspace_name)
 

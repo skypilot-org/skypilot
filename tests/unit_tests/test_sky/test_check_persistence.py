@@ -805,6 +805,33 @@ def test_changed_allowed_clouds_still_force_a_refresh(tmp_path, monkeypatch):
     assert runs
 
 
+def test_scoped_check_keeps_a_pending_allowed_clouds_refresh(
+        tmp_path, monkeypatch):
+    """Checking one cloud must not record a config change it did not apply."""
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr('sky.global_user_state.get_cached_enabled_clouds',
+                        lambda *args, **kwargs: [sky_clouds.AWS()])
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None: ['aws', 'gcp']
+                        if keys == ('allowed_clouds',) else default_value)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    runs = _probes(monkeypatch, {repr(sky_clouds.AWS())})
+    # Stored before gcp was added to the config.
+    global_user_state.set_allowed_clouds(['AWS'], 'default')
+
+    with skypilot_config.local_active_workspace_ctx('default'):
+        sky_check.check_capabilities(quiet=True,
+                                     clouds=['aws'],
+                                     workspace='default')
+        assert global_user_state.get_allowed_clouds('default') == ['AWS']
+        runs.clear()
+        sky_check.get_cached_enabled_clouds_or_refresh(CloudCapability.COMPUTE)
+
+    assert runs
+    assert global_user_state.get_allowed_clouds('default') == ['aws', 'gcp']
+
+
 def test_reader_with_lowercase_allowed_clouds_uses_the_stored_rows(
         tmp_path, monkeypatch):
     """A reader that cannot refresh must not probe on every read either."""
