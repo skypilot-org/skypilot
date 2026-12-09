@@ -3623,12 +3623,21 @@ def _client_body(active_workspace=None):
 
 @pytest.fixture
 def server_workspaces(monkeypatch):
-    """The server defines a workspace the caller is not in, and team-b."""
+    """The server defines a workspace the caller is not in, team-b, and one
+    whose name differs from its id."""
     real_get_nested = skypilot_config.get_nested
 
     def get_nested(keys, default_value, override_configs=None):
         if keys == ('workspaces',):
-            return {'someone-elses': {'private': True}, 'team-b': {}}
+            return {
+                'someone-elses': {
+                    'private': True
+                },
+                'team-b': {},
+                'ws-123': {
+                    'name': 'team-c'
+                },
+            }
         return real_get_nested(keys, default_value, override_configs)
 
     monkeypatch.setattr(skypilot_config, 'get_nested', get_nested)
@@ -3666,6 +3675,8 @@ def test_stamp_writes_active_workspace_for_workspace_independent_requests(
 
 @pytest.mark.parametrize('chosen, expected', [
     ('team-b', 'team-b'),
+    ('team-c', 'ws-123'),
+    ('ws-123', 'ws-123'),
     ('deleted-workspace', constants.SKYPILOT_DEFAULT_WORKSPACE),
     (None, constants.SKYPILOT_DEFAULT_WORKSPACE),
 ])
@@ -3673,8 +3684,9 @@ def test_workspace_independent_request_skips_the_workspace_step(
         stub_override_request_env_deps, server_workspaces, monkeypatch, chosen,
         expected):
     """Stamped workspace-independent, the request is not checked against the
-    caller's workspaces and runs in the workspace the server wrote, or the
-    default if that one no longer exists; never the one the client named."""
+    caller's workspaces and runs in the workspace the server wrote (named by
+    id or name), or the default if that one no longer exists; never the one
+    the client named."""
     checks = []
     monkeypatch.setattr(
         'sky.workspaces.core.reject_request_for_unauthorized_workspace',

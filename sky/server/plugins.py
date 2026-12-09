@@ -12,6 +12,7 @@ from fastapi import FastAPI
 
 from sky import sky_logging
 from sky.skylet import constants as skylet_constants
+from sky.users import rbac
 from sky.utils import common_utils
 from sky.utils import config_utils
 from sky.utils import yaml_utils
@@ -726,19 +727,6 @@ _PERMISSION_RULE_PATH = re.compile(
     r'/plugins/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+(/[A-Za-z0-9_:*-]*)*)?')
 
 
-def _permission_names(rule_permission: Any) -> Optional[List[str]]:
-    """The names in a rule's `permission`, sorted and without repeats, or
-    None unless it is a non-empty string or a non-empty list or tuple of
-    non-empty strings."""
-    if isinstance(rule_permission, str):
-        return [rule_permission] if rule_permission else None
-    if not isinstance(rule_permission, (list, tuple)) or not rule_permission:
-        return None
-    if not all(isinstance(n, str) and n for n in rule_permission):
-        return None
-    return sorted(set(rule_permission))
-
-
 def _rule_permission(class_path: str, role: str,
                      rule: RBACRule) -> Optional[List[str]]:
     """The permissions the rule names, all required, or None if it names
@@ -749,7 +737,7 @@ def _rule_permission(class_path: str, role: str,
     rule_permission = getattr(rule, 'permission', None)
     if rule_permission is None:
         return None
-    names = _permission_names(rule_permission)
+    names = rbac.permission_names(rule_permission)
     if (role != 'user' or names is None or not isinstance(rule.path, str) or
             not _PERMISSION_RULE_PATH.fullmatch(rule.path)):
         logger.warning(f'Ignoring permission {rule_permission!r} on RBAC rule '

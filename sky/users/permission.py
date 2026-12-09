@@ -1634,15 +1634,14 @@ class PermissionService:
         # The subjects `enforce` matched the request against.
         subjects = set(roles) | {user_id, '*'}
         enforcer = self._ensure_enforcer()
-        for row in enforcer.get_policy():
-            if len(row) < 3:
-                continue
-            sub, obj, act = row[0], row[1], row[2]
-            if act != method or sub not in subjects:
+        # Column 2 is the method (`p = sub, obj, act`).
+        for row in enforcer.get_filtered_policy(2, method):
+            sub, obj = row[0], row[1]
+            if sub not in subjects:
                 continue
             if not casbin_util.key_match2(path, obj):
                 continue
-            required = self._rule_permissions.get((obj, act))
+            required = self._rule_permissions.get((obj, method))
             if required is None:
                 return None
             names |= required
@@ -2472,18 +2471,10 @@ def _authorizer_grants(authorizer: PermissionAuthorizer, user_id: str,
 
 
 def _permission_set(permission: Any) -> Optional[FrozenSet[str]]:
-    """The permissions a plugin user rule requires, or None if it names none.
-
-    Takes a rule record's `permission`: one name, or a list of names that are
-    all required (`sky.server.plugins.get_plugin_user_rules`).
-    """
-    if isinstance(permission, str):
-        return frozenset({permission}) if permission else None
-    if (isinstance(permission, (list, tuple)) and permission and
-            all(isinstance(n, str) and n for n in permission)):
-        return frozenset(permission)
-    # Anything else names no usable permission, so the route stays blocked.
-    return None
+    """The permissions a plugin user rule requires, or None if it names none
+    usable (`rbac.permission_names`), so the route stays blocked."""
+    names = rbac.permission_names(permission)
+    return frozenset(names) if names else None
 
 
 def register_permission_authorizer(
