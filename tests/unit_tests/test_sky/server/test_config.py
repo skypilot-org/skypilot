@@ -462,9 +462,9 @@ def _size_pools(mem_gb, cpus, deploy=True, quiet=True, check=True, **env):
         'heavy_workers': 2
     }, lambda floor: int((2 - floor * 0.3) / 0.4)),
     (8, 2, {
-        'long_workers': 4,
+        'long_workers': 2,
         'short_worker_mem_gb': 1
-    }, lambda floor: 4),
+    }, lambda floor: 2),
     (4, 2, {}, lambda floor: 1),
 ])
 def test_long_pool_leaves_room_for_minimum_pools(mem_gb, cpus, env,
@@ -495,12 +495,22 @@ def test_overridden_estimates_that_do_not_fit_are_refused(env):
 
 
 def test_minimum_pools_that_fit_exactly_are_accepted():
-    floor = config._get_min_short_workers()
-    # One long worker and the short minimum use exactly the 14 GB usable.
-    assert _size_pools(16,
-                       4,
-                       long_worker_mem_gb=1.5,
-                       short_worker_mem_gb=12.5 / floor) == 1
+    # 0.4 + 5 * 1.12 is 6.000000000000001 in floating point.
+    with mock.patch.object(config, '_get_min_short_workers', return_value=5):
+        assert _size_pools(8, 2, short_worker_mem_gb=1.12) == 1
+
+
+def test_pinned_long_pool_counted_in_fit_check():
+    """Eight pinned long workers fit with the built-in short estimate only."""
+    assert _size_pools(8, 2, long_workers=8) == 8
+    with pytest.raises(ValueError, match='^8 long'):
+        _size_pools(8, 2, long_workers=8, short_worker_mem_gb=0.7)
+
+
+def test_heavy_estimate_ignored_without_heavy_workers():
+    """With no heavy workers, the heavy estimate does not turn a warning into a
+    refusal."""
+    assert _size_pools(3.8, 1, heavy_worker_mem_gb=3) == 1
 
 
 def test_minimum_pools_checked_only_at_startup():

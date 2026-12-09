@@ -186,7 +186,8 @@ def compute_server_config(deploy: bool,
         max_parallel_for_short = _max_short_worker_parallism(
             mem_size_gb, max_parallel_for_long, heavy_workers, min_short)
         if deploy and check_min_pools_fit:
-            _check_min_pools_fit(mem_size_gb, min_short, heavy_workers, quiet)
+            _check_min_pools_fit(mem_size_gb, max_parallel_for_long, min_short,
+                                 heavy_workers, quiet)
     queue_backend = QueueBackend.MULTIPROCESSING
     burstable_parallel_for_long = 0
     burstable_parallel_for_short = 0
@@ -425,30 +426,33 @@ def _max_long_worker_parallism(cpu_count: int,
     return n
 
 
-def _check_min_pools_fit(mem_size_gb: float, min_short: int, heavy_workers: int,
-                         quiet: bool) -> None:
+def _check_min_pools_fit(mem_size_gb: float, long_workers: int, min_short: int,
+                         heavy_workers: int, quiet: bool) -> None:
     """Raises if overridden estimates leave no room for the minimum pools.
 
     With the built-in estimates it only warns, so existing deployments still
     start.
     """
     usable_mem = max(0.0, mem_size_gb - _min_avail_mem_gb())
-    needed_mem = (_MIN_LONG_WORKERS * long_worker_mem_gb() +
+    needed_mem = (long_workers * long_worker_mem_gb() +
                   min_short * short_worker_mem_gb() +
                   heavy_workers * heavy_worker_mem_gb())
-    if needed_mem <= usable_mem:
+    # Tolerates float rounding of estimates that add up to the budget exactly.
+    if needed_mem <= usable_mem + 1e-6:
         return
     message = (
-        f'{_MIN_LONG_WORKERS} long, {min_short} short and '
-        f'{heavy_workers} heavy executor workers need {needed_mem:.1f}GB '
-        f'but {usable_mem:.1f}GB is usable. Give the API server '
-        f'{needed_mem - usable_mem:.1f}GB more memory or lower the '
-        'per-worker memory estimates.')
-    if any(
-            os.environ.get(env_var, '').strip()
-            for env_var in (constants.ENV_VAR_SERVER_LONG_WORKER_MEM_GB,
-                            constants.ENV_VAR_SERVER_SHORT_WORKER_MEM_GB,
-                            constants.ENV_VAR_SERVER_HEAVY_WORKER_MEM_GB)):
+        f'{long_workers} long, {min_short} short and {heavy_workers} heavy '
+        f'executor workers need {needed_mem:.1f}GB but {usable_mem:.1f}GB is '
+        'usable. Give the API server '
+        f'{math.ceil((needed_mem - usable_mem) * 10) / 10}GB more memory or '
+        'lower the per-worker memory estimates.')
+    overrides = [
+        constants.ENV_VAR_SERVER_LONG_WORKER_MEM_GB,
+        constants.ENV_VAR_SERVER_SHORT_WORKER_MEM_GB
+    ]
+    if heavy_workers:
+        overrides.append(constants.ENV_VAR_SERVER_HEAVY_WORKER_MEM_GB)
+    if any(os.environ.get(env_var, '').strip() for env_var in overrides):
         raise ValueError(message)
     if not quiet:
         logger.warning(message)
