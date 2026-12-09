@@ -5181,7 +5181,8 @@ if __name__ == '__main__':
     config = server_config.compute_server_config(
         cmd_args.deploy,
         max_db_connections,
-        reserved_memory_mb=reserved_memory_mb)
+        reserved_memory_mb=reserved_memory_mb,
+        check_min_pools_fit=True)
 
     num_workers = config.num_server_workers
 

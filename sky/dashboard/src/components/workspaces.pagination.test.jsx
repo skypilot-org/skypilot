@@ -48,6 +48,8 @@ jest.mock('@/data/connectors/client', () => ({
       json: async () => ({ role: 'admin', name: 'Admin' }),
     })),
   },
+  // The page reads the role through the shared lookup in client.js.
+  getUserRole: jest.fn(async () => ({ role: 'admin', name: 'Admin' })),
 }));
 jest.mock('@/plugins/PluginProvider', () => ({
   __esModule: true,

@@ -1,7 +1,9 @@
 """Nebius cloud adaptor."""
 import asyncio
+import configparser
 import logging
 import os
+import shlex
 import threading
 from typing import (Any, Awaitable, Dict, List, NamedTuple, Optional, Tuple,
                     Union)
@@ -496,23 +498,49 @@ def get_nebius_credentials(boto3_session):
     return nebius_credentials.get_frozen_credentials()
 
 
-def _file_has_line(path: str, line: str) -> bool:
+def _ini_sections(path: str) -> Optional[List[str]]:
+    """Sections of an INI file; [] if missing, None if it does not parse."""
+    parser = configparser.RawConfigParser()
     try:
-        with open(os.path.expanduser(path), 'r', encoding='utf-8') as f:
-            return any(line in l for l in f)
-    except (OSError, UnicodeDecodeError):
-        return False
+        parser.read(os.path.expanduser(path), encoding='utf-8')
+    except (configparser.Error, UnicodeDecodeError):
+        return None
+    return parser.sections()
+
+
+def _config_profiles(path: str) -> Optional[List[str]]:
+    """Profile names in an aws config file: [profile x] and [profile "x"]."""
+    sections = _ini_sections(path)
+    if sections is None:
+        return None
+    names = []
+    for section in sections:
+        if not section.startswith('profile'):
+            continue
+        try:
+            parts = shlex.split(section)
+        except ValueError:
+            continue
+        if len(parts) == 2:
+            names.append(parts[1])
+    return names
+
+
+def _has_nebius(names: Optional[List[str]]) -> bool:
+    # A file that does not parse counts, so botocore reports the error
+    # instead of a silent switch to ~/.aws.
+    return names is None or NEBIUS_PROFILE_NAME in names
 
 
 def storage_credential_files() -> Optional[Tuple[str, str]]:
     """Returns (credentials, config) for Nebius Object Storage, or None.
 
     None means neither file carries its nebius section, and boto3 and the aws
-    CLI read the [nebius] profile from ~/.aws as before.
+    CLI read the [nebius] profile from ~/.aws as before. Sections are parsed
+    like botocore does, so a commented-out header does not count.
     """
-    if (_file_has_line(STORAGE_CREDENTIALS_PATH, f'[{NEBIUS_PROFILE_NAME}]') and
-            _file_has_line(STORAGE_CONFIG_PATH,
-                           f'[profile {NEBIUS_PROFILE_NAME}]')):
+    if (_has_nebius(_ini_sections(STORAGE_CREDENTIALS_PATH)) and
+            _has_nebius(_config_profiles(STORAGE_CONFIG_PATH))):
         return STORAGE_CREDENTIALS_PATH, STORAGE_CONFIG_PATH
     return None
 
