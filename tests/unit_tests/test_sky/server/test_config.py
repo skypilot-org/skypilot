@@ -437,6 +437,91 @@ def test_invalid_worker_mem_estimate_rejected(env_var):
             config._max_short_worker_parallism(16, 4, 1)
 
 
+def _size_pools(mem_gb, cpus, deploy=True, quiet=True, check=True, **env):
+    """Sizes the pools of a pod with ``mem_gb`` GB and ``cpus`` CPUs."""
+    with mock.patch('sky.utils.common_utils.get_mem_size_gb',
+                    return_value=mem_gb), \
+         mock.patch('sky.utils.common_utils.get_cpu_count',
+                    return_value=cpus), \
+         mock.patch.dict(os.environ, {
+             f'SKYPILOT_SERVER_{k.upper()}': str(v) for k, v in env.items()
+         }):
+        c = config.compute_server_config(deploy=deploy,
+                                         quiet=quiet,
+                                         check_min_pools_fit=check)
+    return c.long_worker_config.garanteed_parallelism
+
+
+# (pod GB, CPUs, env, long workers given the short pool's minimum `floor`).
+@pytest.mark.parametrize('mem_gb,cpus,env,expected_long', [
+    (16, 4, {}, lambda floor: 8),
+    (8, 2, {
+        'short_worker_mem_gb': 1
+    }, lambda floor: int((6 - floor) / 0.4)),
+    (8, 2, {
+        'heavy_workers': 2
+    }, lambda floor: int((2 - floor * 0.3) / 0.4)),
+    (8, 2, {
+        'long_workers': 4,
+        'short_worker_mem_gb': 1
+    }, lambda floor: 4),
+    (4, 2, {}, lambda floor: 1),
+])
+def test_long_pool_leaves_room_for_minimum_pools(mem_gb, cpus, env,
+                                                 expected_long):
+    floor = config._get_min_short_workers()
+    assert _size_pools(mem_gb, cpus, **env) == expected_long(floor)
+
+
+@pytest.mark.parametrize('env', [
+    {
+        'short_worker_mem_gb': 4
+    },
+    {
+        'long_worker_mem_gb': 13
+    },
+    {
+        'heavy_worker_mem_gb': 8,
+        'heavy_workers': 2
+    },
+    {
+        'long_workers': 2,
+        'short_worker_mem_gb': 4
+    },
+])
+def test_overridden_estimates_that_do_not_fit_are_refused(env):
+    with pytest.raises(ValueError, match='GB more memory'):
+        _size_pools(16, 4, **env)
+
+
+def test_minimum_pools_that_fit_exactly_are_accepted():
+    floor = config._get_min_short_workers()
+    # One long worker and the short minimum use exactly the 14 GB usable.
+    assert _size_pools(16,
+                       4,
+                       long_worker_mem_gb=1.5,
+                       short_worker_mem_gb=12.5 / floor) == 1
+
+
+def test_minimum_pools_checked_only_at_startup():
+    """Other callers, such as the jobs scheduler, size pools without raising."""
+    assert _size_pools(16, 4, check=False, short_worker_mem_gb=4) == 1
+
+
+def test_minimum_pools_not_refused_without_overridden_estimates():
+    with mock.patch.object(config.logger, 'warning') as warning:
+        assert _size_pools(4, 1, heavy_workers=2, quiet=False) == 1
+    assert 'GB more memory' in warning.call_args[0][0]
+
+
+def test_pinned_short_pool_or_local_server_not_rebudgeted_or_refused():
+    pinned = config._min_pinned_short_workers()
+    assert _size_pools(16, 4, short_workers=pinned, short_worker_mem_gb=4) == 8
+    # 2 GB usable gives 2 long workers, though only 1 fits beside the minimum.
+    assert _size_pools(4, 2, deploy=False) == 2
+    assert _size_pools(16, 4, deploy=False, short_worker_mem_gb=4) == 4
+
+
 def test_parallel_size_long():
     # Test with insufficient memory
     cpu_count = 4

@@ -98,12 +98,15 @@ class ServerConfig:
                                              num_db_connections_per_worker=0))
 
 
-def compute_server_config(
-        deploy: bool,
-        max_db_connections: Optional[int] = None,
-        quiet: bool = False,
-        reserved_memory_mb: Optional[float] = None) -> ServerConfig:
+def compute_server_config(deploy: bool,
+                          max_db_connections: Optional[int] = None,
+                          quiet: bool = False,
+                          reserved_memory_mb: Optional[float] = None,
+                          check_min_pools_fit: bool = False) -> ServerConfig:
     """Compute the server config based on environment.
+
+    With ``check_min_pools_fit``, raises ValueError if overridden per-worker
+    memory estimates leave no room for the minimum pools.
 
     We have different assumptions for the resources in different deployment
     modes, which leads to different worker setups:
@@ -160,17 +163,30 @@ def compute_server_config(
     explicit_short = explicit_process_count(
         constants.ENV_VAR_SERVER_SHORT_WORKERS, minimum=1)
     heavy_workers = heavy_worker_count()
+    # A derived long pool leaves room for the short pool's minimum and the heavy
+    # workers, unless the short pool is pinned or the server is local.
+    min_short = (None
+                 if explicit_short is not None else _get_min_short_workers())
+    min_pools_mem_gb = 0.0
+    if deploy and min_short is not None:
+        min_pools_mem_gb = (min_short * short_worker_mem_gb() +
+                            heavy_workers * heavy_worker_mem_gb())
     if explicit_long is not None:
         max_parallel_for_long = explicit_long
     else:
-        max_parallel_for_long = _max_long_worker_parallism(cpu_count,
-                                                           mem_size_gb,
-                                                           local=not deploy)
+        max_parallel_for_long = _max_long_worker_parallism(
+            cpu_count,
+            mem_size_gb,
+            local=not deploy,
+            reserved_mem_gb=min_pools_mem_gb)
     if explicit_short is not None:
         max_parallel_for_short = explicit_short
     else:
+        assert min_short is not None
         max_parallel_for_short = _max_short_worker_parallism(
-            mem_size_gb, max_parallel_for_long, heavy_workers)
+            mem_size_gb, max_parallel_for_long, heavy_workers, min_short)
+        if deploy and check_min_pools_fit:
+            _check_min_pools_fit(mem_size_gb, min_short, heavy_workers, quiet)
     queue_backend = QueueBackend.MULTIPROCESSING
     burstable_parallel_for_long = 0
     burstable_parallel_for_short = 0
@@ -390,18 +406,52 @@ def _min_avail_mem_gb() -> float:
 
 def _max_long_worker_parallism(cpu_count: int,
                                mem_size_gb: float,
-                               local=False) -> int:
-    """Max parallelism for long workers."""
+                               local=False,
+                               reserved_mem_gb: float = 0.0) -> int:
+    """Max parallelism for long workers, leaving ``reserved_mem_gb`` free."""
     # Reserve min available memory to avoid OOM.
     available_mem = max(0, mem_size_gb - _min_avail_mem_gb())
     cpu_based_max_parallel = cpu_count * _CPU_MULTIPLIER_FOR_LONG_WORKERS
     mem_based_max_parallel = int(available_mem * _MAX_MEM_PERCENT_FOR_BLOCKING /
                                  long_worker_mem_gb())
-    n = max(_MIN_LONG_WORKERS,
-            min(cpu_based_max_parallel, mem_based_max_parallel))
+    fit_based_max_parallel = int(
+        max(0, available_mem - reserved_mem_gb) / long_worker_mem_gb())
+    n = max(
+        _MIN_LONG_WORKERS,
+        min(cpu_based_max_parallel, mem_based_max_parallel,
+            fit_based_max_parallel))
     if local:
         return min(n, _MAX_LONG_WORKERS_LOCAL)
     return n
+
+
+def _check_min_pools_fit(mem_size_gb: float, min_short: int, heavy_workers: int,
+                         quiet: bool) -> None:
+    """Raises if overridden estimates leave no room for the minimum pools.
+
+    With the built-in estimates it only warns, so existing deployments still
+    start.
+    """
+    usable_mem = max(0.0, mem_size_gb - _min_avail_mem_gb())
+    needed_mem = (_MIN_LONG_WORKERS * long_worker_mem_gb() +
+                  min_short * short_worker_mem_gb() +
+                  heavy_workers * heavy_worker_mem_gb())
+    if needed_mem <= usable_mem:
+        return
+    message = (
+        f'{_MIN_LONG_WORKERS} long, {min_short} short and '
+        f'{heavy_workers} heavy executor workers need {needed_mem:.1f}GB '
+        f'but {usable_mem:.1f}GB is usable. Give the API server '
+        f'{needed_mem - usable_mem:.1f}GB more memory or lower the '
+        'per-worker memory estimates.')
+    if any(
+            os.environ.get(env_var, '').strip()
+            for env_var in (constants.ENV_VAR_SERVER_LONG_WORKER_MEM_GB,
+                            constants.ENV_VAR_SERVER_SHORT_WORKER_MEM_GB,
+                            constants.ENV_VAR_SERVER_HEAVY_WORKER_MEM_GB)):
+        raise ValueError(message)
+    if not quiet:
+        logger.warning(message)
 
 
 def _get_min_short_workers() -> int:
@@ -415,15 +465,17 @@ def _get_min_short_workers() -> int:
 
 def _max_short_worker_parallism(mem_size_gb: float,
                                 long_worker_parallism: int,
-                                heavy_worker_parallelism: int = 0) -> int:
+                                heavy_worker_parallelism: int = 0,
+                                min_short_workers: Optional[int] = None) -> int:
     """Max parallelism for short workers."""
+    if min_short_workers is None:
+        min_short_workers = _get_min_short_workers()
     # Reserve memory for long and heavy workers and min available memory.
     reserved_mem = (_min_avail_mem_gb() +
                     (long_worker_parallism * long_worker_mem_gb()) +
                     (heavy_worker_parallelism * heavy_worker_mem_gb()))
     available_mem = max(0, mem_size_gb - reserved_mem)
-    n = max(_get_min_short_workers(),
-            int(available_mem / short_worker_mem_gb()))
+    n = max(min_short_workers, int(available_mem / short_worker_mem_gb()))
     return n
 
 
