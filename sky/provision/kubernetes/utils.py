@@ -3420,9 +3420,9 @@ def resolve_accelerator_request(
     Any other fractional count is served by whole accelerators, rounded up.
     An accelerator the source lists with zero capacity and zero allocatable
     does not exist on the node. A request for whole accelerators that no
-    listed node has enough of is left to the default resolution if a node
-    the source does not list is labeled with acc_type and has enough of the
-    resource.
+    listed node has enough of is left to the default resolution if the
+    context has an autoscaler, or if a node the source does not list is
+    labeled with acc_type and has enough of the resource.
 
     Returns:
         The request, or None if no source is registered or the source lists
@@ -3484,6 +3484,13 @@ def resolve_accelerator_request(
                               sum(acc.allocatable for acc in item[1]), item[0]))
     if group[0].parent is None and max(acc.allocatable
                                        for acc in group) < count:
+        is_ssh_node_pool = context.startswith('ssh-') if context else False
+        if skypilot_config.get_effective_region_config(
+                cloud='ssh' if is_ssh_node_pool else 'kubernetes',
+                region=context,
+                keys=('autoscaler',),
+                default_value=None) is not None:
+            return None
         label_formatter, _ = detect_gpu_label_formatter_from_nodes(nodes)
         if label_formatter is not None and any(
                 get_node_accelerators(context, node) is None and
