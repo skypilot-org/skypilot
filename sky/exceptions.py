@@ -220,7 +220,13 @@ class KubernetesValidationError(Exception):
 
 
 class InvalidCloudConfigs(Exception):
-    """Raised when invalid configurations are provided for a given cloud."""
+    """Raised when invalid configurations are provided for a given cloud.
+
+    Raise it only before provisioning: its handlers assume nothing was
+    provisioned. During a launch, the launchable it refuses is blocked in
+    every region, except on Kubernetes and SSH, where only its context is
+    (see RetryingVmProvisioner._retry_zones).
+    """
     pass
 
 
