@@ -805,6 +805,32 @@ def test_changed_allowed_clouds_still_force_a_refresh(tmp_path, monkeypatch):
     assert runs
 
 
+def test_reader_with_lowercase_allowed_clouds_uses_the_stored_rows(
+        tmp_path, monkeypatch):
+    """A reader that cannot refresh must not probe on every read either."""
+    real_get_cached_enabled_clouds = global_user_state.get_cached_enabled_clouds
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr('sky.global_user_state.get_cached_enabled_clouds',
+                        real_get_cached_enabled_clouds)
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None: ['aws', 'gcp']
+                        if keys == ('allowed_clouds',) else default_value)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    runs = _probes(monkeypatch, {repr(sky_clouds.GCP())})
+    # What a writer's `sky check` stored.
+    global_user_state.set_enabled_clouds(['AWS'], CloudCapability.COMPUTE,
+                                         'ws-ro')
+    global_user_state.set_allowed_clouds(['AWS', 'GCP'], 'ws-ro')
+
+    with skypilot_config.local_active_workspace_ctx('ws-ro'):
+        enabled = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.COMPUTE)
+
+    assert [repr(c) for c in enabled] == ['AWS']
+    assert not runs
+
+
 @pytest.mark.parametrize('workspace,hint', [
     ('default', 'Run: '),
     ('ws-ro', 'Ask a member of workspace \'ws-ro\' or an admin to run: '),
