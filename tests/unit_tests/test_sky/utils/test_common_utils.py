@@ -152,6 +152,45 @@ class TestMakeClusterNameOnCloud:
         assert "cuda-11-8-ab12cd34" == common_utils.make_cluster_name_on_cloud(
             "Cuda_11.8", max_length=20)
 
+    @mock.patch('sky.utils.common_utils.get_user_hash')
+    def test_make_avoids_2char_hash_collision_for_cloud_names(
+            self, mock_get_user_hash):
+        # Service-account user hash (19 chars) leaves 22 chars on K8s
+        # (max_length=42). These two display names share the same 2-char
+        # base36 MD5 prefix ('4z') and previously collided on the exact same
+        # Kubernetes cluster/pod name.
+        sa_hash = 'sa-0123456789abcdef'
+        mock_get_user_hash.return_value = sa_hash
+        name_a = common_utils.make_cluster_name_on_cloud(
+            'batch-inference-worker-job-00001', max_length=42)
+        name_b = common_utils.make_cluster_name_on_cloud(
+            'batch-inference-worker-job-00002', max_length=42)
+        assert name_a != name_b
+        assert len(name_a) <= 42
+        assert len(name_b) <= 42
+        assert name_a.endswith(f'-{sa_hash}')
+        assert name_b.endswith(f'-{sa_hash}')
+
+        # Also fits within GCP max_length=35 under a service-account hash.
+        gcp_a = common_utils.make_cluster_name_on_cloud(
+            'batch-inference-worker-job-00001', max_length=35)
+        gcp_b = common_utils.make_cluster_name_on_cloud(
+            'batch-inference-worker-job-00002', max_length=35)
+        assert gcp_a != gcp_b
+        assert len(gcp_a) <= 35
+        assert len(gcp_b) <= 35
+
+    def test_make_without_user_hash_preserves_2char_hash(self):
+        # Managed job display cluster names call add_user_hash=False and must
+        # preserve the existing 2-char hash format for backward compatibility.
+        result = common_utils.make_cluster_name_on_cloud(
+            'very-long-managed-job-task-name-exceeding-25-chars',
+            max_length=25,
+            add_user_hash=False)
+        assert len(result) <= 25
+        # Last dash-delimited segment is the 2-char base36 hash.
+        assert len(result.rsplit('-', 1)[-1]) == 2
+
 
 class TestCgroupFunctions:
     """Test cgroup-related functions."""

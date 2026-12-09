@@ -50,9 +50,13 @@ USER_HASH_FILE = os.path.expanduser('~/.sky/user_hash')
 USER_HASH_LENGTH = 8
 
 # We are using base36 to reduce the length of the hash. 2 chars -> 36^2 = 1296
-# possibilities. considering the final cluster name contains the prefix as well,
-# we should be fine with 2 chars.
+# possibilities. Kept for add_user_hash=False (e.g. managed job display cluster
+# names, which must stay backward-compatible) and very small max_length budgets.
 CLUSTER_NAME_HASH_LENGTH = 2
+# Cloud cluster names (add_user_hash=True) use 6 base36 chars -> 36^6 ~= 2.18B
+# buckets when max_length allows, avoiding birthday-paradox collisions when many
+# concurrent jobs share a prefix under a long service-account user hash.
+CLOUD_CLUSTER_NAME_HASH_LENGTH = 6
 
 _COLOR_PATTERN = re.compile(r'\x1b[^m]*m')
 
@@ -314,8 +318,12 @@ def make_cluster_name_on_cloud(display_name: str,
     if (max_length is None or
             len(cluster_name_on_cloud) <= max_length - user_hash_length):
         return f'{cluster_name_on_cloud}{user_hash}'
+    hash_length = CLUSTER_NAME_HASH_LENGTH
+    if (add_user_hash and max_length - user_hash_length >=
+            CLOUD_CLUSTER_NAME_HASH_LENGTH + 2):
+        hash_length = CLOUD_CLUSTER_NAME_HASH_LENGTH
     # -1 is for the dash between cluster name and cluster name hash.
-    truncate_cluster_name_length = (max_length - CLUSTER_NAME_HASH_LENGTH - 1 -
+    truncate_cluster_name_length = (max_length - hash_length - 1 -
                                     user_hash_length)
     truncate_cluster_name = cluster_name_on_cloud[:truncate_cluster_name_length]
     if truncate_cluster_name.endswith('-'):
@@ -327,7 +335,7 @@ def make_cluster_name_on_cloud(display_name: str,
     # Use base36 to reduce the length of the hash.
     display_name_hash = base36_encode(display_name_hash)
     return (f'{truncate_cluster_name}'
-            f'-{display_name_hash[:CLUSTER_NAME_HASH_LENGTH]}{user_hash}')
+            f'-{display_name_hash[:hash_length]}{user_hash}')
 
 
 def cluster_name_in_hint(cluster_name: str, cluster_name_on_cloud: str) -> str:
