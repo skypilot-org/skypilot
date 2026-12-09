@@ -15,8 +15,6 @@ provider:
   cluster: "{{slurm_cluster}}"
   partition: "{{slurm_partition}}"
   provision_timeout: {{provision_timeout}}
-  poll_interval: {{poll_interval}}
-  max_poll_interval: {{max_poll_interval}}
   sky_base_dir: {{sky_base_dir | tojson}}
   # Persisted across stop/start; separates snapshots of same-name clusters.
   snapshot_id: {{snapshot_id | tojson}}

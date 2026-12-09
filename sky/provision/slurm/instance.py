@@ -1456,13 +1456,22 @@ def _create_virtual_instance(
     )
 
     provision_timeout: int = provider_config['provision_timeout']
-    # Clusters provisioned before these keys existed fall back to defaults.
-    max_poll_interval = provider_config.get(
-        'max_poll_interval', slurm_utils.DEFAULT_MAX_POLL_INTERVAL_SECONDS)
-    poll_interval = min(
-        max_poll_interval,
-        provider_config.get('poll_interval',
-                            slurm_utils.DEFAULT_POLL_INTERVAL_SECONDS))
+    # Read here, not stored in provider_config, so `sky start` uses the
+    # current config. An unset bound adapts to the set one; if both are set,
+    # max_poll_interval wins.
+    slurm_cluster = slurm_utils.get_slurm_cluster_from_config(provider_config)
+    poll_interval, max_poll_interval = (
+        skypilot_config.get_effective_region_config(cloud='slurm',
+                                                    region=slurm_cluster,
+                                                    keys=(key,),
+                                                    default_value=None)
+        for key in ('poll_interval', 'max_poll_interval'))
+    if max_poll_interval is None:
+        max_poll_interval = max(slurm_utils.DEFAULT_MAX_POLL_INTERVAL_SECONDS,
+                                poll_interval or 0)
+    if poll_interval is None:
+        poll_interval = slurm_utils.DEFAULT_POLL_INTERVAL_SECONDS
+    poll_interval = min(poll_interval, max_poll_interval)
     wait_str = ('indefinitely'
                 if provision_timeout < 0 else f'for {provision_timeout}s')
     logger.debug(f'Waiting {wait_str} for '

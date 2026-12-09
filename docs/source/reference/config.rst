@@ -2803,7 +2803,9 @@ shared clusters where jobs queue for hours, to keep the load on ``slurmctld``
 low; set both to the same value for a fixed interval. Both can be set per
 cluster under :ref:`cluster_configs <config-yaml-slurm-cluster-configs>`.
 
-Default: ``poll_interval: 5``, ``max_poll_interval: 60``.
+Default: ``poll_interval: 5``, ``max_poll_interval: 60``. If only one is set,
+the other adapts to it (e.g., ``poll_interval: 120`` alone polls every 120
+seconds); if ``max_poll_interval`` is below ``poll_interval``, it wins.
 
 Example:
 

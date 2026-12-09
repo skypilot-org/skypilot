@@ -588,17 +588,6 @@ class Slurm(clouds.Cloud):
                 # are a lot of pending jobs to be processed.
                 provision_timeout = 2 * 60  # 2 minutes
 
-        poll_interval = skypilot_config.get_effective_region_config(
-            cloud='slurm',
-            region=cluster,
-            keys=('poll_interval',),
-            default_value=slurm_utils.DEFAULT_POLL_INTERVAL_SECONDS)
-        max_poll_interval = skypilot_config.get_effective_region_config(
-            cloud='slurm',
-            region=cluster,
-            keys=('max_poll_interval',),
-            default_value=slurm_utils.DEFAULT_MAX_POLL_INTERVAL_SECONDS)
-
         # Read sbatch_options with three-level merge:
         # global < cluster < partition.
         sbatch_options: Dict[str, Any] = {}
@@ -702,8 +691,6 @@ class Slurm(clouds.Cloud):
             'slurm_cluster': cluster,
             'slurm_partition': partition,
             'provision_timeout': provision_timeout,
-            'poll_interval': poll_interval,
-            'max_poll_interval': max_poll_interval,
             'sky_base_dir': sky_base_dir,
             'snapshot_id': uuid.uuid4().hex,
             # TODO(jwj): Pass SSH config in a smarter way
