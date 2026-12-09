@@ -3431,8 +3431,8 @@ def resolve_accelerator_request(
         nodes: Optional[List['V1Node']] = None) -> Optional[AcceleratorRequest]:
     """Resolves acc_type:acc_count against the AcceleratorSource inventory.
 
-    An integer count of an accelerator the source lists by name is requested
-    as is. A count below 1 of an accelerator the source lists parts of is
+    A count of at least 1 of an accelerator the source lists by name is
+    requested as is, rounded up. A count below 1 of an accelerator the source lists parts of is
     served by one of the smallest parts whose fraction is at least acc_count,
     with the fewest compute units. An accelerator the source lists with zero
     capacity and zero allocatable does not exist on the node.
@@ -3449,12 +3449,11 @@ def resolve_accelerator_request(
 
     named: List[plugin_extensions.NodeAccelerator] = []
     parts: List[plugin_extensions.NodeAccelerator] = []
-    is_whole_count = float(acc_count).is_integer() and acc_count >= 1
     for node in nodes:
         for acc in get_node_accelerators(context, node) or []:
             if acc.capacity <= 0 and acc.allocatable <= 0:
                 continue
-            if is_whole_count:
+            if acc_count >= 1:
                 if acc.name.lower() == acc_type.lower():
                     named.append(acc)
             elif (acc_count < 1 and acc.parent is not None and
@@ -3475,7 +3474,7 @@ def resolve_accelerator_request(
             ]
         count = 1
     elif named:
-        candidates, count = named, int(acc_count)
+        candidates, count = named, math.ceil(acc_count)
     else:
         return None
     # A pod requests one resource key and matches one label key, so pick the

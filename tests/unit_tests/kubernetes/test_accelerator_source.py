@@ -532,3 +532,12 @@ def test_filter_nodes_does_not_round_up_unserved_fraction(mig_source):
         with pytest.raises(exceptions.ResourcesUnavailableError):
             kubernetes_utils._filter_nodes_by_accelerator(
                 _CONTEXT, nodes, 'A100-80GB', 0.25)
+
+
+def test_resolve_rounds_up_named_count(source):
+    del source
+    request = kubernetes_utils.resolve_accelerator_request(
+        _CONTEXT, 'A100-80GB-MIG-1g.10gb', 1.5, nodes=[_SMALL_SLICE_NODE])
+    assert request is not None
+    assert (request.resource_key, request.count) == ('nvidia.com/mig-1g.10gb',
+                                                     2)
