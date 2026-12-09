@@ -889,6 +889,19 @@ def _raise_pod_scheduling_errors(
                         if gpu_resource_key not in out_of or len(
                                 out_of[gpu_resource_key][0]) < len(extra_msg):
                             out_of[f'{gpu_resource_key}'] = (extra_msg, 'GPUs')
+                # The pod may request an accelerator resource other than the
+                # context's GPU resource key, e.g. one an AcceleratorSource
+                # lists.
+                for container in pod.spec.containers:
+                    requests = (container.resources.requests
+                                if container.resources is not None else
+                                None) or {}
+                    for key in requests:
+                        if ('/' in key and key not in out_of and
+                                f'Insufficient {key}' in event_message):
+                            out_of[key] = (
+                                ': Run \'sky gpus list --infra kubernetes\' '
+                                'to see the available GPUs.', 'GPUs')
 
             if len(out_of) > 0:
                 # We are out of some resources. We should raise an error.

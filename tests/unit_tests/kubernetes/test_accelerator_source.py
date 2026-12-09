@@ -1,0 +1,290 @@
+"""Tests for accelerators listed by a registered AcceleratorSource."""
+import collections
+from typing import Any, Dict, List, Optional
+from unittest import mock
+
+import pytest
+
+from sky.catalog import kubernetes_catalog
+from sky.clouds import kubernetes
+from sky.provision.kubernetes import utils as kubernetes_utils
+from sky.utils import plugin_extensions
+from sky.utils.plugin_extensions import NodeAccelerator
+
+_CONTEXT = 'test-ctx'
+_PART_LABEL = 'example.com/part.product'
+
+
+def _node(name: str, labels: Dict[str, str],
+          resources: Dict[str, str]) -> kubernetes_utils.V1Node:
+    status = {'cpu': '8', 'memory': '32Gi', **resources}
+    return kubernetes_utils.V1Node.from_dict({
+        'metadata': {
+            'name': name,
+            'labels': labels
+        },
+        'spec': {},
+        'status': {
+            'capacity': status,
+            'allocatable': status,
+            'conditions': [{
+                'type': 'Ready',
+                'status': 'True'
+            }],
+        },
+    })
+
+
+def _pod(node: str, requests: Dict[str, str]) -> kubernetes_utils.V1Pod:
+    return kubernetes_utils.V1Pod.from_dict({
+        'metadata': {
+            'name': f'pod-{node}',
+            'namespace': 'default'
+        },
+        'status': {
+            'phase': 'Running'
+        },
+        'spec': {
+            'nodeName': node,
+            'containers': [{
+                'resources': {
+                    'requests': requests
+                }
+            }],
+        },
+    })
+
+
+def _list_parts(context: str, labels: Dict[str, str], capacity: Dict[str, str],
+                allocatable: Dict[str, str]) -> Optional[List[NodeAccelerator]]:
+    """Lists 'GPUX-part-<size>' for resources example.com/part-<size>."""
+    del context
+    if _PART_LABEL not in labels:
+        return None
+    accelerators = []
+    for key in sorted(capacity):
+        if not key.startswith('example.com/part-'):
+            continue
+        size = key.split('-')[-1]
+        accelerators.append(
+            NodeAccelerator(name=f'GPUX-part-{size}',
+                            resource_key=key,
+                            capacity=int(capacity[key]),
+                            allocatable=int(allocatable[key]),
+                            label_key=_PART_LABEL,
+                            label_value=labels[_PART_LABEL],
+                            parent='GPUX',
+                            fraction=int(size) / 8))
+    return accelerators
+
+
+@pytest.fixture
+def source():
+    plugin_extensions.AcceleratorSource.register(_list_parts)
+    yield
+    plugin_extensions.AcceleratorSource.unregister()
+
+
+_NODES = [
+    _node('part-node', {_PART_LABEL: 'gpux-parted'}, {
+        'example.com/part-2': '4',
+        'example.com/part-4': '2',
+        'example.com/part-1': '0',
+    }),
+    _node('whole-node', {'nvidia.com/gpu.product': 'NVIDIA-H100-80GB-HBM3'},
+          {'nvidia.com/gpu': '8'}),
+]
+
+
+@pytest.mark.parametrize('acc_type,acc_count,expected', [
+    ('GPUX-part-4', 2, ('GPUX-part-4', 'example.com/part-4', 2)),
+    ('gpux-part-2', 1, ('GPUX-part-2', 'example.com/part-2', 1)),
+    ('GPUX', 0.25, ('GPUX-part-2', 'example.com/part-2', 1)),
+    ('GPUX', 0.3, ('GPUX-part-4', 'example.com/part-4', 1)),
+    ('GPUX', 0.75, None),
+    ('GPUX-part-1', 1, None),
+    ('GPUX', 1, None),
+    ('H100', 0.5, None),
+    ('H100', 1, None),
+])
+def test_resolve_accelerator_request(source, acc_type, acc_count, expected):
+    del source
+    request = kubernetes_utils.resolve_accelerator_request(_CONTEXT,
+                                                           acc_type,
+                                                           acc_count,
+                                                           nodes=_NODES)
+    if expected is None:
+        assert request is None
+        return
+    assert (request.name, request.resource_key, request.count) == expected
+    assert request.label_key == _PART_LABEL
+    assert request.label_values == ['gpux-parted']
+
+
+def test_resolve_accelerator_request_without_source():
+    assert kubernetes_utils.resolve_accelerator_request(
+        _CONTEXT, 'GPUX-part-4', 1, nodes=_NODES) is None
+
+
+@pytest.mark.parametrize('registered', [False, True])
+def test_from_resources_fractional_count(registered):
+    if registered:
+        plugin_extensions.AcceleratorSource.register(_list_parts)
+    try:
+        instance_type = kubernetes_utils.KubernetesInstanceType.from_resources(
+            2, 8, 0.25, 'GPUX')
+    finally:
+        plugin_extensions.AcceleratorSource.unregister()
+    expected_count = 0.25 if registered else 1
+    assert instance_type.name == f'2CPU--8GB--GPUX:{expected_count}'
+    parsed = kubernetes_utils.KubernetesInstanceType.from_instance_type(
+        instance_type.name)
+    assert parsed.accelerator_count == expected_count
+    assert parsed.accelerator_type == 'GPUX'
+
+
+def test_filter_nodes_by_accelerator(source):
+    del source
+    with mock.patch.object(kubernetes_utils,
+                           'get_kubernetes_nodes',
+                           return_value=_NODES):
+        result = kubernetes_utils._filter_nodes_by_accelerator(
+            _CONTEXT, _NODES, 'GPUX-part-4', 2)
+        assert [n.metadata.name for n in result.candidate_nodes
+               ] == ['part-node']
+        result = kubernetes_utils._filter_nodes_by_accelerator(
+            _CONTEXT, _NODES, 'GPUX-part-4', 3)
+        assert [n.metadata.name for n in result.labeled_nodes] == ['part-node']
+        assert not result.candidate_nodes
+
+
+def test_sum_requested_qty_by_node_and_key():
+    qty = kubernetes_utils.sum_requested_qty_by_node_and_key([
+        _pod('part-node', {
+            'cpu': '1',
+            'example.com/part-2': '3'
+        }),
+        _pod('whole-node', {'nvidia.com/gpu': '2'}),
+    ])
+    assert qty == {
+        'part-node': {
+            'example.com/part-2': 3
+        },
+        'whole-node': {
+            'nvidia.com/gpu': 2
+        },
+    }
+
+
+def test_list_accelerators_in_context(source):
+    del source
+    pods = [_pod('part-node', {'example.com/part-2': '3'})]
+    with mock.patch.object(kubernetes_utils,
+                           'check_credentials',
+                           return_value=(True, None)), \
+        mock.patch.object(kubernetes_utils,
+                          'detect_accelerator_resource',
+                          return_value=(True, set())), \
+        mock.patch.object(kubernetes_utils,
+                          'get_kubernetes_nodes',
+                          return_value=_NODES), \
+        mock.patch.object(kubernetes_utils,
+                          'get_gpu_resource_key',
+                          return_value='nvidia.com/gpu'), \
+        mock.patch.object(kubernetes_utils,
+                          'get_allocated_gpu_qty_by_node',
+                          return_value=collections.defaultdict(int)), \
+        mock.patch.object(kubernetes_utils,
+                          'get_allocated_qty_by_node_and_key',
+                          return_value=kubernetes_utils.
+                          sum_requested_qty_by_node_and_key(pods)), \
+        mock.patch.object(kubernetes_utils,
+                          'get_configured_tolerations',
+                          return_value=[]):
+        infos, capacity, available = (
+            kubernetes_catalog._list_accelerators_in_context(
+                _CONTEXT, None, None, False, True))
+    qtys: Dict[str, Any] = {}
+    for info in infos:
+        qtys.setdefault(info.accelerator_name,
+                        set()).add(info.accelerator_count)
+    assert qtys == {
+        'GPUX-part-2': {1, 2, 4},
+        'GPUX-part-4': {1, 2},
+        'H100-80GB': {1, 2, 4, 8},
+    }
+    assert capacity == {'GPUX-part-2': 4, 'GPUX-part-4': 2, 'H100-80GB': 8}
+    assert available == {'GPUX-part-2': 1, 'GPUX-part-4': 2, 'H100-80GB': 8}
+
+
+@pytest.mark.parametrize('acc_type,acc_count,share', [
+    ('GPUX', 0.25, 0.25),
+    ('GPUX-part-4', 2, 1.0),
+    ('H100', 2, 2),
+])
+def test_accelerator_share(source, acc_type, acc_count, share):
+    del source
+    with mock.patch.object(kubernetes.Kubernetes,
+                           'existing_allowed_contexts',
+                           return_value=[_CONTEXT]), \
+            mock.patch.object(kubernetes_utils, 'get_kubernetes_nodes',
+                              return_value=_NODES):
+        assert kubernetes.Kubernetes._accelerator_share(acc_type,
+                                                        acc_count) == share
+
+
+def _list_whole(context: str, labels: Dict[str, str], capacity: Dict[str, str],
+                allocatable: Dict[str, str]) -> Optional[List[NodeAccelerator]]:
+    """Lists the whole 'H100-80GB' GPUs of nodes that have no parts."""
+    del context
+    product = labels.get('nvidia.com/gpu.product')
+    if product is None:
+        return None
+    return [
+        NodeAccelerator(name='H100-80GB',
+                        resource_key='nvidia.com/gpu',
+                        capacity=int(capacity['nvidia.com/gpu']),
+                        allocatable=int(allocatable['nvidia.com/gpu']),
+                        label_key='nvidia.com/gpu.product',
+                        label_value=product)
+    ]
+
+
+@pytest.fixture
+def whole_source():
+    plugin_extensions.AcceleratorSource.register(_list_whole)
+    yield
+    plugin_extensions.AcceleratorSource.unregister()
+
+
+@pytest.mark.parametrize('acc_type,expected', [
+    ('H100-80GB', 'H100-80GB'),
+    ('h100', 'H100-80GB'),
+    ('H100-80GB-MIG-2g.20gb', None),
+])
+def test_resolve_does_not_serve_longer_name_with_shorter(
+        whole_source, acc_type, expected):
+    del whole_source
+    request = kubernetes_utils.resolve_accelerator_request(_CONTEXT,
+                                                           acc_type,
+                                                           1,
+                                                           nodes=_NODES[1:])
+    assert (request.name if request else None) == expected
+
+
+def test_filter_nodes_skips_source_nodes_in_default_path(whole_source):
+    del whole_source
+    # The default path pairs 'H100-80GB-MIG-2g.20gb' with the node's GFD
+    # label by prefix.
+    with mock.patch.object(kubernetes_utils,
+                           'get_kubernetes_nodes',
+                           return_value=_NODES[1:]), mock.patch.object(
+                               kubernetes_utils,
+                               'get_accelerator_label_key_values',
+                               return_value=('nvidia.com/gpu.product',
+                                             ['NVIDIA-H100-80GB-HBM3'
+                                             ], None, None)):
+        result = kubernetes_utils._filter_nodes_by_accelerator(
+            _CONTEXT, _NODES[1:], 'H100-80GB-MIG-2g.20gb', 1)
+    assert not result.labeled_nodes
+    assert not result.candidate_nodes
