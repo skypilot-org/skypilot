@@ -84,6 +84,7 @@ import {
   BatchRemoveFromWorkspacesDialog,
 } from '@/components/users-batch-dialogs';
 import { PluginSlot } from '@/plugins/PluginSlot';
+import { PluginWrapperSlot } from '@/plugins/PluginWrapperSlot';
 import { useTableColumns } from '@/plugins/PluginProvider';
 import { statusGroups } from '@/components/jobs';
 import {
@@ -2145,6 +2146,21 @@ function UsersTable({
     setCurrentEditingRole('');
   };
 
+  // Sets a user's base role and reloads the table; throws on failure. Also
+  // passed to plugins that render the Role cell (slot 'users.role.cell').
+  const updateUserRole = async (userId, role) => {
+    const response = await apiClient.post(`/users/update`, {
+      user_id: userId,
+      role,
+    });
+    if (!response.ok) {
+      const errorData = await response.json().catch(() => ({}));
+      throw new Error(errorData.detail || 'Failed to update role');
+    }
+    dashboardCache.invalidate(getUsers);
+    await fetchDataAndProcess(true);
+  };
+
   const handleSaveEdit = async (userId) => {
     if (!userId || !currentEditingRole) {
       console.error('User ID or role is missing.');
@@ -2153,17 +2169,7 @@ function UsersTable({
     }
     setIsLoading(true); // Or use parent setLoading
     try {
-      const response = await apiClient.post(`/users/update`, {
-        user_id: userId,
-        role: currentEditingRole,
-      });
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.detail || 'Failed to update role');
-      }
-      // Invalidate cache before fetching new data
-      dashboardCache.invalidate(getUsers);
-      await fetchDataAndProcess(true); // Refresh data
+      await updateUserRole(userId, currentEditingRole);
       handleCancelEdit(); // Exit edit mode
     } catch (error) {
       console.error('Failed to update user role:', error);
@@ -2580,69 +2586,83 @@ function UsersTable({
                     )}
                     {!deduplicateUsers && !ingressBasicAuthEnabled && (
                       <TableCell className="truncate" title={user.role}>
-                        <div className="flex items-center gap-2">
-                          {editingUserId === user.userId ? (
-                            <>
-                              <select
-                                value={currentEditingRole}
-                                onChange={(e) =>
-                                  setCurrentEditingRole(e.target.value)
-                                }
-                                aria-label="Select user role"
-                                className="block w-auto p-1 border border-line-strong rounded-md shadow-sm focus:outline-none focus:ring-brand focus:border-brand sm:text-sm"
-                              >
-                                <option value="admin">Admin</option>
-                                <option value="user">User</option>
-                                <option value="viewer">Viewer</option>
-                              </select>
-                              <button
-                                onClick={() => handleSaveEdit(user.userId)}
-                                className="text-green-fg hover:text-green-fg-stronger p-1"
-                                title="Save"
-                              >
-                                <CheckIcon className="h-4 w-4" />
-                              </button>
-                              <button
-                                onClick={handleCancelEdit}
-                                className="text-content-tertiary hover:text-content p-1"
-                                title="Cancel"
-                              >
-                                <XIcon className="h-4 w-4" />
-                              </button>
-                            </>
-                          ) : (
-                            <>
-                              <span className="capitalize">{user.role}</span>
-                              {/* Only show edit role button if admin and not a system user */}
-                              {currentUserRole === 'admin' && (
-                                <button
-                                  onClick={
-                                    !isSystemUser
-                                      ? () =>
-                                          handleEditClick(
-                                            user.userId,
-                                            user.role
-                                          )
-                                      : undefined
+                        {/* A plugin may render this cell instead, for example
+                            to show and edit roles it adds on top of the base
+                            role. It receives the default content as children. */}
+                        <PluginWrapperSlot
+                          name="users.role.cell"
+                          context={{
+                            user,
+                            canEdit:
+                              currentUserRole === 'admin' && !isSystemUser,
+                            setBaseRole: (role) =>
+                              updateUserRole(user.userId, role),
+                          }}
+                        >
+                          <div className="flex items-center gap-2">
+                            {editingUserId === user.userId ? (
+                              <>
+                                <select
+                                  value={currentEditingRole}
+                                  onChange={(e) =>
+                                    setCurrentEditingRole(e.target.value)
                                   }
-                                  className={
-                                    !isSystemUser
-                                      ? 'text-blue-fg hover:text-blue-fg-strong p-1'
-                                      : 'text-content-faintest cursor-not-allowed p-1'
-                                  }
-                                  title={
-                                    !isSystemUser
-                                      ? 'Edit role'
-                                      : 'Cannot edit role for system users'
-                                  }
-                                  disabled={isSystemUser}
+                                  aria-label="Select user role"
+                                  className="block w-auto p-1 border border-line-strong rounded-md shadow-sm focus:outline-none focus:ring-brand focus:border-brand sm:text-sm"
                                 >
-                                  <PenIcon className="h-3 w-3" />
+                                  <option value="admin">Admin</option>
+                                  <option value="user">User</option>
+                                  <option value="viewer">Viewer</option>
+                                </select>
+                                <button
+                                  onClick={() => handleSaveEdit(user.userId)}
+                                  className="text-green-fg hover:text-green-fg-stronger p-1"
+                                  title="Save"
+                                >
+                                  <CheckIcon className="h-4 w-4" />
                                 </button>
-                              )}
-                            </>
-                          )}
-                        </div>
+                                <button
+                                  onClick={handleCancelEdit}
+                                  className="text-content-tertiary hover:text-content p-1"
+                                  title="Cancel"
+                                >
+                                  <XIcon className="h-4 w-4" />
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <span className="capitalize">{user.role}</span>
+                                {/* Only show edit role button if admin and not a system user */}
+                                {currentUserRole === 'admin' && (
+                                  <button
+                                    onClick={
+                                      !isSystemUser
+                                        ? () =>
+                                            handleEditClick(
+                                              user.userId,
+                                              user.role
+                                            )
+                                        : undefined
+                                    }
+                                    className={
+                                      !isSystemUser
+                                        ? 'text-blue-fg hover:text-blue-fg-strong p-1'
+                                        : 'text-content-faintest cursor-not-allowed p-1'
+                                    }
+                                    title={
+                                      !isSystemUser
+                                        ? 'Edit role'
+                                        : 'Cannot edit role for system users'
+                                    }
+                                    disabled={isSystemUser}
+                                  >
+                                    <PenIcon className="h-3 w-3" />
+                                  </button>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        </PluginWrapperSlot>
                       </TableCell>
                     )}
                     {!deduplicateUsers &&
