@@ -1,0 +1,108 @@
+"""Accelerator inventory source interface for plugins.
+
+By default, SkyPilot reads one accelerator per Kubernetes node: the name from
+the node's GPU label (see LABEL_FORMATTER_REGISTRY) and the count from the one
+GPU resource key of the context (e.g. nvidia.com/gpu). A plugin can register a
+source that lists the accelerators of a node instead, so that a node can offer
+several accelerators, each with its own extended resource key and node label,
+e.g. GPU partitions advertised as separate resources.
+
+The inventory is the only input a source provides. SkyPilot derives from it
+the accelerators listed by `sky gpus list`, the resource key and count a pod
+requests, the node affinity of the pod, fit checks and allocation accounting.
+
+Example usage in a plugin:
+    from sky.utils.plugin_extensions import AcceleratorSource
+    from sky.utils.plugin_extensions import NodeAccelerator
+
+    def list_node_accelerators(context, labels, capacity, allocatable):
+        if 'example.com/accel.product' not in labels:
+            return None  # Use the default inventory for this node.
+        return [NodeAccelerator(...)]
+
+    AcceleratorSource.register(list_node_accelerators)
+"""
+import dataclasses
+from typing import Callable, Dict, List, Optional
+
+from sky import sky_logging
+
+logger = sky_logging.init_logger(__name__)
+
+
+@dataclasses.dataclass(frozen=True)
+class NodeAccelerator:
+    """One accelerator a Kubernetes node offers.
+
+    Attributes:
+        name: The accelerator name users request, e.g. 'H100' or
+            'H100-MIG-2g.20gb'.
+        resource_key: The extended resource a pod requests for it, e.g.
+            'nvidia.com/gpu'.
+        capacity: The node's status.capacity of resource_key.
+        allocatable: The node's status.allocatable of resource_key.
+        label_key: The node label a pod's node affinity requires to land on a
+            node offering this accelerator.
+        label_value: The value of label_key on this node.
+        parent: The name of the accelerator this one is a part of, e.g. 'H100'
+            for a partition of an H100, or None for a whole accelerator.
+        fraction: The share of parent this accelerator is, in (0, 1], or None
+            for a whole accelerator. A request for a fraction of parent, e.g.
+            'H100:0.5', is served by the smallest part whose fraction is at
+            least the requested one.
+    """
+    name: str
+    resource_key: str
+    capacity: int
+    allocatable: int
+    label_key: str
+    label_value: str
+    parent: Optional[str] = None
+    fraction: Optional[float] = None
+
+
+# Function signature:
+# (context: str, labels: Dict[str, str], capacity: Dict[str, str],
+#  allocatable: Dict[str, str]) -> Optional[List[NodeAccelerator]]
+# Returns None to use the default inventory for the node.
+NodeAcceleratorsFunc = Callable[
+    [str, Dict[str, str], Dict[str, str], Dict[str, str]],
+    Optional[List[NodeAccelerator]]]
+
+
+class AcceleratorSource:
+    """Singleton class for an external accelerator inventory source.
+
+    By default, no source is registered and SkyPilot uses its default
+    one-accelerator-per-node inventory.
+    """
+
+    _func: Optional[NodeAcceleratorsFunc] = None
+
+    @classmethod
+    def register(cls, func: NodeAcceleratorsFunc) -> None:
+        """Registers the accelerator inventory source.
+
+        Only one source can be registered at a time; registering another
+        replaces it.
+        """
+        cls._func = func
+        logger.debug('Registered external accelerator source')
+
+    @classmethod
+    def unregister(cls) -> None:
+        cls._func = None
+
+    @classmethod
+    def is_registered(cls) -> bool:
+        return cls._func is not None
+
+    @classmethod
+    def list_node_accelerators(
+            cls, context: str, labels: Dict[str, str], capacity: Dict[str, str],
+            allocatable: Dict[str, str]) -> Optional[List[NodeAccelerator]]:
+        """Returns the accelerators of a node, or None for the default."""
+        if cls._func is None:
+            return None
+        # pylint: disable=not-callable
+        return cls._func(context, labels, capacity, allocatable)

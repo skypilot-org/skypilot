@@ -341,11 +341,13 @@ def _list_accelerators_in_context(
         gpu_resource_key = kubernetes_utils.get_gpu_resource_key(context)
 
     lf, _ = kubernetes_utils.detect_gpu_label_formatter_from_nodes(nodes)
-    if not lf:
+    has_accelerator_source = (
+        plugin_extensions.AcceleratorSource.is_registered())
+    if not lf and not has_accelerator_source:
         return [], {}, {}
 
     accelerators_qtys: Set[Tuple[str, int]] = set()
-    keys = lf.get_label_keys()
+    keys = lf.get_label_keys() if lf else []
 
     # Check if any nodes have accelerators before fetching pods
     has_accelerator_nodes = False
@@ -356,6 +358,8 @@ def _list_accelerators_in_context(
                 break
         if has_accelerator_nodes:
             break
+
+    has_accelerator_nodes = has_accelerator_nodes or has_accelerator_source
 
     # Only fetch pods if we have accelerator nodes and realtime is requested
     error_on_get_allocated_gpu_qty_by_node = False
@@ -375,6 +379,26 @@ def _list_accelerators_in_context(
                 error_on_get_allocated_gpu_qty_by_node = True
             else:
                 raise
+    # Requested quantity of each resource key by node, for the accelerators an
+    # AcceleratorSource lists.
+    allocated_qty_by_node_and_key: Dict[str, Dict[str, int]] = {}
+    if (has_accelerator_source and realtime and
+            not error_on_get_allocated_gpu_qty_by_node):
+        if snapshot is not None and snapshot_inputs is not None:
+            allocated_qty_by_node_and_key = (
+                kubernetes_utils.sum_requested_qty_by_node_and_key(
+                    kubernetes_utils.V1Pod.from_dict(pod)
+                    for pod in snapshot.pods))
+        else:
+            try:
+                allocated_qty_by_node_and_key = (
+                    kubernetes_utils.get_allocated_qty_by_node_and_key(
+                        context=context, consistency=reads.CACHED))
+            except kubernetes.api_exception() as e:
+                if e.status == 403:
+                    error_on_get_allocated_gpu_qty_by_node = True
+                else:
+                    raise
 
     # Total number of GPUs in the cluster
     total_accelerators_capacity: Dict[str, int] = {}
@@ -437,8 +461,46 @@ def _list_accelerators_in_context(
         node_is_cordoned = node.is_cordoned()
         node_is_tainted = _is_tainted(node)
 
+        source_accelerators = kubernetes_utils.get_node_accelerators(
+            context, node)
+        if source_accelerators is not None:
+            regex_flags = 0 if case_sensitive else re.IGNORECASE
+            for acc in source_accelerators:
+                if acc.capacity <= 0 and acc.allocatable <= 0:
+                    continue
+                if name_filter and not re.match(
+                        name_filter, acc.name, flags=regex_flags):
+                    continue
+                acc_capacity = max(acc.capacity, acc.allocatable)
+                count = 1
+                while count <= acc_capacity:
+                    accelerators_qtys.add((acc.name, count))
+                    count *= 2
+                accelerators_qtys.add((acc.name, acc_capacity))
+                if acc_capacity >= min_quantity_filter:
+                    total_accelerators_capacity[acc.name] = (
+                        total_accelerators_capacity.get(acc.name, 0) +
+                        min_quantity_filter *
+                        (acc_capacity // min_quantity_filter))
+                total_accelerators_available.setdefault(acc.name, 0)
+                if not node_is_ready or node_is_cordoned or node_is_tainted:
+                    continue
+                if error_on_get_allocated_gpu_qty_by_node:
+                    total_accelerators_available[acc.name] = -1
+                    continue
+                acc_available = acc.allocatable - (
+                    allocated_qty_by_node_and_key.get(
+                        node.metadata.name, {}).get(acc.resource_key, 0))
+                quantized_availability = min_quantity_filter * (
+                    acc_available // min_quantity_filter)
+                if quantized_availability > 0:
+                    total_accelerators_available[acc.name] += (
+                        quantized_availability)
+            continue
+
         for key in keys:
             if key in node.metadata.labels:
+                assert lf is not None
                 accelerator_name = lf.get_accelerator_from_label_value(
                     node.metadata.labels[key])
 
