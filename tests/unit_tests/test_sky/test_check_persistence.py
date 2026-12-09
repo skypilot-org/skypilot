@@ -786,6 +786,25 @@ def test_lowercase_allowed_clouds_do_not_force_a_refresh(tmp_path, monkeypatch):
     assert not runs
 
 
+def test_changed_allowed_clouds_still_force_a_refresh(tmp_path, monkeypatch):
+    """A cloud added to a lowercase allowed_clouds still triggers a check."""
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr('sky.global_user_state.get_cached_enabled_clouds',
+                        lambda *args, **kwargs: [sky_clouds.AWS()])
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None: ['aws', 'gcp']
+                        if keys == ('allowed_clouds',) else default_value)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    runs = _probes(monkeypatch, {repr(sky_clouds.AWS())})
+    global_user_state.set_allowed_clouds(['AWS'], 'default')
+
+    with skypilot_config.local_active_workspace_ctx('default'):
+        sky_check.get_cached_enabled_clouds_or_refresh(CloudCapability.COMPUTE)
+
+    assert runs
+
+
 @pytest.mark.parametrize('workspace,hint', [
     ('default', 'Run: '),
     ('ws-ro', 'Ask a member of workspace \'ws-ro\' or an admin to run: '),
