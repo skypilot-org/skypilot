@@ -105,6 +105,28 @@ def _status_check_gap_seconds(first_check: bool) -> float:
                                 1 + _STATUS_CHECK_GAP_JITTER)
 
 
+def _user_teardown_in_progress(cluster_name: str) -> bool:
+    """Whether a recent status event of the cluster is a user down/stop."""
+    try:
+        # Not only the latest event: status refreshes write "All nodes up"
+        # after the user's event while the graceful cancel runs.
+        events = global_user_state.get_cluster_events(
+            cluster_name=cluster_name,
+            cluster_hash=None,
+            event_type=global_user_state.ClusterEventType.STATUS_CHANGE,
+            include_timestamps=True,
+            limit=_USER_TEARDOWN_EVENTS_TO_SCAN)
+    except Exception:  # pylint: disable=broad-except
+        return False
+    prefixes = (global_user_state.user_action_event_prefix('terminated'),
+                global_user_state.user_action_event_prefix('stopped'))
+    # ponytail: a restart within the window after a user stop delays an outside
+    # cancel until the window ends; check the cluster's launch time if it bites.
+    return any(
+        time.time() - int(e['transitioned_at']) < _USER_TEARDOWN_WINDOW_SECONDS
+        and str(e['reason']).startswith(prefixes) for e in events)
+
+
 # One network check per controller process per status-check gap. Every
 # monitor loop checks the network before it polls its job, so a process that
 # monitors thousands of jobs makes thousands of HTTPS requests per gap, all to
@@ -208,6 +230,16 @@ _DEADLINE_CANCELS_PER_CHECK = controller_utils.LAUNCHES_PER_WORKER
 # credential fetch or network call timing out, clear within seconds.
 _STORAGE_TEARDOWN_ATTEMPTS = 4
 _STORAGE_TEARDOWN_INITIAL_BACKOFF_SECONDS = 15
+
+# How long a job group cancel waits for a SUCCEEDED member to finish its event
+# callback and log copy, which have no timeout of their own.
+_SUCCEEDED_MEMBER_WAIT_SECONDS = 60
+
+# `sky down/stop --graceful` cancels the cluster's jobs, then flushes uploads
+# before teardown. A job cancelled within this window after the user's down or
+# stop event is left to it; the cluster then goes away and is recovered.
+_USER_TEARDOWN_WINDOW_SECONDS = 30 * 60
+_USER_TEARDOWN_EVENTS_TO_SCAN = 20
 
 
 async def create_background_task(coro: typing.Coroutine) -> asyncio.Task:
@@ -2157,6 +2189,14 @@ class JobController:
                             callback_func=callback_func)
                         return False
 
+                elif (job_status == job_lib.JobStatus.CANCELLED and
+                      await asyncio.to_thread(_user_teardown_in_progress,
+                                              cluster_name)):
+                    # `sky down/stop --graceful` is flushing uploads: keep
+                    # watching; the cluster then goes away and is recovered.
+                    logger.info(f'Task {task_id}: the user is stopping or '
+                                f'tearing down {cluster_name}. Waiting.')
+                    continue
                 elif job_status == job_lib.JobStatus.CANCELLED:
                     # CANCELLED comes from a cancel request on the cluster;
                     # this controller's own cancels never target this job.
@@ -3141,8 +3181,29 @@ class JobController:
         except asyncio.CancelledError:
             # The managed job is being cancelled. Stop the member monitors so
             # none outlives the job and recovers a cluster cleanup tears down.
-            for async_task in monitor_async_tasks.values():
-                async_task.cancel()
+            # A SUCCEEDED member may still be copying its logs: give it a
+            # bounded wait. Other statuses can be written while it keeps going.
+            try:
+                statuses = dict(
+                    await managed_job_state.get_all_task_ids_statuses_async(
+                        self._job_id))
+            except asyncio.CancelledError:
+                # A second cancel: stop every monitor.
+                statuses = {}
+            except Exception:  # pylint: disable=broad-except
+                # A DB error: stop every monitor.
+                statuses = {}
+            for task_id, async_task in monitor_async_tasks.items():
+                if (statuses.get(task_id) !=
+                        managed_job_state.ManagedJobStatus.SUCCEEDED):
+                    async_task.cancel()
+            try:
+                if monitor_async_tasks:
+                    await asyncio.wait(monitor_async_tasks.values(),
+                                       timeout=_SUCCEEDED_MEMBER_WAIT_SECONDS)
+            finally:
+                for async_task in monitor_async_tasks.values():
+                    async_task.cancel()
             await asyncio.gather(*monitor_async_tasks.values(),
                                  return_exceptions=True)
             raise
