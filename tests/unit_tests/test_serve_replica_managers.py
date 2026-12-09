@@ -238,3 +238,72 @@ def test_new_failed_replica_termination_requires_logs():
         manager._terminate_replica(1,
                                    sync_down_logs=False,
                                    replica_drain_delay_seconds=0)
+
+
+class TestOldVersionCleanup:
+    """An old version's metadata and storage are released once no running
+    replica uses it."""
+
+    def _refresh(self, replicas, versions, least_recent_version, pool=False):
+        manager = object.__new__(replica_managers.SkyPilotReplicaManager)
+        manager._service_name = 'svc'
+        manager.lock = threading.Lock()
+        manager._launch_thread_pool = {}
+        manager._down_thread_pool = {}
+        manager._is_pool = pool
+        manager.least_recent_version = least_recent_version
+        infos = [
+            mock.Mock(version=version, status=status)
+            for version, status in replicas
+        ]
+        with mock.patch.object(
+                replica_managers.serve_state, 'get_replica_infos',
+                return_value=infos), \
+             mock.patch.object(
+                 replica_managers.serve_state, 'get_service_versions',
+                 return_value=versions), \
+             mock.patch.object(
+                 replica_managers.serve_utils, 'get_yaml_content',
+                 side_effect=lambda _service, version: f'v{version}'), \
+             mock.patch.object(
+                 replica_managers.serve_state,
+                 'delete_version') as delete_version, \
+             mock.patch.object(
+                 replica_managers.service,
+                 'cleanup_storage') as cleanup_storage:
+            manager._refresh_thread_pool()
+        deleted = sorted(call.args[1] for call in delete_version.call_args_list)
+        cleaned = sorted(
+            call.args[0] for call in cleanup_storage.call_args_list)
+        return deleted, cleaned
+
+    def test_failed_replica_of_an_old_version_does_not_hold_it(self):
+        status = replica_managers.serve_state.ReplicaStatus
+        deleted, cleaned = self._refresh([(1, status.FAILED_PROVISION),
+                                          (3, status.READY)], [1, 2, 3],
+                                         least_recent_version=1)
+        assert deleted == [1, 2]
+        assert cleaned == ['v1', 'v2']
+
+    def test_versions_older_than_the_restart_version_are_released(self):
+        status = replica_managers.serve_state.ReplicaStatus
+        deleted, cleaned = self._refresh([(3, status.READY)], [1, 2, 3],
+                                         least_recent_version=3)
+        assert deleted == [1, 2]
+        assert cleaned == ['v1', 'v2']
+
+    def test_version_with_a_running_replica_is_kept(self):
+        status = replica_managers.serve_state.ReplicaStatus
+        deleted, cleaned = self._refresh([(2, status.READY), (3, status.READY)],
+                                         [1, 2, 3],
+                                         least_recent_version=1)
+        assert deleted == [1]
+        assert cleaned == ['v1']
+
+    def test_pool_keeps_shared_storage(self):
+        status = replica_managers.serve_state.ReplicaStatus
+        deleted, cleaned = self._refresh([(3, status.READY)], [1, 2, 3],
+                                         least_recent_version=1,
+                                         pool=True)
+        assert deleted == [1, 2]
+        assert cleaned == []
