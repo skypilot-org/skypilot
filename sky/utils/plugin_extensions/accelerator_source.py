@@ -7,6 +7,13 @@ source that lists the accelerators of a node instead, so that a node can offer
 several accelerators, each with its own extended resource key and node label,
 e.g. GPU partitions advertised as separate resources.
 
+The default inventory still counts a node's accelerators under the GPU
+resource key of the context, unless the source lists an accelerator of the
+node under that key. On a node the source returns a list for, a request
+matches the accelerator of the node's GPU label only if the request names it,
+its alias or a prefix of it: 'H100' matches an 'H100-80GB' label, while
+'H100-80GB-MIG-1g.10gb' does not.
+
 The inventory is the only input a source provides. SkyPilot derives from it
 the accelerators listed by `sky gpus list`, the resource key and count a pod
 requests, the node affinity of the pod, fit checks and allocation accounting.
@@ -49,7 +56,9 @@ class NodeAccelerator:
         fraction: The share of parent this accelerator is, in (0, 1], or None
             for a whole accelerator. A request for a fraction of parent, e.g.
             'H100:0.5', is served by the smallest part whose fraction is at
-            least the requested one.
+            least the requested one. While a source is registered, a request
+            below 1 is served only by a part: a context with no such part
+            does not fit it.
         compute_units: The number of compute units a part has, or None if
             unknown. Of parts with the same fraction, one with the fewest
             compute_units serves a fractional request.

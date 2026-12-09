@@ -792,6 +792,8 @@ class Kubernetes(clouds.Cloud):
         if instance_type is None:
             return regions
 
+        k8s_instance_type = (kubernetes_utils.KubernetesInstanceType.
+                             from_instance_type(instance_type))
         regions_to_return = []
         for r in regions:
             context = r.name
@@ -827,6 +829,13 @@ class Kubernetes(clouds.Cloud):
                          'not fit in the existing Kubernetes cluster '
                          'with context: '
                          f'{context}. Reason: {reason}')
+            # An autoscaler adds whole accelerators, not parts.
+            if (k8s_instance_type.accelerator_type is not None and
+                    k8s_instance_type.accelerator_count is not None and
+                    kubernetes_utils.is_unserved_fraction(
+                        context, k8s_instance_type.accelerator_type,
+                        k8s_instance_type.accelerator_count)):
+                continue
 
             autoscaler_type = skypilot_config.get_effective_region_config(
                 cloud=cls._REPR.lower(),
