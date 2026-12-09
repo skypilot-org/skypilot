@@ -58,9 +58,15 @@ def _parse_start_signal(message: bytes) -> Tuple[bytes, int]:
     return message[:1], pid
 
 
-def _run_initializer(ready_conn, initializer: Optional[Callable],
-                     initargs: Tuple) -> None:
-    """Runs the worker's initializer and tells the parent if it succeeded."""
+def _run_initializer(ready_conn,
+                     initializer: Optional[Callable],
+                     initargs: Tuple,
+                     sigterm_handler: Optional[Callable] = None) -> None:
+    """Runs the worker's initializer and tells the parent if it succeeded.
+
+    ``sigterm_handler`` is installed after the initializer and before the
+    worker reports it is ready, so every ready worker has it.
+    """
     try:
         if initializer is not None:
             initializer(*initargs)
@@ -68,6 +74,8 @@ def _run_initializer(ready_conn, initializer: Optional[Callable],
         _send_start_signal(ready_conn, _START_FAILED)
         raise
     _warn_if_sigterm_handled()
+    if sigterm_handler is not None:
+        signal.signal(signal.SIGTERM, sigterm_handler)
     _send_start_signal(ready_conn, _STARTED)
 
 
@@ -111,6 +119,7 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
                  max_workers: int,
                  warm_start: bool = False,
                  name: str = 'guaranteed',
+                 sigterm_handler: Optional[Callable] = None,
                  **kwargs):
         # Pool name used as a metric label, e.g. the request schedule type.
         self.name = name
@@ -125,8 +134,10 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
         # Pids of workers that reported they are ready.
         self._ready_pids: Set[int] = set()
         self.start_failures = 0
+        # Each worker installs sigterm_handler once it is ready, so a worker
+        # that has not run a task yet handles SIGTERM like one that has.
         kwargs['initargs'] = (ready_writer, kwargs.get('initializer'),
-                              kwargs.get('initargs', ()))
+                              kwargs.get('initargs', ()), sigterm_handler)
         kwargs['initializer'] = _run_initializer
         super().__init__(max_workers=max_workers, **kwargs)
         self.max_workers: int = max_workers
@@ -312,7 +323,7 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
 
         When a pool breaks, the stdlib stops the remaining workers with
         SIGTERM. A worker that is still starting has no SIGTERM handler (it
-        installs one only when it runs a request), so it exits with -SIGTERM.
+        installs one only once it is ready), so it exits with -SIGTERM.
         Any other exit code from a worker that was not ready means it failed
         to start.
         """
@@ -607,12 +618,15 @@ class BurstableExecutor:
                  burst_workers: int = 0,
                  warm_start: bool = False,
                  name: str = 'guaranteed',
+                 sigterm_handler: Optional[Callable] = None,
                  **kwargs):
         # Name used as a metric label, e.g. the request schedule type.
         self._name = name
         if garanteed_workers > 0:
             self._guaranteed_workers = garanteed_workers
-            self._guaranteed_pool_kwargs = dict(kwargs, name=name)
+            self._guaranteed_pool_kwargs = dict(kwargs,
+                                                name=name,
+                                                sigterm_handler=sigterm_handler)
             self._guaranteed_pool_lock = threading.Lock()
             # Only the first guaranteed pool uses warm start. A pool rebuilt
             # after a worker died starts workers on demand, so a crash does not

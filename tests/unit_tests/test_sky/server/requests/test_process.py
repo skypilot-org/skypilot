@@ -1054,6 +1054,60 @@ def test_warns_when_start_up_installs_a_sigterm_handler():
         signal.signal(signal.SIGTERM, previous)
 
 
+def test_sigterm_handler_installed_before_the_worker_reports_ready():
+    """The worker installs the given SIGTERM handler after its initializer
+    and before it reports ready, without the start-up warning."""
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def handler(signum, frame):
+        del signum, frame
+
+    conn = unittest.mock.Mock()
+    conn.send_bytes.side_effect = lambda _: seen.append(
+        signal.getsignal(signal.SIGTERM))
+    seen = []
+    try:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        with unittest.mock.patch.object(requests_process.logger,
+                                        'warning') as warning:
+            requests_process._run_initializer(conn, None, (), handler)
+        warning.assert_not_called()
+        assert seen == [handler]
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _record_sigterm(signum, frame):
+    """SIGTERM handler for warm workers: records the signal, keeps running."""
+    del signum, frame
+    path = os.path.join(os.environ['SIGTERM_MARKER_DIR'], str(os.getpid()))
+    with open(path, 'w', encoding='utf-8'):
+        pass
+
+
+@requires_warm_start
+def test_warm_worker_survives_sigterm_before_its_first_task(
+        tmp_path, monkeypatch):
+    """A warm-started worker that has not run a task yet handles SIGTERM with
+    the pool's handler, so stopping idle workers does not break the pool."""
+    monkeypatch.setenv('SIGTERM_MARKER_DIR', str(tmp_path))
+    executor = PoolExecutor(max_workers=2,
+                            warm_start=True,
+                            sigterm_handler=_record_sigterm)
+    try:
+        assert _wait_until(lambda: executor.drain_start_signals() >= 0 and
+                           executor._ready_count == 2)
+        pids = set(executor._processes)
+        for pid in pids:
+            os.kill(pid, signal.SIGTERM)
+        assert _wait_until(lambda: set(map(int, os.listdir(tmp_path))) == pids)
+        assert executor.submit(get_pid).result(timeout=30) in pids
+        assert not executor._broken
+        assert set(executor._processes) == pids
+    finally:
+        executor.shutdown()
+
+
 @requires_warm_start
 def test_workers_crashing_at_start_break_only_the_warm_started_pool():
     """If every worker dies while starting, only the warm-started pool
