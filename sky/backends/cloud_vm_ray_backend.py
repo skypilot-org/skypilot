@@ -1356,7 +1356,8 @@ class RetryingVmProvisioner(object):
                         # Pausing to wait on an external condition: keep the
                         # resources for resume, do not tear down or fail over.
                         raise
-                    except exceptions.ProvisionUnsupportedError as e:
+                    except (exceptions.ProvisionUnsupportedError,
+                            exceptions.ProvisionPolicyError) as e:
                         # The request itself cannot be served here, so the
                         # remaining zones of this candidate cannot help. Tear
                         # down what was created and let the caller decide
@@ -1912,7 +1913,8 @@ class RetryingVmProvisioner(object):
                     self._blocked_resources,
                     resources_lib.Resources(cloud=to_provision.cloud))
                 failover_history.append(e)
-            except exceptions.ProvisionUnsupportedError as e:
+            except (exceptions.ProvisionUnsupportedError,
+                    exceptions.ProvisionPolicyError) as e:
                 # Recorded in the history like any other failover reason, but
                 # deliberately not as a ResourcesUnavailableError: a caller
                 # deciding whether to keep waiting for capacity reads the
@@ -2012,7 +2014,7 @@ class RetryingVmProvisioner(object):
                 blocks = _format_provision_failure_blocks(resource_exceptions)
                 raise exceptions.ResourcesUnavailableError(
                     _RESOURCES_UNAVAILABLE_LOG + '\n' + blocks,
-                    failover_history=failover_history)
+                    failover_history=failover_history + e.failover_history)
             best_resources = task.best_resources
             assert task in self._dag.tasks, 'Internal logic error.'
             assert best_resources is not None, task
@@ -6518,29 +6520,32 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
         if prev_cluster_status is not None:
             assert handle is not None
             # Cluster already exists.
-            if resize:
-                # Resize mode: allow num_nodes to change, but still validate
-                # non-node hardware (instance type, accelerators, region,
-                # zone, ports, etc.) matches the existing cluster to prevent
-                # ending up with a mixed-resource cluster.
-                self.check_resources_fit_cluster(handle,
-                                                 task,
-                                                 skip_num_nodes_check=True)
-                # Then run resize-specific pre-provision logic (e.g. verify
-                # no running jobs and terminate workers for scale-down).
-                self._handle_resize_pre_provision(
-                    handle,
-                    task,
-                    cluster_name,
-                    cluster_status=prev_cluster_status)
-            else:
-                self.check_resources_fit_cluster(handle, task)
+            self.check_resources_fit_cluster(handle,
+                                             task,
+                                             skip_num_nodes_check=resize)
 
             # Use the existing cluster.
             assert handle.launched_resources is not None, (cluster_name, handle)
             # Take a random resource in order to get resource info that applies
             # to all resources.
             one_task_resource = list(task.resources)[0]
+            to_provision = handle.launched_resources.assert_launchable()
+            if resize:
+                # Apply the resize task's pricing policy to new Nebius workers
+                # before resize preparation can remove existing workers.
+                # If other providers need to do something similar in the future
+                # we should consider a shared resize hook
+                if isinstance(to_provision.cloud,
+                              clouds.Nebius) and to_provision.use_spot:
+                    needs_new_vms = (task.num_nodes != handle.launched_nodes and
+                                     task.num_nodes > 1)
+                    to_provision = to_provision.cloud.spot_resources_for_resize(
+                        to_provision, one_task_resource, needs_new_vms)
+                self._handle_resize_pre_provision(
+                    handle,
+                    task,
+                    cluster_name,
+                    cluster_status=prev_cluster_status)
 
             # Assume resources share the same ports.
             for resource in task.resources:
@@ -6551,9 +6556,6 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                 handle.launched_resources.ports)
             all_ports = resources_utils.port_set_to_ranges(current_ports_set |
                                                            requested_ports_set)
-            to_provision = handle.launched_resources
-            assert to_provision is not None
-            to_provision = to_provision.assert_launchable()
             if (to_provision.cloud.OPEN_PORTS_VERSION <=
                     clouds.OpenPortsVersion.LAUNCH_ONLY):
                 if not requested_ports_set <= current_ports_set:

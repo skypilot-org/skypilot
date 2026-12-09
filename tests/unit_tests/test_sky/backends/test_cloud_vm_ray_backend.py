@@ -1014,6 +1014,10 @@ class TestProvisionExistingClusterError:
             skip_unnecessary_provisioning=False)
 
     _ERRORS = [
+        pytest.param(dict(retry_zones_error=exceptions.ProvisionPolicyError(
+            'policy cap below spot price')),
+                     'policy cap below spot price',
+                     id='pricing_policy'),
         pytest.param(
             dict(retry_zones_error=exceptions.ResourcesUnavailableError(
                 'invalid cloud credentials: expired')),
