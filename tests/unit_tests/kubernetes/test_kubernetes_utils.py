@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 import kubernetes
 import pytest
+import urllib3
 import yaml
 
 from sky import exceptions
@@ -113,6 +114,38 @@ def test_register_context_unreachable_check_is_idempotent(unreachable_checks):
     utils.register_context_unreachable_check(check)
     utils.register_context_unreachable_check(check)
     assert unreachable_checks == [check]
+
+
+_NODE_TIMEOUT = (r'^Timed out when trying to get node info from Kubernetes '
+                 r'cluster\. Please check')
+_NODE_FAILED = (r'^Failed to connect to Kubernetes cluster when trying to get '
+                r'node info: .*')
+
+
+@pytest.mark.parametrize('reason,expected', [
+    (urllib3.exceptions.SSLError(
+        '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'),
+     _NODE_FAILED + 'CERTIFICATE_VERIFY_FAILED'),
+    (urllib3.exceptions.NewConnectionError(
+        None, 'Connection refused'), _NODE_FAILED + 'Connection refused'),
+    (urllib3.exceptions.ConnectTimeoutError('connect timed out'),
+     _NODE_TIMEOUT),
+    (urllib3.exceptions.ReadTimeoutError(None, '/api/v1/nodes',
+                                         'read timed out'), _NODE_TIMEOUT),
+    (None, _NODE_TIMEOUT),
+])
+def test_unreachable_message_names_the_cause(unreachable_checks, reason,
+                                             expected):
+    """Only a timeout reads as one; other connect failures show the cause."""
+
+    @utils._retry_on_error(resource_type='node')
+    def list_nodes(*, context):
+        raise urllib3.exceptions.MaxRetryError(None, '/api/v1/nodes', reason)
+
+    with patch('sky.provision.kubernetes.utils.time.sleep'):
+        with pytest.raises(exceptions.KubeAPIUnreachableError) as e:
+            list_nodes(context='ctx')
+    assert re.search(expected, str(e.value)), str(e.value)
 
 
 @pytest.mark.parametrize('status,headers,expected', [

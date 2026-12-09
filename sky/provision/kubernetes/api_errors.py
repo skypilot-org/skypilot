@@ -93,6 +93,25 @@ def is_transient(exception: Optional[BaseException]) -> bool:
     return False
 
 
+def is_timeout(e: BaseException) -> bool:
+    """Whether a transport error is a timeout, not another connect failure.
+
+    `MaxRetryError` wraps every connection failure once urllib3's retries run
+    out, so its `reason` decides: a TLS error, a refused connection or a DNS
+    failure is not a timeout. urllib3's `NewConnectionError` (refused, DNS)
+    subclasses `ConnectTimeoutError`, hence the explicit exclusion. A
+    `MaxRetryError` without a reason counts as a timeout.
+    """
+    reason: Optional[BaseException] = e
+    if isinstance(e, kubernetes.max_retry_error()):
+        reason = e.reason
+        if reason is None:
+            return True
+    errors = kubernetes.urllib3.exceptions
+    return (isinstance(reason, errors.TimeoutError) and
+            not isinstance(reason, errors.NewConnectionError))
+
+
 def is_rbac_denial(e: Exception) -> bool:
     """Whether `e` is a 401/403 RBAC denial of the call itself.
 

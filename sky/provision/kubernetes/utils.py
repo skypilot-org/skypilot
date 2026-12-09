@@ -797,7 +797,12 @@ def _retry_on_error(max_retries=DEFAULT_MAX_RETRIES,
                 debug_cmd += f' --context {context}'
 
             if isinstance(last_exception, kubernetes.max_retry_error()):
-                error_msg = f'Timed out{resource_msg} from Kubernetes cluster.'
+                if api_errors.is_timeout(last_exception):
+                    error_msg = (f'Timed out{resource_msg} from Kubernetes '
+                                 'cluster.')
+                else:
+                    error_msg = (f'Failed to connect to Kubernetes cluster'
+                                 f'{resource_msg}: {last_exception}.')
             elif isinstance(last_exception, kubernetes.api_exception()):
                 error_msg = (f'Kubernetes API error{resource_msg}: '
                              f'{str(last_exception)}')
@@ -4167,7 +4172,9 @@ def check_credentials(context: Optional[str],
             return False, f'Failed to communicate with the cluster: {str(e)}'
     except kubernetes.config_exception() as e:
         return False, f'Invalid configuration file: {str(e)}'
-    except kubernetes.max_retry_error():
+    except kubernetes.max_retry_error() as e:
+        if not api_errors.is_timeout(e):
+            return False, f'Failed to communicate with the cluster: {e}'
         return False, ('Failed to communicate with the cluster - timeout. '
                        'Check if your cluster is running and your network '
                        'is stable.')
@@ -6401,9 +6408,15 @@ def get_skypilot_pods(context: Optional[str] = None) -> List[Any]:
             context, consistency=reads.CACHED).list_pod_for_all_namespaces(
                 label_selector=provision_constants.TAG_SKYPILOT_CLUSTER_NAME,
                 _request_timeout=kubernetes.API_TIMEOUT).items
-    except kubernetes.max_retry_error():
+    except kubernetes.max_retry_error() as e:
+        if api_errors.is_timeout(e):
+            error_msg = ('Timed out trying to get SkyPilot pods from '
+                         'Kubernetes cluster.')
+        else:
+            error_msg = ('Failed to get SkyPilot pods from Kubernetes '
+                         f'cluster: {e}.')
         raise exceptions.ResourcesUnavailableError(
-            'Timed out trying to get SkyPilot pods from Kubernetes cluster. '
+            f'{error_msg} '
             'Please check if the cluster is healthy and retry. To debug, run: '
             'kubectl get pods --selector=skypilot-cluster-name --all-namespaces'
         ) from None
