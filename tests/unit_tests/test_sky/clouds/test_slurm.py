@@ -1721,7 +1721,7 @@ class TestProvisionTimeoutPassthrough:
         mock_record_allocation.assert_called_once_with('test-held',
                                                        'test-slurm', '78')
         mock_wait_for_job_nodes.assert_called_once_with(mock_client, '78', 120,
-                                                        'gpu', mock.ANY)
+                                                        'gpu', mock.ANY, 5, 60)
         mock_wait_for_job_ready.assert_called_once_with(
             mock_runner, mock_client, '78',
             '/home/testuser/.sky_clusters/test-held/.sky_sbatch_ready',
@@ -1829,7 +1829,7 @@ class TestProvisionTimeoutPassthrough:
         mock_client.submit_job.assert_not_called()
         mock_ssh_runner.assert_not_called()
         mock_wait_for_job_nodes.assert_called_once_with(mock_client, '77', 120,
-                                                        'gpu', mock.ANY)
+                                                        'gpu', mock.ANY, 5, 60)
         mock_wait_for_job_ready.assert_not_called()
         assert record.head_instance_id == slurm_utils.instance_id('77', 'node1')
         assert record.created_instance_ids == []
