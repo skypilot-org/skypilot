@@ -1243,6 +1243,9 @@ class _RegionResources:
         del region, zones
         return True
 
+    def set_remote_identity_none_at_launch(self, *args, **kwargs):
+        del args, kwargs
+
 
 class TestConfigRefusalFailover:
     """A region's (or context's) config refusal, with the real _retry_zones,
@@ -1260,7 +1263,8 @@ class TestConfigRefusalFailover:
                 refused,
                 prev_status=None,
                 with_dag=True,
-                unreachable=()):
+                unreachable=(),
+                cloud_cls=clouds.Kubernetes):
         provisioner = object.__new__(cloud_vm_ray_backend.RetryingVmProvisioner)
         provisioner._blocked_resources = set()  # pylint: disable=protected-access
         provisioner._extra_launch_context = None  # pylint: disable=protected-access
@@ -1271,7 +1275,7 @@ class TestConfigRefusalFailover:
         provisioner._requested_features = set()  # pylint: disable=protected-access
         provisioner._optimize_target = MagicMock() if with_dag else None  # pylint: disable=protected-access
         provisioner.log_dir = str(tmp_path)
-        cloud = MagicMock()
+        cloud = MagicMock(spec=cloud_cls)
         cloud.PROVISIONER_VERSION = clouds.ProvisionerVersion.SKYPILOT
         cloud.OPEN_PORTS_VERSION = clouds.OpenPortsVersion.UPDATABLE
         cloud.check_quota_available.return_value = True
@@ -1298,8 +1302,11 @@ class TestConfigRefusalFailover:
             task_mock.best_resources = candidates[0]
             return dag_arg
 
+        tried = []
+
         def write_cluster_config(to_provision, *args, **kwargs):
             del args, kwargs
+            tried.append(to_provision.region)
             if to_provision.region in refused:
                 raise self._refusal(to_provision.region)
             return {'ray': 'c.yaml', 'cluster_name_on_cloud': 'c-1234'}
@@ -1317,6 +1324,9 @@ class TestConfigRefusalFailover:
         with patch.object(cloud_vm_ray_backend.optimizer.Optimizer,
                           'optimize',
                           side_effect=optimize), \
+                patch.object(clouds.Kubernetes,
+                             'get_identity_from_context_name',
+                             return_value=None), \
                 patch.object(cloud_vm_ray_backend,
                              '_format_provision_failure_blocks',
                              side_effect=lambda failures: '\n'.join(
@@ -1345,12 +1355,23 @@ class TestConfigRefusalFailover:
             except Exception as e:  # pylint: disable=broad-except
                 result = e
         launched = [c.args[1].name for c in bulk_provision.call_args_list]
+        self.tried = tried
         return result, launched
 
     def test_refused_context_fails_over_to_the_next(self, tmp_path):
         result, launched = self._launch(tmp_path, refused={'ctx-a'})
         assert launched == ['ctx-b']
         assert not isinstance(result, Exception), result
+
+    def test_refusal_on_another_cloud_blocks_the_cloud(self, tmp_path):
+        # Refusals off Kubernetes are cloud-wide: one try, not one per region.
+        result, launched = self._launch(tmp_path,
+                                        refused={'ctx-a'},
+                                        cloud_cls=clouds.AWS)
+        assert launched == []
+        assert self.tried == ['ctx-a']
+        assert isinstance(result, exceptions.ResourcesUnavailableError)
+        assert result.refused_by_config()
 
     def test_refused_everywhere_is_refused_by_config(self, tmp_path):
         result, launched = self._launch(tmp_path, refused=set(self._CONTEXTS))
@@ -1445,6 +1466,18 @@ class TestRetryUntilUpOnConfigRefusal:
             self._provision(refused)
         assert e.value.refused_by_config()
         assert '--retry-until-up' not in str(e.value)
+        assert 'Relax the task' not in str(e.value)
+        assert 'refused by its config' in str(e.value)
+
+    def test_no_failover_reports_the_refusal_itself(self):
+        refused = exceptions.ResourcesUnavailableError(
+            'bad pod_config on the stopped cluster',
+            no_failover=True,
+            failover_history=[exceptions.InvalidCloudConfigs('bad pod_config')])
+        with pytest.raises(exceptions.ResourcesUnavailableError) as e:
+            self._provision(refused)
+        assert 'refused by its config' not in str(e.value)
+        assert 'bad pod_config on the stopped cluster' in str(e.value)
 
     def test_capacity_failure_retries(self):
         unavailable = exceptions.ResourcesUnavailableError(

@@ -1325,22 +1325,25 @@ async def test_reattach_launch_without_live_request_does_nothing(monkeypatch):
     patches.sdk_launch.assert_not_called()
 
 
+@pytest.mark.parametrize('recovery', [False, True])
 @pytest.mark.asyncio
-async def test_reattach_launch_lookup_failure_keeps_looking(monkeypatch):
+async def test_reattach_launch_lookup_failure_keeps_looking(
+        monkeypatch, recovery):
     """A failed lookup does not fall back to forced recovery (which tears the
-    cluster down); the re-attach-only launch loop keeps looking."""
+    cluster down); the re-attach-only launch loop keeps looking. Only a
+    recovering task's live request may be a narrowed recovery step's."""
     executor = _make_launch_executor()
     _patch_launch_environment(monkeypatch)
     executor._find_live_launch_request = mock.AsyncMock(
         side_effect=RuntimeError('server unreachable'))
     executor._launch = mock.AsyncMock(return_value=55.0)
 
-    assert await executor.reattach_launch(recovery=False) == 55.0
+    assert await executor.reattach_launch(recovery=recovery) == 55.0
     executor._launch.assert_awaited_once_with(max_retry=None,
                                               raise_on_failure=False,
-                                              recovery=False,
+                                              recovery=recovery,
                                               reattach_only=True,
-                                              narrowed=True)
+                                              narrowed=recovery)
 
 
 @pytest.mark.asyncio
@@ -2064,6 +2067,42 @@ async def test_unreachable_and_unavailable_infra_never_gives_up(monkeypatch):
         'launch_retry:resources_unavailable',
         'launch_retry:resources_unavailable',
     ]
+
+
+@pytest.mark.parametrize('refusal', [
+    exceptions.InvalidCloudConfigs('Invalid pod_config for ctx0'),
+    exceptions.ProvisionUnsupportedError('not supported on ctx0'),
+])
+@pytest.mark.asyncio
+async def test_refused_and_unreachable_infra_gives_up_after_timeout(
+        monkeypatch, refusal):
+    """A candidate that cannot launch, next to unreachable infra, gives up
+    as unreachable infra alone does, instead of retrying forever."""
+    executor = _make_launch_executor()
+    executor.UNREACHABLE_INFRA_TIMEOUT_SECONDS = 0
+    _patch_launch_environment(monkeypatch)
+    mixed = exceptions.ResourcesUnavailableError(
+        'no candidate left',
+        failover_history=[
+            refusal,
+            exceptions.KubeAPIUnreachableError(
+                "Kubernetes context 'ctx1' is unreachable: Timed out"),
+        ])
+    # A third attempt would succeed: the launch must give up before it.
+    executor._await_launch_request = mock.AsyncMock(side_effect=[
+        _through_request_store(mixed),
+        _through_request_store(mixed),
+        None,
+    ])
+
+    with pytest.raises(exceptions.ProvisionPrechecksError) as e:
+        await executor._launch(max_retry=None, raise_on_failure=True)
+
+    reason = str(e.value.reasons[0])
+    assert "stayed unreachable for 0 minutes: Kubernetes context 'ctx1'" in (
+        reason)
+    assert 'other candidates cannot launch' in reason
+    assert 'ctx0' in reason.split('other candidates')[1]
 
 
 @pytest.mark.asyncio

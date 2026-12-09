@@ -1183,12 +1183,16 @@ class RetryingVmProvisioner(object):
                         f'invalid cloud credentials: '
                         f'{common_utils.format_exception(e)}')
                 except exceptions.InvalidCloudConfigs:
-                    # Refused by its config. Block this launchable in this
-                    # region (a context on Kubernetes) only: another may not
-                    # be refused. Raised as is, not as a capacity failure, so
-                    # callers do not wait for room.
-                    _add_to_blocked_resources(self._blocked_resources,
-                                              to_provision.copy(zone=None))
+                    # Refused by its config. On Kubernetes, block only this
+                    # context: another may not be refused. Elsewhere no
+                    # refusal depends on the region, so block this launchable
+                    # in every region. Raised as is, not as a capacity
+                    # failure, so callers do not wait for room.
+                    if isinstance(to_provision.cloud, clouds.Kubernetes):
+                        blocked = to_provision.copy(zone=None)
+                    else:
+                        blocked = to_provision.copy(region=None, zone=None)
+                    _add_to_blocked_resources(self._blocked_resources, blocked)
                     raise
 
                 if ('config_hash' in config_dict and skip_if_config_hash_matches
@@ -3682,12 +3686,16 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                         f'{colorama.Style.RESET_ALL}'
                         ' Relax the task\'s resource requirements: '
                         f'{task.num_nodes}x {list(task.resources)[0]}')
-                    if e.no_failover:
-                        error_message = str(e)
-
                     # A launch every candidate's config refused cannot
                     # succeed on a retry: nothing to wait for.
                     refused_by_config = e.refused_by_config()
+                    if refused_by_config:
+                        error_message = (
+                            f'{colorama.Fore.RED}Every launchable resource '
+                            f'was refused by its config.'
+                            f'{colorama.Style.RESET_ALL}')
+                    if e.no_failover:
+                        error_message = str(e)
                     if retry_until_up and not refused_by_config:
                         gap_seconds = _RETRY_UNTIL_UP_INIT_GAP_SECONDS
                         retry_message = ux_utils.retry_message(
