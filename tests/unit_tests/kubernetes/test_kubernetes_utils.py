@@ -24,6 +24,7 @@ from sky import exceptions
 from sky import models
 from sky.adaptors import kubernetes as kubernetes_adaptor
 from sky.catalog import kubernetes_catalog
+from sky.provision.kubernetes import api_errors
 from sky.provision.kubernetes import constants as k8s_constants
 from sky.provision.kubernetes import utils
 from sky.skylet import constants
@@ -118,8 +119,8 @@ def test_register_context_unreachable_check_is_idempotent(unreachable_checks):
 
 _NODE_TIMEOUT = (r'^Timed out when trying to get node info from Kubernetes '
                  r'cluster\. Please check')
-_NODE_FAILED = (r'^Failed to connect to Kubernetes cluster when trying to get '
-                r'node info: .*')
+_NODE_FAILED = (r'^Failed to communicate with Kubernetes cluster when trying '
+                r'to get node info: .*')
 
 
 @pytest.mark.parametrize('reason,expected', [
@@ -156,6 +157,16 @@ def test_unreachable_message_names_the_cause(unreachable_checks, reason,
     assert re.search(expected, str(e.value)), str(e.value)
 
 
+def test_proxy_error_without_original_error_is_not_a_timeout():
+    """urllib3 before 1.25 does not set `ProxyError.original_error`."""
+    proxy_error = urllib3.exceptions.ProxyError(
+        'Cannot connect to proxy.',
+        urllib3.exceptions.ConnectTimeoutError('connect timed out'))
+    del proxy_error.original_error
+    assert not api_errors.is_timeout(
+        urllib3.exceptions.MaxRetryError(None, '/api/v1/nodes', proxy_error))
+
+
 @pytest.mark.parametrize('reason,expected', [
     (urllib3.exceptions.SSLError(
         '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'),
@@ -178,8 +189,8 @@ def test_check_credentials_names_the_cause(monkeypatch, reason, expected):
 @pytest.mark.parametrize('reason,expected', [
     (urllib3.exceptions.SSLError(
         '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'),
-     r'^Failed to get SkyPilot pods from Kubernetes cluster: '
-     r'.*CERTIFICATE_VERIFY_FAILED.*Please check'),
+     r'^Kubernetes API request failed: .*CERTIFICATE_VERIFY_FAILED.*'
+     r'Please check'),
     (urllib3.exceptions.ReadTimeoutError(None, '/api/v1/pods',
                                          'read timed out'),
      r'^Timed out trying to get SkyPilot pods from Kubernetes cluster\. '

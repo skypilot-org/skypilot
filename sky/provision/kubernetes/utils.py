@@ -801,8 +801,8 @@ def _retry_on_error(max_retries=DEFAULT_MAX_RETRIES,
                     error_msg = (f'Timed out{resource_msg} from Kubernetes '
                                  'cluster.')
                 else:
-                    error_msg = (f'Failed to connect to Kubernetes cluster'
-                                 f'{resource_msg}: {last_exception}.')
+                    error_msg = (f'Failed to communicate with Kubernetes '
+                                 f'cluster{resource_msg}: {last_exception}.')
             elif isinstance(last_exception, kubernetes.api_exception()):
                 error_msg = (f'Kubernetes API error{resource_msg}: '
                              f'{str(last_exception)}')
@@ -6413,8 +6413,7 @@ def get_skypilot_pods(context: Optional[str] = None) -> List[Any]:
             error_msg = ('Timed out trying to get SkyPilot pods from '
                          'Kubernetes cluster.')
         else:
-            error_msg = ('Failed to get SkyPilot pods from Kubernetes '
-                         f'cluster: {e}.')
+            error_msg = f'Kubernetes API request failed: {e}.'
         raise exceptions.ResourcesUnavailableError(
             f'{error_msg} '
             'Please check if the cluster is healthy and retry. To debug, run: '
