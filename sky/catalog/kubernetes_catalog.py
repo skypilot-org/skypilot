@@ -148,6 +148,38 @@ def _list_accelerators(
                                          realtime=realtime)
 
 
+def list_accelerator_parents() -> Set[str]:
+    """Returns the parent names of the accelerators the registered
+    AcceleratorSource lists in the allowed Kubernetes contexts.
+
+    A source may list only the parts of an accelerator, e.g., the MIG slices
+    of a GPU whose every unit is partitioned, so list_accelerators() lists the
+    parts but not the accelerator. A context known to be unreachable, or whose
+    credentials are invalid, is skipped, as in list_accelerators_in_contexts().
+    """
+    if not plugin_extensions.AcceleratorSource.is_registered():
+        return set()
+    if not _kubernetes_enabled():
+        return set()
+    parents: Set[str] = set()
+    for context in sky_clouds.Kubernetes.existing_allowed_contexts(silent=True):
+        if context is None:
+            continue
+        if kubernetes_utils.known_unreachable_reason(context) is not None:
+            continue
+        if not kubernetes_utils.check_credentials(context,
+                                                  cloud='kubernetes')[0]:
+            continue
+        for node in kubernetes_utils.get_kubernetes_nodes(
+                context=context, consistency=reads.CACHED):
+            for acc in kubernetes_utils.get_node_accelerators(context,
+                                                              node) or []:
+                if acc.parent is not None and (acc.capacity > 0 or
+                                               acc.allocatable > 0):
+                    parents.add(acc.parent)
+    return parents
+
+
 def _kubernetes_enabled() -> bool:
     enabled_clouds = sky_check.get_cached_enabled_clouds_or_refresh(
         cloud.CloudCapability.COMPUTE)

@@ -217,6 +217,33 @@ def test_list_accelerators_in_context(source):
     assert available == {'GPUX-part-2': 1, 'GPUX-part-4': 2, 'H100-80GB': 8}
 
 
+@pytest.mark.parametrize('registered,expected', [(True, {'GPUX'}),
+                                                 (False, set())])
+def test_list_accelerator_parents(registered, expected):
+    if registered:
+        plugin_extensions.AcceleratorSource.register(_list_parts)
+    try:
+        with mock.patch.object(kubernetes_catalog,
+                               '_kubernetes_enabled',
+                               return_value=True), \
+            mock.patch.object(kubernetes.Kubernetes,
+                              'existing_allowed_contexts',
+                              return_value=[_CONTEXT]), \
+            mock.patch.object(kubernetes_utils,
+                              'known_unreachable_reason',
+                              return_value=None), \
+            mock.patch.object(kubernetes_utils,
+                              'check_credentials',
+                              return_value=(True, None)), \
+            mock.patch.object(kubernetes_utils,
+                              'get_kubernetes_nodes',
+                              return_value=_NODES):
+            assert kubernetes_catalog.list_accelerator_parents() == expected
+    finally:
+        if registered:
+            plugin_extensions.AcceleratorSource.unregister()
+
+
 @pytest.mark.parametrize('acc_type,acc_count,share', [
     ('GPUX', 0.25, 0.25),
     ('GPUX-part-4', 2, 1.0),
