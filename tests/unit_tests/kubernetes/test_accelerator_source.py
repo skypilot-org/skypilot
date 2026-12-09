@@ -386,3 +386,72 @@ def test_resolve_prefers_group_with_a_fitting_node():
     assert request is not None
     assert request.name == 'H100-80GB'
     assert request.label_values == ['NVIDIA-H100-80GB-HBM3']
+
+
+def _list_mixed_whole(
+        context: str, labels: Dict[str, str], capacity: Dict[str, str],
+        allocatable: Dict[str, str]) -> Optional[List[NodeAccelerator]]:
+    """Lists the whole 'H100-80GB' GPUs of nodes with the mixed MIG
+    strategy."""
+    del context
+    if labels.get(_MIG_STRATEGY_LABEL) != 'mixed':
+        return None
+    return [
+        NodeAccelerator(name='H100-80GB',
+                        resource_key='nvidia.com/gpu',
+                        capacity=int(capacity['nvidia.com/gpu']),
+                        allocatable=int(allocatable['nvidia.com/gpu']),
+                        label_key=_PRODUCT_LABEL,
+                        label_value=labels[_PRODUCT_LABEL])
+    ]
+
+
+def _mixed_and_default_nodes(
+        default_gpus: str) -> List[kubernetes_utils.V1Node]:
+    return [
+        _node('mixed-node', {
+            _MIG_STRATEGY_LABEL: 'mixed',
+            _PRODUCT_LABEL: 'NVIDIA-H100-80GB-HBM3'
+        }, {'nvidia.com/gpu': '1'}),
+        _node('default-node', {_PRODUCT_LABEL: 'NVIDIA-H100-80GB-HBM3'},
+              {'nvidia.com/gpu': default_gpus}),
+    ]
+
+
+@pytest.fixture
+def mixed_whole_source():
+    plugin_extensions.AcceleratorSource.register(_list_mixed_whole)
+    yield
+    plugin_extensions.AcceleratorSource.unregister()
+
+
+@pytest.mark.parametrize('acc_count,default_gpus,expected_count', [
+    (1, '8', 1),
+    (2, '8', None),
+    (2, '1', 2),
+])
+def test_resolve_leaves_whole_request_to_default_nodes_that_fit(
+        mixed_whole_source, acc_count, default_gpus, expected_count):
+    del mixed_whole_source
+    request = kubernetes_utils.resolve_accelerator_request(
+        _CONTEXT,
+        'H100',
+        acc_count,
+        nodes=_mixed_and_default_nodes(default_gpus))
+    assert (request.count if request else None) == expected_count
+
+
+def test_filter_nodes_falls_back_to_default_nodes(mixed_whole_source):
+    del mixed_whole_source
+    nodes = _mixed_and_default_nodes('8')
+    with mock.patch.object(kubernetes_utils,
+                           'get_kubernetes_nodes',
+                           return_value=nodes), mock.patch.object(
+                               kubernetes_utils,
+                               'get_accelerator_label_key_values',
+                               return_value=(_PRODUCT_LABEL,
+                                             ['NVIDIA-H100-80GB-HBM3'
+                                             ], None, None)):
+        result = kubernetes_utils._filter_nodes_by_accelerator(
+            _CONTEXT, nodes, 'H100', 2)
+    assert [n.metadata.name for n in result.candidate_nodes] == ['default-node']
