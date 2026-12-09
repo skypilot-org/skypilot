@@ -688,6 +688,16 @@ Following tabs describe how to configure credentials for different clouds on the
                   credentials_file_path: ~/.nebius/serviceaccount-2-credentials.json
                   tenant_id: tenant-52czfp5clbtq0er1ol
 
+        To use Nebius Object Storage, include its credential files in the same secret (see the Nebius section of :doc:`/getting-started/installation`). If the secret already exists, delete it first or add ``--dry-run=client -o yaml | kubectl apply -f -`` to the command below:
+
+        .. code-block:: bash
+
+            kubectl create secret generic nebius-credentials \
+              --namespace $NAMESPACE \
+              --from-file=credentials.json=$HOME/.nebius/credentials.json \
+              --from-file=s3.credentials=$HOME/.nebius/s3.credentials \
+              --from-file=s3.config=$HOME/.nebius/s3.config
+
         When installing or upgrading the Helm chart, enable Nebius credentials by setting ``nebiusCredentials.enabled=true`` and ``nebiusCredentials.tenantId`` to your tenant ID:
 
         .. code-block:: bash
