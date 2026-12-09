@@ -1183,10 +1183,10 @@ class RetryingVmProvisioner(object):
                         f'invalid cloud credentials: '
                         f'{common_utils.format_exception(e)}')
                 except exceptions.InvalidCloudConfigs:
-                    # Refused by its config. Every refusal is computed for
-                    # this region (a context on Kubernetes), so only it is
-                    # blocked: another may not be refused. Raised as is, not
-                    # as a capacity failure, so callers do not wait for room.
+                    # Refused by its config. Block this launchable in this
+                    # region (a context on Kubernetes) only: another may not
+                    # be refused. Raised as is, not as a capacity failure, so
+                    # callers do not wait for room.
                     _add_to_blocked_resources(self._blocked_resources,
                                               to_provision.copy(zone=None))
                     raise
@@ -2007,9 +2007,11 @@ class RetryingVmProvisioner(object):
                 # restrictive. If we reach here, our failover logic finally
                 # ends here.
                 blocks = _format_provision_failure_blocks(resource_exceptions)
+                # Keep the infra the optimizer could not reach: it may still
+                # fit, so the launch is not refused everywhere.
                 raise exceptions.ResourcesUnavailableError(
                     _RESOURCES_UNAVAILABLE_LOG + '\n' + blocks,
-                    failover_history=failover_history)
+                    failover_history=failover_history + e.failover_history)
             best_resources = task.best_resources
             assert task in self._dag.tasks, 'Internal logic error.'
             assert best_resources is not None, task

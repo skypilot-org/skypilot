@@ -1255,7 +1255,12 @@ class TestConfigRefusalFailover:
         return exceptions.InvalidCloudConfigs(
             f'Invalid pod_config for {region}. Details: bad field')
 
-    def _launch(self, tmp_path, refused, prev_status=None, with_dag=True):
+    def _launch(self,
+                tmp_path,
+                refused,
+                prev_status=None,
+                with_dag=True,
+                unreachable=()):
         provisioner = object.__new__(cloud_vm_ray_backend.RetryingVmProvisioner)
         provisioner._blocked_resources = set()  # pylint: disable=protected-access
         provisioner._extra_launch_context = None  # pylint: disable=protected-access
@@ -1287,7 +1292,9 @@ class TestConfigRefusalFailover:
                     [_RegionResources(cloud, c) for c in self._CONTEXTS],
                     blocked_resources)
             if not candidates:
-                raise exceptions.ResourcesUnavailableError('nothing left')
+                # As the optimizer reports infra it could not reach.
+                raise exceptions.ResourcesUnavailableError(
+                    'nothing left', failover_history=list(unreachable))
             task_mock.best_resources = candidates[0]
             return dag_arg
 
@@ -1355,6 +1362,17 @@ class TestConfigRefusalFailover:
         ]
         assert result.refused_by_config()
         assert str(self._refusal('ctx-b')) in str(result)
+
+    def test_unreachable_infra_is_not_refused_by_config(self, tmp_path):
+        # A context the optimizer skipped as unreachable may still fit.
+        unreachable = exceptions.KubeAPIUnreachableError(
+            "Kubernetes context 'ctx-c' is unreachable")
+        result, _ = self._launch(tmp_path,
+                                 refused=set(self._CONTEXTS),
+                                 unreachable=[unreachable])
+        assert isinstance(result, exceptions.ResourcesUnavailableError)
+        assert result.failover_history[-1] is unreachable
+        assert not result.refused_by_config()
 
     def test_stopped_cluster_reports_the_refusal(self, tmp_path):
         result, launched = self._launch(
