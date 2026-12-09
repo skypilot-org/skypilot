@@ -176,7 +176,7 @@ Giving a context a display name
 Context names are often identifiers that are hard to read, and renaming a context breaks
 ``allowed_contexts``, ``context_configs`` and the clusters already running on it. To keep the
 context name as a stable identifier and still show a readable name, set a ``display_name`` for
-the context:
+the context in the :ref:`API server's config <sky-api-server-config>`:
 
 .. code-block:: yaml
 
@@ -233,9 +233,13 @@ A few things to note:
   ``--infra`` is an error that lists the matching contexts.
 * JSON output and the API keep returning the context name. ``sky status -o json`` returns the
   display name in the additional ``region_display_name`` field.
-* With a remote API server, set the display name in the server's config, so that all users and
-  the dashboard see the same name.
-* ``sky jobs queue`` and ``sky serve status`` show the context name.
+* The display name is set in the API server's config, so that all users and the dashboard see
+  the same name. With a remote API server, a ``display_name`` in a user's own config is ignored
+  with a warning.
+* ``sky jobs queue -v``, ``sky serve status`` and ``sky jobs pool status`` show the display
+  name in the ``INFRA`` column like ``sky status`` does, as do the clusters and managed jobs
+  tables of the dashboard. The API server adds it: the jobs and serve controllers keep reporting
+  the context name, and filters (e.g. the dashboard's infra filter) match the context name.
 
 
 Per-context configuration

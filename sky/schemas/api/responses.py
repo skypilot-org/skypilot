@@ -229,6 +229,11 @@ class ManagedJobRecord(ResponseBaseModel):
     region: Optional[str] = None
     zone: Optional[str] = None
     infra: Optional[str] = None
+    # The display name configured for the region, if any, and whether another
+    # region has the same one; see StatusResponse. Set by the API server, not
+    # by the jobs controller.
+    region_display_name: Optional[str] = None
+    region_display_name_ambiguous: Optional[bool] = None
     recovery_count: Optional[int] = None
     details: Optional[str] = None
     failure_reason: Optional[str] = None

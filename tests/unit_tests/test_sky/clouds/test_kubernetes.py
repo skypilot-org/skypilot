@@ -5788,8 +5788,31 @@ class TestKubernetesContextDisplayName(unittest.TestCase):
         self.assertEqual(resolve('ctx-b'), 'ctx-b')
         # Unknown names are returned unchanged for the caller to report.
         self.assertEqual(resolve('nope'), 'nope')
-        with self.assertRaises(ValueError):
+        with self.assertRaises(
+                kubernetes_utils.AmbiguousContextDisplayNameError):
             resolve('shared')
+        # The name of a context that is not allowed is returned unchanged
+        # too, for the caller to reject.
+        self.assertEqual(resolve('ctx-not-allowed'), 'ctx-not-allowed')
+
+    def test_resolve_context_name(self):
+        resolve = kubernetes_utils.resolve_context_name
+        self.assertEqual(resolve('train', self._ALL, self._ALLOWED), 'ctx-a')
+        self.assertIsNone(resolve('hidden', self._ALL, self._ALLOWED))
+        self.assertIsNone(resolve('nope', self._ALL, self._ALLOWED))
+        # The one error, which existing callers catch as a ValueError.
+        with self.assertRaises(ValueError) as cm:
+            resolve('shared', self._ALL, self._ALLOWED)
+        self.assertIsInstance(cm.exception,
+                              kubernetes_utils.AmbiguousContextDisplayNameError)
+        # Candidates given as a callable are listed only for a name that is
+        # not a context name.
+        candidates = mock.MagicMock(return_value=self._ALLOWED)
+        self.assertEqual(resolve('ctx-not-allowed', self._ALL, candidates),
+                         'ctx-not-allowed')
+        candidates.assert_not_called()
+        self.assertEqual(resolve('train', self._ALL, candidates), 'ctx-a')
+        candidates.assert_called_once_with()
 
     def test_helpers(self):
         self.assertEqual(

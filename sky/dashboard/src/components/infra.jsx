@@ -17,6 +17,7 @@ import {
 import { useMobile } from '@/hooks/useMobile';
 import { useWorkspacesConfig } from '@/hooks/useWorkspacesConfig';
 import { useUrlFilterState } from '@/hooks/useUrlFilterState';
+import { useContextDisplayNames } from '@/hooks/useContextDisplayNames';
 import { THEME_DARK, useTheme } from '@/hooks/useTheme';
 import {
   checkGrafanaAvailability,
@@ -398,27 +399,6 @@ function SlurmNodesCell({ nodes }) {
       <PowerSavedNodesHint poweredDown={poweredDown} />
     </span>
   );
-}
-
-// Display names configured for Kubernetes contexts on the API server
-// (kubernetes.context_configs.<context>.display_name), keyed by context name.
-function useContextDisplayNames() {
-  const [displayNames, setDisplayNames] = useState({});
-  useEffect(() => {
-    let cancelled = false;
-    getDashboardConfig()
-      .then((config) => {
-        const names = config?.contextDisplayNames;
-        if (!cancelled && names && Object.keys(names).length > 0) {
-          setDisplayNames(names);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-  return displayNames;
 }
 
 // The label shown for a Kubernetes context: "<display name> (<context>)" when

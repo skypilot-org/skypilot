@@ -2073,18 +2073,17 @@ class Kubernetes(clouds.Cloud):
         """Resolves a context name or a display name to a context name.
 
         Returns `name` unchanged if it is a context name, or if it is not the
-        display name of an allowed context.
+        display name of an allowed context. A name that is already a context
+        name costs one read of the kubeconfig, so resolving a name twice
+        (e.g. on the API server, then in the request's worker) is harmless.
 
         Raises:
-            ValueError: if `name` is the display name of several contexts.
+            kubernetes_utils.AmbiguousContextDisplayNameError: a ValueError,
+                if `name` is the display name of several allowed contexts.
         """
-        all_contexts = kubernetes_utils.get_all_kube_context_names()
-        if name in all_contexts:
-            # Skip listing the allowed contexts.
-            return name
         context = kubernetes_utils.resolve_context_name(
-            name, all_contexts,
-            Kubernetes.existing_allowed_contexts(silent=True))
+            name, kubernetes_utils.get_all_kube_context_names(),
+            lambda: Kubernetes.existing_allowed_contexts(silent=True))
         return name if context is None else context
 
     def validate_region_zone(self, region: Optional[str], zone: Optional[str]):
@@ -2093,16 +2092,15 @@ class Kubernetes(clouds.Cloud):
             # since there is no context name available.
             return region, zone
 
-        all_contexts = kubernetes_utils.get_all_kube_context_names()
-
-        if region and region not in all_contexts:
+        if region:
             # The region may be a display name set with
             # kubernetes.context_configs.<context>.display_name. Resolve it
             # here, so that only context names are stored.
-            allowed_contexts = self.existing_allowed_contexts(silent=True)
             context = kubernetes_utils.resolve_context_name(
-                region, all_contexts, allowed_contexts)
+                region, kubernetes_utils.get_all_kube_context_names(),
+                lambda: self.existing_allowed_contexts(silent=True))
             if context is None:
+                allowed_contexts = self.existing_allowed_contexts(silent=True)
                 display_names = kubernetes_utils.get_context_display_names()
                 allowed_display_names = sorted({
                     display_names[ctx]

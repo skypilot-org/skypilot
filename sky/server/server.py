@@ -1940,33 +1940,40 @@ def _kubernetes_scope(
     return scope, current
 
 
-def _resolve_visible_context(visible_contexts: AbstractSet[str],
-                             name: str) -> Optional[str]:
-    # Parses the kubeconfig: run it off the event loop.
-    return kubernetes_utils.resolve_context_name(
-        name, kubernetes_utils.get_all_kube_context_names(), visible_contexts)
-
-
 async def _resolve_context_display_name(
         visible_contexts: Optional[AbstractSet[str]], name: str) -> str:
     """Resolves a context display name among the contexts the caller reads.
 
-    Only the caller's own contexts are candidates, so a display name neither
-    reaches nor reveals a context the caller cannot see. A name that does not
-    resolve is returned as is, for the visibility check to judge; so is the
-    name of a context the caller cannot read, which takes precedence over a
-    display name as it does when resources are validated.
+    The matching is `kubernetes_utils.resolve_context_name`, the same as
+    when resources are validated; this only passes the caller's contexts as
+    the candidates and maps the error. The caller then checks the returned
+    name against the visible contexts, which is where a name that is not
+    one of them becomes a 404.
+
+    A context name takes precedence over a display name even if the caller
+    cannot read that context: the name is returned as is and the visibility
+    check answers 404, exactly as for a name that does not exist. Resolving
+    it to the caller's context with that display name instead would answer
+    with another context than the one a launch with the same name selects.
+    The cost is that a caller who sees a display name on one of their
+    contexts and gets a 404 for it can tell that another context has that
+    name. This cannot be avoided while a context name wins, and it is
+    limited to names an admin chose as display names; `sky check` warns
+    whoever may see both contexts.
 
     Raises:
         fastapi.HTTPException: 400 if the name is the display name of
-            several of the caller's contexts.
+            several of the caller's contexts. Only those are named.
     """
     if visible_contexts is None or name in visible_contexts:
         return name
     try:
-        resolved = await asyncio.to_thread(_resolve_visible_context,
-                                           visible_contexts, name)
-    except ValueError as e:
+        # Parses the kubeconfig: run it off the event loop.
+        resolved = await asyncio.to_thread(
+            lambda: kubernetes_utils.resolve_context_name(
+                name, kubernetes_utils.get_all_kube_context_names(),
+                visible_contexts))
+    except kubernetes_utils.AmbiguousContextDisplayNameError as e:
         raise fastapi.HTTPException(status_code=400, detail=str(e)) from e
     return name if resolved is None else resolved
 

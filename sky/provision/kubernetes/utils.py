@@ -5543,8 +5543,8 @@ def is_region_display_name_ambiguous(cloud: Any, region: Optional[str]) -> bool:
         for context, other_display_name in get_context_display_names().items())
 
 
-def get_shadowed_display_name(context: str,
-                              all_contexts: Iterable[str]) -> Optional[str]:
+def get_shadowed_display_name(
+        context: str, shadowing_contexts: Iterable[str]) -> Optional[str]:
     """Returns the display name of a context if a context name shadows it.
 
     A context name takes precedence over a display name, so a display name
@@ -5553,11 +5553,13 @@ def get_shadowed_display_name(context: str,
 
     Args:
         context: The context whose display name is checked.
-        all_contexts: All context names that exist.
+        shadowing_contexts: The context names the display name is compared
+            with. A result tells that one of them exists, so pass only the
+            contexts that whoever gets the result may see.
     """
     display_name = get_context_display_name(context)
     if (display_name is None or display_name == context or
-            display_name not in all_contexts):
+            display_name not in shadowing_contexts):
         return None
     return display_name
 
@@ -5570,8 +5572,14 @@ def format_context_with_display_name(context: str) -> str:
     return f'{display_name} ({context})'
 
 
-def resolve_context_name(name: str, all_contexts: Iterable[str],
-                         candidate_contexts: Iterable[str]) -> Optional[str]:
+class AmbiguousContextDisplayNameError(ValueError):
+    """A display name that several candidate contexts have."""
+
+
+def resolve_context_name(
+    name: str, all_contexts: Iterable[str],
+    candidate_contexts: Union[Iterable[str], Callable[[], Iterable[str]]]
+) -> Optional[str]:
     """Resolves a context name or a display name to a context name.
 
     This is the only place a display name is matched: callers differ in the
@@ -5587,22 +5595,26 @@ def resolve_context_name(name: str, all_contexts: Iterable[str],
         all_contexts: All context names that exist.
         candidate_contexts: The contexts whose display names can be used,
             i.e. the ones the caller may use or read. Only these are named
-            in the error.
+            in the error. A callable is called only if `name` is not a
+            context name, for candidates that are costly to list.
 
     Returns:
         The context name, or None if `name` is neither a context name nor
         the display name of a candidate context.
 
     Raises:
-        ValueError: if `name` is the display name of several candidates.
+        AmbiguousContextDisplayNameError: if `name` is the display name of
+            several candidates. It is a ValueError, and the only error.
     """
     if name in all_contexts:
         return name
+    if callable(candidate_contexts):
+        candidate_contexts = candidate_contexts()
     display_names = get_context_display_names()
     matches = sorted(context for context in candidate_contexts
                      if display_names.get(context) == name)
     if len(matches) > 1:
-        raise ValueError(
+        raise AmbiguousContextDisplayNameError(
             f'Display name {name!r} is used by multiple contexts: '
             f'{", ".join(matches)}. Specify the context name instead, '
             f'e.g. --infra k8s/{matches[0]}')

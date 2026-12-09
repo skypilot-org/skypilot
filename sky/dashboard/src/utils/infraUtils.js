@@ -62,3 +62,68 @@ export function buildContextStatsKeyFromCloud(cloud, region) {
   }
   return buildContextStatsKey(region, { cloud });
 }
+
+function truncateMiddle(str, maxLength) {
+  if (!maxLength || str.length <= maxLength) {
+    return str;
+  }
+  const keep = maxLength - 3;
+  return `${str.substring(0, Math.ceil(keep / 2))}...${str.substring(
+    str.length - Math.floor(keep / 2)
+  )}`;
+}
+
+/**
+ * The infra strings to show for a cluster or job row, with the display name
+ * of its Kubernetes context (kubernetes.context_configs.<context>.display_name
+ * on the API server) in place of the context name.
+ *
+ * This is for display only: the row's own `infra`, `region` and `full_infra`
+ * keep the context name, which is what sorting, filters and links use.
+ *
+ * As in `sky status`, the short form shows the display name alone, unless
+ * another context has the same one; the full form (the tooltip) always shows
+ * both, as "<display name>, <context>".
+ *
+ * @param {Object} item - A row with `cloud`, `region`, `infra`, `full_infra`
+ * @param {Object} displayNames - Display names keyed by context name
+ * @param {Object} [options]
+ * @param {number} [options.maxLength] - Truncate the short label in the
+ *   middle to this length, for tables that do not truncate it themselves
+ * @returns {{infra: string, fullInfra: string}}
+ */
+export function getInfraWithContextDisplayName(
+  item,
+  displayNames,
+  { maxLength } = {}
+) {
+  const infra = item?.infra;
+  const fullInfra = item?.full_infra || infra;
+  const region = item?.region;
+  const displayName =
+    typeof item?.cloud === 'string' &&
+    item.cloud.toLowerCase() === 'kubernetes' &&
+    region &&
+    displayNames &&
+    Object.prototype.hasOwnProperty.call(displayNames, region)
+      ? displayNames[region]
+      : null;
+  if (!displayName) {
+    return { infra, fullInfra };
+  }
+  const isShared = Object.entries(displayNames).some(
+    ([context, name]) => name === displayName && context !== region
+  );
+  const fullLabel = `${displayName}, ${region}`;
+  const label = truncateMiddle(isShared ? fullLabel : displayName, maxLength);
+  // The full form may carry more after the region (e.g. the accelerators of
+  // a job), which is kept.
+  const regionPart = `(${region})`;
+  return {
+    infra: `${item.cloud} (${label})`,
+    fullInfra:
+      typeof fullInfra === 'string' && fullInfra.includes(regionPart)
+        ? fullInfra.replace(regionPart, () => `(${fullLabel})`)
+        : `${item.cloud} (${fullLabel})`,
+  };
+}

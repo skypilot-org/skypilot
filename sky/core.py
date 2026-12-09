@@ -1950,7 +1950,9 @@ def realtime_kubernetes_gpu_availability(
             context_list = kubernetes_contexts
     else:
         if not is_ssh:
-            # The context may be given by its display name.
+            # The context may be given by its display name. For a caller
+            # the API server scopes, it is a context name already (see
+            # server._resolve_context_display_name) and is returned as is.
             context = clouds.Kubernetes.resolve_context(context)
         context_list = [context]
     unreachable: Dict[Optional[str], str] = {}
@@ -2153,7 +2155,9 @@ def kubernetes_node_info(
         context: Optional[str] = None) -> models.KubernetesNodesInfo:
     """Gets the node info of a Kubernetes context.
 
-    The context can be given by its name or by its display name.
+    The context can be given by its name or by its display name. For a caller
+    the API server scopes, it is a context name already (see
+    server._resolve_context_display_name) and is returned as is.
     """
     if context is not None:
         context = clouds.Kubernetes.resolve_context(context)

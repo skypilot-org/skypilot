@@ -2623,6 +2623,10 @@ affecting running clusters and jobs. See :ref:`multi-kubernetes-display-name`.
 It can only be set per context. It must start with a letter or a digit, contain only letters,
 digits, ``.``, ``_`` and ``-``, and be at most 63 characters long.
 
+The display name is set in the API server's config, so that every user and the dashboard see the
+same name. With a remote API server, a ``display_name`` in a user's own config (``~/.sky/config.yaml``,
+a project config or ``--config``) is ignored with a warning.
+
 Example:
 
 .. code-block:: yaml

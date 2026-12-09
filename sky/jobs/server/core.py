@@ -43,6 +43,7 @@ from sky.jobs import state as managed_job_state
 from sky.jobs import utils as managed_job_utils
 from sky.metrics import utils as metrics_lib
 from sky.provision import common as provision_common
+from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.schemas.api import responses
 from sky.serve import serve_state
 from sky.serve import serve_utils
@@ -1854,10 +1855,26 @@ def queue_v2_api(
         keep = set(fields) | {'job_id', 'task_id', 'status'}
         jobs = [{k: v for k, v in job.items() if k in keep} for job in jobs]
     workspaces = skypilot_config.get_nested(('workspaces',), {})
+    region_display_names: Dict[Tuple[Optional[str], Optional[str]],
+                               Tuple[Optional[str], bool]] = {}
     for job in jobs:
         if job.get('workspace') is not None:
             job['workspace_name'] = skypilot_config.get_workspace_name(
                 job['workspace'], workspaces)
+        # The display name of the Kubernetes context the job runs on comes
+        # from the config of the API server, which the jobs controller does
+        # not need to see. Like the workspace name, it is only set when it
+        # applies, so it stays out of the payload otherwise.
+        infra_key = (job.get('cloud'), job.get('region'))
+        if infra_key not in region_display_names:
+            # Looked up once per region: a page can hold many jobs.
+            region_display_names[infra_key] = (
+                kubernetes_utils.get_region_display_name(*infra_key),
+                kubernetes_utils.is_region_display_name_ambiguous(*infra_key))
+        region_display_name, ambiguous = region_display_names[infra_key]
+        if region_display_name is not None:
+            job['region_display_name'] = region_display_name
+            job['region_display_name_ambiguous'] = ambiguous
     return ([responses.ManagedJobRecord(**job) for job in jobs], total,
             status_counts, total_no_filter, infra_options)
 

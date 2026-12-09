@@ -39,6 +39,7 @@ from sky.utils import annotations
 from sky.utils import command_runner
 from sky.utils import common_utils
 from sky.utils import controller_utils
+from sky.utils import infra_utils
 from sky.utils import log_utils
 from sky.utils import message_utils
 from sky.utils import resources_utils
@@ -2100,6 +2101,36 @@ def format_service_table(service_records: List[Dict[str, Any]], show_all: bool,
             f'{replica_table}')
 
 
+def _infra_str_with_region_display_name(record: Dict[str, Any],
+                                        infra: str) -> str:
+    """Returns the INFRA cell of a replica, with the region's display name.
+
+    The API server sets `region_display_name` for a replica on a Kubernetes
+    context that has one configured. The infra string built by the
+    controller, which does not see that config, is then rebuilt with it, the
+    way `sky status` shows it. Without it (e.g. from an older API server),
+    the given infra string is returned as is.
+    """
+    display_name = record.get('region_display_name')
+    if not display_name:
+        return infra
+    cloud = record.get('cloud')
+    region = record.get('region')
+    if cloud is None:
+        launched_resources = getattr(record.get('handle'), 'launched_resources',
+                                     None)
+        if launched_resources is not None:
+            cloud = launched_resources.cloud
+            region = launched_resources.region
+    if not cloud or not region:
+        return infra
+    # Kubernetes has no zones, so the region is all there is to show.
+    return infra_utils.InfraInfo(str(cloud), region).formatted_str(
+        display_name=display_name,
+        display_name_ambiguous=bool(
+            record.get('region_display_name_ambiguous')))
+
+
 def _format_replica_table(replica_records: List[Dict[str, Any]], show_all: bool,
                           pool: bool) -> str:
     noun = 'worker' if pool else 'replica'
@@ -2189,6 +2220,8 @@ def _format_replica_table(replica_records: List[Dict[str, Any]], show_all: bool,
                     else:
                         assert resources_str_full is not None
                         resources_str = resources_str_full
+
+        infra = _infra_str_with_region_display_name(record, infra)
 
         replica_values = [
             service_name,
