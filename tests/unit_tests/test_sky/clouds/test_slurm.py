@@ -1421,19 +1421,41 @@ class TestProvisionTimeoutPassthrough:
                   ) as check:
             yield check
 
+    @pytest.mark.parametrize('slurm_config,expected_intervals', [
+        ({}, (5, 60)),
+        ({
+            'poll_interval': 120
+        }, (120, 120)),
+        ({
+            'max_poll_interval': 2
+        }, (2, 2)),
+        ({
+            'poll_interval': 30,
+            'max_poll_interval': 10
+        }, (10, 10)),
+        ({
+            'poll_interval': 10,
+            'max_poll_interval': 300
+        }, (10, 300)),
+    ])
+    @patch('sky.provision.slurm.instance.skypilot_config.'
+           'get_effective_region_config')
     @patch('sky.provision.slurm.instance._wait_for_job_nodes')
     @patch('sky.provision.slurm.instance.slurm_utils.get_proctrack_type')
     @patch('sky.provision.slurm.instance.slurm_utils.get_partition_info')
     @patch('sky.provision.slurm.instance.slurm.SlurmClient')
     @patch('sky.provision.slurm.instance.command_runner.'
            'SlurmLoginNodeCommandRunner')
-    def test_default_timeout_passthrough(self, mock_ssh_runner,
-                                         mock_slurm_client,
-                                         mock_get_partition_info,
-                                         mock_get_proctrack_type,
-                                         mock_wait_for_job_nodes):
+    def test_default_timeout_passthrough(
+            self, mock_ssh_runner, mock_slurm_client, mock_get_partition_info,
+            mock_get_proctrack_type, mock_wait_for_job_nodes, mock_get_config,
+            slurm_config, expected_intervals):
         """When provider_config has provision_timeout (default 120s),
-        _wait_for_job_nodes receives that value."""
+        _wait_for_job_nodes receives that value, along with the polling
+        intervals resolved from the current config."""
+        mock_get_config.side_effect = (
+            lambda cloud, region, keys, default_value: slurm_config.get(
+                keys[0], default_value))
         from sky.adaptors.slurm import SlurmPartition
         from sky.provision import common
 
@@ -1493,7 +1515,8 @@ class TestProvisionTimeoutPassthrough:
         )
 
         mock_wait_for_job_nodes.assert_called_once_with(mock_client, mock.ANY,
-                                                        120, 'gpu', mock.ANY)
+                                                        120, 'gpu', mock.ANY,
+                                                        *expected_intervals)
         # get_job_nodes should be called without wait params
         mock_client.get_job_nodes.assert_called_once_with(mock.ANY)
 
@@ -1698,7 +1721,7 @@ class TestProvisionTimeoutPassthrough:
         mock_record_allocation.assert_called_once_with('test-held',
                                                        'test-slurm', '78')
         mock_wait_for_job_nodes.assert_called_once_with(mock_client, '78', 120,
-                                                        'gpu', mock.ANY)
+                                                        'gpu', mock.ANY, 5, 60)
         mock_wait_for_job_ready.assert_called_once_with(
             mock_runner, mock_client, '78',
             '/home/testuser/.sky_clusters/test-held/.sky_sbatch_ready',
@@ -1806,7 +1829,7 @@ class TestProvisionTimeoutPassthrough:
         mock_client.submit_job.assert_not_called()
         mock_ssh_runner.assert_not_called()
         mock_wait_for_job_nodes.assert_called_once_with(mock_client, '77', 120,
-                                                        'gpu', mock.ANY)
+                                                        'gpu', mock.ANY, 5, 60)
         mock_wait_for_job_ready.assert_not_called()
         assert record.head_instance_id == slurm_utils.instance_id('77', 'node1')
         assert record.created_instance_ids == []
@@ -1924,7 +1947,8 @@ class TestProvisionTimeoutPassthrough:
 
         # provision_timeout=120 should be passed to _wait_for_job_nodes
         mock_wait_for_job_nodes.assert_called_once_with(mock_client, mock.ANY,
-                                                        120, 'gpu', mock.ANY)
+                                                        120, 'gpu', mock.ANY, 5,
+                                                        60)
         # get_job_nodes should be called without wait params
         mock_client.get_job_nodes.assert_called_once_with(mock.ANY)
 
