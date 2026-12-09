@@ -2,12 +2,14 @@ import React, { useLayoutEffect, useRef, useState } from 'react';
 import PropTypes from 'prop-types';
 import { NonCapitalizedTooltip } from '@/components/utils';
 
-// A tooltip can't scroll, so a very long one is cut short. "Show more"
-// shows the whole text.
+// A tooltip can't scroll, so one that repeats the text is cut short when
+// very long; "Show more" shows it in full. A tooltip that says something
+// else, like a job group's per-task breakdown, stays whole, because
+// "Show more" only expands the text.
 const TOOLTIP_MAX_CHARS = 500;
 
-function shortenTooltip(tooltip) {
-  return tooltip.length > TOOLTIP_MAX_CHARS
+function shortenTooltip(tooltip, text) {
+  return tooltip === text && tooltip.length > TOOLTIP_MAX_CHARS
     ? `${tooltip.slice(0, TOOLTIP_MAX_CHARS).trimEnd()}…`
     : tooltip;
 }
@@ -68,7 +70,9 @@ export function ClampedText({ text, tooltip, className = '' }) {
           placement="top"
           isDisabled={!showTooltip}
           content={
-            <span className="block max-w-md">{shortenTooltip(tooltip)}</span>
+            <span className="block max-w-md">
+              {shortenTooltip(tooltip, text)}
+            </span>
           }
         >
           {body}
