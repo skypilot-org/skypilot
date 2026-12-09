@@ -5172,7 +5172,11 @@ class TestCancelledOnCluster:
         controller._cleanup_cluster = AsyncMock()
         return controller
 
-    async def _monitor(self, controller, cluster_status, num_nodes=1):
+    async def _monitor(self,
+                       controller,
+                       cluster_status,
+                       num_nodes=1,
+                       event_error=None):
         task = MagicMock()
         task.name = 'test-task'
         task.num_nodes = num_nodes
@@ -5200,7 +5204,7 @@ class TestCancelledOnCluster:
                           'is_registered', return_value=False), \
              patch.object(state, 'set_recovering_async', new=AsyncMock()), \
              patch.object(state, 'add_job_event_async',
-                          new=AsyncMock()) as add_event, \
+                          new=AsyncMock(side_effect=event_error)) as add_event, \
              patch.object(state, 'set_failed_async', new=AsyncMock()) as fail:
             try:
                 await controller._monitor_one_task(task_id=0,
@@ -5233,6 +5237,21 @@ class TestCancelledOnCluster:
         # A job-group member cancels run(); a single task's monitor runs in
         # run()'s own task and must not cancel itself.
         assert run_task.cancelled() == group_member
+
+    @pytest.mark.asyncio
+    async def test_event_write_failure_still_cancels(self):
+        run_task = asyncio.create_task(asyncio.sleep(100))
+        controller = self._make_controller(run_task)
+        err, add_event, fail, executor = await self._monitor(
+            controller,
+            status_lib.ClusterStatus.UP,
+            event_error=RuntimeError('db down'))
+        assert isinstance(err, asyncio.CancelledError)
+        add_event.assert_awaited_once()
+        fail.assert_not_called()
+        executor.recover.assert_not_called()
+        await asyncio.sleep(0)
+        assert run_task.cancelled()
 
     @pytest.mark.asyncio
     async def test_cancelled_with_cluster_not_up_recovers(self):
@@ -5328,9 +5347,10 @@ class TestJobGroupMemberCancel:
     async def _run(self, controller, statuses, cancelled_member):
         """Run _run_job_group; `cancelled_member` is cancelled on its cluster.
 
-        Returns the task ids whose monitors were cancelled from outside.
+        Returns the order in which the cancelled monitors finished their
+        cleanup and `_run_job_group` exited ('run-done').
         """
-        monitors_cancelled = []
+        order = []
 
         async def monitor(task_id, *args, **kwargs):
             del args, kwargs
@@ -5342,8 +5362,17 @@ class TestJobGroupMemberCancel:
             try:
                 await asyncio.sleep(3600)
             except asyncio.CancelledError:
-                monitors_cancelled.append(task_id)
+                # Cleanup that yields, like a monitor in recover().
+                for _ in range(3):
+                    await asyncio.sleep(0)
+                order.append(task_id)
                 raise
+
+        async def run_job_group():
+            try:
+                await JobController._run_job_group(controller)
+            finally:
+                order.append('run-done')
 
         controller._monitor_job_group_task = monitor
 
@@ -5366,12 +5395,11 @@ class TestJobGroupMemberCancel:
                 return_value=False)
             networking.dns_addresses_for_task.return_value = None
             ctx.contextual_async = lambda f: f
-            run_task = asyncio.create_task(
-                JobController._run_job_group(controller))
+            run_task = asyncio.create_task(run_job_group())
             controller._run_task = run_task
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(run_task, timeout=5)
-        return monitors_cancelled
+        return order
 
     @pytest.mark.asyncio
     async def test_member_cancel_cancels_the_job_group(self):
@@ -5382,8 +5410,8 @@ class TestJobGroupMemberCancel:
             1: running
         },
                                     cancelled_member=0)
-        # The sibling's monitor does not outlive the job.
-        assert cancelled == [1]
+        # The sibling's monitor finishes its cleanup before the job does.
+        assert cancelled == [1, 'run-done']
 
     @pytest.mark.asyncio
     async def test_auxiliary_cancel_during_termination_delay(self):
@@ -5399,4 +5427,4 @@ class TestJobGroupMemberCancel:
             2: running
         },
                                     cancelled_member=1)
-        assert cancelled == [2]
+        assert cancelled == [2, 'run-done']

@@ -2158,15 +2158,21 @@ class JobController:
                         return False
 
                 elif job_status == job_lib.JobStatus.CANCELLED:
-                    # Only job_lib.cancel_jobs writes CANCELLED, and the
-                    # controller's own cancels never land on the job it watches.
+                    # CANCELLED comes from a cancel request on the cluster;
+                    # this controller's own cancels never target this job.
                     reason = ('The job was cancelled on its cluster, outside '
                               'the managed jobs controller.')
                     logger.info(f'Task {task_id}: {reason} Cancelling the '
                                 'managed job.')
-                    await managed_job_state.add_job_event_async(
-                        self._job_id, task_id,
-                        managed_job_state.ManagedJobStatus.CANCELLING, reason)
+                    try:
+                        await managed_job_state.add_job_event_async(
+                            self._job_id, task_id,
+                            managed_job_state.ManagedJobStatus.CANCELLING,
+                            reason)
+                    except Exception as e:  # pylint: disable=broad-except
+                        # The cancel must not depend on the audit row.
+                        logger.warning(f'Task {task_id}: failed to record the '
+                                       f'cancel event: {e}')
                     self._cancel_run_task()
                     raise asyncio.CancelledError()
                 elif job_status is not None:
