@@ -86,10 +86,42 @@ class TestCanonicalizeAcceleratorName:
         with pytest.raises(ValueError, match='is ambiguous'):
             accelerator_registry.canonicalize_accelerator_name('gpu', None)
 
+    @pytest.mark.parametrize('listed', [
+        {
+            'GPUX-part-2': {},
+            'GPUX-part-4': {}
+        },
+        {
+            'GPUX-part-2': {}
+        },
+    ])
+    @mock.patch('sky.catalog.kubernetes_catalog.list_accelerator_parents')
+    @mock.patch('sky.catalog.list_accelerators')
+    def test_kubernetes_parent_of_listed_parts(self, mock_list_accel,
+                                               mock_parents, listed,
+                                               setup_mocks):
+        """The parent of parts an AcceleratorSource lists is returned as is."""
+        mock_list_accel.return_value = listed
+        mock_parents.return_value = {'GPUX'}
+        result = accelerator_registry.canonicalize_accelerator_name(
+            'gpux', MockCloud('Kubernetes'))
+        assert result == 'GPUX'
+
+    @mock.patch('sky.catalog.kubernetes_catalog.list_accelerator_parents')
+    @mock.patch('sky.catalog.list_accelerators')
+    def test_kubernetes_ambiguous_without_listed_parent(self, mock_list_accel,
+                                                        mock_parents,
+                                                        setup_mocks):
+        mock_list_accel.return_value = {'GPUX-part-2': {}, 'GPUX-part-4': {}}
+        mock_parents.return_value = set()
+        with pytest.raises(ValueError, match='is ambiguous'):
+            accelerator_registry.canonicalize_accelerator_name(
+                'gpux', MockCloud('Kubernetes'))
+
     @mock.patch('sky.catalog.list_accelerators')
     def test_kubernetes_lookup_called_when_not_found(self, mock_list_accel,
                                                      setup_mocks):
-        """Test Kubernetes.list_accelerators is called when accelerator 
+        """Test Kubernetes.list_accelerators is called when accelerator
         not found."""
         mock_list_accel.return_value = {'custom-k8s-gpu': {}}
 
@@ -143,7 +175,7 @@ class TestCanonicalizeAcceleratorName:
     @mock.patch('sky.catalog.list_accelerators')
     def test_only_kubernetes_list_accelerators_called(self, mock_list_accel,
                                                       setup_mocks):
-        """Test that ONLY Kubernetes.list_accelerators is called, 
+        """Test that ONLY Kubernetes.list_accelerators is called,
         when a non-canonical name is provided."""
         mock_list_accel.return_value = {'test-gpu': {}}
 
