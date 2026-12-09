@@ -3532,6 +3532,38 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
 
     @patch('sky.clouds.kubernetes.Kubernetes.existing_allowed_contexts')
     @patch('sky.provision.kubernetes.utils.check_instance_fits')
+    @patch('sky.provision.kubernetes.utils.is_unserved_fraction')
+    @patch('sky.skypilot_config.get_effective_region_config')
+    @patch('sky.provision.kubernetes.utils.get_autoscaler')
+    def test_unserved_fraction_skips_autoscaler(self, mock_get_autoscaler,
+                                                mock_get_config,
+                                                mock_is_unserved_fraction,
+                                                mock_check_instance_fits,
+                                                mock_existing_allowed_contexts):
+        """A fraction no listed part serves is not left to the autoscaler."""
+        mock_existing_allowed_contexts.return_value = ['ctx1']
+        mock_check_instance_fits.return_value = (False, 'No part found')
+        mock_is_unserved_fraction.return_value = True
+        mock_get_config.return_value = 'gke'
+        mock_autoscaler = mock.Mock()
+        mock_autoscaler.can_query_backend = True
+        mock_autoscaler.can_create_new_instance_of_type.return_value = True
+        mock_get_autoscaler.return_value = mock_autoscaler
+
+        regions = kubernetes.Kubernetes.regions_with_offering(
+            instance_type=kubernetes_utils.KubernetesInstanceType(
+                4, 16, 0.25, 'H100').name,
+            accelerators=None,
+            use_spot=False,
+            region=None,
+            zone=None,
+            resources=None)
+
+        self.assertEqual(regions, [])
+        mock_is_unserved_fraction.assert_called_once_with('ctx1', 'H100', 0.25)
+
+    @patch('sky.clouds.kubernetes.Kubernetes.existing_allowed_contexts')
+    @patch('sky.provision.kubernetes.utils.check_instance_fits')
     @patch('sky.skypilot_config.get_effective_region_config')
     @patch('sky.provision.kubernetes.utils.get_autoscaler')
     def test_unsupported_autoscaler_type(self, mock_get_autoscaler,

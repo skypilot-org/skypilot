@@ -528,7 +528,16 @@ def _list_accelerators_in_context(
                 if quantized_availability > 0:
                     total_accelerators_available[acc.name] += (
                         quantized_availability)
-            continue
+            # The default inventory still counts the node's allocatable
+            # accelerators under the GPU resource key unless the source
+            # lists them.
+            if any(acc.resource_key == gpu_resource_key
+                   for acc in source_accelerators
+                  ) or not kubernetes_utils.get_node_accelerator_count(
+                      context,
+                      node.status.allocatable,
+                      gpu_resource_key=gpu_resource_key):
+                continue
 
         for key in keys:
             if key in node.metadata.labels:
@@ -575,6 +584,10 @@ def _list_accelerators_in_context(
                         context,
                         node.status.capacity,
                         gpu_resource_key=gpu_resource_key), accelerator_count)
+                # On a node an AcceleratorSource lists accelerators for,
+                # capacity also counts the devices split into parts.
+                if source_accelerators is not None:
+                    accelerator_capacity = accelerator_count
 
                 # The quantity ladder describes the node's hardware shape
                 # (what request sizes fit on it), so it derives from capacity

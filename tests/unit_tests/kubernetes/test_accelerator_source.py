@@ -5,6 +5,7 @@ from unittest import mock
 
 import pytest
 
+from sky import exceptions
 from sky.catalog import kubernetes_catalog
 from sky.clouds import kubernetes
 from sky.provision.kubernetes import utils as kubernetes_utils
@@ -184,9 +185,8 @@ def test_sum_requested_qty_by_node_and_key():
     }
 
 
-def test_list_accelerators_in_context(source):
-    del source
-    pods = [_pod('mig-node', {'nvidia.com/mig-2g.20gb': '3'})]
+def _list_accelerators_in_context(nodes: List[kubernetes_utils.V1Node],
+                                  pods: List[kubernetes_utils.V1Pod]):
     with mock.patch.object(kubernetes_utils,
                            'check_credentials',
                            return_value=(True, None)), \
@@ -195,7 +195,7 @@ def test_list_accelerators_in_context(source):
                           return_value=(True, set())), \
         mock.patch.object(kubernetes_utils,
                           'get_kubernetes_nodes',
-                          return_value=_NODES), \
+                          return_value=nodes), \
         mock.patch.object(kubernetes_utils,
                           'get_gpu_resource_key',
                           return_value='nvidia.com/gpu'), \
@@ -209,9 +209,14 @@ def test_list_accelerators_in_context(source):
         mock.patch.object(kubernetes_utils,
                           'get_configured_tolerations',
                           return_value=[]):
-        infos, capacity, available = (
-            kubernetes_catalog._list_accelerators_in_context(
-                _CONTEXT, None, None, False, True))
+        return kubernetes_catalog._list_accelerators_in_context(
+            _CONTEXT, None, None, False, True)
+
+
+def test_list_accelerators_in_context(source):
+    del source
+    pods = [_pod('mig-node', {'nvidia.com/mig-2g.20gb': '3'})]
+    infos, capacity, available = _list_accelerators_in_context(_NODES, pods)
     qtys: Dict[str, Any] = {}
     for info in infos:
         qtys.setdefault(info.accelerator_name,
@@ -276,239 +281,6 @@ def test_accelerator_share(source, acc_type, acc_count, share):
                                                         acc_count) == share
 
 
-def _list_whole(context: str, labels: Dict[str, str], capacity: Dict[str, str],
-                allocatable: Dict[str, str]) -> Optional[List[NodeAccelerator]]:
-    """Lists the whole 'H100-80GB' GPUs of nodes that have no parts."""
-    del context
-    product = labels.get('nvidia.com/gpu.product')
-    if product is None:
-        return None
-    return [
-        NodeAccelerator(name='H100-80GB',
-                        resource_key='nvidia.com/gpu',
-                        capacity=int(capacity['nvidia.com/gpu']),
-                        allocatable=int(allocatable['nvidia.com/gpu']),
-                        label_key='nvidia.com/gpu.product',
-                        label_value=product)
-    ]
-
-
-@pytest.fixture
-def whole_source():
-    plugin_extensions.AcceleratorSource.register(_list_whole)
-    yield
-    plugin_extensions.AcceleratorSource.unregister()
-
-
-@pytest.mark.parametrize('acc_type,expected', [
-    ('H100-80GB', 'H100-80GB'),
-    ('h100', 'H100-80GB'),
-    ('H100-80GB-MIG-2g.20gb', None),
-])
-def test_resolve_does_not_serve_longer_name_with_shorter(
-        whole_source, acc_type, expected):
-    del whole_source
-    request = kubernetes_utils.resolve_accelerator_request(_CONTEXT,
-                                                           acc_type,
-                                                           1,
-                                                           nodes=_NODES[1:])
-    assert (request.name if request else None) == expected
-
-
-def test_filter_nodes_skips_source_nodes_in_default_path(whole_source):
-    del whole_source
-    # The default path pairs 'H100-80GB-MIG-2g.20gb' with the node's GFD
-    # label by prefix.
-    with mock.patch.object(kubernetes_utils,
-                           'get_kubernetes_nodes',
-                           return_value=_NODES[1:]), mock.patch.object(
-                               kubernetes_utils,
-                               'get_accelerator_label_key_values',
-                               return_value=('nvidia.com/gpu.product',
-                                             ['NVIDIA-H100-80GB-HBM3'
-                                             ], None, None)):
-        result = kubernetes_utils._filter_nodes_by_accelerator(
-            _CONTEXT, _NODES[1:], 'H100-80GB-MIG-2g.20gb', 1)
-    assert not result.labeled_nodes
-    assert not result.candidate_nodes
-
-
-@pytest.mark.parametrize('acc_count,expected_count', [(0.5, 1), (1.5, 2)])
-def test_resolve_fractional_count_without_parts_requests_whole(
-        whole_source, acc_count, expected_count):
-    del whole_source
-    request = kubernetes_utils.resolve_accelerator_request(_CONTEXT,
-                                                           'H100',
-                                                           acc_count,
-                                                           nodes=_NODES[1:])
-    assert request is not None
-    assert (request.name, request.resource_key,
-            request.count) == ('H100-80GB', 'nvidia.com/gpu', expected_count)
-    assert request.fraction is None
-
-
-def _list_by_product(context: str, labels: Dict[str, str], capacity: Dict[str,
-                                                                          str],
-                     allocatable: Dict[str, str]) -> List[NodeAccelerator]:
-    """Lists the node's GPUs under the name in the 'test/name' label."""
-    del context, capacity
-    return [
-        NodeAccelerator(name=labels['test/name'],
-                        resource_key='nvidia.com/gpu',
-                        capacity=int(allocatable['nvidia.com/gpu']),
-                        allocatable=int(allocatable['nvidia.com/gpu']),
-                        label_key='nvidia.com/gpu.product',
-                        label_value=labels['nvidia.com/gpu.product'])
-    ]
-
-
-def test_resolve_prefers_group_with_a_fitting_node():
-    nodes = [
-        _node(f'h100-{i}', {
-            'test/name': 'H100',
-            'nvidia.com/gpu.product': 'NVIDIA-H100'
-        }, {'nvidia.com/gpu': '4'}) for i in range(3)
-    ] + [
-        _node(
-            'h100-80gb', {
-                'test/name': 'H100-80GB',
-                'nvidia.com/gpu.product': 'NVIDIA-H100-80GB-HBM3'
-            }, {'nvidia.com/gpu': '8'})
-    ]
-    plugin_extensions.AcceleratorSource.register(_list_by_product)
-    try:
-        request = kubernetes_utils.resolve_accelerator_request(_CONTEXT,
-                                                               'H100',
-                                                               8,
-                                                               nodes=nodes)
-    finally:
-        plugin_extensions.AcceleratorSource.unregister()
-    assert request is not None
-    assert request.name == 'H100-80GB'
-    assert request.label_values == ['NVIDIA-H100-80GB-HBM3']
-
-
-def _list_mixed_whole(
-        context: str, labels: Dict[str, str], capacity: Dict[str, str],
-        allocatable: Dict[str, str]) -> Optional[List[NodeAccelerator]]:
-    """Lists the whole 'H100-80GB' GPUs of nodes with the mixed MIG
-    strategy."""
-    del context
-    if labels.get(_MIG_STRATEGY_LABEL) != 'mixed':
-        return None
-    return [
-        NodeAccelerator(name='H100-80GB',
-                        resource_key='nvidia.com/gpu',
-                        capacity=int(capacity['nvidia.com/gpu']),
-                        allocatable=int(allocatable['nvidia.com/gpu']),
-                        label_key=_PRODUCT_LABEL,
-                        label_value=labels[_PRODUCT_LABEL])
-    ]
-
-
-def _mixed_and_default_nodes(
-        default_gpus: str) -> List[kubernetes_utils.V1Node]:
-    return [
-        _node('mixed-node', {
-            _MIG_STRATEGY_LABEL: 'mixed',
-            _PRODUCT_LABEL: 'NVIDIA-H100-80GB-HBM3'
-        }, {'nvidia.com/gpu': '1'}),
-        _node('default-node', {_PRODUCT_LABEL: 'NVIDIA-H100-80GB-HBM3'},
-              {'nvidia.com/gpu': default_gpus}),
-    ]
-
-
-@pytest.fixture
-def mixed_whole_source():
-    plugin_extensions.AcceleratorSource.register(_list_mixed_whole)
-    yield
-    plugin_extensions.AcceleratorSource.unregister()
-
-
-@pytest.mark.parametrize('acc_count,default_gpus,expected_count', [
-    (1, '8', 1),
-    (2, '8', None),
-    (2, '1', 2),
-])
-def test_resolve_leaves_whole_request_to_default_nodes_that_fit(
-        mixed_whole_source, acc_count, default_gpus, expected_count):
-    del mixed_whole_source
-    request = kubernetes_utils.resolve_accelerator_request(
-        _CONTEXT,
-        'H100',
-        acc_count,
-        nodes=_mixed_and_default_nodes(default_gpus))
-    assert (request.count if request else None) == expected_count
-
-
-def test_filter_nodes_falls_back_to_default_nodes(mixed_whole_source):
-    del mixed_whole_source
-    nodes = _mixed_and_default_nodes('8')
-    with mock.patch.object(kubernetes_utils,
-                           'get_kubernetes_nodes',
-                           return_value=nodes), mock.patch.object(
-                               kubernetes_utils,
-                               'get_accelerator_label_key_values',
-                               return_value=(_PRODUCT_LABEL,
-                                             ['NVIDIA-H100-80GB-HBM3'
-                                             ], None, None)):
-        result = kubernetes_utils._filter_nodes_by_accelerator(
-            _CONTEXT, nodes, 'H100', 2)
-    assert [n.metadata.name for n in result.candidate_nodes] == ['default-node']
-
-
-def test_resolve_keeps_whole_request_when_only_other_default_gpus_fit(
-        mixed_whole_source):
-    del mixed_whole_source
-    nodes = [
-        _mixed_and_default_nodes('8')[0],
-        _node('a100-node', {_PRODUCT_LABEL: 'NVIDIA-A100-SXM4-80GB'},
-              {'nvidia.com/gpu': '8'}),
-    ]
-    request = kubernetes_utils.resolve_accelerator_request(_CONTEXT,
-                                                           'H100',
-                                                           2,
-                                                           nodes=nodes)
-    assert request is not None
-    assert request.count == 2
-    assert request.label_values == ['NVIDIA-H100-80GB-HBM3']
-
-
-@pytest.mark.parametrize('autoscaler,expected_count', [(None, 2),
-                                                       ('karpenter', None)])
-def test_resolve_leaves_whole_request_to_autoscaler(mixed_whole_source,
-                                                    autoscaler, expected_count):
-    del mixed_whole_source
-    with mock.patch.object(kubernetes_utils.skypilot_config,
-                           'get_effective_region_config',
-                           return_value=autoscaler):
-        request = kubernetes_utils.resolve_accelerator_request(
-            _CONTEXT, 'H100', 2, nodes=_mixed_and_default_nodes('8')[:1])
-    assert (request.count if request else None) == expected_count
-
-
-def test_default_label_values_skip_source_nodes(mixed_whole_source):
-    del mixed_whole_source
-    nodes = [
-        _mixed_and_default_nodes('8')[0],
-        _node('default-node', {_PRODUCT_LABEL: 'NVIDIA-H100-NVL'},
-              {'nvidia.com/gpu': '8'}),
-    ]
-    with mock.patch.object(
-            kubernetes_utils, 'get_kubernetes_nodes',
-            return_value=nodes), mock.patch.object(
-                kubernetes_utils,
-                'detect_accelerator_resource',
-                return_value=(True, {'nvidia.com/gpu'})), mock.patch.object(
-                    kubernetes_utils,
-                    'detect_gpu_label_formatter',
-                    return_value=kubernetes_utils.
-                    detect_gpu_label_formatter_from_nodes(nodes)):
-        result = kubernetes_utils.get_accelerator_label_key_values(
-            _CONTEXT, 'H100', 2)
-    assert result == (_PRODUCT_LABEL, ['NVIDIA-H100-NVL'], None, None)
-
-
 def _list_single_slice(
         context: str, labels: Dict[str, str], capacity: Dict[str, str],
         allocatable: Dict[str, str]) -> Optional[List[NodeAccelerator]]:
@@ -527,6 +299,121 @@ def _list_single_slice(
                         parent='H100-80GB',
                         fraction=0.125)
     ]
+
+
+def _list_mig(context: str, labels: Dict[str, str], capacity: Dict[str, str],
+              allocatable: Dict[str, str]) -> Optional[List[NodeAccelerator]]:
+    if labels.get(_MIG_STRATEGY_LABEL) == 'single':
+        return _list_single_slice(context, labels, capacity, allocatable)
+    return _list_parts(context, labels, capacity, allocatable)
+
+
+@pytest.fixture
+def mig_source():
+    plugin_extensions.AcceleratorSource.register(_list_mig)
+    with mock.patch.object(kubernetes_utils,
+                           'get_gpu_resource_key',
+                           return_value='nvidia.com/gpu'):
+        yield
+    plugin_extensions.AcceleratorSource.unregister()
+
+
+_MIXED_NODE = _node('mixed-node', {
+    _MIG_STRATEGY_LABEL: 'mixed',
+    _PRODUCT_LABEL: _MIG_PRODUCT
+}, {
+    'nvidia.com/gpu': '4',
+    'nvidia.com/mig-3g.40gb': '2'
+})
+_SINGLE_NODE = _node(
+    'single-node', {
+        _MIG_STRATEGY_LABEL: 'single',
+        _PRODUCT_LABEL: 'NVIDIA-H100-80GB-HBM3-MIG-1g.10gb'
+    }, {'nvidia.com/gpu': '7'})
+_NVL_NODE = _node('nvl-node', {_PRODUCT_LABEL: 'NVIDIA-H100-NVL'},
+                  {'nvidia.com/gpu': '8'})
+
+
+@pytest.mark.parametrize('acc_type,acc_count,label_value,expected', [
+    ('A100-80GB', 4, _MIG_PRODUCT, ['mixed-node']),
+    ('A100', 4, _MIG_PRODUCT, ['mixed-node']),
+    ('A100-80GB-MIG-1g.10gb', 1, _MIG_PRODUCT, []),
+    ('H100', 1, 'NVIDIA-H100-80GB-HBM3-MIG-1g.10gb', []),
+])
+def test_filter_nodes_in_default_path(mig_source, acc_type, acc_count,
+                                      label_value, expected):
+    del mig_source
+    nodes = [_MIXED_NODE, _SINGLE_NODE]
+    with mock.patch.object(kubernetes_utils,
+                           'get_kubernetes_nodes',
+                           return_value=nodes), mock.patch.object(
+                               kubernetes_utils,
+                               'get_accelerator_label_key_values',
+                               return_value=(_PRODUCT_LABEL, [label_value],
+                                             None, None)):
+        result = kubernetes_utils._filter_nodes_by_accelerator(
+            _CONTEXT, nodes, acc_type, acc_count)
+    assert [n.metadata.name for n in result.candidate_nodes] == expected
+
+
+def _default_label_values(nodes: List[kubernetes_utils.V1Node], acc_type: str,
+                          acc_count: int):
+    with mock.patch.object(
+            kubernetes_utils, 'get_kubernetes_nodes',
+            return_value=nodes), mock.patch.object(
+                kubernetes_utils,
+                'detect_accelerator_resource',
+                return_value=(True, {'nvidia.com/gpu'})), mock.patch.object(
+                    kubernetes_utils,
+                    'detect_gpu_label_formatter',
+                    return_value=kubernetes_utils.
+                    detect_gpu_label_formatter_from_nodes(nodes)):
+        return kubernetes_utils.get_accelerator_label_key_values(
+            _CONTEXT, acc_type, acc_count)
+
+
+@pytest.mark.parametrize('nodes,acc_type,label_value', [
+    ([_MIXED_NODE], 'A100', _MIG_PRODUCT),
+    ([_SINGLE_NODE, _NVL_NODE], 'H100', 'NVIDIA-H100-NVL'),
+])
+def test_default_label_values(mig_source, nodes, acc_type, label_value):
+    del mig_source
+    assert _default_label_values(nodes, acc_type,
+                                 1) == (_PRODUCT_LABEL, [label_value], None,
+                                        None)
+
+
+def test_default_label_values_do_not_serve_part_with_whole(mig_source):
+    del mig_source
+    with pytest.raises(exceptions.ResourcesUnavailableError):
+        _default_label_values([_MIXED_NODE], 'A100-80GB-MIG-1g.10gb', 1)
+
+
+def test_list_accelerators_counts_whole_gpus_of_source_nodes(mig_source):
+    del mig_source
+    mixed_node = _node('mixed-node', {
+        _MIG_STRATEGY_LABEL: 'mixed',
+        _PRODUCT_LABEL: _MIG_PRODUCT
+    }, {
+        'nvidia.com/gpu': '4',
+        'nvidia.com/mig-3g.40gb': '2'
+    })
+    # The device plugin keeps counting the GPUs split into slices.
+    mixed_node.status.capacity = {
+        **mixed_node.status.capacity, 'nvidia.com/gpu': '8'
+    }
+    infos, capacity, _ = _list_accelerators_in_context(
+        [mixed_node, _SINGLE_NODE], [])
+    assert {(info.accelerator_name, info.accelerator_count)
+            for info in infos
+            if info.accelerator_name == 'A100-80GB'} == {('A100-80GB', 1),
+                                                         ('A100-80GB', 2),
+                                                         ('A100-80GB', 4)}
+    assert capacity == {
+        'A100-80GB': 4,
+        'A100-80GB-MIG-3g.40gb': 2,
+        'H100-80GB-MIG-1g.10gb': 7,
+    }
 
 
 def test_resolve_does_not_leave_slice_request_to_default_nodes():
@@ -609,3 +496,39 @@ def test_resolve_skips_fewest_compute_units_without_allocatable():
         plugin_extensions.AcceleratorSource.unregister()
     assert request is not None
     assert request.resource_key == 'nvidia.com/mig-2g.20gb'
+
+
+_SMALL_SLICE_NODE = _node('small-slice-node', {
+    _MIG_STRATEGY_LABEL: 'mixed',
+    _PRODUCT_LABEL: _MIG_PRODUCT
+}, {
+    'nvidia.com/gpu': '4',
+    'nvidia.com/mig-1g.10gb': '7'
+})
+
+
+@pytest.mark.parametrize('acc_count,unserved', [(0.125, False), (0.25, True),
+                                                (1, False), (1.5, False)])
+def test_is_unserved_fraction(mig_source, acc_count, unserved):
+    del mig_source
+    with mock.patch.object(kubernetes_utils,
+                           'get_kubernetes_nodes',
+                           return_value=[_SMALL_SLICE_NODE]):
+        assert kubernetes_utils.is_unserved_fraction(_CONTEXT, 'A100-80GB',
+                                                     acc_count) == unserved
+
+
+def test_is_unserved_fraction_without_source():
+    assert not kubernetes_utils.is_unserved_fraction(_CONTEXT, 'A100-80GB',
+                                                     0.25)
+
+
+def test_filter_nodes_does_not_round_up_unserved_fraction(mig_source):
+    del mig_source
+    nodes = [_SMALL_SLICE_NODE]
+    with mock.patch.object(kubernetes_utils,
+                           'get_kubernetes_nodes',
+                           return_value=nodes):
+        with pytest.raises(exceptions.ResourcesUnavailableError):
+            kubernetes_utils._filter_nodes_by_accelerator(
+                _CONTEXT, nodes, 'A100-80GB', 0.25)
