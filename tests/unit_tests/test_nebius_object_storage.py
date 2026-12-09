@@ -4,6 +4,7 @@ import pathlib
 import subprocess
 from unittest import mock
 
+import botocore.configloader
 import botocore.exceptions
 import pytest
 
@@ -91,6 +92,57 @@ def _no_section(home):
 def test_storage_credential_files(home, setup, expected):
     setup(home)
     assert nebius.storage_credential_files() == expected
+
+
+_KEYS = 'aws_access_key_id = x\naws_secret_access_key = y\n'
+
+
+# 'error': botocore cannot parse the files; they are still picked, so the
+# parse error surfaces instead of a silent switch to ~/.aws.
+@pytest.mark.parametrize('credentials,config,expected', [
+    ('[nebius]\n' + _KEYS, '[profile nebius]\nregion = r\n', True),
+    ('[nebius]\n' + _KEYS, '[profile "nebius"]\nregion = r\n', True),
+    ('[nebius]\n' + _KEYS, '[profile   nebius]\nregion = r\n', True),
+    ('[default]\n' + _KEYS + '# [nebius]\n', '[profile nebius]\nregion = r\n',
+     False),
+    ('[nebius]\n' + _KEYS, '[default]\nregion = r\n; [profile nebius]\n',
+     False),
+    ('[nebius-old]\n' + _KEYS, '[profile nebius]\nregion = r\n', False),
+    ('[nebius]\n' + _KEYS, '[profile nebius-dev]\nregion = r\n', False),
+    ('[nebius]\n' + _KEYS, '[nebius]\nregion = r\n', False),
+    ('[nebius]\n' + _KEYS + '[nebius]\n' + _KEYS,
+     '[profile nebius]\nregion = r\n', 'error'),
+    ('[nebius]\n' + _KEYS + _KEYS, '[profile nebius]\nregion = r\n', 'error'),
+    ('[nebius]\n' + _KEYS, 'region = r\n[profile nebius]\n', 'error'),
+],
+                         ids=[
+                             'plain', 'quoted-profile', 'spaced-profile',
+                             'commented-credentials', 'commented-config',
+                             'other-credentials-name', 'other-profile-name',
+                             'config-without-profile-prefix',
+                             'duplicate-section', 'duplicate-key',
+                             'key-before-header'
+                         ])
+def test_storage_credential_files_parse_like_botocore(home, credentials, config,
+                                                      expected):
+    _write(home / '.nebius/s3.credentials', credentials)
+    _write(home / '.nebius/s3.config', config)
+    picked = nebius.storage_credential_files() is not None
+    assert picked == (expected is not False)
+
+    # botocore, which boto3 and the aws CLI use, agrees.
+    def botocore_sees():
+        try:
+            creds = botocore.configloader.raw_config_parse(
+                str(home / '.nebius/s3.credentials'))
+            profiles = botocore.configloader.build_profile_map(
+                botocore.configloader.raw_config_parse(
+                    str(home / '.nebius/s3.config')))['profiles']
+        except botocore.exceptions.ConfigParseError:
+            return 'error'
+        return 'nebius' in creds and 'nebius' in profiles
+
+    assert botocore_sees() == expected
 
 
 def test_session_reads_own_files_over_env(home, monkeypatch):
