@@ -383,6 +383,36 @@ def test_cancel_names_the_active_workspace():
     assert 'ws-0123456789ab' not in message
 
 
+def test_cancel_by_name_sends_the_callers_user_hash():
+    """Cancel by name tells the controller who is asking, so it resolves
+    the name among the caller's jobs and not another user's."""
+    skylet_client = mock.MagicMock()
+    skylet_client.cancel_managed_jobs.return_value = mock.MagicMock(
+        message="'train' Job with ID 7 is scheduled to be cancelled.")
+    with mock.patch.object(jobs_core.backend_utils,
+                           'is_controller_accessible',
+                           return_value=mock.MagicMock(
+                               is_grpc_enabled_with_flag=True)), \
+         mock.patch.object(jobs_core.backend_utils,
+                           'get_backend_from_handle',
+                           return_value=mock.MagicMock(
+                               spec=backends.CloudVmRayBackend)), \
+         mock.patch.object(jobs_core.backend_utils,
+                           'invoke_skylet_with_retries',
+                           side_effect=lambda call: call()), \
+         mock.patch.object(jobs_core.cloud_vm_ray_backend,
+                           'SkyletClient',
+                           return_value=skylet_client), \
+         mock.patch.object(jobs_core.common_utils,
+                           'get_user_hash',
+                           return_value='abcd1234'):
+        jobs_core.cancel(name='train')
+    request = skylet_client.cancel_managed_jobs.call_args.args[0]
+    assert request.job_name == 'train'
+    assert request.HasField('user_hash')
+    assert request.user_hash == 'abcd1234'
+
+
 class _Proceeded(Exception):
     """Raised by the step after the pool check, to stop there."""
 

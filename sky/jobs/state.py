@@ -1178,6 +1178,9 @@ def get_nonterminal_job_ids_by_name(
     1. if all_users is False, get for the given user_hash
     2. otherwise, get for all users
 
+    If name is given, only jobs of user_hash when it is given, otherwise
+    every user's.
+
     If workspaces is not None, only jobs in those workspaces.
     """
     engine = _db_manager.get_engine()
@@ -1214,6 +1217,8 @@ def get_nonterminal_job_ids_by_name(
                     sqlalchemy.and_(job_info_table.c.name.is_(None),
                                     spot_table.c.task_name == name),
                 ))
+            if user_hash is not None and not all_users:
+                where_conditions.append(job_info_table.c.user_hash == user_hash)
         if workspaces is not None:
             where_conditions.append(
                 job_info_table.c.workspace.in_(list(workspaces)))

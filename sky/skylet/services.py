@@ -683,11 +683,16 @@ class ManagedJobsServiceImpl(managed_jobsv1_pb2_grpc.ManagedJobsServiceServicer
                     graceful=graceful,
                     graceful_timeout=graceful_timeout)
             elif cancellation_criteria == 'job_name':
+                # Without user_hash (an older API server), the name is looked
+                # up among every user's jobs, as before.
+                user_hash = request.user_hash if request.HasField(
+                    'user_hash') else None
                 message = managed_job_utils.cancel_job_by_name(
                     job_name=request.job_name,
                     current_workspace=request.current_workspace,
                     graceful=graceful,
-                    graceful_timeout=graceful_timeout)
+                    graceful_timeout=graceful_timeout,
+                    user_hash=user_hash)
             elif cancellation_criteria == 'pool_name':
                 message = managed_job_utils.cancel_jobs_by_pool(
                     pool_name=request.pool_name,

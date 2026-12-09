@@ -2137,17 +2137,21 @@ def cancel_descendant_jobs(job_id: int, note: str) -> str:
         cancel_launched_from=False)
 
 
-def cancel_job_by_name(
-        job_name: str,
-        current_workspace: Optional[str] = None,
-        graceful: bool = False,
-        graceful_timeout: Optional[int] = None,
-        cancel_request_info: Optional[CancelRequestInfo] = None) -> str:
-    """Cancel a job by name, looked up in the active workspace only."""
+def cancel_job_by_name(job_name: str,
+                       current_workspace: Optional[str] = None,
+                       graceful: bool = False,
+                       graceful_timeout: Optional[int] = None,
+                       cancel_request_info: Optional[CancelRequestInfo] = None,
+                       user_hash: Optional[str] = None) -> str:
+    """Cancel a job by name, looked up in the active workspace only.
+
+    With user_hash, only that user's jobs are looked up, so another user's
+    job with the same name is neither cancelled nor counted.
+    """
     if current_workspace is None:
         current_workspace = constants.SKYPILOT_DEFAULT_WORKSPACE
     job_ids = managed_job_state.get_nonterminal_job_ids_by_name(
-        job_name, workspaces={current_workspace})
+        job_name, user_hash=user_hash, workspaces={current_workspace})
     if not job_ids:
         return f'No running job found with name {job_name!r}.'
     if len(job_ids) > 1:
@@ -2223,6 +2227,7 @@ def cancel_managed_jobs(
             graceful=graceful,
             graceful_timeout=graceful_timeout,
             cancel_request_info=cancel_request_info,
+            user_hash=user_hash,
         )
     assert pool is not None, (job_ids, name, pool, all)
     return cancel_jobs_by_pool(
@@ -5286,7 +5291,9 @@ class ManagedJobCodeGen:
         # ``user_hash=None``, and ``state.get_nonterminal_job_ids_by_name``
         # falls back to ``common_utils.get_user_hash()`` (reading the env
         # var) when ``user_hash`` is None — matching the old per-variant
-        # codegens, which also never passed it.
+        # codegens, which also never passed it. The exception is a cancel by
+        # name: the fallback does not apply to a name lookup, so the caller's
+        # hash is passed to the dispatcher (which takes it since version 19).
 
         # Client-side pick of which legacy variant to emit for controllers
         # running ``managed_job_version < 19``. Each variant preserves the
@@ -5349,6 +5356,9 @@ class ManagedJobCodeGen:
                          f'        graceful={graceful!r},\n'
                          f'        graceful_timeout={graceful_timeout!r},\n'
                          f'        current_workspace={active_workspace!r},\n')
+        if name is not None:
+            dispatch_args += (
+                f'        user_hash={common_utils.get_user_hash()!r},\n')
         requester_arg = ''
         if cancel_request_info is not None:
             requester_arg = (
