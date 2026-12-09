@@ -367,9 +367,10 @@ def check_capabilities(
             c for c in config_allowed_cloud_names
             if c not in workspace_disabled_clouds
         ]
-        # Only a run over every cloud may record the config it saw: a scoped
-        # one would cancel the full refresh a config change is still due.
-        if persist and clouds is None:
+        # Only a run over every cloud and capability may record the config it
+        # saw: a narrower one would cancel the refresh a config change is due.
+        if (persist and clouds is None and
+                set(capabilities) == set(sky_cloud.ALL_CAPABILITIES)):
             global_user_state.set_allowed_clouds(
                 [c for c in config_allowed_cloud_names], current_workspace_name)
         elif persist and not _same_cloud_names(

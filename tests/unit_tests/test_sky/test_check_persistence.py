@@ -452,7 +452,7 @@ def test_refresh_for_a_writer_still_persists(tmp_path, monkeypatch):
         sky_check.get_cached_enabled_clouds_or_refresh(CloudCapability.COMPUTE)
 
     # No allowed_clouds row yet, so every capability is refreshed.
-    assert set(writes) == {'default'}
+    assert writes == ['default'] * len(CloudCapability)
     assert global_user_state.get_cached_check_results('default') != {}
 
 
@@ -775,9 +775,7 @@ def test_lowercase_allowed_clouds_do_not_force_a_refresh(tmp_path, monkeypatch):
     runs = _probes(monkeypatch, {repr(sky_clouds.AWS())})
 
     with skypilot_config.local_active_workspace_ctx('default'):
-        sky_check.check_capabilities(quiet=True,
-                                     workspace='default',
-                                     capabilities=[CloudCapability.COMPUTE])
+        sky_check.check_capabilities(quiet=True, workspace='default')
         assert global_user_state.get_allowed_clouds('default') == ['AWS', 'GCP']
         runs.clear()
         enabled = sky_check.get_cached_enabled_clouds_or_refresh(
@@ -1116,3 +1114,23 @@ def test_allowed_clouds_change_refreshes_every_capability(
     # been refreshed along with it.
     assert sorted(repr(c) for c in storage) == ['AWS', 'GCP']
     assert len(runs) == probe_runs
+
+
+def test_single_capability_check_does_not_record_allowed_clouds(
+        tmp_path, monkeypatch):
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    _probes(monkeypatch, {'AWS', 'GCP'})
+    global_user_state.set_allowed_clouds(['AWS'], 'default')
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None:
+                        (['AWS', 'GCP']
+                         if keys == ('allowed_clouds',) else default_value))
+
+    sky_check.check_capability(CloudCapability.COMPUTE,
+                               quiet=True,
+                               workspace='default')
+
+    # Storage was not refreshed, so the config change is still pending.
+    assert global_user_state.get_allowed_clouds('default') == []
