@@ -94,6 +94,7 @@ jobs:
           python -c 'import os, sys, kubernetes; print(sys.version); print("Kubernetes client:", kubernetes.__version__); assert kubernetes.__version__ == os.environ["KUBERNETES_VERSION"]'
           pytest -o addopts='' -q \
             tests/unit_tests/kubernetes/ \
+            tests/unit_tests/test_sky/adaptors/test_kubernetes_adaptor.py \
             tests/unit_tests/test_sky/clouds/test_kubernetes.py
 
   limited-deps-test:
