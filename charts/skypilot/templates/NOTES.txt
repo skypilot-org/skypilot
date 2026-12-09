@@ -19,7 +19,7 @@ rejected, or every request through it fails with 401.
 {{- if and (eq (include "skypilot.isTrue" .Values.auth.externalProxy.enabled) "true") (ne (include "skypilot.externalProxyUpstreamEnabled" . | trim) "true") (ne (include "skypilot.upstreamAuthEnabled" . | trim) "true") (ne (include "skypilot.networkPolicyEnabled" . | trim) "true") }}
 WARNING: auth.externalProxy is enabled, but nothing stops a pod in the
 cluster from connecting to the API server directly, bypassing your proxy. It
-can send any identity header (or none, and be treated as an administrator).
+can send any identity header.
 To close this, have your proxy send a shared secret
 (auth.externalProxy.upstreamSecretName) or restrict who can reach the API
 server (networkPolicy.enabled=true). New installs refuse this unless

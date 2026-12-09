@@ -421,7 +421,8 @@ def upload_mounts_to_api_server(
                     is_local=True))
 
             upload_completed = False
-            auth_headers = service_account_auth.get_service_account_headers()
+            auth_headers = service_account_auth.get_service_account_headers(
+                server_common.get_server_url())
             with httpx.Client(timeout=timeout) as client:
                 total_retries = 3
                 for retry in range(total_retries):

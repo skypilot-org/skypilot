@@ -18,10 +18,20 @@ def test_request_body_env_vars_includes_expected_keys(monkeypatch):
     monkeypatch.setenv(constants.ENV_VAR_DB_CONNECTION_URI, 'db-uri')
     monkeypatch.setenv(constants.ENV_VAR_AUTH_DB_TIMEOUT_SECONDS, '1000000')
     monkeypatch.setenv(constants.IMPERSONATE_USER_ENV_VAR, 'alice')
+    monkeypatch.setenv(constants.ENV_VAR_INTERNAL_AUTH_TOKEN, 'secret')
+    # A consolidated controller's launches must reach the main server without
+    # these, or it would treat the job owner as an admin.
+    controller_envs = [
+        constants.OVERRIDE_CONSOLIDATION_MODE,
+        constants.IS_SKYPILOT_SERVE_CONTROLLER
+    ]
+    for env in controller_envs:
+        monkeypatch.setenv(env, 'true')
 
     monkeypatch.setattr(payloads.common, 'is_api_server_local', lambda: True)
     local_env = payloads.request_body_env_vars()
     assert server_env not in local_env
+    assert constants.ENV_VAR_INTERNAL_AUTH_TOKEN not in local_env
     assert local_env[
         skypilot_config.ENV_VAR_SKYPILOT_CONFIG] == '/tmp/config.yaml'
     assert constants.ENV_VAR_DB_CONNECTION_URI not in local_env
@@ -32,6 +42,7 @@ def test_request_body_env_vars_includes_expected_keys(monkeypatch):
     assert constants.IMPERSONATE_USER_ENV_VAR not in local_env
     assert skypilot_config.ENV_VAR_GLOBAL_CONFIG not in local_env
     assert skypilot_config.ENV_VAR_PROJECT_CONFIG not in local_env
+    assert not set(controller_envs) & set(local_env)
 
     monkeypatch.setattr(payloads.common, 'is_api_server_local', lambda: False)
     remote_env = payloads.request_body_env_vars()
@@ -42,6 +53,7 @@ def test_request_body_env_vars_includes_expected_keys(monkeypatch):
     assert constants.CLIENT_USER_HASH_ENV_VAR not in remote_env
     assert constants.ENV_VAR_AUTH_DB_TIMEOUT_SECONDS not in remote_env
     assert constants.IMPERSONATE_USER_ENV_VAR not in remote_env
+    assert constants.ENV_VAR_INTERNAL_AUTH_TOKEN not in remote_env
 
 
 def test_request_body_env_vars_client_user_hash_with_basic_auth(monkeypatch):

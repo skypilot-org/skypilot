@@ -27,6 +27,7 @@ from sky.provision.kubernetes import kai
 from sky.provision.kubernetes import network_utils
 from sky.provision.kubernetes import oci_nccl
 from sky.provision.kubernetes import reads
+from sky.provision.kubernetes import registry_secret
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.provision.kubernetes.utils import is_tpu_on_gke
 from sky.provision.kubernetes.utils import KubernetesHighPerformanceNetworkType
@@ -205,6 +206,7 @@ def _match_remote_identity(remote_identity: Any,
         remote_identity = next(
             (sa_name for pattern, sa_name in remote_identity.items()
              if fnmatch.fnmatchcase(context or '', str(pattern))), None)
+    remote_identity = schemas.canonical_remote_identity(remote_identity)
     # NONE is case-insensitive: a security setting must not silently become
     # a service account named `none`.
     none = schemas.RemoteIdentityOptions.NONE.value
@@ -1069,11 +1071,6 @@ class Kubernetes(clouds.Cloud):
             resources.instance_type)
         cpus = k.cpus
         mem = k.memory
-        # Clamp resource requests to node allocatable capacity so that
-        # pods can schedule even when the request matches a node's total
-        # capacity (which exceeds allocatable due to system overhead).
-        cpus, mem = kubernetes_utils.adjust_resources_to_allocatable(
-            cpus, mem, context, dryrun=dryrun)
         # Optionally populate accelerator information.
         acc_type = k.accelerator_type
         acc_count = k.accelerator_count
@@ -1091,10 +1088,29 @@ class Kubernetes(clouds.Cloud):
                 acc_count = tpu_multi_host_shape.chips_per_vm
         else:
             acc_count = acc_count or 0
+        # Clamp resource requests to node allocatable capacity so that
+        # pods can schedule even when the request matches a node's total
+        # capacity (which exceeds allocatable due to system overhead). The
+        # accelerator request is passed so that only nodes the pod can
+        # actually land on take part in the clamping decision; on a
+        # heterogeneous cluster, larger nodes without the requested
+        # accelerator must not bypass the clamp.
+        cpus, mem = kubernetes_utils.adjust_resources_to_allocatable(
+            cpus,
+            mem,
+            context,
+            dryrun=dryrun,
+            accelerator_type=k.accelerator_type,
+            accelerator_count=k.accelerator_count,
+            tpu_multi_host_shape=tpu_multi_host_shape)
 
         def _get_image_id(resources: 'resources_lib.Resources') -> str:
             image_id_dict = resources.image_id
-            if image_id_dict is not None:
+            docker_image = resources.extract_docker_image()
+            if image_id_dict is None and docker_image is not None:
+                # Given under the `docker` key of image_id.
+                image_id = docker_image
+            elif image_id_dict is not None:
                 # Use custom image specified in resources
                 if None in image_id_dict:
                     image_id = image_id_dict[None]
@@ -1112,6 +1128,12 @@ class Kubernetes(clouds.Cloud):
             return image_id
 
         image_id = _get_image_id(resources)
+        if (resources.docker_login_config is not None and
+                resources.extract_docker_image() is not None):
+            # Same as on VM clouds: the image may be given without its
+            # registry when SKYPILOT_DOCKER_SERVER names it.
+            image_id = registry_secret.format_image(
+                image_id, resources.docker_login_config.server)
 
         # Set environment variables for the pod. Note that SkyPilot env vars
         # are set separately when the task is run. These env vars are

@@ -27,6 +27,54 @@ from sky.utils import interactive_utils
 from sky.utils.db import kv_cache
 
 
+@pytest.mark.parametrize('docker_user,valid', [
+    ('ubuntu', True),
+    ('my.user_1-x', True),
+    ('a$(touch${IFS}injected)', False),
+    ('a`id`', False),
+    ('a;id', False),
+    ('-oProxyCommand=id', False),
+])
+def test_docker_user_with_shell_syntax_is_rejected(docker_user, valid) -> None:
+    """The docker user comes from `whoami` in the user's image and is put into
+    local ssh/rsync command lines unquoted."""
+
+    def make_runner():
+        return command_runner.SSHCommandRunner(node=('10.0.0.5', 22),
+                                               ssh_user='ubuntu',
+                                               ssh_private_key=None,
+                                               docker_user=docker_user)
+
+    if valid:
+        assert make_runner().ssh_user == docker_user
+    else:
+        with pytest.raises(ValueError, match='Invalid docker user'):
+            make_runner()
+
+
+@pytest.mark.parametrize('user,valid', [
+    ('sky', True),
+    ('ubuntu', True),
+    ('my.user_1-x', True),
+    ('a$(id>/tmp/p)', False),
+    ('a$(touch${IFS}injected)', False),
+    ('a`id`', False),
+    ('a;id', False),
+    ('user name', False),
+    ('a\nb', False),
+])
+def test_validate_username_is_shell_safe(user, valid) -> None:
+    """The shared guard the Kubernetes ssh_user source and docker_user both
+    route through: a `whoami` value with shell syntax is rejected."""
+    if valid:
+        command_runner.validate_username_is_shell_safe(user, 'Kubernetes SSH '
+                                                       'user')
+    else:
+        with pytest.raises(ValueError, match='Invalid Kubernetes SSH user'):
+            command_runner.validate_username_is_shell_safe(
+                user, 'Kubernetes SSH user')
+
+
 def test_docker_runner_passes_proxy_command_to_inner_hop() -> None:
     """Ensure docker-mode runners reuse user proxy for the host hop."""
     proxy_cmd = 'ssh -W %h:%p jump@host'
@@ -482,6 +530,8 @@ class TestSlurmCommandRunnerUserImpersonation:
         assert argv[:7] == [
             'sudo', '--non-interactive', '-H', '-u', 'alice', '--', 'srun'
         ]
+        # Login-node resource limits must not be copied into the step.
+        assert '--propagate=NONE' in argv
         assert argv[-3:-1] == ['bash', '-c']
         assert argv[-1].endswith('printf "%s" "a b; $(id)"')
 
@@ -495,6 +545,7 @@ class TestSlurmCommandRunnerUserImpersonation:
         assert argv[:7] == [
             'sudo', '--non-interactive', '-H', '-u', 'alice', '--', 'srun'
         ]
+        assert '--propagate=NONE' in argv
         assert argv[-1] == 'rsync'
         assert 'bash' not in argv
 
@@ -808,6 +859,112 @@ def test_kubernetes_runner_rsync_does_not_set_exec_container_envvar_by_default(
         runner.rsync('/tmp/src', '/tmp/dst', up=True, stream_logs=False)
 
     assert 'SKYPILOT_K8S_EXEC_CONTAINER=' not in captured['command']
+
+
+# Context names come from the kubeconfig and may contain shell syntax.
+_CONTEXTS_WITH_SHELL_SYNTAX = [
+    'ctx;touch {marker};#',
+    'ctx$(touch {marker})',
+    'ctx`touch {marker}`',
+    "ctx'; touch {marker}; '",
+    'ctx"; touch {marker}; "',
+    'arn:aws:eks:us-east-1:123456789012:cluster/my cluster',
+]
+
+
+def _install_arg_printer(bin_dir, name: str, output_file=None) -> None:
+    """Puts an executable on PATH that prints each argument on its own line."""
+    redirect = f' > {shlex.quote(str(output_file))}' if output_file else ''
+    script = bin_dir / name
+    script.write_text(
+        '#!/bin/sh\n'
+        f'for arg in "$@"; do printf "%s\\n" "$arg"; done{redirect}\n')
+    script.chmod(0o755)
+
+
+@pytest.mark.parametrize('context', _CONTEXTS_WITH_SHELL_SYNTAX)
+def test_kubernetes_runner_run_passes_context_verbatim(tmp_path, monkeypatch,
+                                                       context) -> None:
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    _install_arg_printer(bin_dir, 'kubectl')
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    marker = tmp_path / 'marker'
+    context = context.replace('{marker}', str(marker))
+
+    runner = command_runner.KubernetesCommandRunner((('ns', context), 'pod'))
+    try:
+        returncode, stdout, stderr = runner.run('echo hello',
+                                                require_outputs=True,
+                                                stream_logs=False,
+                                                separate_stderr=True)
+    finally:
+        assert not marker.exists()
+    assert returncode == 0, stderr
+    args = stdout.splitlines()
+    assert args[args.index('--context') + 1] == context
+    assert args[args.index('-n') + 1] == 'ns'
+
+
+@pytest.mark.parametrize('context', _CONTEXTS_WITH_SHELL_SYNTAX)
+def test_kubernetes_runner_rsync_passes_destination_verbatim(
+        tmp_path, monkeypatch, context) -> None:
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    args_file = tmp_path / 'rsync-args'
+    _install_arg_printer(bin_dir, 'rsync', args_file)
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    # A relative marker: the destination encodes '/' as %2F, which would
+    # change an absolute marker path in an injected command.
+    monkeypatch.chdir(tmp_path)
+    marker = tmp_path / 'marker'
+    context = context.replace('{marker}', 'marker')
+    source = tmp_path / 'src'
+    source.mkdir()
+
+    runner = command_runner.KubernetesCommandRunner((('ns', context), 'pod'))
+    try:
+        runner.rsync(str(source), '/dst', up=True, stream_logs=False)
+    finally:
+        assert not marker.exists()
+    encoded = (f'ns+{context}'.replace('@', '%40').replace(':', '%3A').replace(
+        '/', '%2F').replace('+', '%2B'))
+    assert args_file.read_text().splitlines()[-1] == f'pod@{encoded}:/dst'
+
+
+@pytest.mark.parametrize('context', _CONTEXTS_WITH_SHELL_SYNTAX)
+@pytest.mark.parametrize('openrsync_form', [False, True])
+def test_rsync_helper_passes_context_verbatim(tmp_path, monkeypatch, context,
+                                              openrsync_form) -> None:
+    """rsync_helper.sh decodes the destination rsync gives it and runs kubectl
+    with eval, so the values must be quoted for eval."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    _install_arg_printer(bin_dir, 'kubectl')
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    marker = tmp_path / 'marker'
+    context = context.replace('{marker}', str(marker))
+    encoded = (f'ns+{context}'.replace('@', '%40').replace(':', '%3A').replace(
+        '/', '%2F').replace('+', '%2B'))
+    helper = os.path.join(os.path.dirname(command_runner.__file__),
+                          'kubernetes', 'rsync_helper.sh')
+    destination = ([f'pod@{encoded}']
+                   if openrsync_form else ['-l', 'pod', encoded])
+
+    try:
+        proc = subprocess.run(
+            ['bash', helper, *destination, 'rsync', '--server', '.'],
+            capture_output=True,
+            text=True,
+            check=False)
+    finally:
+        assert not marker.exists()
+    assert proc.returncode == 0, proc.stderr
+    args = proc.stdout.splitlines()
+    assert args[:7] == [
+        'exec', 'pod/pod', '-n', 'ns', '-c', 'ray-node', f'--context={context}'
+    ]
+    assert args[-3:] == ['rsync', '--server', '.']
 
 
 def test_get_pod_primary_container_prefers_ray_node() -> None:
@@ -1616,6 +1773,29 @@ def test_rsync_skyignore_with_source_path_characters(tmp_path, source_name,
         assert (target /
                 relative_path).read_bytes() == (source /
                                                 relative_path).read_bytes()
+
+
+@pytest.mark.skipif(shutil.which('rsync') is None, reason='rsync is required')
+@pytest.mark.parametrize('up', [True, False])
+def test_rsync_does_not_expand_shell_syntax_in_paths(tmp_path, monkeypatch,
+                                                     up) -> None:
+    """A file mount path comes from the user's task, so `$(...)` in it must
+    reach rsync as it is and not run in the local shell."""
+    monkeypatch.chdir(tmp_path)
+    name = "x'$(touch injected)'"
+    source = tmp_path / f'source {name}'
+    source.mkdir()
+    (source / 'file.txt').write_text('payload', encoding='utf-8')
+    target = tmp_path / f'target {name}'
+    target.mkdir()
+
+    runner = command_runner.LocalProcessCommandRunner()
+    runner.rsync(str(source), str(target), up=up, stream_logs=False)
+
+    assert not (tmp_path / 'injected').exists()
+    # Upload copies the contents; local download copies the source folder.
+    copied = target if up else target / source.name
+    assert (copied / 'file.txt').read_text(encoding='utf-8') == 'payload'
 
 
 @pytest.mark.skipif(shutil.which('rsync') is None, reason='rsync is required')

@@ -28,6 +28,7 @@ import inspect
 import multiprocessing
 import os
 import queue as queue_lib
+import re
 import signal
 import sys
 import threading
@@ -365,6 +366,34 @@ class RequestQueue:
 _queue_factory: Optional[queue_base.QueueBackendFactory] = None
 
 
+@functools.lru_cache(maxsize=1)
+def eager_workers_enabled() -> bool:
+    """Whether executor pools start all their workers at boot (warm start).
+
+    True when SKYPILOT_EAGER_EXECUTOR_WORKERS is set, unless the state DB is
+    Postgres without a connection pooler: then every started worker keeps its
+    own DB connections, which could exhaust the database. Cached per process.
+    """
+    if not env_options.Options.EAGER_EXECUTOR_WORKERS.get():
+        return False
+    if (os.environ.get(constants.ENV_VAR_DB_CONNECTION_URI) and
+            not db_utils.pooler_configured()):
+        logger.warning(
+            f'{env_options.Options.EAGER_EXECUTOR_WORKERS.env_key} is set, '
+            'but the Postgres state DB is not behind a connection pooler '
+            f'({constants.ENV_VAR_DB_POOL_HOSTPORT} or '
+            f'{constants.ENV_VAR_DB_POOL_CONNECTION_URI}); executor workers '
+            'will start on demand.')
+        return False
+    if not env_options.Options.MEMORY_AWARE_WORKER_SIZING.get():
+        logger.warning(
+            f'{env_options.Options.EAGER_EXECUTOR_WORKERS.env_key} starts '
+            'every executor worker, but '
+            f'{env_options.Options.MEMORY_AWARE_WORKER_SIZING.env_key} is off, '
+            'so the pools may not fit in memory once all workers are up.')
+    return True
+
+
 def executor_initializer(proc_group: str,
                          clean_env: Optional[Dict[str, str]] = None):
     setproctitle.setproctitle(f'SkyPilot:executor:{proc_group}:'
@@ -586,11 +615,15 @@ class RequestWorker:
                     _HEAVY_IDLE_POLL_SECONDS if heavy else _IDLE_POLL_SECONDS)
                 return
             request_id, ignore_return_value, _ = request_element
-            fields = ['status', 'user_id', 'name'] if heavy else ['status']
+            fields = ['status', 'created_at']
+            if heavy:
+                fields += ['user_id', 'name']
             request = api_requests.get_request(request_id, fields=fields)
             assert request is not None, f'Request with ID {request_id} is None'
             if request.status == api_requests.RequestStatus.CANCELLED:
                 return
+            # Identifies the row this run starts from; see handle_task_result.
+            created_at = request.created_at
             if heavy:
                 may_run, user_lock = self._lock_user(request.user_id,
                                                      request.name)
@@ -615,7 +648,8 @@ class RequestWorker:
             # Monitor the result of the request execution.
             try:
                 threading.Thread(target=self.handle_task_result,
-                                 args=(fut, request_element, user_lock),
+                                 args=(fut, request_element, user_lock,
+                                       created_at),
                                  daemon=True).start()
             except Exception:  # pylint: disable=broad-except
                 # handle_task_result owns the matching increment, so a thread
@@ -648,11 +682,21 @@ class RequestWorker:
             return
         self._executors_gauge().inc()
 
-    def handle_task_result(
-            self,
-            fut: concurrent.futures.Future,
-            request_element: Tuple[str, bool, bool],
-            user_lock: Optional[locks.DistributedLock] = None) -> None:
+    def handle_task_result(self,
+                           fut: concurrent.futures.Future,
+                           request_element: Tuple[str, bool, bool],
+                           user_lock: Optional[locks.DistributedLock] = None,
+                           created_at: Optional[float] = None) -> None:
+        """Record the outcome of a request run.
+
+        Args:
+            fut: The future of the run.
+            request_element: The queue element the run was started from.
+            user_lock: The user lock the run holds, if any.
+            created_at: ``created_at`` of the request row when the run was
+                started. If the pool breaks, the request is failed and
+                re-queued only while its row still has this value.
+        """
         try:
             try:
                 fut.result()
@@ -670,11 +714,16 @@ class RequestWorker:
             # killed.
             request_id, _, retryable = request_element
             # Ensure the request status; a cancelled request stays cancelled.
-            api_requests.set_request_failed_if_active(request_id, e)
+            # Another server sharing the request table may have taken over
+            # the request and created its row again (e.g. an internal daemon
+            # handed over during a rolling update). Failing or re-queueing
+            # that row would hit the other server's run, so leave it alone.
+            failed = api_requests.set_request_failed_if_active(
+                request_id, e, created_at=created_at)
             logger.error(
                 f'Request {request_id} failed to get processed '
                 f'{common_utils.format_exception(e, use_bracket=True)}')
-            if retryable:
+            if retryable and failed:
                 # If the request is retryable and disrupted by broken
                 # process pool, reschedule it immediately to get it
                 # retried in the new process pool.
@@ -806,6 +855,8 @@ class RequestWorker:
             executor = process.BurstableExecutor(
                 garanteed_workers=self.garanteed_parallelism,
                 burst_workers=self.burstable_parallelism,
+                warm_start=eager_workers_enabled(),
+                name=proc_group,
                 initializer=executor_initializer,
                 initargs=(proc_group, clean_env_module.get_clean_server_env()))
             # Initialize the appropriate gauge for the number of free executors
@@ -852,8 +903,6 @@ _RESOURCE_CREATING_REQUEST_NAMES_FOR_RESOLUTION_LOG = {
     request_names.RequestName.CLUSTER_LAUNCH.value,
     server_constants.REQUEST_NAME_PREFIX +
     request_names.RequestName.JOBS_LAUNCH.value,
-    server_constants.REQUEST_NAME_PREFIX +
-    request_names.RequestName.JOBS_RESTART.value,
 }
 
 # Reads that prepare a write (`sky launch`, `sky volumes apply`, ...). A user
@@ -926,7 +975,7 @@ _REQUEST_ENV_VARS_DENYLIST = frozenset({
     kubernetes_adaptor.IN_CLUSTER_CONTEXT_NAME_ENV_VAR,
 })
 
-# The only env vars honored from a request that did not come from loopback:
+# The only env vars honored from a request that is not a trusted local one:
 # identity, usage attribution and this request's own logging. Every other var
 # configures the server itself and must come from the server.
 _REMOTE_REQUEST_ENV_VARS = frozenset({
@@ -941,6 +990,17 @@ _REMOTE_REQUEST_ENV_VARS = frozenset({
     env_options.Options.SUPPRESS_SENSITIVE_LOG.env_key,
     env_options.Options.SHOW_DEBUG_INFO.env_key,
 })
+
+# Usage-attribution values have a fixed shape from every real client (uuid4,
+# 8-hex hash, short client tag). A remote value that does not fit is dropped
+# rather than forwarded, so no later shell or template sink ever sees it.
+_REMOTE_REQUEST_ENV_VALUE_CHECKS: Dict[str, Callable[[str], bool]] = {
+    usage_constants.USAGE_RUN_ID_ENV_VAR: lambda v: re.fullmatch(
+        r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', v) is not None,
+    constants.CLIENT_USER_HASH_ENV_VAR: common_utils.is_valid_user_hash,
+    'SKYPILOT_CLIENT_TYPE': lambda v: re.fullmatch(
+        r'[A-Za-z0-9][A-Za-z0-9._-]{0,31}', v) is not None,
+}
 
 
 def _sanitize_request_env_vars(env_vars: Dict[str, str],
@@ -966,14 +1026,31 @@ def _sanitize_request_env_vars(env_vars: Dict[str, str],
       deployed or network-reachable server they are dropped.
     - Everything else is dropped.
 
-    That is for a request from loopback (the local API server, or a
-    controller calling its own server). A request from anywhere else keeps
+    That is for a trusted local request: the server's own process tree, or a
+    loopback caller of a local-only server. Any other request keeps
     only _REMOTE_REQUEST_ENV_VARS: config paths such as SKYPILOT_CONFIG and
     any other server setting must come from the server, not from a client.
     """
     if not from_loopback:
-        return {
+        allowed = {
             k: v for k, v in env_vars.items() if k in _REMOTE_REQUEST_ENV_VARS
+        }
+        # Defense in depth: these values (identity, usage attribution) flow into
+        # the controller launch script, including the controller task's YAML
+        # `envs:` block, which already escapes them via the sky_yaml_scalar
+        # filter. Reject a value carrying a control or line-break character here
+        # too, as a second layer, rather than forward it.
+        for k, v in allowed.items():
+            if isinstance(
+                    v, str) and common_utils.contains_control_or_line_break(v):
+                raise ValueError(
+                    f'Request environment variable {k!r} contains a control '
+                    'character and will not be forwarded to the server.')
+        return {
+            k: v
+            for k, v in allowed.items()
+            if k not in _REMOTE_REQUEST_ENV_VALUE_CHECKS or
+            (isinstance(v, str) and _REMOTE_REQUEST_ENV_VALUE_CHECKS[k](v))
         }
     # On a loopback single-user server the client and server are the same
     # user, so credential overrides are same-user and allowed; on a deployed or
@@ -1449,7 +1526,7 @@ def _request_execution_wrapper(request_id: str,
         try:
             # Capture the peak RSS while the request's result is still
             # referenced.
-            peak_rss = max(proc.memory_info().rss, metrics_lib.peak_rss_bytes)
+            peak_rss = max(proc.memory_info().rss, metrics_lib.latest_rss_bytes)
             # Unreference the request's payload and result before
             # release_memory() so that their memory can be returned too.
             return_value = request_task = None
@@ -1781,7 +1858,7 @@ def stamp_request_body(request_body: payloads.RequestBody,
     # visible, and stamp it so the worker can enforce it. Overwrite
     # unconditionally — a client-supplied value must never be trusted.
     request_body.workspace_access = workspace_access.for_current_request()
-    # Same again for whether the request came from loopback; it decides which
+    # Same again for whether this is a trusted local request; it decides which
     # client env vars and config overrides the worker honors.
     request_body.from_loopback = loopback.get_request_from_loopback()
     impersonator = caller_usage.impersonator()

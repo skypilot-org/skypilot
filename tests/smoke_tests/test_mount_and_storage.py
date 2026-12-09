@@ -911,7 +911,7 @@ def test_nebius_storage_mounts(generic_cloud: str):
             *smoke_tests_utils.STORAGE_SETUP_COMMANDS,
             f'sky launch -y -c {name} --infra {generic_cloud} {file_path}',
             f'sky logs {name} 1 --status',  # Ensure job succeeded.
-            f'aws s3 ls s3://{storage_name}/hello.txt --profile={nebius.NEBIUS_PROFILE_NAME}'
+            f'{nebius.storage_credentials_env()}aws s3 ls s3://{storage_name}/hello.txt --profile={nebius.NEBIUS_PROFILE_NAME}'
         ]
 
         test = smoke_tests_utils.Test(
@@ -1376,7 +1376,7 @@ class TestStorageWithCredentials:
             return f'AWS_SHARED_CREDENTIALS_FILE={cloudflare.R2_CREDENTIALS_PATH} aws s3 rb {url} --force --endpoint {endpoint_url} --profile=r2'
         if store_type == storage_lib.StoreType.NEBIUS:
             url = f's3://{bucket_name}'
-            return f'aws s3 rb {url} --force --profile={nebius.NEBIUS_PROFILE_NAME}'
+            return f'{nebius.storage_credentials_env()}aws s3 rb {url} --force --profile={nebius.NEBIUS_PROFILE_NAME}'
 
         if store_type == storage_lib.StoreType.COREWEAVE:
             url = f's3://{bucket_name}'
@@ -1475,7 +1475,7 @@ class TestStorageWithCredentials:
             else:
                 url = f's3://{bucket_name}'
             recursive_flag = '--recursive' if recursive else ''
-            return f'aws s3 ls {url} --profile={nebius.NEBIUS_PROFILE_NAME} {recursive_flag}'
+            return f'{nebius.storage_credentials_env()}aws s3 ls {url} --profile={nebius.NEBIUS_PROFILE_NAME} {recursive_flag}'
 
         if store_type == storage_lib.StoreType.COREWEAVE:
             if suffix:
@@ -1550,9 +1550,9 @@ class TestStorageWithCredentials:
                 return f'AWS_SHARED_CREDENTIALS_FILE={cloudflare.R2_CREDENTIALS_PATH} aws s3api list-objects --bucket "{bucket_name}" --query "length(Contents[?contains(Key,\'{file_name}\')].Key)" --endpoint {endpoint_url} --profile=r2'
         elif store_type == storage_lib.StoreType.NEBIUS:
             if suffix:
-                return f'aws s3api list-objects --bucket "{bucket_name}" --prefix {suffix} --query "length(Contents[?contains(Key,\'{file_name}\')].Key)" --profile={nebius.NEBIUS_PROFILE_NAME}'
+                return f'{nebius.storage_credentials_env()}aws s3api list-objects --bucket "{bucket_name}" --prefix {suffix} --query "length(Contents[?contains(Key,\'{file_name}\')].Key)" --profile={nebius.NEBIUS_PROFILE_NAME}'
             else:
-                return f'aws s3api list-objects --bucket "{bucket_name}" --query "length(Contents[?contains(Key,\'{file_name}\')].Key)" --profile={nebius.NEBIUS_PROFILE_NAME}'
+                return f'{nebius.storage_credentials_env()}aws s3api list-objects --bucket "{bucket_name}" --query "length(Contents[?contains(Key,\'{file_name}\')].Key)" --profile={nebius.NEBIUS_PROFILE_NAME}'
         elif store_type == storage_lib.StoreType.COREWEAVE:
             if suffix:
                 return f'AWS_CONFIG_FILE={coreweave.COREWEAVE_CONFIG_PATH} AWS_SHARED_CREDENTIALS_FILE={coreweave.COREWEAVE_CREDENTIALS_PATH} aws s3api list-objects --bucket "{bucket_name}" --prefix {suffix} --query "length(Contents[?contains(Key,\'{file_name}\')].Key)" --profile={coreweave.COREWEAVE_PROFILE_NAME}'
@@ -1580,7 +1580,7 @@ class TestStorageWithCredentials:
             endpoint_url = cloudflare.create_endpoint()
             return f'AWS_SHARED_CREDENTIALS_FILE={cloudflare.R2_CREDENTIALS_PATH} aws s3 ls s3://{bucket_name} --recursive --endpoint {endpoint_url} --profile=r2 | wc -l'
         elif store_type == storage_lib.StoreType.NEBIUS:
-            return f'aws s3 ls s3://{bucket_name} --recursive --profile={nebius.NEBIUS_PROFILE_NAME} | wc -l'
+            return f'{nebius.storage_credentials_env()}aws s3 ls s3://{bucket_name} --recursive --profile={nebius.NEBIUS_PROFILE_NAME} | wc -l'
         elif store_type == storage_lib.StoreType.COREWEAVE:
             return f'AWS_CONFIG_FILE={coreweave.COREWEAVE_CONFIG_PATH} AWS_SHARED_CREDENTIALS_FILE={coreweave.COREWEAVE_CREDENTIALS_PATH} aws s3 ls s3://{bucket_name} --recursive --profile={coreweave.COREWEAVE_PROFILE_NAME} | wc -l'
 
@@ -1838,11 +1838,11 @@ class TestStorageWithCredentials:
         # Creates a temporary bucket using awscli
         bucket_uri = f's3://{tmp_bucket_name}'
         subprocess.check_call(
-            f'aws s3 mb {bucket_uri} --profile={nebius.NEBIUS_PROFILE_NAME}',
+            f'{nebius.storage_credentials_env()}aws s3 mb {bucket_uri} --profile={nebius.NEBIUS_PROFILE_NAME}',
             shell=True)
         yield tmp_bucket_name, f'nebius://{tmp_bucket_name}'
         subprocess.check_call(
-            f'aws s3 rb {bucket_uri} --force --profile={nebius.NEBIUS_PROFILE_NAME}',
+            f'{nebius.storage_credentials_env()}aws s3 rb {bucket_uri} --force --profile={nebius.NEBIUS_PROFILE_NAME}',
             shell=True)
 
     @pytest.fixture
@@ -2225,7 +2225,7 @@ class TestStorageWithCredentials:
                 command = f'AWS_CONFIG_FILE={coreweave.COREWEAVE_CONFIG_PATH} AWS_SHARED_CREDENTIALS_FILE={coreweave.COREWEAVE_CREDENTIALS_PATH} aws s3api head-bucket --bucket {nonexist_bucket_name} --profile={coreweave.COREWEAVE_PROFILE_NAME}'
                 expected_output = '404'
             elif nonexist_bucket_url.startswith('nebius'):
-                command = f'aws s3api head-bucket --bucket {nonexist_bucket_name} --profile={nebius.NEBIUS_PROFILE_NAME}'
+                command = f'{nebius.storage_credentials_env()}aws s3api head-bucket --bucket {nonexist_bucket_name} --profile={nebius.NEBIUS_PROFILE_NAME}'
                 expected_output = '404'
             elif nonexist_bucket_url.startswith('cos'):
                 # Using API calls, since using rclone requires a profile's name

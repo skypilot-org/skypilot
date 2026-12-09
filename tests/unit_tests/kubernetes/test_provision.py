@@ -3821,6 +3821,213 @@ class TestGetPodMissingReason:
         assert instance._get_pod_missing_reason('ctx', 'ns', 'cn', 'pod-0',
                                                 True) is None
 
+    @pytest.mark.parametrize(
+        'make_error',
+        [
+            # What an API server answers when listing the events of a large
+            # namespace runs past its own request timeout.
+            lambda: kubernetes.api_exception()
+            (status=504, reason='Gateway Timeout'),
+            # What the client raises when its own timeout fires first.
+            lambda: urllib3.exceptions.MaxRetryError(
+                None, '/api/v1/namespaces/ns/events',
+                urllib3.exceptions.ReadTimeoutError(None, None,
+                                                    'Read timed out.')),
+        ],
+        ids=['server_timeout', 'client_timeout'])
+    def test_a_failed_events_lookup_reports_no_reason(self, monkeypatch,
+                                                      make_error):
+        """The events only explain why the pod went away; failing to read
+        them must not fail the caller, which still has to learn that the pod
+        is gone."""
+        gus = self._setup(monkeypatch, [])
+
+        def fail(*args, **kwargs):
+            del args, kwargs
+            raise make_error()
+
+        monkeypatch.setattr(instance, '_get_pod_events', fail)
+        assert instance._get_missing_pod_reasons('ctx', 'ns', 'cn',
+                                                 ['pod-0']) == {
+                                                     'pod-0': None
+                                                 }
+        gus.add_cluster_event.assert_not_called()
+
+    def test_lookups_stop_after_the_first_failure(self, monkeypatch):
+        """Every lookup lists events in the same namespace, so after one
+        fails the rest are skipped instead of each waiting for its own
+        timeout. Reasons found before the failure are kept."""
+        self._setup(monkeypatch, [
+            self._make_event(
+                'Stopped', 'Exceeded the PodsReady timeout default/wl', at=20),
+        ])
+        looked_up = []
+        real_get_pod_events = instance._get_pod_events
+
+        def fail_after_the_first(context, namespace, pod_name):
+            looked_up.append(pod_name)
+            if len(looked_up) > 1:
+                raise kubernetes.api_exception()(status=504,
+                                                 reason='Gateway Timeout')
+            return real_get_pod_events(context, namespace, pod_name)
+
+        monkeypatch.setattr(instance, '_get_pod_events', fail_after_the_first)
+        assert instance._get_missing_pod_reasons(
+            'ctx', 'ns', 'cn', ['pod-0', 'pod-1', 'pod-2', 'pod-3']) == {
+                'pod-0': ('Stopped by Kueue: Exceeded the PodsReady timeout '
+                          'default/wl'),
+                'pod-1': None,
+                'pod-2': None,
+                'pod-3': None,
+            }
+        assert looked_up == ['pod-0', 'pod-1']
+
+    def test_a_failed_node_lookup_keeps_the_pods_own_reason(self, monkeypatch):
+        gus = self._setup(monkeypatch, [
+            self._make_event(
+                'Stopped', 'Exceeded the PodsReady timeout default/wl', at=20),
+            self._make_event(
+                'Scheduled', 'Successfully assigned ns/pod-0 to n1', at=10),
+        ])
+        api = mock.MagicMock()
+        api.list_namespaced_event.side_effect = kubernetes.api_exception()(
+            status=504, reason='Gateway Timeout')
+        monkeypatch.setattr('sky.adaptors.kubernetes.core_api',
+                            lambda *a, **kw: api)
+        recorded = self._keyed_store(gus)
+        assert instance._get_pod_missing_reason(
+            'ctx', 'ns', 'cn', 'pod-0',
+            True) == ('Stopped by Kueue: Exceeded the PodsReady timeout '
+                      'default/wl')
+        api.list_namespaced_event.assert_called_once()
+        assert recorded == [
+            '[kubernetes pod pod-0] Stopped Exceeded the PodsReady timeout '
+            'default/wl',
+            '[kubernetes pod pod-0] Scheduled Successfully assigned ns/pod-0 '
+            'to n1',
+        ]
+
+    def _setup_scheduled_pods_with_failing_node_lookups(self, monkeypatch):
+        """Each pod's own events read fine and name a node of its own; every
+        listing of a node's events times out."""
+        gus = self._setup(monkeypatch, [])
+        looked_up = []
+
+        def get_pod_events(context, namespace, pod_name):
+            del context, namespace
+            looked_up.append(pod_name)
+            return [
+                self._make_event('Stopped',
+                                 'Exceeded the PodsReady timeout default/wl',
+                                 at=20),
+                self._make_event('Scheduled',
+                                 f'Successfully assigned ns/{pod_name} to '
+                                 f'node-of-{pod_name}',
+                                 at=10),
+            ]
+
+        monkeypatch.setattr(instance, '_get_pod_events', get_pod_events)
+        api = mock.MagicMock()
+        api.list_namespaced_event.side_effect = kubernetes.api_exception()(
+            status=504, reason='Gateway Timeout')
+        monkeypatch.setattr('sky.adaptors.kubernetes.core_api',
+                            lambda *a, **kw: api)
+        return gus, api, looked_up
+
+    def test_node_lookups_stop_after_the_first_failure(self, monkeypatch):
+        """The node lookups list events in the same namespace too, so after
+        one fails the remaining pods' nodes are not looked up. Each pod's own
+        events are still read and recorded, and give its reason."""
+        gus, api, looked_up = (
+            self._setup_scheduled_pods_with_failing_node_lookups(monkeypatch))
+        recorded = self._keyed_store(gus)
+        pod_names = ['pod-0', 'pod-1', 'pod-2']
+        stopped = 'Stopped by Kueue: Exceeded the PodsReady timeout default/wl'
+        assert instance._get_missing_pod_reasons(
+            'ctx', 'ns', 'cn',
+            pod_names) == {name: stopped for name in pod_names}
+        assert looked_up == pod_names
+        api.list_namespaced_event.assert_called_once()
+        assert api.list_namespaced_event.call_args.kwargs['field_selector'] == (
+            'involvedObject.kind=Node,involvedObject.name=node-of-pod-0')
+        assert recorded == [
+            line for name in pod_names for line in (
+                f'[kubernetes pod {name}] Stopped Exceeded the PodsReady '
+                'timeout default/wl',
+                f'[kubernetes pod {name}] Scheduled Successfully assigned '
+                f'ns/{name} to node-of-{name}',
+            )
+        ]
+
+    def test_a_failed_node_lookup_affects_only_its_own_call(self, monkeypatch):
+        """A later status refresh tries the node lookup again, and a lookup
+        made outside _get_missing_pod_reasons is not affected at all."""
+        _, api, _ = self._setup_scheduled_pods_with_failing_node_lookups(
+            monkeypatch)
+        for _ in range(2):
+            instance._get_missing_pod_reasons('ctx', 'ns', 'cn',
+                                              ['pod-0', 'pod-1'])
+        assert api.list_namespaced_event.call_count == 2
+        assert instance._missing_pod_lookup_pass.get() is None
+        instance._get_pod_missing_reason('ctx', 'ns', 'cn', 'pod-2', True)
+        instance._get_pod_missing_reason('ctx', 'ns', 'cn', 'pod-3', False)
+        assert api.list_namespaced_event.call_count == 4
+
+
+@pytest.mark.parametrize('pod_names', [
+    ['test-cluster-head'],
+    ['test-cluster-head', 'test-cluster-worker1', 'test-cluster-worker2'],
+],
+                         ids=['one_pod', 'three_pods'])
+def test_query_instances_reports_a_pod_missing_when_its_events_time_out(
+        monkeypatch, pod_names):
+    """A missing pod is reported as gone even when its events cannot be read.
+
+    The status check raised instead, so a managed job whose pod was preempted
+    was never recovered for as long as the events lookup kept timing out.
+    With several missing pods only the first is looked up: the others would
+    time out the same way, each after its own timeout.
+    """
+    monkeypatch.setattr(instance, 'list_namespaced_pod', lambda *a, **kw: [])
+    monkeypatch.setattr(
+        'sky.provision.kubernetes.utils.get_namespace_from_config',
+        lambda *args: 'default')
+    monkeypatch.setattr(
+        'sky.provision.kubernetes.utils.get_control_context_from_config',
+        lambda *args: 'test-context')
+    looked_up = []
+
+    def time_out(context, namespace, pod_name):
+        del context, namespace
+        looked_up.append(pod_name)
+        raise kubernetes.api_exception()(status=504, reason='Gateway Timeout')
+
+    monkeypatch.setattr(instance, '_get_pod_events', time_out)
+    provider_config = {
+        'namespace': 'default',
+        'services': [{
+            'spec': {
+                'selector': {
+                    'component': name
+                }
+            }
+        } for name in pod_names],
+    }
+
+    assert instance.query_instances(
+        cluster_name='test-cluster',
+        cluster_name_on_cloud='test-cluster-on-cloud',
+        provider_config=provider_config,
+        non_terminated_only=False) == {
+            name: (None, None) for name in pod_names
+        }
+    assert looked_up == ['test-cluster-head']
+    assert instance.query_instances(
+        cluster_name='test-cluster',
+        cluster_name_on_cloud='test-cluster-on-cloud',
+        provider_config=provider_config) == {}
+    assert looked_up == ['test-cluster-head', 'test-cluster-head']
+
 
 # ---------------------------------------------------------------------------
 # Helpers and tests for _condensed_pod_reason()

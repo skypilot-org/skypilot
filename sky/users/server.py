@@ -190,7 +190,8 @@ def get_current_user_role(request: fastapi.Request):
     return {
         'id': auth_user.id,
         'name': auth_user.name,
-        'role': user_roles[0] if user_roles else ''
+        # The order of user_roles is not stable; never report the first.
+        'role': rbac.least_privileged_role(user_roles) if user_roles else ''
     }
 
 
@@ -1018,8 +1019,10 @@ def create_service_account_token(
 
     token_name = token_body.token_name.strip()
 
-    # Check if token follows a valid format
-    if not re.match(constants.CLUSTER_NAME_VALID_REGEX, token_name):
+    # Check if token follows a valid format. fullmatch (not match): the regex is
+    # not $-anchored, so re.match would accept a valid prefix with an arbitrary
+    # (injectable) tail, which flows into SKYPILOT_USER on the controller.
+    if not re.fullmatch(constants.CLUSTER_NAME_VALID_REGEX, token_name):
         raise fastapi.HTTPException(
             status_code=400,
             detail='Token name must contain only letters, numbers, and '

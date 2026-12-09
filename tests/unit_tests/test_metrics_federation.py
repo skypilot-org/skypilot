@@ -94,6 +94,34 @@ def test_gpu_metrics_federates_node_rdma_series():
     for device in ('eth0', 'enp157s0np0', 'lxc_health', 'lo'):
         assert not re.fullmatch(device_regex, device), device
 
+    # AWS EFA hardware counters (node_amazonefa_*).
+    for name in (
+            'node_amazonefa_tx_bytes',
+            'node_amazonefa_rx_bytes',
+            'node_amazonefa_rdma_read_bytes',
+            'node_amazonefa_rdma_read_resp_bytes',
+            'node_amazonefa_rdma_write_bytes',
+            'node_amazonefa_rdma_write_recv_bytes',
+            'node_amazonefa_send_bytes',
+            'node_amazonefa_recv_bytes',
+            'node_amazonefa_rx_drops',
+            'node_amazonefa_rdma_read_wr_err',
+            'node_amazonefa_rdma_write_wr_err',
+            'node_amazonefa_retrans_bytes',
+            'node_amazonefa_retrans_pkts',
+            'node_amazonefa_retrans_timeout_events',
+            'node_amazonefa_impaired_remote_conn_events',
+            'node_amazonefa_unresponsive_remote_events',
+            'node_amazonefa_rate_bytes_per_second',
+    ):
+        assert federated(name), name
+    for name in (
+            'node_amazonefa_lifespan',
+            'node_amazonefa_alloc_pd_err',
+            'node_amazonefa_submitted_cmds',
+    ):
+        assert not federated(name), name
+
 
 def test_endpoint_metrics_federates_litellm(monkeypatch):
     """Router counters survive federation with their cluster attribution."""

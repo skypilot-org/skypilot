@@ -1,5 +1,6 @@
 import asyncio
 import contextvars
+import ctypes
 import errno
 import os
 import sys
@@ -1093,6 +1094,18 @@ class TestReleaseMemory:
 
         cdll.assert_called_once_with(None)
         assert process.mallctl.call_count == 2
+
+    def test_get_jemalloc_mallctl(self):
+        process = mock.MagicMock()
+        mallctl = common_utils.get_jemalloc_mallctl(process)
+        assert mallctl is process.mallctl
+        assert mallctl.argtypes == [
+            ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_size_t
+        ]
+        assert mallctl.restype is ctypes.c_int
+        del process.mallctl
+        assert common_utils.get_jemalloc_mallctl(process) is None
 
 
 class TestIsValidUserHash:

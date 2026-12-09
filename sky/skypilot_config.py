@@ -136,9 +136,10 @@ class ConfigContext:
         self.config = config
         self.config_path = config_path
         self.config_overridden = config_overridden
-        # While a request overrides the config: the server's own config, before
-        # the client's layer was merged in. Settings the client must not
-        # weaken are read from here.
+        # The server's own config, before any client layer or admin policy
+        # output. Set by the outermost override_skypilot_config or
+        # replace_skypilot_config*, never replaced by a nested one. Settings
+        # a requester must not weaken are read from here.
         self.server_config: Optional[config_utils.Config] = None
         # Generation of the server config cache entry `config` came from,
         # see `_swap_in_server_config`.
@@ -512,7 +513,7 @@ def get_effective_region_config(cloud: str,
 
 def _loaded_workspaces() -> Dict[str, Any]:
     """The loaded `workspaces:` section, not copied (`get_nested` deep-copies
-    the whole config): name lookups run per record and only read it."""
+    every workspace): name lookups run per record and only read it."""
     workspaces = _get_loaded_config().get('workspaces')
     return workspaces if isinstance(workspaces, dict) else {}
 
@@ -597,7 +598,7 @@ def get_workspace_cloud(cloud: str,
             workspace_cloud = ws
 
     # Deep-merge workspace cloud config on top of global cloud config.
-    # get_nested internally does deepcopy + _recursive_update.
+    # get_nested merges into a copy, so the loaded config is not modified.
     merged = _get_loaded_config().get_nested(
         keys=(cloud.lower(),),
         default_value=config_utils.Config(),
@@ -834,7 +835,7 @@ def overlay_skypilot_config(
     return config
 
 
-def safe_reload_config() -> None:
+def safe_reload_config(timeout: Optional[float] = None) -> None:
     """Reloads the config, safe to be called concurrently.
 
     Best-effort refresh with a bounded lock wait: a reload is a *read*, so on a
@@ -861,7 +862,8 @@ def safe_reload_config() -> None:
             _reload_config_as_server(cached_only=True)):
         return
     try:
-        with get_skypilot_config_lock(_CONFIG_RELOAD_LOCK_TIMEOUT_SECONDS,
+        with get_skypilot_config_lock(_CONFIG_RELOAD_LOCK_TIMEOUT_SECONDS
+                                      if timeout is None else timeout,
                                       shared_lock=True):
             reload_config()
     except locks.LockTimeout:
@@ -1204,13 +1206,14 @@ def override_skypilot_config(
     """Overrides the user configurations.
 
     Args:
-        from_loopback: Whether the overrides come from a loopback client. The
-            default (True) layers every key, which is correct for the common
-            case of composing the user's own config (client-side, in-process,
-            a local server, or a controller). A caller that applies a REMOTE
-            client's config to the server -- i.e. handling an untrusted request
-            -- MUST pass the request's own from_loopback, so that on a remote
-            request the REMOTE_SKIPPED_CLIENT_OVERRIDE_KEYS are ignored too.
+        from_loopback: Whether the overrides come from a trusted local
+            request. The default (True) layers every key, which is correct
+            for the common case of composing the user's own config
+            (client-side, in-process, a local server, or a controller). A
+            caller that applies a REMOTE client's config to the server --
+            i.e. handling an untrusted request -- MUST pass the request's own
+            from_loopback, so that on a remote request the
+            REMOTE_SKIPPED_CLIENT_OVERRIDE_KEYS are ignored too.
             Keyword-only, so this is a deliberate choice at every such site.
 
     Keeps this thread's active workspace unless the override names one, so a
@@ -1363,6 +1366,20 @@ def override_skypilot_config(
             _active_workspace_context.workspace = prior_workspace
 
 
+def _pin_server_config(
+        config: config_utils.Config) -> Optional[config_utils.Config]:
+    """Keeps `config` as the server config while the loaded config is
+    replaced, unless an outer block already set one, so an admin policy's
+    output never reads as the server's own config. Returns the value to
+    restore.
+    """
+    ctx = _get_config_context()
+    outer = ctx.server_config
+    if outer is None:
+        ctx.server_config = config
+    return outer
+
+
 @contextlib.contextmanager
 def replace_skypilot_config_in_process(
         new_configs: config_utils.Config) -> Iterator[None]:
@@ -1378,10 +1395,12 @@ def replace_skypilot_config_in_process(
     if new_configs == original_config:
         yield
         return
+    outer_server_config = _pin_server_config(original_config)
     _set_loaded_config(new_configs)
     try:
         yield
     finally:
+        _get_config_context().server_config = outer_server_config
         _set_loaded_config(original_config)
 
 
@@ -1398,6 +1417,7 @@ def replace_skypilot_config(new_configs: config_utils.Config) -> Iterator[None]:
     original_config_path = loaded_config_path_serialized()
     original_env_var = os.environ.get(ENV_VAR_SKYPILOT_CONFIG)
     if new_configs != original_config:
+        outer_server_config = _pin_server_config(original_config)
         try:
             # Modify the global config of current process or context
             _set_loaded_config(new_configs)
@@ -1419,6 +1439,7 @@ def replace_skypilot_config(new_configs: config_utils.Config) -> Iterator[None]:
             # `reload_config()` reads the temporary file instead of the real
             # config, so leaving it in place makes every later config reload
             # in this process or context see the replacement config.
+            _get_config_context().server_config = outer_server_config
             _set_loaded_config(original_config)
             _set_loaded_config_path_serialized(original_config_path)
             if original_env_var:

@@ -33,6 +33,7 @@ from sky.server import constants as server_constants
 from sky.server import container_memory
 from sky.server import local_disk
 from sky.server import loop_stall
+from sky.server import memory_breakdown
 from sky.server import middleware_utils
 from sky.server.auth import loopback
 from sky.skylet import runtime_utils
@@ -2239,7 +2240,7 @@ def _get_auth_source_label(request: fastapi.Request) -> str:
         return source
     if getattr(request.state, 'auth_user', None) is not None:
         return metrics_utils.AUTH_SOURCE_OTHER
-    if loopback.is_loopback_request(request):
+    if loopback.is_trusted_local_request(request):
         return metrics_utils.AUTH_SOURCE_LOOPBACK
     return metrics_utils.AUTH_SOURCE_NONE
 
@@ -2567,6 +2568,38 @@ def _record_caller_usage(request: fastapi.Request,
 
 
 peak_rss_bytes = 0
+# The latest RSS sample. A request's peak uses this, not peak_rss_bytes, so it
+# does not include a spike from an earlier request in the same 30 s window.
+latest_rss_bytes = 0
+
+# The memory breakdown (sky_apiserver_process_memory_breakdown_*) is sampled
+# this long after process_monitor starts, then at this interval. It reads
+# allocator statistics, so it runs far less often than the 1 s RSS sample.
+_MEMORY_BREAKDOWN_FIRST_SAMPLE_SECONDS = 5
+_MEMORY_BREAKDOWN_INTERVAL_SECONDS = 60
+# Whether a failure to report the memory breakdown was logged already.
+_memory_breakdown_error_logged = False
+
+
+def _report_memory_breakdown(process_type: str) -> None:
+    """Sets this process's memory breakdown gauges. Never raises."""
+    global _memory_breakdown_error_logged
+    try:
+        result = memory_breakdown.SAMPLER.sample()
+        if result is None:
+            return
+        allocator, values = result
+        if not values:
+            return
+        for kind, value in values.items():
+            metrics_utils.SKY_APISERVER_PROCESS_MEMORY_BREAKDOWN_BYTES.labels(
+                type=process_type, kind=kind).set(value)
+        metrics_utils.SKY_APISERVER_PROCESS_MEMORY_BREAKDOWN_PROCESSES.labels(
+            type=process_type, allocator=allocator).set(1)
+    except Exception as e:  # pylint: disable=broad-except
+        if not _memory_breakdown_error_logged:
+            _memory_breakdown_error_logged = True
+            logger.debug(f'Failed to report the memory breakdown: {e}')
 
 
 def process_monitor(process_type: str, stop: threading.Event):
@@ -2574,13 +2607,18 @@ def process_monitor(process_type: str, stop: threading.Event):
     proc = psutil.Process(pid)
     last_bucket_end = time.time()
     bucket_peak = 0
-    global peak_rss_bytes
+    next_breakdown = time.time() + _MEMORY_BREAKDOWN_FIRST_SAMPLE_SECONDS
+    global peak_rss_bytes, latest_rss_bytes
     while not stop.is_set():
         if time.time() - last_bucket_end >= 30:
             # Reset peak RSS for the next time bucket.
             last_bucket_end = time.time()
             bucket_peak = 0
-        peak_rss_bytes = max(bucket_peak, proc.memory_info().rss)
+        # Keep the highest RSS seen in the current 30 s window, so a scrape
+        # reports the window's peak rather than the latest 1 s sample.
+        latest_rss_bytes = proc.memory_info().rss
+        bucket_peak = max(bucket_peak, latest_rss_bytes)
+        peak_rss_bytes = bucket_peak
         metrics_utils.SKY_APISERVER_PROCESS_PEAK_RSS.labels(
             pid=pid, type=process_type).set(peak_rss_bytes)
         ctimes = proc.cpu_times()
@@ -2592,4 +2630,7 @@ def process_monitor(process_type: str, stop: threading.Event):
                                                              type=process_type,
                                                              mode='system').set(
                                                                  ctimes.system)
+        if metrics_utils.METRICS_ENABLED and time.time() >= next_breakdown:
+            next_breakdown = time.time() + _MEMORY_BREAKDOWN_INTERVAL_SECONDS
+            _report_memory_breakdown(process_type)
         time.sleep(1)

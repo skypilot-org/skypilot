@@ -135,7 +135,6 @@ export const USER_FILTER_SCHEMA = [
     multi: true,
     legacyKeys: ['gpu type'],
   },
-  { key: 'infra', label: 'Infra', kind: 'enum', multi: true },
   { key: 'userId', label: 'User ID', kind: 'text', legacyKeys: ['user id'] },
   { key: 'role', label: 'Role', kind: 'text' },
 ];
@@ -495,30 +494,24 @@ export function Users() {
 
   const getUserRole = useCallback(async () => {
     setRoleLoading(true);
-    try {
-      // The network lookup, its TTL and its retry behavior live in the
-      // shared cache in client.js (fetchUserRole); this wrapper only
-      // mirrors the result into page state for rendering.
-      const data = await fetchUserRole();
-      const roleData = {
-        role: data.role,
-        name: data.name,
-        id: data.id,
-        timestamp: Date.now(),
-      };
-      setUserRoleCache(roleData);
-      setRoleLoading(false);
-      return roleData;
-    } catch (error) {
-      setRoleLoading(false);
-      throw error;
-    }
+    // The network lookup, its TTL and its retry behavior live in the shared
+    // cache in client.js (fetchUserRole); this wrapper only mirrors the
+    // result into page state for rendering. fetchUserRole never rejects: a
+    // failed lookup resolves the anonymous sentinel (empty role).
+    const data = await fetchUserRole();
+    const roleData = {
+      role: data.role,
+      name: data.name,
+      id: data.id,
+      timestamp: Date.now(),
+    };
+    setUserRoleCache(roleData);
+    setRoleLoading(false);
+    return roleData;
   }, []);
 
   useEffect(() => {
-    getUserRole().catch(() => {
-      console.error('Failed to get user role');
-    });
+    getUserRole();
   }, [getUserRole]);
 
   const checkPermissionAndAct = async (

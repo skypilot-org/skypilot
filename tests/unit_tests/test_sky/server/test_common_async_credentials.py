@@ -242,7 +242,7 @@ def no_service_account_token(monkeypatch):
     """Cookie authentication unless a test asks for a token."""
     monkeypatch.setattr(
         'sky.client.service_account_auth.get_service_account_headers',
-        lambda: {})
+        lambda url=None: {})
 
 
 @pytest.fixture
@@ -832,7 +832,7 @@ async def test_token_is_not_sent_to_another_host_after_a_redirect(
     cookie_file(_scoped_cookies())
     monkeypatch.setattr(
         'sky.client.service_account_auth.get_service_account_headers',
-        lambda: dict(_TOKEN_HEADERS))
+        lambda url=None: dict(_TOKEN_HEADERS))
     async with _servers() as servers:
         api_port = await servers.start('api')
         other_port = await servers.start('other')
@@ -854,7 +854,7 @@ async def test_token_is_not_sent_to_another_host_after_a_redirect(
 async def test_token_is_kept_for_a_redirect_on_the_same_origin(monkeypatch):
     monkeypatch.setattr(
         'sky.client.service_account_auth.get_service_account_headers',
-        lambda: dict(_TOKEN_HEADERS))
+        lambda url=None: dict(_TOKEN_HEADERS))
     async with _servers() as servers:
         port = await servers.start('api')
         servers.redirects['api', '/api/get'] = '/landing'

@@ -824,8 +824,12 @@ def add_or_update_cluster(cluster_name: str,
                 # pylint: disable-next=import-outside-toplevel
                 from sky.utils import instance_links as instance_links_utils
                 try:
+                    # Instances are tagged with the name on the cloud, which
+                    # differs from the display name when it is truncated.
                     generated = instance_links_utils.generate_instance_links(
-                        ci, cluster_name)
+                        ci,
+                        getattr(cluster_handle, 'cluster_name_on_cloud',
+                                cluster_name))
                     if generated:
                         instance_links = generated
                 except Exception as e:  # pylint: disable=broad-except
@@ -3012,9 +3016,32 @@ def get_cached_enabled_clouds(cloud_capability: 'cloud.CloudCapability',
     with orm.Session(engine) as session:
         row = session.query(config_table).filter_by(
             key=_get_enabled_clouds_key(cloud_capability, workspace)).first()
-    ret = []
-    if row:
-        ret = json.loads(row.value)
+    return _parse_enabled_clouds(row.value if row else None)
+
+
+@metrics_lib.time_me
+def get_cached_enabled_clouds_batch(
+        cloud_capability: 'cloud.CloudCapability',
+        workspaces: List[str]) -> Dict[str, List['clouds.Cloud']]:
+    """Same as `get_cached_enabled_clouds`, for many workspaces in one query."""
+    # Resolve the per-user key suffix once: it reads the whole config.
+    suffix = _config_key_user_suffix()
+    key_to_workspace = {
+        _ENABLED_CLOUDS_KEY_PREFIX + ws + '_' + cloud_capability.value + suffix:
+        ws for ws in workspaces
+    }
+    values: Dict[str, Optional[str]] = {}
+    if key_to_workspace:
+        engine = _db_manager.get_engine()
+        with orm.Session(engine) as session:
+            rows = session.query(config_table).filter(
+                config_table.c.key.in_(list(key_to_workspace))).all()
+        values = {key_to_workspace[row.key]: row.value for row in rows}
+    return {ws: _parse_enabled_clouds(values.get(ws)) for ws in workspaces}
+
+
+def _parse_enabled_clouds(value: Optional[str]) -> List['clouds.Cloud']:
+    ret = json.loads(value) if value else []
     enabled_clouds: List['clouds.Cloud'] = []
     for c in ret:
         try:
@@ -3063,11 +3090,14 @@ def _slurm_submit_as_user_enabled() -> bool:
         for config in cluster_configs.values())
 
 
-def _scope_config_key_to_user(key: str) -> str:
+def _config_key_user_suffix() -> str:
     if not _slurm_submit_as_user_enabled():
-        return key
-    user_id = common_utils.get_current_user().id
-    return f'{key}_{user_id}'
+        return ''
+    return f'_{common_utils.get_current_user().id}'
+
+
+def _scope_config_key_to_user(key: str) -> str:
+    return key + _config_key_user_suffix()
 
 
 def _get_enabled_clouds_key(cloud_capability: 'cloud.CloudCapability',
