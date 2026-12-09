@@ -451,7 +451,8 @@ def test_refresh_for_a_writer_still_persists(tmp_path, monkeypatch):
     with skypilot_config.local_active_workspace_ctx('default'):
         sky_check.get_cached_enabled_clouds_or_refresh(CloudCapability.COMPUTE)
 
-    assert writes == ['default']
+    # No allowed_clouds row yet, so every capability is refreshed.
+    assert set(writes) == {'default'}
     assert global_user_state.get_cached_check_results('default') != {}
 
 
@@ -1083,3 +1084,35 @@ def test_kubernetes_contexts_unreadable_cache_checks_every_context(
     assert result['default'] == {
         repr(sky_clouds.Kubernetes()): [CloudCapability.COMPUTE]
     }
+
+
+def test_allowed_clouds_change_refreshes_every_capability(
+        tmp_path, monkeypatch):
+    _fresh_db(tmp_path, monkeypatch)
+    cached_enabled_clouds = global_user_state.get_cached_enabled_clouds
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr(global_user_state, 'get_cached_enabled_clouds',
+                        cached_enabled_clouds)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    runs = _probes(monkeypatch, {'AWS', 'GCP'})
+    # Both rows were cached before GCP was added to allowed_clouds.
+    for capability in (CloudCapability.COMPUTE, CloudCapability.STORAGE):
+        global_user_state.set_enabled_clouds(['AWS'], capability, 'default')
+    global_user_state.set_allowed_clouds(['AWS'], 'default')
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None:
+                        (['AWS', 'GCP']
+                         if keys == ('allowed_clouds',) else default_value))
+
+    with skypilot_config.local_active_workspace_ctx('default'):
+        compute = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.COMPUTE)
+        probe_runs = len(runs)
+        storage = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.STORAGE)
+
+    assert sorted(repr(c) for c in compute) == ['AWS', 'GCP']
+    # The compute refresh recorded the new config, so storage must have
+    # been refreshed along with it.
+    assert sorted(repr(c) for c in storage) == ['AWS', 'GCP']
+    assert len(runs) == probe_runs
