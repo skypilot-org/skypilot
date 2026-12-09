@@ -474,6 +474,19 @@ def test_resolve_keeps_whole_request_when_only_other_default_gpus_fit(
     assert request.label_values == ['NVIDIA-H100-80GB-HBM3']
 
 
+@pytest.mark.parametrize('autoscaler,expected_count', [(None, 2),
+                                                       ('karpenter', None)])
+def test_resolve_leaves_whole_request_to_autoscaler(mixed_whole_source,
+                                                    autoscaler, expected_count):
+    del mixed_whole_source
+    with mock.patch.object(kubernetes_utils.skypilot_config,
+                           'get_effective_region_config',
+                           return_value=autoscaler):
+        request = kubernetes_utils.resolve_accelerator_request(
+            _CONTEXT, 'H100', 2, nodes=_mixed_and_default_nodes('8')[:1])
+    assert (request.count if request else None) == expected_count
+
+
 def test_default_label_values_skip_source_nodes(mixed_whole_source):
     del mixed_whole_source
     nodes = [
