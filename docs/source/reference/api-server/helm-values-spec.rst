@@ -82,6 +82,8 @@ Below is the available helm value keys and the default value of each key:
         :ref:`enabled <helm-values-apiService-logs-retention-enabled>`: false
         :ref:`size <helm-values-apiService-logs-retention-size>`: 10M
     :ref:`imagePullPolicy <helm-values-apiService-imagePullPolicy>`: Always
+    :ref:`topologySpreadTopologyKey <helm-values-apiService-topologySpreadTopologyKey>`: null
+    :ref:`topologySpreadPreferredTopologyKey <helm-values-apiService-topologySpreadPreferredTopologyKey>`: null
 
   :ref:`auth <helm-values-auth>`:
     :ref:`allowUnauthenticated <helm-values-auth-allowUnauthenticated>`: false
@@ -964,6 +966,35 @@ Default: ``10M``
     logs:
       retention:
         size: 50M
+
+
+.. _helm-values-apiService-topologySpreadTopologyKey:
+
+``apiService.topologySpreadTopologyKey``
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Spread API server pods across the topology domains of this node label, such as nodes or zones. When set, the chart adds a ``topologySpreadConstraints`` entry with ``maxSkew: 1`` and ``whenUnsatisfiable: DoNotSchedule``. A pod that cannot be spread stays Pending. On Kubernetes 1.27 and later, the entry also sets ``matchLabelKeys: [pod-template-hash]``, so each rollout spreads its new pods independently of the pods it replaces.
+
+Default: ``null``
+
+.. code-block:: yaml
+
+  apiService:
+    topologySpreadTopologyKey: topology.kubernetes.io/zone
+
+.. _helm-values-apiService-topologySpreadPreferredTopologyKey:
+
+``apiService.topologySpreadPreferredTopologyKey``
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Like :ref:`apiService.topologySpreadTopologyKey <helm-values-apiService-topologySpreadTopologyKey>`, but the spread is a preference (``whenUnsatisfiable: ScheduleAnyway``): the pod is scheduled even when it cannot be spread. Both keys can be set to different labels, for example a hard spread across zones and a soft spread across nodes.
+
+Default: ``null``
+
+.. code-block:: yaml
+
+  apiService:
+    topologySpreadPreferredTopologyKey: kubernetes.io/hostname
 
 
 .. _helm-values-auth:

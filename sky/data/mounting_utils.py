@@ -212,15 +212,21 @@ def get_nebius_mount_cmd(nebius_profile_name: str,
                          endpoint_url: str,
                          mount_path: str,
                          _bucket_sub_path: Optional[str] = None,
-                         read_only: bool = False) -> str:
-    """Returns a command to mount Nebius bucket."""
-    return _get_s3_compatible_mount_cmd(
-        bucket_name=bucket_name,
-        mount_path=mount_path,
-        _bucket_sub_path=_bucket_sub_path,
-        endpoint_url=endpoint_url,
-        cred_env=f'AWS_PROFILE={nebius_profile_name}',
-        read_only=read_only)
+                         read_only: bool = False,
+                         credentials_path: Optional[str] = None) -> str:
+    """Returns a command to mount Nebius bucket.
+
+    credentials_path: None reads the profile from ~/.aws/credentials.
+    """
+    cred_env = f'AWS_PROFILE={nebius_profile_name}'
+    if credentials_path is not None:
+        cred_env = f'AWS_SHARED_CREDENTIALS_FILE={credentials_path} {cred_env}'
+    return _get_s3_compatible_mount_cmd(bucket_name=bucket_name,
+                                        mount_path=mount_path,
+                                        _bucket_sub_path=_bucket_sub_path,
+                                        endpoint_url=endpoint_url,
+                                        cred_env=cred_env,
+                                        read_only=read_only)
 
 
 def get_coreweave_mount_cmd(cw_credentials_path: str,
