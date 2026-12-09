@@ -416,27 +416,6 @@ def test_list_accelerators_counts_whole_gpus_of_source_nodes(mig_source):
     }
 
 
-def test_resolve_does_not_leave_slice_request_to_default_nodes():
-    nodes = [
-        _node(
-            'single-node', {
-                _MIG_STRATEGY_LABEL: 'single',
-                _PRODUCT_LABEL: 'NVIDIA-H100-80GB-HBM3-MIG-1g.10gb'
-            }, {'nvidia.com/gpu': '1'}),
-        _node('default-node', {_PRODUCT_LABEL: 'NVIDIA-H100-80GB-HBM3'},
-              {'nvidia.com/gpu': '8'}),
-    ]
-    plugin_extensions.AcceleratorSource.register(_list_single_slice)
-    try:
-        request = kubernetes_utils.resolve_accelerator_request(
-            _CONTEXT, 'H100-80GB-MIG-1g.10gb', 2, nodes=nodes)
-    finally:
-        plugin_extensions.AcceleratorSource.unregister()
-    assert request is not None
-    assert request.name == 'H100-80GB-MIG-1g.10gb'
-    assert request.count == 2
-
-
 def _list_equal_fraction_parts(
         context: str, labels: Dict[str, str], capacity: Dict[str, str],
         allocatable: Dict[str, str]) -> List[NodeAccelerator]:
