@@ -106,8 +106,18 @@ def _status_check_gap_seconds(first_check: bool) -> float:
 
 
 def _user_teardown_in_progress(cluster_name: str) -> bool:
-    """Whether a recent status event of the cluster is a user down/stop."""
+    """Whether the user is stopping or tearing down the cluster.
+
+    True when a status event since the cluster's last launch, and inside the
+    window, is the user's down/stop. A flush longer than the window, or a failed
+    down/stop, falls back to cancelling the job when the window ends.
+    """
     try:
+        record = global_user_state.get_cluster_from_name(
+            cluster_name, include_user_info=False, summary_response=True)
+        if record is None:
+            # Already torn down: the next poll recovers.
+            return True
         # Not only the latest event: status refreshes write "All nodes up"
         # after the user's event while the graceful cancel runs.
         events = global_user_state.get_cluster_events(
@@ -116,15 +126,19 @@ def _user_teardown_in_progress(cluster_name: str) -> bool:
             event_type=global_user_state.ClusterEventType.STATUS_CHANGE,
             include_timestamps=True,
             limit=_USER_TEARDOWN_EVENTS_TO_SCAN)
-    except Exception:  # pylint: disable=broad-except
-        return False
+    except Exception as e:  # pylint: disable=broad-except
+        # E.g. the row went away mid-read. Poll again rather than cancel.
+        logger.warning(f'Failed to read the status events of {cluster_name}: '
+                       f'{e}. Checking again on the next poll.')
+        return True
+    since = max(
+        record.get('launched_at') or 0,
+        time.time() - _USER_TEARDOWN_WINDOW_SECONDS)
     prefixes = (global_user_state.user_action_event_prefix('terminated'),
                 global_user_state.user_action_event_prefix('stopped'))
-    # ponytail: a restart within the window after a user stop delays an outside
-    # cancel until the window ends; check the cluster's launch time if it bites.
     return any(
-        time.time() - int(e['transitioned_at']) < _USER_TEARDOWN_WINDOW_SECONDS
-        and str(e['reason']).startswith(prefixes) for e in events)
+        int(e['transitioned_at']) >= since and
+        str(e['reason']).startswith(prefixes) for e in events)
 
 
 # One network check per controller process per status-check gap. Every
@@ -3193,19 +3207,24 @@ class JobController:
             except Exception:  # pylint: disable=broad-except
                 # A DB error: stop every monitor.
                 statuses = {}
+            spared = []
             for task_id, async_task in monitor_async_tasks.items():
-                if (statuses.get(task_id) !=
+                if (statuses.get(task_id) ==
                         managed_job_state.ManagedJobStatus.SUCCEEDED):
+                    spared.append(async_task)
+                else:
                     async_task.cancel()
             try:
-                if monitor_async_tasks:
-                    await asyncio.wait(monitor_async_tasks.values(),
+                if spared:
+                    await asyncio.wait(spared,
                                        timeout=_SUCCEEDED_MEMBER_WAIT_SECONDS)
             finally:
-                for async_task in monitor_async_tasks.values():
+                # Only the spared ones: a cancelled monitor may still be
+                # cancelling its launch request, which must not be cut.
+                for async_task in spared:
                     async_task.cancel()
-            await asyncio.gather(*monitor_async_tasks.values(),
-                                 return_exceptions=True)
+                await asyncio.gather(*monitor_async_tasks.values(),
+                                     return_exceptions=True)
             raise
         except Exception as e:
             logger.error(f'Monitoring failed: {e}')
