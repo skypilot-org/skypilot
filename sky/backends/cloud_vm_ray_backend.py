@@ -1182,18 +1182,14 @@ class RetryingVmProvisioner(object):
                         f'Failed to provision on cloud {to_provision.cloud} due to '
                         f'invalid cloud credentials: '
                         f'{common_utils.format_exception(e)}')
-                except exceptions.InvalidCloudConfigs as e:
-                    # Failed due to invalid user configs in ~/.sky/config.yaml.
-                    logger.warning(f'{common_utils.format_exception(e)}')
-                    # We should block the entire cloud if the user config is
-                    # invalid.
-                    _add_to_blocked_resources(
-                        self._blocked_resources,
-                        to_provision.copy(region=None, zone=None))
-                    raise exceptions.ResourcesUnavailableError(
-                        f'Failed to provision on cloud {to_provision.cloud} due to '
-                        f'invalid cloud config: {common_utils.format_exception(e)}'
-                    )
+                except exceptions.InvalidCloudConfigs:
+                    # Refused by its config. Every refusal is computed for
+                    # this region (a context on Kubernetes), so only it is
+                    # blocked: another may not be refused. Raised as is, not
+                    # as a capacity failure, so callers do not wait for room.
+                    _add_to_blocked_resources(self._blocked_resources,
+                                              to_provision.copy(zone=None))
+                    raise
 
                 if ('config_hash' in config_dict and skip_if_config_hash_matches
                         == config_dict['config_hash']):
@@ -1912,7 +1908,8 @@ class RetryingVmProvisioner(object):
                     self._blocked_resources,
                     resources_lib.Resources(cloud=to_provision.cloud))
                 failover_history.append(e)
-            except exceptions.ProvisionUnsupportedError as e:
+            except (exceptions.ProvisionUnsupportedError,
+                    exceptions.InvalidCloudConfigs) as e:
                 # Recorded in the history like any other failover reason, but
                 # deliberately not as a ResourcesUnavailableError: a caller
                 # deciding whether to keep waiting for capacity reads the
@@ -3686,7 +3683,10 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                     if e.no_failover:
                         error_message = str(e)
 
-                    if retry_until_up:
+                    # A launch every candidate's config refused cannot
+                    # succeed on a retry: nothing to wait for.
+                    refused_by_config = e.refused_by_config()
+                    if retry_until_up and not refused_by_config:
                         gap_seconds = _RETRY_UNTIL_UP_INIT_GAP_SECONDS
                         retry_message = ux_utils.retry_message(
                             f'Retry after {gap_seconds:.0f}s ')
@@ -3723,9 +3723,10 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                         ux_utils.error_message(
                             'Failed to provision resources. '
                             f'{ux_utils.provision_hint(cluster_name)}'))
-                    error_message += (
-                        '\nTo keep retrying until the cluster is up, use '
-                        'the `--retry-until-up` flag.')
+                    if not refused_by_config:
+                        error_message += (
+                            '\nTo keep retrying until the cluster is up, use '
+                            'the `--retry-until-up` flag.')
                     with ux_utils.print_exception_no_traceback():
                         raise exceptions.ResourcesUnavailableError(
                             error_message + '\n' + str(e),

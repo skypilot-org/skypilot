@@ -451,8 +451,8 @@ class Kubernetes(clouds.Cloud):
         kubeconfig where the server's config does not.
 
         For managed jobs and services, checked when they are submitted: their
-        cluster launch would be refused anyway, and the controller would retry
-        it forever instead of failing. An alternative that may land elsewhere
+        cluster launch would be refused anyway, and this fails them before
+        they are queued. An alternative that may land elsewhere
         is left to the launch, which fails over to it. The kubeconfig check
         is not: on a controller it is no longer refused at launch.
         """

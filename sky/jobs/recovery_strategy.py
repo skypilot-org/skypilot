@@ -582,10 +582,12 @@ class StrategyExecutor:
         # max_retry=None: with reattach_only, the loop ends once no launch
         # request is live (a failed attempt with none left live tears the
         # cluster down first), so each retry adopts another live one.
+        # narrowed: the live request may be a narrowed recovery step's.
         return await self._launch(max_retry=None,
                                   raise_on_failure=False,
                                   recovery=recovery,
-                                  reattach_only=True)
+                                  reattach_only=True,
+                                  narrowed=True)
 
     async def resume_launch(self, recovery: bool) -> Optional[float]:
         """Continue the launch a resumed task was in, instead of recovering it.
@@ -1295,7 +1297,8 @@ class StrategyExecutor:
                       max_retry: Optional[int] = 3,
                       raise_on_failure: bool = True,
                       recovery: bool = False,
-                      reattach_only: bool = False) -> Optional[float]:
+                      reattach_only: bool = False,
+                      narrowed: bool = False) -> Optional[float]:
         """Implementation of launch().
 
         The function will wait until the job starts running, but will leave the
@@ -1313,6 +1316,10 @@ class StrategyExecutor:
             raise_on_failure: Whether to raise an exception if the launch fails.
             reattach_only: Only re-attach to a live launch request; return
                 None instead of submitting a new one. See reattach_launch().
+            narrowed: Whether the launch searches less than the task's whole
+                search space (a recovery step pinned to, or skipping, the
+                last region). Only a launch that is not narrowed fails the
+                job when every candidate's config refused it.
 
         Returns:
             The job's submit timestamp, or None if failed to submit the job
@@ -1332,7 +1339,8 @@ class StrategyExecutor:
                 3. Every attempt for UNREACHABLE_INFRA_TIMEOUT_SECONDS failed
                 only because the infra could not be reached.
                 A TERMINAL_PRECHECK_FAILURES error raises it regardless of
-                raise_on_failure.
+                raise_on_failure, and so does a launch that is not narrowed
+                and that every candidate's config refused.
             exceptions.ManagedJobReachedMaxRetriesError: This will be raised
                 when all prechecks passed but the maximum number of retries is
                 reached for `sky.launch`. The failure of `sky.launch` can be
@@ -1806,7 +1814,11 @@ class StrategyExecutor:
                             logger.error(
                                 'Failure happened before provisioning. '
                                 f'Failover reasons: {reasons_str}')
-                            if raise_on_failure:
+                            # Refused by config on every candidate: no retry
+                            # can succeed. A narrowed launch returns, so that
+                            # recovery goes on to the full search.
+                            if raise_on_failure or (e.refused_by_config() and
+                                                    not narrowed):
                                 raise exceptions.ProvisionPrechecksError(
                                     reasons)
                             return None
@@ -2127,9 +2139,11 @@ class FailoverStrategyExecutor(StrategyExecutor):
                       max_retry: Optional[int] = 3,
                       raise_on_failure: bool = True,
                       recovery: bool = False,
-                      reattach_only: bool = False) -> Optional[float]:
+                      reattach_only: bool = False,
+                      narrowed: bool = False) -> Optional[float]:
         job_submitted_at = await super()._launch(max_retry, raise_on_failure,
-                                                 recovery, reattach_only)
+                                                 recovery, reattach_only,
+                                                 narrowed)
         if job_submitted_at is not None and self.cluster_name is not None:
             # Only record the cloud/region if the launch is successful.
             handle = await asyncio.to_thread(
@@ -2184,7 +2198,8 @@ class FailoverStrategyExecutor(StrategyExecutor):
                 task.set_resources({new_resources})
                 # Not using self.launch to avoid the retry until up logic.
                 job_submitted_at = await self._launch(raise_on_failure=False,
-                                                      recovery=True)
+                                                      recovery=True,
+                                                      narrowed=True)
                 # Restore the original dag, i.e. reset the region constraint.
                 task.set_resources(original_resources)
                 if job_submitted_at is not None:
@@ -2274,7 +2289,8 @@ class EagerFailoverStrategyExecutor(FailoverStrategyExecutor):
                 }
                 # Not using self.launch to avoid the retry until up logic.
                 job_submitted_at = await self._launch(raise_on_failure=False,
-                                                      recovery=True)
+                                                      recovery=True,
+                                                      narrowed=True)
                 task.blocked_resources = None
                 if job_submitted_at is not None:
                     return job_submitted_at

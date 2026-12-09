@@ -62,9 +62,8 @@ def test_is_oom_failure_still_reads_the_reason_before_the_output():
 # ---------------------------------------------------------------------------
 
 
-def _make_bare_executor():
-    executor = recovery_strategy.StrategyExecutor.__new__(
-        recovery_strategy.StrategyExecutor)
+def _make_bare_executor(cls=recovery_strategy.StrategyExecutor):
+    executor = cls.__new__(cls)
     return executor
 
 
@@ -253,9 +252,9 @@ async def test_wait_for_parked_request_raises_on_persistent_poll_errors(
     executor._cancel_launch_request.assert_not_awaited()
 
 
-def _make_launch_executor():
+def _make_launch_executor(cls=recovery_strategy.StrategyExecutor):
     """Build a minimally-initialized StrategyExecutor for _launch tests."""
-    executor = _make_bare_executor()
+    executor = _make_bare_executor(cls)
     executor.job_id = 1
     executor.max_restarts_on_errors = 0
     executor.restart_cnt_on_failure = 0
@@ -1340,7 +1339,8 @@ async def test_reattach_launch_lookup_failure_keeps_looking(monkeypatch):
     executor._launch.assert_awaited_once_with(max_retry=None,
                                               raise_on_failure=False,
                                               recovery=False,
-                                              reattach_only=True)
+                                              reattach_only=True,
+                                              narrowed=True)
 
 
 @pytest.mark.asyncio
@@ -1690,10 +1690,12 @@ async def test_failover_launch_forwards_reattach_only(monkeypatch):
     monkeypatch.setattr(recovery_strategy.StrategyExecutor, '_launch',
                         base_launch)
 
-    assert await executor._launch(
-        max_retry=1, raise_on_failure=False, recovery=True,
-        reattach_only=True) is None
-    base_launch.assert_awaited_once_with(1, False, True, True)
+    assert await executor._launch(max_retry=1,
+                                  raise_on_failure=False,
+                                  recovery=True,
+                                  reattach_only=True,
+                                  narrowed=True) is None
+    base_launch.assert_awaited_once_with(1, False, True, True, True)
 
 
 @pytest.mark.asyncio
@@ -2503,3 +2505,107 @@ async def test_launch_instance_links_filter_by_cluster_name_on_cloud(
     url = update_links.await_args.args[2]['GCP Instances']
     assert f'ray-cluster-name_3A{name_on_cloud}_5C' in url
     assert executor.cluster_name not in url
+
+
+def _refused(*histories):
+    """The launch error when every candidate's config refused it."""
+    return _through_request_store(
+        exceptions.ResourcesUnavailableError(
+            'Failed to provision all possible launchable resources.',
+            failover_history=list(histories)))
+
+
+_REFUSAL = exceptions.InvalidCloudConfigs(
+    "Invalid pod_config. Details: Validation error in spec.bogus: 'bogus'")
+
+
+@pytest.mark.parametrize('raise_on_failure', [True, False])
+@pytest.mark.asyncio
+async def test_config_refused_launch_fails_prechecks(monkeypatch,
+                                                     raise_on_failure):
+    """A first launch and a full recovery launch fail instead of retrying."""
+    executor = _make_launch_executor()
+    _patch_launch_environment(monkeypatch)
+    executor._refresh_priority_from_persisted_dag = mock.AsyncMock()
+    executor._await_launch_request = mock.AsyncMock(
+        side_effect=[_refused(_REFUSAL, _REFUSAL)])
+
+    with pytest.raises(exceptions.ProvisionPrechecksError) as e:
+        await executor._launch(max_retry=None,
+                               raise_on_failure=raise_on_failure,
+                               recovery=not raise_on_failure)
+    assert [str(r) for r in e.value.reasons] == [str(_REFUSAL)] * 2
+
+
+@pytest.mark.asyncio
+async def test_config_refused_narrowed_launch_returns_none(monkeypatch):
+    """A narrowed recovery step leaves the verdict to the full launch."""
+    executor = _make_launch_executor()
+    _patch_launch_environment(monkeypatch)
+    executor._refresh_priority_from_persisted_dag = mock.AsyncMock()
+    executor._await_launch_request = mock.AsyncMock(
+        side_effect=[_refused(_REFUSAL)])
+
+    assert await executor._launch(
+        max_retry=None, raise_on_failure=False, recovery=True,
+        narrowed=True) is None
+
+
+@pytest.mark.asyncio
+async def test_config_refused_and_unavailable_retries(monkeypatch):
+    """Capacity may free up where the config was not refused: keep waiting."""
+    executor = _make_launch_executor()
+    patches = _patch_launch_environment(monkeypatch)
+    executor._refresh_priority_from_persisted_dag = mock.AsyncMock()
+    executor._await_launch_request = mock.AsyncMock(side_effect=[
+        _refused(_REFUSAL, exceptions.ResourcesUnavailableError('no room')),
+        None
+    ])
+
+    assert await executor._launch(max_retry=None,
+                                  raise_on_failure=False,
+                                  recovery=True) == 123.45
+    assert _codes(
+        patches.set_backoff_pending) == ['launch_retry:resources_unavailable']
+
+
+def _failover_executor(cls):
+    executor = _make_launch_executor(cls)
+    executor._try_cancel_jobs = mock.AsyncMock()
+    executor._refresh_priority_from_persisted_dag = mock.AsyncMock()
+    task = mock.MagicMock()
+    task.resources = {'original'}
+    executor.dag.tasks = [task]
+    return executor, task
+
+
+@pytest.mark.asyncio
+async def test_failover_recover_refused_in_last_region_tries_everywhere(
+        monkeypatch):
+    """Step 1 (last region only) refused goes on to step 3; refused there
+    too fails the job, with the task's resources restored."""
+    _patch_launch_environment(monkeypatch)
+    executor, task = _failover_executor(
+        recovery_strategy.FailoverStrategyExecutor)
+    executor._launched_resources = mock.MagicMock()
+    executor._await_launch_request = mock.AsyncMock(
+        side_effect=[_refused(_REFUSAL), _refused(_REFUSAL)])
+
+    with pytest.raises(exceptions.ProvisionPrechecksError):
+        await asyncio.wait_for(executor.recover(), timeout=10)
+    assert executor._await_launch_request.await_count == 2
+    executor._cleanup_cluster.assert_called_once()
+    assert task.set_resources.call_args_list[-1] == mock.call({'original'})
+
+
+@pytest.mark.asyncio
+async def test_eager_recover_refused_everywhere_fails(monkeypatch):
+    _patch_launch_environment(monkeypatch)
+    executor, _ = _failover_executor(
+        recovery_strategy.EagerFailoverStrategyExecutor)
+    executor._launched_resources = None
+    executor._await_launch_request = mock.AsyncMock(
+        side_effect=[_refused(_REFUSAL)])
+
+    with pytest.raises(exceptions.ProvisionPrechecksError):
+        await asyncio.wait_for(executor.recover(), timeout=10)

@@ -1210,3 +1210,230 @@ class TestSlurmRefusalOnRelaunch:
             exceptions.ProvisionUnsupportedError
         ]
         assert 'instead of the 4 requested' in str(result)
+
+
+class _RegionResources:
+    """The parts of a region-pinned launchable Resources (as the optimizer
+    gives one per region or Kubernetes context) that the failover loops use.
+    Blocking matches as the real Resources does."""
+
+    def __init__(self, cloud, region, zone=None):
+        self.cloud = cloud
+        self.region = region
+        self._region = region
+        self.zone = zone
+        self._zone = zone
+        self.ports = None
+        self.use_spot = False
+        self.instance_type = '2CPU--8GB'
+        self.accelerators = None
+
+    def assert_launchable(self):
+        return self
+
+    def copy(self, **kwargs):
+        return _RegionResources(kwargs.get('cloud', self.cloud),
+                                kwargs.get('region', self.region),
+                                kwargs.get('zone', self.zone))
+
+    def should_be_blocked_by(self, blocked):
+        return resources.Resources.should_be_blocked_by(self, blocked)
+
+    def valid_on_region_zones(self, region, zones):
+        del region, zones
+        return True
+
+
+class TestConfigRefusalFailover:
+    """A region's (or context's) config refusal, with the real _retry_zones,
+    _yield_zones and blocked-resources filter."""
+
+    _CONTEXTS = ['ctx-a', 'ctx-b']
+
+    @staticmethod
+    def _refusal(region):
+        return exceptions.InvalidCloudConfigs(
+            f'Invalid pod_config for {region}. Details: bad field')
+
+    def _launch(self, tmp_path, refused, prev_status=None, with_dag=True):
+        provisioner = object.__new__(cloud_vm_ray_backend.RetryingVmProvisioner)
+        provisioner._blocked_resources = set()  # pylint: disable=protected-access
+        provisioner._extra_launch_context = None  # pylint: disable=protected-access
+        provisioner._is_launched_by_jobs_controller = False  # pylint: disable=protected-access
+        provisioner._local_wheel_path = MagicMock()  # pylint: disable=protected-access
+        provisioner._wheel_hash = 'h'  # pylint: disable=protected-access
+        provisioner._is_managed = False  # pylint: disable=protected-access
+        provisioner._requested_features = set()  # pylint: disable=protected-access
+        provisioner._optimize_target = MagicMock() if with_dag else None  # pylint: disable=protected-access
+        provisioner.log_dir = str(tmp_path)
+        cloud = MagicMock()
+        cloud.PROVISIONER_VERSION = clouds.ProvisionerVersion.SKYPILOT
+        cloud.OPEN_PORTS_VERSION = clouds.OpenPortsVersion.UPDATABLE
+        cloud.check_quota_available.return_value = True
+        cloud.yield_cloud_specific_failover_overrides.return_value = [None]
+        cloud.zones_provision_loop.side_effect = lambda **kwargs: iter([None])
+        cloud.is_same_cloud.return_value = True
+        task_mock = MagicMock()
+        task_mock.is_controller_task.return_value = False
+        task_mock.num_nodes = 1
+        dag = MagicMock()
+        dag.tasks = [task_mock]
+        provisioner._dag = dag if with_dag else None  # pylint: disable=protected-access
+
+        def optimize(dag_arg, minimize, blocked_resources):
+            del minimize
+            candidates = cloud_vm_ray_backend.optimizer.  \
+                _filter_out_blocked_launchable_resources(  # pylint: disable=protected-access
+                    [_RegionResources(cloud, c) for c in self._CONTEXTS],
+                    blocked_resources)
+            if not candidates:
+                raise exceptions.ResourcesUnavailableError('nothing left')
+            task_mock.best_resources = candidates[0]
+            return dag_arg
+
+        def write_cluster_config(to_provision, *args, **kwargs):
+            del args, kwargs
+            if to_provision.region in refused:
+                raise self._refusal(to_provision.region)
+            return {'ray': 'c.yaml', 'cluster_name_on_cloud': 'c-1234'}
+
+        config = cloud_vm_ray_backend.RetryingVmProvisioner.ToProvisionConfig(
+            'c',
+            _RegionResources(cloud, self._CONTEXTS[0], zone='z'),
+            1,
+            prev_status,
+            MagicMock(),
+            prev_cluster_ever_up=prev_status
+            not in (None, status_lib.ClusterStatus.INIT),
+            prev_config_hash=None)
+        bulk_provision = MagicMock(return_value=MagicMock())
+        with patch.object(cloud_vm_ray_backend.optimizer.Optimizer,
+                          'optimize',
+                          side_effect=optimize), \
+                patch.object(cloud_vm_ray_backend,
+                             '_format_provision_failure_blocks',
+                             side_effect=lambda failures: '\n'.join(
+                                 str(e) for e in failures.values())), \
+                patch.object(cloud_vm_ray_backend,
+                             '_get_cluster_config_template',
+                             return_value='t.j2'), \
+                patch('sky.provision.get_registered_provisioner',
+                      return_value=None), \
+                patch.object(backend_utils, 'write_cluster_config',
+                             side_effect=write_cluster_config), \
+                patch.object(cloud_vm_ray_backend,
+                             'CloudVmRayResourceHandle',
+                             side_effect=lambda **kwargs: MagicMock()), \
+                patch.object(cloud_vm_ray_backend, 'global_user_state'), \
+                patch.object(cloud_vm_ray_backend, 'CloudVmRayBackend'), \
+                patch.object(cloud_vm_ray_backend.provisioner,
+                             'bulk_provision', bulk_provision):
+            try:
+                result = provisioner.provision_with_retries(
+                    task_mock,
+                    config,
+                    dryrun=False,
+                    stream_logs=False,
+                    skip_unnecessary_provisioning=False)
+            except Exception as e:  # pylint: disable=broad-except
+                result = e
+        launched = [c.args[1].name for c in bulk_provision.call_args_list]
+        return result, launched
+
+    def test_refused_context_fails_over_to_the_next(self, tmp_path):
+        result, launched = self._launch(tmp_path, refused={'ctx-a'})
+        assert launched == ['ctx-b']
+        assert not isinstance(result, Exception), result
+
+    def test_refused_everywhere_is_refused_by_config(self, tmp_path):
+        result, launched = self._launch(tmp_path, refused=set(self._CONTEXTS))
+        assert launched == []
+        assert isinstance(result, exceptions.ResourcesUnavailableError)
+        assert not result.no_failover
+        assert [type(e) for e in result.failover_history] == [
+            exceptions.InvalidCloudConfigs, exceptions.InvalidCloudConfigs
+        ]
+        assert result.refused_by_config()
+        assert str(self._refusal('ctx-b')) in str(result)
+
+    def test_stopped_cluster_reports_the_refusal(self, tmp_path):
+        result, launched = self._launch(
+            tmp_path,
+            refused={'ctx-a'},
+            prev_status=status_lib.ClusterStatus.STOPPED)
+        assert launched == []
+        assert isinstance(result, exceptions.ResourcesUnavailableError)
+        assert result.no_failover
+        assert str(self._refusal('ctx-a')) in str(result)
+        assert result.refused_by_config()
+
+    def test_without_a_dag_the_refusal_keeps_the_record(self, tmp_path):
+        # no_failover keeps the cluster record (sky start of an INIT cluster).
+        result, launched = self._launch(
+            tmp_path,
+            refused={'ctx-a'},
+            prev_status=status_lib.ClusterStatus.INIT,
+            with_dag=False)
+        assert launched == []
+        assert isinstance(result, exceptions.ResourcesUnavailableError)
+        assert result.no_failover
+        assert result.refused_by_config()
+
+
+class TestRetryUntilUpOnConfigRefusal:
+    """--retry-until-up waits for capacity, never for a config refusal."""
+
+    @staticmethod
+    def _provision(error, retry_until_up=True):
+        backend = object.__new__(cloud_vm_ray_backend.CloudVmRayBackend)
+        backend._dag = MagicMock()  # pylint: disable=protected-access
+        backend._optimize_target = MagicMock()  # pylint: disable=protected-access
+        backend._requested_features = set()  # pylint: disable=protected-access
+        backend._is_managed = False  # pylint: disable=protected-access
+        backend._extra_launch_context = None  # pylint: disable=protected-access
+        backend._is_launched_by_jobs_controller = False  # pylint: disable=protected-access
+        backend.log_dir = '/tmp'
+        backend._check_existing_cluster = MagicMock(  # pylint: disable=protected-access
+            return_value=MagicMock(prev_cluster_status=None))
+        backend._maybe_clear_external_cluster_failures = MagicMock()  # pylint: disable=protected-access
+        provisioner = MagicMock(log_dir='/tmp')
+        provisioner.provision_with_retries.side_effect = error
+        task_mock = MagicMock()
+        task_mock.num_nodes = 1
+        task_mock.resources = {'1x Kubernetes'}
+        with patch.object(cloud_vm_ray_backend.lock_events,
+                          'DistributedLockEvent'), \
+                patch.object(cloud_vm_ray_backend.wheel_utils,
+                             'build_sky_wheel',
+                             return_value=('w', 'h')), \
+                patch.object(cloud_vm_ray_backend, 'RetryingVmProvisioner',
+                             return_value=provisioner), \
+                patch.object(cloud_vm_ray_backend, 'global_user_state'), \
+                patch.object(cloud_vm_ray_backend, 'usage_lib'):
+            return backend._locked_provision(  # pylint: disable=protected-access
+                'lock',
+                task_mock,
+                MagicMock(),
+                dryrun=False,
+                stream_logs=False,
+                cluster_name='c',
+                retry_until_up=retry_until_up)
+
+    def test_config_refusal_fails(self):
+        refused = exceptions.ResourcesUnavailableError(
+            'refused',
+            failover_history=[exceptions.InvalidCloudConfigs('bad pod_config')])
+        with pytest.raises(exceptions.ResourcesUnavailableError) as e:
+            self._provision(refused)
+        assert e.value.refused_by_config()
+        assert '--retry-until-up' not in str(e.value)
+
+    def test_capacity_failure_retries(self):
+        unavailable = exceptions.ResourcesUnavailableError(
+            'no room',
+            failover_history=[
+                exceptions.InvalidCloudConfigs('bad pod_config'),
+                exceptions.ResourcesUnavailableError('no room')
+            ])
+        with pytest.raises(exceptions.ExecutionRetryableError):
+            self._provision(unavailable)

@@ -360,7 +360,7 @@ class TestAutodownUnsupportedUnderNone:
 
 class TestCheckedAtSubmit:
     """jobs launch / serve up refuse what the cluster launch would refuse, so
-    the controller does not retry a refused launch forever."""
+    a refused job or service fails before it is queued."""
 
     def _resources_on(self,
                       task_config=None,
@@ -1053,7 +1053,7 @@ class TestKubeconfigUploadNeedsAdmin:
                            return_value=None), \
                 mock.patch.object(backend_utils, 'write_cluster_config',
                                   side_effect=refusal.value), \
-                pytest.raises(exceptions.ResourcesUnavailableError,
+                pytest.raises(exceptions.InvalidCloudConfigs,
                               match='only an admin'):
             provisioner._retry_zones(  # pylint: disable=protected-access
                 to_provision,
