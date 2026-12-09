@@ -520,3 +520,32 @@ def test_resolve_rounds_up_named_count(source):
     assert request is not None
     assert (request.resource_key, request.count) == ('nvidia.com/mig-1g.10gb',
                                                      2)
+
+
+def _list_rtx_pro_6000(context: str, labels: Dict[str, str],
+                       capacity: Dict[str, str],
+                       allocatable: Dict[str, str]) -> List[NodeAccelerator]:
+    del context, capacity, labels
+    return [
+        NodeAccelerator(
+            name='RTXPRO6000',
+            resource_key='nvidia.com/gpu',
+            capacity=int(allocatable['nvidia.com/gpu']),
+            allocatable=int(allocatable['nvidia.com/gpu']),
+            label_key=_PRODUCT_LABEL,
+            label_value='NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition')
+    ]
+
+
+def test_resolve_matches_alias_of_listed_name():
+    node = _node(
+        'rtx', {_PRODUCT_LABEL: 'NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition'},
+        {'nvidia.com/gpu': '1'})
+    plugin_extensions.AcceleratorSource.register(_list_rtx_pro_6000)
+    try:
+        request = kubernetes_utils.resolve_accelerator_request(
+            _CONTEXT, 'RTXPRO-6000-BLACKWELL-SERVER-EDITION', 1, nodes=[node])
+    finally:
+        plugin_extensions.AcceleratorSource.unregister()
+    assert request is not None
+    assert (request.name, request.count) == ('RTXPRO6000', 1)
