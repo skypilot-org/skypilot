@@ -50,6 +50,9 @@ class NodeAccelerator:
             for a whole accelerator. A request for a fraction of parent, e.g.
             'H100:0.5', is served by the smallest part whose fraction is at
             least the requested one.
+        compute_units: The number of compute units a part has, or None if
+            unknown. Of parts with the same fraction, one with the fewest
+            compute_units serves a fractional request.
     """
     name: str
     resource_key: str
@@ -59,6 +62,7 @@ class NodeAccelerator:
     label_value: str
     parent: Optional[str] = None
     fraction: Optional[float] = None
+    compute_units: Optional[int] = None
 
 
 # Function signature:

@@ -548,3 +548,44 @@ def test_resolve_does_not_leave_slice_request_to_default_nodes():
     assert request is not None
     assert request.name == 'H100-80GB-MIG-1g.10gb'
     assert request.count == 2
+
+
+def _list_equal_fraction_parts(
+        context: str, labels: Dict[str, str], capacity: Dict[str, str],
+        allocatable: Dict[str, str]) -> List[NodeAccelerator]:
+    """Lists 1g.20gb and 2g.20gb slices, which are both a quarter of an H100's
+    memory, with 1 and 2 compute units."""
+    del context, labels
+    return [
+        NodeAccelerator(name=f'H100-80GB-MIG-{profile}',
+                        resource_key=f'nvidia.com/mig-{profile}',
+                        capacity=int(capacity[f'nvidia.com/mig-{profile}']),
+                        allocatable=int(
+                            allocatable[f'nvidia.com/mig-{profile}']),
+                        label_key=_PRODUCT_LABEL,
+                        label_value='NVIDIA-H100-80GB-HBM3',
+                        parent='H100-80GB',
+                        fraction=0.25,
+                        compute_units=units)
+        for profile, units in (('1g.20gb', 1), ('2g.20gb', 2))
+    ]
+
+
+@pytest.mark.parametrize('one_g,two_g', [('1', '3'), ('3', '3'), ('4', '3')])
+def test_resolve_prefers_part_with_fewest_compute_units(one_g, two_g):
+    nodes = [
+        _node('h100', {_PRODUCT_LABEL: 'NVIDIA-H100-80GB-HBM3'}, {
+            'nvidia.com/mig-1g.20gb': one_g,
+            'nvidia.com/mig-2g.20gb': two_g,
+        })
+    ]
+    plugin_extensions.AcceleratorSource.register(_list_equal_fraction_parts)
+    try:
+        request = kubernetes_utils.resolve_accelerator_request(_CONTEXT,
+                                                               'H100',
+                                                               0.25,
+                                                               nodes=nodes)
+    finally:
+        plugin_extensions.AcceleratorSource.unregister()
+    assert request is not None
+    assert request.resource_key == 'nvidia.com/mig-1g.20gb'

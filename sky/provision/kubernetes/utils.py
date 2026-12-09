@@ -3416,7 +3416,8 @@ def resolve_accelerator_request(
 
     An integer count of an accelerator the source lists by name is requested
     as is. A count below 1 of an accelerator the source lists parts of is
-    served by one of the smallest parts whose fraction is at least acc_count.
+    served by one of the smallest parts whose fraction is at least acc_count,
+    with the fewest compute units.
     Any other fractional count is served by whole accelerators, rounded up.
     An accelerator the source lists with zero capacity and zero allocatable
     does not exist on the node. A request for whole accelerators that no
@@ -3464,6 +3465,15 @@ def resolve_accelerator_request(
     if parts:
         smallest = min(acc.fraction for acc in parts if acc.fraction)
         candidates = [acc for acc in parts if acc.fraction == smallest]
+        units = [
+            acc.compute_units
+            for acc in candidates
+            if acc.compute_units is not None
+        ]
+        if units:
+            candidates = [
+                acc for acc in candidates if acc.compute_units == min(units)
+            ]
         count = 1
     elif whole:
         candidates, count = whole, math.ceil(acc_count)
