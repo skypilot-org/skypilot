@@ -3394,6 +3394,19 @@ def get_node_accelerators(
         node.status.allocatable or {})
 
 
+def _node_has_labeled_accelerator(label_formatter: GPULabelFormatter,
+                                  node: 'V1Node', acc_type: str) -> bool:
+    """Returns whether the node's accelerator label names acc_type."""
+    for label, value in (node.metadata.labels or {}).items():
+        if not label_formatter.match_label_key(label):
+            continue
+        accelerator = label_formatter.get_accelerator_from_label_value(value)
+        if _accelerator_name_matches(
+                acc_type, [value.lower(), accelerator.lower()]):
+            return True
+    return False
+
+
 def resolve_accelerator_request(
         context: Optional[str],
         acc_type: str,
@@ -3408,7 +3421,8 @@ def resolve_accelerator_request(
     An accelerator the source lists with zero capacity and zero allocatable
     does not exist on the node. A request for whole accelerators that no
     listed node has enough of is left to the default resolution if a node
-    the source does not list has enough of the resource.
+    the source does not list is labeled with acc_type and has enough of the
+    resource.
 
     Returns:
         The request, or None if no source is registered or the source lists
@@ -3468,13 +3482,16 @@ def resolve_accelerator_request(
                              key=lambda item:
                              (max(acc.allocatable for acc in item[1]) >= count,
                               sum(acc.allocatable for acc in item[1]), item[0]))
-    if group[0].parent is None and max(
-            acc.allocatable for acc in group) < count and any(
+    if group[0].parent is None and max(acc.allocatable
+                                       for acc in group) < count:
+        label_formatter, _ = detect_gpu_label_formatter_from_nodes(nodes)
+        if label_formatter is not None and any(
                 get_node_accelerators(context, node) is None and
-                get_node_accelerator_count(context, node.status.allocatable or
-                                           {}, resource_key) >= count
+                _node_has_labeled_accelerator(label_formatter, node, acc_type)
+                and get_node_accelerator_count(context, node.status.allocatable
+                                               or {}, resource_key) >= count
                 for node in nodes):
-        return None
+            return None
     return AcceleratorRequest(name=name,
                               resource_key=resource_key,
                               count=count,

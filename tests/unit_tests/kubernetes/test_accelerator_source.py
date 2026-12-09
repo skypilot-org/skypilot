@@ -457,6 +457,23 @@ def test_filter_nodes_falls_back_to_default_nodes(mixed_whole_source):
     assert [n.metadata.name for n in result.candidate_nodes] == ['default-node']
 
 
+def test_resolve_keeps_whole_request_when_only_other_default_gpus_fit(
+        mixed_whole_source):
+    del mixed_whole_source
+    nodes = [
+        _mixed_and_default_nodes('8')[0],
+        _node('a100-node', {_PRODUCT_LABEL: 'NVIDIA-A100-SXM4-80GB'},
+              {'nvidia.com/gpu': '8'}),
+    ]
+    request = kubernetes_utils.resolve_accelerator_request(_CONTEXT,
+                                                           'H100',
+                                                           2,
+                                                           nodes=nodes)
+    assert request is not None
+    assert request.count == 2
+    assert request.label_values == ['NVIDIA-H100-80GB-HBM3']
+
+
 def _list_single_slice(
         context: str, labels: Dict[str, str], capacity: Dict[str, str],
         allocatable: Dict[str, str]) -> Optional[List[NodeAccelerator]]:
