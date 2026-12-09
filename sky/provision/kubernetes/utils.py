@@ -3468,7 +3468,7 @@ def resolve_accelerator_request(
         units = [
             acc.compute_units
             for acc in candidates
-            if acc.compute_units is not None
+            if acc.compute_units is not None and acc.allocatable > 0
         ]
         if units:
             candidates = [

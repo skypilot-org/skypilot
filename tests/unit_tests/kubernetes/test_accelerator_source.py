@@ -589,3 +589,23 @@ def test_resolve_prefers_part_with_fewest_compute_units(one_g, two_g):
         plugin_extensions.AcceleratorSource.unregister()
     assert request is not None
     assert request.resource_key == 'nvidia.com/mig-1g.20gb'
+
+
+def test_resolve_skips_fewest_compute_units_without_allocatable():
+    node = _node('h100', {_PRODUCT_LABEL: 'NVIDIA-H100-80GB-HBM3'}, {
+        'nvidia.com/mig-1g.20gb': '4',
+        'nvidia.com/mig-2g.20gb': '3',
+    })
+    node.status.allocatable = {
+        **node.status.allocatable, 'nvidia.com/mig-1g.20gb': '0'
+    }
+    plugin_extensions.AcceleratorSource.register(_list_equal_fraction_parts)
+    try:
+        request = kubernetes_utils.resolve_accelerator_request(_CONTEXT,
+                                                               'H100',
+                                                               0.25,
+                                                               nodes=[node])
+    finally:
+        plugin_extensions.AcceleratorSource.unregister()
+    assert request is not None
+    assert request.resource_key == 'nvidia.com/mig-2g.20gb'
