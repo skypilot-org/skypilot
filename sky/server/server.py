@@ -1719,10 +1719,8 @@ def handle_invalid_user_id_error(request: fastapi.Request,
 @app.exception_handler(exceptions.WorkspaceCheckUndecidedError)
 def handle_workspace_check_undecided_error(
         request: fastapi.Request, e: exceptions.WorkspaceCheckUndecidedError):
-    # The same retryable 503 the RBAC middleware answers when it cannot decide
-    # in time. The request was never stored, so the client can resend it.
     logger.error(f'{request.method} {request.url.path}: {e}')
-    return db_lookup.db_timeout_response(request)
+    return db_lookup.permission_check_undecided_response(request)
 
 
 @app.exception_handler(exceptions.ConcurrentWorkerExhaustedError)

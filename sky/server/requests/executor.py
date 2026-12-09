@@ -2021,6 +2021,9 @@ async def prepare_request_async(
     """Prepare a request for execution.
 
     ``active_workspace``: see `schedule_request_async`.
+
+    Raises:
+        exceptions.WorkspaceCheckUndecidedError: see `schedule_request_async`.
     """
     caller_usage.mark_request_scheduled()
     user_id = await _stamp_request_body_async(request_body, auth_user,
@@ -2103,6 +2106,14 @@ async def schedule_request_async(
             it as the request's `active_workspace`, over any client value.
             Ignored for any other request; None runs it in the default
             workspace.
+
+    Raises:
+        exceptions.WorkspaceCheckUndecidedError: whether a request to a
+            workspace-independent route skips the workspace check could not
+            be decided. Like `exceptions.ConcurrentWorkerExhaustedError`, let
+            it propagate out of the route handler, where the API server turns
+            it into a retryable 503: a handler that catches Exception makes it
+            a 500, and scheduling from a background task loses it.
     """
     caller_usage.mark_request_scheduled()
     user_id = await _stamp_request_body_async(request_body, auth_user,

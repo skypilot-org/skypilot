@@ -48,6 +48,7 @@ from sky.server import server
 from sky.server.auth import db_lookup
 from sky.server.requests import threads
 from sky.skylet import constants
+from sky.users import permission
 
 # Lookups sleep _SLOW_DB_SECONDS while the deadline is patched to
 # _DEADLINE_SECONDS, so every "slow DB" test trips the deadline quickly and
@@ -219,7 +220,9 @@ class TestRBACDeadline:
 
         with mock.patch(
                 'sky.users.permission.permission_service') as perm_service:
-            perm_service.authorize_endpoint = _slow(False)
+            perm_service.authorize_endpoint = _slow(
+                permission.EndpointAuthorization(blocked=False,
+                                                 skip_workspace_check=False))
             response = await middleware.dispatch(mock_request,
                                                  call_next_sentinel)
 

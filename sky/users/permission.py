@@ -2497,10 +2497,18 @@ def register_permission_authorizer(
     fast. It should answer from memory, or bound its own latency well below
     that deadline: a call that overruns it fails the request with a
     retryable 503 and keeps an auth executor thread busy until it returns.
-    It is asked about each permission at most once per request. Anything
+    On a request the RBAC check lets through, the check and the
+    workspace-check skip share its answers, so it is asked about each
+    permission once for the user the request runs as. An impersonated
+    request also asks about the impersonating caller, and one scheduled
+    without the RBAC check's decision is asked again then. Anything
     but True, including an exception, refuses the route; an exception while
     deciding whether a workspace-independent request skips the workspace
-    check fails that request with a retryable 503. Pass None to unregister.
+    check fails that request with
+    `exceptions.WorkspaceCheckUndecidedError`, a retryable 503. Route
+    handlers must let that error propagate, as they do
+    `exceptions.ConcurrentWorkerExhaustedError`: one that catches Exception
+    turns it into a 500. Pass None to unregister.
     """
     global _permission_authorizer
     _permission_authorizer = authorizer
