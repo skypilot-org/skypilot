@@ -455,3 +455,44 @@ def test_filter_nodes_falls_back_to_default_nodes(mixed_whole_source):
         result = kubernetes_utils._filter_nodes_by_accelerator(
             _CONTEXT, nodes, 'H100', 2)
     assert [n.metadata.name for n in result.candidate_nodes] == ['default-node']
+
+
+def _list_single_slice(
+        context: str, labels: Dict[str, str], capacity: Dict[str, str],
+        allocatable: Dict[str, str]) -> Optional[List[NodeAccelerator]]:
+    """Lists the 'H100-80GB-MIG-1g.10gb' slices of nodes with the single MIG
+    strategy, which the node advertises as nvidia.com/gpu."""
+    del context
+    if labels.get(_MIG_STRATEGY_LABEL) != 'single':
+        return None
+    return [
+        NodeAccelerator(name='H100-80GB-MIG-1g.10gb',
+                        resource_key='nvidia.com/gpu',
+                        capacity=int(capacity['nvidia.com/gpu']),
+                        allocatable=int(allocatable['nvidia.com/gpu']),
+                        label_key=_PRODUCT_LABEL,
+                        label_value=labels[_PRODUCT_LABEL],
+                        parent='H100-80GB',
+                        fraction=0.125)
+    ]
+
+
+def test_resolve_does_not_leave_slice_request_to_default_nodes():
+    nodes = [
+        _node(
+            'single-node', {
+                _MIG_STRATEGY_LABEL: 'single',
+                _PRODUCT_LABEL: 'NVIDIA-H100-80GB-HBM3-MIG-1g.10gb'
+            }, {'nvidia.com/gpu': '1'}),
+        _node('default-node', {_PRODUCT_LABEL: 'NVIDIA-H100-80GB-HBM3'},
+              {'nvidia.com/gpu': '8'}),
+    ]
+    plugin_extensions.AcceleratorSource.register(_list_single_slice)
+    try:
+        request = kubernetes_utils.resolve_accelerator_request(
+            _CONTEXT, 'H100-80GB-MIG-1g.10gb', 2, nodes=nodes)
+    finally:
+        plugin_extensions.AcceleratorSource.unregister()
+    assert request is not None
+    assert request.name == 'H100-80GB-MIG-1g.10gb'
+    assert request.count == 2

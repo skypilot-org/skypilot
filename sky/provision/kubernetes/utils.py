@@ -3468,11 +3468,12 @@ def resolve_accelerator_request(
                              key=lambda item:
                              (max(acc.allocatable for acc in item[1]) >= count,
                               sum(acc.allocatable for acc in item[1]), item[0]))
-    if not parts and max(acc.allocatable for acc in group) < count and any(
-            get_node_accelerators(context, node) is None and
-            get_node_accelerator_count(context, node.status.allocatable or {},
-                                       resource_key) >= count
-            for node in nodes):
+    if group[0].parent is None and max(
+            acc.allocatable for acc in group) < count and any(
+                get_node_accelerators(context, node) is None and
+                get_node_accelerator_count(context, node.status.allocatable or
+                                           {}, resource_key) >= count
+                for node in nodes):
         return None
     return AcceleratorRequest(name=name,
                               resource_key=resource_key,
