@@ -498,20 +498,23 @@ def get_nebius_credentials(boto3_session):
     return nebius_credentials.get_frozen_credentials()
 
 
-def _ini_sections(path: str) -> List[str]:
-    """Section names of an INI file as botocore reads them; [] if unreadable."""
+def _ini_sections(path: str) -> Optional[List[str]]:
+    """Sections of an INI file; [] if missing, None if it does not parse."""
     parser = configparser.RawConfigParser()
     try:
         parser.read(os.path.expanduser(path), encoding='utf-8')
     except (configparser.Error, UnicodeDecodeError):
-        return []
+        return None
     return parser.sections()
 
 
-def _config_profiles(path: str) -> List[str]:
+def _config_profiles(path: str) -> Optional[List[str]]:
     """Profile names in an aws config file: [profile x] and [profile "x"]."""
+    sections = _ini_sections(path)
+    if sections is None:
+        return None
     names = []
-    for section in _ini_sections(path):
+    for section in sections:
         if not section.startswith('profile'):
             continue
         try:
@@ -523,15 +526,21 @@ def _config_profiles(path: str) -> List[str]:
     return names
 
 
+def _has_nebius(names: Optional[List[str]]) -> bool:
+    # A file that does not parse counts, so botocore reports the error
+    # instead of a silent switch to ~/.aws.
+    return names is None or NEBIUS_PROFILE_NAME in names
+
+
 def storage_credential_files() -> Optional[Tuple[str, str]]:
     """Returns (credentials, config) for Nebius Object Storage, or None.
 
     None means neither file carries its nebius section, and boto3 and the aws
     CLI read the [nebius] profile from ~/.aws as before. Sections are parsed
-    the way botocore parses them, so a commented-out header does not count.
+    like botocore does, so a commented-out header does not count.
     """
-    if (NEBIUS_PROFILE_NAME in _ini_sections(STORAGE_CREDENTIALS_PATH) and
-            NEBIUS_PROFILE_NAME in _config_profiles(STORAGE_CONFIG_PATH)):
+    if (_has_nebius(_ini_sections(STORAGE_CREDENTIALS_PATH)) and
+            _has_nebius(_config_profiles(STORAGE_CONFIG_PATH))):
         return STORAGE_CREDENTIALS_PATH, STORAGE_CONFIG_PATH
     return None
 
