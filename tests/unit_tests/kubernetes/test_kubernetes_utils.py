@@ -132,6 +132,14 @@ _NODE_FAILED = (r'^Failed to connect to Kubernetes cluster when trying to get '
      _NODE_TIMEOUT),
     (urllib3.exceptions.ReadTimeoutError(None, '/api/v1/nodes',
                                          'read timed out'), _NODE_TIMEOUT),
+    (urllib3.exceptions.ProxyError(
+        'Unable to connect to proxy',
+        urllib3.exceptions.ConnectTimeoutError('connect timed out')),
+     _NODE_TIMEOUT),
+    (urllib3.exceptions.ProxyError(
+        'Unable to connect to proxy',
+        urllib3.exceptions.NewConnectionError(
+            None, 'Connection refused')), _NODE_FAILED + 'Connection refused'),
     (None, _NODE_TIMEOUT),
 ])
 def test_unreachable_message_names_the_cause(unreachable_checks, reason,
@@ -165,6 +173,26 @@ def test_check_credentials_names_the_cause(monkeypatch, reason, expected):
     ok, message = utils.check_credentials('ctx')
     assert not ok
     assert re.search(expected, message), message
+
+
+@pytest.mark.parametrize('reason,expected', [
+    (urllib3.exceptions.SSLError(
+        '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'),
+     r'^Failed to get SkyPilot pods from Kubernetes cluster: '
+     r'.*CERTIFICATE_VERIFY_FAILED.*Please check'),
+    (urllib3.exceptions.ReadTimeoutError(None, '/api/v1/pods',
+                                         'read timed out'),
+     r'^Timed out trying to get SkyPilot pods from Kubernetes cluster\. '
+     r'Please check'),
+])
+def test_get_skypilot_pods_names_the_cause(monkeypatch, reason, expected):
+    core = mock.MagicMock()
+    core.list_pod_for_all_namespaces.side_effect = (
+        urllib3.exceptions.MaxRetryError(None, '/api/v1/pods', reason))
+    monkeypatch.setattr(utils.reads, 'core_api', lambda *_, **__: core)
+    with pytest.raises(exceptions.ResourcesUnavailableError) as e:
+        utils.get_skypilot_pods(context='ctx')
+    assert re.search(expected, str(e.value)), str(e.value)
 
 
 @pytest.mark.parametrize('status,headers,expected', [

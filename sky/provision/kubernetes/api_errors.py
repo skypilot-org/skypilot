@@ -100,7 +100,8 @@ def is_timeout(e: BaseException) -> bool:
     out, so its `reason` decides: a TLS error, a refused connection or a DNS
     failure is not a timeout. urllib3's `NewConnectionError` (refused, DNS)
     subclasses `ConnectTimeoutError`, hence the explicit exclusion. A
-    `MaxRetryError` without a reason counts as a timeout.
+    `MaxRetryError` without a reason counts as a timeout. A `ProxyError`
+    (kubeconfig `proxy-url`) is classified by the error it wraps.
     """
     reason: Optional[BaseException] = e
     if isinstance(e, kubernetes.max_retry_error()):
@@ -108,6 +109,8 @@ def is_timeout(e: BaseException) -> bool:
         if reason is None:
             return True
     errors = kubernetes.urllib3.exceptions
+    if isinstance(reason, errors.ProxyError):
+        reason = reason.original_error
     return (isinstance(reason, errors.TimeoutError) and
             not isinstance(reason, errors.NewConnectionError))
 
