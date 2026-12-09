@@ -141,6 +141,12 @@ def _check_kubernetes_contexts(
                      if c not in contexts and c in cached), reason
 
 
+def _same_cloud_names(a: List[str], b: List[str]) -> bool:
+    # A check stores canonical names ('AWS'); the config may spell them in any
+    # case ('aws').
+    return sorted(c.lower() for c in a) == sorted(c.lower() for c in b)
+
+
 def _get_workspace_allowed_clouds(workspace: str) -> List[str]:
     # Use allowed_clouds from config if it exists, otherwise check all
     # clouds. Also validate names with get_cloud_tuple.
@@ -366,6 +372,12 @@ def check_capabilities(
         if persist and clouds is None:
             global_user_state.set_allowed_clouds(
                 [c for c in config_allowed_cloud_names], current_workspace_name)
+        elif persist and not _same_cloud_names(
+                global_user_state.get_allowed_clouds(current_workspace_name),
+                config_allowed_cloud_names):
+            # A scoped run still prunes the cached clouds to this config, so
+            # forget the old one: changing the config back must refresh too.
+            global_user_state.set_allowed_clouds([], current_workspace_name)
 
         # Use disallowed_cloud_names for logging the clouds that will be
         # disabled because they are not included in allowed_clouds in
@@ -764,10 +776,8 @@ def get_cached_enabled_clouds_or_refresh(
         active_workspace)
     skypilot_config_allowed_clouds = _get_workspace_allowed_clouds(
         active_workspace)
-    # A check stores canonical names ('AWS'); the config may spell them in any
-    # case ('aws').
-    if (sorted(c.lower() for c in cached_allowed_clouds) != sorted(
-            c.lower() for c in skypilot_config_allowed_clouds)):
+    if not _same_cloud_names(cached_allowed_clouds,
+                             skypilot_config_allowed_clouds):
         allowed_clouds_changed = True
 
     cached_enabled_clouds = global_user_state.get_cached_enabled_clouds(

@@ -824,12 +824,44 @@ def test_scoped_check_keeps_a_pending_allowed_clouds_refresh(
         sky_check.check_capabilities(quiet=True,
                                      clouds=['aws'],
                                      workspace='default')
-        assert global_user_state.get_allowed_clouds('default') == ['AWS']
+        # Cleared, not rewritten: it still differs from the config.
+        assert global_user_state.get_allowed_clouds('default') == []
         runs.clear()
         sky_check.get_cached_enabled_clouds_or_refresh(CloudCapability.COMPUTE)
 
     assert runs
     assert global_user_state.get_allowed_clouds('default') == ['aws', 'gcp']
+
+
+def test_scoped_check_under_a_narrowed_config_keeps_the_restore_refresh(
+        tmp_path, monkeypatch):
+    """Restoring a config a scoped check pruned to must refresh again."""
+    real_get_cached_enabled_clouds = global_user_state.get_cached_enabled_clouds
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr('sky.global_user_state.get_cached_enabled_clouds',
+                        real_get_cached_enabled_clouds)
+    config = {'allowed_clouds': ['aws']}
+    monkeypatch.setattr(
+        'sky.skypilot_config.get_nested',
+        lambda keys, default_value=None: config['allowed_clouds']
+        if keys == ('allowed_clouds',) else default_value)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    _probes(monkeypatch, {repr(sky_clouds.AWS()), repr(sky_clouds.GCP())})
+    # Stored by a full check before the config was narrowed to aws.
+    global_user_state.set_enabled_clouds(['AWS', 'GCP'],
+                                         CloudCapability.COMPUTE, 'default')
+    global_user_state.set_allowed_clouds(['AWS', 'GCP'], 'default')
+
+    with skypilot_config.local_active_workspace_ctx('default'):
+        sky_check.check_capabilities(quiet=True,
+                                     clouds=['aws'],
+                                     workspace='default')
+        config['allowed_clouds'] = ['aws', 'gcp']
+        enabled = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.COMPUTE)
+
+    assert sorted(repr(c) for c in enabled) == ['AWS', 'GCP']
 
 
 def test_reader_with_lowercase_allowed_clouds_uses_the_stored_rows(
