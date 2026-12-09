@@ -11,6 +11,7 @@ import pytest
 
 from sky import clouds
 from sky import exceptions
+from sky import optimizer
 from sky import resources
 from sky import task
 from sky.backends import backend_utils
@@ -20,6 +21,7 @@ from sky.backends.cloud_vm_ray_backend import SSHTunnelInfo
 from sky.provision import common as provision_common
 from sky.skylet import constants as skylet_constants
 from sky.utils import locks
+from sky.utils import resources_utils
 from sky.utils import status_lib
 
 
@@ -983,7 +985,10 @@ class TestProvisionExistingClusterError:
     """A provisioning error on an existing cluster reaches the user."""
 
     @staticmethod
-    def _provision(prev_status, retry_zones_error=None, features_error=None):
+    def _provision(prev_status,
+                   retry_zones_error=None,
+                   features_error=None,
+                   to_provision=None):
         provisioner = object.__new__(cloud_vm_ray_backend.RetryingVmProvisioner)
         provisioner._dag = MagicMock()  # pylint: disable=protected-access
         provisioner._optimize_target = MagicMock()  # pylint: disable=protected-access
@@ -992,20 +997,23 @@ class TestProvisionExistingClusterError:
         provisioner._is_launched_by_jobs_controller = False  # pylint: disable=protected-access
         provisioner.log_dir = '/tmp'
         provisioner._retry_zones = MagicMock(side_effect=retry_zones_error)  # pylint: disable=protected-access
-        to_provision = MagicMock()
-        setattr(to_provision, 'assert_launchable', lambda: to_provision)
-        to_provision.cloud.check_features_are_supported.side_effect = (
-            features_error)
+        if to_provision is None:
+            to_provision = MagicMock()
+            setattr(to_provision, 'assert_launchable', lambda: to_provision)
+            to_provision.cloud.check_features_are_supported.side_effect = (
+                features_error)
         config = cloud_vm_ray_backend.RetryingVmProvisioner.ToProvisionConfig(
             'c1',
             to_provision,
             1,
             prev_status,
             MagicMock(),
-            prev_cluster_ever_up=prev_status is not None,
+            prev_cluster_ever_up=prev_status is not None and
+            prev_status != status_lib.ClusterStatus.INIT,
             prev_config_hash=None)
         task_mock = MagicMock()
         task_mock.is_controller_task.return_value = False
+        task_mock.num_nodes = 1
         return provisioner.provision_with_retries(
             task_mock,
             config,
@@ -1048,6 +1056,50 @@ class TestProvisionExistingClusterError:
         optimize.assert_called_once()
         assert not e.value.no_failover
 
+    def test_init_cluster_does_not_retry_unservable_regional_candidate(
+            self, monkeypatch):
+        monkeypatch.setattr(clouds.AWS, 'get_active_user_identity',
+                            classmethod(lambda cls: None))
+        monkeypatch.setattr(clouds.AWS, 'optimize_by_zone',
+                            classmethod(lambda cls: False))
+        monkeypatch.setattr(clouds.AWS, 'get_accelerators_from_instance_type',
+                            classmethod(lambda cls, instance_type: None))
+        monkeypatch.setattr(clouds.AWS, 'get_vcpus_mem_from_instance_type',
+                            classmethod(lambda cls, instance_type: (2, 8)))
+        launched = resources.Resources(cloud=clouds.AWS(),
+                                       instance_type='m5.large',
+                                       region='us-east-1',
+                                       zone='us-east-1a')
+        region = clouds.Region('us-east-1').set_zones([
+            clouds.Zone(name='us-east-1a'),
+            clouds.Zone(name='us-east-1b'),
+        ])
+        monkeypatch.setattr(resources.Resources,
+                            'get_valid_regions_for_launchable',
+                            lambda self: [region])
+        candidates = resources_utils.make_launchables_for_valid_region_zones(
+            launched.copy(zone=None))
+        assert [candidate.zone for candidate in candidates] == [None]
+
+        def reoptimize(dag, minimize, blocked_resources):
+            del dag, minimize
+            remaining = optimizer._filter_out_blocked_launchable_resources(  # pylint: disable=protected-access
+                candidates, blocked_resources)
+            assert not remaining
+            raise exceptions.ResourcesUnavailableError('nothing left')
+
+        refusal = exceptions.ProvisionUnsupportedError('request rejected')
+        with patch.object(optimizer.Optimizer,
+                          'optimize',
+                          side_effect=reoptimize) as mock_optimize:
+            with pytest.raises(exceptions.ResourcesUnavailableError,
+                               match='request rejected') as e:
+                self._provision(status_lib.ClusterStatus.INIT,
+                                retry_zones_error=refusal,
+                                to_provision=launched)
+        mock_optimize.assert_called_once()
+        assert e.value.failover_history == [refusal]
+
 
 class _PinnedResources:
     """The parts of a zone-pinned launchable Resources (as the optimizer
@@ -1083,7 +1135,11 @@ class TestSlurmRefusalOnRelaunch:
     the real _retry_zones and _yield_zones."""
 
     @staticmethod
-    def _launch(tmp_path, prev_status, attempts):
+    def _launch(tmp_path,
+                prev_status,
+                attempts,
+                requested_nodes=2,
+                partitions=('a',)):
         provisioner = object.__new__(cloud_vm_ray_backend.RetryingVmProvisioner)
         provisioner._blocked_resources = set()  # pylint: disable=protected-access
         provisioner._extra_launch_context = None  # pylint: disable=protected-access
@@ -1098,25 +1154,26 @@ class TestSlurmRefusalOnRelaunch:
         cloud.PROVISIONER_VERSION = clouds.ProvisionerVersion.SKYPILOT
         cloud.OPEN_PORTS_VERSION = clouds.OpenPortsVersion.UPDATABLE
         cloud.check_quota_available.return_value = True
+        cloud.optimize_by_zone.return_value = True
         cloud.yield_cloud_specific_failover_overrides.return_value = [None]
         cloud.zones_provision_loop.side_effect = lambda **kwargs: iter(
-            [[clouds.Zone(name='a')]])
-        # The INIT cluster was launched with 4 nodes; the task now asks for 2.
+            [[clouds.Zone(name=zone)] for zone in partitions])
         original = _PinnedResources(cloud, 'a', num_nodes=4)
         task_mock = MagicMock()
         task_mock.is_controller_task.return_value = False
-        task_mock.num_nodes = 2
+        task_mock.num_nodes = requested_nodes
         dag = MagicMock()
         dag.tasks = [task_mock]
         provisioner._dag = dag  # pylint: disable=protected-access
 
         def optimize(dag_arg, minimize, blocked_resources):
             del minimize
-            # The real filter: only partition a exists.
-            candidates = [_PinnedResources(cloud, 'a', num_nodes=2)]
-            candidates = cloud_vm_ray_backend.optimizer.  \
-                _filter_out_blocked_launchable_resources(  # pylint: disable=protected-access
-                    candidates, blocked_resources)
+            candidates = [
+                _PinnedResources(cloud, zone, num_nodes=requested_nodes)
+                for zone in partitions
+            ]
+            candidates = optimizer._filter_out_blocked_launchable_resources(  # pylint: disable=protected-access
+                candidates, blocked_resources)
             if not candidates:
                 raise exceptions.ResourcesUnavailableError('nothing left')
             task_mock.best_resources = candidates[0]
@@ -1186,6 +1243,23 @@ class TestSlurmRefusalOnRelaunch:
         assert 'sky start' not in str(result)
         assert [type(e) for e in result.failover_history
                ] == [exceptions.ProvisionUnsupportedError]
+
+    @pytest.mark.parametrize('partitions', [('a',), ('a', 'b')])
+    def test_init_cluster_refusal_blocks_only_the_unchanged_partition(
+            self, tmp_path, partitions):
+        record = MagicMock()
+        result, tried = self._launch(tmp_path,
+                                     status_lib.ClusterStatus.INIT,
+                                     [self._REFUSAL, record],
+                                     requested_nodes=4,
+                                     partitions=partitions)
+        assert tried == [(zone, 4) for zone in partitions]
+        if len(partitions) == 1:
+            assert isinstance(result, exceptions.ResourcesUnavailableError)
+            assert result.failover_history == [self._REFUSAL]
+            assert 'instead of the 4 requested' in str(result)
+        else:
+            assert result['provision_record'] is record
 
     def test_init_cluster_refusal_retries_the_partition_with_the_request(
             self, tmp_path):

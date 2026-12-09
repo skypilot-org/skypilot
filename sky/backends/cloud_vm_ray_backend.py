@@ -1975,16 +1975,29 @@ class RetryingVmProvisioner(object):
                         failover_history=failover_history) from last_error
                 # An INIT cluster should have been terminated by
                 # _retry_zones(), so it can be retried on other resources.
-                logger.info(
-                    ux_utils.retry_message(
-                        f'Retrying provisioning with requested resources: '
-                        f'{task.num_nodes}x {task.resources}'))
-                # Retry with the current, potentially "smaller" resources:
-                # to_provision == the current new resources (e.g., V100:1),
-                # which may be "smaller" than the original (V100:8).
-                # num_nodes is not part of a Resources so must be updated
-                # separately.
-                num_nodes = task.num_nodes
+                last_error = failover_history[-1]
+                if isinstance(last_error, exceptions.ProvisionUnsupportedError):
+                    resource_exceptions[to_provision] = last_error
+                    requested_nodes = task.num_nodes
+                    if isinstance(to_provision.cloud, clouds.Kubernetes):
+                        requested_nodes *= kubernetes_utils.tpu_vms_per_slice(
+                            to_provision)
+                    # The blocklist cannot distinguish different node counts.
+                    if num_nodes == requested_nodes:
+                        blocked = to_provision
+                        # Match the optimizer's candidate granularity. A
+                        # Slurm refusal only blocks the refused partition.
+                        if not (blocked.use_spot or
+                                blocked.cloud.optimize_by_zone()):
+                            blocked = blocked.copy(zone=None)
+                        _add_to_blocked_resources(self._blocked_resources,
+                                                  blocked)
+                else:
+                    logger.info(
+                        ux_utils.retry_message(
+                            f'Retrying provisioning with requested resources: '
+                            f'{task.num_nodes}x {task.resources}'))
+                # Re-optimize with the task's current resources and node count.
                 prev_cluster_status = None
                 prev_handle = None
 
