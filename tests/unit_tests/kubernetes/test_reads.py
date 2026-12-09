@@ -5,6 +5,7 @@ import io
 import json
 import threading
 from unittest import mock
+from urllib import parse
 
 import pytest
 
@@ -1035,3 +1036,96 @@ def test_in_flight_settles_followers_when_a_copy_fails(monkeypatch):
 
     assert not follower.is_alive()
     assert set(errors) == {'leader', 'follower'}
+
+
+class _PoolManager:
+    """Stands in for urllib3 under a real ApiClient: answers each request with
+    the given status and body, and records the request."""
+
+    def __init__(self, status, body):
+        self.status = status
+        self.body = body
+        self.requests = []
+        self.responses = []
+
+    def request(self, method, url, **kwargs):
+        self.requests.append((method, url, kwargs))
+        response = kubernetes.urllib3.HTTPResponse(
+            body=io.BytesIO(json.dumps(self.body).encode()),
+            status=self.status,
+            reason='test',
+            headers={'Content-Type': 'application/json'},
+            preload_content=False)
+        response.release_conn = mock.Mock()
+        self.responses.append(response)
+        return response
+
+
+@pytest.fixture
+def real_api(api, monkeypatch):
+    """Sends reads through the installed client's ApiClient, stubbing only the
+    urllib3 layer, so a change in how the client sends requests fails here.
+
+    Returns a function that sets the status and body every request gets.
+    """
+    api(None)  # Only for the fixture's other patches.
+    client = kubernetes.kubernetes.client.ApiClient(
+        kubernetes.kubernetes.client.Configuration())
+    monkeypatch.setattr(reads.kubernetes,
+                        'api_client',
+                        lambda context=None: client)
+
+    def install(status, body):
+        client.rest_client.pool_manager = _PoolManager(status, body)
+        return client.rest_client.pool_manager
+
+    return install
+
+
+def _sent_query(url, kwargs):
+    """The query parameters of a request, wherever the client put them."""
+    sent = parse.parse_qsl(parse.urlsplit(url).query)
+    # Clients before v37 pass the query to urllib3 separately.
+    sent.extend(kwargs.get('fields') or [])
+    return sent
+
+
+def test_real_client_list(real_api):
+    pool = real_api(200, _POD_LIST)
+
+    result = reads.list_objects('ctx',
+                                reads.PODS,
+                                namespace='ns',
+                                label_selector='app=web')
+
+    assert result.items == _POD_LIST['items']
+    assert result.resource_version == '42'
+    method, url, kwargs = pool.requests[0]
+    assert method == 'GET'
+    assert parse.urlsplit(url).path == '/api/v1/namespaces/ns/pods'
+    assert _sent_query(url, kwargs) == [('labelSelector', 'app=web')]
+    assert kwargs['headers']['Accept'] == 'application/json'
+    assert kwargs['preload_content'] is False
+    pool.responses[0].release_conn.assert_called_once()
+
+
+def test_real_client_404_raises_the_api_servers_error(real_api):
+    status = {'kind': 'Status', 'message': 'pods "p" not found'}
+    real_api(404, status)
+
+    assert not reads.get_object('ctx', reads.PODS, 'p', namespace='ns').items
+    with pytest.raises(kubernetes.api_exception()) as raised:
+        reads.core_api('ctx',
+                       consistency=reads.FRESH).read_namespaced_pod('p', 'ns')
+
+    assert raised.value.status == 404
+    assert json.loads(raised.value.body) == status
+
+
+def test_real_client_error_status(real_api):
+    real_api(500, {'kind': 'Status', 'message': 'boom'})
+
+    with pytest.raises(exceptions.KubeAPIUnreachableError) as raised:
+        reads.list_objects('ctx', reads.PODS, attempts=1)
+
+    assert reads.http_status(raised.value) == 500
