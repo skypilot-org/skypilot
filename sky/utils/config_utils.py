@@ -466,8 +466,11 @@ def merge_k8s_configs(
                 for term in [*base_config[key], *value]:
                     unknown = term.keys() - set(fields)
                     if unknown:
-                        raise ValueError(
-                            f'Unknown selector fields: {sorted(unknown)}')
+                        # Let provisioning block Kubernetes and retry on
+                        # another cloud, as for other invalid pod configs.
+                        raise exceptions.InvalidCloudConfigs(
+                            'Invalid pod_config: unknown nodeSelectorTerms '
+                            f'fields: {sorted(unknown)}')
                 anded_terms = []
                 for base_term in base_config[key]:
                     if not (base_term.get('matchExpressions') or

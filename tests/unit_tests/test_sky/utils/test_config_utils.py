@@ -260,7 +260,7 @@ def test_merge_k8s_configs_ands_required_node_affinity_terms():
         'matchExpressions': [pool_b, not_bad],
         'matchFields': [by_name]
     }]
-    with pytest.raises(ValueError, match='matchExpression'):
+    with pytest.raises(exceptions.InvalidCloudConfigs, match='matchExpression'):
         merged_terms([{
             'matchExpressions': [gpu]
         }], [{
