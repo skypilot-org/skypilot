@@ -2739,9 +2739,10 @@ def query_cluster_node_statuses_from_cloud(
         exceptions.ClusterStatusFetchingError: the cluster status cannot be
           fetched from the cloud provider.
     """
-    return _query_cluster_status_via_cloud_api(handle,
-                                               retry_if_missing=False,
-                                               non_terminated_only=False)
+    node_statuses = _query_cluster_status_via_cloud_api(
+        handle, retry_if_missing=False, non_terminated_only=False)
+    # Re-typed: with non_terminated_only=False a status can be None.
+    return {name: status for name, status in node_statuses.items()}
 
 
 @context_utils.cancellation_guard
@@ -2749,14 +2750,15 @@ def _query_cluster_status_via_cloud_api(
     handle: 'cloud_vm_ray_backend.CloudVmRayResourceHandle',
     retry_if_missing: bool,
     non_terminated_only: bool = True,
-) -> Dict[str, Tuple[Optional[status_lib.ClusterStatus], Optional[str]]]:
+) -> Dict[str, Tuple[status_lib.ClusterStatus, Optional[str]]]:
     """Returns a dict mapping instance/pod name to (status, reason).
 
     For the new provisioner API, keys are instance IDs (e.g., pod names
     on Kubernetes). For the legacy query_status API, keys are str(index).
 
     non_terminated_only=False (new provisioner API only) also returns
-    terminated instances, with a None status.
+    terminated instances, with a None status, although the return type does
+    not say so; only query_cluster_node_statuses_from_cloud passes it.
 
     Raises:
         exceptions.ClusterStatusFetchingError: the cluster status cannot be
