@@ -1164,4 +1164,4 @@ def test_single_capability_check_does_not_record_allowed_clouds(
                                workspace='default')
 
     # Storage was not refreshed, so the config change is still pending.
-    assert global_user_state.get_allowed_clouds('default') == []
+    assert global_user_state.get_allowed_clouds('default') == ['<stale>']
