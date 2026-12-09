@@ -141,6 +141,11 @@ def _check_kubernetes_contexts(
                      if c not in contexts and c in cached), reason
 
 
+# Stored in place of the allowed_clouds a scoped run could not record. Not a
+# cloud name, so it differs from every config, `[]` included.
+_STALE_ALLOWED_CLOUDS = ['<stale>']
+
+
 def _same_cloud_names(a: List[str], b: List[str]) -> bool:
     # A check stores canonical names ('AWS'); the config may spell them in any
     # case ('aws').
@@ -378,7 +383,8 @@ def check_capabilities(
                 config_allowed_cloud_names):
             # A scoped run still prunes the cached clouds to this config, so
             # forget the old one: changing the config back must refresh too.
-            global_user_state.set_allowed_clouds([], current_workspace_name)
+            global_user_state.set_allowed_clouds(_STALE_ALLOWED_CLOUDS,
+                                                 current_workspace_name)
 
         # Use disallowed_cloud_names for logging the clouds that will be
         # disabled because they are not included in allowed_clouds in
