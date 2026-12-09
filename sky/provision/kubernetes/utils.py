@@ -3394,17 +3394,21 @@ def get_node_accelerators(
         node.status.allocatable or {})
 
 
+def _is_accelerator_name(acc_type: str, name: str) -> bool:
+    """Returns whether acc_type is the accelerator name or its alias."""
+    requested, listed = acc_type.lower(), name.lower()
+    return (requested == listed or _ACCELERATOR_NAME_ALIASES.get(
+        requested, requested) == _ACCELERATOR_NAME_ALIASES.get(listed, listed))
+
+
 def _names_accelerator(acc_type: str, name: str) -> bool:
     """Returns whether a request for acc_type names the accelerator name: the
     name itself, its alias, or a longer name that starts with it.
 
     'H100' names 'H100-80GB', while 'H100-80GB-MIG-1g.10gb' does not.
     """
-    requested, listed = acc_type.lower(), name.lower()
-    return (requested == listed or
-            _ACCELERATOR_NAME_ALIASES.get(requested, requested)
-            == _ACCELERATOR_NAME_ALIASES.get(listed, listed) or
-            listed.startswith(f'{requested}-'))
+    return (_is_accelerator_name(acc_type, name) or
+            name.lower().startswith(f'{acc_type.lower()}-'))
 
 
 def _default_inventory_serves(context: Optional[str], node: 'V1Node',
@@ -3454,7 +3458,7 @@ def resolve_accelerator_request(
             if acc.capacity <= 0 and acc.allocatable <= 0:
                 continue
             if acc_count >= 1:
-                if acc.name.lower() == acc_type.lower():
+                if _is_accelerator_name(acc_type, acc.name):
                     named.append(acc)
             elif (acc_count < 1 and acc.parent is not None and
                   acc.fraction is not None and acc.fraction >= acc_count and
