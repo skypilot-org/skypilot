@@ -271,8 +271,17 @@ def server_worker_mem_gb() -> float:
     Raises:
         ValueError: if the override is set but is not a positive number.
     """
-    return _worker_mem_gb(constants.ENV_VAR_SERVER_UVICORN_WORKER_MEM_GB,
-                          SERVER_WORKER_MEM_GB)
+    env_var = constants.ENV_VAR_SERVER_UVICORN_WORKER_MEM_GB
+    raw = os.environ.get(env_var)
+    if raw is None or not raw.strip():
+        return SERVER_WORKER_MEM_GB
+    try:
+        mem_gb = float(raw)
+    except ValueError:
+        raise ValueError(f'{env_var}={raw!r} is not a number of GB.') from None
+    if not math.isfinite(mem_gb) or mem_gb <= 0:
+        raise ValueError(f'{env_var}={raw!r} must be greater than 0.')
+    return mem_gb
 
 
 def long_worker_mem_gb() -> float:
