@@ -2099,7 +2099,9 @@ class Resources:
             # self.region <= other.region
 
             if self.zone is not None and self.zone != other.zone:
-                return False
+                if (not isinstance(other.cloud, clouds.Slurm) or
+                        other.zone not in self.zone.split(',')):
+                    return False
             # self.zone <= other.zone
 
         if self.image_id is not None:
