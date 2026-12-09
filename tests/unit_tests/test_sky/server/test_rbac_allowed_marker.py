@@ -8,6 +8,7 @@ import pytest
 from sky import models
 from sky.server import middleware_utils
 from sky.server import server
+from sky.users import permission
 
 
 def _request(path='/users', method='GET', state=None):
@@ -30,7 +31,9 @@ async def _dispatch(request, blocked):
     request.state.auth_user = models.User(id='u-1', name='tester')
     middleware = server.RBACMiddleware(app=mock.Mock())
     with mock.patch('sky.users.permission.permission_service') as perm:
-        perm.check_endpoint_permission.return_value = blocked
+        perm.authorize_endpoint.return_value = (
+            permission.EndpointAuthorization(blocked=blocked,
+                                             skip_workspace_check=False))
         return await middleware.dispatch(request, _call_next)
 
 

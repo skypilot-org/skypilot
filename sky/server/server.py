@@ -340,8 +340,8 @@ class RBACMiddleware(middleware_utils.ASGIMiddleware):
         # request on this worker. Fails closed: a timeout is a retryable
         # 503, never an allow.
         try:
-            blocked = await db_lookup.call_with_deadline(
-                permission_service.check_endpoint_permission, auth_user.id,
+            decision = await db_lookup.call_with_deadline(
+                permission_service.authorize_endpoint, auth_user.id,
                 request.url.path, request.method)
         except asyncio.TimeoutError:
             logger.error('RBAC check timed out, path: %s', request.url.path)
@@ -349,12 +349,17 @@ class RBACMiddleware(middleware_utils.ASGIMiddleware):
         except exceptions.ConcurrentWorkerExhaustedError as e:
             logger.error(f'Concurrent worker exhausted during RBAC check: {e}')
             return db_lookup.worker_exhausted_response(request)
-        if blocked:
+        if decision.blocked:
             middleware_utils.mark_rejection(
                 request, middleware_utils.REJECT_REASON_FORBIDDEN)
             return fastapi.responses.JSONResponse(
                 status_code=403, content={'detail': 'Forbidden'})
         middleware_utils.mark_rbac_allowed(request, auth_user.id)
+        # So scheduling this request reuses the decision instead of asking the
+        # permission authorizer again (`executor._may_skip_workspace_check`).
+        workspace_access.record_skip_decision(auth_user.id, request.url.path,
+                                              request.method,
+                                              decision.skip_workspace_check)
 
         return None
 
@@ -1709,6 +1714,15 @@ def handle_invalid_user_id_error(request: fastapi.Request,
     # The request never reached the queue, so this is a client-side mistake.
     return fastapi.responses.JSONResponse(status_code=400,
                                           content={'detail': str(e)})
+
+
+@app.exception_handler(exceptions.WorkspaceCheckUndecidedError)
+def handle_workspace_check_undecided_error(
+        request: fastapi.Request, e: exceptions.WorkspaceCheckUndecidedError):
+    # The same retryable 503 the RBAC middleware answers when it cannot decide
+    # in time. The request was never stored, so the client can resend it.
+    logger.error(f'{request.method} {request.url.path}: {e}')
+    return db_lookup.db_timeout_response(request)
 
 
 @app.exception_handler(exceptions.ConcurrentWorkerExhaustedError)

@@ -65,6 +65,33 @@ def get_request_endpoint() -> Optional[Tuple[str, str]]:
     return _request_endpoint.get()
 
 
+# Whether the request being dispatched skips the workspace check, as the RBAC
+# middleware decided it (`PermissionService.authorize_endpoint`), keyed by the
+# (user id, path, method) it was decided for. Set in the request's own task,
+# like `_request_endpoint`, so the scheduling call further down sees it.
+_SkipDecision = Tuple[str, str, str, Optional[bool]]
+_skip_decision: contextvars.ContextVar[Optional[_SkipDecision]] = (
+    contextvars.ContextVar('skip_decision', default=None))
+
+
+def record_skip_decision(user_id: str, path: str, method: str,
+                         skip: Optional[bool]) -> None:
+    """Records the RBAC check's skip decision for this request. `skip` is
+    None if it could not be decided."""
+    _skip_decision.set((user_id, path, method, skip))
+
+
+def recorded_skip_decision(user_id: str, path: str,
+                           method: str) -> Tuple[bool, Optional[bool]]:
+    """(found, skip): the skip decision the RBAC check recorded for this user
+    and endpoint. Not found if it recorded none, or one for another user or
+    endpoint."""
+    recorded = _skip_decision.get()
+    if recorded is None or recorded[:3] != (user_id, path, method):
+        return False, None
+    return True, recorded[3]
+
+
 def for_current_request(skip_workspace_check: bool = False) -> str:
     """The access level this request needs on the caller's active workspace.
 

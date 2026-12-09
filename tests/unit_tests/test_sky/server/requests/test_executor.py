@@ -3766,8 +3766,9 @@ def plugin_endpoint():
 
 
 class TestMaySkipWorkspaceCheck:
-    """The skip decision runs on the auth executor under the auth deadline,
-    only for delegated endpoints, and fails closed."""
+    """Only for delegated endpoints: reuses the RBAC check's decision, or
+    decides on the auth executor under the auth deadline. Only a definite
+    answer is used; a delegated request that gets none fails."""
 
     _ALICE = models.User(id='abcd1234', name='alice')
 
@@ -3779,6 +3780,14 @@ class TestMaySkipWorkspaceCheck:
         service.may_skip_workspace_check.return_value = True
         monkeypatch.setattr(executor.permission, 'permission_service', service)
         return service
+
+    @pytest.fixture(autouse=True)
+    def no_recorded_decision(self):
+        """Each test starts without an RBAC decision, and leaves none."""
+        var = executor.workspace_access._skip_decision  # pylint: disable=protected-access
+        token = var.set(None)
+        yield
+        var.reset(token)
 
     def _decide(self, auth_user):
         return asyncio.run(executor._may_skip_workspace_check(auth_user))  # pylint: disable=protected-access
@@ -3804,25 +3813,84 @@ class TestMaySkipWorkspaceCheck:
         assert self._decide(self._ALICE) is False
         service.may_skip_workspace_check.assert_not_called()
 
+    def test_other_endpoints_ignore_an_undecided_record(self, service):
+        service.is_workspace_independent_endpoint.return_value = False
+        executor.workspace_access.record_skip_decision('abcd1234',
+                                                       '/plugins/api/x/op',
+                                                       'POST', None)
+        assert self._decide(self._ALICE) is False
+        service.may_skip_workspace_check.assert_not_called()
+
     def test_outside_an_endpoint_never_asks(self, service):
         executor.workspace_access._request_endpoint.set(None)  # pylint: disable=protected-access
         assert self._decide(self._ALICE) is False
         service.may_skip_workspace_check.assert_not_called()
 
-    @pytest.mark.parametrize('answer', [False, 'yes', RuntimeError('down')])
-    def test_anything_but_true_keeps_the_check(self, service, answer):
-        if isinstance(answer, Exception):
-            service.may_skip_workspace_check.side_effect = answer
-        else:
-            service.may_skip_workspace_check.return_value = answer
+    @pytest.mark.parametrize('answer', [False, 'yes'])
+    def test_a_definite_no_keeps_the_check(self, service, answer):
+        service.may_skip_workspace_check.return_value = answer
         assert self._decide(self._ALICE) is False
 
-    def test_a_slow_answer_keeps_the_check(self, service, monkeypatch):
+    def test_an_error_fails_the_request(self, service):
+        service.may_skip_workspace_check.side_effect = RuntimeError('down')
+        with pytest.raises(exceptions.WorkspaceCheckUndecidedError):
+            self._decide(self._ALICE)
+
+    def test_a_full_auth_executor_is_the_worker_exhausted_error(self, service):
+        service.may_skip_workspace_check.side_effect = (
+            exceptions.ConcurrentWorkerExhaustedError('full'))
+        with pytest.raises(exceptions.ConcurrentWorkerExhaustedError):
+            self._decide(self._ALICE)
+
+    def test_a_late_answer_fails_the_request(self, service, monkeypatch):
         monkeypatch.setattr(executor.db_utils, 'get_auth_db_timeout_seconds',
                             lambda: 0.01)
-        service.may_skip_workspace_check.side_effect = (
-            lambda *args: time.sleep(0.2) or True)
+        release = threading.Event()
+        returned = threading.Event()
+
+        def may_skip(*args):
+            del args
+            release.wait()
+            returned.set()
+            return True
+
+        service.may_skip_workspace_check.side_effect = may_skip
+        try:
+            with pytest.raises(exceptions.WorkspaceCheckUndecidedError):
+                self._decide(self._ALICE)
+        finally:
+            release.set()
+            # Hand the auth executor thread back before the next test.
+            assert returned.wait(timeout=10)
+
+    @pytest.mark.parametrize('recorded', [True, False])
+    def test_the_rbac_decision_is_reused(self, service, recorded):
+        executor.workspace_access.record_skip_decision('abcd1234',
+                                                       '/plugins/api/x/op',
+                                                       'POST', recorded)
+        assert self._decide(self._ALICE) is recorded
+        service.may_skip_workspace_check.assert_not_called()
+
+    def test_an_undecided_rbac_decision_fails_the_request(self, service):
+        executor.workspace_access.record_skip_decision('abcd1234',
+                                                       '/plugins/api/x/op',
+                                                       'POST', None)
+        with pytest.raises(exceptions.WorkspaceCheckUndecidedError):
+            self._decide(self._ALICE)
+        service.may_skip_workspace_check.assert_not_called()
+
+    @pytest.mark.parametrize('recorded_for', [
+        ('someone-else', '/plugins/api/x/op', 'POST'),
+        ('abcd1234', '/plugins/api/x/other', 'POST'),
+        ('abcd1234', '/plugins/api/x/op', 'GET'),
+    ])
+    def test_a_decision_for_another_request_is_not_reused(
+            self, service, recorded_for):
+        executor.workspace_access.record_skip_decision(*recorded_for, True)
+        service.may_skip_workspace_check.return_value = False
         assert self._decide(self._ALICE) is False
+        service.may_skip_workspace_check.assert_called_once_with(
+            'abcd1234', '/plugins/api/x/op', 'POST')
 
 
 def test_stamp_request_body_async_decides_the_skip_then_stamps(

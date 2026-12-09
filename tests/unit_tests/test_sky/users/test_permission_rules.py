@@ -15,14 +15,18 @@ import types
 from unittest import mock
 
 import casbin
+import fastapi
+import fastapi.testclient
 import pytest
 import sqlalchemy
 import sqlalchemy_adapter
 import yaml
 
+from sky import exceptions
 from sky import models
 from sky import skypilot_config
 from sky.server import plugins
+from sky.server import server
 from sky.server.requests import executor
 from sky.server.requests import payloads
 from sky.server.requests import workspace_access
@@ -442,7 +446,9 @@ class TestMaySkipWorkspaceCheck:
         assert not service.may_skip_workspace_check(
             'adm', '/plugins/api/nodes/n1/cordon', 'POST')
 
-    def test_an_authorizer_failure_keeps_the_check(self, engine, monkeypatch):
+    def test_an_authorizer_failure_is_no_answer(self, engine, monkeypatch):
+        """Raised, so the caller fails the request instead of falling back to
+        the workspace check (`executor._may_skip_workspace_check`)."""
 
         def broken(user_id, name):
             raise RuntimeError('down')
@@ -450,8 +456,93 @@ class TestMaySkipWorkspaceCheck:
         monkeypatch.setattr(permission, '_permission_authorizer', broken)
         service = _service(engine, monkeypatch,
                            [(CORDON, 'POST', 'node.cordon', True)])
-        assert not service.may_skip_workspace_check(
-            'u1', '/plugins/api/nodes/n1/cordon', 'POST')
+        with pytest.raises(RuntimeError):
+            service.may_skip_workspace_check('u1',
+                                             '/plugins/api/nodes/n1/cordon',
+                                             'POST')
+        # An admin never needs the authorizer.
+        assert service.may_skip_workspace_check('adm',
+                                                '/plugins/api/nodes/n1/cordon',
+                                                'POST')
+
+
+class TestAuthorizeEndpoint:
+    """The RBAC check and the skip decided in one pass, sharing the
+    authorizer's answers."""
+
+    def test_a_holder_is_let_through_and_skips_with_one_authorizer_call(
+            self, engine, monkeypatch, grants):
+        held, calls = grants
+        held['u1'] = {'node.cordon'}
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon', True)])
+        decision = service.authorize_endpoint('u1',
+                                              '/plugins/api/nodes/n1/cordon',
+                                              'POST')
+        assert decision == permission.EndpointAuthorization(
+            blocked=False, skip_workspace_check=True)
+        assert calls == [('u1', 'node.cordon')]
+
+    def test_an_admin_skips_without_the_authorizer(self, engine, monkeypatch,
+                                                   grants):
+        _, calls = grants
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon', True)])
+        decision = service.authorize_endpoint('adm',
+                                              '/plugins/api/nodes/n1/cordon',
+                                              'POST')
+        assert decision == permission.EndpointAuthorization(
+            blocked=False, skip_workspace_check=True)
+        assert not calls
+
+    def test_a_non_holder_is_blocked(self, engine, monkeypatch, grants):
+        del grants
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon', True)])
+        assert service.authorize_endpoint(
+            'u2', '/plugins/api/nodes/n1/cordon',
+            'POST') == permission.EndpointAuthorization(
+                blocked=True, skip_workspace_check=False)
+
+    def test_a_route_that_keeps_the_check_does_not_skip(self, engine,
+                                                        monkeypatch, grants):
+        held, calls = grants
+        held['u1'] = {'node.cordon'}
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon')])
+        assert service.authorize_endpoint(
+            'u1', '/plugins/api/nodes/n1/cordon',
+            'POST') == permission.EndpointAuthorization(
+                blocked=False, skip_workspace_check=False)
+        assert calls == [('u1', 'node.cordon')]
+
+    def test_a_failed_skip_decision_is_undecided(self, engine, monkeypatch,
+                                                 grants):
+        held, _ = grants
+        held['u1'] = {'node.cordon'}
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon', True)])
+
+        def broken(*args):
+            raise RuntimeError('down')
+
+        monkeypatch.setattr(service, '_may_skip_workspace_check', broken)
+        assert service.authorize_endpoint(
+            'u1', '/plugins/api/nodes/n1/cordon',
+            'POST') == permission.EndpointAuthorization(
+                blocked=False, skip_workspace_check=None)
+
+    def test_check_endpoint_permission_is_unchanged(self, engine, monkeypatch,
+                                                    grants):
+        held, _ = grants
+        held['u1'] = {'node.cordon'}
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon', True)])
+        for user_id in ('u1', 'u2', 'adm', 'v1'):
+            for path in ('/plugins/api/nodes/n1/cordon', '/users/create'):
+                assert service.check_endpoint_permission(
+                    user_id, path, 'POST') == service.authorize_endpoint(
+                        user_id, path, 'POST').blocked
 
 
 class TestBlockRules:
@@ -676,3 +767,115 @@ def test_a_delegated_request_from_dispatch_to_execution(engine, monkeypatch,
     access, _ = dispatch_and_run('u2')
     assert access == 'write'
     assert checks == ['write']
+
+
+class _AuthenticateAs:
+    """Sets `request.state.auth_user`, as the auth middlewares do."""
+
+    def __init__(self, app, user_id):
+        self.app = app
+        self.user_id = user_id
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] == 'http':
+            scope.setdefault('state',
+                             {})['auth_user'] = models.User(id=self.user_id,
+                                                            name=self.user_id)
+        await self.app(scope, receive, send)
+
+
+def _delegated_route_client(user_id):
+    """The RBAC middleware in front of a delegated route that stamps its
+    request the way scheduling does, with the API server's 503 handler."""
+    app = fastapi.FastAPI()
+    app.add_exception_handler(exceptions.WorkspaceCheckUndecidedError,
+                              server.handle_workspace_check_undecided_error)
+
+    @app.post('/plugins/api/nodes/{name}/cordon')
+    async def cordon(request: fastapi.Request, name: str):
+        del name
+        # What `APIVersionMiddleware` records for every request.
+        workspace_access.set_request_endpoint(request.url.path, request.method)
+        body = payloads.RequestBody(env_vars={
+            constants.USER_ID_ENV_VAR: user_id,
+            constants.USER_ENV_VAR: user_id,
+        })
+        await executor._stamp_request_body_async(  # pylint: disable=protected-access
+            body, request.state.auth_user, False, 'team-b')
+        return {'access': body.workspace_access}
+
+    app.add_middleware(server.RBACMiddleware)
+    app.add_middleware(_AuthenticateAs, user_id=user_id)
+    return fastapi.testclient.TestClient(app)
+
+
+class TestOneAuthorizerCallPerRequest:
+    """The RBAC middleware and the scheduling path share one decision, so a
+    delegated request asks the authorizer once. The skip is the decision
+    that let the request through, so no grant can be revoked between two
+    asks any more."""
+
+    @pytest.fixture
+    def service(self, engine, monkeypatch):
+        service = _service(engine, monkeypatch,
+                           [(CORDON, 'POST', 'node.cordon', True)])
+        monkeypatch.setattr(permission, 'permission_service', service)
+        return service
+
+    def test_a_holder_is_asked_once_and_skips(self, service, grants):
+        del service
+        held, calls = grants
+        held['u1'] = {'node.cordon'}
+        response = _delegated_route_client('u1').post(
+            '/plugins/api/nodes/n1/cordon')
+        assert response.status_code == 200, response.text
+        assert response.json() == {'access': 'none'}
+        assert calls == [('u1', 'node.cordon')]
+        # Recorded in the request's own context only.
+        assert workspace_access.recorded_skip_decision(
+            'u1', '/plugins/api/nodes/n1/cordon', 'POST') == (False, None)
+
+    def test_an_admin_is_never_asked(self, service, grants):
+        del service
+        _, calls = grants
+        response = _delegated_route_client('adm').post(
+            '/plugins/api/nodes/n1/cordon')
+        assert response.status_code == 200, response.text
+        assert response.json() == {'access': 'none'}
+        assert not calls
+
+    def test_an_undecided_skip_is_a_retryable_503(self, service, monkeypatch,
+                                                  grants):
+        held, _ = grants
+        held['u1'] = {'node.cordon'}
+
+        def broken(*args):
+            raise RuntimeError('down')
+
+        monkeypatch.setattr(service, '_may_skip_workspace_check', broken)
+        response = _delegated_route_client('u1').post(
+            '/plugins/api/nodes/n1/cordon')
+        assert response.status_code == 503, response.text
+        assert 'Retry-After' in response.headers
+
+    def test_without_a_recorded_decision_the_skip_is_asked_again(
+            self, service, monkeypatch):
+        """No recorded decision (e.g. one scheduled outside the RBAC
+        middleware) falls back to asking on the auth executor; there an
+        authorizer failure is a retryable 503, not the workspace check."""
+        del service
+        monkeypatch.setattr(workspace_access, 'record_skip_decision',
+                            lambda *args: None)
+        calls = []
+
+        def authorizer(user_id, name):
+            calls.append((user_id, name))
+            if len(calls) > 1:
+                raise RuntimeError('down')
+            return True
+
+        monkeypatch.setattr(permission, '_permission_authorizer', authorizer)
+        response = _delegated_route_client('u1').post(
+            '/plugins/api/nodes/n1/cordon')
+        assert response.status_code == 503, response.text
+        assert calls == [('u1', 'node.cordon')] * 2
