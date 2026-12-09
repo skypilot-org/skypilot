@@ -760,6 +760,32 @@ def test_reader_with_a_warm_cache_does_not_probe(tmp_path, monkeypatch):
     assert not runs
 
 
+def test_lowercase_allowed_clouds_do_not_force_a_refresh(tmp_path, monkeypatch):
+    """A check stores canonical names; a lowercase config must still match."""
+    real_get_cached_enabled_clouds = global_user_state.get_cached_enabled_clouds
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr('sky.global_user_state.get_cached_enabled_clouds',
+                        real_get_cached_enabled_clouds)
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None: ['aws', 'gcp']
+                        if keys == ('allowed_clouds',) else default_value)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    runs = _probes(monkeypatch, {repr(sky_clouds.AWS())})
+
+    with skypilot_config.local_active_workspace_ctx('default'):
+        sky_check.check_capabilities(quiet=True,
+                                     workspace='default',
+                                     capabilities=[CloudCapability.COMPUTE])
+        assert global_user_state.get_allowed_clouds('default') == ['AWS', 'GCP']
+        runs.clear()
+        enabled = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.COMPUTE)
+
+    assert [repr(c) for c in enabled] == ['AWS']
+    assert not runs
+
+
 @pytest.mark.parametrize('workspace,hint', [
     ('default', 'Run: '),
     ('ws-ro', 'Ask a member of workspace \'ws-ro\' or an admin to run: '),

@@ -762,7 +762,10 @@ def get_cached_enabled_clouds_or_refresh(
         active_workspace)
     skypilot_config_allowed_clouds = _get_workspace_allowed_clouds(
         active_workspace)
-    if sorted(cached_allowed_clouds) != sorted(skypilot_config_allowed_clouds):
+    # A check stores canonical names ('AWS'); the config may spell them in any
+    # case ('aws').
+    if (sorted(c.lower() for c in cached_allowed_clouds) != sorted(
+            c.lower() for c in skypilot_config_allowed_clouds)):
         allowed_clouds_changed = True
 
     cached_enabled_clouds = global_user_state.get_cached_enabled_clouds(
