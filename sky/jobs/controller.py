@@ -643,6 +643,8 @@ class JobController:
         # retry attempt in run() (inside its `try`, so that a task.cancel()
         # during the sleep is handled by the normal cancellation path).
         self._emergency_backoff_seconds: Optional[float] = None
+        # The task running run(); set when run() starts.
+        self._run_task: Optional[asyncio.Task] = None
 
         logger.info('Initializing JobsController for job_id=%s', job_id)
 
@@ -651,6 +653,17 @@ class JobController:
         self._pool = pool
         self._rank = rank
         logger.info(f'Rank for job {self._job_id}: {self._rank}')
+
+    def _cancel_run_task(self) -> None:
+        """Cancel run() the way `sky jobs cancel` does, from a task monitor.
+
+        Only acts for a job-group member, whose monitor is a child task. In
+        run()'s own task a self-cancel would stay pending and interrupt the
+        cleanup awaits in run()'s finally; the caller's raise is enough there.
+        """
+        if (self._run_task is not None and
+                self._run_task is not asyncio.current_task()):
+            self._run_task.cancel()
 
     async def load_dag(self) -> None:
         """Load the job's DAG off the event loop; must run before run()."""
@@ -1770,6 +1783,7 @@ class JobController:
                 elif job_status == job_lib.JobStatus.CANCELLED:
                     logger.info(f'Task {task_id} was cancelled by its runtime. '
                                 'Cleaning up the managed job.')
+                    self._cancel_run_task()
                     raise asyncio.CancelledError()
                 elif phase != managed_job_runtime.RuntimePhase.TERMINATED:
                     if phase == managed_job_runtime.RuntimePhase.UNAVAILABLE:
@@ -2143,9 +2157,20 @@ class JobController:
                             callback_func=callback_func)
                         return False
 
+                elif job_status == job_lib.JobStatus.CANCELLED:
+                    # Only job_lib.cancel_jobs writes CANCELLED, and the
+                    # controller's own cancels never land on the job it watches.
+                    reason = ('The job was cancelled on its cluster, outside '
+                              'the managed jobs controller.')
+                    logger.info(f'Task {task_id}: {reason} Cancelling the '
+                                'managed job.')
+                    await managed_job_state.add_job_event_async(
+                        self._job_id, task_id,
+                        managed_job_state.ManagedJobStatus.CANCELLING, reason)
+                    self._cancel_run_task()
+                    raise asyncio.CancelledError()
                 elif job_status is not None:
-                    # Either the job is cancelled (should not happen) or in some
-                    # unknown new state that we do not handle.
+                    # Some unknown new state that we do not handle.
                     logger.error(f'Unknown job status: {job_status}')
                     failure_reason = (
                         f'Unknown job status {job_status}. To see the details, '
@@ -3107,6 +3132,14 @@ class JobController:
                             logger.info('All primary jobs completed')
                             await on_all_primaries_done()
 
+        except asyncio.CancelledError:
+            # The managed job is being cancelled. Stop the member monitors so
+            # none outlives the job and recovers a cluster cleanup tears down.
+            for async_task in monitor_async_tasks.values():
+                async_task.cancel()
+            await asyncio.gather(*monitor_async_tasks.values(),
+                                 return_exceptions=True)
+            raise
         except Exception as e:
             logger.error(f'Monitoring failed: {e}')
             # Cancel all remaining tasks
@@ -3236,6 +3269,7 @@ class JobController:
         per-job budget with exponential backoff) or fail the job as before.
         """
         logger.info(f'Starting JobsController run for job {self._job_id}')
+        self._run_task = asyncio.current_task()
         task_id = 0
         cancelled = False
 
