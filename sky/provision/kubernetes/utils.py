@@ -4224,6 +4224,16 @@ def get_accelerator_label_key_values(
                 # If check mode is enabled and we reached so far, we can
                 # conclude that the cluster is setup correctly and return.
                 return None, None, None, None
+            # A node the AcceleratorSource lists accelerators for only serves
+            # the requests resolve_accelerator_request() resolves.
+            source_node_names = set()
+            if plugin_extensions.AcceleratorSource.is_registered():
+                source_node_names = {
+                    node.metadata.name
+                    for node in get_kubernetes_nodes(context=context,
+                                                     consistency=reads.CACHED)
+                    if get_node_accelerators(context, node) is not None
+                }
             # Search in node_labels to see if any node has the requested
             # GPU type.
             # Note - this only checks if the label is available on a
@@ -4231,6 +4241,8 @@ def get_accelerator_label_key_values(
             # quantity is available since that is dynamic and can change
             # during scheduling.
             for node_name, label_list in node_labels.items():
+                if node_name in source_node_names:
+                    continue
                 node_metadata_labels = dict(label_list)
                 # A single-host request never runs on one VM of a
                 # multi-host slice (slices are checked separately).
