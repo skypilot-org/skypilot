@@ -474,6 +474,28 @@ def test_resolve_keeps_whole_request_when_only_other_default_gpus_fit(
     assert request.label_values == ['NVIDIA-H100-80GB-HBM3']
 
 
+def test_default_label_values_skip_source_nodes(mixed_whole_source):
+    del mixed_whole_source
+    nodes = [
+        _mixed_and_default_nodes('8')[0],
+        _node('default-node', {_PRODUCT_LABEL: 'NVIDIA-H100-NVL'},
+              {'nvidia.com/gpu': '8'}),
+    ]
+    with mock.patch.object(
+            kubernetes_utils, 'get_kubernetes_nodes',
+            return_value=nodes), mock.patch.object(
+                kubernetes_utils,
+                'detect_accelerator_resource',
+                return_value=(True, {'nvidia.com/gpu'})), mock.patch.object(
+                    kubernetes_utils,
+                    'detect_gpu_label_formatter',
+                    return_value=kubernetes_utils.
+                    detect_gpu_label_formatter_from_nodes(nodes)):
+        result = kubernetes_utils.get_accelerator_label_key_values(
+            _CONTEXT, 'H100', 2)
+    assert result == (_PRODUCT_LABEL, ['NVIDIA-H100-NVL'], None, None)
+
+
 def _list_single_slice(
         context: str, labels: Dict[str, str], capacity: Dict[str, str],
         allocatable: Dict[str, str]) -> Optional[List[NodeAccelerator]]:
