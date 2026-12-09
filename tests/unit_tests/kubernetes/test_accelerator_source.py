@@ -12,7 +12,10 @@ from sky.utils import plugin_extensions
 from sky.utils.plugin_extensions import NodeAccelerator
 
 _CONTEXT = 'test-ctx'
-_PART_LABEL = 'example.com/part.product'
+_MIG_STRATEGY_LABEL = 'nvidia.com/mig.strategy'
+_PRODUCT_LABEL = 'nvidia.com/gpu.product'
+_MIG_PRODUCT = 'NVIDIA-A100-SXM4-80GB'
+_MIG_FRACTIONS = {'1g.10gb': 0.125, '2g.20gb': 0.25, '3g.40gb': 0.5}
 
 
 def _node(name: str, labels: Dict[str, str],
@@ -57,24 +60,25 @@ def _pod(node: str, requests: Dict[str, str]) -> kubernetes_utils.V1Pod:
 
 def _list_parts(context: str, labels: Dict[str, str], capacity: Dict[str, str],
                 allocatable: Dict[str, str]) -> Optional[List[NodeAccelerator]]:
-    """Lists 'GPUX-part-<size>' for resources example.com/part-<size>."""
+    """Lists 'A100-80GB-MIG-<profile>' for resources nvidia.com/mig-<profile>
+    on a node with the mixed MIG strategy."""
     del context
-    if _PART_LABEL not in labels:
+    if labels.get(_MIG_STRATEGY_LABEL) != 'mixed':
         return None
     accelerators = []
     for key in sorted(capacity):
-        if not key.startswith('example.com/part-'):
+        if not key.startswith('nvidia.com/mig-'):
             continue
-        size = key.split('-')[-1]
+        profile = key[len('nvidia.com/mig-'):]
         accelerators.append(
-            NodeAccelerator(name=f'GPUX-part-{size}',
+            NodeAccelerator(name=f'A100-80GB-MIG-{profile}',
                             resource_key=key,
                             capacity=int(capacity[key]),
                             allocatable=int(allocatable[key]),
-                            label_key=_PART_LABEL,
-                            label_value=labels[_PART_LABEL],
-                            parent='GPUX',
-                            fraction=int(size) / 8))
+                            label_key=_PRODUCT_LABEL,
+                            label_value=labels[_PRODUCT_LABEL],
+                            parent='A100-80GB',
+                            fraction=_MIG_FRACTIONS[profile]))
     return accelerators
 
 
@@ -86,24 +90,29 @@ def source():
 
 
 _NODES = [
-    _node('part-node', {_PART_LABEL: 'gpux-parted'}, {
-        'example.com/part-2': '4',
-        'example.com/part-4': '2',
-        'example.com/part-1': '0',
+    _node('mig-node', {
+        _MIG_STRATEGY_LABEL: 'mixed',
+        _PRODUCT_LABEL: _MIG_PRODUCT
+    }, {
+        'nvidia.com/mig-2g.20gb': '4',
+        'nvidia.com/mig-3g.40gb': '2',
+        'nvidia.com/mig-1g.10gb': '0',
     }),
-    _node('whole-node', {'nvidia.com/gpu.product': 'NVIDIA-H100-80GB-HBM3'},
+    _node('whole-node', {_PRODUCT_LABEL: 'NVIDIA-H100-80GB-HBM3'},
           {'nvidia.com/gpu': '8'}),
 ]
 
 
 @pytest.mark.parametrize('acc_type,acc_count,expected', [
-    ('GPUX-part-4', 2, ('GPUX-part-4', 'example.com/part-4', 2)),
-    ('gpux-part-2', 1, ('GPUX-part-2', 'example.com/part-2', 1)),
-    ('GPUX', 0.25, ('GPUX-part-2', 'example.com/part-2', 1)),
-    ('GPUX', 0.3, ('GPUX-part-4', 'example.com/part-4', 1)),
-    ('GPUX', 0.75, None),
-    ('GPUX-part-1', 1, None),
-    ('GPUX', 1, None),
+    ('A100-80GB-MIG-3g.40gb', 2,
+     ('A100-80GB-MIG-3g.40gb', 'nvidia.com/mig-3g.40gb', 2)),
+    ('a100-80gb-mig-2g.20gb', 1,
+     ('A100-80GB-MIG-2g.20gb', 'nvidia.com/mig-2g.20gb', 1)),
+    ('A100-80GB', 0.25, ('A100-80GB-MIG-2g.20gb', 'nvidia.com/mig-2g.20gb', 1)),
+    ('A100-80GB', 0.3, ('A100-80GB-MIG-3g.40gb', 'nvidia.com/mig-3g.40gb', 1)),
+    ('A100-80GB', 0.75, None),
+    ('A100-80GB-MIG-1g.10gb', 1, None),
+    ('A100-80GB', 1, None),
     ('H100', 0.5, None),
     ('H100', 1, None),
 ])
@@ -117,13 +126,13 @@ def test_resolve_accelerator_request(source, acc_type, acc_count, expected):
         assert request is None
         return
     assert (request.name, request.resource_key, request.count) == expected
-    assert request.label_key == _PART_LABEL
-    assert request.label_values == ['gpux-parted']
+    assert request.label_key == _PRODUCT_LABEL
+    assert request.label_values == [_MIG_PRODUCT]
 
 
 def test_resolve_accelerator_request_without_source():
     assert kubernetes_utils.resolve_accelerator_request(
-        _CONTEXT, 'GPUX-part-4', 1, nodes=_NODES) is None
+        _CONTEXT, 'A100-80GB-MIG-3g.40gb', 1, nodes=_NODES) is None
 
 
 @pytest.mark.parametrize('registered', [False, True])
@@ -132,15 +141,15 @@ def test_from_resources_fractional_count(registered):
         plugin_extensions.AcceleratorSource.register(_list_parts)
     try:
         instance_type = kubernetes_utils.KubernetesInstanceType.from_resources(
-            2, 8, 0.25, 'GPUX')
+            2, 8, 0.25, 'A100-80GB')
     finally:
         plugin_extensions.AcceleratorSource.unregister()
     expected_count = 0.25 if registered else 1
-    assert instance_type.name == f'2CPU--8GB--GPUX:{expected_count}'
+    assert instance_type.name == f'2CPU--8GB--A100-80GB:{expected_count}'
     parsed = kubernetes_utils.KubernetesInstanceType.from_instance_type(
         instance_type.name)
     assert parsed.accelerator_count == expected_count
-    assert parsed.accelerator_type == 'GPUX'
+    assert parsed.accelerator_type == 'A100-80GB'
 
 
 def test_filter_nodes_by_accelerator(source):
@@ -149,26 +158,25 @@ def test_filter_nodes_by_accelerator(source):
                            'get_kubernetes_nodes',
                            return_value=_NODES):
         result = kubernetes_utils._filter_nodes_by_accelerator(
-            _CONTEXT, _NODES, 'GPUX-part-4', 2)
-        assert [n.metadata.name for n in result.candidate_nodes
-               ] == ['part-node']
+            _CONTEXT, _NODES, 'A100-80GB-MIG-3g.40gb', 2)
+        assert [n.metadata.name for n in result.candidate_nodes] == ['mig-node']
         result = kubernetes_utils._filter_nodes_by_accelerator(
-            _CONTEXT, _NODES, 'GPUX-part-4', 3)
-        assert [n.metadata.name for n in result.labeled_nodes] == ['part-node']
+            _CONTEXT, _NODES, 'A100-80GB-MIG-3g.40gb', 3)
+        assert [n.metadata.name for n in result.labeled_nodes] == ['mig-node']
         assert not result.candidate_nodes
 
 
 def test_sum_requested_qty_by_node_and_key():
     qty = kubernetes_utils.sum_requested_qty_by_node_and_key([
-        _pod('part-node', {
+        _pod('mig-node', {
             'cpu': '1',
-            'example.com/part-2': '3'
+            'nvidia.com/mig-2g.20gb': '3'
         }),
         _pod('whole-node', {'nvidia.com/gpu': '2'}),
     ])
     assert qty == {
-        'part-node': {
-            'example.com/part-2': 3
+        'mig-node': {
+            'nvidia.com/mig-2g.20gb': 3
         },
         'whole-node': {
             'nvidia.com/gpu': 2
@@ -178,7 +186,7 @@ def test_sum_requested_qty_by_node_and_key():
 
 def test_list_accelerators_in_context(source):
     del source
-    pods = [_pod('part-node', {'example.com/part-2': '3'})]
+    pods = [_pod('mig-node', {'nvidia.com/mig-2g.20gb': '3'})]
     with mock.patch.object(kubernetes_utils,
                            'check_credentials',
                            return_value=(True, None)), \
@@ -209,15 +217,23 @@ def test_list_accelerators_in_context(source):
         qtys.setdefault(info.accelerator_name,
                         set()).add(info.accelerator_count)
     assert qtys == {
-        'GPUX-part-2': {1, 2, 4},
-        'GPUX-part-4': {1, 2},
+        'A100-80GB-MIG-2g.20gb': {1, 2, 4},
+        'A100-80GB-MIG-3g.40gb': {1, 2},
         'H100-80GB': {1, 2, 4, 8},
     }
-    assert capacity == {'GPUX-part-2': 4, 'GPUX-part-4': 2, 'H100-80GB': 8}
-    assert available == {'GPUX-part-2': 1, 'GPUX-part-4': 2, 'H100-80GB': 8}
+    assert capacity == {
+        'A100-80GB-MIG-2g.20gb': 4,
+        'A100-80GB-MIG-3g.40gb': 2,
+        'H100-80GB': 8
+    }
+    assert available == {
+        'A100-80GB-MIG-2g.20gb': 1,
+        'A100-80GB-MIG-3g.40gb': 2,
+        'H100-80GB': 8
+    }
 
 
-@pytest.mark.parametrize('registered,expected', [(True, {'GPUX'}),
+@pytest.mark.parametrize('registered,expected', [(True, {'A100-80GB'}),
                                                  (False, set())])
 def test_list_accelerator_parents(registered, expected):
     if registered:
@@ -245,8 +261,8 @@ def test_list_accelerator_parents(registered, expected):
 
 
 @pytest.mark.parametrize('acc_type,acc_count,share', [
-    ('GPUX', 0.25, 0.25),
-    ('GPUX-part-4', 2, 1.0),
+    ('A100-80GB', 0.25, 0.25),
+    ('A100-80GB-MIG-3g.40gb', 2, 1.0),
     ('H100', 2, 2),
 ])
 def test_accelerator_share(source, acc_type, acc_count, share):
