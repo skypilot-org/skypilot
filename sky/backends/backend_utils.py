@@ -2722,6 +2722,23 @@ def tag_filter_for_cluster(cluster_name: str) -> Dict[str, str]:
     }
 
 
+def query_cluster_node_statuses_from_cloud(
+    handle: 'cloud_vm_ray_backend.CloudVmRayResourceHandle'
+) -> Dict[str, Tuple[status_lib.ClusterStatus, Optional[str]]]:
+    """Returns each node's status and reason as the cloud reports them.
+
+    Unlike a status refresh, this skips the SkyPilot runtime health check and
+    changes no cluster record: a node whose instance or pod is running reads
+    UP even if the runtime on it does not respond. A None status means the
+    node is terminated or terminating.
+
+    Raises:
+        exceptions.ClusterStatusFetchingError: the cluster status cannot be
+          fetched from the cloud provider.
+    """
+    return _query_cluster_status_via_cloud_api(handle, retry_if_missing=False)
+
+
 @context_utils.cancellation_guard
 def _query_cluster_status_via_cloud_api(
     handle: 'cloud_vm_ray_backend.CloudVmRayResourceHandle',

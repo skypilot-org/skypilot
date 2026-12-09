@@ -35,6 +35,7 @@ from sky import global_user_state
 from sky import skypilot_config
 from sky import task as task_lib
 from sky.backends import backend_utils
+from sky.backends import cloud_vm_ray_backend
 from sky.jobs import constants as jobs_constants
 from sky.jobs import controller as controller_module
 from sky.jobs import job_group_networking
@@ -1085,21 +1086,28 @@ class TestTaskCleanup:
     async def _cleanup_pool_job(self,
                                 cancel_side_effect,
                                 worker_statuses,
-                                expect_error=None):
+                                expect_error=None,
+                                cloud_node_statuses=None):
         """Runs _cleanup() for a pool job on worker-1 (pool-side job 7).
 
         worker_statuses are what each status refresh of the worker returns
         (a status, None for a worker that is gone, or an exception to raise),
         or a function called for each refresh that returns one of those.
-        Returns the cancel, refresh and sleep mocks.
+        cloud_node_statuses is what the cloud reports for the worker's nodes
+        (a dict of node name to (status, reason), or an exception to raise).
+        Returns the cancel, refresh, sleep and cloud query mocks.
         """
         task = self._make_task()
         task.metadata = {}
         dag = MagicMock()
         dag.tasks = [task]
 
+        handle = MagicMock(spec=cloud_vm_ray_backend.CloudVmRayResourceHandle)
+
         def as_refresh_result(status):
-            return status if isinstance(status, Exception) else (status, None)
+            if isinstance(status, Exception):
+                return status
+            return (status, None if status is None else handle)
 
         if callable(worker_statuses):
             status_fn = worker_statuses
@@ -1122,13 +1130,21 @@ class TestTaskCleanup:
                    side_effect=cancel_side_effect) as cancel, \
              patch('sky.backends.backend_utils.refresh_cluster_status_handle',
                    side_effect=refresh_side_effect) as refresh, \
+             patch('sky.backends.backend_utils.'
+                   'query_cluster_node_statuses_from_cloud') as cloud_query, \
              patch('sky.jobs.controller.time.sleep') as sleep:
+            if isinstance(cloud_node_statuses, Exception):
+                cloud_query.side_effect = cloud_node_statuses
+            else:
+                cloud_query.return_value = cloud_node_statuses or {}
             if expect_error is None:
                 await manager._cleanup(job_id=1, pool='p')
             else:
                 with pytest.raises(expect_error):
                     await manager._cleanup(job_id=1, pool='p')
-        return cancel, refresh, sleep
+        if cloud_query.called:
+            assert cloud_query.call_args.args[0] is handle
+        return cancel, refresh, sleep, cloud_query
 
     @staticmethod
     def _assert_retried_for_the_whole_budget(cancel, sleep):
@@ -1147,7 +1163,7 @@ class TestTaskCleanup:
         """The worker's pod was preempted while cleanup ran: the cancel
         fails, and the forced refresh finds no pod (it deletes the record
         and returns None), so cleanup is done in the same pass."""
-        cancel, refresh, sleep = await self._cleanup_pool_job([
+        cancel, refresh, sleep, cloud_query = await self._cleanup_pool_job([
             exceptions.CommandError(1, 'cancel', 'pods "x-head" not found',
                                     None)
         ], [worker_status])
@@ -1166,7 +1182,7 @@ class TestTaskCleanup:
         """INIT does not mean the pod is gone: the pod can be running with a
         failed runtime health check, e.g. on the same Kubernetes API error
         that failed the cancel. The cancel is retried, and reaches the job."""
-        cancel, refresh, sleep = await self._cleanup_pool_job([
+        cancel, refresh, sleep, cloud_query = await self._cleanup_pool_job([
             exceptions.CommandError(1, 'cancel', 'error dialing backend', None),
             None
         ], [status_lib.ClusterStatus.INIT])
@@ -1177,26 +1193,66 @@ class TestTaskCleanup:
         sleep.assert_called_once()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('cloud_node_statuses', [
+        {
+            'worker-1-head': (status_lib.ClusterStatus.INIT, 'Failed')
+        },
+        {
+            'worker-1-head': (None, 'terminating')
+        },
+        {},
+    ])
     async def test_pool_cancel_on_a_worker_still_init_after_retries_is_clean(
-            self, cleanup_patches):
+            self, cleanup_patches, cloud_node_statuses):
         """A worker whose container already exited reads INIT until its pod
-        is deleted; the pool recycles it, so once the retries are used up
-        the failed cancel is not a cleanup failure."""
+        is deleted. Once the retries are used up, the cloud is asked whether
+        any of its nodes is still running; with none running, nothing of the
+        job can still run, and the pool recycles the worker, so the failed
+        cancel is not a cleanup failure."""
         error = exceptions.CommandError(
             1, 'cancel', 'cannot exec into a container in a completed pod',
             None)
-        cancel, refresh, sleep = await self._cleanup_pool_job(
-            error, lambda: status_lib.ClusterStatus.INIT)
+        cancel, refresh, sleep, cloud_query = await self._cleanup_pool_job(
+            error,
+            lambda: status_lib.ClusterStatus.INIT,
+            cloud_node_statuses=cloud_node_statuses)
 
         self._assert_retried_for_the_whole_budget(cancel, sleep)
         assert refresh.call_count == cancel.call_count
+        cloud_query.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('cloud_node_statuses', [
+        {
+            'worker-1-head': (status_lib.ClusterStatus.UP, None)
+        },
+        exceptions.ClusterStatusFetchingError('timed out'),
+    ])
+    async def test_pool_cancel_on_an_init_worker_with_a_running_node_fails(
+            self, cleanup_patches, cloud_node_statuses):
+        """A worker can read INIT while its pod is running, when only the
+        runtime health check failed (e.g. exec into the pod fails). The job
+        may still be running there, and the pool keeps the worker once a
+        later check passes, so cleanup fails after the last attempt, as it
+        does when the cloud cannot be queried."""
+        error = exceptions.CommandError(1, 'cancel', 'error dialing backend',
+                                        None)
+        cancel, refresh, sleep, cloud_query = await self._cleanup_pool_job(
+            error,
+            lambda: status_lib.ClusterStatus.INIT,
+            expect_error=exceptions.CommandError,
+            cloud_node_statuses=cloud_node_statuses)
+
+        self._assert_retried_for_the_whole_budget(cancel, sleep)
+        assert refresh.call_count == cancel.call_count
+        cloud_query.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_pool_cancel_is_retried_on_a_worker_still_up(
             self, cleanup_patches):
         """A worker still UP (e.g. its pod is in its termination grace
         period) gets the cancel again; cancelling is idempotent."""
-        cancel, refresh, sleep = await self._cleanup_pool_job(
+        cancel, refresh, sleep, cloud_query = await self._cleanup_pool_job(
             [exceptions.CommandError(137, 'cancel', 'killed', None), None],
             [status_lib.ClusterStatus.UP])
 
@@ -1210,7 +1266,7 @@ class TestTaskCleanup:
         """The worker reads UP at the first failure and is gone by the
         next one, as when the grace period ends between attempts."""
         error = exceptions.CommandError(1, 'cancel', 'not found', None)
-        cancel, refresh, sleep = await self._cleanup_pool_job(
+        cancel, refresh, sleep, cloud_query = await self._cleanup_pool_job(
             [error, error], [status_lib.ClusterStatus.UP, None])
 
         assert cancel.call_count == 2
@@ -1228,11 +1284,12 @@ class TestTaskCleanup:
         cancel fails, the job may still be running there: cleanup fails, as
         before, once the waits add up to the retry budget."""
         error = exceptions.CommandError(255, 'cancel', 'ssh failed', None)
-        cancel, refresh, sleep = await self._cleanup_pool_job(
+        cancel, refresh, sleep, cloud_query = await self._cleanup_pool_job(
             error, lambda: worker_status, expect_error=exceptions.CommandError)
 
         self._assert_retried_for_the_whole_budget(cancel, sleep)
         assert refresh.call_count == cancel.call_count
+        cloud_query.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_pool_cancel_status_refresh_failure_is_retried(
@@ -1240,7 +1297,7 @@ class TestTaskCleanup:
         """A failed status refresh tells nothing about the worker, so the
         cancel is retried rather than treated as clean."""
         error = exceptions.CommandError(1, 'cancel', 'not found', None)
-        cancel, refresh, sleep = await self._cleanup_pool_job(
+        cancel, refresh, sleep, cloud_query = await self._cleanup_pool_job(
             [error, None], [exceptions.ClusterStatusFetchingError('timed out')])
 
         assert cancel.call_count == 2
@@ -1251,7 +1308,7 @@ class TestTaskCleanup:
     async def test_pool_cancel_on_a_removed_worker_record_is_clean(
             self, cleanup_patches):
         """A worker whose record is already gone needs no status check."""
-        cancel, refresh, sleep = await self._cleanup_pool_job(
+        cancel, refresh, sleep, cloud_query = await self._cleanup_pool_job(
             [exceptions.ClusterDoesNotExist('worker-1')], [])
 
         cancel.assert_called_once()

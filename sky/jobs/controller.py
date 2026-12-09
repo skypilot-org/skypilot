@@ -64,6 +64,7 @@ from sky.utils.plugin_extensions import ExternalFailureSource
 if typing.TYPE_CHECKING:
     import psutil
 
+    from sky import backends
     from sky import task as task_lib
     from sky.schemas.generated import jobsv1_pb2
 else:
@@ -218,6 +219,32 @@ _POOL_CANCEL_RETRY_SECONDS = 60
 _POOL_CANCEL_INITIAL_BACKOFF_SECONDS = 5
 
 
+def _pool_worker_may_run_jobs(
+        cluster_name: str, handle: Optional['backends.ResourceHandle']) -> bool:
+    """Returns whether a pool worker that is not UP may still run jobs.
+
+    A worker reads INIT both when it has no running node (e.g. its pod is
+    Pending, or Failed after an eviction) and when a node is running but the
+    SkyPilot runtime health check on it failed. Only the cloud's view of the
+    nodes tells these apart. A job can still run on a running node, and the
+    pool keeps a worker whose next status check passes, so a running node
+    means the job may still be running. If the cloud cannot be queried, a
+    node may be running.
+    """
+    if not isinstance(handle, cloud_vm_ray_backend.CloudVmRayResourceHandle):
+        return True
+    try:
+        node_statuses = backend_utils.query_cluster_node_statuses_from_cloud(
+            handle)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(f'Failed to query the nodes of pool worker '
+                       f'{cluster_name} from the cloud: '
+                       f'{common_utils.format_exception(e)}')
+        return True
+    return any(status == status_lib.ClusterStatus.UP
+               for status, _ in node_statuses.values())
+
+
 def _cancel_pool_submission(cluster_name: str, job_id_on_pool_cluster: int,
                             job_id: int) -> None:
     """Cancels a pool job's submission on its worker during cleanup.
@@ -236,15 +263,17 @@ def _cancel_pool_submission(cluster_name: str, job_id_on_pool_cluster: int,
       INIT can mean the pod is gone or has exited (e.g. evicted, it stays
       Failed until it is deleted), but also that the pod is running and its
       runtime health check failed, e.g. on the same Kubernetes API error that
-      failed the cancel. A worker still not UP after the last attempt counts
-      as cleaned up, since the pool recycles it.
-    The cleanup fails only if the worker is still UP, or its status cannot be
-    read, after the last attempt.
+      failed the cancel. After the last attempt, such a worker counts as
+      cleaned up only if the cloud reports none of its nodes running (see
+      _pool_worker_may_run_jobs); the pool recycles a worker that is not UP.
+    The cleanup fails if, after the last attempt, the worker is still UP, its
+    status cannot be read, or a node of a worker that is not UP may still be
+    running.
 
     Raises:
-        Exception: the last cancel error, if every attempt failed and the
-            worker was still UP, or its status could not be read, after the
-            last one.
+        Exception: the last cancel error, if every attempt failed and, after
+            the last one, the worker was still UP, its status could not be
+            read, or a node of it may still be running.
     """
     backoff = common_utils.Backoff(_POOL_CANCEL_INITIAL_BACKOFF_SECONDS)
     waited_seconds = 0.0
@@ -277,11 +306,13 @@ def _cancel_pool_submission(cluster_name: str, job_id_on_pool_cluster: int,
         # worker's record and returns None, and we return below without
         # another cancel.
         worker_status: Optional[status_lib.ClusterStatus] = None
+        worker_handle: Optional['backends.ResourceHandle'] = None
         status_known = False
         try:
-            worker_status, _ = backend_utils.refresh_cluster_status_handle(
-                cluster_name,
-                force_refresh_statuses=set(status_lib.ClusterStatus))
+            worker_status, worker_handle = (
+                backend_utils.refresh_cluster_status_handle(
+                    cluster_name,
+                    force_refresh_statuses=set(status_lib.ClusterStatus)))
             status_known = True
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f'Failed to refresh the status of pool worker '
@@ -306,14 +337,16 @@ def _cancel_pool_submission(cluster_name: str, job_id_on_pool_cluster: int,
         worker_up = worker_status in (status_lib.ClusterStatus.UP,
                                       status_lib.ClusterStatus.AUTOSTOPPING)
         if last_attempt:
-            if status_known and not worker_up:
+            if (status_known and not worker_up and
+                    not _pool_worker_may_run_jobs(cluster_name, worker_handle)):
                 logger.warning(
                     f'Cancelling the pool submission of job {job_id} on '
                     f'worker {cluster_name} failed on every attempt, and the '
-                    f'worker is still {status_str}, e.g. its pod was '
-                    'evicted and stays Failed until it is deleted. The pool '
-                    'recycles a worker that is not UP; treating it as cleaned '
-                    f'up. Last cancel error: {cancel_error_str}')
+                    f'worker is still {status_str} with no node running, e.g. '
+                    'its pod was evicted and stays Failed until it is '
+                    'deleted. The pool recycles a worker that is not UP; '
+                    'treating it as cleaned up. Last cancel error: '
+                    f'{cancel_error_str}')
                 return
             raise cancel_error
         logger.warning(
