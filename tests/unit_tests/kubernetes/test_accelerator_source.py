@@ -288,3 +288,58 @@ def test_filter_nodes_skips_source_nodes_in_default_path(whole_source):
             _CONTEXT, _NODES[1:], 'H100-80GB-MIG-2g.20gb', 1)
     assert not result.labeled_nodes
     assert not result.candidate_nodes
+
+
+@pytest.mark.parametrize('acc_count,expected_count', [(0.5, 1), (1.5, 2)])
+def test_resolve_fractional_count_without_parts_requests_whole(
+        whole_source, acc_count, expected_count):
+    del whole_source
+    request = kubernetes_utils.resolve_accelerator_request(_CONTEXT,
+                                                           'H100',
+                                                           acc_count,
+                                                           nodes=_NODES[1:])
+    assert request is not None
+    assert (request.name, request.resource_key,
+            request.count) == ('H100-80GB', 'nvidia.com/gpu', expected_count)
+    assert request.fraction is None
+
+
+def _list_by_product(context: str, labels: Dict[str, str], capacity: Dict[str,
+                                                                          str],
+                     allocatable: Dict[str, str]) -> List[NodeAccelerator]:
+    """Lists the node's GPUs under the name in the 'test/name' label."""
+    del context, capacity
+    return [
+        NodeAccelerator(name=labels['test/name'],
+                        resource_key='nvidia.com/gpu',
+                        capacity=int(allocatable['nvidia.com/gpu']),
+                        allocatable=int(allocatable['nvidia.com/gpu']),
+                        label_key='nvidia.com/gpu.product',
+                        label_value=labels['nvidia.com/gpu.product'])
+    ]
+
+
+def test_resolve_prefers_group_with_a_fitting_node():
+    nodes = [
+        _node(f'h100-{i}', {
+            'test/name': 'H100',
+            'nvidia.com/gpu.product': 'NVIDIA-H100'
+        }, {'nvidia.com/gpu': '4'}) for i in range(3)
+    ] + [
+        _node(
+            'h100-80gb', {
+                'test/name': 'H100-80GB',
+                'nvidia.com/gpu.product': 'NVIDIA-H100-80GB-HBM3'
+            }, {'nvidia.com/gpu': '8'})
+    ]
+    plugin_extensions.AcceleratorSource.register(_list_by_product)
+    try:
+        request = kubernetes_utils.resolve_accelerator_request(_CONTEXT,
+                                                               'H100',
+                                                               8,
+                                                               nodes=nodes)
+    finally:
+        plugin_extensions.AcceleratorSource.unregister()
+    assert request is not None
+    assert request.name == 'H100-80GB'
+    assert request.label_values == ['NVIDIA-H100-80GB-HBM3']

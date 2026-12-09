@@ -3404,6 +3404,7 @@ def resolve_accelerator_request(
     An integer count of an accelerator the source lists by name is requested
     as is. A count below 1 of an accelerator the source lists parts of is
     served by one of the smallest parts whose fraction is at least acc_count.
+    Any other fractional count is served by whole accelerators, rounded up.
     An accelerator the source lists with zero capacity and zero allocatable
     does not exist on the node.
 
@@ -3438,20 +3439,23 @@ def resolve_accelerator_request(
                 if (acc.name.lower() == acc_type.lower() or
                     (acc.parent is None and name_matches(acc.name))):
                     whole.append(acc)
-            elif (acc_count < 1 and acc.parent is not None and
-                  acc.fraction is not None and acc.fraction >= acc_count and
-                  name_matches(acc.parent)):
+            elif acc.parent is None:
+                if name_matches(acc.name):
+                    whole.append(acc)
+            elif (acc_count < 1 and acc.fraction is not None and
+                  acc.fraction >= acc_count and name_matches(acc.parent)):
                 parts.append(acc)
-    if whole:
-        candidates, count = whole, int(acc_count)
-    elif parts:
+    if parts:
         smallest = min(acc.fraction for acc in parts if acc.fraction)
         candidates = [acc for acc in parts if acc.fraction == smallest]
         count = 1
+    elif whole:
+        candidates, count = whole, math.ceil(acc_count)
     else:
         return None
     # A pod requests one resource key and matches one label key, so pick the
-    # (name, resource key, label key) group with the most allocatable.
+    # (name, resource key, label key) group that has a node with count
+    # allocatable, then the most allocatable.
     groups: Dict[Tuple[str, str, str],
                  List[plugin_extensions.NodeAccelerator]] = (
                      collections.defaultdict(list))
@@ -3460,7 +3464,8 @@ def resolve_accelerator_request(
     (name, resource_key,
      label_key), group = max(groups.items(),
                              key=lambda item:
-                             (sum(acc.allocatable for acc in item[1]), item[0]))
+                             (max(acc.allocatable for acc in item[1]) >= count,
+                              sum(acc.allocatable for acc in item[1]), item[0]))
     return AcceleratorRequest(name=name,
                               resource_key=resource_key,
                               count=count,
