@@ -2,6 +2,8 @@
 import asyncio
 from unittest import mock
 
+from aiohttp import test_utils
+from aiohttp import web
 import httpx
 import pytest
 
@@ -205,6 +207,53 @@ async def test_streaming_response_error_releases_least_load_accounting(
         }, receive, send)
     assert lb._load_balancing_policy.load_map.get(replica_url) == 0
     proxy_response.aclose.assert_awaited_once()
+
+
+@pytest.mark.parametrize('method', ['GET', 'HEAD'])
+@pytest.mark.parametrize(
+    'path',
+    ['/openapi.json', '/docs', '/docs/oauth2-redirect', '/redoc', '/v1/models'])
+@pytest.mark.asyncio
+async def test_proxy_forwards_replica_api_documentation(monkeypatch, method,
+                                                        path):
+    body = f'Replica response to {path}'.encode()
+    received = []
+    sent_body = bytearray()
+
+    async def replica_response(request):
+        received.append((request.method, request.path))
+        return web.Response(body=body)
+
+    replica = web.Application()
+    replica.router.add_get('/{path:.*}', replica_response)
+    async with test_utils.TestServer(replica) as server:
+        replica_url = str(server.make_url('/').origin())
+        lb = _make_load_balancer()
+        lb._load_balancing_policy.set_ready_replicas([replica_url])
+        monkeypatch.setattr(load_balancer.uvicorn, 'run', mock.Mock())
+        lb.run()
+
+        async def record_response(scope, receive, send):
+
+            async def save_body(message):
+                if message['type'] == 'http.response.body':
+                    sent_body.extend(message.get('body', b''))
+                await send(message)
+
+            await lb._app(scope, receive, save_body)
+
+        async with httpx.AsyncClient(base_url=replica_url,
+                                     trust_env=False) as replica_client:
+            lb._client_pool[replica_url] = replica_client
+            async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=record_response),
+                    base_url='http://load-balancer') as client:
+                response = await client.request(method, path)
+
+    assert response.status_code == 200
+    assert received == [(method, path)]
+    assert response.headers['content-length'] == str(len(body))
+    assert sent_body == (body if method == 'GET' else b'')
 
 
 @pytest.mark.parametrize('spec_version', ['2.3', '2.4'])
