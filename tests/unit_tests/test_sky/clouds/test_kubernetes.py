@@ -3447,6 +3447,7 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
         mock_check_features.side_effect = check_features_side_effect
 
         resources = mock.MagicMock()
+        resources.image_id = None
         resources.get_required_cloud_features.return_value = {}
 
         regions = kubernetes.Kubernetes.regions_with_offering(
@@ -3648,6 +3649,7 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
         mock_check_instance_fits.side_effect = check_instance_side_effect
 
         resources = mock.MagicMock()
+        resources.image_id = None
         resources.get_required_cloud_features.return_value = {}
 
         regions = kubernetes.Kubernetes.regions_with_offering(
@@ -3754,6 +3756,7 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
             lambda *args, **kwargs: _raise_unreachable(_timed_out()))
 
         resources = mock.MagicMock()
+        resources.image_id = None
         resources.instance_type = '4CPU--8GB'
         resources.region = 'ctx1'
         resources.disk_tier = None
@@ -3786,26 +3789,44 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
 
         mock_check_instance_fits.side_effect = check_instance_fits
 
+        # An image map without ctx2 cannot launch there, so its outage is
+        # no reason to wait; one that names ctx2 or has a default can. One
+        # naming neither context fits nowhere.
+        cases = [(None, 1, 1), ({
+            'ctx1': 'docker:a'
+        }, 1, 0), ({
+            'ctx1': 'docker:a',
+            'ctx2': 'docker:a'
+        }, 1, 1), ({
+            None: 'docker:a'
+        }, 1, 1), ({
+            'ctx3': 'docker:a'
+        }, 0, 0)]
         for instance_type in ['4CPU--8GB', None]:
-            with self.subTest(instance_type=instance_type):
-                resources = mock.MagicMock()
-                resources.instance_type = instance_type
-                resources.accelerators = None
-                resources.cpus = '4'
-                resources.memory = '8'
-                resources.region = None
-                resources.zone = None
-                resources.disk_tier = None
-                resources.use_spot = False
-                resources.get_required_cloud_features.return_value = set()
+            for image_id, num_fits, num_unreachable in cases:
+                with self.subTest(instance_type=instance_type,
+                                  image_id=image_id):
+                    resources = mock.MagicMock()
+                    resources.instance_type = instance_type
+                    resources.accelerators = None
+                    resources.cpus = '4'
+                    resources.memory = '8'
+                    resources.region = None
+                    resources.zone = None
+                    resources.disk_tier = None
+                    resources.use_spot = False
+                    resources.image_id = image_id
+                    resources.get_required_cloud_features.return_value = set()
 
-                feasible = (kubernetes.Kubernetes().
-                            _get_feasible_launchable_resources(resources))
+                    feasible = (kubernetes.Kubernetes().
+                                _get_feasible_launchable_resources(resources))
 
-                self.assertEqual(len(feasible.resources_list), 1)
-                self.assertEqual(len(feasible.unreachable_errors), 1)
-                self.assertIn("'ctx2' is unreachable",
-                              str(feasible.unreachable_errors[0]))
+                    self.assertEqual(len(feasible.resources_list), num_fits)
+                    self.assertEqual(len(feasible.unreachable_errors),
+                                     num_unreachable)
+                    if num_unreachable:
+                        self.assertIn("'ctx2' is unreachable",
+                                      str(feasible.unreachable_errors[0]))
 
 
 class TestKubernetesDetectNetworkType(unittest.TestCase):

@@ -762,6 +762,12 @@ class Kubernetes(clouds.Cloud):
 
         if region is not None:
             regions = [r for r in regions if r.name == region]
+        # An image map with no default launches only in its contexts (see
+        # get_valid_regions_for_launchable). Skip the others before probing
+        # them, so their outages are not reported as reasons to wait.
+        if (resources is not None and resources.image_id is not None and
+                None not in resources.image_id):
+            regions = [r for r in regions if r.name in resources.image_id]
         if resources is not None:
             filtered_regions = []
             resources_required_features = resources.get_required_cloud_features(
