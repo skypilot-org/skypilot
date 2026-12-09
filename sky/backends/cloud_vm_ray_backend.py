@@ -1922,18 +1922,21 @@ class RetryingVmProvisioner(object):
                 # room" is the wrong answer and the caller can say so.
                 logger.warning(common_utils.format_exception(e))
                 failover_history.append(e)
+                # A config refusal comes before provisioning, so even an INIT
+                # cluster was not torn down and must not be failed over for.
                 cluster_cannot_fail_over = (
                     prev_cluster_status is not None and
-                    prev_cluster_status != status_lib.ClusterStatus.INIT)
+                    (prev_cluster_status != status_lib.ClusterStatus.INIT or
+                     isinstance(e, exceptions.InvalidCloudConfigs)))
                 if cluster_cannot_fail_over or launchable_retries_disabled:
-                    # Two cases cannot reach the tail below. An UP or STOPPED
+                    # Two cases cannot reach the tail below. An existing
                     # cluster is never failed over for (see _yield_zones, and
-                    # the INIT-only assertion in that tail) -- but an INIT one
-                    # is, which is why this is not simply "there is an
-                    # existing cluster". And with no registered DAG there is
-                    # nothing to fail over to. The wrapper is what reaches the
-                    # caller; the history it carries is what says this was not
-                    # a capacity failure.
+                    # the INIT-only assertion in that tail), except an INIT
+                    # one that _retry_zones tore down, which only a
+                    # ProvisionUnsupportedError follows. And with no
+                    # registered DAG there is nothing to fail over to. The
+                    # wrapper is what reaches the caller; the history it
+                    # carries is what says this was not a capacity failure.
                     raise exceptions.ResourcesUnavailableError(
                         common_utils.format_exception(e),
                         no_failover=True,

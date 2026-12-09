@@ -1840,8 +1840,13 @@ class Kubernetes(clouds.Cloud):
                 return resources_utils.FeasibleResources(
                     [], [], None, unreachable_errors=unreachable_errors)
             resources = resources.copy(accelerators=None)
-            return resources_utils.FeasibleResources([resources],
-                                                     fuzzy_candidate_list, None)
+            # Unreachable contexts are kept even when another one fits: if
+            # that one is blocked later, they may still fit.
+            return resources_utils.FeasibleResources(
+                [resources],
+                fuzzy_candidate_list,
+                None,
+                unreachable_errors=unreachable_errors)
 
         def _make(instance_list):
             resource_list = []
@@ -1930,8 +1935,10 @@ class Kubernetes(clouds.Cloud):
         # We don't set the resources returned with regions, because the
         # optimizer will further find the valid region (context) for the
         # resources.
-        return resources_utils.FeasibleResources(_make([chosen_instance_type]),
-                                                 [], None)
+        return resources_utils.FeasibleResources(
+            _make([chosen_instance_type]), [],
+            None,
+            unreachable_errors=unreachable_errors)
 
     @classmethod
     def _check_single_context(cls, context: str) -> Tuple[bool, str]:

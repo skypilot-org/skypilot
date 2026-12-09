@@ -1406,6 +1406,19 @@ class TestConfigRefusalFailover:
         assert str(self._refusal('ctx-a')) in str(result)
         assert result.refused_by_config()
 
+    def test_init_cluster_is_not_failed_over_for(self, tmp_path):
+        # No teardown happened, so launching elsewhere would leave the INIT
+        # cluster's resources behind.
+        result, launched = self._launch(
+            tmp_path,
+            refused={'ctx-a'},
+            prev_status=status_lib.ClusterStatus.INIT)
+        assert launched == []
+        assert self.tried == ['ctx-a']
+        assert isinstance(result, exceptions.ResourcesUnavailableError)
+        assert result.no_failover
+        assert result.refused_by_config()
+
     def test_without_a_dag_the_refusal_keeps_the_record(self, tmp_path):
         # no_failover keeps the cluster record (sky start of an INIT cluster).
         result, launched = self._launch(
@@ -1423,7 +1436,7 @@ class TestRetryUntilUpOnConfigRefusal:
     """--retry-until-up waits for capacity, never for a config refusal."""
 
     @staticmethod
-    def _provision(error, retry_until_up=True):
+    def _provision(error, retry_until_up=True, user_state=None):
         backend = object.__new__(cloud_vm_ray_backend.CloudVmRayBackend)
         backend._dag = MagicMock()  # pylint: disable=protected-access
         backend._optimize_target = MagicMock()  # pylint: disable=protected-access
@@ -1447,7 +1460,8 @@ class TestRetryUntilUpOnConfigRefusal:
                              return_value=('w', 'h')), \
                 patch.object(cloud_vm_ray_backend, 'RetryingVmProvisioner',
                              return_value=provisioner), \
-                patch.object(cloud_vm_ray_backend, 'global_user_state'), \
+                patch.object(cloud_vm_ray_backend, 'global_user_state',
+                             user_state or MagicMock()), \
                 patch.object(cloud_vm_ray_backend, 'usage_lib'):
             return backend._locked_provision(  # pylint: disable=protected-access
                 'lock',
@@ -1468,6 +1482,20 @@ class TestRetryUntilUpOnConfigRefusal:
         assert '--retry-until-up' not in str(e.value)
         assert 'Relax the task' not in str(e.value)
         assert 'refused by its config' in str(e.value)
+
+    @pytest.mark.parametrize('retry_until_up', [True, False])
+    def test_refused_existing_cluster_keeps_its_record(self, retry_until_up):
+        # Stopping on a refusal must keep a cluster the refusal never touched.
+        refused = exceptions.ResourcesUnavailableError(
+            'bad pod_config',
+            no_failover=True,
+            failover_history=[exceptions.InvalidCloudConfigs('bad pod_config')])
+        user_state = MagicMock()
+        with pytest.raises(exceptions.ResourcesUnavailableError):
+            self._provision(refused,
+                            retry_until_up=retry_until_up,
+                            user_state=user_state)
+        user_state.remove_cluster.assert_not_called()
 
     def test_no_failover_reports_the_refusal_itself(self):
         refused = exceptions.ResourcesUnavailableError(
