@@ -148,6 +148,25 @@ def test_unreachable_message_names_the_cause(unreachable_checks, reason,
     assert re.search(expected, str(e.value)), str(e.value)
 
 
+@pytest.mark.parametrize('reason,expected', [
+    (urllib3.exceptions.SSLError(
+        '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'),
+     r'^Failed to communicate with the cluster: .*CERTIFICATE_VERIFY_FAILED'),
+    (urllib3.exceptions.ConnectTimeoutError('connect timed out'),
+     r'^Failed to communicate with the cluster - timeout\.'),
+])
+def test_check_credentials_names_the_cause(monkeypatch, reason, expected):
+    """`sky check` reports a TLS failure as itself, not as a timeout."""
+    monkeypatch.setattr(utils, 'get_namespace', lambda **_: 'default')
+    core = mock.MagicMock()
+    core.list_namespaced_pod.side_effect = urllib3.exceptions.MaxRetryError(
+        None, '/api/v1/namespaces/default/pods', reason)
+    monkeypatch.setattr(utils.reads, 'core_api', lambda *_, **__: core)
+    ok, message = utils.check_credentials('ctx')
+    assert not ok
+    assert re.search(expected, message), message
+
+
 @pytest.mark.parametrize('status,headers,expected', [
     (500, None, True),
     (503, None, True),
