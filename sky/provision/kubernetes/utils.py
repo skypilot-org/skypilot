@@ -3406,7 +3406,9 @@ def resolve_accelerator_request(
     served by one of the smallest parts whose fraction is at least acc_count.
     Any other fractional count is served by whole accelerators, rounded up.
     An accelerator the source lists with zero capacity and zero allocatable
-    does not exist on the node.
+    does not exist on the node. A request for whole accelerators that no
+    listed node has enough of is left to the default resolution if a node
+    the source does not list has enough of the resource.
 
     Returns:
         The request, or None if no source is registered or the source lists
@@ -3466,6 +3468,12 @@ def resolve_accelerator_request(
                              key=lambda item:
                              (max(acc.allocatable for acc in item[1]) >= count,
                               sum(acc.allocatable for acc in item[1]), item[0]))
+    if not parts and max(acc.allocatable for acc in group) < count and any(
+            get_node_accelerators(context, node) is None and
+            get_node_accelerator_count(context, node.status.allocatable or {},
+                                       resource_key) >= count
+            for node in nodes):
+        return None
     return AcceleratorRequest(name=name,
                               resource_key=resource_key,
                               count=count,
