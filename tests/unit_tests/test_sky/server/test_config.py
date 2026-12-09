@@ -435,6 +435,10 @@ def test_invalid_worker_mem_estimate_rejected(env_var):
     with mock.patch.dict(os.environ, {env_var: '0'}):
         with pytest.raises(ValueError, match=env_var):
             config._max_short_worker_parallism(16, 4, 1)
+        # Rejected at startup even when the pools are pinned and never read it.
+        with _explicit_counts(long=2, short=config._min_pinned_short_workers()):
+            with pytest.raises(ValueError, match=env_var):
+                config.validate_explicit_worker_counts()
 
 
 def _size_pools(mem_gb, cpus, deploy=True, quiet=True, check=True, **env):

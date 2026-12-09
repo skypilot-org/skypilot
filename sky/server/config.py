@@ -365,14 +365,21 @@ def validate_explicit_worker_counts() -> None:
     Called once at server startup; compute_server_config() only parses the
     values, since it also runs on request paths.
 
+    The per-worker memory estimates are checked too: with pinned pools they
+    are otherwise first read when sizing consolidation-mode controllers.
+
     Raises:
-        ValueError: if a value is not an integer or is below its floor.
+        ValueError: if a value is not an integer or is below its floor, or a
+            memory estimate is not a positive number.
     """
     explicit_process_count(constants.ENV_VAR_SERVER_LONG_WORKERS,
                            minimum=_MIN_LONG_WORKERS)
     short = explicit_process_count(constants.ENV_VAR_SERVER_SHORT_WORKERS,
                                    minimum=1)
     heavy_worker_count()
+    long_worker_mem_gb()
+    short_worker_mem_gb()
+    heavy_worker_mem_gb()
     if short is not None:
         floor = _min_pinned_short_workers()
         if short < floor:
