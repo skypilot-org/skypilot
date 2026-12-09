@@ -88,11 +88,11 @@ class TestCanonicalizeAcceleratorName:
 
     @pytest.mark.parametrize('listed', [
         {
-            'GPUX-part-2': {},
-            'GPUX-part-4': {}
+            'H100-80GB-MIG-1g.10gb': {},
+            'H100-80GB-MIG-2g.20gb': {}
         },
         {
-            'GPUX-part-2': {}
+            'H100-80GB-MIG-1g.10gb': {}
         },
     ])
     @mock.patch('sky.catalog.kubernetes_catalog.list_accelerator_parents')
@@ -102,21 +102,24 @@ class TestCanonicalizeAcceleratorName:
                                                setup_mocks):
         """The parent of parts an AcceleratorSource lists is returned as is."""
         mock_list_accel.return_value = listed
-        mock_parents.return_value = {'GPUX'}
+        mock_parents.return_value = {'H100-80GB'}
         result = accelerator_registry.canonicalize_accelerator_name(
-            'gpux', MockCloud('Kubernetes'))
-        assert result == 'GPUX'
+            'h100-80gb', MockCloud('Kubernetes'))
+        assert result == 'H100-80GB'
 
     @mock.patch('sky.catalog.kubernetes_catalog.list_accelerator_parents')
     @mock.patch('sky.catalog.list_accelerators')
     def test_kubernetes_ambiguous_without_listed_parent(self, mock_list_accel,
                                                         mock_parents,
                                                         setup_mocks):
-        mock_list_accel.return_value = {'GPUX-part-2': {}, 'GPUX-part-4': {}}
+        mock_list_accel.return_value = {
+            'H100-80GB-MIG-1g.10gb': {},
+            'H100-80GB-MIG-2g.20gb': {}
+        }
         mock_parents.return_value = set()
         with pytest.raises(ValueError, match='is ambiguous'):
             accelerator_registry.canonicalize_accelerator_name(
-                'gpux', MockCloud('Kubernetes'))
+                'h100-80gb', MockCloud('Kubernetes'))
 
     @mock.patch('sky.catalog.list_accelerators')
     def test_kubernetes_lookup_called_when_not_found(self, mock_list_accel,
