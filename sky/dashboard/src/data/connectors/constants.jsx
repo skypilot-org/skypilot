@@ -102,6 +102,7 @@ export const CLOUDS_LIST = [
   'DO',
   'Nebius',
   'Verda',
+  'Fluence',
 ];
 
 export const CLOUD_CANONICALIZATIONS = Object.fromEntries([
