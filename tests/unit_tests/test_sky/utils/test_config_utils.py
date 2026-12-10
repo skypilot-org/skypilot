@@ -206,6 +206,88 @@ def test_config_get_nested_with_override():
                           disallowed_override_keys=[('a', 'b', 'c')])
 
 
+def test_merge_k8s_configs_ands_required_node_affinity_terms():
+    """A node must match the base terms and the override terms."""
+    gpu = {'key': 'nvidia.com/gpu.product', 'operator': 'In', 'values': ['A']}
+    pool_a = {'key': 'pool', 'operator': 'In', 'values': ['a']}
+    pool_b = {'key': 'pool', 'operator': 'In', 'values': ['b']}
+    not_bad = {
+        'key': 'kubernetes.io/hostname',
+        'operator': 'NotIn',
+        'values': ['bad-node']
+    }
+    by_name = {'key': 'metadata.name', 'operator': 'In', 'values': ['n1']}
+
+    def required(terms):
+        return {
+            'spec': {
+                'affinity': {
+                    'nodeAffinity': {
+                        'requiredDuringSchedulingIgnoredDuringExecution': {
+                            'nodeSelectorTerms': terms
+                        }
+                    }
+                }
+            }
+        }
+
+    def merged_terms(base_terms, override_terms):
+        base = required(base_terms)
+        config_utils.merge_k8s_configs(base, required(override_terms))
+        return base['spec']['affinity']['nodeAffinity'][
+            'requiredDuringSchedulingIgnoredDuringExecution'][
+                'nodeSelectorTerms']
+
+    assert merged_terms([{
+        'matchExpressions': [gpu]
+    }], [{
+        'matchExpressions': [not_bad]
+    }]) == [{
+        'matchExpressions': [gpu, not_bad]
+    }]
+    # (pool a OR pool b) AND (not bad-node, by name).
+    assert merged_terms([{
+        'matchExpressions': [pool_a]
+    }, {
+        'matchExpressions': [pool_b]
+    }], [{
+        'matchExpressions': [not_bad],
+        'matchFields': [by_name]
+    }]) == [{
+        'matchExpressions': [pool_a, not_bad],
+        'matchFields': [by_name]
+    }, {
+        'matchExpressions': [pool_b, not_bad],
+        'matchFields': [by_name]
+    }]
+    with pytest.raises(exceptions.InvalidCloudConfigs, match='matchExpression'):
+        merged_terms([{
+            'matchExpressions': [gpu]
+        }], [{
+            'matchExpression': [not_bad]
+        }])
+    assert merged_terms([{
+        'matchExpressions': None,
+        'matchFields': [by_name]
+    }], [{
+        'matchExpressions': [gpu]
+    }]) == [{
+        'matchFields': [by_name],
+        'matchExpressions': [gpu]
+    }]
+    for empty in ([], [{}], [{"matchExpressions": []}]):
+        populated = [{"matchExpressions": [gpu]}]
+        assert merged_terms(empty, populated) == [{}]
+        assert merged_terms(populated, empty) == [{}]
+    assert merged_terms([{}, {
+        "matchExpressions": [gpu]
+    }], [{
+        "matchExpressions": [not_bad]
+    }]) == [{
+        "matchExpressions": [gpu, not_bad]
+    }]
+
+
 def test_merge_k8s_configs_with_image_pull_secrets():
     """Test merging Kubernetes configs with imagePullSecrets."""
     base_config = {'imagePullSecrets': [{'name': 'secret1'}]}

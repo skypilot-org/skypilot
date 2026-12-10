@@ -395,6 +395,8 @@ def merge_k8s_configs(
 
     Updates nested dictionaries instead of replacing them.
     If a list is encountered, it will be appended to the base_config list.
+    nodeSelectorTerms is the exception: Kubernetes ORs its items, so the
+    override terms are ANDed into the base terms instead.
 
     For fields with Kubernetes patch merge strategy (containers, volumes, env,
     etc.), items are merged by their patch merge key (e.g., 'name' for
@@ -455,6 +457,37 @@ def merge_k8s_configs(
                         else:
                             base_config[key].append(
                                 copy.deepcopy(override_item))
+            elif key == 'nodeSelectorTerms':
+                # Kubernetes ORs these terms and ANDs the requirements inside
+                # one, so appending would let a node that matches a base term
+                # skip the override. Pair every base term with every override
+                # term so a node has to match both.
+                fields = ('matchExpressions', 'matchFields')
+                for term in [*base_config[key], *value]:
+                    unknown = term.keys() - set(fields)
+                    if unknown:
+                        # Let provisioning block Kubernetes and retry on
+                        # another cloud, as for other invalid pod configs.
+                        raise exceptions.InvalidCloudConfigs(
+                            'Invalid pod_config: unknown nodeSelectorTerms '
+                            f'fields: {sorted(unknown)}')
+                anded_terms = []
+                for base_term in base_config[key]:
+                    if not (base_term.get('matchExpressions') or
+                            base_term.get('matchFields')):
+                        continue
+                    for override_term in value:
+                        if not (override_term.get('matchExpressions') or
+                                override_term.get('matchFields')):
+                            continue
+                        anded_terms.append({
+                            field:
+                            copy.deepcopy((base_term.get(field) or []) +
+                                          (override_term.get(field) or []))
+                            for field in fields
+                            if field in base_term or field in override_term
+                        })
+                base_config[key] = anded_terms or [{}]
             else:
                 base_config[key].extend(copy.deepcopy(value))
         else:

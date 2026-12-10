@@ -18,7 +18,9 @@ from sky.backends import cloud_vm_ray_backend
 from sky.backends.cloud_vm_ray_backend import CloudVmRayResourceHandle
 from sky.backends.cloud_vm_ray_backend import SSHTunnelInfo
 from sky.provision import common as provision_common
+from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.skylet import constants as skylet_constants
+from sky.utils import common
 from sky.utils import locks
 from sky.utils import status_lib
 
@@ -1210,3 +1212,104 @@ class TestSlurmRefusalOnRelaunch:
             exceptions.ProvisionUnsupportedError
         ]
         assert 'instead of the 4 requested' in str(result)
+
+
+def test_invalid_kubernetes_affinity_fails_over_to_another_cloud(
+        tmp_path, monkeypatch):
+    """An invalid selector blocks Kubernetes, not the other candidates."""
+    k8s = resources.Resources(cloud=clouds.Kubernetes(),
+                              instance_type='4CPU--16GB--A100:1',
+                              region='test-context')
+    aws = resources.Resources(cloud=clouds.AWS(),
+                              instance_type='p4d.24xlarge',
+                              accelerators={'A100': 8},
+                              region='us-east-1')
+    launch_task = task.Task()
+    dag = MagicMock(tasks=[launch_task])
+    retrying = cloud_vm_ray_backend.RetryingVmProvisioner(
+        log_dir=str(tmp_path),
+        dag=dag,
+        optimize_target=common.OptimizeTarget.COST,
+        requested_features=set(),
+        local_wheel_path=tmp_path / 'sky.whl',
+        wheel_hash='h',
+        extra_launch_context={})
+    config = retrying.ToProvisionConfig('affinity-test',
+                                        k8s,
+                                        1,
+                                        prev_cluster_status=None,
+                                        prev_handle=None,
+                                        prev_cluster_ever_up=False,
+                                        prev_config_hash=None)
+    attempts = []
+
+    def pod(terms):
+        return {
+            'spec': {
+                'affinity': {
+                    'nodeAffinity': {
+                        'requiredDuringSchedulingIgnoredDuringExecution': {
+                            'nodeSelectorTerms': terms,
+                        },
+                    }
+                }
+            }
+        }
+
+    def render(candidate, *_args, **_kwargs):
+        attempts.append(candidate)
+        if candidate is k8s:
+            gpu = {'key': 'accelerator', 'operator': 'In', 'values': ['A100']}
+            gpu_pod = pod([{'matchExpressions': [gpu]}])
+            cluster_yaml = {
+                'available_node_types': {
+                    'ray_head_default': {
+                        'node_config': gpu_pod
+                    },
+                }
+            }
+            overrides = {
+                'kubernetes': {
+                    'pod_config': pod([{
+                        'matchExpression': []
+                    }]),
+                }
+            }
+            kubernetes_utils.combine_pod_config_fields(cluster_yaml,
+                                                       overrides,
+                                                       cloud=candidate.cloud,
+                                                       context=candidate.region)
+        return {'ray': 'candidate.yaml'}
+
+    def optimize(dag_arg, minimize, blocked_resources):
+        assert minimize is common.OptimizeTarget.COST
+        assert len(blocked_resources) == 1
+        blocked, = blocked_resources
+        assert k8s.cloud.is_same_cloud(blocked.cloud)
+        assert blocked.region is None
+        assert blocked.zone is None
+        assert k8s.should_be_blocked_by(blocked)
+        assert not aws.should_be_blocked_by(blocked)
+        launch_task.best_resources = aws
+        return dag_arg
+
+    monkeypatch.setattr(retrying, '_yield_zones', lambda *args: [None])
+    monkeypatch.setattr(clouds.AWS, 'check_quota_available', lambda *_: True)
+    monkeypatch.setattr(clouds.Kubernetes, 'check_features_are_supported',
+                        lambda *_: None)
+    monkeypatch.setattr(kubernetes_utils.skypilot_config,
+                        'get_effective_region_config',
+                        lambda *args, **kwargs: kwargs.get('default_value'))
+    monkeypatch.setattr(backend_utils, 'write_cluster_config', render)
+    monkeypatch.setattr(cloud_vm_ray_backend.optimizer.Optimizer, 'optimize',
+                        optimize)
+
+    result = retrying.provision_with_retries(
+        launch_task,
+        config,
+        dryrun=True,
+        stream_logs=False,
+        skip_unnecessary_provisioning=False)
+
+    assert attempts == [k8s, aws]
+    assert result['ray'] == 'candidate.yaml'
