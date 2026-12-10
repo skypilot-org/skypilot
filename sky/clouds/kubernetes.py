@@ -215,6 +215,14 @@ def _match_remote_identity(remote_identity: Any,
     return remote_identity
 
 
+def _gpu_fraction(resources: 'resources_lib.Resources') -> Optional[float]:
+    """The requested accelerator count, if it is part of one accelerator."""
+    if not resources.accelerators:
+        return None
+    count = next(iter(resources.accelerators.values()))
+    return count if 0 < count < 1 else None
+
+
 @registry.CLOUD_REGISTRY.register(aliases=['k8s'])
 class Kubernetes(clouds.Cloud):
     """Kubernetes."""
@@ -1365,6 +1373,14 @@ class Kubernetes(clouds.Cloud):
             raise ValueError(
                 f'kubernetes.kai.preemptibility is set for context {context} '
                 'without kubernetes.kai.queue.')
+        k8s_kai_gpu_fraction = _gpu_fraction(resources)
+        if k8s_kai_gpu_fraction is not None:
+            if not self._kai_shares_gpu(resources, context):
+                raise ValueError(
+                    f'{resources.accelerators} cannot share a GPU in context '
+                    f'{context}: that needs a KAI queue, NVIDIA GPUs and no '
+                    'network_tier: best.')
+            k8s_resource_key = None
         k8s_kai_topology = skypilot_config.get_effective_kai_value(
             'topology',
             region=context,
@@ -1651,6 +1667,7 @@ class Kubernetes(clouds.Cloud):
             'k8s_kai_required_topology_level': k8s_kai_required_level,
             'k8s_kai_preferred_topology_level': k8s_kai_preferred_level,
             'k8s_kai_scheduler_name': kai.SCHEDULER_NAME,
+            'k8s_kai_gpu_fraction': k8s_kai_gpu_fraction,
             # Namespace to run the fusermount-server daemonset in
             'k8s_skypilot_system_namespace': _SKYPILOT_SYSTEM_NAMESPACE,
             'k8s_fusermount_shared_dir': kubernetes_fuse.FUSERMOUNT_SHARED_DIR,
@@ -1839,17 +1856,19 @@ class Kubernetes(clouds.Cloud):
             if not regions:
                 return resources_utils.FeasibleResources(
                     [], [], None, unreachable_errors=unreachable_errors)
-            resources = resources.copy(accelerators=None)
+            if not all(
+                    self._kai_shares_gpu(resources, r.name) for r in regions):
+                resources = resources.copy(accelerators=None)
             return resources_utils.FeasibleResources([resources],
                                                      fuzzy_candidate_list, None)
 
-        def _make(instance_list):
+        def _make(instance_list, accelerators=None):
             resource_list = []
             for instance_type in instance_list:
                 r = resources.copy(
                     cloud=self.__class__(),
                     instance_type=instance_type,
-                    accelerators=None,
+                    accelerators=accelerators,
                 )
                 resource_list.append(r)
             return resource_list
@@ -1930,8 +1949,44 @@ class Kubernetes(clouds.Cloud):
         # We don't set the resources returned with regions, because the
         # optimizer will further find the valid region (context) for the
         # resources.
-        return resources_utils.FeasibleResources(_make([chosen_instance_type]),
-                                                 [], None)
+        shares_gpu = all(
+            self._kai_shares_gpu(resources, r.name) for r in available_regions)
+        return resources_utils.FeasibleResources(
+            _make([chosen_instance_type],
+                  resources.accelerators if shares_gpu else None), [], None)
+
+    @staticmethod
+    def _kai_shares_gpu(resources: 'resources_lib.Resources',
+                        context: Optional[str]) -> bool:
+        """Whether KAI shares the requested GPU fraction in ``context``."""
+        if (_gpu_fraction(resources) is None or
+                resources.network_tier == resources_utils.NetworkTier.BEST):
+            return False
+        assert resources.accelerators is not None
+        acc_type = next(iter(resources.accelerators))
+        if (is_tpu_on_gke(acc_type) or
+                kubernetes_utils.is_neuron_accelerator(acc_type)):
+            return False
+        if not skypilot_config.get_effective_kai_value(
+                'queue',
+                region=context,
+                override_configs=resources.cluster_config_overrides):
+            return False
+        return (kubernetes_utils.get_gpu_resource_key(context) ==
+                kubernetes_utils.SUPPORTED_GPU_RESOURCE_KEYS['nvidia'])
+
+    @classmethod
+    def _check_instance_type_accelerators_combination(
+            cls, resources: 'resources_lib.Resources') -> None:
+        if _gpu_fraction(resources) is not None:
+            acc_type = next(iter(resources.accelerators or {})).lower()
+            instance_accs = cls.get_accelerators_from_instance_type(
+                resources.assert_launchable().instance_type) or {}
+            if {k.lower(): v for k, v in instance_accs.items()} == {
+                    acc_type: 1
+            }:
+                return
+        super()._check_instance_type_accelerators_combination(resources)
 
     @classmethod
     def _check_single_context(cls, context: str) -> Tuple[bool, str]:

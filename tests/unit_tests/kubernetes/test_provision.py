@@ -138,6 +138,48 @@ def test_create_pods_raises_on_more_pods_than_requested(monkeypatch):
         instance._create_pods('us', cluster_on_cloud, cluster_on_cloud, config)
 
 
+@pytest.mark.parametrize('annotations,expected', [
+    ({
+        'gpu-fraction': '0.5'
+    }, True),
+    ({}, False),
+])
+def test_create_pods_a_kai_gpu_fraction_gets_the_gpu_runtime_and_toleration(
+        monkeypatch, annotations, expected):
+    """A gpu-fraction pod has no GPU limit but still needs the GPU node."""
+    cluster_on_cloud = 'test-cluster-frac'
+    _patch_create_pods_k8s_boundary(monkeypatch, {}, None)
+    monkeypatch.setattr(kubernetes_utils, 'check_nvidia_runtime_class',
+                        lambda *a, **k: True)
+    monkeypatch.setattr(kubernetes_utils, 'get_gpu_resource_key',
+                        lambda *a, **k: 'nvidia.com/gpu')
+    monkeypatch.setattr(subprocess_utils, 'run_in_parallel',
+                        lambda fn, items, *a, **k: [fn(i) for i in items])
+    created = []
+
+    def fake_create(namespace, pod_spec, context):
+        del namespace, context
+        created.append(pod_spec)
+        pod = _fake_pod(pod_spec['metadata']['name'])
+        pod.metadata.labels = pod_spec['metadata']['labels']
+        return pod
+
+    monkeypatch.setattr(instance, '_create_namespaced_pod_with_retries',
+                        fake_create)
+    config = _make_provision_config(count=1)
+    config.node_config['metadata']['annotations'] = annotations
+
+    instance._create_pods('us', cluster_on_cloud, cluster_on_cloud, config)
+
+    spec = created[0]['spec']
+    assert (spec.get('runtimeClassName') == 'nvidia') == expected
+    assert ({
+        'key': 'nvidia.com/gpu',
+        'operator': 'Exists',
+        'effect': 'NoSchedule'
+    } in (spec.get('tolerations') or [])) == expected
+
+
 @pytest.mark.parametrize('kai_queue', ['team-queue', None])
 def test_create_pods_gangs_a_kai_cluster_only(monkeypatch, kai_queue):
     """A KAI cluster gets its PodGroup, sized once its pods are scheduled."""

@@ -3,13 +3,21 @@ import copy
 import datetime
 from types import SimpleNamespace
 
+from kubernetes.client import V1Affinity
+from kubernetes.client import V1Container
 from kubernetes.client import V1ContainerState
 from kubernetes.client import V1ContainerStateRunning
 from kubernetes.client import V1ContainerStateTerminated
 from kubernetes.client import V1ContainerStatus
+from kubernetes.client import V1NodeAffinity
+from kubernetes.client import V1NodeSelector
+from kubernetes.client import V1NodeSelectorRequirement
+from kubernetes.client import V1NodeSelectorTerm
 from kubernetes.client import V1ObjectMeta
 from kubernetes.client import V1Pod
+from kubernetes.client import V1PodSpec
 from kubernetes.client import V1PodStatus
+from kubernetes.client import V1ResourceRequirements
 import pytest
 
 from sky import exceptions
@@ -526,3 +534,50 @@ def test_exec_failure_on_a_deleted_pod_names_kai_eviction(cluster, monkeypatch):
 
     assert kubernetes_utils.diagnose_terminated_pod(
         CONTEXT, NAMESPACE, POD) == f'Pod {POD} was deleted: {RECLAIMED}.'
+
+
+@pytest.mark.parametrize('annotations,accelerators', [
+    ({
+        'gpu-fraction': '0.5'
+    }, {
+        'L4': 0.5
+    }),
+    ({}, None),
+])
+def test_status_kubernetes_shows_a_kai_gpu_fraction(monkeypatch, annotations,
+                                                    accelerators):
+    """A gpu-fraction pod requests no GPU but holds part of one."""
+    monkeypatch.setattr(kubernetes_utils, 'get_gpu_resource_key',
+                        lambda *a, **k: 'nvidia.com/gpu')
+    formatter = kubernetes_utils.GFDLabelFormatter
+    monkeypatch.setattr(kubernetes_utils, 'detect_gpu_label_formatter',
+                        lambda *a, **k: (formatter, {}))
+    pod = V1Pod(
+        metadata=V1ObjectMeta(name='c-2ea4-head',
+                              labels={
+                                  'skypilot-cluster-name': 'c-2ea4',
+                                  'skypilot-user': 'u',
+                              },
+                              annotations=annotations),
+        spec=V1PodSpec(
+            containers=[
+                V1Container(name='ray-node',
+                            resources=V1ResourceRequirements(requests={
+                                'cpu': '1',
+                                'memory': '4G'
+                            }))
+            ],
+            affinity=V1Affinity(node_affinity=V1NodeAffinity(
+                required_during_scheduling_ignored_during_execution=
+                V1NodeSelector(node_selector_terms=[
+                    V1NodeSelectorTerm(match_expressions=[
+                        V1NodeSelectorRequirement(key=formatter.get_label_key(),
+                                                  operator='In',
+                                                  values=['NVIDIA-L4'])
+                    ])
+                ])))),
+        status=V1PodStatus(phase='Running', start_time=datetime.datetime.now()))
+
+    clusters, _, _ = kubernetes_utils.process_skypilot_pods([pod], CONTEXT)
+
+    assert clusters[0].resources.accelerators == accelerators
