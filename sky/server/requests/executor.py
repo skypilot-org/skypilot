@@ -1076,28 +1076,14 @@ def _sanitize_request_env_vars(env_vars: Dict[str, str],
 def _independent_workspace(request_body: payloads.RequestBody) -> str:
     """The workspace a workspace-independent request runs in: the
     `active_workspace` the server wrote into its config overrides when it
-    stamped the request (`stamp_request_body`), resolved like any workspace
-    reference (an id or a name), if it is a known workspace, else the
+    stamped the request (`stamp_request_body`), if it still exists, else the
     default."""
     chosen = (request_body.override_skypilot_config or
               {}).get('active_workspace')
-    default = constants.SKYPILOT_DEFAULT_WORKSPACE
-    if not chosen:
-        return default
-    workspaces = skypilot_config.get_nested(
-        ('workspaces',), default_value={}) or {}
-    try:
-        resolved = skypilot_config.resolve_workspace_ref(chosen, workspaces)
-    except ValueError as e:
-        logger.warning(f'Running a workspace-independent request in '
-                       f'{default!r}: {e}')
-        return default
-    if resolved == default or resolved in workspaces:
-        return resolved
-    logger.warning(f'Workspace {chosen!r} chosen for a workspace-independent '
-                   f'request is not a known workspace; running it in '
-                   f'{default!r}.')
-    return default
+    if chosen and chosen in (skypilot_config.get_nested(
+        ('workspaces',), default_value={}) or {}):
+        return chosen
+    return constants.SKYPILOT_DEFAULT_WORKSPACE
 
 
 @contextlib.contextmanager

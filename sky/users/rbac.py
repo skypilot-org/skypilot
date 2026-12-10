@@ -446,19 +446,6 @@ def is_always_write_endpoint(path: str, method: str) -> bool:
     return (path, method) in _ALWAYS_WRITE_ENDPOINT_KEYS
 
 
-def permission_names(rule_permission: Any) -> Optional[List[str]]:
-    """The names in an RBAC rule's `permission`, sorted and without repeats,
-    or None unless it is a non-empty string or a non-empty list or tuple of
-    non-empty strings."""
-    if isinstance(rule_permission, str):
-        return [rule_permission] if rule_permission else None
-    if not isinstance(rule_permission, (list, tuple)) or not rule_permission:
-        return None
-    if not all(isinstance(n, str) and n for n in rule_permission):
-        return None
-    return sorted(set(rule_permission))
-
-
 # Define roles
 class RoleName(str, enum.Enum):
     ADMIN = 'admin'
