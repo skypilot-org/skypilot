@@ -89,7 +89,7 @@ import {
 } from '@/components/users-batch-dialogs';
 import { PluginSlot } from '@/plugins/PluginSlot';
 import { PluginWrapperSlot } from '@/plugins/PluginWrapperSlot';
-import { useTableColumns } from '@/plugins/PluginProvider';
+import { usePluginComponents, useTableColumns } from '@/plugins/PluginProvider';
 import { statusGroups } from '@/components/jobs';
 import {
   FilterDropdown,
@@ -2119,6 +2119,7 @@ function UsersTable({
   // table to parity with the clusters/jobs/volumes tables, which already render
   // these dynamically-registered columns.
   const extraColumns = useTableColumns('users', { deduplicateUsers });
+  const roleCellPlugins = usePluginComponents('users.role.cell');
   const sortedExtraColumns = [...extraColumns].sort(
     (a, b) => (a.header?.order ?? 100) - (b.header?.order ?? 100)
   );
@@ -2577,7 +2578,12 @@ function UsersTable({
                       </TableCell>
                     )}
                     {!deduplicateUsers && !ingressBasicAuthEnabled && (
-                      <TableCell className="truncate" title={user.role}>
+                      <TableCell
+                        className="truncate"
+                        title={
+                          roleCellPlugins.length === 0 ? user.role : undefined
+                        }
+                      >
                         {/* A plugin may render this cell instead, for example
                             to show and edit roles it adds on top of the base
                             role. It receives the default content as children. */}
