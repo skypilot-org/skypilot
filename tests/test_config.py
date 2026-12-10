@@ -875,7 +875,8 @@ def test_get_override_skypilot_config_from_client(mock_to_dict, mock_logger,
 
 
 @annotations.client_api
-def test_get_override_skypilot_config_from_client_get_latest_config(tmp_path):
+def test_get_override_skypilot_config_from_client_get_latest_config(
+        monkeypatch, tmp_path):
     """Test that get_override_skypilot_config_from_client returns the loaded config path."""
     old_path = tmp_path / 'old_config.yaml'
     old_path.write_text(
@@ -889,14 +890,14 @@ def test_get_override_skypilot_config_from_client_get_latest_config(tmp_path):
         kubernetes:
             ports: ingress
         """))
-    with mock.patch('os.environ.get', return_value=old_path):
-        skypilot_config.reload_config()
-        result_old = payloads.get_override_skypilot_config_from_client()
-        assert result_old['kubernetes']['ports'] == 'loadbalancer'
-    with mock.patch('os.environ.get', return_value=new_path):
-        skypilot_config.reload_config()
-        result_new = payloads.get_override_skypilot_config_from_client()
-        assert result_new['kubernetes']['ports'] == 'ingress'
+    monkeypatch.setenv(skypilot_config.ENV_VAR_SKYPILOT_CONFIG, str(old_path))
+    skypilot_config.reload_config()
+    result_old = payloads.get_override_skypilot_config_from_client()
+    assert result_old['kubernetes']['ports'] == 'loadbalancer'
+    monkeypatch.setenv(skypilot_config.ENV_VAR_SKYPILOT_CONFIG, str(new_path))
+    skypilot_config.reload_config()
+    result_new = payloads.get_override_skypilot_config_from_client()
+    assert result_new['kubernetes']['ports'] == 'ingress'
 
 
 def test_override_skypilot_config(monkeypatch, tmp_path):
@@ -3666,6 +3667,9 @@ workspaces:
     kubernetes:
       allowed_contexts: [ctx-a]
   inherits: {}
+  added:
+    kubernetes:
+      allowed_contexts: [ctx-a]
 """
 
 
@@ -3698,6 +3702,8 @@ def test_replayed_job_config_takes_server_allowed_contexts(
         ('workspaces', 'inherits', 'kubernetes', 'namespace'), None) == 'ns-job'
     # A workspace the server no longer has keeps the job's value.
     assert _allowed_contexts('gone') == ['ctx-b']
+    # One the job's file has no entry for still gets the server's value.
+    assert _allowed_contexts('added') == ['ctx-a']
     # Only workspace values change.
     assert skypilot_config.get_nested(('kubernetes', 'allowed_contexts'),
                                       None) == ['ctx-a', 'ctx-b']
@@ -3726,8 +3732,25 @@ def test_replayed_job_config_takes_db_allowed_contexts(server_config_file,
     assert _allowed_contexts('inherits') is None
 
 
+def test_job_config_without_workspaces_takes_server_allowed_contexts(
+        server_config_file, monkeypatch, tmp_path):
+    """A job submitted before any workspace was configured is narrowed too."""
+    path, _ = server_config_file
+    path.write_text(_SERVER_WORKSPACES)
+    job_config = tmp_path / 'job.config_yaml'
+    job_config.write_text('kubernetes:\n  allowed_contexts: [ctx-a, ctx-b]\n')
+    monkeypatch.setenv(skypilot_config.ENV_VAR_SKYPILOT_CONFIG, str(job_config))
+    skypilot_config.reload_config()
+
+    assert _allowed_contexts('added') == ['ctx-a']
+    assert _allowed_contexts('inherits') is None
+    with skypilot_config.local_active_workspace_ctx('added'):
+        assert skypilot_config.get_workspace_cloud('kubernetes').get(
+            'allowed_contexts') == ['ctx-a']
+
+
 def test_job_config_outside_a_server_is_used_as_is(monkeypatch, tmp_path):
-    """A dedicated controller has no server config to take values from."""
+    """Outside an API server process the file is used as is."""
     monkeypatch.delenv(constants.ENV_VAR_IS_SKYPILOT_SERVER, raising=False)
     _replay_job_config(monkeypatch, tmp_path)
 

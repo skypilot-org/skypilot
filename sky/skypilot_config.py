@@ -1165,32 +1165,39 @@ def _with_server_allowed_contexts(
     config file; without this its launches and recoveries would still use a
     context an admin has since removed from the workspace. Workspaces are
     server-owned (SKIPPED_CLIENT_OVERRIDE_KEYS), so only the server's value
-    counts. A workspace the server no longer has is left as is.
+    counts, including for a workspace the file has no entry for (one the
+    server had not configured at submit time). A workspace the server no
+    longer has is left as is.
     """
     # Not get_nested: it returns a copy.
     workspaces = config.get('workspaces')
-    if not isinstance(workspaces, dict) or not workspaces:
+    if workspaces is not None and not isinstance(workspaces, dict):
         return config
     server = _load_server_config()
     assert server is not None
     server_workspaces = server[1].get_nested(('workspaces',), None) or {}
-    for workspace, workspace_config in workspaces.items():
-        server_workspace = server_workspaces.get(workspace)
-        if (not isinstance(workspace_config, dict) or
-                not isinstance(server_workspace, dict)):
+    for workspace, server_workspace in server_workspaces.items():
+        if not isinstance(server_workspace, dict):
             continue
         value = (server_workspace.get('kubernetes') or
                  {}).get('allowed_contexts')
-        kubernetes_config = workspace_config.get('kubernetes')
+        workspace_config = (workspaces or {}).get(workspace)
+        kubernetes_config = (workspace_config.get('kubernetes') if isinstance(
+            workspace_config, dict) else None)
+        if value is None:
+            if isinstance(kubernetes_config, dict):
+                kubernetes_config.pop('allowed_contexts', None)
+            continue
+        if workspaces is None:
+            workspaces = {}
+            config['workspaces'] = workspaces
+        if not isinstance(workspace_config, dict):
+            workspace_config = {}
+            workspaces[workspace] = workspace_config
         if not isinstance(kubernetes_config, dict):
-            if value is None:
-                continue
             kubernetes_config = {}
             workspace_config['kubernetes'] = kubernetes_config
-        if value is None:
-            kubernetes_config.pop('allowed_contexts', None)
-        else:
-            kubernetes_config['allowed_contexts'] = copy.deepcopy(value)
+        kubernetes_config['allowed_contexts'] = copy.deepcopy(value)
     return config
 
 
