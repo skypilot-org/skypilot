@@ -8,6 +8,7 @@ from unittest import mock
 from sky import exceptions
 from sky.skylet import constants
 from sky.utils import common_utils
+from sky.utils import resource_checker
 from sky.utils import schemas
 from sky.workspaces import core
 
@@ -1392,3 +1393,132 @@ class TestUpdateConfigFetchesResourcesOnce(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+_ABSENT = object()
+
+
+def _k8s(contexts=_ABSENT, **kubernetes):
+    if contexts is not _ABSENT:
+        kubernetes['allowed_contexts'] = contexts
+    return {'kubernetes': kubernetes}
+
+
+def _row(name, contexts, **extra):
+    return {
+        'name': name,
+        'workspace': 'ws',
+        'user_hash': 'alice',
+        'k8s_contexts': contexts,
+        **extra
+    }
+
+
+@mock.patch('sky.workspaces.utils.get_workspace_users', return_value=[])
+@mock.patch('sky.users.permission.permission_service.get_users_for_role',
+            return_value=[])
+class TestNarrowAllowedContexts(unittest.TestCase):
+    """Narrowing kubernetes.allowed_contexts checks resource placement."""
+
+    def test_classification(self, *_):
+        cases = [
+            (_k8s(), _k8s(['a']), ['a']),
+            (_k8s(['a', 'b']), _k8s(['a']), ['a']),
+            (_k8s('all'), _k8s(['a']), ['a']),
+            ({}, _k8s(['a']), ['a']),
+            (_k8s(['a']), _k8s([]), []),
+            # Additive, unchanged, or not an explicit list: not narrowed.
+            (_k8s(['a']), _k8s(['a', 'b']), None),
+            (_k8s(['a']), _k8s(['a']), None),
+            (_k8s(['a']), _k8s(), None),
+            (_k8s(), _k8s('all'), None),
+            # Any other non-access change keeps the full check.
+            (_k8s(['a', 'b']), _k8s(['a'], namespace='ns'), None),
+            (_k8s(['a', 'b']), dict(_k8s(['a']), aws={'disabled': True}), None),
+            # Dropping a queue keeps the full check.
+            (dict(_k8s(['a', 'b']),
+                  slurm={'quota': {
+                      'allowed_queues': ['q1', 'q2']
+                  }}),
+             dict(_k8s(['a']), slurm={'quota': {
+                 'allowed_queues': ['q1']
+             }}), None),
+        ]
+        for current, new, expected in cases:
+            with self.subTest(current=current, new=new):
+                result = core._compare_workspace_configs(current, new)
+                self.assertEqual(result.narrowed_allowed_contexts, expected)
+
+    @mock.patch(
+        'sky.utils.resource_checker.check_no_active_resources_for_workspaces')
+    def test_allowed_when_nothing_runs_on_a_removed_context(
+            self, mock_full_check, *_):
+        snapshot = resource_checker.ResourceSnapshot(
+            [_row('train-a', ['a']), _row('aws', [])],
+            [_row('1', [], job_id=1)], [_row('vol', ['a'], kind='volume')])
+        core._validate_workspace_config_changes('ws',
+                                                _k8s(),
+                                                _k8s(['a']),
+                                                resources=snapshot)
+        mock_full_check.assert_not_called()
+
+    def test_blocks_only_on_resources_on_a_removed_context(self, *_):
+        snapshot = resource_checker.ResourceSnapshot(
+            [_row('train-a', ['a']),
+             _row('train-b', ['b'])], [_row('7', ['a'], job_id=7)])
+        with self.assertRaises(ValueError) as e:
+            core._validate_workspace_config_changes('ws',
+                                                    _k8s(['a', 'b']),
+                                                    _k8s(['a']),
+                                                    resources=snapshot)
+        message = str(e.exception)
+        self.assertIn("1 active cluster(s): train-b on context(s) 'b'", message)
+        self.assertNotIn('train-a', message)
+        self.assertNotIn('managed job', message)
+
+    def test_unknown_placement_blocks(self, *_):
+        snapshot = resource_checker.ResourceSnapshot([], [], [{
+            'name': 'dev-1',
+            'workspace': 'ws',
+            'user_hash': 'alice',
+            'kind': 'devspace'
+        }])
+        with self.assertRaisesRegex(ValueError, 'devspace.*dev-1.*unknown'):
+            core._validate_workspace_config_changes('ws',
+                                                    _k8s(),
+                                                    _k8s(['a']),
+                                                    resources=snapshot)
+
+    def test_going_public_still_checks_placement(self, *_):
+        # The private -> public branch returns early; the placement check
+        # must run before it.
+        snapshot = resource_checker.ResourceSnapshot([_row('train-b', ['b'])],
+                                                     [])
+        with self.assertRaisesRegex(ValueError, 'train-b'):
+            core._validate_workspace_config_changes('ws',
+                                                    dict(_k8s(['a', 'b']),
+                                                         private=True),
+                                                    dict(_k8s(['a']),
+                                                         private=False),
+                                                    resources=snapshot)
+
+    @mock.patch(
+        'sky.utils.resource_checker.check_users_workspaces_active_resources',
+        return_value=('1 active cluster(s): bob-c', ['bob'], {}))
+    @mock.patch('sky.workspaces.core._compare_workspace_configs')
+    def test_removed_user_is_still_checked(self, mock_compare, mock_users, *_):
+        mock_compare.return_value = core.WorkspaceConfigComparison(
+            only_user_access_changes=False,
+            private_changed=False,
+            private_old=True,
+            private_new=True,
+            allowed_users_changed=True,
+            allowed_users_old=['alice', 'bob'],
+            allowed_users_new=['alice'],
+            removed_users=['bob'],
+            added_users=[],
+            narrowed_allowed_contexts=['a'])
+        snapshot = resource_checker.ResourceSnapshot([_row('c', ['a'])], [])
+        with self.assertRaisesRegex(ValueError, "Cannot remove user 'bob'"):
+            core._validate_workspace_config_changes('ws', {}, {},
+                                                    resources=snapshot)
+        mock_users.assert_called_once()
