@@ -462,7 +462,6 @@ See [Job Investigation](references/job-investigation.md) for how to read `detail
 | Hardcoding `infra: aws` without user asking | Limits availability and increases cost | Only set `infra:` when user explicitly requests a cloud |
 | Not using `envs:` for configurable values | Hard to reuse or override from CLI | Use `envs:` in YAML + `--env KEY=VAL` for parameterization |
 | Writing a secret's value into a command, a task YAML, or the conversation | The value is stored in the transcript and shell history | Declare `secrets: {HF_TOKEN: null}` and pass `--secret HF_TOKEN` (or `--secret-file`); if the variable is unset, ask the user to export it in their own shell |
-| Deleting resources you did not create for the current task (`sky down` on an existing cluster, `sky storage delete`, `sky volumes delete`) | Deletes disks and data that cannot be recovered | Confirm with the user first and say what will be lost |
 | Running `sky launch` without `-c <name>` | Creates randomly-named cluster, hard to reference | Always name clusters with `-c` |
 | Parsing table output from status commands | Table formatting is for humans, fragile to parse | Use `-o json` for structured output |
 | Using deprecated `cloud:`/`region:`/`zone:` fields | Deprecated in favor of `infra:` | Use `infra: aws/us-east-1` instead |
