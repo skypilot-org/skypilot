@@ -4,7 +4,7 @@ import copy
 import dataclasses
 import importlib
 import typing
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
+from typing import Any, Iterator, List, Optional, Set, Tuple, Union
 from urllib import parse as urlparse
 
 import colorama
@@ -298,24 +298,13 @@ def _cache_volume(docker_config: Any) -> Optional[str]:
     return None
 
 
-def _user_set_cache_volumes(
-        task: 'task_lib.Task',
-        submitted_names: Optional[Dict[str, str]] = None) -> Set[str]:
+def _user_set_cache_volumes(task: 'task_lib.Task') -> Set[str]:
     """Docker cache volumes the requester set, in a task override or their
     own client config, rather than the server's config.
 
     Resolved per context the way provisioning resolves `enable_docker`, since a
     context's value wins over the top-level one.
-
-    Args:
-        task: The task, with its display names resolved.
-        submitted_names: What `_resolve_context_display_names` returned for
-            the task. A region in it was submitted as a display name, which
-            is resolved again in the workspace the admin policy routes the
-            request to: every context with that display name is covered.
     """
-    submitted_names = submitted_names or {}
-    display_names = kubernetes_utils.get_context_display_names()
     configured: Set[Optional[str]] = {None}
     configured.update(
         skypilot_config.get_nested(('kubernetes', 'context_configs'), {}))
@@ -329,11 +318,6 @@ def _user_set_cache_volumes(
         # A resource pinned to a context provisions only there.
         if resources.region is not None:
             contexts: Set[Optional[str]] = {resources.region}
-            submitted = submitted_names.get(resources.region)
-            if submitted is not None:
-                contexts.update(
-                    context for context, name in display_names.items()
-                    if name == submitted)
         else:
             contexts = configured | set(
                 overrides.get('kubernetes', {}).get('context_configs', {}))
@@ -371,8 +355,7 @@ def _resolve_context(name: str) -> str:
 
 
 def _resolve_context_display_names(
-        entrypoint: Union['dag_lib.Dag',
-                          'task_lib.Task']) -> List[Dict[str, str]]:
+        entrypoint: Union['dag_lib.Dag', 'task_lib.Task']) -> None:
     """Replaces Kubernetes context display names in the resources, in place.
 
     A region may name a context by its display name
@@ -381,16 +364,21 @@ def _resolve_context_display_names(
     checks, the admin policy and everything after them see the context name
     on every request, whatever the user typed.
 
-    The display names are those of the contexts allowed in the workspace of
-    the request. The admin policy may route the request to another workspace,
-    where a display name can stand for another context: see
-    `_resolve_context_display_names_after_policy`.
+    The display names are those of the contexts allowed in the active
+    workspace. `apply()` calls this twice: in the workspace of the request,
+    before the admin policy, and in the workspace the request runs in, after
+    it. The second call resolves what is still not a context name: a display
+    name the policy set, or one that only names a context in the workspace
+    the policy routed the request to.
 
-    Returns:
-        For each task, in order, the regions that were not submitted as a
-        context name: {region now in the resources: submitted name}. The
-        region is the context the name resolved to, or the name itself if it
-        is not the display name of a context allowed in this workspace.
+    A context name is never resolved, so a context the first call resolved
+    to is final, and the policy can rely on the context it sees. If the
+    policy routes the request to a workspace that does not allow that
+    context, the request fails like any request for a context that is not
+    allowed, even if a context of that workspace has the same display name.
+
+    A name that is not the display name of an allowed context is left as is,
+    for validation to reject.
 
     Raises:
         ValueError: if a region is the display name of several contexts.
@@ -398,105 +386,32 @@ def _resolve_context_display_names(
     tasks = ([entrypoint]
              if isinstance(entrypoint, task_lib.Task) else entrypoint.tasks)
     all_contexts: Optional[List[str]] = None
-    submitted_names: List[Dict[str, str]] = []
     for task in tasks:
         resolved = []
         changed = False
-        names: Dict[str, str] = {}
-        context_names: Set[str] = set()
         for resources in task.resources:
             region = resources.region
             if _names_kubernetes_context(resources):
                 assert region is not None
                 if all_contexts is None:
                     all_contexts = kubernetes_utils.get_all_kube_context_names()
-                if region in all_contexts:
-                    # A context name is never a display name.
-                    context_names.add(region)
-                else:
+                # A context name is never a display name.
+                if region not in all_contexts:
                     context = _resolve_context(region)
-                    names[context] = region
                     if context != region:
                         resources = resources.copy(region=context)
                         changed = True
             resolved.append(resources)
         if changed:
             task.set_resources(type(task.resources)(resolved))
-        # A context the task also names itself is what the user asked for: it
-        # is not resolved again after the policy.
-        submitted_names.append({
-            region: name
-            for region, name in names.items()
-            if region not in context_names
-        })
-    return submitted_names
-
-
-def _resolve_context_display_names_after_policy(
-        dag: 'dag_lib.Dag', submitted_names: List[Dict[str, str]]) -> None:
-    """Resolves display names in the workspace the request runs in, in place.
-
-    Called in that workspace, after the admin policy. The policy saw the
-    display names resolved in the workspace the request came from, which is
-    final unless the policy routed the request to another workspace or set a
-    display name itself:
-
-    - A region that was submitted as a display name and that the policy left
-      as it was is resolved again from the submitted name. In this workspace
-      the name can stand for another context, and the context it stood for
-      may not be allowed. If no context allowed here has that display name,
-      the region is kept, for validation to accept or reject.
-    - Any other region that is a display name is resolved: one the policy
-      set, or one that only resolves in this workspace.
-
-    A region the policy changed is the policy's choice, and is not resolved
-    from the submitted name. Context names are left unchanged, so this changes
-    nothing on a request that stays in its workspace.
-
-    The policy does not see the context a display name stands for in the
-    workspace it routes to. A policy that both routes requests and restricts
-    contexts by name should set the region itself, or leave the restriction
-    to the `allowed_contexts` of the workspace.
-
-    Args:
-        dag: The dag the policy returned.
-        submitted_names: What `_resolve_context_display_names` returned for
-            the dag given to the policy.
-
-    Raises:
-        ValueError: if a region is the display name of several contexts.
-    """
-    for task, names in zip(dag.tasks, submitted_names):
-        resolved = []
-        changed = False
-        for resources in task.resources:
-            region = resources.region
-            if _names_kubernetes_context(resources):
-                assert region is not None
-                name = names.get(region, region)
-                context = _resolve_context(name)
-                # `context == name`: a context name, or a name that is not a
-                # display name here.
-                if context not in (name, region):
-                    resources = resources.copy(region=context)
-                    changed = True
-            resolved.append(resources)
-        if changed:
-            task.set_resources(type(task.resources)(resolved))
 
 
 def _check_user_named_volumes(
-        entrypoint: Union['dag_lib.Dag', 'task_lib.Task'],
-        submitted_names: Optional[List[Dict[str, str]]] = None) -> None:
+        entrypoint: Union['dag_lib.Dag', 'task_lib.Task']) -> None:
     """Refuses a request naming a volume the user cannot write to.
 
     Runs before the policy: volumes an admin adds, through a policy or the
     server config, are the admin's choice and are not checked.
-
-    Args:
-        entrypoint: The dag or task of the request.
-        submitted_names: What `_resolve_context_display_names` returned for
-            `entrypoint`, if it was called.
 
     Raises:
         PermissionDeniedError: If the user cannot write to the workspace of a
@@ -505,14 +420,12 @@ def _check_user_named_volumes(
     tasks = ([entrypoint]
              if isinstance(entrypoint, task_lib.Task) else entrypoint.tasks)
     names: Set[str] = set()
-    for i, task in enumerate(tasks):
+    for task in tasks:
         # Already-resolved mounts skip name resolution entirely, so their
         # names are not looked up either.
         if task.volume_mounts is None:
             names.update(task.named_volumes())
-        names.update(
-            _user_set_cache_volumes(
-                task, submitted_names[i] if submitted_names else None))
+        names.update(_user_set_cache_volumes(task))
     if not names:
         return
     user = common_utils.get_current_user()
@@ -581,12 +494,11 @@ def apply(
     check = (not at_client_side and
              request_name not in _VOLUME_CHECK_EXEMPT_REQUESTS)
     queues = []
-    submitted_names: List[Dict[str, str]] = []
     if not at_client_side:
         # A client has no kubeconfig of the server to resolve against.
-        submitted_names = _resolve_context_display_names(entrypoint)
+        _resolve_context_display_names(entrypoint)
     if check:
-        _check_user_named_volumes(entrypoint, submitted_names)
+        _check_user_named_volumes(entrypoint)
         # Read before the policy, which may change the tasks in place: queues
         # an admin sets are not checked.
         queues = _requested_queues(entrypoint)
@@ -597,14 +509,14 @@ def apply(
         routed_ws = config.get('active_workspace')
         with (skypilot_config.local_active_workspace_ctx(routed_ws)
               if routed_ws else contextlib.nullcontext()):
-            # The policy may have routed the request to another workspace, or
-            # set a display name. Resolved here, so that every caller has the
-            # final contexts before it validates volumes and places the task.
-            # The config is the one the policy returned, which the request or
-            # its controller runs with from here on.
+            # A region that is still not a context name: a display name the
+            # policy set, or one of the workspace it routed the request to.
+            # Resolved here, so that every caller has the final contexts
+            # before it validates volumes and places the task. The config is
+            # the one the policy returned, which the request or its
+            # controller runs with from here on.
             with skypilot_config.replace_skypilot_config_in_process(config):
-                _resolve_context_display_names_after_policy(
-                    dag, submitted_names)
+                _resolve_context_display_names(dag)
             _check_requested_queues(queues)
             plugin_hooks.fire_admin_policy_applied(dag, config, request_name,
                                                    request_options)
