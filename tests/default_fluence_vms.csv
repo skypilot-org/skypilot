@@ -1,0 +1,5 @@
+InstanceType,UpstreamCloudId,vCPUs,MemoryGiB,AcceleratorName,AcceleratorCount,GpuInfo,Region,Price,SpotPrice
+nvidia-a100-40gb-pcie-1x-30vcpu-100gb,nvidia-a100-40gb-pcie-1x-30vcpu-100gb,30.0,100.0,A100,1.0,"{""Gpus"": [{""Name"": ""A100"", ""Count"": 1, ""MemoryInfo"": {""SizeInMiB"": 40960}}], ""TotalGpuMemoryInMiB"": 40960}",US-64,1.6391,
+nvidia-h100-80gb-pcie-1x-16vcpu-268gb,nvidia-h100-80gb-pcie-1x-16vcpu-268gb,16.0,268.0,H100,1.0,"{""Gpus"": [{""Name"": ""H100"", ""Count"": 1, ""MemoryInfo"": {""SizeInMiB"": 81920}}], ""TotalGpuMemoryInMiB"": 81920}",US-11,6.5891,
+nvidia-l4-24gb-pcie-1x-28vcpu-115gb,nvidia-l4-24gb-pcie-1x-28vcpu-115gb,28.0,115.0,L4,1.0,"{""Gpus"": [{""Name"": ""L4"", ""Count"": 1, ""MemoryInfo"": {""SizeInMiB"": 24576}}], ""TotalGpuMemoryInMiB"": 24576}",IN-1,0.6178,
+nvidia-rtx4090-24gb-pcie-1x-10vcpu-36gb,nvidia-rtx4090-24gb-pcie-1x-10vcpu-36gb,10.0,36.0,RTX4090,1.0,"{""Gpus"": [{""Name"": ""RTX4090"", ""Count"": 1, ""MemoryInfo"": {""SizeInMiB"": 24576}}], ""TotalGpuMemoryInMiB"": 24576}",TW-3,0.429,
