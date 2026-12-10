@@ -747,3 +747,13 @@ def test_default_template_variables_do_not_mutate_features():
     fluence_cloud.Fluence._unsupported_features_for_resources(
         mock.Mock()).clear()
     assert fluence_cloud.Fluence._CLOUD_UNSUPPORTED_FEATURES == before
+
+
+def test_debug_dumps_redact_the_fluence_api_key():
+    from sky.utils import debug_dump_helpers
+    redacted = debug_dump_helpers.redact_env_vars({
+        'FLUENCE_API_KEY': 'secret',
+        'HOME': '/home/user',
+    })
+    assert redacted['FLUENCE_API_KEY'] == '<redacted>'
+    assert redacted['HOME'] == '/home/user'
