@@ -27,13 +27,14 @@ _WARM_START_POLL_SECONDS = 0.1
 _WARM_START_STALL_SECONDS = 120
 # How long shutdown waits for the warm-start thread to stop.
 _WARM_START_JOIN_SECONDS = 10
-# How long to wait for a broken pool's workers to exit, so their exit codes can
-# tell a start-up failure from a crash while serving.
-_BROKEN_POOL_JOIN_SECONDS = 5
 # How long a worker of a broken pool has to exit after SIGTERM before it is
 # killed. Idle workers ignore SIGTERM, and on Python 3.12+ the stdlib waits for
 # every worker of a broken pool without a timeout, holding the pool's lock.
-_BROKEN_POOL_STOP_GRACE_SECONDS = 2
+# Longer than the 10s a cancelled request gives each of its child processes.
+_BROKEN_POOL_STOP_GRACE_SECONDS = 12
+# How long to wait for a broken pool's workers to exit, so their exit codes can
+# tell a start-up failure from a crash while serving.
+_BROKEN_POOL_JOIN_SECONDS = _BROKEN_POOL_STOP_GRACE_SECONDS + 3
 
 # Status a worker sends on the start-up pipe after its initializer, followed by
 # its pid.
@@ -172,7 +173,12 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
         self._ready_pids: Set[int] = set()
         self.start_failures = 0
         # Each worker installs sigterm_handler once it is ready, so a worker
-        # that has not run a task yet handles SIGTERM like one that has.
+        # that has not run a task yet handles SIGTERM like one that has. Not on
+        # Python < 3.11: without _spawn_process, workers of a broken pool are
+        # not killed after a grace period (see _kill_after_grace_when_broken).
+        if not hasattr(concurrent.futures.ProcessPoolExecutor,
+                       '_spawn_process'):
+            sigterm_handler = None
         kwargs['initargs'] = (ready_writer, kwargs.get('initializer'),
                               kwargs.get('initargs', ()), sigterm_handler)
         kwargs['initializer'] = _run_initializer
