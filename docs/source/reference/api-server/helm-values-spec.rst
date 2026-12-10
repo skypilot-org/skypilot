@@ -1211,7 +1211,7 @@ Default: ``null``
 .. _helm-values-auth-oauth-extra-args:
 
 ``auth.oauth.extra-args``
-'
+^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Extra command-line arguments for OAuth2 Proxy, appended after the arguments the chart sets. Use it for `OAuth2 Proxy options <https://oauth2-proxy.github.io/oauth2-proxy/configuration/overview>`_ the chart does not expose.
 
