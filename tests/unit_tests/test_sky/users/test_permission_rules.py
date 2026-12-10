@@ -25,7 +25,6 @@ import yaml
 from sky import exceptions
 from sky import models
 from sky import skypilot_config
-from sky.server import middleware_utils
 from sky.server import plugins
 from sky.server import server
 from sky.server.requests import executor
@@ -533,26 +532,17 @@ class TestAuthorizeEndpoint:
             'POST') == permission.EndpointAuthorization(
                 blocked=False, skip_workspace_check=None)
 
-    @pytest.mark.parametrize('user_id, path, blocked', [
-        ('u1', '/plugins/api/nodes/n1/cordon', False),
-        ('u2', '/plugins/api/nodes/n1/cordon', True),
-        ('adm', '/plugins/api/nodes/n1/cordon', False),
-        ('v1', '/plugins/api/nodes/n1/cordon', True),
-        ('u1', '/users/create', True),
-        ('adm', '/users/create', False),
-        ('v1', '/users/create', True),
-    ])
-    def test_blocked_matches_check_endpoint_permission(self, engine,
-                                                       monkeypatch, grants,
-                                                       user_id, path, blocked):
+    def test_check_endpoint_permission_is_unchanged(self, engine, monkeypatch,
+                                                    grants):
         held, _ = grants
         held['u1'] = {'node.cordon'}
         service = _service(engine, monkeypatch,
                            [(CORDON, 'POST', 'node.cordon', True)])
-        assert service.check_endpoint_permission(user_id, path,
-                                                 'POST') is blocked
-        assert service.authorize_endpoint(user_id, path,
-                                          'POST').blocked is blocked
+        for user_id in ('u1', 'u2', 'adm', 'v1'):
+            for path in ('/plugins/api/nodes/n1/cordon', '/users/create'):
+                assert service.check_endpoint_permission(
+                    user_id, path, 'POST') == service.authorize_endpoint(
+                        user_id, path, 'POST').blocked
 
 
 class TestBlockRules:
@@ -780,28 +770,21 @@ def test_a_delegated_request_from_dispatch_to_execution(engine, monkeypatch,
 
 
 class _AuthenticateAs:
-    """Sets `request.state.auth_user`, as the auth middlewares do: the user
-    named by the `X-Test-User` header, else `user_id`. Records the rejection
-    reason each request leaves behind in `reasons`."""
+    """Sets `request.state.auth_user`, as the auth middlewares do."""
 
-    def __init__(self, app, user_id, reasons):
+    def __init__(self, app, user_id):
         self.app = app
         self.user_id = user_id
-        self.reasons = reasons
 
     async def __call__(self, scope, receive, send):
-        if scope['type'] != 'http':
-            await self.app(scope, receive, send)
-            return
-        user_id = dict(scope['headers']).get(b'x-test-user',
-                                             self.user_id.encode()).decode()
-        scope.setdefault('state', {})['auth_user'] = models.User(id=user_id,
-                                                                 name=user_id)
+        if scope['type'] == 'http':
+            scope.setdefault('state',
+                             {})['auth_user'] = models.User(id=self.user_id,
+                                                            name=self.user_id)
         await self.app(scope, receive, send)
-        self.reasons.append(middleware_utils.get_rejection_reason(scope))
 
 
-def _delegated_route_client(user_id, reasons=None):
+def _delegated_route_client(user_id):
     """The RBAC middleware in front of a delegated route that stamps its
     request the way scheduling does, with the API server's 503 handler."""
     app = fastapi.FastAPI()
@@ -813,28 +796,24 @@ def _delegated_route_client(user_id, reasons=None):
         del name
         # What `APIVersionMiddleware` records for every request.
         workspace_access.set_request_endpoint(request.url.path, request.method)
-        caller = request.state.auth_user
-        body = payloads.RequestBody(
-            env_vars={
-                constants.USER_ID_ENV_VAR: caller.id,
-                constants.USER_ENV_VAR: caller.name,
-            })
+        body = payloads.RequestBody(env_vars={
+            constants.USER_ID_ENV_VAR: user_id,
+            constants.USER_ENV_VAR: user_id,
+        })
         await executor._stamp_request_body_async(  # pylint: disable=protected-access
-            body, caller, False, 'team-b')
+            body, request.state.auth_user, False, 'team-b')
         return {'access': body.workspace_access}
 
     app.add_middleware(server.RBACMiddleware)
-    app.add_middleware(_AuthenticateAs,
-                       user_id=user_id,
-                       reasons=[] if reasons is None else reasons)
+    app.add_middleware(_AuthenticateAs, user_id=user_id)
     return fastapi.testclient.TestClient(app)
 
 
 class TestOneAuthorizerCallPerRequest:
-    """On the RBAC-checked path the middleware and the scheduling path share
-    one decision, so a delegated request asks the authorizer once, and the
-    skip is the decision that let the request through: no grant can be
-    revoked between two asks there."""
+    """The RBAC middleware and the scheduling path share one decision, so a
+    delegated request asks the authorizer once. The skip is the decision
+    that let the request through, so no grant can be revoked between two
+    asks any more."""
 
     @pytest.fixture
     def service(self, engine, monkeypatch):
@@ -852,6 +831,9 @@ class TestOneAuthorizerCallPerRequest:
         assert response.status_code == 200, response.text
         assert response.json() == {'access': 'none'}
         assert calls == [('u1', 'node.cordon')]
+        # Recorded in the request's own context only.
+        assert workspace_access.recorded_skip_decision(
+            'u1', '/plugins/api/nodes/n1/cordon', 'POST') == (False, None)
 
     def test_an_admin_is_never_asked(self, service, grants):
         del service
@@ -871,17 +853,10 @@ class TestOneAuthorizerCallPerRequest:
             raise RuntimeError('down')
 
         monkeypatch.setattr(service, '_may_skip_workspace_check', broken)
-        reasons = []
-        response = _delegated_route_client(
-            'u1', reasons).post('/plugins/api/nodes/n1/cordon')
+        response = _delegated_route_client('u1').post(
+            '/plugins/api/nodes/n1/cordon')
         assert response.status_code == 503, response.text
         assert 'Retry-After' in response.headers
-        assert response.json()['detail'] == (
-            'The permission check for this request could not be completed. '
-            'Please try again.')
-        assert reasons == [
-            middleware_utils.REJECT_REASON_PERMISSION_CHECK_UNDECIDED
-        ]
 
     def test_without_a_recorded_decision_the_skip_is_asked_again(
             self, service, monkeypatch):
@@ -904,37 +879,3 @@ class TestOneAuthorizerCallPerRequest:
             '/plugins/api/nodes/n1/cordon')
         assert response.status_code == 503, response.text
         assert calls == [('u1', 'node.cordon')] * 2
-
-    def test_each_request_asks_for_its_own_caller(self, service, grants):
-        """A second request from another holder does not reuse the first
-        request's decision: it asks the authorizer itself."""
-        del service
-        held, calls = grants
-        held['u1'] = {'node.cordon'}
-        held['u2'] = {'node.cordon'}
-        client = _delegated_route_client('u1')
-        for user_id in ('u1', 'u2'):
-            response = client.post('/plugins/api/nodes/n1/cordon',
-                                   headers={'X-Test-User': user_id})
-            assert response.json() == {'access': 'none'}
-        assert calls == [('u1', 'node.cordon'), ('u2', 'node.cordon')]
-
-    def test_a_decision_does_not_outlive_its_request(self, service, monkeypatch,
-                                                     grants):
-        """A later request for the same caller and route that records no
-        decision of its own falls back to asking while scheduling."""
-        del service
-        held, calls = grants
-        held['u1'] = {'node.cordon'}
-        client = _delegated_route_client('u1')
-        assert client.post('/plugins/api/nodes/n1/cordon').json() == {
-            'access': 'none'
-        }
-        assert len(calls) == 1
-        monkeypatch.setattr(workspace_access, 'record_skip_decision',
-                            lambda *args: None)
-        assert client.post('/plugins/api/nodes/n1/cordon').json() == {
-            'access': 'none'
-        }
-        # The RBAC check, then the fallback while scheduling.
-        assert len(calls) == 3

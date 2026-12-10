@@ -346,26 +346,6 @@ def db_timeout_response(
         })
 
 
-def permission_check_undecided_response(
-    request: Optional[fastapi.Request] = None
-) -> fastapi.responses.JSONResponse:
-    """503 for a request whose permission check could not be completed.
-
-    Raised while scheduling a request to a workspace-independent route
-    (`exceptions.WorkspaceCheckUndecidedError`). Not `db_timeout_response`:
-    the cause is usually the permission authorizer, not the database. Same
-    retryable 503; nothing was stored, so the client can resend.
-    """
-    _mark(request, middleware_utils.REJECT_REASON_PERMISSION_CHECK_UNDECIDED)
-    return fastapi.responses.JSONResponse(
-        status_code=503,
-        headers={'Retry-After': str(max(1, int(AUTH_DB_TIMEOUT_SECONDS)))},
-        content={
-            'detail': ('The permission check for this request could not be '
-                       'completed. Please try again.')
-        })
-
-
 def role_seed_unavailable_response(
     request: Optional[fastapi.Request] = None
 ) -> fastapi.responses.JSONResponse:
