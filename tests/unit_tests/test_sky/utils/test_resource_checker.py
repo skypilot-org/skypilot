@@ -1295,6 +1295,9 @@ class TestK8sPlacement:
             # out.
             ('resources:\n  any_of:\n    - infra: k8s/ctx-b\n'
              '    - infra: k8s\nrun: echo\n', 0, ['ctx-b']),
+            # SSH node pools are not Kubernetes contexts here.
+            ('resources:\n  any_of:\n    - infra: ssh/pool\n'
+             '    - infra: k8s/ctx-b\nrun: echo\n', 0, ['ctx-b']),
             ('resources:\n  infra: k8s\nrun: echo\n', 0, []),
             # A later task of a pipeline.
             ('name: p\n---\nname: t1\nresources:\n  infra: k8s/ctx-a\n'
