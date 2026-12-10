@@ -3532,18 +3532,18 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
 
     @patch('sky.clouds.kubernetes.Kubernetes.existing_allowed_contexts')
     @patch('sky.provision.kubernetes.utils.check_instance_fits')
-    @patch('sky.provision.kubernetes.utils.is_unserved_fraction')
+    @patch('sky.provision.kubernetes.utils.is_unserved_request')
     @patch('sky.skypilot_config.get_effective_region_config')
     @patch('sky.provision.kubernetes.utils.get_autoscaler')
     def test_unserved_fraction_skips_autoscaler(self, mock_get_autoscaler,
                                                 mock_get_config,
-                                                mock_is_unserved_fraction,
+                                                mock_is_unserved_request,
                                                 mock_check_instance_fits,
                                                 mock_existing_allowed_contexts):
         """A fraction no listed part serves is not left to the autoscaler."""
         mock_existing_allowed_contexts.return_value = ['ctx1']
         mock_check_instance_fits.return_value = (False, 'No part found')
-        mock_is_unserved_fraction.return_value = True
+        mock_is_unserved_request.return_value = True
         mock_get_config.return_value = 'gke'
         mock_autoscaler = mock.Mock()
         mock_autoscaler.can_query_backend = True
@@ -3560,7 +3560,7 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
             resources=None)
 
         self.assertEqual(regions, [])
-        mock_is_unserved_fraction.assert_called_once_with('ctx1', 'H100', 0.25)
+        mock_is_unserved_request.assert_called_once_with('ctx1', 'H100', 0.25)
 
     @patch('sky.clouds.kubernetes.Kubernetes.existing_allowed_contexts')
     @patch('sky.provision.kubernetes.utils.check_instance_fits')

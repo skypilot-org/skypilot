@@ -487,18 +487,83 @@ _SMALL_SLICE_NODE = _node('small-slice-node', {
 
 @pytest.mark.parametrize('acc_count,unserved', [(0.125, False), (0.25, True),
                                                 (1, False), (1.5, False)])
-def test_is_unserved_fraction(mig_source, acc_count, unserved):
+def test_is_unserved_request(mig_source, acc_count, unserved):
     del mig_source
     with mock.patch.object(kubernetes_utils,
                            'get_kubernetes_nodes',
                            return_value=[_SMALL_SLICE_NODE]):
-        assert kubernetes_utils.is_unserved_fraction(_CONTEXT, 'A100-80GB',
-                                                     acc_count) == unserved
+        assert kubernetes_utils.is_unserved_request(_CONTEXT, 'A100-80GB',
+                                                    acc_count) == unserved
 
 
-def test_is_unserved_fraction_without_source():
-    assert not kubernetes_utils.is_unserved_fraction(_CONTEXT, 'A100-80GB',
-                                                     0.25)
+def test_is_unserved_request_without_source():
+    assert not kubernetes_utils.is_unserved_request(_CONTEXT, 'A100-80GB', 0.25)
+
+
+_WHOLE_H100_NODE = _node('whole-node',
+                         {_PRODUCT_LABEL: 'NVIDIA-H100-80GB-HBM3'},
+                         {'nvidia.com/gpu': '2'})
+
+
+@pytest.fixture
+def claiming_mig_source():
+    plugin_extensions.AcceleratorSource.register(_list_mig,
+                                                 lambda name: '-MIG-' in name)
+    with mock.patch.object(kubernetes_utils,
+                           'get_gpu_resource_key',
+                           return_value='nvidia.com/gpu'):
+        yield
+    plugin_extensions.AcceleratorSource.unregister()
+
+
+@pytest.mark.parametrize('acc_type,unserved', [
+    ('A100-80GB-MIG-7g.80gb', True),
+    ('A100-80GB-MIG-1g.10gb', False),
+    ('A100-80GB', False),
+])
+def test_is_unserved_request_for_claimed_name(claiming_mig_source, acc_type,
+                                              unserved):
+    del claiming_mig_source
+    with mock.patch.object(kubernetes_utils,
+                           'get_kubernetes_nodes',
+                           return_value=[_SMALL_SLICE_NODE]):
+        assert kubernetes_utils.is_unserved_request(_CONTEXT, acc_type,
+                                                    1) == unserved
+
+
+def test_filter_nodes_does_not_serve_claimed_name_with_whole_gpu(
+        claiming_mig_source):
+    del claiming_mig_source
+    nodes = [_SMALL_SLICE_NODE, _WHOLE_H100_NODE]
+    with mock.patch.object(kubernetes_utils,
+                           'get_kubernetes_nodes',
+                           return_value=nodes):
+        with pytest.raises(exceptions.ResourcesUnavailableError):
+            kubernetes_utils._filter_nodes_by_accelerator(
+                _CONTEXT, nodes, 'H100-80GB-MIG-7g.80gb', 1)
+
+
+@pytest.mark.parametrize(
+    'nodes',
+    [[_WHOLE_H100_NODE, _SINGLE_NODE], [_SINGLE_NODE, _WHOLE_H100_NODE]])
+def test_default_label_values_of_same_accelerator(mig_source, nodes):
+    del mig_source
+    _, values, _, _ = _default_label_values(nodes, 'H100', 3)
+    assert sorted(values) == [
+        'NVIDIA-H100-80GB-HBM3', 'NVIDIA-H100-80GB-HBM3-MIG-1g.10gb'
+    ]
+
+
+def test_default_label_values_of_first_accelerator():
+    nodes = [
+        _node('a100-40gb', {_PRODUCT_LABEL: 'NVIDIA-A100-SXM4-40GB'},
+              {'nvidia.com/gpu': '8'}),
+        _node('a100-80gb', {_PRODUCT_LABEL: 'NVIDIA-A100-SXM4-80GB'},
+              {'nvidia.com/gpu': '8'}),
+    ]
+    assert _default_label_values(nodes, 'A100',
+                                 1) == (_PRODUCT_LABEL,
+                                        ['NVIDIA-A100-SXM4-40GB'], None, None)
 
 
 def test_filter_nodes_does_not_round_up_unserved_fraction(mig_source):
