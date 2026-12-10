@@ -4286,10 +4286,11 @@ def get_accelerator_label_key_values(
             # node. It does not (and should not) check if the resource
             # quantity is available since that is dynamic and can change
             # during scheduling.
-            # A GPU request matches the label values of every node whose
-            # label maps to the same accelerator as the first matching node,
-            # e.g. both NVIDIA-H100-80GB-HBM3 and
-            # NVIDIA-H100-80GB-HBM3-MIG-1g.10gb for 'H100'.
+            # With an AcceleratorSource registered, a GPU request matches the
+            # label values of every node whose label maps to the same
+            # accelerator as the first matching node, e.g. both
+            # NVIDIA-H100-80GB-HBM3 and NVIDIA-H100-80GB-HBM3-MIG-1g.10gb for
+            # 'H100'. Without one, it matches the first matching node's value.
             gpu_label_key: Optional[str] = None
             gpu_accelerator: Optional[str] = None
             gpu_label_values: List[str] = []
@@ -4340,6 +4341,9 @@ def get_accelerator_label_key_values(
                                 else:
                                     continue
                         else:
+                            if not plugin_extensions.AcceleratorSource.\
+                                    is_registered():
+                                return label, [value], None, None
                             if gpu_label_key is None:
                                 gpu_label_key, gpu_accelerator = (label,
                                                                   accelerator)
