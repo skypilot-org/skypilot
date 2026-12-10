@@ -168,10 +168,12 @@ def refresh_cluster_status_event():
     # refreshed, but it is OK because other operations will just wait for
     # the lock and get the just refreshed status without refreshing again.
     backend_utils.refresh_cluster_records()
-    logger.info('Status refreshed. Sleeping '
-                f'{server_constants.CLUSTER_REFRESH_DAEMON_INTERVAL_SECONDS}'
-                ' seconds for the next refresh...\n')
-    time.sleep(server_constants.CLUSTER_REFRESH_DAEMON_INTERVAL_SECONDS)
+    interval = skypilot_config.get_nested(
+        ('daemons', 'skypilot-status-refresh-daemon', 'interval_seconds'),
+        server_constants.CLUSTER_REFRESH_DAEMON_INTERVAL_SECONDS)
+    logger.info(f'Status refreshed. Sleeping {interval} seconds for the next '
+                'refresh...\n')
+    time.sleep(interval)
 
 
 def refresh_volume_status_event():
