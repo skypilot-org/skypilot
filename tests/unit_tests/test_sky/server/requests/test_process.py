@@ -1108,6 +1108,80 @@ def test_warm_worker_survives_sigterm_before_its_first_task(
         executor.shutdown()
 
 
+def _ignore_sigterm(signum, frame):
+    del signum, frame
+
+
+@requires_warm_start
+def test_broken_pool_kills_workers_that_ignore_sigterm():
+    """When a worker dies, the other workers are killed after a grace period
+    even if they ignore SIGTERM, so the pool breaks instead of hanging (on
+    Python 3.12+ the stdlib waits for them without a timeout)."""
+    executor = PoolExecutor(max_workers=3,
+                            warm_start=True,
+                            sigterm_handler=_ignore_sigterm)
+    try:
+        assert _wait_until(lambda: executor.drain_start_signals() >= 0 and
+                           executor._ready_count == 3)
+        victim, *others = executor._processes.items()
+        os.kill(victim[0], signal.SIGKILL)
+        assert _wait_until(
+            lambda: all(process.exitcode is not None for _, process in others))
+        assert [process.exitcode for _, process in others
+               ] == [-signal.SIGKILL] * len(others)
+
+        outcome = []
+
+        def submit():
+            try:
+                executor.submit(get_pid)
+            except concurrent.futures.process.BrokenProcessPool:
+                outcome.append('broken')
+
+        thread = threading.Thread(target=submit, daemon=True)
+        thread.start()
+        thread.join(30)
+        assert outcome == ['broken']
+    finally:
+        executor.shutdown()
+
+
+@pytest.mark.parametrize('broken', [False, True])
+def test_terminate_kills_after_a_grace_period_only_in_a_broken_pool(broken):
+    """terminate() always sends SIGTERM first; it schedules a kill only when
+    the pool is broken, so stopping a healthy pool keeps its grace period."""
+
+    class Pool:
+        _broken = broken
+
+    pool = Pool()
+    process = unittest.mock.Mock()
+    sigterm = process.terminate
+    timers = []
+
+    class FakeTimer:
+
+        def __init__(self, interval, function, args):
+            timers.append(interval)
+            self.function, self.args = function, args
+            self.daemon = False
+
+        def start(self):
+            self.function(*self.args)
+
+    with unittest.mock.patch.object(requests_process.threading, 'Timer',
+                                    FakeTimer):
+        requests_process._kill_after_grace_when_broken(pool, process)
+        process.terminate()
+    sigterm.assert_called_once_with()
+    if broken:
+        assert timers == [requests_process._BROKEN_POOL_STOP_GRACE_SECONDS]
+        process.kill.assert_called_once_with()
+    else:
+        assert timers == []
+        process.kill.assert_not_called()
+
+
 @requires_warm_start
 def test_workers_crashing_at_start_break_only_the_warm_started_pool():
     """If every worker dies while starting, only the warm-started pool

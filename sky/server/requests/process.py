@@ -8,6 +8,7 @@ import signal
 import threading
 import time
 from typing import Any, Callable, Dict, Optional, Set, Tuple
+import weakref
 
 from sky import exceptions
 from sky.metrics import utils as metrics_utils
@@ -29,6 +30,10 @@ _WARM_START_JOIN_SECONDS = 10
 # How long to wait for a broken pool's workers to exit, so their exit codes can
 # tell a start-up failure from a crash while serving.
 _BROKEN_POOL_JOIN_SECONDS = 5
+# How long a worker of a broken pool has to exit after SIGTERM before it is
+# killed. Idle workers ignore SIGTERM, and on Python 3.12+ the stdlib waits for
+# every worker of a broken pool without a timeout, holding the pool's lock.
+_BROKEN_POOL_STOP_GRACE_SECONDS = 2
 
 # Status a worker sends on the start-up pipe after its initializer, followed by
 # its pid.
@@ -77,6 +82,38 @@ def _run_initializer(ready_conn,
     if sigterm_handler is not None:
         signal.signal(signal.SIGTERM, sigterm_handler)
     _send_start_signal(ready_conn, _STARTED)
+
+
+def _kill_quietly(process: multiprocessing.Process) -> None:
+    try:
+        # A no-op once the process has been reaped.
+        process.kill()
+    except (ValueError, OSError):
+        pass  # Closed, or already gone.
+
+
+def _kill_after_grace_when_broken(pool: 'PoolExecutor',
+                                  process: multiprocessing.Process) -> None:
+    """Makes ``process.terminate()`` also kill it after a grace period if the
+    pool is broken.
+
+    Only the stdlib calls terminate() on its own when a pool breaks; a running
+    request still gets SIGTERM first so it can clean up.
+    """
+    pool_ref = weakref.ref(pool)
+    sigterm = process.terminate
+
+    def terminate() -> None:
+        sigterm()
+        current = pool_ref()
+        if current is not None and current._broken:  # pylint: disable=protected-access
+            timer = threading.Timer(_BROKEN_POOL_STOP_GRACE_SECONDS,
+                                    _kill_quietly,
+                                    args=(process,))
+            timer.daemon = True
+            timer.start()
+
+    process.terminate = terminate  # type: ignore[method-assign]
 
 
 def _warn_if_sigterm_handled() -> None:
@@ -377,6 +414,12 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
         return (self._warm_start_thread is not None and
                 self._warm_start_end is None and
                 self._warm_start_thread.is_alive())
+
+    def _spawn_process(self) -> None:
+        before = set(self._processes)
+        super()._spawn_process()  # type: ignore[misc]
+        for pid in set(self._processes) - before:
+            _kill_after_grace_when_broken(self, self._processes[pid])
 
     def _adjust_process_count(self) -> None:
         """Starts a worker for a new task if none is idle (called by submit).
