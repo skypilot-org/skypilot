@@ -3634,3 +3634,102 @@ def test_reload_never_sees_a_partial_config_while_it_is_saved(
     # A writer that died would make this test vacuous.
     assert saves and not thread.is_alive()
     assert not bad, f'{len(bad)} torn reads, e.g. {str(bad[0])[:200]}'
+
+
+# --- A replayed job config gets the server's allowed_contexts ---------------
+
+_JOB_CONFIG = """\
+kubernetes:
+  allowed_contexts: [ctx-a, ctx-b]
+workspaces:
+  team:
+    kubernetes:
+      allowed_contexts: [ctx-a, ctx-b]
+  open: {}
+  inherits:
+    kubernetes:
+      allowed_contexts: [ctx-a, ctx-b]
+      namespace: ns-job
+  gone:
+    kubernetes:
+      allowed_contexts: [ctx-b]
+"""
+
+_SERVER_WORKSPACES = """\
+kubernetes:
+  allowed_contexts: [ctx-a, ctx-b]
+workspaces:
+  team:
+    kubernetes:
+      allowed_contexts: [ctx-a]
+  open:
+    kubernetes:
+      allowed_contexts: [ctx-a]
+  inherits: {}
+"""
+
+
+def _allowed_contexts(workspace: str):
+    return skypilot_config.get_nested(
+        ('workspaces', workspace, 'kubernetes', 'allowed_contexts'), None)
+
+
+def _replay_job_config(monkeypatch, tmp_path) -> None:
+    job_config = tmp_path / 'job.config_yaml'
+    job_config.write_text(_JOB_CONFIG)
+    monkeypatch.setenv(skypilot_config.ENV_VAR_SKYPILOT_CONFIG, str(job_config))
+    skypilot_config.reload_config()
+
+
+def test_replayed_job_config_takes_server_allowed_contexts(
+        server_config_file, monkeypatch, tmp_path):
+    """A consolidated controller's request uses the workspaces' current
+    allowed_contexts, not those saved when the job was submitted."""
+    path, _ = server_config_file
+    path.write_text(_SERVER_WORKSPACES)
+
+    _replay_job_config(monkeypatch, tmp_path)
+
+    assert _allowed_contexts('team') == ['ctx-a']
+    assert _allowed_contexts('open') == ['ctx-a']
+    # Unset on the server: the job's override goes, the global applies.
+    assert _allowed_contexts('inherits') is None
+    assert skypilot_config.get_nested(
+        ('workspaces', 'inherits', 'kubernetes', 'namespace'), None) == 'ns-job'
+    # A workspace the server no longer has keeps the job's value.
+    assert _allowed_contexts('gone') == ['ctx-b']
+    # Only workspace values change.
+    assert skypilot_config.get_nested(('kubernetes', 'allowed_contexts'),
+                                      None) == ['ctx-a', 'ctx-b']
+    with skypilot_config.local_active_workspace_ctx('team'):
+        assert skypilot_config.get_workspace_cloud('kubernetes').get(
+            'allowed_contexts') == ['ctx-a']
+
+    # A later edit applies to the next request.
+    path.write_text(_SERVER_WORKSPACES.replace('[ctx-a]', '[ctx-b]', 1))
+    skypilot_config.reload_config()
+    assert _allowed_contexts('team') == ['ctx-b']
+    assert skypilot_config.get_server_allowed_contexts('team') == ['ctx-b']
+    assert skypilot_config.get_server_allowed_contexts('inherits') is None
+
+
+def test_replayed_job_config_takes_db_allowed_contexts(server_config_file,
+                                                       monkeypatch, tmp_path):
+    """Workspaces edited on a hosted server live in the config DB."""
+    path, _ = server_config_file
+    url = _sqlite_config_db(monkeypatch, _SERVER_WORKSPACES)
+    path.write_text(f'db: {url}\n')
+
+    _replay_job_config(monkeypatch, tmp_path)
+
+    assert _allowed_contexts('team') == ['ctx-a']
+    assert _allowed_contexts('inherits') is None
+
+
+def test_job_config_outside_a_server_is_used_as_is(monkeypatch, tmp_path):
+    """A dedicated controller has no server config to take values from."""
+    monkeypatch.delenv(constants.ENV_VAR_IS_SKYPILOT_SERVER, raising=False)
+    _replay_job_config(monkeypatch, tmp_path)
+
+    assert _allowed_contexts('team') == ['ctx-a', 'ctx-b']
+    assert _allowed_contexts('inherits') == ['ctx-a', 'ctx-b']

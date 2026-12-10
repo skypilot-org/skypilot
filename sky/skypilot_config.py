@@ -1010,6 +1010,8 @@ def _reload_config_from_internal_file(internal_config_path: str) -> None:
             logger.debug(f'Config file {config_path!r} does not exist; '
                          'retrying.')
         time.sleep(backoff.current_backoff())
+    if os.environ.get(constants.ENV_VAR_IS_SKYPILOT_SERVER) is not None:
+        config = _with_server_allowed_contexts(config)
     _set_loaded_config(config)
     _set_loaded_config_path(config_path)
 
@@ -1056,6 +1058,25 @@ def _reload_config_as_server(cached_only: bool = False) -> bool:
     Returns:
         Whether the config was loaded.
     """
+    server = _load_server_config(cached_only)
+    if server is None:
+        return False
+    generation, config, path = server
+    with _server_config_swap_lock:
+        _swap_in_server_config(generation, config, path)
+    return True
+
+
+def _load_server_config(
+    cached_only: bool = False
+) -> Optional[Tuple[int, config_utils.Config, Optional[str]]]:
+    """Reads the server config, reusing the last load if its source is
+    unchanged. With `cached_only`, only that reuse is tried.
+
+    Returns:
+        (generation, a copy of the config, its file path), or None when
+        `cached_only` and the last load is stale.
+    """
     global _server_config_cache
     # Build the new config fully, then swap it in with a single
     # `_set_loaded_config` at the end. Do NOT blank the loaded config up front:
@@ -1085,12 +1106,9 @@ def _reload_config_as_server(cached_only: bool = False) -> bool:
         db_value = _read_config_yaml_value() if db_url else None
         if (server_config_path, file_hash, db_url, db_value,
                 strict) == fingerprint:
-            config = copy.deepcopy(cached_config)
-            with _server_config_swap_lock:
-                _swap_in_server_config(generation, config, server_config_path)
-            return True
+            return generation, copy.deepcopy(cached_config), server_config_path
     if cached_only:
-        return False
+        return None
 
     server_config = config_utils.Config()
     file_db_url = None
@@ -1117,14 +1135,63 @@ def _reload_config_as_server(cached_only: bool = False) -> bool:
     if sky_logging.will_log(logger, sky_logging.DEBUG):
         logger.debug(f'server config: \n'
                      f'{config_utils.dump_redacted_yaml(server_config)}')
-    config = copy.deepcopy(server_config)
     with _server_config_swap_lock:
         generation = next(_server_config_generations)
         _server_config_cache = ((server_config_path, file_hash, db_url,
                                  db_value, strict), server_config, file_db_url,
                                 generation)
-        _swap_in_server_config(generation, config, server_config_path)
-    return True
+    return generation, copy.deepcopy(server_config), server_config_path
+
+
+def get_server_allowed_contexts(workspace: str) -> Any:
+    """A workspace's kubernetes.allowed_contexts in the server's current
+    config (None when unset).
+
+    A request's own config is loaded once, when it starts; a long request
+    that must honor an admin's later change reads this instead.
+    """
+    server = _load_server_config()
+    assert server is not None
+    return server[1].get_nested(
+        ('workspaces', workspace, 'kubernetes', 'allowed_contexts'), None)
+
+
+def _with_server_allowed_contexts(
+        config: config_utils.Config) -> config_utils.Config:
+    """Replaces each workspace's kubernetes.allowed_contexts with the server's
+    current value.
+
+    A consolidated jobs or serve controller replays each job's submit-time
+    config file; without this its launches and recoveries would still use a
+    context an admin has since removed from the workspace. Workspaces are
+    server-owned (SKIPPED_CLIENT_OVERRIDE_KEYS), so only the server's value
+    counts. A workspace the server no longer has is left as is.
+    """
+    # Not get_nested: it returns a copy.
+    workspaces = config.get('workspaces')
+    if not isinstance(workspaces, dict) or not workspaces:
+        return config
+    server = _load_server_config()
+    assert server is not None
+    server_workspaces = server[1].get_nested(('workspaces',), None) or {}
+    for workspace, workspace_config in workspaces.items():
+        server_workspace = server_workspaces.get(workspace)
+        if (not isinstance(workspace_config, dict) or
+                not isinstance(server_workspace, dict)):
+            continue
+        value = (server_workspace.get('kubernetes') or
+                 {}).get('allowed_contexts')
+        kubernetes_config = workspace_config.get('kubernetes')
+        if not isinstance(kubernetes_config, dict):
+            if value is None:
+                continue
+            kubernetes_config = {}
+            workspace_config['kubernetes'] = kubernetes_config
+        if value is None:
+            kubernetes_config.pop('allowed_contexts', None)
+        else:
+            kubernetes_config['allowed_contexts'] = copy.deepcopy(value)
+    return config
 
 
 def _reload_config_as_client() -> None:
