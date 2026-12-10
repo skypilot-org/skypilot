@@ -1208,6 +1208,7 @@ class TestK8sPlacement:
             }, True, []),
             ({
                 'status': 'RUNNING',
+                'job_id': 1,
                 'cloud': 'Kubernetes',
                 'region': 'ctx-a'
             }, True, ['ctx-a']),
@@ -1218,11 +1219,13 @@ class TestK8sPlacement:
             }, True, ['ctx-a']),
             ({
                 'status': 'RUNNING',
+                'job_id': 1,
                 'cloud': 'AWS',
                 'region': 'us-east-1'
             }, True, []),
             ({
                 'status': 'RUNNING',
+                'job_id': 1,
                 'cloud': 'SSH',
                 'region': 'ssh-pool'
             }, True, []),
@@ -1303,6 +1306,10 @@ class TestK8sPlacement:
             ('name: p\n---\nname: t1\nresources:\n  infra: k8s/ctx-a\n'
              'run: a\n---\nname: t2\nresources:\n  infra: k8s/ctx-b\n'
              'run: b\n', 1, ['ctx-b']),
+            # A job group, loaded as the controller loads it.
+            ('name: g\nexecution: parallel\n---\nname: a\nresources:\n'
+             '  infra: k8s/ctx-a\nrun: a\n---\nname: b\nresources:\n'
+             '  infra: k8s/ctx-b\nrun: b\n', 1, ['ctx-b']),
             ('resources: [\n', 0, None),
             (None, 0, None),
         ])
@@ -1319,6 +1326,60 @@ class TestK8sPlacement:
             # Read once per job, shared by its tasks.
             resource_checker._job_k8s_contexts(job, True, dag_yamls)
         mock_get.assert_called_once_with(7)
+
+    @pytest.mark.parametrize(
+        'job, dag_yaml, expected',
+        [
+            # Recovery relaunches the whole task, which needs ctx-b allowed
+            # even while it runs on ctx-a.
+            ({
+                'status': 'RUNNING'
+            }, 'resources:\n  any_of:\n    - infra: k8s/ctx-a\n'
+             '    - infra: k8s/ctx-b\nrun: echo\n', ['ctx-a', 'ctx-b']),
+            ({
+                'status': 'RUNNING'
+            }, _UNPINNED_TASK, ['ctx-a']),
+            ({
+                'status': 'RUNNING'
+            }, 'resources: [\n', None),
+            ({
+                'status': 'RUNNING'
+            }, None, None),
+        ])
+    def test_running_job_needs_what_its_recovery_needs(self, job, dag_yaml,
+                                                       expected):
+        job = dict(job, job_id=7, cloud='Kubernetes', region='ctx-a')
+        with mock.patch.object(resource_checker.managed_job_state,
+                               'get_job_file_contents',
+                               return_value={'dag_yaml_content': dag_yaml}):
+            assert resource_checker._job_k8s_contexts(job, True, {}) == expected
+
+    @pytest.mark.parametrize('job', [
+        {
+            'status': 'RUNNING',
+            'pool': 'p'
+        },
+        {
+            'status': 'CANCELLING'
+        },
+        {
+            'status': 'WINDING_DOWN'
+        },
+    ])
+    def test_job_that_does_not_relaunch_needs_only_its_placement(self, job):
+        job = dict(job, job_id=7, cloud='Kubernetes', region='ctx-a')
+        with mock.patch.object(resource_checker.managed_job_state,
+                               'get_job_file_contents') as mock_get:
+            assert resource_checker._job_k8s_contexts(job, True,
+                                                      {}) == ['ctx-a']
+        mock_get.assert_not_called()
+
+    def test_job_file_read_error_is_unknown(self):
+        job = {'status': 'PENDING', 'job_id': 7}
+        with mock.patch.object(resource_checker.managed_job_state,
+                               'get_job_file_contents',
+                               side_effect=RuntimeError('db down')):
+            assert resource_checker._job_k8s_contexts(job, True, {}) is None
 
     def test_pending_job_on_a_pool_runs_on_its_workers(self):
         job = {'status': 'PENDING', 'job_id': 7, 'pool': 'p'}
@@ -1347,10 +1408,12 @@ class TestK8sPlacement:
     def test_job_status_enum(self):
         job = {
             'status': managed_job_state.ManagedJobStatus.RUNNING,
+            'job_id': 1,
             'cloud': 'Kubernetes',
             'region': 'ctx-a'
         }
-        assert resource_checker._job_k8s_contexts(job, True, {}) == ['ctx-a']
+        assert resource_checker._job_k8s_contexts(
+            job, True, {1: _UNPINNED_TASK}) == ['ctx-a']
 
     @pytest.mark.parametrize('workspace_names, placement', [(['ws-a'], True),
                                                             (None, False)])
@@ -1359,7 +1422,11 @@ class TestK8sPlacement:
         return_value=True)
     @mock.patch('sky.utils.resource_checker.global_user_state.get_clusters')
     @mock.patch('sky.jobs.server.core.queue_v2')
-    def test_only_workspace_fetches_read_placement(self, mock_queue,
+    @mock.patch(
+        'sky.utils.resource_checker.managed_job_state.get_job_file_contents',
+        return_value={'dag_yaml_content': _UNPINNED_TASK})
+    def test_only_workspace_fetches_read_placement(self, mock_get_file,
+                                                   mock_queue,
                                                    mock_get_clusters, _,
                                                    workspace_names, placement):
         mock_get_clusters.return_value = [{
@@ -1381,6 +1448,13 @@ class TestK8sPlacement:
             'status': 'RUNNING',
             'cloud': 'Kubernetes',
             'region': 'ctx-a'
+        }, {
+            'job_id': 2,
+            'workspace': 'ws-other',
+            'user_hash': 'a',
+            'status': 'RUNNING',
+            'cloud': 'Kubernetes',
+            'region': 'ctx-b'
         }], 0, {}, 0, [])
 
         clusters, jobs, others = resource_checker._get_active_resources(
@@ -1392,6 +1466,8 @@ class TestK8sPlacement:
             assert clusters[0]['k8s_contexts'] == ['ctx-a']
             assert jobs[0]['k8s_contexts'] == ['ctx-a']
             assert others[0]['k8s_contexts'] == ['ctx-b']
+            # Another workspace's job file is never read.
+            mock_get_file.assert_called_once_with(1)
         else:
             assert 'k8s_contexts' not in clusters[0]
             assert 'k8s_contexts' not in jobs[0]

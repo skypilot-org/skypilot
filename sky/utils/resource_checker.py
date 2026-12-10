@@ -115,18 +115,20 @@ def _service_k8s_contexts(service_name: str) -> Optional[List[str]]:
     return _pinned_k8s_contexts(task)
 
 
-def _pending_task_k8s_contexts(
+def _task_k8s_contexts(
         job: Dict[str, Any],
         dag_yamls: Dict[int, Optional[str]]) -> Optional[List[str]]:
-    job_id = job['job_id']
-    if job_id not in dag_yamls:
-        dag_yamls[job_id] = managed_job_state.get_job_file_contents(
-            job_id)['dag_yaml_content']
-    yaml_content = dag_yamls[job_id]
-    if not yaml_content:
-        return None
+    """The contexts the job's current task needs for its next launch."""
     try:
-        tasks = dag_utils.load_chain_dag_from_yaml_str(yaml_content).tasks
+        job_id = job['job_id']
+        if job_id not in dag_yamls:
+            dag_yamls[job_id] = managed_job_state.get_job_file_contents(
+                job_id)['dag_yaml_content']
+        yaml_content = dag_yamls[job_id]
+        if not yaml_content:
+            return None
+        # Chain DAG or job group, as the controller loads it.
+        tasks = dag_utils.load_dag_from_yaml_str(yaml_content).tasks
         return _pinned_k8s_contexts(tasks[job.get('task_id') or 0])
     except Exception:  # pylint: disable=broad-except
         return None
@@ -176,10 +178,18 @@ def _job_k8s_contexts(
         # pool's workers, listed as clusters.
         if job.get('pool'):
             return []
-        return _pending_task_k8s_contexts(job, dag_yamls)
+        return _task_k8s_contexts(job, dag_yamls)
     if status not in _PLACED_JOB_STATUSES:
         return None
-    return _k8s_contexts(job.get('cloud'), job.get('region'))
+    placed = _k8s_contexts(job.get('cloud'), job.get('region'))
+    # A running job relaunches its whole task on recovery; one on a pool waits
+    # for the pool's workers instead.
+    if status != 'RUNNING' or job.get('pool') or placed is None:
+        return placed
+    needed = _task_k8s_contexts(job, dag_yamls)
+    if needed is None:
+        return None
+    return sorted(set(placed) | set(needed))
 
 
 def _format_names(names: List[str]) -> str:
@@ -879,8 +889,11 @@ def _get_active_resources(
         jobs_consolidated = controller_utils.effective_jobs_consolidation_mode()
         dag_yamls: Dict[int, Optional[str]] = {}
         for job in all_managed_jobs:
-            job['k8s_contexts'] = _job_k8s_contexts(job, jobs_consolidated,
-                                                    dag_yamls)
+            # Rows of other workspaces are dropped by the caller; skip their
+            # job file reads.
+            job['k8s_contexts'] = (_job_k8s_contexts(
+                job, jobs_consolidated, dag_yamls) if _workspace_of(job)
+                                   in (workspace_names or ()) else None)
 
     # Clusters launched by a controller: a managed job's cluster is also
     # listed as its job; serve replicas and pool workers only here.
