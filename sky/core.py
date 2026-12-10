@@ -1985,8 +1985,10 @@ def realtime_kubernetes_gpu_availability(
         capacity = {key: capacity.get(key, 0) for key in all_keys}
         available = {key: available.get(key, 0) for key in all_keys}
 
+        # A context the catalog skipped, e.g., for invalid credentials, has no
+        # counts, and its nodes are not read.
         parts = (kubernetes_catalog.list_accelerator_parts(context)
-                 if context is not None else {})
+                 if context is not None and counts else {})
 
         realtime_gpu_availability_list: List[
             models.RealtimeGpuAvailability] = []

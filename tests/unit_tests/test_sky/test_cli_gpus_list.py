@@ -800,6 +800,16 @@ class TestGpusList:
         # Part rows leave the GPU column empty.
         assert lines[start + 2].startswith(' ' * len('A100-80GB'))
 
+    def test_gpus_list_kubernetes_part_fraction_is_not_rounded(self):
+        """A part's fraction is shown unrounded, so it can be requested."""
+        gpu_availability = [('ctx', [
+            ('GPU-X', [1], 1, 1),
+            ('GPU-X-PART', [1], 1, 1, 'GPU-X', 2 / 3),
+        ])]
+        lines = self._invoke_kubernetes_gpus_list(gpu_availability)
+        assert any(
+            line.split()[:2] == [str(2 / 3), '(GPU-X-PART)'] for line in lines)
+
     def test_gpus_list_kubernetes_groups_parts_in_total_table(self):
         """The table of all contexts lists parts under their parent GPU."""
         gpu_availability = [
