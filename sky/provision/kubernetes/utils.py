@@ -3431,10 +3431,19 @@ def resolve_accelerator_request(
     """Resolves acc_type:acc_count against the AcceleratorSource inventory.
 
     A count of at least 1 of an accelerator the source lists by name is
-    requested as is, rounded up. A count below 1 of an accelerator the source lists parts of is
-    served by one of the smallest parts whose fraction is at least acc_count,
-    with the fewest compute units. An accelerator the source lists with zero
-    capacity and zero allocatable does not exist on the node.
+    requested as is, rounded up. A count below 1 of an accelerator the source
+    lists parts of is served by one of the smallest parts whose fraction is at
+    least acc_count, with the fewest compute units. An accelerator the source
+    lists with zero capacity and zero allocatable does not exist on the node.
+
+    For example, if the source lists 'H100-80GB-MIG-1g.10gb' (fraction 0.125),
+    'H100-80GB-MIG-1g.20gb' (0.25, 1 compute unit) and
+    'H100-80GB-MIG-2g.20gb' (0.25, 2 compute units), all with parent
+    'H100-80GB':
+      - 'H100:0.25' is served by one 'H100-80GB-MIG-1g.20gb'.
+      - 'H100-80GB-MIG-1g.10gb:2' is served by two 'H100-80GB-MIG-1g.10gb'.
+      - 'H100:1' returns None: the source lists no accelerator named 'H100',
+        so the default inventory serves it with whole GPUs.
 
     Returns:
         The request, or None if no source is registered or the source lists
@@ -3446,6 +3455,9 @@ def resolve_accelerator_request(
     if nodes is None:
         nodes = get_kubernetes_nodes(context=context, consistency=reads.CACHED)
 
+    # Collect the listed accelerators that can serve the request, across all
+    # nodes: for a count of at least 1, the ones named acc_type; for a count
+    # below 1, the parts of acc_type whose fraction is at least acc_count.
     named: List[plugin_extensions.NodeAccelerator] = []
     parts: List[plugin_extensions.NodeAccelerator] = []
     for node in nodes:
@@ -3460,8 +3472,13 @@ def resolve_accelerator_request(
                   _names_accelerator(acc_type, acc.parent)):
                 parts.append(acc)
     if parts:
+        # The smallest fraction that serves the request, so a larger part stays
+        # free for a request that needs it.
         smallest = min(acc.fraction for acc in parts if acc.fraction)
         candidates = [acc for acc in parts if acc.fraction == smallest]
+        # Of the parts with that fraction, the ones with the fewest compute
+        # units, e.g. 1g.20gb over 2g.20gb. Only parts with allocatable units
+        # count, so a 1g.20gb with none allocatable does not rule out 2g.20gb.
         units = [
             acc.compute_units
             for acc in candidates
@@ -3473,8 +3490,14 @@ def resolve_accelerator_request(
             ]
         count = 1
     elif named:
+        # A request names a listed accelerator, e.g. 'H100-80GB-MIG-1g.10gb:2'.
+        # Listed accelerators are whole units of their resource key, so 1.5 is
+        # rounded up to 2.
         candidates, count = named, math.ceil(acc_count)
     else:
+        # The source lists nothing that serves the request. The caller falls
+        # back to the default inventory, or, for a count below 1, treats the
+        # request as unserved (see is_unserved_fraction).
         return None
     # A pod requests one resource key and matches one label key, so pick the
     # (name, resource key, label key) group that has a node with count
