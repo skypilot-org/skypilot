@@ -2,9 +2,12 @@
 import unittest
 from unittest import mock
 
+import pytest
+
 from sky.serve import autoscalers
 from sky.serve import replica_managers
 from sky.serve import serve_state
+from sky.serve import serve_utils
 from sky.serve import service_spec
 
 
@@ -192,6 +195,65 @@ class TestAutoscalerOnRecoveredVersion(unittest.TestCase):
         self.assertEqual(
             autoscaler.generate_scaling_decisions(replicas,
                                                   active_versions=[3]), [])
+
+
+@pytest.mark.parametrize(
+    'delay, observations, update_at',
+    [
+        # Slow controller polls should not stretch a ten-minute delay.
+        (600, [(0, 0, False), (595, 0, False), (600, 0, True)], None),
+        # Fast polls cannot shorten the delay.
+        (60, [(0, 0, False), (15, 0, False), (20, 0, False),
+              (60, 0, True)], None),
+        # Observing demand again restarts the delay.
+        (60, [(0, 0, False), (40, 1, False), (50, 0, False), (109, 0, False),
+              (110, 0, True)], None),
+        # A version update starts a new window from the next low-demand poll.
+        (60, [(0, 0, False), (40, 0, False), (50, 0, False), (60, 0, False),
+              (109, 0, False), (110, 0, True)], 50),
+        (0, [(0, 0, True)], None),
+    ])
+def test_pool_downscale_uses_elapsed_time(monkeypatch, delay, observations,
+                                          update_at):
+    spec = service_spec.SkyServiceSpec.from_yaml_config({
+        'pool': {
+            'min_workers': 0,
+            'max_workers': 2,
+            'queue_length_threshold': 1,
+            'downscale_delay_seconds': delay,
+        },
+    })
+    autoscaler = autoscalers.Autoscaler.from_spec('pool', spec, version=1)
+    autoscaler.target_num_replicas = 2
+    idle, busy = _ready_replica(1, 1), _ready_replica(2, 1)
+    idle.cluster_name = 'idle'
+    busy.cluster_name = 'busy'
+    monotonic = mock.Mock()
+    pending_jobs = mock.Mock()
+    monkeypatch.setattr(autoscalers, 'time', mock.Mock(monotonic=monotonic))
+    monkeypatch.setattr(autoscalers.managed_job_state,
+                        'get_pending_jobs_count_by_pool', pending_jobs)
+    monkeypatch.setattr(
+        autoscalers.managed_job_state, 'get_nonterminal_job_ids_by_pool',
+        lambda _, cluster_name: [1] if cluster_name == 'busy' else [])
+    monkeypatch.setattr(autoscalers.managed_job_state,
+                        'get_nonterminal_job_counts_by_pool', lambda _: {})
+
+    for now, queued, should_scale_down in observations:
+        monotonic.return_value = now
+        if now == update_at:
+            # Keep the target at two when update_version recalculates it.
+            pending_jobs.return_value = 1
+            autoscaler.update_version(2, spec, serve_utils.DEFAULT_UPDATE_MODE)
+            idle.version = busy.version = 2
+        pending_jobs.return_value = queued
+        decisions = autoscaler.generate_scaling_decisions(
+            [idle, busy], active_versions=[autoscaler.latest_version])
+        expected = [
+            autoscalers.AutoscalerDecision(
+                autoscalers.AutoscalerDecisionOperator.SCALE_DOWN, 1)
+        ] if should_scale_down else []
+        assert decisions == expected
 
 
 if __name__ == '__main__':
