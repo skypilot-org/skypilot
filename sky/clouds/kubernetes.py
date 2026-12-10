@@ -1492,6 +1492,10 @@ class Kubernetes(clouds.Cloud):
                         merged_pod_config.get('spec', {}).get('nodeSelector'))
                     network_env_vars = oci_nccl.get_env_vars(
                         context, namespace, shapes, pod_local_rdma=sriov_mode)
+                elif (network_type
+                      == KubernetesHighPerformanceNetworkType.AWS_EFA and
+                      k8s_efa_count is None):
+                    network_env_vars = {}
                 else:
                     network_env_vars = network_type.get_network_env_vars()
                 k8s_env_vars.update(network_env_vars)
