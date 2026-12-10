@@ -17,6 +17,7 @@ from sky.clouds.aws import AWS
 from sky.clouds.azure import Azure
 from sky.clouds.cudo import Cudo
 from sky.clouds.do import DO
+from sky.clouds.fluence import Fluence
 from sky.clouds.fluidstack import Fluidstack
 from sky.clouds.gcp import GCP
 from sky.clouds.hyperbolic import Hyperbolic
@@ -67,6 +68,7 @@ __all__ = [
     'Zone',
     'ProvisionerVersion',
     'StatusVersion',
+    'Fluence',
     'Fluidstack',
     'Nebius',
     'Hyperbolic',
