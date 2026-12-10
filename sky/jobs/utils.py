@@ -4095,9 +4095,9 @@ def get_managed_job_queue(
                                             if cached_resources else '-')
                 job['cluster_resources_full'] = (cached_resources
                                                  if cached_resources else '-')
-                # Keep spot/job_info.cluster_name_on_cloud and spot.accelerators
-                # from the DB (written by set_job_infra) so finished jobs can
-                # still open Telemetry with the right GPU panels. Only clear
+                # Keep spot.cluster_name_on_cloud and spot.accelerators from
+                # the DB (written by set_job_infra) so finished jobs can still
+                # open Telemetry with the right GPU panels. Only clear
                 # handle-only fields that are not persisted.
                 job['labels'] = None
                 job['internal_services'] = None

@@ -257,9 +257,9 @@ def _get_jobs_dict(r: 'row.RowMapping') -> Dict[str, Any]:
     # with tens of thousands of rows and a typical `fields` list, millions of
     # them, and the dominant cost of the whole queue. dict(r) materializes
     # only the columns the query actually selected, so the absent ones become
-    # ordinary dict misses. The two ambiguous columns below stay on the
-    # RowMapping: their Column keys are the only thing that disambiguates
-    # them, and there are just two of them per row.
+    # ordinary dict misses. The ambiguous spot_job_id columns below stay on
+    # the RowMapping: their Column keys are the only thing that
+    # disambiguates them (one pair → two gets per row).
     m = dict(r)
     return {
         '_job_id': m.get('job_id'),  # from spot table
@@ -317,11 +317,8 @@ def _get_jobs_dict(r: 'row.RowMapping') -> Dict[str, Any]:
         'cloud': m.get('cloud'),
         'region': m.get('region'),
         'zone': m.get('zone'),
-        # Prefer per-task spot value; fall back to job_info for pre-032 rows
-        # (and when fields= selects only one of the two ambiguous columns).
-        'cluster_name_on_cloud':
-            (r.get(spot_table.c.cluster_name_on_cloud) or
-             r.get(job_info_table.c.cluster_name_on_cloud)),
+        # Per-task value on the spot row (NULL until that task launches).
+        'cluster_name_on_cloud': m.get('cluster_name_on_cloud'),
         'accelerators': m.get('accelerators'),
         # Batch progress columns
         'is_batch': m.get('is_batch'),
@@ -1916,16 +1913,10 @@ def build_managed_jobs_with_filters_no_status_query(
     if (not count_only and not status_count and not infra_options and
             not page_roots and fields):
         # Resolve requested field names to explicit ColumnElements from
-        # the joined tables. cluster_name_on_cloud lives on both spot
-        # (per-task) and job_info (legacy / last-wins); selecting only the
-        # spot column would drop the job_info fallback for pre-032 rows.
-        selected_columns: List[Any] = []
-        for field in fields:
-            if field == 'cluster_name_on_cloud':
-                selected_columns.append(spot_table.c.cluster_name_on_cloud)
-                selected_columns.append(job_info_table.c.cluster_name_on_cloud)
-            else:
-                selected_columns.append(_map_response_field_to_db_column(field))
+        # the joined tables.
+        selected_columns: List[Any] = [
+            _map_response_field_to_db_column(field) for field in fields
+        ]
         query = query.with_only_columns(*selected_columns)
     if job_ids is not None:
         query = query.where(spot_table.c.spot_job_id.in_(job_ids))
@@ -2766,13 +2757,12 @@ def set_job_infra(job_id: int,
         current_node_names: List of current node names (head first) to merge
             into the existing lineage.
         cluster_name_on_cloud: Provider-side cluster name (Grafana
-            ``var-cluster``). Written to the spot row for ``task_id`` (and as
-            a last-wins copy on job_info) so finished tasks can still open
-            Telemetry after the live handle is torn down.
+            ``var-cluster``). Written to the spot row for ``task_id`` so
+            finished tasks can still open Telemetry after the live handle
+            is torn down.
         task_id: Task whose spot row should store per-task Telemetry fields.
             Required to persist ``cluster_name_on_cloud`` / ``accelerators``;
-            when omitted, only job_info is updated (legacy / infra-only
-            callers).
+            when omitted, only job_info infra fields are updated.
         accelerators: Launched accelerators dict (or ``None`` for known
             CPU-only). Only written when ``accelerators_set`` is True so a
             missing kwarg does not clear a previously stored value.
@@ -2787,11 +2777,6 @@ def set_job_infra(job_id: int,
             update_values[job_info_table.c.region] = region
         if zone is not None:
             update_values[job_info_table.c.zone] = zone
-        if cluster_name_on_cloud is not None:
-            # Last-wins job-scoped copy for back-compat / callers that only
-            # read job_info. Per-task truth lives on the spot row below.
-            update_values[
-                job_info_table.c.cluster_name_on_cloud] = cluster_name_on_cloud
         if current_node_names is not None:
             row = session.query(job_info_table.c.node_names).filter(
                 job_info_table.c.spot_job_id ==

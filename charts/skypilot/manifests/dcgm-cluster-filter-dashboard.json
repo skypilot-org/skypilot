@@ -80,7 +80,7 @@
             ]
           },
           "unit": "percent",
-          "noValue": "No data available \u2014 may be outside Prometheus retention"
+          "noValue": "No data in the selected time range"
         },
         "overrides": []
       },
@@ -197,7 +197,7 @@
             ]
           },
           "unit": "decmbytes",
-          "noValue": "No data available \u2014 may be outside Prometheus retention"
+          "noValue": "No data in the selected time range"
         },
         "overrides": []
       },
@@ -314,7 +314,7 @@
             ]
           },
           "unit": "celsius",
-          "noValue": "No data available \u2014 may be outside Prometheus retention"
+          "noValue": "No data in the selected time range"
         },
         "overrides": []
       },
@@ -431,7 +431,7 @@
             ]
           },
           "unit": "watt",
-          "noValue": "No data available \u2014 may be outside Prometheus retention"
+          "noValue": "No data in the selected time range"
         },
         "overrides": []
       },
@@ -546,7 +546,7 @@
             ]
           },
           "unit": "none",
-          "noValue": "No data available \u2014 may be outside Prometheus retention"
+          "noValue": "No data in the selected time range"
         },
         "overrides": []
       },
@@ -773,7 +773,7 @@
           },
           "unit": "short",
           "min": 0,
-          "noValue": "No data available \u2014 may be outside Prometheus retention"
+          "noValue": "No data in the selected time range"
         },
         "overrides": []
       },
@@ -878,7 +878,7 @@
           },
           "unit": "bytes",
           "min": 0,
-          "noValue": "No data available \u2014 may be outside Prometheus retention"
+          "noValue": "No data in the selected time range"
         },
         "overrides": []
       },

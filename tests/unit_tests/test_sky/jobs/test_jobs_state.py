@@ -2965,10 +2965,9 @@ def test_get_jobs_dict_reads_selected_columns_without_probing_row_mapping():
     # Columns the query did not select come back as None, not as an error.
     assert result['dag_yaml_content'] is None
     assert result['pool'] is None
-    # Ambiguous name pairs (spot/job_info spot_job_id and
-    # cluster_name_on_cloud) are keyed by Column object and must stay on
-    # the RowMapping; nothing else may touch it. Two pairs → ≤4 gets.
-    assert row.direct_gets <= 4
+    # Ambiguous spot/job_info spot_job_id is keyed by Column object and must
+    # stay on the RowMapping; nothing else may touch it. One pair → ≤2 gets.
+    assert row.direct_gets <= 2
 
 
 def test_set_job_infra_persists_cluster_name_on_cloud(
@@ -3019,33 +3018,6 @@ def test_set_job_infra_persists_cluster_name_on_cloud(
         loop.run_until_complete(_run())
     finally:
         loop.close()
-
-
-def test_cluster_name_on_cloud_job_info_fallback_with_fields(
-        _mock_managed_jobs_db_conn):
-    """Field-selected queries still see job_info-only cluster names.
-
-    set_job_infra without task_id writes only job_info. Requesting
-    fields=['cluster_name_on_cloud'] must select both columns so the
-    spot→job_info fallback in the row mapper still works.
-    """
-    job_id = state.set_job_info_without_job_id(name='legacy-telemetry',
-                                               workspace='ws1',
-                                               entrypoint='ep',
-                                               pool=None,
-                                               pool_hash=None,
-                                               user_hash='user1')
-    state.set_pending(job_id,
-                      task_id=0,
-                      task_name='task0',
-                      resources_str='{}',
-                      metadata='{}')
-    state.set_job_infra(job_id, cluster_name_on_cloud='train-42-ab12')
-    jobs_all, _ = state.get_managed_jobs_with_filters(job_ids=[job_id])
-    assert jobs_all[0]['cluster_name_on_cloud'] == 'train-42-ab12'
-    jobs_fields, _ = state.get_managed_jobs_with_filters(
-        job_ids=[job_id], fields=['job_id', 'cluster_name_on_cloud'])
-    assert jobs_fields[0]['cluster_name_on_cloud'] == 'train-42-ab12'
 
 
 def test_set_job_infra_persists_cluster_name_per_task(
