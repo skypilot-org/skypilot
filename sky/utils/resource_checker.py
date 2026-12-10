@@ -3,6 +3,7 @@
 import collections
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from sky import clouds
 from sky import exceptions
 from sky import global_user_state
 from sky import models
@@ -85,15 +86,20 @@ def _k8s_contexts(cloud: Any, region: Any) -> Optional[List[str]]:
 
 
 def _pinned_k8s_contexts(task: 'task_lib.Task') -> List[str]:
-    """The contexts a task's next launch is limited to, [] if any of its
-    resource options can go elsewhere."""
-    contexts = set()
-    for resources in task.resources:
-        pinned = _k8s_contexts(resources.cloud, resources.region)
-        if not pinned:
-            return []
-        contexts.update(pinned)
-    return sorted(contexts)
+    """The contexts a task's next launch needs allowed.
+
+    Mirrors the optimizer's region check: when every resource option is on
+    Kubernetes, one option naming a disallowed context fails the launch even
+    if another option is unpinned. Otherwise the optimizer just skips them.
+    """
+    if not all(
+            isinstance(resources.cloud, clouds.Kubernetes)
+            for resources in task.resources):
+        return []
+    return sorted({
+        context for resources in task.resources
+        for context in _k8s_contexts(resources.cloud, resources.region) or []
+    })
 
 
 def _service_k8s_contexts(service_name: str) -> Optional[List[str]]:

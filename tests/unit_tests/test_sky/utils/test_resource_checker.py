@@ -1290,6 +1290,11 @@ class TestK8sPlacement:
             # One option can go elsewhere.
             ('resources:\n  any_of:\n    - infra: k8s/ctx-b\n'
              '    - infra: aws\nrun: echo\n', 0, []),
+            # All on Kubernetes: the optimizer refuses the launch when any
+            # named context is disallowed, so the unpinned option is no way
+            # out.
+            ('resources:\n  any_of:\n    - infra: k8s/ctx-b\n'
+             '    - infra: k8s\nrun: echo\n', 0, ['ctx-b']),
             ('resources:\n  infra: k8s\nrun: echo\n', 0, []),
             # A later task of a pipeline.
             ('name: p\n---\nname: t1\nresources:\n  infra: k8s/ctx-a\n'
@@ -1320,6 +1325,8 @@ class TestK8sPlacement:
         (_UNPINNED_TASK, []),
         ('service:\n  readiness_probe: /\nresources:\n'
          '  infra: k8s/ctx-b\nrun: echo\n', ['ctx-b']),
+        ('service:\n  readiness_probe: /\nresources:\n  any_of:\n'
+         '    - infra: k8s/ctx-b\n    - infra: k8s\nrun: echo\n', ['ctx-b']),
         ('resources: [\n', None),
         (None, None),
     ])
