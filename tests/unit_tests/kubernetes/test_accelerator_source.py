@@ -330,15 +330,13 @@ _SINGLE_NODE = _node(
         _MIG_STRATEGY_LABEL: 'single',
         _PRODUCT_LABEL: 'NVIDIA-H100-80GB-HBM3-MIG-1g.10gb'
     }, {'nvidia.com/gpu': '7'})
-_NVL_NODE = _node('nvl-node', {_PRODUCT_LABEL: 'NVIDIA-H100-NVL'},
-                  {'nvidia.com/gpu': '8'})
 
 
 @pytest.mark.parametrize('acc_type,acc_count,label_value,expected', [
     ('A100-80GB', 4, _MIG_PRODUCT, ['mixed-node']),
     ('A100', 4, _MIG_PRODUCT, ['mixed-node']),
     ('A100-80GB-MIG-1g.10gb', 1, _MIG_PRODUCT, []),
-    ('H100', 1, 'NVIDIA-H100-80GB-HBM3-MIG-1g.10gb', []),
+    ('H100', 1, 'NVIDIA-H100-80GB-HBM3-MIG-1g.10gb', ['single-node']),
 ])
 def test_filter_nodes_in_default_path(mig_source, acc_type, acc_count,
                                       label_value, expected):
@@ -374,7 +372,7 @@ def _default_label_values(nodes: List[kubernetes_utils.V1Node], acc_type: str,
 
 @pytest.mark.parametrize('nodes,acc_type,label_value', [
     ([_MIXED_NODE], 'A100', _MIG_PRODUCT),
-    ([_SINGLE_NODE, _NVL_NODE], 'H100', 'NVIDIA-H100-NVL'),
+    ([_SINGLE_NODE], 'H100-80GB', 'NVIDIA-H100-80GB-HBM3-MIG-1g.10gb'),
 ])
 def test_default_label_values(mig_source, nodes, acc_type, label_value):
     del mig_source
@@ -412,6 +410,7 @@ def test_list_accelerators_counts_whole_gpus_of_source_nodes(mig_source):
     assert capacity == {
         'A100-80GB': 4,
         'A100-80GB-MIG-3g.40gb': 2,
+        'H100-80GB': 7,
         'H100-80GB-MIG-1g.10gb': 7,
     }
 

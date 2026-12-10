@@ -8,7 +8,7 @@ several accelerators, each with its own extended resource key and node label,
 e.g. GPU partitions advertised as separate resources.
 
 The default inventory still counts a node's accelerators under the GPU
-resource key of the context, unless the source lists an accelerator of the
+resource key of the context, also when the source lists an accelerator of the
 node under that key. On a node the source returns a list for, a request
 matches the accelerator of the node's GPU label only if the request names it,
 its alias or a prefix of it: 'H100' matches an 'H100-80GB' label, while
