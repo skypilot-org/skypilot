@@ -73,7 +73,7 @@ def test_redact_urls():
 def test_uvicorn_access_log_filter_redacts_query_values():
     record = logging.LogRecord(
         'uvicorn.access', logging.INFO, '', 0,
-        '127.0.0.1 - "GET /v1/generate?api_key=secret '
+        '127.0.0.1 - "GET /v1/generate?api_key=secret&prompt=hello '
         'HTTP/1.1" 200', (), None)
 
     assert serve_utils.UvicornAccessLogFilter().filter(record)
