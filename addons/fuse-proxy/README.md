@@ -23,7 +23,7 @@ docker build . -t fusermount-server:latest
 
 2. Deploy the server as a privileged DaemonSet: [example manifest](https://raw.githubusercontent.com/skypilot-org/skypilot/master/sky/provision/kubernetes/manifests/fusermount-server-daemonset.yaml)
 
-3. In the application Pod, mount the shared directory:
+3. In the application Pod, mount the shared directory read-only, so that one Pod cannot replace the shim that other Pods run:
 
 ```yaml
 spec:
@@ -32,6 +32,7 @@ spec:
     volumeMounts:
       - mountPath: /var/run/fusermount
         name: fusermount-shared-dir
+        readOnly: true
   volumes:
     - hostPath:
         path: /var/run/fusermount
@@ -42,24 +43,25 @@ spec:
 4. Mask the `fusermount` binary in an init-container or in init script in your application container:
 
 ```bash
-# Install fuse2 and fuse3
-apt-get install -y fuse fuse3
-# Locate the original fusermount binary.
+# On Ubuntu 22.04 and later, fuse3 ships both fusermount and fusermount3 and
+# conflicts with the fuse (FUSE 2) package.
+apt-get install -y fuse3
+# Locate the original fusermount binaries.
 FUSERMOUNT_PATH=$(which fusermount)
 if [ -z "$FUSERMOUNT_PATH" ]; then
     echo "Error: fusermount binary not found"
     exit 1
 fi
-FOURSMOUNE3_PATH=$(which fusemount3)
-if [ -z "$FOURSMOUNE3_PATH" ]; then
-    echo "Error: fusemount3 binary not found"
+FUSERMOUNT3_PATH=$(which fusermount3)
+if [ -z "$FUSERMOUNT3_PATH" ]; then
+    echo "Error: fusermount3 binary not found"
     exit 1
 fi
-# Mask the fusermount/fusemount3 binary by the shim provided by fusermount-server.
+# Mask the fusermount/fusermount3 binary by the shim provided by fusermount-server.
 # The server does the mount itself with system calls, so no original fusermount
 # needs to be kept in the application container.
 ln -sf /var/run/fusermount/fusermount-shim "$FUSERMOUNT_PATH"
-ln -sf /var/run/fusermount/fusermount-shim "$FOURSMOUNE3_PATH"
+ln -sf /var/run/fusermount/fusermount-shim "$FUSERMOUNT3_PATH"
 ```
 
 ## How it Works

@@ -249,6 +249,9 @@ sky launch -c mycluster task.yaml -i 30 --down # tear down after 30 min idle
 # Override or pass environment variables via CLI
 sky launch -c mycluster task.yaml --env MODEL_NAME=llama3 --env BATCH_SIZE=64
 
+# Pass secrets by name: copies $HF_TOKEN from the local environment
+sky launch -c mycluster task.yaml --secret HF_TOKEN
+
 # Re-run a different task on the same cluster (fast, skips provisioning)
 sky exec mycluster another_task.yaml
 
@@ -458,6 +461,7 @@ See [Job Investigation](references/job-investigation.md) for how to read `detail
 | Forgetting `sky down` or autostop after work is done | Wastes money on idle clusters | Always clean up, or use `-i <minutes> --down` at launch |
 | Hardcoding `infra: aws` without user asking | Limits availability and increases cost | Only set `infra:` when user explicitly requests a cloud |
 | Not using `envs:` for configurable values | Hard to reuse or override from CLI | Use `envs:` in YAML + `--env KEY=VAL` for parameterization |
+| Writing a secret's value into a command, a task YAML, or the conversation | The value is stored in the transcript and shell history | Declare `secrets: {HF_TOKEN: null}` and pass `--secret HF_TOKEN` (or `--secret-file`); if the variable is unset, ask the user to export it in their own shell |
 | Running `sky launch` without `-c <name>` | Creates randomly-named cluster, hard to reference | Always name clusters with `-c` |
 | Parsing table output from status commands | Table formatting is for humans, fragile to parse | Use `-o json` for structured output |
 | Using deprecated `cloud:`/`region:`/`zone:` fields | Deprecated in favor of `infra:` | Use `infra: aws/us-east-1` instead |
