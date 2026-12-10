@@ -1073,6 +1073,19 @@ def _sanitize_request_env_vars(env_vars: Dict[str, str],
     return sanitized
 
 
+def _independent_workspace(request_body: payloads.RequestBody) -> str:
+    """The workspace a workspace-independent request runs in: the
+    `active_workspace` the server wrote into its config overrides when it
+    stamped the request (`stamp_request_body`), if it still exists, else the
+    default."""
+    chosen = (request_body.override_skypilot_config or
+              {}).get('active_workspace')
+    if chosen and chosen in (skypilot_config.get_nested(
+        ('workspaces',), default_value={}) or {}):
+        return chosen
+    return constants.SKYPILOT_DEFAULT_WORKSPACE
+
+
 @contextlib.contextmanager
 def override_request_env_and_config(
         request_body: payloads.RequestBody,
@@ -1163,8 +1176,19 @@ def override_request_env_and_config(
             f'override path: {request_body.override_skypilot_config_path}')
         # A new request: forget any workspace left on this (reused) thread.
         skypilot_config.clear_active_workspace()
+        override_config = request_body.override_skypilot_config
+        independent = (getattr(
+            request_body, 'workspace_access',
+            None) == workspace_constants.WORKSPACE_ACTION_NONE)
+        workspace = (_independent_workspace(request_body)
+                     if independent else None)
+        if independent:
+            # The workspace the server wrote at stamping, or the default if it
+            # has since been deleted.
+            override_config = dict(override_config or {})
+            override_config['active_workspace'] = workspace
         with skypilot_config.override_skypilot_config(
-                request_body.override_skypilot_config,
+                override_config,
                 request_body.override_skypilot_config_path,
                 from_loopback=from_loopback):
             # Skip permission check for sky.workspaces.get request
@@ -1174,6 +1198,14 @@ def override_request_env_and_config(
                 logger.debug(f'{request_id} skipping workspace check for '
                              f'{request_name}')
                 yield
+            elif independent:
+                # Delegated admin work (see `workspace_access`): no workspace
+                # check, and it runs in the workspace the server wrote.
+                logger.debug(f'{request_id} {request_name} is workspace-'
+                             f'independent; running in {workspace}')
+                assert workspace is not None
+                with skypilot_config.local_active_workspace_ctx(workspace):
+                    yield
             else:
                 # If the client did not explicitly set active_workspace,
                 # resolve it from the user's memberships (preferred ->
@@ -1806,7 +1838,9 @@ async def _execute_request_coroutine(
 
 def stamp_request_body(request_body: payloads.RequestBody,
                        auth_user: Optional[models.User],
-                       is_skypilot_system: bool = False) -> str:
+                       is_skypilot_system: bool = False,
+                       active_workspace: Optional[str] = None,
+                       skip_workspace_check: bool = False) -> str:
     """Stamps the caller's identity, client API version and workspace access
     onto the request body. Returns the id of the user the request runs as."""
     if auth_user is not None:
@@ -1857,7 +1891,20 @@ def stamp_request_body(request_body: payloads.RequestBody,
     # caller's active workspace here, while the dispatched endpoint is still
     # visible, and stamp it so the worker can enforce it. Overwrite
     # unconditionally — a client-supplied value must never be trusted.
-    request_body.workspace_access = workspace_access.for_current_request()
+    # Whether the caller may skip the workspace check is decided before
+    # (`_may_skip_workspace_check`, the caller check on the auth executor); a
+    # client-asserted id never may.
+    request_body.workspace_access = workspace_access.for_current_request(
+        skip_workspace_check and auth_user is not None)
+    # A workspace-independent request runs in the workspace the scheduling
+    # code chose for its target, or the default: the server writes the
+    # request's `active_workspace` last, so a client cannot pick it.
+    if (request_body.workspace_access ==
+            workspace_constants.WORKSPACE_ACTION_NONE):
+        overrides = dict(request_body.override_skypilot_config or {})
+        overrides['active_workspace'] = (active_workspace or
+                                         constants.SKYPILOT_DEFAULT_WORKSPACE)
+        request_body.override_skypilot_config = overrides
     # Same again for whether this is a trusted local request; it decides which
     # client env vars and config overrides the worker honors.
     request_body.from_loopback = loopback.get_request_from_loopback()
@@ -1871,6 +1918,57 @@ def stamp_request_body(request_body: payloads.RequestBody,
     return user_id
 
 
+async def _may_skip_workspace_check(auth_user: Optional[models.User]) -> bool:
+    """Whether this request skips the workspace check: the caller is
+    authenticated, the endpoint is admin work an admin may delegate, and the
+    caller is an admin or holds the permission naming it
+    (`PermissionService.may_skip_workspace_check`).
+
+    Whether the endpoint is delegated is decided on the event loop from a
+    per-route cache (the RBAC middleware has already initialized the
+    permission service, so this does no database work). Only for delegated
+    endpoints does the caller matter. The RBAC middleware normally decided
+    that already, with the same authorizer answers it let the request through
+    on (`workspace_access.recorded_skip_decision`); otherwise the caller is
+    checked here, like the RBAC check, on the auth executor under the auth
+    deadline. Anything but a timely True keeps the workspace check.
+    """
+    if auth_user is None:
+        return False
+    endpoint = workspace_access.get_request_endpoint()
+    if endpoint is None:
+        return False
+    path, method = endpoint
+    service = permission.permission_service
+    try:
+        if not service.is_workspace_independent_endpoint(path, method):
+            return False
+        found, skip = workspace_access.recorded_skip_decision(
+            auth_user.id, path, method)
+        if found:
+            return skip is True
+        return await asyncio.wait_for(
+            context_utils.to_thread_with_executor(
+                get_auth_thread_executor(), service.may_skip_workspace_check,
+                auth_user.id, path, method),
+            timeout=db_utils.get_auth_db_timeout_seconds()) is True
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(f'Could not decide whether {method} {path} skips the '
+                       f'workspace check; keeping it: {e}')
+        return False
+
+
+async def _stamp_request_body_async(request_body: payloads.RequestBody,
+                                    auth_user: Optional[models.User],
+                                    is_skypilot_system: bool,
+                                    active_workspace: Optional[str]) -> str:
+    """`stamp_request_body` for the scheduling paths: decides first, off the
+    event loop, whether the request may skip the workspace check."""
+    skip = await _may_skip_workspace_check(auth_user)
+    return stamp_request_body(request_body, auth_user, is_skypilot_system,
+                              active_workspace, skip)
+
+
 async def prepare_request_async(
     request_id: str,
     request_name: request_names.RequestName,
@@ -1880,10 +1978,16 @@ async def prepare_request_async(
     schedule_type: api_requests.ScheduleType = (api_requests.ScheduleType.LONG),
     is_skypilot_system: bool = False,
     auth_user: Optional[models.User] = None,
+    active_workspace: Optional[str] = None,
 ) -> api_requests.Request:
-    """Prepare a request for execution."""
+    """Prepare a request for execution.
+
+    ``active_workspace``: see `schedule_request_async`.
+    """
     caller_usage.mark_request_scheduled()
-    user_id = stamp_request_body(request_body, auth_user, is_skypilot_system)
+    user_id = await _stamp_request_body_async(request_body, auth_user,
+                                              is_skypilot_system,
+                                              active_workspace)
     return await _create_request_async(request_id, request_name, request_body,
                                        func, request_cluster_name,
                                        schedule_type, user_id)
@@ -1930,7 +2034,8 @@ async def schedule_request_async(
         is_skypilot_system: bool = False,
         precondition: Optional[preconditions.Precondition] = None,
         retryable: bool = False,
-        auth_user: Optional[models.User] = None) -> None:
+        auth_user: Optional[models.User] = None,
+        active_workspace: Optional[str] = None) -> None:
     """Schedule a request for execution.
 
     The request is queued for a worker process unless the execution policy
@@ -1953,9 +2058,18 @@ async def schedule_request_async(
             scheduled for execution when the precondition is met (returns True).
             The precondition is waited asynchronously and does not block the
             caller.
+        active_workspace: For a workspace-independent request (admin work on
+            infrastructure, see `workspace_access`), the workspace to run it
+            in: one that allows the infrastructure it acts on, e.g. from
+            `sky.workspaces.visibility.workspace_allowing`. The server writes
+            it as the request's `active_workspace`, over any client value.
+            Ignored for any other request; None runs it in the default
+            workspace.
     """
     caller_usage.mark_request_scheduled()
-    user_id = stamp_request_body(request_body, auth_user, is_skypilot_system)
+    user_id = await _stamp_request_body_async(request_body, auth_user,
+                                              is_skypilot_system,
+                                              active_workspace)
     if (schedule_type == api_requests.ScheduleType.SHORT and
             heavy_requests.enabled() and
             heavy_requests.is_heavy(request_name, request_body)):

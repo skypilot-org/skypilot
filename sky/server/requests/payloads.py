@@ -179,7 +179,8 @@ class RequestBody(BasePayload):
     # the header — i.e. an old client.
     client_api_version: Optional[int] = None
     # The access level this request needs on the caller's *active* workspace
-    # ('read' or 'write'), classified server-side in `prepare_request_async`
+    # ('read' or 'write', or 'none' for delegated admin work that skips the
+    # workspace check), classified server-side in `prepare_request_async`
     # from the dispatched endpoint. Like `client_api_version` above, it exists
     # because the worker process that runs the request cannot see the
     # dispatch-context ContextVar it is derived from. Clients do NOT populate

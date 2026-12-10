@@ -41,6 +41,7 @@ from sky.utils import context
 from sky.utils import context_utils
 from sky.utils import timeline
 from sky.utils.db import db_utils
+from sky.workspaces import constants as workspace_constants
 
 
 @pytest.fixture()
@@ -3607,6 +3608,333 @@ def test_eager_workers_warns_without_memory_aware_sizing(
                    for w in warnings) is warns
     finally:
         executor.eager_workers_enabled.cache_clear()
+
+
+def _client_body(active_workspace=None):
+    overrides = ({} if active_workspace is None else {
+        'active_workspace': active_workspace
+    })
+    return payloads.RequestBody(env_vars={
+        constants.USER_ID_ENV_VAR: 'abcd1234',
+        constants.USER_ENV_VAR: 'alice',
+    },
+                                override_skypilot_config=overrides)
+
+
+@pytest.fixture
+def server_workspaces(monkeypatch):
+    """The server defines a workspace the caller is not in, and team-b."""
+    real_get_nested = skypilot_config.get_nested
+
+    def get_nested(keys, default_value, override_configs=None):
+        if keys == ('workspaces',):
+            return {'someone-elses': {'private': True}, 'team-b': {}}
+        return real_get_nested(keys, default_value, override_configs)
+
+    monkeypatch.setattr(skypilot_config, 'get_nested', get_nested)
+
+
+def test_stamp_writes_active_workspace_for_workspace_independent_requests(
+        monkeypatch):
+    """For a workspace-independent request the server writes the request's
+    `active_workspace` last: the scheduling code's choice, or the default.
+    Other requests keep the client's value."""
+    alice = models.User(id='abcd1234', name='alice')
+    access = {'value': workspace_constants.WORKSPACE_ACTION_WRITE}
+    monkeypatch.setattr(executor.workspace_access,
+                        'for_current_request',
+                        lambda skip_workspace_check=False: access['value'])
+
+    body = _client_body('someone-elses')
+    executor.stamp_request_body(body,
+                                auth_user=alice,
+                                active_workspace='team-b')
+    assert body.override_skypilot_config['active_workspace'] == 'someone-elses'
+
+    access['value'] = workspace_constants.WORKSPACE_ACTION_NONE
+    body = _client_body('someone-elses')
+    executor.stamp_request_body(body,
+                                auth_user=alice,
+                                active_workspace='team-b')
+    assert body.override_skypilot_config['active_workspace'] == 'team-b'
+
+    body = _client_body('someone-elses')
+    executor.stamp_request_body(body, auth_user=alice)
+    assert (body.override_skypilot_config['active_workspace'] ==
+            constants.SKYPILOT_DEFAULT_WORKSPACE)
+
+
+@pytest.mark.parametrize('chosen, expected', [
+    ('team-b', 'team-b'),
+    ('deleted-workspace', constants.SKYPILOT_DEFAULT_WORKSPACE),
+    (None, constants.SKYPILOT_DEFAULT_WORKSPACE),
+])
+def test_workspace_independent_request_skips_the_workspace_step(
+        stub_override_request_env_deps, server_workspaces, monkeypatch, chosen,
+        expected):
+    """Stamped workspace-independent, the request is not checked against the
+    caller's workspaces and runs in the workspace the server wrote, or the
+    default if that one no longer exists; never the one the client named."""
+    checks = []
+    monkeypatch.setattr(
+        'sky.workspaces.core.reject_request_for_unauthorized_workspace',
+        lambda *args, **kwargs: checks.append('check'))
+    monkeypatch.setattr('sky.workspaces.core.resolve_workspace_for_user',
+                        lambda *args, **kwargs: checks.append('resolve'))
+    monkeypatch.setattr(executor.workspace_access,
+                        'for_current_request',
+                        lambda skip_workspace_check=False: workspace_constants.
+                        WORKSPACE_ACTION_NONE)
+    body = _client_body('someone-elses')
+    executor.stamp_request_body(body,
+                                auth_user=models.User(id='abcd1234',
+                                                      name='alice'),
+                                active_workspace=chosen)
+    with executor.override_request_env_and_config(
+            body,
+            request_id='not-a-daemon-uuid',
+            request_name='plugins.node_cordon'):
+        active = skypilot_config.get_active_workspace()
+    assert checks == []
+    assert active == expected
+
+
+def test_other_requests_still_get_the_workspace_check(
+        stub_override_request_env_deps, monkeypatch):
+    checks = []
+    monkeypatch.setattr(
+        'sky.workspaces.core.reject_request_for_unauthorized_workspace',
+        lambda *args, **kwargs: checks.append(args[1]))
+    body = payloads.RequestBody(
+        env_vars={
+            constants.USER_ID_ENV_VAR: 'client-user-id',
+            constants.USER_ENV_VAR: 'client-user',
+        })
+    body.workspace_access = workspace_constants.WORKSPACE_ACTION_WRITE
+    with executor.override_request_env_and_config(
+            body, request_id='not-a-daemon-uuid', request_name='sky.launch'):
+        pass
+    assert checks == [workspace_constants.WORKSPACE_ACTION_WRITE]
+
+
+def test_other_requests_naming_a_deleted_workspace_still_fail(
+        stub_override_request_env_deps):
+    body = payloads.RequestBody(
+        env_vars={
+            constants.USER_ID_ENV_VAR: 'client-user-id',
+            constants.USER_ENV_VAR: 'client-user',
+        },
+        override_skypilot_config={'active_workspace': 'deleted-workspace'})
+    body.workspace_access = workspace_constants.WORKSPACE_ACTION_WRITE
+    with pytest.raises(ValueError, match='does not exist'):
+        with executor.override_request_env_and_config(
+                body, request_id='not-a-daemon-uuid',
+                request_name='sky.launch'):
+            pass
+
+
+def test_stamp_never_lets_an_unauthenticated_caller_skip(monkeypatch):
+    """A client-asserted user id (no authenticated user) never skips the
+    workspace check, even if a skip was computed, and its workspace stays."""
+    seen = []
+
+    def classify(skip_workspace_check=False):
+        seen.append(skip_workspace_check)
+        return workspace_constants.WORKSPACE_ACTION_WRITE
+
+    monkeypatch.setattr(executor.workspace_access, 'for_current_request',
+                        classify)
+    body = _client_body('someone-elses')
+    body.env_vars[constants.USER_ID_ENV_VAR] = 'abcd1234'
+    executor.stamp_request_body(body,
+                                auth_user=None,
+                                active_workspace='team-b',
+                                skip_workspace_check=True)
+    assert seen == [False]
+    assert body.workspace_access == workspace_constants.WORKSPACE_ACTION_WRITE
+    assert body.override_skypilot_config['active_workspace'] == 'someone-elses'
+
+
+@pytest.fixture
+def plugin_endpoint():
+    """Records a plugin endpoint for one test and restores the previous value
+    afterwards, so later tests on the same worker never see it."""
+    token = executor.workspace_access._request_endpoint.set(  # pylint: disable=protected-access
+        ('/plugins/api/x/op', 'POST'))
+    yield
+    executor.workspace_access._request_endpoint.reset(token)  # pylint: disable=protected-access
+
+
+class TestMaySkipWorkspaceCheck:
+    """Only for delegated endpoints: reuses the RBAC check's decision, or
+    decides on the auth executor under the auth deadline. Only a definite
+    answer is used; a delegated request that gets none fails."""
+
+    _ALICE = models.User(id='abcd1234', name='alice')
+
+    @pytest.fixture
+    def service(self, monkeypatch, plugin_endpoint):
+        del plugin_endpoint
+        service = mock.Mock()
+        service.is_workspace_independent_endpoint.return_value = True
+        service.may_skip_workspace_check.return_value = True
+        monkeypatch.setattr(executor.permission, 'permission_service', service)
+        return service
+
+    @pytest.fixture(autouse=True)
+    def no_recorded_decision(self):
+        """Each test starts without an RBAC decision, and leaves none."""
+        var = executor.workspace_access._skip_decision  # pylint: disable=protected-access
+        token = var.set(None)
+        yield
+        var.reset(token)
+
+    def _decide(self, auth_user):
+        return asyncio.run(executor._may_skip_workspace_check(auth_user))  # pylint: disable=protected-access
+
+    def test_holder_skips_and_the_check_runs_off_the_event_loop(self, service):
+        threads = []
+
+        def may_skip(user_id, path, method):
+            threads.append(threading.current_thread())
+            return (user_id, path, method) == ('abcd1234', '/plugins/api/x/op',
+                                               'POST')
+
+        service.may_skip_workspace_check.side_effect = may_skip
+        assert self._decide(self._ALICE) is True
+        assert threads and threads[0] is not threading.main_thread()
+
+    def test_unauthenticated_never_asks(self, service):
+        assert self._decide(None) is False
+        service.may_skip_workspace_check.assert_not_called()
+
+    def test_other_endpoints_never_ask(self, service):
+        service.is_workspace_independent_endpoint.return_value = False
+        assert self._decide(self._ALICE) is False
+        service.may_skip_workspace_check.assert_not_called()
+
+    def test_other_endpoints_ignore_an_undecided_record(self, service):
+        service.is_workspace_independent_endpoint.return_value = False
+        executor.workspace_access.record_skip_decision('abcd1234',
+                                                       '/plugins/api/x/op',
+                                                       'POST', None)
+        assert self._decide(self._ALICE) is False
+        service.may_skip_workspace_check.assert_not_called()
+
+    def test_outside_an_endpoint_never_asks(self, service):
+        executor.workspace_access._request_endpoint.set(None)  # pylint: disable=protected-access
+        assert self._decide(self._ALICE) is False
+        service.may_skip_workspace_check.assert_not_called()
+
+    @pytest.mark.parametrize('answer', [False, 'yes'])
+    def test_a_definite_no_keeps_the_check(self, service, answer):
+        service.may_skip_workspace_check.return_value = answer
+        assert self._decide(self._ALICE) is False
+
+    def test_an_error_keeps_the_check(self, service):
+        service.may_skip_workspace_check.side_effect = RuntimeError('down')
+        assert self._decide(self._ALICE) is False
+
+    def test_a_late_answer_keeps_the_check(self, service, monkeypatch):
+        monkeypatch.setattr(executor.db_utils, 'get_auth_db_timeout_seconds',
+                            lambda: 0.01)
+        release = threading.Event()
+        returned = threading.Event()
+
+        def may_skip(*args):
+            del args
+            release.wait()
+            returned.set()
+            return True
+
+        service.may_skip_workspace_check.side_effect = may_skip
+        try:
+            assert self._decide(self._ALICE) is False
+        finally:
+            release.set()
+            # Hand the auth executor thread back before the next test.
+            assert returned.wait(timeout=10)
+
+    @pytest.mark.parametrize('recorded', [True, False])
+    def test_the_rbac_decision_is_reused(self, service, recorded):
+        executor.workspace_access.record_skip_decision('abcd1234',
+                                                       '/plugins/api/x/op',
+                                                       'POST', recorded)
+        assert self._decide(self._ALICE) is recorded
+        service.may_skip_workspace_check.assert_not_called()
+
+    def test_an_undecided_rbac_decision_keeps_the_check(self, service):
+        executor.workspace_access.record_skip_decision('abcd1234',
+                                                       '/plugins/api/x/op',
+                                                       'POST', None)
+        assert self._decide(self._ALICE) is False
+        service.may_skip_workspace_check.assert_not_called()
+
+    @pytest.mark.parametrize('recorded_for', [
+        ('someone-else', '/plugins/api/x/op', 'POST'),
+        ('abcd1234', '/plugins/api/x/other', 'POST'),
+        ('abcd1234', '/plugins/api/x/op', 'GET'),
+    ])
+    def test_a_decision_for_another_request_is_not_reused(
+            self, service, recorded_for):
+        executor.workspace_access.record_skip_decision(*recorded_for, True)
+        service.may_skip_workspace_check.return_value = False
+        assert self._decide(self._ALICE) is False
+        service.may_skip_workspace_check.assert_called_once_with(
+            'abcd1234', '/plugins/api/x/op', 'POST')
+
+
+def test_stamp_request_body_async_decides_the_skip_then_stamps(
+        monkeypatch, plugin_endpoint):
+    """The skip decided off the event loop is what the stamp uses, together
+    with the scheduling code's workspace."""
+    decided = []
+
+    async def may_skip(auth_user):
+        decided.append(auth_user.id)
+        return True
+
+    del plugin_endpoint
+    monkeypatch.setattr(executor, '_may_skip_workspace_check', may_skip)
+    alice = models.User(id='abcd1234', name='alice')
+    body = _client_body('someone-elses')
+    user_id = asyncio.run(
+        executor._stamp_request_body_async(body, alice, False, 'team-b'))  # pylint: disable=protected-access
+    assert user_id == 'abcd1234'
+    assert decided == ['abcd1234']
+    assert body.workspace_access == workspace_constants.WORKSPACE_ACTION_NONE
+    assert body.override_skypilot_config['active_workspace'] == 'team-b'
+
+
+class _Stamped(Exception):
+    pass
+
+
+@pytest.mark.parametrize('entry', ['prepare', 'schedule'])
+def test_both_scheduling_paths_stamp_through_the_skip_decision(
+        monkeypatch, entry):
+    """`prepare_request_async` and `schedule_request_async` both stamp via
+    `_stamp_request_body_async`, passing the caller and the workspace."""
+    seen = []
+
+    async def stamp(request_body, auth_user, is_skypilot_system,
+                    active_workspace):
+        seen.append((auth_user.id, is_skypilot_system, active_workspace))
+        raise _Stamped()
+
+    monkeypatch.setattr(executor, '_stamp_request_body_async', stamp)
+    alice = models.User(id='abcd1234', name='alice')
+    kwargs = dict(request_id='r',
+                  request_name='plugins.op',
+                  request_body=_client_body(),
+                  func=lambda: None,
+                  auth_user=alice,
+                  active_workspace='team-b')
+    call = (executor.prepare_request_async
+            if entry == 'prepare' else executor.schedule_request_async)
+    with pytest.raises(_Stamped):
+        asyncio.run(call(**kwargs))
+    assert seen == [('abcd1234', False, 'team-b')]
 
 
 class _BreakablePool:
