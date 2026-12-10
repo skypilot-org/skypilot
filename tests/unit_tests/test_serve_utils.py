@@ -1,3 +1,4 @@
+import logging
 import os
 import pathlib
 import pickle
@@ -44,6 +45,17 @@ def test_redact_urls():
     assert serve_utils.redact_urls(text) == (
         'Request URL: https://user:<redacted>@example.com/generate '
         '(retrying)')
+
+
+def test_uvicorn_access_log_filter_redacts_request_target():
+    record = logging.LogRecord(
+        'uvicorn.access', logging.INFO, '', 0,
+        '127.0.0.1 - "GET /v1/generate?api_key=secret '
+        'HTTP/1.1" 200', (), None)
+
+    assert serve_utils.UvicornAccessLogFilter().filter(record)
+    assert record.getMessage() == (
+        '127.0.0.1 - "GET /v1/generate HTTP/1.1" 200')
 
 
 def test_task_fits():

@@ -318,6 +318,7 @@ class SkyServeLoadBalancer:
             uvicorn_access_logger = logging.getLogger('uvicorn.access')
             for handler in uvicorn_access_logger.handlers:
                 handler.setFormatter(sky_logging.FORMATTER)
+                handler.addFilter(serve_utils.UvicornAccessLogFilter())
 
             # Register controller synchronization task
             asyncio.create_task(self._sync_with_controller())
