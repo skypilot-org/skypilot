@@ -1246,6 +1246,18 @@ class TestK8sPlacement:
                 'cloud': 'Kubernetes',
                 'region': 'ctx-a'
             }, True, None),
+            # A finished task of a multi-task job holds no cluster.
+            ({
+                'status': 'SUCCEEDED',
+                'cloud': 'Kubernetes',
+                'region': 'ctx-b'
+            }, True, []),
+            ({
+                'status': 'FAILED_SETUP'
+            }, True, []),
+            ({
+                'status': 'CANCELLED'
+            }, False, []),
             # A dedicated controller replays the submit-time config.
             ({
                 'status': 'PENDING'

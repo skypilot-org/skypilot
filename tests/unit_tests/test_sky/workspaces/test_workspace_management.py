@@ -1391,9 +1391,6 @@ class TestUpdateConfigFetchesResourcesOnce(unittest.TestCase):
         mock_fetch.assert_not_called()
 
 
-if __name__ == '__main__':
-    unittest.main()
-
 _ABSENT = object()
 
 
@@ -1522,3 +1519,7 @@ class TestNarrowAllowedContexts(unittest.TestCase):
             core._validate_workspace_config_changes('ws', {}, {},
                                                     resources=snapshot)
         mock_users.assert_called_once()
+
+
+if __name__ == '__main__':
+    unittest.main()

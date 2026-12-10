@@ -8,6 +8,7 @@ from sky import global_user_state
 from sky import models
 from sky import sky_logging
 from sky import skypilot_config
+from sky.jobs import state as managed_job_state
 from sky.serve import serve_state
 from sky.serve import serve_utils
 from sky.skylet import constants
@@ -41,6 +42,8 @@ _MAX_NAMES_PER_KIND = 10
 # other status (STARTING, RECOVERING, or one added later) may have a launch in
 # flight, planned with the allowed_contexts it loaded at start.
 _PLACED_JOB_STATUSES = ('RUNNING', 'WINDING_DOWN', 'CANCELLING')
+_FINISHED_JOB_STATUSES = tuple(
+    s.value for s in managed_job_state.ManagedJobStatus.terminal_statuses())
 
 
 def register_active_resource_lister(kind: str,
@@ -105,13 +108,17 @@ def _cluster_k8s_contexts(cluster: Dict[str, Any]) -> Optional[List[str]]:
 
 def _job_k8s_contexts(job: Dict[str, Any],
                       consolidated: bool) -> Optional[List[str]]:
+    status = job.get('status')
+    status = str(getattr(status, 'value', status))
+    # A finished task of a multi-task job that is still running; its cluster
+    # is gone.
+    if status in _FINISHED_JOB_STATUSES:
+        return []
     # A dedicated jobs controller replays the workspaces config from submit
     # time on every launch and recovery (controller_utils), so even a pending
     # job would launch with the old allowed_contexts.
     if not consolidated:
         return None
-    status = job.get('status')
-    status = str(getattr(status, 'value', status))
     if status == 'PENDING':
         # Its launch has not started, and will go through the API server with
         # the live config.
