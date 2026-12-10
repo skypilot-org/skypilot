@@ -80,6 +80,14 @@ def redact_request_fields(fields: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
+def redact_query_params(fields: Mapping[str, Any]) -> Dict[str, Any]:
+    """Redact query parameter values according to SkyServe config."""
+    if skypilot_config.get_nested(('serve', 'redact_query_params'),
+                                  default_value=False):
+        return {key: '<redacted>' for key in fields}
+    return redact_request_fields(fields)
+
+
 _HTTP_URL_PATTERN = re.compile(r'https?://[^\s\'\"]+')
 _ACCESS_LOG_REQUEST_PATTERN = re.compile(
     r'(?P<method>[A-Z]+) (?P<target>\S+)(?P<protocol> HTTP/\S+)')
@@ -108,13 +116,17 @@ def redact_urls(text: str) -> str:
 
 
 def _redact_url_target(target: str) -> str:
-    """Remove query strings and fragments from a request target."""
+    """Redact query parameter values and remove fragments from a target."""
     parsed = urlsplit(target)
-    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, '', ''))
+    redacted_query = '&'.join(
+        (f'{param.split("=", 1)[0]}=<redacted>' if '=' in param else param)
+        for param in parsed.query.split('&'))
+    return urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path, redacted_query, ''))
 
 
 class UvicornAccessLogFilter(logging.Filter):
-    """Remove query strings from Uvicorn access-log request lines."""
+    """Redact query values in Uvicorn access-log request lines."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         message = record.getMessage()

@@ -27,7 +27,7 @@ def _request_repr(request: 'fastapi.Request') -> str:
         f'url="{request.url.path}" '
         f'headers={serve_utils.redact_request_fields(request.headers)} '
         f'query_params='
-        f'{serve_utils.redact_request_fields(request.query_params)}>')
+        f'{serve_utils.redact_query_params(request.query_params)}>')
 
 
 class LoadBalancingPolicy:
