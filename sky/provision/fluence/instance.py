@@ -69,9 +69,24 @@ def _failure_text(instance: Dict[str, Any]) -> str:
     return str(detail)
 
 
-def _find_offers(shape: utils.FluenceShape, region: str,
-                 client: fluence_adaptor.FluenceClient) -> List[Dict[str, Any]]:
-    """Returns the offers that match the shape, cheapest first."""
+def _max_hourly_cost(node_config: Dict[str, Any]) -> Optional[float]:
+    """The user's price limit for the instance, if there is one."""
+    value = node_config.get('MaxHourlyCost')
+    if value is None or str(value).strip() == '':
+        return None
+    return float(value)
+
+
+def _find_offers(
+        shape: utils.FluenceShape,
+        region: str,
+        client: fluence_adaptor.FluenceClient,
+        max_hourly_cost: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Returns the offers that match the shape, cheapest first.
+
+    Offers that cost more than max_hourly_cost are left out, so a price that
+    went up since the catalog was built cannot push a launch past the limit.
+    """
     offers = client.list_offers(workload='vm',
                                 rentalType='on_demand',
                                 gpuVendor=shape.vendor,
@@ -90,6 +105,9 @@ def _find_offers(shape: utils.FluenceShape, region: str,
         if (gpu.get('interface') or 'undeclared').lower() != shape.interface:
             continue
         if offer['availability']['status'] == 'sold_out':
+            continue
+        if (max_hourly_cost is not None and
+                float(offer['price']['perHour']) > max_hourly_cost):
             continue
         matching.append(offer)
     # Prefer offers with exactly the hardware of the instance type.
@@ -222,11 +240,14 @@ def run_instances(
     instance_type = config.node_config['InstanceType']
     shape = utils.parse_instance_type(instance_type)
     try:
-        offers = _find_offers(shape, region, client)
+        max_hourly_cost = _max_hourly_cost(config.node_config)
+        offers = _find_offers(shape, region, client, max_hourly_cost)
         if not offers:
+            limit = ('' if max_hourly_cost is None else
+                     f' at or under ${max_hourly_cost}/hr')
             raise exceptions.ResourcesUnavailableError(
                 f'No Fluence offer for {instance_type} is available in '
-                f'{region}.')
+                f'{region}{limit}.')
         last_error: Optional[Exception] = None
         for offer in offers[:MAX_OFFER_ATTEMPTS]:
             try:
@@ -361,6 +382,7 @@ def get_cluster_info(
 
 
 def query_instances(
+    cluster_name: str,
     cluster_name_on_cloud: str,
     provider_config: Optional[Dict[str, Any]] = None,
     non_terminated_only: bool = True,
@@ -368,7 +390,7 @@ def query_instances(
 ) -> Dict[str, Tuple[Optional['status_lib.ClusterStatus'], Optional[str]]]:
     """See sky/provision/__init__.py"""
     assert provider_config is not None, (cluster_name_on_cloud, provider_config)
-    del retry_if_missing  # unused
+    del cluster_name, retry_if_missing  # unused
     statuses: Dict[str, Tuple[Optional[status_lib.ClusterStatus],
                               Optional[str]]] = {}
     for instance in _cluster_instances(cluster_name_on_cloud,
