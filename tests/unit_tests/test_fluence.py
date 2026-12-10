@@ -4,6 +4,7 @@ import copy
 import csv
 import io
 import json
+import types
 from typing import Any, Dict
 from unittest import mock
 
@@ -11,6 +12,7 @@ import pytest
 
 from sky import clouds
 from sky import exceptions
+from sky import provision as provision_lib
 from sky.adaptors import fluence as fluence_adaptor
 from sky.catalog.data_fetchers import fetch_fluence
 from sky.clouds import fluence as fluence_cloud
@@ -257,13 +259,130 @@ def test_credentials_missing(monkeypatch, tmp_path):
     assert 'FLUENCE_API_KEY' in error
 
 
-def test_credential_file_mount(monkeypatch, tmp_path):
+def test_credential_file_mounts_are_empty(monkeypatch, tmp_path):
+    # The API key must not be copied to clusters, whatever cloud they run on.
     key_file = tmp_path / 'api_key'
     key_file.write_text('k')
     monkeypatch.setattr(fluence_cloud.Fluence, 'CREDENTIALS_PATH',
                         str(key_file))
-    mounts = fluence_cloud.Fluence().get_credential_file_mounts()
-    assert mounts == {str(key_file): fluence_adaptor.API_KEY_PATH}
+    assert fluence_cloud.Fluence().get_credential_file_mounts() == {}
+
+
+def _launchable(**overrides) -> types.SimpleNamespace:
+    attrs: Dict[str, Any] = {
+        'instance_type': INSTANCE_TYPE,
+        'image_id': None,
+        'max_hourly_cost': None,
+        'region': 'US-1',
+        'extract_docker_image': lambda: None,
+    }
+    attrs.update(overrides)
+    resources = types.SimpleNamespace(**attrs)
+    resources.assert_launchable = lambda: resources
+    return resources
+
+
+def _deploy_variables(resources) -> Dict[str, Any]:
+    region = clouds.Region('US-1')
+    with mock.patch.object(fluence_cloud.Fluence,
+                           'get_accelerators_from_instance_type',
+                           return_value={'H100': 8}):
+        return fluence_cloud.Fluence().make_deploy_resources_variables(
+            resources, mock.Mock(), region, None, 1)
+
+
+def test_deploy_variables_carry_the_price_limit():
+    assert _deploy_variables(_launchable())['max_hourly_cost'] == ''
+    variables = _deploy_variables(_launchable(max_hourly_cost=12.5))
+    assert variables['max_hourly_cost'] == '12.5'
+
+
+@pytest.mark.parametrize('image_id', [
+    'ubuntu-22.04-cuda-12.4',
+    'ubuntu_2204',
+    'registry/name:1.0',
+])
+def test_deploy_variables_accept_plain_image_names(image_id):
+    variables = _deploy_variables(_launchable(image_id=image_id))
+    assert variables['image_id'] == image_id
+
+
+@pytest.mark.parametrize('image_id', [
+    'x\nfile_mounts: {"/a": "/etc"}',
+    'a b',
+    'a: b',
+    '- x',
+    '{x}',
+    '#x',
+    '',
+])
+def test_deploy_variables_reject_image_ids_that_could_change_the_yaml(image_id):
+    if not image_id:
+        # No image id means the provisioner picks one.
+        assert _deploy_variables(_launchable(image_id=''))['image_id'] == ''
+        return
+    with pytest.raises(ValueError, match='Invalid Fluence image id'):
+        _deploy_variables(_launchable(image_id=image_id))
+
+
+def test_accelerator_search_passes_the_memory_request():
+    resources = mock.Mock(instance_type=None,
+                          accelerators={'H100': 8},
+                          cpus=None,
+                          memory='512+',
+                          use_spot=False,
+                          region=None,
+                          zone=None,
+                          max_hourly_cost=20.0)
+    with mock.patch.object(fluence_cloud.catalog,
+                           'get_instance_type_for_accelerator',
+                           return_value=([INSTANCE_TYPE], [])) as search:
+        fluence_cloud.Fluence()._get_feasible_launchable_resources(resources)
+    assert search.call_args.kwargs['memory'] == '512+'
+    assert search.call_args.kwargs['max_hourly_cost'] == 20.0
+
+
+def test_every_provision_function_matches_what_skypilot_calls():
+    """Fails if a function takes different arguments than the dispatcher."""
+    import inspect
+
+    from sky import provision as provision_lib
+    from sky.provision import fluence as fluence_provision
+    for name in ('run_instances', 'stop_instances', 'terminate_instances',
+                 'query_instances', 'get_cluster_info', 'wait_instances',
+                 'cleanup_ports', 'bootstrap_instances'):
+        dispatcher = getattr(provision_lib, name)
+        expected = list(
+            inspect.signature(getattr(dispatcher, '__wrapped__',
+                                      dispatcher)).parameters)[1:]
+        actual = list(
+            inspect.signature(getattr(fluence_provision, name)).parameters)
+        assert actual == expected, name
+
+
+# ------------------------------------------------------------- catalog
+
+
+def test_missing_hosted_catalog_means_no_fluence_offers():
+    import requests
+
+    from sky.catalog import fluence_catalog
+
+    broken = mock.Mock()
+    broken.copy.side_effect = requests.exceptions.HTTPError('404')
+    catalog_frame = fluence_catalog._FluenceCatalog()
+    catalog_frame._catalog = broken
+    catalog_frame._load_df.cache_clear()
+    with mock.patch.object(fluence_catalog, '_df', catalog_frame):
+        assert not fluence_catalog.instance_type_exists(INSTANCE_TYPE)
+        assert fluence_catalog.get_instance_type_for_accelerator('H100',
+                                                                 8) == (None,
+                                                                        [])
+        assert fluence_catalog.list_accelerators(gpus_only=True,
+                                                 name_filter=None,
+                                                 region_filter=None,
+                                                 quantity_filter=None,
+                                                 case_sensitive=True) == {}
 
 
 # -------------------------------------------------------------- adaptor
@@ -417,6 +536,37 @@ def test_run_instances_skips_other_interfaces_and_sold_out(client):
         'offerId'] == 'good'
 
 
+def test_run_instances_skips_offers_over_the_price_limit(client):
+    client.list_offers.return_value = [
+        _offer('dear', price='20.0000'),
+        _offer('fair', price='16.0000', vcpu=127),
+    ]
+    client.create_instance.return_value = {'id': 'i-1'}
+    client.get_instance.return_value = _instance()
+    fluence_instance.run_instances('US-1', 'c1', 'c1',
+                                   _config(MaxHourlyCost='18.0'))
+    requirements = client.create_instance.call_args.args[0]['requirements']
+    assert requirements['offerId'] == 'fair'
+    assert float(requirements['maxPricePerHour']) <= 18.0
+
+
+def test_run_instances_fails_when_every_offer_is_over_the_limit(client):
+    client.list_offers.return_value = [_offer(price='20.0000')]
+    with pytest.raises(exceptions.ResourcesUnavailableError, match='18.0'):
+        fluence_instance.run_instances('US-1', 'c1', 'c1',
+                                       _config(MaxHourlyCost='18.0'))
+    client.create_instance.assert_not_called()
+
+
+def test_run_instances_without_a_price_limit_takes_any_price(client):
+    client.list_offers.return_value = [_offer(price='99.0000')]
+    client.create_instance.return_value = {'id': 'i-1'}
+    client.get_instance.return_value = _instance()
+    fluence_instance.run_instances('US-1', 'c1', 'c1',
+                                   _config(MaxHourlyCost=''))
+    client.create_instance.assert_called_once()
+
+
 def test_run_instances_prefers_the_exact_hardware(client):
     client.list_offers.return_value = [
         _offer('bigger', vcpu=256, price='15.0000'),
@@ -535,7 +685,10 @@ def test_query_instances(client):
         _instance('gone', status='terminating'),
         _instance('future', status='some-new-status'),
     ]
-    statuses = fluence_instance.query_instances('c1', {'region': 'US-1'})
+    # Go through the dispatcher so a signature that does not match what
+    # SkyPilot calls fails here.
+    statuses = provision_lib.query_instances('fluence', 'c1', 'c1',
+                                             {'region': 'US-1'})
     assert statuses == {
         'up': (status_lib.ClusterStatus.UP, None),
         'init': (status_lib.ClusterStatus.INIT, None),
@@ -548,8 +701,10 @@ def test_query_instances(client):
 
 def test_query_instances_includes_ended_ones_on_request(client):
     client.list_instances.return_value = [_instance('done', status='ended')]
-    statuses = fluence_instance.query_instances('c1', {},
-                                                non_terminated_only=False)
+    statuses = provision_lib.query_instances('fluence',
+                                             'c1',
+                                             'c1', {},
+                                             non_terminated_only=False)
     assert statuses == {'done': (None, None)}
     assert 'live' not in client.list_instances.call_args.kwargs
 
