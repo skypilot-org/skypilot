@@ -2200,6 +2200,8 @@ Fluence |community-badge|
 
 Fluence supports on-demand GPU virtual machines with one node per cluster. Instance types are named after their hardware, for example :code:`nvidia-h100-80gb-sxm-8x-128vcpu-1024gb`; use :code:`sky gpus list --infra fluence` to see what is on sale.
 
+The Fluence API key stays on the machine that runs the SkyPilot API server and is never copied to clusters. Because of this, Fluence cannot host controllers, and it cannot run as a worker pool whose jobs controller runs on a remote cluster. Use a consolidated jobs controller if you want Fluence workers in a pool.
+
 
 .. _docker-image:
 
