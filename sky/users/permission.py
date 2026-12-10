@@ -1517,8 +1517,7 @@ class PermissionService:
         The two share the caller's roles and the permission authorizer's
         answers, so the authorizer is asked about each permission at most
         once per request. The skip is None if it could not be decided (the
-        authorizer failed): a workspace-independent request then fails rather
-        than run under a check it should not have.
+        authorizer failed); the request then keeps the workspace check.
         """
         answers: Dict[str, bool] = {}
         blocked, roles = self._check_endpoint_permission(
@@ -1774,8 +1773,8 @@ class PermissionService:
         reached the route some other way keeps its workspace check. Reads
         in-memory roles and asks the authorizer; only for delegated routes.
         For a request the RBAC check let through, `authorize_endpoint` has
-        already decided this. Raises if the authorizer fails: that is no
-        answer, and the caller must not fall back to the workspace check.
+        already decided this. Raises if the authorizer fails; the caller then
+        keeps the workspace check.
         """
         return self._may_skip_workspace_check(user_id,
                                               self.roles_in_memory(user_id),
@@ -2506,10 +2505,10 @@ def register_permission_authorizer(
     fast. It should answer from memory, or bound its own latency well below
     that deadline: a call that overruns it fails the request with a
     retryable 503 and keeps an auth executor thread busy until it returns.
-    It is asked about each permission at most once per request. Anything
-    but True, including an exception, refuses the route; an exception while
-    deciding whether a workspace-independent request skips the workspace
-    check fails that request with a retryable 503. Pass None to unregister.
+    The RBAC check and the scheduling of the request share its answers.
+    Anything but True, including an exception, refuses the route; an
+    exception while deciding whether a workspace-independent request skips
+    the workspace check keeps that check. Pass None to unregister.
     """
     global _permission_authorizer
     _permission_authorizer = authorizer
