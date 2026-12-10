@@ -75,6 +75,7 @@ import { StatusBadge, getStatusStyle } from '@/components/elements/StatusBadge';
 import { PrimaryBadge } from '@/components/elements/PrimaryBadge';
 import { BatchBadge } from '@/components/elements/BatchBadge';
 import { UserDisplay } from '@/components/elements/UserDisplay';
+import { ClampedText } from '@/components/elements/ClampedText';
 import {
   TruncatedDetails,
   ExpandedDetailsRow,
@@ -2190,16 +2191,11 @@ export function ManagedJobsTable({
           if (renderMode === 'groupParent') {
             return (
               <TableCell>
-                {aggregates?.resourcesTooltip ? (
-                  <NonCapitalizedTooltip
-                    content={aggregates.resourcesTooltip}
-                    className="text-sm text-muted-foreground"
-                  >
-                    <span>{aggregates.resourcesDisplay}</span>
-                  </NonCapitalizedTooltip>
-                ) : (
-                  <span>{aggregates?.resourcesDisplay}</span>
-                )}
+                <ClampedText
+                  className="max-w-[240px]"
+                  text={aggregates?.resourcesDisplay}
+                  tooltip={aggregates?.resourcesTooltip}
+                />
               </TableCell>
             );
           }
@@ -2207,19 +2203,15 @@ export function ManagedJobsTable({
           // Single task or group child
           return (
             <TableCell>
-              <NonCapitalizedTooltip
-                content={
+              <ClampedText
+                className="max-w-[240px]"
+                text={item.requested_resources || item.resources_str || '-'}
+                tooltip={
                   item.requested_resources ||
                   item.resources_str_full ||
-                  item.resources_str ||
-                  '-'
+                  item.resources_str
                 }
-                className="text-sm text-muted-foreground"
-              >
-                <span>
-                  {item.requested_resources || item.resources_str || '-'}
-                </span>
-              </NonCapitalizedTooltip>
+              />
             </TableCell>
           );
         },
