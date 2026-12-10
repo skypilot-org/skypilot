@@ -14,6 +14,11 @@ matches the accelerator of the node's GPU label only if the request names it,
 its alias or a prefix of it: 'H100' matches an 'H100-80GB' label, while
 'H100-80GB-MIG-1g.10gb' does not.
 
+A source can also claim accelerator names, e.g. a naming scheme for
+partitions. A request for a claimed name is served only by an accelerator the
+source lists: a context where no node lists it does not fit the request, and
+the default inventory does not serve it with a whole accelerator.
+
 The inventory is the only input a source provides. SkyPilot derives from it
 the accelerators listed by `sky gpus list`, the resource key and count a pod
 requests, the node affinity of the pod, fit checks and allocation accounting.
@@ -27,7 +32,10 @@ Example usage in a plugin:
             return None  # Use the default inventory for this node.
         return [NodeAccelerator(...)]
 
-    AcceleratorSource.register(list_node_accelerators)
+    def claims_name(name):
+        return name.startswith('Example-Part-')
+
+    AcceleratorSource.register(list_node_accelerators, claims_name)
 """
 import dataclasses
 from typing import Callable, Dict, List, Optional
@@ -82,6 +90,10 @@ NodeAcceleratorsFunc = Callable[
     [str, Dict[str, str], Dict[str, str], Dict[str, str]],
     Optional[List[NodeAccelerator]]]
 
+# Function signature: (name: str) -> bool
+# Returns whether name is an accelerator name of the source.
+ClaimsNameFunc = Callable[[str], bool]
+
 
 class AcceleratorSource:
     """Singleton class for an external accelerator inventory source.
@@ -91,20 +103,30 @@ class AcceleratorSource:
     """
 
     _func: Optional[NodeAcceleratorsFunc] = None
+    _claims_name_func: Optional[ClaimsNameFunc] = None
 
     @classmethod
-    def register(cls, func: NodeAcceleratorsFunc) -> None:
+    def register(cls,
+                 func: NodeAcceleratorsFunc,
+                 claims_name: Optional[ClaimsNameFunc] = None) -> None:
         """Registers the accelerator inventory source.
 
         Only one source can be registered at a time; registering another
         replaces it.
+
+        Args:
+            func: Lists the accelerators of a node.
+            claims_name: Returns whether a requested accelerator name is one
+                of the source's names, or None if the source claims no names.
         """
         cls._func = func
+        cls._claims_name_func = claims_name
         logger.debug('Registered external accelerator source')
 
     @classmethod
     def unregister(cls) -> None:
         cls._func = None
+        cls._claims_name_func = None
 
     @classmethod
     def is_registered(cls) -> bool:
@@ -119,3 +141,11 @@ class AcceleratorSource:
             return None
         # pylint: disable=not-callable
         return cls._func(context, labels, capacity, allocatable)
+
+    @classmethod
+    def claims_name(cls, name: str) -> bool:
+        """Returns whether the registered source claims name."""
+        if cls._claims_name_func is None:
+            return False
+        # pylint: disable=not-callable
+        return cls._claims_name_func(name)

@@ -3496,8 +3496,9 @@ def resolve_accelerator_request(
         candidates, count = named, math.ceil(acc_count)
     else:
         # The source lists nothing that serves the request. The caller falls
-        # back to the default inventory, or, for a count below 1, treats the
-        # request as unserved (see is_unserved_fraction).
+        # back to the default inventory, or, for a count below 1 or a name
+        # the source claims, treats the request as unserved (see
+        # is_unserved_request).
         return None
     # A pod requests one resource key and matches one label key, so pick the
     # (name, resource key, label key) group that has a node with count
@@ -3521,16 +3522,18 @@ def resolve_accelerator_request(
                               fraction=group[0].fraction)
 
 
-def is_unserved_fraction(context: Optional[str], acc_type: str,
-                         acc_count: Union[int, float]) -> bool:
-    """Returns whether acc_type:acc_count is a count below 1 that no part an
-    AcceleratorSource lists serves.
+def is_unserved_request(context: Optional[str], acc_type: str,
+                        acc_count: Union[int, float]) -> bool:
+    """Returns whether acc_type:acc_count is a request only an
+    AcceleratorSource serves, and no accelerator the source lists serves it.
 
-    Once a source is registered, a count below 1 is served only by a part,
-    never by a whole accelerator.
+    Once a source is registered, a count below 1 is served only by a part, and
+    a name the source claims only by an accelerator the source lists. Neither
+    is served by a whole accelerator of the default inventory.
     """
-    return (plugin_extensions.AcceleratorSource.is_registered() and
-            0 < acc_count < 1 and
+    source = plugin_extensions.AcceleratorSource
+    return (source.is_registered() and
+            (0 < acc_count < 1 or source.claims_name(acc_type)) and
             resolve_accelerator_request(context, acc_type, acc_count) is None)
 
 
@@ -3602,10 +3605,13 @@ def _filter_nodes_by_accelerator(
                                            candidate_nodes=candidate_nodes,
                                            acc_type=request.name,
                                            acc_count=request.count)
-    if is_unserved_fraction(context, acc_type, acc_count):
+    if is_unserved_request(context, acc_type, acc_count):
+        if acc_count < 1:
+            raise exceptions.ResourcesUnavailableError(
+                f'No part of {acc_type} that is at least {acc_count} of it '
+                'found on the cluster.')
         raise exceptions.ResourcesUnavailableError(
-            f'No part of {acc_type} that is at least {acc_count} of it found '
-            'on the cluster.')
+            f'No {acc_type} found on the cluster.')
     acc_count = math.ceil(acc_count)
     gpu_label_key, gpu_label_values, _, _ = (get_accelerator_label_key_values(
         context, acc_type, acc_count))
@@ -4280,6 +4286,13 @@ def get_accelerator_label_key_values(
             # node. It does not (and should not) check if the resource
             # quantity is available since that is dynamic and can change
             # during scheduling.
+            # A GPU request matches the label values of every node whose
+            # label maps to the same accelerator as the first matching node,
+            # e.g. both NVIDIA-H100-80GB-HBM3 and
+            # NVIDIA-H100-80GB-HBM3-MIG-1g.10gb for 'H100'.
+            gpu_label_key: Optional[str] = None
+            gpu_accelerator: Optional[str] = None
+            gpu_label_values: List[str] = []
             for node_name, label_list in node_labels.items():
                 node_metadata_labels = dict(label_list)
                 # A single-host request never runs on one VM of a
@@ -4327,7 +4340,15 @@ def get_accelerator_label_key_values(
                                 else:
                                     continue
                         else:
-                            return label, [value], None, None
+                            if gpu_label_key is None:
+                                gpu_label_key, gpu_accelerator = (label,
+                                                                  accelerator)
+                            if (label == gpu_label_key and
+                                    accelerator == gpu_accelerator and
+                                    value not in gpu_label_values):
+                                gpu_label_values.append(value)
+            if gpu_label_key is not None:
+                return gpu_label_key, gpu_label_values, None, None
 
             # If no node is found with the requested acc_type, raise error
             with ux_utils.print_exception_no_traceback():

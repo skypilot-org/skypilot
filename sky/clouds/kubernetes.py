@@ -829,10 +829,11 @@ class Kubernetes(clouds.Cloud):
                          'not fit in the existing Kubernetes cluster '
                          'with context: '
                          f'{context}. Reason: {reason}')
-            # An autoscaler adds whole accelerators, not parts.
+            # An autoscaler adds whole accelerators, not the ones only an
+            # AcceleratorSource lists.
             if (k8s_instance_type.accelerator_type is not None and
                     k8s_instance_type.accelerator_count is not None and
-                    kubernetes_utils.is_unserved_fraction(
+                    kubernetes_utils.is_unserved_request(
                         context, k8s_instance_type.accelerator_type,
                         k8s_instance_type.accelerator_count)):
                 continue
