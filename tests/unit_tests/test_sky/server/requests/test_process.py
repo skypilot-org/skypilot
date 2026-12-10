@@ -1175,6 +1175,13 @@ def fake_timer():
         yield _FakeTimer
 
 
+@pytest.fixture
+def fake_clock():
+    clock = _FakeClock()
+    with unittest.mock.patch.object(requests_process, 'time', clock):
+        yield clock
+
+
 def _pool_with_fake_workers(broken, count):
     executor = PoolExecutor(max_workers=1)
     executor._broken = broken
@@ -1187,10 +1194,11 @@ def _pool_with_fake_workers(broken, count):
 
 @pytest.mark.parametrize('broken', [False, True])
 def test_terminate_kills_after_a_grace_period_only_in_a_broken_pool(
-        broken, fake_timer):
+        broken, fake_timer, fake_clock):
     """terminate() always sends SIGTERM first. Only in a broken pool are the
     workers killed after a grace period, by one timer for the whole pool, so
     stopping a healthy pool keeps its grace period."""
+    grace = requests_process._BROKEN_POOL_STOP_GRACE_SECONDS
     executor, processes, sigterms = _pool_with_fake_workers(
         'worker died' if broken else False, 3)
     try:
@@ -1204,15 +1212,44 @@ def test_terminate_kills_after_a_grace_period_only_in_a_broken_pool(
             for process in processes:
                 process.kill.assert_not_called()
             return
-        assert [timer.interval for timer in fake_timer.created
-               ] == [requests_process._BROKEN_POOL_STOP_GRACE_SECONDS]
+        assert [timer.interval for timer in fake_timer.created] == [grace]
         for process in processes:
             process.kill.assert_not_called()
+        fake_clock.now += grace
         fake_timer.created[0].fire()
         for process in processes:
-            process.kill.assert_called_with()
-        # A worker stopped after the timer fired gets a timer of its own.
+            process.kill.assert_called_once_with()
+        # A worker stopped after the timer fired gets a new grace period.
         processes[0].terminate()
+        assert [timer.interval for timer in fake_timer.created
+               ] == [grace, grace]
+    finally:
+        executor._broken = False
+        executor.shutdown()
+
+
+def test_broken_pool_gives_each_worker_its_full_grace_period(
+        fake_timer, fake_clock):
+    """A worker stopped later than another is not killed at the first one's
+    deadline: the timer kills only workers whose grace period has ended and
+    is armed again for the rest."""
+    grace = requests_process._BROKEN_POOL_STOP_GRACE_SECONDS
+    executor, (first, second), _ = _pool_with_fake_workers('worker died', 2)
+    try:
+        first.terminate()
+        fake_clock.now += 3
+        second.terminate()
+        assert [timer.interval for timer in fake_timer.created] == [grace]
+
+        fake_clock.now += grace - 3
+        fake_timer.created[0].fire()
+        first.kill.assert_called_once_with()
+        second.kill.assert_not_called()
+        assert [timer.interval for timer in fake_timer.created] == [grace, 3]
+
+        fake_clock.now += 3
+        fake_timer.created[1].fire()
+        second.kill.assert_called_once_with()
         assert len(fake_timer.created) == 2
     finally:
         executor._broken = False

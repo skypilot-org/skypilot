@@ -168,10 +168,10 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
         # Pids of workers that reported they are ready.
         self._ready_pids: Set[int] = set()
         self.start_failures = 0
-        # Workers of this broken pool to kill when the grace timer fires. One
-        # timer serves them all.
+        # Workers of this broken pool to kill, each with the time its grace
+        # period ends. One timer serves them all, armed for the earliest.
         self._grace_kill_lock = threading.Lock()
-        self._grace_kill_targets: List[multiprocessing.Process] = []
+        self._grace_kill_deadlines: Dict[multiprocessing.Process, float] = {}
         self._grace_kill_timer: Optional[threading.Timer] = None
         # Each worker installs sigterm_handler once it is ready, so a worker
         # that has not run a task yet handles SIGTERM like one that has. Not on
@@ -423,39 +423,58 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
                 self._warm_start_thread.is_alive())
 
     def _kill_after_grace(self, process: multiprocessing.Process) -> None:
-        """Kills process after the grace period, or now if no timer can start.
+        """Kills process once its grace period ends, or now if no timer can
+        start.
 
         Called from the stdlib's cleanup of a broken pool, once per worker and
-        possibly more than once each, so it must not raise.
+        possibly more than once each, so it must not raise. The grace period
+        starts at the first call for a worker.
         """
         with self._grace_kill_lock:
-            self._grace_kill_targets.append(process)
+            self._grace_kill_deadlines.setdefault(
+                process,
+                time.monotonic() + _BROKEN_POOL_STOP_GRACE_SECONDS)
             if self._grace_kill_timer is not None:
                 return
-            timer = threading.Timer(_BROKEN_POOL_STOP_GRACE_SECONDS,
-                                    self._kill_grace_targets)
-            timer.daemon = True
-            try:
-                timer.start()
-            except RuntimeError as e:  # e.g. the host's thread limit.
-                logger.warning('Could not start the timer that stops the '
-                               f'workers of a broken pool ({e}); killing them '
-                               'now.')
-                targets = self._grace_kill_targets
-                self._grace_kill_targets = []
-            else:
-                self._grace_kill_timer = timer
-                return
-        for target in targets:
+            due = self._arm_grace_kill_timer_locked()
+        for target in due:
             _kill_quietly(target)
 
     def _kill_grace_targets(self) -> None:
+        """Kills the workers whose grace period has ended; the timer is armed
+        again for the rest."""
         with self._grace_kill_lock:
-            targets = self._grace_kill_targets
-            self._grace_kill_targets = []
             self._grace_kill_timer = None
-        for target in targets:
+            now = time.monotonic()
+            due = [
+                process
+                for process, deadline in self._grace_kill_deadlines.items()
+                if deadline <= now
+            ]
+            for process in due:
+                del self._grace_kill_deadlines[process]
+            if self._grace_kill_deadlines:
+                due += self._arm_grace_kill_timer_locked()
+        for target in due:
             _kill_quietly(target)
+
+    def _arm_grace_kill_timer_locked(self) -> List[multiprocessing.Process]:
+        """Starts the timer for the earliest deadline. If it cannot start,
+        returns every waiting worker so the caller kills them now."""
+        delay = max(0.0,
+                    min(self._grace_kill_deadlines.values()) - time.monotonic())
+        timer = threading.Timer(delay, self._kill_grace_targets)
+        timer.daemon = True
+        try:
+            timer.start()
+        except RuntimeError as e:  # e.g. the host's thread limit.
+            logger.warning('Could not start the timer that stops the workers '
+                           f'of a broken pool ({e}); killing them now.')
+            due = list(self._grace_kill_deadlines)
+            self._grace_kill_deadlines.clear()
+            return due
+        self._grace_kill_timer = timer
+        return []
 
     def _spawn_process(self) -> None:
         before = set(self._processes)
