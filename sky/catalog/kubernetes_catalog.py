@@ -170,14 +170,45 @@ def list_accelerator_parents() -> Set[str]:
         if not kubernetes_utils.check_credentials(context,
                                                   cloud='kubernetes')[0]:
             continue
-        for node in kubernetes_utils.get_kubernetes_nodes(
-                context=context, consistency=reads.CACHED):
-            for acc in kubernetes_utils.get_node_accelerators(context,
-                                                              node) or []:
-                if acc.parent is not None and (acc.capacity > 0 or
-                                               acc.allocatable > 0):
-                    parents.add(acc.parent)
+        parents.update(
+            parent for parent, _ in list_accelerator_parts(context).values())
     return parents
+
+
+def list_accelerator_parts(
+        context: str) -> Dict[str, Tuple[str, Optional[float]]]:
+    """Returns the parent and fraction of each accelerator the registered
+    AcceleratorSource lists as a part of another accelerator in a context.
+
+    Returns:
+        A dict from accelerator name to (parent, fraction), e.g.,
+        {'H100-MIG-2g.20gb': ('H100', 0.25)}.
+    """
+    if not plugin_extensions.AcceleratorSource.is_registered():
+        return {}
+    parts: Dict[str, Tuple[str, Optional[float]]] = {}
+    for name, acc in _list_accelerator_parts(context).items():
+        assert acc.parent is not None
+        parts[name] = (acc.parent, acc.fraction)
+    return parts
+
+
+def _list_accelerator_parts(
+        context: str) -> Dict[str, plugin_extensions.NodeAccelerator]:
+    """Returns the accelerators with a parent the registered
+    AcceleratorSource lists on the nodes of a context, by name."""
+    parts: Dict[str, plugin_extensions.NodeAccelerator] = {}
+    for node in kubernetes_utils.get_kubernetes_nodes(context=context,
+                                                      consistency=reads.CACHED):
+        for acc in kubernetes_utils.get_node_accelerators(context, node) or []:
+            if acc.parent is None or (acc.capacity <= 0 and
+                                      acc.allocatable <= 0):
+                continue
+            # A part listed with a fraction on one node and without on
+            # another is shown with its fraction.
+            if acc.name not in parts or parts[acc.name].fraction is None:
+                parts[acc.name] = acc
+    return parts
 
 
 def _kubernetes_enabled() -> bool:
