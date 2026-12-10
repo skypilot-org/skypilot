@@ -3250,7 +3250,9 @@ def set_allowed_clouds(allowed_clouds: List[str], workspace: str) -> None:
 
 
 def _get_allowed_clouds_key(workspace: str) -> str:
-    return _ALLOWED_CLOUDS_KEY_PREFIX + workspace
+    # Per user like the enabled clouds rows: one user's refresh must not mark
+    # the config as applied for another user's rows.
+    return _scope_config_key_to_user(_ALLOWED_CLOUDS_KEY_PREFIX + workspace)
 
 
 @metrics_lib.time_me

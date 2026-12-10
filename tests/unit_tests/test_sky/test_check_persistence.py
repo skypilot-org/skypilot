@@ -1165,3 +1165,74 @@ def test_single_capability_check_does_not_record_allowed_clouds(
 
     # Storage was not refreshed, so the config change is still pending.
     assert global_user_state.get_allowed_clouds('default') == ['<stale>']
+
+
+def test_allowed_clouds_change_refreshes_every_user_with_submit_as_user(
+        tmp_path, monkeypatch):
+    """One user's refresh must not mark the change applied for another."""
+    real_get_cached_enabled_clouds = global_user_state.get_cached_enabled_clouds
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr('sky.global_user_state.get_cached_enabled_clouds',
+                        real_get_cached_enabled_clouds)
+    monkeypatch.setattr(global_user_state, '_slurm_submit_as_user_enabled',
+                        lambda: True)
+    user = [models.User(id='alice-id', name='alice')]
+    monkeypatch.setattr('sky.utils.common_utils.get_current_user',
+                        lambda: user[0])
+    config = {'allowed_clouds': ['aws', 'gcp']}
+    monkeypatch.setattr(
+        'sky.skypilot_config.get_nested',
+        lambda keys, default_value=None: config['allowed_clouds']
+        if keys == ('allowed_clouds',) else default_value)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    _probes(monkeypatch, {repr(sky_clouds.AWS()), repr(sky_clouds.GCP())})
+    with skypilot_config.local_active_workspace_ctx('default'):
+        for name in ('alice', 'bob'):
+            user[0] = models.User(id=f'{name}-id', name=name)
+            sky_check.check_capabilities(quiet=True, workspace='default')
+
+        # The admin removes gcp; alice reads first.
+        config['allowed_clouds'] = ['aws']
+        user[0] = models.User(id='alice-id', name='alice')
+        alice = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.COMPUTE)
+        user[0] = models.User(id='bob-id', name='bob')
+        bob = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.COMPUTE)
+
+    assert [repr(c) for c in alice] == ['AWS']
+    assert [repr(c) for c in bob] == ['AWS']
+
+
+def test_full_check_records_allowed_clouds_after_the_cached_clouds(
+        tmp_path, monkeypatch):
+    """While a check probes, reads must still see the config as pending."""
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None:
+                        (['AWS', 'GCP']
+                         if keys == ('allowed_clouds',) else default_value))
+    global_user_state.set_allowed_clouds(['AWS'], 'default')
+    seen_while_probing = []
+
+    def _run(func, combinations, *args, **kwargs):
+        del func, args, kwargs
+        seen_while_probing.append(
+            global_user_state.get_allowed_clouds('default'))
+        return [
+            (capability, True, 'checked') for _, capability, _ in combinations
+        ]
+
+    monkeypatch.setattr('sky.utils.subprocess_utils.run_in_parallel', _run)
+    monkeypatch.setattr(sky_check, '_print_checked_cloud',
+                        lambda *args, **kwargs: None)
+    monkeypatch.setattr(sky_check, '_summary_message',
+                        lambda *args, **kwargs: '')
+
+    sky_check.check_capabilities(quiet=True, workspace='default')
+
+    assert seen_while_probing == [['AWS']]
+    assert global_user_state.get_allowed_clouds('default') == ['AWS', 'GCP']
