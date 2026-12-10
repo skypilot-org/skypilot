@@ -265,6 +265,61 @@ def test_list_accelerator_parents(registered, expected):
             plugin_extensions.AcceleratorSource.unregister()
 
 
+@pytest.mark.parametrize('registered,expected', [(True, {
+    'A100-80GB-MIG-2g.20gb': ('A100-80GB', 0.25),
+    'A100-80GB-MIG-3g.40gb': ('A100-80GB', 0.5),
+}), (False, {})])
+def test_list_accelerator_parts(registered, expected):
+    if registered:
+        plugin_extensions.AcceleratorSource.register(_list_parts)
+    try:
+        with mock.patch.object(kubernetes_utils,
+                               'get_kubernetes_nodes',
+                               return_value=_NODES):
+            assert kubernetes_catalog.list_accelerator_parts(
+                _CONTEXT) == expected
+    finally:
+        if registered:
+            plugin_extensions.AcceleratorSource.unregister()
+
+
+def test_list_accelerator_parts_prefers_fraction():
+    nodes = [
+        _node('single-node', {_MIG_STRATEGY_LABEL: 'single'},
+              {'nvidia.com/gpu': '7'}),
+        _node('mixed-node', {_MIG_STRATEGY_LABEL: 'mixed'},
+              {'nvidia.com/mig-1g.10gb': '2'}),
+    ]
+
+    def list_slices(context: str, labels: Dict[str, str], capacity: Dict[str,
+                                                                         str],
+                    allocatable: Dict[str, str]) -> List[NodeAccelerator]:
+        del context, allocatable
+        mixed = labels[_MIG_STRATEGY_LABEL] == 'mixed'
+        key = 'nvidia.com/mig-1g.10gb' if mixed else 'nvidia.com/gpu'
+        return [
+            NodeAccelerator(name='H100-80GB-MIG-1g.10gb',
+                            resource_key=key,
+                            capacity=int(capacity[key]),
+                            allocatable=int(capacity[key]),
+                            label_key=_PRODUCT_LABEL,
+                            label_value='',
+                            parent='H100-80GB',
+                            fraction=0.125 if mixed else None)
+        ]
+
+    plugin_extensions.AcceleratorSource.register(list_slices)
+    try:
+        with mock.patch.object(kubernetes_utils,
+                               'get_kubernetes_nodes',
+                               return_value=nodes):
+            assert kubernetes_catalog.list_accelerator_parts(_CONTEXT) == {
+                'H100-80GB-MIG-1g.10gb': ('H100-80GB', 0.125)
+            }
+    finally:
+        plugin_extensions.AcceleratorSource.unregister()
+
+
 @pytest.mark.parametrize('acc_type,acc_count,share', [
     ('A100-80GB', 0.25, 0.25),
     ('A100-80GB-MIG-3g.40gb', 2, 1.0),

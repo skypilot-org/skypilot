@@ -745,6 +745,78 @@ class TestGpusList:
         # Validate table sections are present
         assert 'Kubernetes' in result.output
 
+    def _invoke_kubernetes_gpus_list(self, gpu_availability):
+        mock_k8s = clouds.Kubernetes()
+        self.cloud_registry_mock.return_value = mock_k8s
+        self.sdk_get_mock.return_value = ['kubernetes']
+        mock_nodes_info = mock.MagicMock()
+        mock_nodes_info.node_info_dict = {}
+        mock_nodes_info.hint = None
+        self.stream_and_get_mock.side_effect = (
+            [gpu_availability] + [mock_nodes_info] * len(gpu_availability) +
+            [{}])
+        with mock.patch.object(sdk,
+                               'realtime_kubernetes_gpu_availability',
+                               return_value=mock.MagicMock()):
+            with mock.patch.object(sdk,
+                                   'kubernetes_node_info',
+                                   return_value=mock.MagicMock()):
+                result = self.runner.invoke(command.gpus_list,
+                                            ['--cloud', 'kubernetes'])
+        assert result.exit_code == 0, result.output
+        return [line.rstrip() for line in result.output.splitlines()]
+
+    def test_gpus_list_kubernetes_groups_parts_under_parent(self):
+        """Parts are listed under their parent GPU as fraction (name)."""
+        gpu_availability = [('ctx', [
+            ('A100-80GB', [1, 2], 2, 1),
+            ('A100-80GB-MIG-1g.10gb', [1, 2, 4], 4, 3, 'A100-80GB', 0.125),
+            ('H100-80GB', [1, 2, 3], 3, 2),
+            ('H100-80GB-MIG-1g.10gb', [1, 2, 4], 7, 5, 'H100-80GB', 0.125),
+            ('H100-80GB-MIG-1g.10gb-single', [1, 2, 4,
+                                              7], 7, 7, 'H100-80GB', None),
+            ('H100-80GB-MIG-3g.40gb', [1, 2], 2, 1, 'H100-80GB', 0.5),
+            ('H100-80GB-MIG-4g.40gb', [1], 1, 1, 'H100-80GB', 0.5),
+            ('RTXPRO6000-MIG-2g.48gb', [1, 2], 2, 2, 'RTXPRO6000', 0.5),
+        ])]
+        lines = self._invoke_kubernetes_gpus_list(gpu_availability)
+        start = next(
+            i for i, line in enumerate(lines) if line.startswith('GPU '))
+        rows = [line.split() for line in lines[start + 1:start + 10]]
+        assert rows == [
+            ['A100-80GB', '1,', '2', '1', 'of', '2', 'free'],
+            ['0.125', '(A100-80GB-MIG-1g.10gb)', '3', 'of', '4', 'free'],
+            ['H100-80GB', '1,', '2,', '3', '2', 'of', '3', 'free'],
+            ['0.5', '(H100-80GB-MIG-3g.40gb)', '1', 'of', '2', 'free'],
+            ['0.5', '(H100-80GB-MIG-4g.40gb)', '1', 'of', '1', 'free'],
+            ['0.125', '(H100-80GB-MIG-1g.10gb)', '5', 'of', '7', 'free'],
+            [
+                '1,', '2,', '4,', '7', '(H100-80GB-MIG-1g.10gb-single)', '7',
+                'of', '7', 'free'
+            ],
+            ['RTXPRO6000'],
+            ['0.5', '(RTXPRO6000-MIG-2g.48gb)', '2', 'of', '2', 'free'],
+        ]
+        # Part rows leave the GPU column empty.
+        assert lines[start + 2].startswith(' ' * len('A100-80GB'))
+
+    def test_gpus_list_kubernetes_groups_parts_in_total_table(self):
+        """The table of all contexts lists parts under their parent GPU."""
+        gpu_availability = [
+            ('ctx-1', [('H100-80GB', [1], 1, 1),
+                       ('H100-80GB-MIG-3g.40gb', [1], 1, 1, 'H100-80GB', 0.5)]),
+            ('ctx-2', [('H100-80GB-MIG-3g.40gb', [1,
+                                                  2], 2, 0, 'H100-80GB', 0.5)]),
+        ]
+        lines = self._invoke_kubernetes_gpus_list(gpu_availability)
+        start = lines.index(
+            next(line for line in lines
+                 if line.split() == ['GPU', 'UTILIZATION']))
+        assert [line.split() for line in lines[start + 1:start + 3]] == [
+            ['H100-80GB', '1', 'of', '1', 'free'],
+            ['0.5', '(H100-80GB-MIG-3g.40gb)', '1', 'of', '3', 'free'],
+        ]
+
     def test_gpus_list_kubernetes_node_status_variations(self):
         """Test Kubernetes with various node statuses: Healthy, NotReady, Cordoned, Tainted."""
         mock_k8s = clouds.Kubernetes()
