@@ -1,6 +1,7 @@
 """Fluence."""
 
 import os
+import re
 import typing
 from typing import Dict, Iterator, List, Optional, Tuple, Union
 
@@ -13,6 +14,9 @@ from sky.utils import resources_utils
 if typing.TYPE_CHECKING:
     from sky import resources as resources_lib
     from sky.utils import volume as volume_lib
+
+# Plain image names only, as the id ends up in the cluster YAML.
+_IMAGE_ID_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+:/@-]{0,127}')
 
 
 @registry.CLOUD_REGISTRY.register
@@ -225,12 +229,23 @@ class Fluence(clouds.Cloud):
                             image_id)
             else:
                 image_id = resources.image_id
+        # The image id is written into the cluster YAML, so only plain image
+        # names are accepted. Anything else could add keys to that YAML.
+        if image_id and not _IMAGE_ID_PATTERN.fullmatch(image_id):
+            raise ValueError(f'Invalid Fluence image id {image_id!r}. Use the '
+                             'name of an OS image, for example '
+                             '"ubuntu-22.04-cuda-12.4".')
 
+        # The provisioner skips offers above this price, so a price rise
+        # since the catalog was built cannot push a launch over the limit.
+        max_hourly_cost = ('' if resources.max_hourly_cost is None else str(
+            resources.max_hourly_cost))
         return {
             'instance_type': resources.instance_type,
             'custom_resources': custom_resources,
             'region': region.name,
             'image_id': image_id,
+            'max_hourly_cost': max_hourly_cost,
         }
 
     def _get_feasible_launchable_resources(
@@ -280,6 +295,7 @@ class Fluence(clouds.Cloud):
              acc_count,
              use_spot=resources.use_spot,
              cpus=resources.cpus,
+             memory=resources.memory,
              region=resources.region,
              zone=resources.zone,
              max_hourly_cost=resources.max_hourly_cost,
@@ -304,8 +320,9 @@ class Fluence(clouds.Cloud):
         return 'fluence'
 
     def get_credential_file_mounts(self) -> Dict[str, str]:
-        if os.path.exists(self.CREDENTIALS_PATH):
-            return {f'{self.CREDENTIALS_PATH}': fluence_adaptor.API_KEY_PATH}
+        # Fluence cannot host controllers or launch from inside a cluster, so
+        # no cluster ever needs the API key. Leaving it off keeps it from
+        # being copied to clusters on other clouds.
         return {}
 
     @classmethod
