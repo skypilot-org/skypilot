@@ -3225,7 +3225,9 @@ def get_allowed_clouds(workspace: str) -> List[str]:
             key=_get_allowed_clouds_key(workspace)).first()
     if row:
         return json.loads(row.value)
-    return []
+    # Nothing recorded yet: return the stale marker (sky.check), which unlike
+    # `[]` matches no config, so the next read refreshes.
+    return ['<stale>']
 
 
 @metrics_lib.time_me

@@ -3,6 +3,7 @@ import contextvars
 import time
 
 import pytest
+from sqlalchemy import orm
 
 from sky import clouds as sky_clouds
 from sky import dag as dag_lib
@@ -34,6 +35,14 @@ def _fresh_db(tmp_path, monkeypatch):
             ),
         ),
     )
+
+
+def _allowed_clouds_recorded(workspace):
+    """Whether any allowed_clouds row was written (a stale marker included)."""
+    with orm.Session(global_user_state._db_manager.get_engine()) as session:  # pylint: disable=protected-access
+        return session.query(global_user_state.config_table).filter_by(
+            key=global_user_state._get_allowed_clouds_key(  # pylint: disable=protected-access
+                workspace)).first() is not None
 
 
 def _common_mocks(monkeypatch):
@@ -380,7 +389,7 @@ def test_readable_workspace_is_checked_without_persisting(
     }
     assert not writes
     assert global_user_state.get_cached_check_results('ws-ro') == {}
-    assert global_user_state.get_allowed_clouds('ws-ro') == []
+    assert not _allowed_clouds_recorded('ws-ro')
 
 
 def test_readable_workspace_cannot_be_persisted(tmp_path, monkeypatch):
@@ -439,7 +448,7 @@ def test_refresh_for_a_reader_returns_fresh_clouds_without_persisting(
     assert [repr(c) for c in enabled] == [repr(sky_clouds.AWS())]
     assert not writes
     assert global_user_state.get_cached_check_results('ws-ro') == {}
-    assert global_user_state.get_allowed_clouds('ws-ro') == []
+    assert not _allowed_clouds_recorded('ws-ro')
 
 
 def test_refresh_for_a_writer_still_persists(tmp_path, monkeypatch):
@@ -539,7 +548,7 @@ def test_recheck_for_a_reader_returns_without_persisting(tmp_path, monkeypatch):
     assert enabled == {repr(sky_clouds.GCP())}
     assert not writes
     assert global_user_state.get_cached_check_results('ws-ro') == {}
-    assert global_user_state.get_allowed_clouds('ws-ro') == []
+    assert not _allowed_clouds_recorded('ws-ro')
 
 
 def test_recheck_for_a_writer_still_persists(tmp_path, monkeypatch):
@@ -1236,3 +1245,28 @@ def test_full_check_records_allowed_clouds_after_the_cached_clouds(
 
     assert seen_while_probing == [['AWS']]
     assert global_user_state.get_allowed_clouds('default') == ['AWS', 'GCP']
+
+
+def test_unrecorded_allowed_clouds_still_refresh_under_an_empty_config(
+        tmp_path, monkeypatch):
+    """A missing record must not read as `[]`, a valid config."""
+    real_get_cached_enabled_clouds = global_user_state.get_cached_enabled_clouds
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr('sky.global_user_state.get_cached_enabled_clouds',
+                        real_get_cached_enabled_clouds)
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None: []
+                        if keys == ('allowed_clouds',) else default_value)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    _probes(monkeypatch, {repr(sky_clouds.AWS())})
+    # Cached before the allowed_clouds record existed for this key, e.g.
+    # under the workspace-wide key before it became per user.
+    global_user_state.set_enabled_clouds(['AWS'], CloudCapability.COMPUTE,
+                                         'default')
+
+    with skypilot_config.local_active_workspace_ctx('default'):
+        enabled = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.COMPUTE)
+
+    assert not enabled
