@@ -609,6 +609,16 @@ def test_default_label_values_of_same_accelerator(mig_source, nodes):
     ]
 
 
+@pytest.mark.parametrize(
+    'nodes',
+    [[_WHOLE_H100_NODE, _SINGLE_NODE], [_SINGLE_NODE, _WHOLE_H100_NODE]])
+def test_default_label_values_without_source_use_first_node(nodes):
+    first_value = nodes[0].metadata.labels[_PRODUCT_LABEL]
+    assert _default_label_values(nodes, 'H100',
+                                 3) == (_PRODUCT_LABEL, [first_value], None,
+                                        None)
+
+
 def test_default_label_values_of_first_accelerator():
     nodes = [
         _node('a100-40gb', {_PRODUCT_LABEL: 'NVIDIA-A100-SXM4-40GB'},
