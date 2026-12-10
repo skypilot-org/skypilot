@@ -14,7 +14,7 @@ import json
 import logging
 import os
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import requests
 
@@ -98,14 +98,15 @@ def fetch_offers() -> List[Dict[str, Any]]:
     offers: List[Dict[str, Any]] = []
     page = 1
     while True:
+        params: Dict[str, Union[str, int]] = {
+            'workload': 'vm',
+            'rentalType': 'on_demand',
+            'nodes': 1,
+            'page': page,
+            'perPage': PAGE_SIZE,
+        }
         response = requests.get(f'{API_URL}{OFFERS_PATH}',
-                                params={
-                                    'workload': 'vm',
-                                    'rentalType': 'on_demand',
-                                    'nodes': 1,
-                                    'page': page,
-                                    'perPage': PAGE_SIZE,
-                                },
+                                params=params,
                                 timeout=REQUEST_TIMEOUT_SECONDS)
         response.raise_for_status()
         answer = response.json()
