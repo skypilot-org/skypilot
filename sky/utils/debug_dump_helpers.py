@@ -36,6 +36,7 @@ SENSITIVE_ENV_VARS = {
     'AWS_SESSION_TOKEN',
     'AWS_ACCESS_KEY_ID',
     'AZURE_CLIENT_SECRET',
+    'FLUENCE_API_KEY',
 }
 
 # Task/DAG YAML fields of a managed job record. dag_yaml_content carries the
