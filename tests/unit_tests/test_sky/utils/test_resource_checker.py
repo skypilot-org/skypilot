@@ -1374,6 +1374,19 @@ class TestK8sPlacement:
                                                       {}) == ['ctx-a']
         mock_get.assert_not_called()
 
+    def test_job_file_on_disk_is_read_like_the_controller(self, tmp_path):
+        path = tmp_path / 'dag.yaml'
+        path.write_text('resources:\n  infra: k8s/ctx-b\nrun: echo\n')
+        job = {'status': 'PENDING', 'job_id': 7}
+        with mock.patch.object(resource_checker.managed_job_state,
+                               'get_job_file_contents',
+                               return_value={
+                                   'dag_yaml_content': None,
+                                   'dag_yaml_path': str(path)
+                               }):
+            assert resource_checker._job_k8s_contexts(job, True,
+                                                      {}) == ['ctx-b']
+
     def test_job_file_read_error_is_unknown(self):
         job = {'status': 'PENDING', 'job_id': 7}
         with mock.patch.object(resource_checker.managed_job_state,

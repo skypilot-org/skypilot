@@ -10,6 +10,7 @@ from sky import models
 from sky import sky_logging
 from sky import skypilot_config
 from sky import task as task_lib
+from sky.jobs import file_content_utils
 from sky.jobs import state as managed_job_state
 from sky.serve import serve_state
 from sky.serve import serve_utils
@@ -122,8 +123,7 @@ def _task_k8s_contexts(
     try:
         job_id = job['job_id']
         if job_id not in dag_yamls:
-            dag_yamls[job_id] = managed_job_state.get_job_file_contents(
-                job_id)['dag_yaml_content']
+            dag_yamls[job_id] = file_content_utils.get_job_dag_content(job_id)
         yaml_content = dag_yamls[job_id]
         if not yaml_content:
             return None
@@ -304,8 +304,8 @@ def check_no_active_resources_outside_k8s_contexts(
     if any(unknown):
         reasons.append(' and '.join(_describe_resources(*unknown)) +
                        ' whose Kubernetes context is unknown or may still '
-                       'change (launching, recovering, or run by a dedicated '
-                       'controller)')
+                       'change (e.g. launching, recovering, run by a '
+                       'dedicated controller, or its task is unreadable)')
     if not reasons:
         return
     ws_name = skypilot_config.get_workspace_name(workspace_name)
@@ -817,7 +817,8 @@ def _get_active_resources(
             whole. Only then does each row get 'k8s_contexts' (see
             check_no_active_resources_outside_k8s_contexts); the user
             checks never need it, and it costs the jobs fetch a handle
-            lookup.
+            lookup. Jobs of other workspaces get None without reading
+            their job files; the caller drops them.
         user_hashes: If given, only these users' resources are returned.
             The listers filter in their query; clusters and managed jobs are
             fetched whole and filtered here.
