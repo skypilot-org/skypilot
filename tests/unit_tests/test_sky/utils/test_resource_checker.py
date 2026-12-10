@@ -1119,8 +1119,12 @@ class TestBuiltinListers:
         assert lister(['ws-a'], ['bob']) == []
         assert len(lister(['ws-a'], ['a'])) == 1
         mock_consolidated.assert_called_with(pool=pool)
-        # Its replicas or workers are clusters; the service holds no context.
-        assert lister(['ws-a'], None)[0]['k8s_contexts'] == []
+        # The service's own entry is the contexts its task is pinned to.
+        with mock.patch.object(resource_checker,
+                               '_service_k8s_contexts',
+                               return_value=['ctx-b']) as mock_pinned:
+            assert lister(['ws-a'], None)[0]['k8s_contexts'] == ['ctx-b']
+        mock_pinned.assert_called_with('pl' if pool else 'svc')
 
     def test_builtins_are_registered(self):
         assert {'volume', 'service', 'pool'} <= _REGISTERED_AT_IMPORT
@@ -1128,6 +1132,9 @@ class TestBuiltinListers:
 
 def _handle(cloud, region):
     return mock.Mock(launched_resources=mock.Mock(cloud=cloud, region=region))
+
+
+_UNPINNED_TASK = 'resources:\n  cpus: 1\nrun: echo\n'
 
 
 class TestK8sPlacement:
@@ -1196,7 +1203,8 @@ class TestK8sPlacement:
         'job, consolidated, expected',
         [
             ({
-                'status': 'PENDING'
+                'status': 'PENDING',
+                'job_id': 1,
             }, True, []),
             ({
                 'status': 'RUNNING',
@@ -1269,7 +1277,62 @@ class TestK8sPlacement:
             }, False, None),
         ])
     def test_job(self, job, consolidated, expected):
-        assert resource_checker._job_k8s_contexts(job, consolidated) == expected
+        assert resource_checker._job_k8s_contexts(
+            job, consolidated, {1: _UNPINNED_TASK}) == expected
+
+    @pytest.mark.parametrize(
+        'dag_yaml, task_id, expected',
+        [
+            (_UNPINNED_TASK, 0, []),
+            ('resources:\n  infra: k8s/ctx-b\nrun: echo\n', 0, ['ctx-b']),
+            ('resources:\n  any_of:\n    - infra: k8s/ctx-a\n'
+             '    - infra: k8s/ctx-b\nrun: echo\n', 0, ['ctx-a', 'ctx-b']),
+            # One option can go elsewhere.
+            ('resources:\n  any_of:\n    - infra: k8s/ctx-b\n'
+             '    - infra: aws\nrun: echo\n', 0, []),
+            ('resources:\n  infra: k8s\nrun: echo\n', 0, []),
+            # A later task of a pipeline.
+            ('name: p\n---\nname: t1\nresources:\n  infra: k8s/ctx-a\n'
+             'run: a\n---\nname: t2\nresources:\n  infra: k8s/ctx-b\n'
+             'run: b\n', 1, ['ctx-b']),
+            ('resources: [\n', 0, None),
+            (None, 0, None),
+        ])
+    def test_pending_job_is_limited_to_its_pinned_contexts(
+            self, dag_yaml, task_id, expected):
+        job = {'status': 'PENDING', 'job_id': 7, 'task_id': task_id}
+        with mock.patch.object(resource_checker.managed_job_state,
+                               'get_job_file_contents',
+                               return_value={'dag_yaml_content': dag_yaml
+                                            }) as mock_get:
+            dag_yamls = {}
+            assert resource_checker._job_k8s_contexts(job, True,
+                                                      dag_yamls) == expected
+            # Read once per job, shared by its tasks.
+            resource_checker._job_k8s_contexts(job, True, dag_yamls)
+        mock_get.assert_called_once_with(7)
+
+    def test_pending_job_on_a_pool_runs_on_its_workers(self):
+        job = {'status': 'PENDING', 'job_id': 7, 'pool': 'p'}
+        assert resource_checker._job_k8s_contexts(job, True, {}) == []
+
+    @pytest.mark.parametrize('yaml_content, expected', [
+        (_UNPINNED_TASK, []),
+        ('service:\n  readiness_probe: /\nresources:\n'
+         '  infra: k8s/ctx-b\nrun: echo\n', ['ctx-b']),
+        ('resources: [\n', None),
+        (None, None),
+    ])
+    def test_service_is_limited_to_its_pinned_contexts(self, yaml_content,
+                                                       expected):
+        with mock.patch.object(resource_checker.serve_state,
+                               'get_latest_version',
+                               return_value=3), \
+                mock.patch.object(resource_checker.serve_state,
+                                  'get_yaml_content',
+                                  return_value=yaml_content) as mock_get:
+            assert resource_checker._service_k8s_contexts('svc') == expected
+        mock_get.assert_called_once_with('svc', 3)
 
     def test_job_status_enum(self):
         job = {
@@ -1277,7 +1340,7 @@ class TestK8sPlacement:
             'cloud': 'Kubernetes',
             'region': 'ctx-a'
         }
-        assert resource_checker._job_k8s_contexts(job, True) == ['ctx-a']
+        assert resource_checker._job_k8s_contexts(job, True, {}) == ['ctx-a']
 
     @pytest.mark.parametrize('workspace_names, placement', [(['ws-a'], True),
                                                             (None, False)])

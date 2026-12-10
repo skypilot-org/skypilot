@@ -8,6 +8,7 @@ from sky import global_user_state
 from sky import models
 from sky import sky_logging
 from sky import skypilot_config
+from sky import task as task_lib
 from sky.jobs import state as managed_job_state
 from sky.serve import serve_state
 from sky.serve import serve_utils
@@ -16,6 +17,7 @@ from sky.utils import common
 from sky.utils import common_utils
 from sky.utils import context_utils
 from sky.utils import controller_utils
+from sky.utils import dag_utils
 from sky.utils import status_lib
 
 logger = sky_logging.init_logger(__name__)
@@ -82,6 +84,48 @@ def _k8s_contexts(cloud: Any, region: Any) -> Optional[List[str]]:
     return [region]
 
 
+def _pinned_k8s_contexts(task: 'task_lib.Task') -> List[str]:
+    """The contexts a task's next launch is limited to, [] if any of its
+    resource options can go elsewhere."""
+    contexts = set()
+    for resources in task.resources:
+        pinned = _k8s_contexts(resources.cloud, resources.region)
+        if not pinned:
+            return []
+        contexts.update(pinned)
+    return sorted(contexts)
+
+
+def _service_k8s_contexts(service_name: str) -> Optional[List[str]]:
+    version = serve_state.get_latest_version(service_name)
+    yaml_content = (None if version is None else serve_state.get_yaml_content(
+        service_name, version))
+    if not yaml_content:
+        return None
+    try:
+        task = task_lib.Task.from_yaml_str(yaml_content)
+    except Exception:  # pylint: disable=broad-except
+        return None
+    return _pinned_k8s_contexts(task)
+
+
+def _pending_task_k8s_contexts(
+        job: Dict[str, Any],
+        dag_yamls: Dict[int, Optional[str]]) -> Optional[List[str]]:
+    job_id = job['job_id']
+    if job_id not in dag_yamls:
+        dag_yamls[job_id] = managed_job_state.get_job_file_contents(
+            job_id)['dag_yaml_content']
+    yaml_content = dag_yamls[job_id]
+    if not yaml_content:
+        return None
+    try:
+        tasks = dag_utils.load_chain_dag_from_yaml_str(yaml_content).tasks
+        return _pinned_k8s_contexts(tasks[job.get('task_id') or 0])
+    except Exception:  # pylint: disable=broad-except
+        return None
+
+
 def _cluster_k8s_contexts(cluster: Dict[str, Any]) -> Optional[List[str]]:
     name = cluster.get('name') or ''
     if name.startswith(common.JOB_CONTROLLER_PREFIX):
@@ -106,8 +150,9 @@ def _cluster_k8s_contexts(cluster: Dict[str, Any]) -> Optional[List[str]]:
     return _k8s_contexts(resources.cloud, resources.region)
 
 
-def _job_k8s_contexts(job: Dict[str, Any],
-                      consolidated: bool) -> Optional[List[str]]:
+def _job_k8s_contexts(
+        job: Dict[str, Any], consolidated: bool,
+        dag_yamls: Dict[int, Optional[str]]) -> Optional[List[str]]:
     status = job.get('status')
     status = str(getattr(status, 'value', status))
     # A finished task of a multi-task job that is still running; its cluster
@@ -120,9 +165,12 @@ def _job_k8s_contexts(job: Dict[str, Any],
     if not consolidated:
         return None
     if status == 'PENDING':
-        # Its launch has not started, and will go through the API server with
-        # the live config.
-        return []
+        # Its launch has not started; it goes through the API server, which
+        # gives it the live allowed_contexts. A job on a pool runs on the
+        # pool's workers, listed as clusters.
+        if job.get('pool'):
+            return []
+        return _pending_task_k8s_contexts(job, dag_yamls)
     if status not in _PLACED_JOB_STATUSES:
         return None
     return _k8s_contexts(job.get('cloud'), job.get('region'))
@@ -723,10 +771,13 @@ def _service_lister(pool: bool) -> ActiveResourceLister:
             return []
         services = serve_state.get_live_services_in_workspaces(
             set(workspace_names) if workspace_names is not None else None)
-        # A service occupies no context itself: its replicas and workers are
-        # clusters, placed on their own.
+        # Its replicas and workers are clusters, placed on their own. The
+        # service itself limits where the next one can go (one scaled to
+        # zero has no cluster at all).
         return [
-            dict(s, k8s_contexts=[]) for s in services if s['pool'] == pool and
+            dict(s, k8s_contexts=_service_k8s_contexts(s['name']))
+            for s in services
+            if s['pool'] == pool and
             (user_hashes is None or s['user_hash'] in user_hashes)
         ]
 
@@ -777,7 +828,7 @@ def _get_active_resources(
         from sky.jobs.server import core as managed_jobs_core
         fields = ['job_id', 'user_hash', 'workspace']
         if with_placement:
-            fields += ['status', 'cloud', 'region']
+            fields += ['status', 'cloud', 'region', 'task_id', 'pool']
         try:
             filtered_jobs, _, _, _, _ = managed_jobs_core.queue_v2(
                 refresh=False,
@@ -820,8 +871,10 @@ def _get_active_resources(
         for cluster in all_clusters:
             cluster['k8s_contexts'] = _cluster_k8s_contexts(cluster)
         jobs_consolidated = controller_utils.effective_jobs_consolidation_mode()
+        dag_yamls: Dict[int, Optional[str]] = {}
         for job in all_managed_jobs:
-            job['k8s_contexts'] = _job_k8s_contexts(job, jobs_consolidated)
+            job['k8s_contexts'] = _job_k8s_contexts(job, jobs_consolidated,
+                                                    dag_yamls)
 
     # Clusters launched by a controller: a managed job's cluster is also
     # listed as its job; serve replicas and pool workers only here.
