@@ -3417,15 +3417,10 @@ def _default_inventory_serves(context: Optional[str], node: 'V1Node',
     GPU label maps to accelerator.
 
     It does on a node the AcceleratorSource returns None for. On a node the
-    source lists accelerators for, it does only if acc_type names accelerator
-    and the source lists none of them under the context's GPU resource key.
+    source lists accelerators for, it does only if acc_type names accelerator.
     """
-    accelerators = get_node_accelerators(context, node)
-    if accelerators is None:
-        return True
-    gpu_resource_key = get_gpu_resource_key(context)
-    return (_names_accelerator(acc_type, accelerator) and
-            all(acc.resource_key != gpu_resource_key for acc in accelerators))
+    return (get_node_accelerators(context, node) is None or
+            _names_accelerator(acc_type, accelerator))
 
 
 def resolve_accelerator_request(

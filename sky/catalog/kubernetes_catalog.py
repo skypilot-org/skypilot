@@ -529,14 +529,11 @@ def _list_accelerators_in_context(
                     total_accelerators_available[acc.name] += (
                         quantized_availability)
             # The default inventory still counts the node's allocatable
-            # accelerators under the GPU resource key unless the source
-            # lists them.
-            if any(acc.resource_key == gpu_resource_key
-                   for acc in source_accelerators
-                  ) or not kubernetes_utils.get_node_accelerator_count(
-                      context,
-                      node.status.allocatable,
-                      gpu_resource_key=gpu_resource_key):
+            # accelerators under the GPU resource key.
+            if not kubernetes_utils.get_node_accelerator_count(
+                    context,
+                    node.status.allocatable,
+                    gpu_resource_key=gpu_resource_key):
                 continue
 
         for key in keys:
