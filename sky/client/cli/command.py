@@ -4776,7 +4776,7 @@ def _show_gpus_impl(
                         # A part with a fraction is requested as that
                         # fraction of its parent, or by its name.
                         if gpu_availability.fraction is not None:
-                            qty = f'{gpu_availability.fraction:g}'
+                            qty = f'{gpu_availability.fraction}'
                     gpu_rows[gpu] = (qty, utilization)
                     # we want total, so skip permission denied.
                     if effective_capacity > 0 or not_ready_count > 0:
@@ -4807,7 +4807,7 @@ def _show_gpus_impl(
                         utilization += f' ({not_ready} not ready)'
                 if is_part:
                     fraction = gpu_parts[gpu][1]
-                    gpu = '  ' + (_gpu_part_label(gpu, f'{fraction:g}')
+                    gpu = '  ' + (_gpu_part_label(gpu, f'{fraction}')
                                   if fraction is not None else gpu)
                 total_realtime_gpu_table.add_row([gpu, utilization])
         else:
