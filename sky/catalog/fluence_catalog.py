@@ -7,15 +7,61 @@ query instance types and pricing information for Fluence.
 import typing
 from typing import Dict, List, Optional, Tuple, Union
 
+from sky import sky_logging
+from sky.adaptors import common as adaptors_common
 from sky.catalog import common
+from sky.utils import annotations
 
 if typing.TYPE_CHECKING:
+    import pandas as pd
+    import requests
+
     from sky.clouds import cloud
+else:
+    pd = adaptors_common.LazyImport('pandas')
+    requests = adaptors_common.LazyImport('requests')
+
+logger = sky_logging.init_logger(__name__)
 
 # Fluence capacity and prices change often, so pull the catalog every 7 hours.
 _PULL_FREQUENCY_HOURS = 7
-_df = common.read_catalog('fluence/vms.csv',
-                          pull_frequency_hours=_PULL_FREQUENCY_HOURS)
+
+_COLUMNS = [
+    'InstanceType', 'UpstreamCloudId', 'vCPUs', 'MemoryGiB', 'AcceleratorName',
+    'AcceleratorCount', 'GpuInfo', 'Region', 'Price', 'SpotPrice'
+]
+
+
+class _FluenceCatalog:
+    """The Fluence catalog, or an empty one when it cannot be downloaded.
+
+    Until the hosted catalog has a Fluence file, downloading it fails. An
+    empty catalog keeps every other cloud's listings and the optimizer
+    working; Fluence just offers nothing until the catalog exists.
+    """
+
+    def __init__(self) -> None:
+        self._catalog = common.read_catalog(
+            'fluence/vms.csv', pull_frequency_hours=_PULL_FREQUENCY_HOURS)
+
+    @annotations.lru_cache(scope='request')
+    def _load_df(self) -> 'pd.DataFrame':
+        try:
+            return self._catalog.copy()
+        except requests.exceptions.RequestException as e:
+            logger.warning(f'The Fluence catalog is not available ({e}). '
+                           'No Fluence instance types are offered.')
+            return pd.DataFrame(columns=_COLUMNS).astype(
+                {'AcceleratorName': str})
+
+    def __getattr__(self, name: str):
+        return getattr(self._load_df(), name)
+
+    def __getitem__(self, key):
+        return self._load_df()[key]
+
+
+_df = _FluenceCatalog()
 
 
 def instance_type_exists(instance_type: str) -> bool:
