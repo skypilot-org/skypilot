@@ -473,8 +473,9 @@ def test_starved_loop_dumps_other_threads(stall_logs):
     parked in its selector holds only asyncio frames, which is the condition
     under test, and a real GIL-starvation race would be flaky.
     """
-    # Not new_event_loop(): an earlier test on this worker can leave uvloop's
-    # policy installed, and a parked uvloop loop has no Python frames.
+    # Construct SelectorEventLoop directly instead of inheriting a uvloop
+    # policy from an earlier test. A parked uvloop loop hides the selector
+    # frame from sys._current_frames(), which this test asserts on.
     loop = asyncio.SelectorEventLoop()
     loop_ready = threading.Event()
 
