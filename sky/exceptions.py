@@ -979,13 +979,6 @@ class ConcurrentWorkerExhaustedError(Exception):
     pass
 
 
-class WorkspaceCheckUndecidedError(Exception):
-    """Raised when the server could not decide in time whether a request to a
-    workspace-independent endpoint skips the workspace check. The API server
-    answers it with a retryable 503."""
-    pass
-
-
 class PolicyLockTimeoutError(RuntimeError):
     """The casbin policy lock was not acquired in time.
 

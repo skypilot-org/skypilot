@@ -1931,14 +1931,7 @@ async def _may_skip_workspace_check(auth_user: Optional[models.User]) -> bool:
     that already, with the same authorizer answers it let the request through
     on (`workspace_access.recorded_skip_decision`); otherwise the caller is
     checked here, like the RBAC check, on the auth executor under the auth
-    deadline.
-
-    Raises:
-        exceptions.WorkspaceCheckUndecidedError: the endpoint is delegated
-            and whether the caller skips could not be decided (a timeout or
-            an error). Falling back to the workspace check would run the
-            request in a workspace the client chose.
-        exceptions.ConcurrentWorkerExhaustedError: the auth executor is full.
+    deadline. Anything but a timely True keeps the workspace check.
     """
     if auth_user is None:
         return False
@@ -1950,34 +1943,19 @@ async def _may_skip_workspace_check(auth_user: Optional[models.User]) -> bool:
     try:
         if not service.is_workspace_independent_endpoint(path, method):
             return False
-    except Exception as e:  # pylint: disable=broad-except
-        logger.warning(f'Could not classify {method} {path} as workspace-'
-                       f'independent; keeping the workspace check: {e}')
-        return False
-    found, skip = workspace_access.recorded_skip_decision(
-        auth_user.id, path, method)
-    if found:
-        if skip is None:
-            raise exceptions.WorkspaceCheckUndecidedError(
-                f'Could not decide whether {method} {path} skips the '
-                'workspace check.')
-        return skip
-    try:
+        found, skip = workspace_access.recorded_skip_decision(
+            auth_user.id, path, method)
+        if found:
+            return skip is True
         return await asyncio.wait_for(
             context_utils.to_thread_with_executor(
                 get_auth_thread_executor(), service.may_skip_workspace_check,
                 auth_user.id, path, method),
             timeout=db_utils.get_auth_db_timeout_seconds()) is True
-    except exceptions.ConcurrentWorkerExhaustedError:
-        raise
-    except asyncio.TimeoutError as e:
-        raise exceptions.WorkspaceCheckUndecidedError(
-            f'Deciding whether {method} {path} skips the workspace check '
-            'timed out.') from e
     except Exception as e:  # pylint: disable=broad-except
-        raise exceptions.WorkspaceCheckUndecidedError(
-            f'Could not decide whether {method} {path} skips the workspace '
-            f'check: {e}') from e
+        logger.warning(f'Could not decide whether {method} {path} skips the '
+                       f'workspace check; keeping it: {e}')
+        return False
 
 
 async def _stamp_request_body_async(request_body: payloads.RequestBody,
@@ -1985,9 +1963,7 @@ async def _stamp_request_body_async(request_body: payloads.RequestBody,
                                     is_skypilot_system: bool,
                                     active_workspace: Optional[str]) -> str:
     """`stamp_request_body` for the scheduling paths: decides first, off the
-    event loop, whether the request may skip the workspace check. Raises
-    before anything is stored if that cannot be decided (see
-    `_may_skip_workspace_check`)."""
+    event loop, whether the request may skip the workspace check."""
     skip = await _may_skip_workspace_check(auth_user)
     return stamp_request_body(request_body, auth_user, is_skypilot_system,
                               active_workspace, skip)

@@ -22,7 +22,6 @@ import sqlalchemy
 import sqlalchemy_adapter
 import yaml
 
-from sky import exceptions
 from sky import models
 from sky import skypilot_config
 from sky.server import plugins
@@ -786,10 +785,8 @@ class _AuthenticateAs:
 
 def _delegated_route_client(user_id):
     """The RBAC middleware in front of a delegated route that stamps its
-    request the way scheduling does, with the API server's 503 handler."""
+    request the way scheduling does."""
     app = fastapi.FastAPI()
-    app.add_exception_handler(exceptions.WorkspaceCheckUndecidedError,
-                              server.handle_workspace_check_undecided_error)
 
     @app.post('/plugins/api/nodes/{name}/cordon')
     async def cordon(request: fastapi.Request, name: str):
@@ -844,8 +841,8 @@ class TestOneAuthorizerCallPerRequest:
         assert response.json() == {'access': 'none'}
         assert not calls
 
-    def test_an_undecided_skip_is_a_retryable_503(self, service, monkeypatch,
-                                                  grants):
+    def test_an_undecided_skip_keeps_the_workspace_check(
+            self, service, monkeypatch, grants):
         held, _ = grants
         held['u1'] = {'node.cordon'}
 
@@ -855,14 +852,14 @@ class TestOneAuthorizerCallPerRequest:
         monkeypatch.setattr(service, '_may_skip_workspace_check', broken)
         response = _delegated_route_client('u1').post(
             '/plugins/api/nodes/n1/cordon')
-        assert response.status_code == 503, response.text
-        assert 'Retry-After' in response.headers
+        assert response.status_code == 200, response.text
+        assert response.json()['access'] != 'none'
 
     def test_without_a_recorded_decision_the_skip_is_asked_again(
             self, service, monkeypatch):
         """No recorded decision (e.g. one scheduled outside the RBAC
         middleware) falls back to asking on the auth executor; there an
-        authorizer failure is a retryable 503, not the workspace check."""
+        authorizer failure keeps the workspace check."""
         del service
         monkeypatch.setattr(workspace_access, 'record_skip_decision',
                             lambda *args: None)
@@ -877,5 +874,6 @@ class TestOneAuthorizerCallPerRequest:
         monkeypatch.setattr(permission, '_permission_authorizer', authorizer)
         response = _delegated_route_client('u1').post(
             '/plugins/api/nodes/n1/cordon')
-        assert response.status_code == 503, response.text
+        assert response.status_code == 200, response.text
+        assert response.json()['access'] != 'none'
         assert calls == [('u1', 'node.cordon')] * 2

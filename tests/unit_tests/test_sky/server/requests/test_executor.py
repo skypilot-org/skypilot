@@ -3831,18 +3831,11 @@ class TestMaySkipWorkspaceCheck:
         service.may_skip_workspace_check.return_value = answer
         assert self._decide(self._ALICE) is False
 
-    def test_an_error_fails_the_request(self, service):
+    def test_an_error_keeps_the_check(self, service):
         service.may_skip_workspace_check.side_effect = RuntimeError('down')
-        with pytest.raises(exceptions.WorkspaceCheckUndecidedError):
-            self._decide(self._ALICE)
+        assert self._decide(self._ALICE) is False
 
-    def test_a_full_auth_executor_is_the_worker_exhausted_error(self, service):
-        service.may_skip_workspace_check.side_effect = (
-            exceptions.ConcurrentWorkerExhaustedError('full'))
-        with pytest.raises(exceptions.ConcurrentWorkerExhaustedError):
-            self._decide(self._ALICE)
-
-    def test_a_late_answer_fails_the_request(self, service, monkeypatch):
+    def test_a_late_answer_keeps_the_check(self, service, monkeypatch):
         monkeypatch.setattr(executor.db_utils, 'get_auth_db_timeout_seconds',
                             lambda: 0.01)
         release = threading.Event()
@@ -3856,8 +3849,7 @@ class TestMaySkipWorkspaceCheck:
 
         service.may_skip_workspace_check.side_effect = may_skip
         try:
-            with pytest.raises(exceptions.WorkspaceCheckUndecidedError):
-                self._decide(self._ALICE)
+            assert self._decide(self._ALICE) is False
         finally:
             release.set()
             # Hand the auth executor thread back before the next test.
@@ -3871,12 +3863,11 @@ class TestMaySkipWorkspaceCheck:
         assert self._decide(self._ALICE) is recorded
         service.may_skip_workspace_check.assert_not_called()
 
-    def test_an_undecided_rbac_decision_fails_the_request(self, service):
+    def test_an_undecided_rbac_decision_keeps_the_check(self, service):
         executor.workspace_access.record_skip_decision('abcd1234',
                                                        '/plugins/api/x/op',
                                                        'POST', None)
-        with pytest.raises(exceptions.WorkspaceCheckUndecidedError):
-            self._decide(self._ALICE)
+        assert self._decide(self._ALICE) is False
         service.may_skip_workspace_check.assert_not_called()
 
     @pytest.mark.parametrize('recorded_for', [
