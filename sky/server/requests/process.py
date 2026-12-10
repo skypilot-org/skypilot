@@ -7,7 +7,7 @@ import os
 import signal
 import threading
 import time
-from typing import Any, Callable, Dict, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import weakref
 
 from sky import exceptions
@@ -108,11 +108,7 @@ def _kill_after_grace_when_broken(pool: 'PoolExecutor',
         sigterm()
         current = pool_ref()
         if current is not None and current._broken:  # pylint: disable=protected-access
-            timer = threading.Timer(_BROKEN_POOL_STOP_GRACE_SECONDS,
-                                    _kill_quietly,
-                                    args=(process,))
-            timer.daemon = True
-            timer.start()
+            current._kill_after_grace(process)  # pylint: disable=protected-access
 
     process.terminate = terminate  # type: ignore[method-assign]
 
@@ -172,6 +168,11 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
         # Pids of workers that reported they are ready.
         self._ready_pids: Set[int] = set()
         self.start_failures = 0
+        # Workers of this broken pool to kill when the grace timer fires. One
+        # timer serves them all.
+        self._grace_kill_lock = threading.Lock()
+        self._grace_kill_targets: List[multiprocessing.Process] = []
+        self._grace_kill_timer: Optional[threading.Timer] = None
         # Each worker installs sigterm_handler once it is ready, so a worker
         # that has not run a task yet handles SIGTERM like one that has. Not on
         # Python < 3.11: without _spawn_process, workers of a broken pool are
@@ -420,6 +421,41 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
         return (self._warm_start_thread is not None and
                 self._warm_start_end is None and
                 self._warm_start_thread.is_alive())
+
+    def _kill_after_grace(self, process: multiprocessing.Process) -> None:
+        """Kills process after the grace period, or now if no timer can start.
+
+        Called from the stdlib's cleanup of a broken pool, once per worker and
+        possibly more than once each, so it must not raise.
+        """
+        with self._grace_kill_lock:
+            self._grace_kill_targets.append(process)
+            if self._grace_kill_timer is not None:
+                return
+            timer = threading.Timer(_BROKEN_POOL_STOP_GRACE_SECONDS,
+                                    self._kill_grace_targets)
+            timer.daemon = True
+            try:
+                timer.start()
+            except RuntimeError as e:  # e.g. the host's thread limit.
+                logger.warning('Could not start the timer that stops the '
+                               f'workers of a broken pool ({e}); killing them '
+                               'now.')
+                targets = self._grace_kill_targets
+                self._grace_kill_targets = []
+            else:
+                self._grace_kill_timer = timer
+                return
+        for target in targets:
+            _kill_quietly(target)
+
+    def _kill_grace_targets(self) -> None:
+        with self._grace_kill_lock:
+            targets = self._grace_kill_targets
+            self._grace_kill_targets = []
+            self._grace_kill_timer = None
+        for target in targets:
+            _kill_quietly(target)
 
     def _spawn_process(self) -> None:
         before = set(self._processes)

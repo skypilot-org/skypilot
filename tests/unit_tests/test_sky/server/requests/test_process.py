@@ -7,6 +7,7 @@ import signal
 import sys
 import threading
 import time
+from typing import List
 import unittest.mock
 
 import prometheus_client
@@ -1147,40 +1148,93 @@ def test_broken_pool_kills_workers_that_ignore_sigterm():
         executor.shutdown()
 
 
-@pytest.mark.parametrize('broken', [False, True])
-def test_terminate_kills_after_a_grace_period_only_in_a_broken_pool(broken):
-    """terminate() always sends SIGTERM first; it schedules a kill only when
-    the pool is broken, so stopping a healthy pool keeps its grace period."""
+class _FakeTimer:
+    """Records timers instead of starting threads; fire() runs them."""
+    created: List['_FakeTimer'] = []
+    fail_start = False
 
-    class Pool:
-        _broken = broken
+    def __init__(self, interval, function):
+        self.interval, self.function = interval, function
+        self.daemon = False
+        _FakeTimer.created.append(self)
 
-    pool = Pool()
-    process = unittest.mock.Mock()
-    sigterm = process.terminate
-    timers = []
+    def start(self):
+        if _FakeTimer.fail_start:
+            raise RuntimeError("can't start new thread")
 
-    class FakeTimer:
+    def fire(self):
+        self.function()
 
-        def __init__(self, interval, function, args):
-            timers.append(interval)
-            self.function, self.args = function, args
-            self.daemon = False
 
-        def start(self):
-            self.function(*self.args)
-
+@pytest.fixture
+def fake_timer():
+    _FakeTimer.created = []
+    _FakeTimer.fail_start = False
     with unittest.mock.patch.object(requests_process.threading, 'Timer',
-                                    FakeTimer):
-        requests_process._kill_after_grace_when_broken(pool, process)
-        process.terminate()
-    sigterm.assert_called_once_with()
-    if broken:
-        assert timers == [requests_process._BROKEN_POOL_STOP_GRACE_SECONDS]
-        process.kill.assert_called_once_with()
-    else:
-        assert timers == []
-        process.kill.assert_not_called()
+                                    _FakeTimer):
+        yield _FakeTimer
+
+
+def _pool_with_fake_workers(broken, count):
+    executor = PoolExecutor(max_workers=1)
+    executor._broken = broken
+    processes = [unittest.mock.Mock() for _ in range(count)]
+    sigterms = [process.terminate for process in processes]
+    for process in processes:
+        requests_process._kill_after_grace_when_broken(executor, process)
+    return executor, processes, sigterms
+
+
+@pytest.mark.parametrize('broken', [False, True])
+def test_terminate_kills_after_a_grace_period_only_in_a_broken_pool(
+        broken, fake_timer):
+    """terminate() always sends SIGTERM first. Only in a broken pool are the
+    workers killed after a grace period, by one timer for the whole pool, so
+    stopping a healthy pool keeps its grace period."""
+    executor, processes, sigterms = _pool_with_fake_workers(
+        'worker died' if broken else False, 3)
+    try:
+        # The stdlib may call terminate() more than once per worker.
+        for process in processes * 2:
+            process.terminate()
+        for sigterm in sigterms:
+            assert sigterm.call_count == 2
+        if not broken:
+            assert fake_timer.created == []
+            for process in processes:
+                process.kill.assert_not_called()
+            return
+        assert [timer.interval for timer in fake_timer.created
+               ] == [requests_process._BROKEN_POOL_STOP_GRACE_SECONDS]
+        for process in processes:
+            process.kill.assert_not_called()
+        fake_timer.created[0].fire()
+        for process in processes:
+            process.kill.assert_called_with()
+        # A worker stopped after the timer fired gets a timer of its own.
+        processes[0].terminate()
+        assert len(fake_timer.created) == 2
+    finally:
+        executor._broken = False
+        executor.shutdown()
+
+
+def test_broken_pool_kills_workers_now_if_the_grace_timer_cannot_start(
+        fake_timer):
+    """If no thread can be started (e.g. at the host's thread limit),
+    terminate() kills the workers at once instead of raising, so the stdlib
+    goes on to stop the rest of the pool."""
+    fake_timer.fail_start = True
+    executor, processes, sigterms = _pool_with_fake_workers('worker died', 3)
+    try:
+        for process in processes:
+            process.terminate()
+        for process, sigterm in zip(processes, sigterms):
+            sigterm.assert_called_once_with()
+            process.kill.assert_called_once_with()
+    finally:
+        executor._broken = False
+        executor.shutdown()
 
 
 @requires_warm_start
