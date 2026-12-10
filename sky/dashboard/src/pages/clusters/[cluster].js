@@ -54,6 +54,8 @@ import { hasAccelerator } from '@/utils/gpuUtils';
 import { isController } from '@/data/utils';
 import { trackClusterAction } from '@/lib/analytics';
 import { useLogStreamer } from '@/hooks/useLogStreamer';
+import { useContextDisplayNames } from '@/hooks/useContextDisplayNames';
+import { getInfraWithContextDisplayName } from '@/utils/infraUtils';
 import {
   Select,
   SelectContent,
@@ -309,6 +311,7 @@ function ActiveTab({
   telemetryRefreshTrigger,
   isHistoricalCluster = false,
 }) {
+  const contextDisplayNames = useContextDisplayNames();
   // Links extracted from provision logs and the latest job's tail logs,
   // matched against built-in plus admin-configured `dashboard.external_links`.
   const [clusterExtractedLinks, setClusterExtractedLinks] = useState({});
@@ -488,9 +491,17 @@ function ActiveTab({
                     // Terminated (historical) clusters use the same Infra
                     // rendering as live ones; the connector builds their
                     // `infra` as `cloud (zone-or-region)` too.
+                    // A Kubernetes context is shown by its display name, if
+                    // it has one, as in the clusters table. 25 is the length
+                    // the cluster's region is truncated to.
+                    const { infra, fullInfra } = getInfraWithContextDisplayName(
+                      clusterData,
+                      contextDisplayNames,
+                      { maxLength: 25 }
+                    );
                     const infraContent = clusterData.infra ? (
                       <NonCapitalizedTooltip
-                        content={clusterData.full_infra || clusterData.infra}
+                        content={fullInfra}
                         className="text-sm text-muted-foreground"
                       >
                         <span>
@@ -501,12 +512,9 @@ function ActiveTab({
                             {clusterData.cloud ||
                               clusterData.infra.split('(')[0].trim()}
                           </Link>
-                          {clusterData.infra.includes('(') && (
+                          {infra.includes('(') && (
                             <span>
-                              {' ' +
-                                clusterData.infra.substring(
-                                  clusterData.infra.indexOf('(')
-                                )}
+                              {' ' + infra.substring(infra.indexOf('('))}
                             </span>
                           )}
                         </span>
