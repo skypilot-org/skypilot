@@ -254,15 +254,45 @@ def test_list_accelerator_parents(registered, expected):
                               'known_unreachable_reason',
                               return_value=None), \
             mock.patch.object(kubernetes_utils,
-                              'check_credentials',
-                              return_value=(True, None)), \
-            mock.patch.object(kubernetes_utils,
                               'get_kubernetes_nodes',
                               return_value=_NODES):
             assert kubernetes_catalog.list_accelerator_parents() == expected
     finally:
         if registered:
             plugin_extensions.AcceleratorSource.unregister()
+
+
+def test_list_accelerator_parents_skips_context_with_failed_node_read():
+    bad_context = 'bad-context'
+
+    def _get_nodes(*, context, consistency):
+        del consistency
+        if context == bad_context:
+            raise exceptions.KubeAPIUnreachableError('unreachable')
+        return _NODES
+
+    plugin_extensions.AcceleratorSource.register(_list_parts)
+    try:
+        with mock.patch.object(kubernetes_catalog,
+                               '_kubernetes_enabled',
+                               return_value=True), \
+            mock.patch.object(kubernetes.Kubernetes,
+                              'existing_allowed_contexts',
+                              return_value=[bad_context, _CONTEXT]), \
+            mock.patch.object(kubernetes_utils,
+                              'known_unreachable_reason',
+                              return_value=None), \
+            mock.patch.object(kubernetes_utils,
+                              'check_credentials') as check, \
+            mock.patch.object(kubernetes_utils,
+                              'get_kubernetes_nodes',
+                              side_effect=_get_nodes):
+            assert kubernetes_catalog.list_accelerator_parents() == {
+                'A100-80GB'
+            }
+        check.assert_not_called()
+    finally:
+        plugin_extensions.AcceleratorSource.unregister()
 
 
 @pytest.mark.parametrize('registered,expected', [(True, {
