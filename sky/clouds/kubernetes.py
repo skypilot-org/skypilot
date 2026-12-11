@@ -452,8 +452,8 @@ class Kubernetes(clouds.Cloud):
         kubeconfig where the server's config does not.
 
         For managed jobs and services, checked when they are submitted: their
-        cluster launch would be refused anyway, and the controller would retry
-        it forever instead of failing. An alternative that may land elsewhere
+        cluster launch would be refused anyway, and this fails them before
+        they are queued. An alternative that may land elsewhere
         is left to the launch, which fails over to it. The kubeconfig check
         is not: on a controller it is no longer refused at launch.
         """
@@ -763,6 +763,12 @@ class Kubernetes(clouds.Cloud):
 
         if region is not None:
             regions = [r for r in regions if r.name == region]
+        # An image map with no default launches only in its contexts (see
+        # get_valid_regions_for_launchable). Skip the others before probing
+        # them, so their outages are not reported as reasons to wait.
+        if (resources is not None and resources.image_id is not None and
+                None not in resources.image_id):
+            regions = [r for r in regions if r.name in resources.image_id]
         if resources is not None:
             filtered_regions = []
             resources_required_features = resources.get_required_cloud_features(
@@ -1889,8 +1895,13 @@ class Kubernetes(clouds.Cloud):
                 return resources_utils.FeasibleResources(
                     [], [], None, unreachable_errors=unreachable_errors)
             resources = resources.copy(accelerators=None)
-            return resources_utils.FeasibleResources([resources],
-                                                     fuzzy_candidate_list, None)
+            # Unreachable contexts are kept even when another one fits: if
+            # that one is blocked later, they may still fit.
+            return resources_utils.FeasibleResources(
+                [resources],
+                fuzzy_candidate_list,
+                None,
+                unreachable_errors=unreachable_errors)
 
         def _make(instance_list):
             resource_list = []
@@ -1980,8 +1991,10 @@ class Kubernetes(clouds.Cloud):
         # We don't set the resources returned with regions, because the
         # optimizer will further find the valid region (context) for the
         # resources.
-        return resources_utils.FeasibleResources(_make([chosen_instance_type]),
-                                                 [], None)
+        return resources_utils.FeasibleResources(
+            _make([chosen_instance_type]), [],
+            None,
+            unreachable_errors=unreachable_errors)
 
     @classmethod
     def _check_single_context(cls, context: str) -> Tuple[bool, str]:
