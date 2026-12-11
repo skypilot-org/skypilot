@@ -1536,12 +1536,221 @@
       "type": "timeseries"
     },
     {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 1,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green"
+              },
+              {
+                "color": "red",
+                "value": 80
+              }
+            ]
+          },
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 12,
+        "w": 16,
+        "x": 0,
+        "y": 38
+      },
+      "id": 40,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true,
+          "sortBy": "Last *",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "12.0.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (type, kind) (sky_apiserver_process_memory_breakdown_bytes{app=\"$app\"}) / on (type) group_left sum by (type) (sky_apiserver_process_memory_breakdown_processes{app=\"$app\"})",
+          "instant": false,
+          "legendFormat": "{{type}} {{kind}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Worker Memory by Kind (avg per process)",
+      "type": "timeseries",
+      "description": "Average per process of each type, by what fills its resident memory. rss_anon, rss_file and rss_shmem add up to RSS; rss_file is loaded code and mapped files. pymalloc_arena (small Python objects; pymalloc_block is the part in live objects), malloc_allocated (live C allocations) and malloc_free (freed but not returned to the OS) are parts of rss_anon, so the lines overlap and are not stacked. Each process samples about once a minute. Source: sky_apiserver_process_memory_breakdown_bytes divided by sky_apiserver_process_memory_breakdown_processes."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 1,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green"
+              },
+              {
+                "color": "red",
+                "value": 80
+              }
+            ]
+          },
+          "unit": "none",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 12,
+        "w": 8,
+        "x": 16,
+        "y": 38
+      },
+      "id": 41,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "sortBy": "Last *",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "12.0.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (type, allocator) (sky_apiserver_process_memory_breakdown_processes{app=\"$app\"})",
+          "instant": false,
+          "legendFormat": "{{type}} ({{allocator}})",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Memory Breakdown Processes by Allocator",
+      "type": "timeseries",
+      "description": "Processes of each type that report the memory breakdown, by the allocator their malloc kinds are read from: jemalloc, glibc, or none (no malloc kinds). The averages in \"Worker Memory by Kind (avg per process)\" divide by these counts."
+    },
+    {
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 38
+        "y": 50
       },
       "id": 19,
       "panels": [],
@@ -1578,7 +1787,7 @@
         "h": 8,
         "w": 5,
         "x": 0,
-        "y": 39
+        "y": 51
       },
       "id": 28,
       "options": {
@@ -1675,7 +1884,7 @@
         "h": 8,
         "w": 12,
         "x": 5,
-        "y": 39
+        "y": 51
       },
       "id": 26,
       "options": {
@@ -1768,7 +1977,7 @@
         "h": 8,
         "w": 12,
         "x": 5,
-        "y": 47
+        "y": 59
       },
       "id": 38,
       "options": {
@@ -1868,7 +2077,7 @@
         "h": 8,
         "w": 12,
         "x": 5,
-        "y": 55
+        "y": 67
       },
       "id": 39,
       "options": {
@@ -1903,7 +2112,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 63
+        "y": 75
       },
       "id": 17,
       "panels": [],
@@ -1940,7 +2149,7 @@
         "h": 4,
         "w": 4,
         "x": 0,
-        "y": 64
+        "y": 76
       },
       "id": 31,
       "options": {
@@ -2004,7 +2213,7 @@
         "h": 4,
         "w": 4,
         "x": 4,
-        "y": 64
+        "y": 76
       },
       "id": 29,
       "options": {
@@ -2105,7 +2314,7 @@
         "h": 7,
         "w": 8,
         "x": 8,
-        "y": 64
+        "y": 76
       },
       "id": 20,
       "options": {
@@ -2204,7 +2413,7 @@
         "h": 7,
         "w": 8,
         "x": 16,
-        "y": 64
+        "y": 76
       },
       "id": 21,
       "options": {
@@ -2269,7 +2478,7 @@
         "h": 4,
         "w": 4,
         "x": 0,
-        "y": 68
+        "y": 80
       },
       "id": 32,
       "options": {
@@ -2332,7 +2541,7 @@
         "h": 4,
         "w": 4,
         "x": 4,
-        "y": 68
+        "y": 80
       },
       "id": 30,
       "options": {
@@ -2429,7 +2638,7 @@
         "h": 7,
         "w": 8,
         "x": 8,
-        "y": 71
+        "y": 83
       },
       "id": 5,
       "options": {
@@ -2528,7 +2737,7 @@
         "h": 7,
         "w": 8,
         "x": 16,
-        "y": 71
+        "y": 83
       },
       "id": 22,
       "options": {
@@ -2627,7 +2836,7 @@
         "h": 7,
         "w": 8,
         "x": 0,
-        "y": 72
+        "y": 84
       },
       "id": 7,
       "options": {
@@ -2726,7 +2935,7 @@
         "h": 7,
         "w": 8,
         "x": 8,
-        "y": 78
+        "y": 90
       },
       "id": 9,
       "options": {
@@ -2825,7 +3034,7 @@
         "h": 7,
         "w": 8,
         "x": 16,
-        "y": 78
+        "y": 90
       },
       "id": 23,
       "options": {
@@ -2924,7 +3133,7 @@
         "h": 7,
         "w": 8,
         "x": 0,
-        "y": 79
+        "y": 91
       },
       "id": 6,
       "options": {
@@ -3023,7 +3232,7 @@
         "h": 7,
         "w": 8,
         "x": 0,
-        "y": 86
+        "y": 98
       },
       "id": 10,
       "options": {
@@ -3064,7 +3273,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 93
+        "y": 105
       },
       "id": 34,
       "panels": [],
@@ -3136,7 +3345,7 @@
         "h": 8,
         "w": 10,
         "x": 0,
-        "y": 94
+        "y": 106
       },
       "id": 36,
       "options": {
@@ -3235,7 +3444,7 @@
         "h": 8,
         "w": 10,
         "x": 10,
-        "y": 94
+        "y": 106
       },
       "id": 37,
       "options": {
