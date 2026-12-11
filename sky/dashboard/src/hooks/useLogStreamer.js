@@ -8,6 +8,45 @@ const TRUNCATION_MARK = ' … [truncated]';
 // escape sequences - where the visible cap alone would never trip.
 const RAW_CARRY_FACTOR = 4;
 
+// Apply terminal carriage-return (`\r`) overwrites onto a newline-free
+// segment. A trailing `\r` keeps `line` intact and sets `pendingCr` so a
+// following `\n` (CRLF) completes the line while new visible text overwrites
+// it. Pure ANSI sequences (e.g. `\x1b[0m`) after `\r` do not overwrite.
+function applyCarriageReturns(currentLine, pendingCr, segment) {
+  if (!segment) {
+    return { line: currentLine, pendingCr };
+  }
+  if (!segment.includes('\r')) {
+    if (pendingCr) {
+      if (!stripAnsiCodes(segment)) {
+        return { line: currentLine, pendingCr: true };
+      }
+      return { line: segment, pendingCr: false };
+    }
+    return { line: currentLine + segment, pendingCr: false };
+  }
+  const parts = segment.split('\r');
+  let line = currentLine;
+  let pending = pendingCr;
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (part) {
+      if (pending) {
+        if (stripAnsiCodes(part)) {
+          line = part;
+          pending = false;
+        }
+      } else {
+        line += part;
+      }
+    }
+    if (i < parts.length - 1) {
+      pending = true;
+    }
+  }
+  return { line, pendingCr: pending };
+}
+
 /**
  * Shared log streaming hook used by both managed job and cluster pages.
  */
@@ -25,12 +64,20 @@ export function useLogStreamer({
   },
 }) {
   const [logLines, setLogLines] = useState([]);
+  const [liveLine, setLiveLine] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
   const [hasReceivedFirstChunk, setHasReceivedFirstChunk] = useState(false);
   const [progressTick, setProgressTick] = useState(0);
 
   const bufferRef = useRef([]);
   const partialLineRef = useRef('');
+  // True when the stream paused on `\r`: `\n` finishes partialLineRef as-is
+  // (CRLF), while new visible text overwrites it.
+  const pendingCrRef = useRef(false);
+  // True once the current incomplete line has seen a `\r`, so in-place
+  // updates render live while streaming.
+  const hasCrRef = useRef(false);
+  const liveLineRef = useRef(null);
   // True while discarding the tail of a line already emitted truncated.
   const overLongLineRef = useRef(false);
   const progressMapRef = useRef(new Map());
@@ -46,29 +93,48 @@ export function useLogStreamer({
   const resetState = useCallback(() => {
     bufferRef.current = [];
     partialLineRef.current = '';
+    pendingCrRef.current = false;
+    hasCrRef.current = false;
+    liveLineRef.current = null;
     overLongLineRef.current = false;
     progressMapRef.current = new Map();
     hasFirstChunkRef.current = false;
     setLogLines([]);
+    setLiveLine(null);
     setHasReceivedFirstChunk(false);
   }, []);
 
   // progressTick triggers recalc when progress updates (progressMapRef is a ref)
-  const displayLines = useMemo(
-    () => [...logLines, ...Array.from(progressMapRef.current.values())],
+  const displayLines = useMemo(() => {
+    const progressValues = Array.from(progressMapRef.current.values());
+    if (liveLine === null) {
+      return [...logLines, ...progressValues];
+    }
+    if (/\d+%\s*\|/.test(liveLine)) {
+      const processMatch = liveLine.match(/^\(([^)]+)\)/);
+      if (processMatch && progressMapRef.current.has(processMatch[1])) {
+        const merged = new Map(progressMapRef.current);
+        merged.set(processMatch[1], liveLine);
+        return [...logLines, ...Array.from(merged.values())];
+      }
+    }
+    return [...logLines, ...progressValues, liveLine];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [logLines, progressTick]
-  );
+  }, [logLines, progressTick, liveLine]);
 
   const flushBufferedLines = useCallback(() => {
-    if (bufferRef.current.length === 0) return;
-    setLogLines((prev) => {
-      const next = [...prev, ...bufferRef.current];
+    if (bufferRef.current.length > 0) {
+      const flushed = bufferRef.current;
       bufferRef.current = [];
-      return next.length > maxRenderLines
-        ? next.slice(next.length - maxRenderLines)
-        : next;
-    });
+      setLogLines((prev) => {
+        const next = [...prev, ...flushed];
+        return next.length > maxRenderLines
+          ? next.slice(next.length - maxRenderLines)
+          : next;
+      });
+    }
+    const nextLive = liveLineRef.current;
+    setLiveLine((prev) => (prev === nextLive ? prev : nextLive));
   }, [maxRenderLines]);
 
   useEffect(() => {
@@ -85,6 +151,13 @@ export function useLogStreamer({
 
     const maxRawCarryChars = maxLineChars * RAW_CARRY_FACTOR;
 
+    const clearCarry = () => {
+      partialLineRef.current = '';
+      pendingCrRef.current = false;
+      hasCrRef.current = false;
+      liveLineRef.current = null;
+    };
+
     const scheduleFlush = () => {
       if (flushTimerRef.current) return;
       flushTimerRef.current = setTimeout(() => {
@@ -98,6 +171,8 @@ export function useLogStreamer({
       if (processMatch) {
         progressMapRef.current.set(processMatch[1], line);
         setProgressTick((tick) => tick + 1);
+        const nextLive = liveLineRef.current;
+        setLiveLine((prev) => (prev === nextLive ? prev : nextLive));
         return;
       }
       // Some progress bars (e.g. data processing) do not include a process
@@ -140,26 +215,53 @@ export function useLogStreamer({
 
     const processChunk = (chunk) => {
       const parts = chunk.split('\n');
-      parts[0] = partialLineRef.current + parts[0];
-      const endsWithNewline = chunk.endsWith('\n');
-      partialLineRef.current = endsWithNewline ? '' : parts.pop() || '';
+      const trailing = parts.pop();
 
       // maxLineChars only ever applied to lines that had already arrived
       // whole, so output with no newline in it - one very long line, or a
-      // writer that only emits carriage returns - grew the carry for the
-      // length of the stream. Emit such a line once, truncated, then
-      // discard the rest of it until its newline shows up: carrying the
-      // remainder instead would both regrow the carry and make the dropped
-      // tail reappear as a line of its own.
+      // writer that never emits `\n` - grew the carry for the length of the
+      // stream. Emit such a line once, truncated, then discard the rest of it
+      // until its newline shows up: carrying the remainder instead would both
+      // regrow the carry and make the dropped tail reappear as a line of its
+      // own.
       if (overLongLineRef.current) {
         if (parts.length > 0) {
           parts.shift();
           overLongLineRef.current = false;
+          clearCarry();
         } else {
-          partialLineRef.current = '';
+          return;
         }
       }
-      const newLines = parts.filter((line) => line.trim());
+
+      const completedLines = [];
+      if (parts.length > 0) {
+        completedLines.push(
+          applyCarriageReturns(
+            partialLineRef.current,
+            pendingCrRef.current,
+            parts[0]
+          ).line
+        );
+        for (let i = 1; i < parts.length; i += 1) {
+          completedLines.push(applyCarriageReturns('', false, parts[i]).line);
+        }
+        clearCarry();
+      }
+      const newLines = completedLines.filter((line) => line.trim());
+
+      if (trailing) {
+        if (trailing.includes('\r')) {
+          hasCrRef.current = true;
+        }
+        const updated = applyCarriageReturns(
+          partialLineRef.current,
+          pendingCrRef.current,
+          trailing
+        );
+        partialLineRef.current = updated.line;
+        pendingCrRef.current = updated.pendingCr;
+      }
 
       // Bound the carry on both axes. maxLineChars is a cap on what the
       // reader sees, so measuring the raw string cuts a colour-heavy line
@@ -169,7 +271,7 @@ export function useLogStreamer({
       // Whichever bound trips, the rest of the line is dropped, so what is
       // emitted always says it was truncated.
       let forcedLine = null;
-      if (!overLongLineRef.current) {
+      if (partialLineRef.current) {
         const visible = stripAnsiCodes(partialLineRef.current);
         if (
           visible.length > maxLineChars ||
@@ -178,14 +280,21 @@ export function useLogStreamer({
           if (!shouldDropLogLine(visible)) {
             forcedLine = visible.slice(0, maxLineChars) + TRUNCATION_MARK;
           }
-          partialLineRef.current = '';
+          clearCarry();
           overLongLineRef.current = true;
+        } else if (hasCrRef.current) {
+          liveLineRef.current =
+            visible.trim() && !shouldDropLogLine(visible) ? visible : null;
         }
+      } else {
+        liveLineRef.current = null;
       }
 
       if (
         !hasFirstChunkRef.current &&
-        (newLines.length > 0 || forcedLine !== null)
+        (newLines.length > 0 ||
+          forcedLine !== null ||
+          liveLineRef.current !== null)
       ) {
         hasFirstChunkRef.current = true;
         setHasReceivedFirstChunk(true);
@@ -220,13 +329,13 @@ export function useLogStreamer({
         // The stream's last line has no trailing newline; give it the same
         // treatment as every other line rather than pushing it raw. Nothing
         // to emit if it is only the tail of an already-truncated line.
-        if (partialLineRef.current && !overLongLineRef.current) {
+        if (partialLineRef.current.trim() && !overLongLineRef.current) {
           const finalLine = finalizeLine(partialLineRef.current);
           if (finalLine !== null) {
             emitLine(finalLine);
           }
         }
-        partialLineRef.current = '';
+        clearCarry();
         overLongLineRef.current = false;
         flushBufferedLines();
         setIsLoading(false);
@@ -255,7 +364,7 @@ export function useLogStreamer({
         controllerRef.current = null;
       }
       bufferRef.current = [];
-      partialLineRef.current = '';
+      clearCarry();
       overLongLineRef.current = false;
       progressMapRef.current.clear();
     };

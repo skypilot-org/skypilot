@@ -1,4 +1,4 @@
-import { renderHook, waitFor } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
 import { useLogStreamer } from './useLogStreamer';
 
 // `streamFn` and `streamArgs` are effect dependencies, so they have to be
@@ -140,5 +140,143 @@ describe('useLogStreamer line assembly', () => {
     // maxRawCarryChars is 40 here, crossed on the fourth chunk.
     await waitFor(() => expect(result.current.lines).toHaveLength(1));
     expect(result.current.lines[0]).toBe('xxxx … [truncated]');
+  });
+});
+
+describe('useLogStreamer carriage-return handling', () => {
+  it('preserves CRLF (\\r\\n) line endings as line breaks', async () => {
+    expect(await linesFrom(['one\r\ntwo\r\nthree\r\n'])).toEqual([
+      'one',
+      'two',
+      'three',
+    ]);
+  });
+
+  it('handles CRLF split across chunk boundaries (\\r then \\n)', async () => {
+    expect(await linesFrom(['hello\r', '\nworld\r', '\n'])).toEqual([
+      'hello',
+      'world',
+    ]);
+  });
+
+  it('overwrites the current line on standalone \\r within a line', async () => {
+    expect(await linesFrom(['step 1\rstep 2\rstep 3\n', 'done\n'])).toEqual([
+      'step 3',
+      'done',
+    ]);
+  });
+
+  it('overwrites across chunk boundaries and keeps trailing \\r at EOF', async () => {
+    expect(
+      await linesFrom(['progress 10%\r', 'progress 20%\r', 'progress 30%\r'])
+    ).toEqual(['progress 30%']);
+  });
+
+  it('renders Ray Data / tqdm carriage-return progress bars cleanly', async () => {
+    const lines = await linesFrom([
+      '\x1b[36m(tokenize-abc, pid=6326)\x1b[0m Running Dataset: 1%| | 8/604\r' +
+        'Running Dataset: 3%| | 17/604\r' +
+        'Running Dataset: 4%| | 25/604\r',
+    ]);
+    expect(lines).toEqual(['Running Dataset: 4%| | 25/604']);
+  });
+
+  it('keeps the latest tick across many \\r updates without tripping maxLineChars', async () => {
+    const chunks = Array.from(
+      { length: 100 },
+      (_, i) => `Running Dataset: ${i}%|###| ${i}/100\r`
+    );
+    const lines = await linesFrom(chunks, { maxLineChars: 40 });
+    expect(lines).toEqual(['Running Dataset: 99%|###| 99/100']);
+  });
+
+  it('does not erase a line when only ANSI codes follow \\r', async () => {
+    expect(await linesFrom(['\x1b[32m100%|####\r\x1b[0m\n'])).toEqual([
+      '100%|####',
+    ]);
+  });
+
+  it('still bounds a single over-long segment before \\r', async () => {
+    const lines = await linesFrom(
+      ['a'.repeat(50) + '\r', 'ignored tail\n', 'next\n'],
+      { maxLineChars: 10 }
+    );
+    expect(lines).toEqual(['a'.repeat(10) + ' … [truncated]', 'next']);
+  });
+
+  it('updates \\r progress bars in place while streaming and commits cleanly on \\n', async () => {
+    let pushChunk;
+    let finishStream;
+    const streamFn = () =>
+      new Promise((resolve) => {
+        finishStream = resolve;
+      });
+    const controlledStreamFn = ({ onNewLog }) => {
+      pushChunk = onNewLog;
+      return streamFn();
+    };
+
+    const { result } = renderHook(() =>
+      useLogStreamer({
+        streamFn: controlledStreamFn,
+        streamArgs: STREAM_ARGS,
+        flushIntervalMs: 0,
+      })
+    );
+
+    act(() => {
+      pushChunk('(w1) 10%|#\n');
+    });
+    await waitFor(() => expect(result.current.lines).toEqual(['(w1) 10%|#']));
+
+    // In-place \r update for the same process replaces it without duplicating.
+    act(() => {
+      pushChunk('(w1) 50%|#####\r');
+    });
+    await waitFor(() =>
+      expect(result.current.lines).toEqual(['(w1) 50%|#####'])
+    );
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.hasReceivedFirstChunk).toBe(true);
+
+    // Final newline commits to progressMapRef and clears liveLine cleanly.
+    act(() => {
+      pushChunk('(w1) 100%|##########\n');
+    });
+    await waitFor(() =>
+      expect(result.current.lines).toEqual(['(w1) 100%|##########'])
+    );
+
+    // Standalone tqdm progress bar without a process prefix updates live too.
+    act(() => {
+      pushChunk('Downloading: 25%|##\r');
+    });
+    await waitFor(() =>
+      expect(result.current.lines).toEqual([
+        '(w1) 100%|##########',
+        'Downloading: 25%|##',
+      ])
+    );
+
+    act(() => {
+      pushChunk('Downloading: 75%|#######\r');
+    });
+    await waitFor(() =>
+      expect(result.current.lines).toEqual([
+        '(w1) 100%|##########',
+        'Downloading: 75%|#######',
+      ])
+    );
+
+    act(() => {
+      pushChunk('\nDone\n');
+      finishStream();
+    });
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.lines).toEqual([
+      'Downloading: 75%|#######',
+      'Done',
+      '(w1) 100%|##########',
+    ]);
   });
 });
