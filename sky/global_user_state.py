@@ -4047,6 +4047,22 @@ def update_service_account_token_last_used(token_id: str,
 
 @db_retries.retry
 @metrics_lib.time_me
+def extend_service_account_token_expiry(token_id: str,
+                                        ttl_seconds: int) -> None:
+    """Extend the DB expiry of a token that has not expired or been revoked."""
+    engine = _db_manager.get_engine()
+    now = int(time.time())
+    expires_at = now + ttl_seconds
+    table = service_account_token_table
+    with orm.Session(engine) as session:
+        session.execute(table.update().where(
+            table.c.token_id == token_id, table.c.expires_at >= now,
+            table.c.expires_at < expires_at).values(expires_at=expires_at))
+        session.commit()
+
+
+@db_retries.retry
+@metrics_lib.time_me
 def delete_service_account_token(token_id: str) -> bool:
     """Delete a service account token.
 

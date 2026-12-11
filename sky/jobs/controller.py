@@ -3935,6 +3935,27 @@ class JobController:
                 task=self._dag.tasks[task_id]))
 
 
+async def _renew_api_server_access_token(job_id: int) -> None:
+    """Renew the job's token until the job finishes."""
+    while True:
+        try:
+            token_id = await asyncio.to_thread(
+                managed_job_state.get_api_access_token_id, job_id)
+            if token_id is None:
+                return
+            status = await managed_job_state.get_status_async(job_id)
+            if status is None or status.is_terminal():
+                return
+            await asyncio.to_thread(
+                global_user_state.extend_service_account_token_expiry, token_id,
+                jobs_constants.MANAGED_JOB_TOKEN_TTL_SECONDS)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning('Failed to renew API server access token for '
+                           f'job {job_id}: {type(e).__name__}')
+        await asyncio.sleep(
+            jobs_constants.MANAGED_JOB_TOKEN_RENEWAL_INTERVAL_SECONDS)
+
+
 class ControllerManager:
     """Main loop for a job controller process.
 
@@ -4350,7 +4371,19 @@ class ControllerManager:
                 # the background.
                 task = asyncio.create_task(controller.run())
                 self.job_tasks[job_id] = task
-            await task
+            renewal_task = None
+            loaded_dag = controller.loaded_dag
+            if loaded_dag is not None and any(
+                    t.api_server_access for t in loaded_dag.tasks):
+                renewal_task = asyncio.create_task(
+                    _renew_api_server_access_token(job_id))
+            try:
+                await task
+            finally:
+                if renewal_task is not None:
+                    renewal_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await renewal_task
         except asyncio.CancelledError:
             logger.info(f'Job {job_id} was cancelled')
 
