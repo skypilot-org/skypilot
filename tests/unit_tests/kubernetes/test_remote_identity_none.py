@@ -227,23 +227,33 @@ class TestNoneIsSticky:
     }, 'projected serviceAccountToken'),
 ])
 class TestPodConfigCannotHandBackAToken:
+    # GHSA-4p22: a task pod_config may not hand a pod an API identity at all,
+    # not only under `remote_identity: NONE`. The escalation check
+    # (check_task_pod_config_no_escalation) fires before the NONE-specific
+    # refusal, so every case now raises InvalidSkyPilotConfigError; an admin
+    # who wants a fixed account pins it in the server config
+    # (`kubernetes.remote_identity`), which stays allowed.
 
     def test_refused_under_none(self, server_config, spec, key):
         server_config(_k8s(remote_identity=_NONE))
-        with pytest.raises(exceptions.InvalidCloudConfigs, match=key):
+        with pytest.raises(exceptions.InvalidSkyPilotConfigError, match=key):
             _identity(task_config=_k8s(pod_config={'spec': spec}))
 
     def test_refused_when_the_task_itself_chose_none(self, server_config, spec,
                                                      key):
         server_config({})
-        with pytest.raises(exceptions.InvalidCloudConfigs, match=key):
+        with pytest.raises(exceptions.InvalidSkyPilotConfigError, match=key):
             _identity(task_config=_k8s(remote_identity=_NONE,
                                        pod_config={'spec': spec}))
 
-    def test_accepted_without_none(self, server_config, spec, key):
-        del key
+    def test_refused_without_none(self, server_config, spec, key):
+        # Deliberate behavior change (GHSA-4p22 Sink B): naming a
+        # ServiceAccount in a task pod_config used to be accepted as an
+        # "operator-supplied account"; it now hands the requester whatever
+        # that account can do, so it is refused like every other case.
         server_config({})
-        _identity(task_config=_k8s(pod_config={'spec': spec}))
+        with pytest.raises(exceptions.InvalidSkyPilotConfigError, match=key):
+            _identity(task_config=_k8s(pod_config={'spec': spec}))
 
 
 class TestExemptions:
@@ -400,8 +410,10 @@ class TestCheckedAtSubmit:
 
     def test_a_token_pod_config_is_refused(self, server_config):
         server_config(_k8s(remote_identity=_NONE))
-        with pytest.raises(exceptions.InvalidCloudConfigs,
-                           match='would give them some'):
+        # GHSA-4p22: the escalation check fires before the NONE-specific
+        # refusal.
+        with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                           match='automountServiceAccountToken'):
             self._check(
                 _k8s(
                     pod_config={'spec': {
@@ -456,18 +468,28 @@ class TestCheckedAtSubmit:
                 skypilot_config.override_skypilot_config(client_config):
             kubernetes_cloud.Kubernetes.check_request_keeps_server_identity()
 
-    @pytest.mark.parametrize('client,match', [
-        (_k8s(remote_identity='SERVICE_ACCOUNT'), 'cannot override it'),
-        (_k8s(pod_config={'spec': {
-            'automountServiceAccountToken': True
-        }}), 'would give them some'),
-    ],
-                             ids=['remote_identity', 'pod_config'])
+    @pytest.mark.parametrize(
+        'client,exc,match',
+        [
+            (_k8s(remote_identity='SERVICE_ACCOUNT'),
+             exceptions.InvalidCloudConfigs, 'cannot override it'),
+            # GHSA-4p22: a client config may not add escalation fields to the
+            # pod_config either; the client-config check fires before the
+            # NONE-specific refusal.
+            (_k8s(pod_config={'spec': {
+                'automountServiceAccountToken': True
+            }}), exceptions.InvalidSkyPilotConfigError,
+             'automountServiceAccountToken'),
+            # GHSA-4p22: nor turn on privileged Docker-in-Docker.
+            (_k8s(enable_docker=True), exceptions.InvalidCloudConfigs,
+             'enable_docker'),
+        ],
+        ids=['remote_identity', 'pod_config', 'enable_docker'])
     def test_a_request_config_loosening_server_none_is_refused(
-            self, server_config, client, match):
+            self, server_config, client, exc, match):
         # Whatever the task: this config goes to the controller with the job.
         server_config(_k8s(remote_identity=_NONE))
-        with pytest.raises(exceptions.InvalidCloudConfigs, match=match):
+        with pytest.raises(exc, match=match):
             self._check_request(client)
 
     def test_a_request_config_that_keeps_none_passes(self, server_config):
@@ -824,10 +846,11 @@ class TestPodSpecIdentityConflicts:
             }],
         }
         assert kubernetes_utils.pod_spec_identity_conflicts(spec) == [
-            'pod_config.spec.serviceAccountName',
-            'pod_config.spec.serviceAccount',
+            'pod_config.spec.serviceAccountName=\'a\'',
+            'pod_config.spec.serviceAccount=\'a\'',
             'pod_config.spec.automountServiceAccountToken',
-            'pod_config.spec.volumes[tok] (projected serviceAccountToken)',
+            'pod_config.spec.volumes[tok] (projected '
+            'serviceAccountToken=[{\'path\': \'token\'}])',
         ]
 
     def test_none_for_a_plain_spec(self):

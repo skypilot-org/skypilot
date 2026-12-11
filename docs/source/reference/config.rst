@@ -2201,9 +2201,11 @@ installs the ``docker`` CLI and ``docker buildx`` plugin.
 Accepted values:
 
 - ``true`` or ``ALL`` — Full Docker access (build, push, and ``docker run``).
-  Requires ``privileged: true`` permission on the cluster.
+  Requires ``privileged: true`` permission on the cluster. On a SkyPilot API
+  server this can only be enabled by an admin, in the server's own config; a
+  task or client config cannot turn it on.
 - ``BUILD`` — Build and push images only (via ``docker buildx build``). Does
-  not require privileged permissions.
+  not require privileged permissions, so it stays settable per task.
 - ``false`` (default) — Docker is not injected.
 
 Simple form:
@@ -2222,7 +2224,9 @@ Detailed form with a persistent cache volume:
        mode: ALL            # or BUILD
        cache_volume: my-builder-cache  # SkyPilot volume name
 
-This can also be set per-task in the task YAML's ``config`` field:
+This can also be set per-task in the task YAML's ``config`` field — ``BUILD``
+anywhere, and ``true``/``ALL`` only where the server's own config already
+enables it:
 
 .. code-block:: yaml
 

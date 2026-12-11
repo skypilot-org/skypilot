@@ -2566,8 +2566,9 @@ class TestKubernetesSecurityContext(unittest.TestCase):
     """Test cases for Kubernetes security context handling."""
 
     @patch('sky.skypilot_config.get_effective_region_config')
+    @patch('sky.skypilot_config.get_server_region_config')
     def test_user_security_context_merged_with_ipc_lock_capability(
-            self, mock_get_cloud_config_value):
+            self, mock_get_server_config, mock_get_cloud_config_value):
         """Test that user-specified securityContext is correctly merged with IPC_LOCK capability."""
 
         # Create a YAML structure with IPC_LOCK capability set
@@ -2617,6 +2618,10 @@ class TestKubernetesSecurityContext(unittest.TestCase):
             return kwargs.get('default_value')
 
         mock_get_cloud_config_value.side_effect = _side_effect
+        # The server's own config is the same file locally, so the
+        # server-vs-effective diff (GHSA-4p22) sees no client-introduced
+        # fields.
+        mock_get_server_config.side_effect = _side_effect
 
         # Call the combine_pod_config_fields function
         combined_yaml_obj = kubernetes_utils.combine_pod_config_fields(
@@ -2643,8 +2648,9 @@ class TestKubernetesSecurityContext(unittest.TestCase):
         self.assertIn('NET_RAW', drop_capabilities)
 
     @patch('sky.skypilot_config.get_effective_region_config')
+    @patch('sky.skypilot_config.get_server_region_config')
     def test_user_security_context_without_ipc_lock_capability(
-            self, mock_get_cloud_config_value):
+            self, mock_get_server_config, mock_get_cloud_config_value):
         """Test that user-specified securityContext works when IPC_LOCK capability is not needed."""
 
         # Create a YAML structure without IPC_LOCK capability
@@ -2688,6 +2694,10 @@ class TestKubernetesSecurityContext(unittest.TestCase):
             return kwargs.get('default_value')
 
         mock_get_cloud_config_value.side_effect = _side_effect
+        # The server's own config is the same file locally, so the
+        # server-vs-effective diff (GHSA-4p22) sees no client-introduced
+        # fields.
+        mock_get_server_config.side_effect = _side_effect
 
         # Call the combine_pod_config_fields function
         combined_yaml_obj = kubernetes_utils.combine_pod_config_fields(
@@ -5241,6 +5251,9 @@ class TestKubernetesOciRoceHostNetworkOptOut(unittest.TestCase):
                    side_effect=lambda cloud, keys, region, default_value=None,
                    override_configs=None: region_config.get(
                        (cloud,) + keys, default_value)), \
+             patch('sky.skypilot_config.get_server_region_config',
+                   side_effect=lambda cloud, keys,
+                   region=None: region_config.get((cloud,) + keys)), \
              patch('sky.provision.kubernetes.network_utils.get_port_mode'
                   ) as mock_pm, \
              patch('sky.catalog.get_image_id_from_tag',
@@ -5454,6 +5467,9 @@ class TestKubernetesRdmaMode(unittest.TestCase):
                    side_effect=lambda cloud, keys, region, default_value=None,
                    override_configs=None: region_config.get(
                        (cloud,) + keys, default_value)), \
+             patch('sky.skypilot_config.get_server_region_config',
+                   side_effect=lambda cloud, keys,
+                   region=None: region_config.get((cloud,) + keys)), \
              patch('sky.provision.kubernetes.network_utils.get_port_mode'
                   ) as mock_pm, \
              patch('sky.catalog.get_image_id_from_tag',

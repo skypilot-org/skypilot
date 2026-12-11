@@ -5624,6 +5624,195 @@ def inject_docker_cache_volume(
                 })
 
 
+# Capabilities a task/requester-supplied pod_config may add: the Kubernetes
+# Pod Security Standards baseline add-list, plus IPC_LOCK, which RDMA /
+# InfiniBand workloads (and SkyPilot's own template) need to pin registration
+# memory. Everything else (SYS_ADMIN, NET_ADMIN, SYS_PTRACE, ...) can reach
+# the node or other tenants.
+_TASK_ALLOWED_CAPABILITIES = frozenset({
+    'AUDIT_WRITE',
+    'CHOWN',
+    'DAC_OVERRIDE',
+    'FOWNER',
+    'FSETID',
+    'IPC_LOCK',
+    'KILL',
+    'MKNOD',
+    'NET_BIND_SERVICE',
+    'SETFCAP',
+    'SETGID',
+    'SETPCAP',
+    'SETUID',
+    'SYS_CHROOT',
+})
+
+
+def task_pod_config_escalation_violations(
+        pod_config: Dict[str, Any]) -> List[str]:
+    """The privilege-escalation fields present in a ``pod_config``'s spec.
+
+    The strings qualify by value or name where two configs could set the same
+    field differently (nodeName, serviceAccountName, capabilities), so that
+    ``check_client_pod_config_no_escalation`` can tell an admin's own setting
+    from one a requester layered on top of it.
+    """
+    spec = (pod_config or {}).get('spec') or {}
+    if not isinstance(spec, dict):
+        # Schema validity is checked separately by check_pod_config(); nothing
+        # to scan here for a malformed spec.
+        return []
+    violations: List[str] = []
+
+    # Pinning to an arbitrary node bypasses the scheduler and its placement
+    # controls (e.g. landing on a control-plane node).
+    if spec.get('nodeName'):
+        violations.append(f'pod_config.spec.nodeName={spec["nodeName"]!r}')
+    # Sharing host namespaces exposes host processes / network / IPC.
+    for key in ('hostNetwork', 'hostPID', 'hostIPC'):
+        if spec.get(key) is True:
+            violations.append(f'pod_config.spec.{key}')
+    # hostPath mounts arbitrary node paths (e.g. '/') into the pod. The
+    # violation carries the whole hostPath dict: volumes patch-merge by
+    # name, so a requester must not redefine an admin's volume name with a
+    # different path (GHSA-4p22).
+    for volume in spec.get('volumes') or []:
+        if isinstance(volume, dict) and volume.get('hostPath'):
+            name = volume.get('name', '<unnamed>')
+            violations.append(f'pod_config.spec.volumes[{name}].hostPath='
+                              f'{volume["hostPath"]!r}')
+
+    # Pod-level securityContext running as root.
+    pod_sc = spec.get('securityContext') or {}
+    if isinstance(pod_sc, dict) and pod_sc.get('runAsUser') == 0:
+        violations.append('pod_config.spec.securityContext.runAsUser=0')
+
+    # Per-container escalation, across every container kind.
+    def _check_containers(containers: Any, kind: str) -> None:
+        for ctr in containers or []:
+            if not isinstance(ctr, dict):
+                continue
+            name = ctr.get('name', '<unnamed>')
+            sc = ctr.get('securityContext') or {}
+            if not isinstance(sc, dict):
+                continue
+            base = f'pod_config.spec.{kind}[{name}].securityContext'
+            if sc.get('privileged') is True:
+                violations.append(f'{base}.privileged')
+            if sc.get('allowPrivilegeEscalation') is True:
+                violations.append(f'{base}.allowPrivilegeEscalation')
+            caps = sc.get('capabilities') or {}
+            if isinstance(caps, dict) and caps.get('add'):
+                added = [
+                    str(cap)
+                    for cap in caps['add']
+                    if str(cap).upper() not in _TASK_ALLOWED_CAPABILITIES
+                ]
+                if added:
+                    violations.append(
+                        f'{base}.capabilities.add[{",".join(added)}]')
+            if sc.get('runAsUser') == 0:
+                violations.append(f'{base}.runAsUser=0')
+
+    _check_containers(spec.get('containers'), 'containers')
+    _check_containers(spec.get('initContainers'), 'initContainers')
+    _check_containers(spec.get('ephemeralContainers'), 'ephemeralContainers')
+
+    # Attaching or re-mounting a ServiceAccount identity (e.g. the API
+    # server's own skypilot-api-sa, whose ClusterRole holds cluster-wide
+    # RBAC) would run the pod under that identity -- a cluster takeover
+    # (GHSA-4p22 Sink B). These are the same fields `remote_identity: NONE`
+    # refuses, so reuse that list. `remote_identity` itself is guarded
+    # separately (Kubernetes._refuse_task_fixed_service_account).
+    violations.extend(pod_spec_identity_conflicts(spec))
+    return violations
+
+
+def check_task_pod_config_no_escalation(pod_config: Dict[str, Any]) -> None:
+    """Rejects privilege-escalating fields in a *task-supplied* pod_config.
+
+    A task's ``config.kubernetes.pod_config`` is untrusted input: the API
+    server merges it into the pod it then creates with its own Kubernetes
+    credentials. Without a check, a plain ``user``-role caller could set
+    ``privileged`` + ``hostPath: /`` + ``nodeName`` and land a pod that is
+    root on a node (GHSA-4p22). This rejects the dangerous fields, mirroring
+    the Kubernetes Pod Security Standards baseline/restricted profiles.
+
+    Only the untrusted task override is passed here -- never the merged
+    result and never the trusted server-global ``kubernetes.pod_config``,
+    which SkyPilot admins legitimately use to emit ``privileged`` (FUSE
+    daemonset) and ``hostPath`` (volumes feature). Benign fields
+    (tolerations, nodeSelector, resources, imagePullSecrets, ...) are not
+    listed and pass through untouched.
+
+    Raises:
+        exceptions.InvalidSkyPilotConfigError: if any escalation field is set.
+    """
+    violations = task_pod_config_escalation_violations(pod_config)
+    if violations:
+        raise exceptions.InvalidSkyPilotConfigError(
+            'The task config.kubernetes.pod_config contains fields that '
+            'would let the task pod escalate to the node / host or run under '
+            'another identity, which is not allowed for task-supplied '
+            'overrides: ' + ', '.join(violations) +
+            '. These fields are only permitted in the admin-managed '
+            'server-global kubernetes.pod_config. Remove them, or use the '
+            'dedicated features (e.g. volumes) instead.')
+
+
+def check_client_pod_config_no_escalation(
+        effective_pod_config: Dict[str, Any],
+        server_pod_config: Dict[str, Any]) -> None:
+    """Rejects escalation fields a requester's config layered over the
+    server's own pod_config.
+
+    On the API server, the loaded config during a request already carries the
+    requester's client config (``override_skypilot_config`` in the request
+    executor), and ``kubernetes.pod_config`` is not among the skipped client
+    override keys -- so the "server-global" pod_config is not fully trusted
+    either (GHSA-4p22). This diffs the effective pod_config against the
+    server's own (``get_server_region_config``) and rejects escalation fields
+    the requester introduced or changed. A field the admin's own config
+    already sets, with the same value, is left alone.
+
+    Raises:
+        exceptions.InvalidSkyPilotConfigError: if the requester's layer
+            introduced or changed an escalation field.
+    """
+    server_violations = set(
+        task_pod_config_escalation_violations(server_pod_config))
+    extra = [
+        violation for violation in task_pod_config_escalation_violations(
+            effective_pod_config) if violation not in server_violations
+    ]
+    if extra:
+        raise exceptions.InvalidSkyPilotConfigError(
+            'Your SkyPilot config\'s kubernetes.pod_config contains fields '
+            'that would let the task pod escalate to the node / host or run '
+            'under another identity: ' + ', '.join(extra) +
+            '. These fields can only be set by an admin, in the API server\'s '
+            'config. Remove them from your ~/.sky/config.yaml, or use the '
+            'dedicated features (e.g. volumes) instead.')
+
+
+def check_request_pod_config_no_escalation(context: Optional[str]) -> None:
+    """Submit-time counterpart of the client-config pod_config check.
+
+    For managed jobs and services, the requester's config travels with the
+    request and is read as the controller's server config, so the launch-time
+    diff in ``resolve_effective_pod_config`` cannot tell the layers apart
+    there. This runs on the main API server, where they are still distinct
+    (GHSA-4p22).
+    """
+    effective = skypilot_config.get_effective_region_config(
+        cloud='kubernetes',
+        region=context,
+        keys=('pod_config',),
+        default_value={})
+    server = skypilot_config.get_server_region_config(
+        cloud='kubernetes', keys=('pod_config',), region=context) or {}
+    check_client_pod_config_no_escalation(effective, server)
+
+
 def resolve_effective_pod_config(
     cluster_config_overrides: Dict[str, Any],
     cloud: Optional[clouds.Cloud] = None,
@@ -5648,12 +5837,26 @@ def resolve_effective_pod_config(
         region=context_str,
         keys=('pod_config',),
         default_value={})
+    # The loaded config on the API server already carries the requester's
+    # client config (override_skypilot_config in the request executor), and
+    # pod_config is not among the skipped client-override keys -- so
+    # kubernetes_config is not fully trusted either. Diff it against the
+    # server's own pod_config and reject escalation fields the requester
+    # introduced or changed (GHSA-4p22). Off-server the two reads come from
+    # the same config, so this is a no-op for local use.
+    server_pod_config = skypilot_config.get_server_region_config(
+        cloud=cloud_str, keys=('pod_config',), region=context_str) or {}
+    check_client_pod_config_no_escalation(kubernetes_config, server_pod_config)
     override_pod_config = config_utils.get_cloud_config_value_from_dict(
         dict_config=cluster_config_overrides,
         cloud=cloud_str,
         region=context_str,
         keys=('pod_config',),
         default_value={})
+    # The task override is untrusted: reject privilege-escalating fields
+    # before folding it into the pod the API server creates with its own
+    # credentials (GHSA-4p22).
+    check_task_pod_config_no_escalation(override_pod_config)
     config_utils.merge_k8s_configs(kubernetes_config, override_pod_config)
     return kubernetes_config
 
@@ -5665,16 +5868,25 @@ def pod_spec_identity_conflicts(spec: Dict[str, Any]) -> List[str]:
     whether NONE can apply share this one list.
     """
     conflicts = [
-        f'pod_config.spec.{key}' for key in ('serviceAccountName',
-                                             'serviceAccount') if key in spec
+        f'pod_config.spec.{key}={spec[key]!r}' for key in ('serviceAccountName',
+                                                           'serviceAccount')
+        if key in spec
     ]
     if spec.get('automountServiceAccountToken') is True:
         conflicts.append('pod_config.spec.automountServiceAccountToken')
     for volume in spec.get('volumes') or []:
         sources = (volume.get('projected') or {}).get('sources') or []
-        if any('serviceAccountToken' in src for src in sources):
+        # The token projection is part of the violation string: volumes
+        # patch-merge by name, so a requester must not redefine an admin's
+        # volume name with a different projection (e.g. audience).
+        tokens = [
+            src['serviceAccountToken']
+            for src in sources
+            if 'serviceAccountToken' in src
+        ]
+        if tokens:
             conflicts.append(f'pod_config.spec.volumes[{volume.get("name")}]'
-                             ' (projected serviceAccountToken)')
+                             f' (projected serviceAccountToken={tokens!r})')
     return conflicts
 
 

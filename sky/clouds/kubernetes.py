@@ -415,6 +415,149 @@ class Kubernetes(clouds.Cloud):
             raise exceptions.InvalidCloudConfigs(refusal)
 
     @classmethod
+    def _refuse_task_fixed_service_account(
+            cls, context: Optional[str],
+            cluster_config_overrides: Optional[Dict[str, Any]]) -> None:
+        """Raises if an untrusted config layer names a fixed ServiceAccount.
+
+        A ``remote_identity`` value that is not one of the
+        ``RemoteIdentityOptions`` enums is a literal Kubernetes ServiceAccount
+        name, which becomes the pod's ``serviceAccountName``. A task could name
+        the API server's own account (e.g. ``skypilot-api-sa``), whose
+        ClusterRole holds cluster-wide RBAC, and run the pod under it -- a
+        cluster takeover (GHSA-4p22 Sink B).
+
+        Only the trusted server/workspace config may pin a specific account
+        (this is the documented minimum-permissions hardening, which sets
+        ``remote_identity: <release>-api-sa`` in the API server's own config).
+        An untrusted layer -- a task's ``config`` override or a client's
+        request config -- may not introduce or change a fixed account; the
+        safe enum identities (SERVICE_ACCOUNT / NONE / ...) are unaffected.
+        The trust decision is the server-vs-effective comparison, not the
+        caller's role, so it holds even where user management (RBAC) is off.
+
+        Checked both at submit time (via
+        ``check_{request,task}_keeps_server_identity``) and at launch time (in
+        ``make_deploy_resources_variables``): on a controller the task config
+        is read as the server config, so the comparison is only meaningful on
+        the main API server, where the task config is still an override.
+
+        Raises:
+            exceptions.InvalidCloudConfigs: if an untrusted layer names one.
+        """
+        enum_values = {opt.value for opt in schemas.RemoteIdentityOptions}
+        default = schemas.get_default_remote_identity('kubernetes')
+        requested = _match_remote_identity(
+            skypilot_config.get_effective_workspace_region_config(
+                cloud='kubernetes',
+                region=context,
+                keys=('remote_identity',),
+                default_value=default,
+                override_configs=cluster_config_overrides), context)
+        if requested is None or requested in enum_values:
+            # A safe managed identity (SERVICE_ACCOUNT / NONE / ...), not a
+            # literal account name.
+            return
+        if requested == cls._server_remote_identity(context):
+            # The trusted server/workspace config pinned this exact account;
+            # no untrusted layer introduced or changed it.
+            return
+        raise exceptions.InvalidCloudConfigs(
+            f'`remote_identity: {requested}` names a specific Kubernetes '
+            'ServiceAccount, which would run your task pod under that '
+            'identity. A ServiceAccount can only be pinned in the API '
+            'server config, not in a task or request override.')
+
+    @classmethod
+    def check_resources_no_fixed_service_account(
+            cls, resources: 'resources_lib.Resources') -> None:
+        """Raises if `resources`, pinned to Kubernetes, has a non-admin config
+        naming a fixed ServiceAccount (GHSA-4p22 Sink B).
+
+        Submit-time counterpart of the launch-time check, mirroring
+        ``check_resources_keep_server_none``.
+        """
+        cloud = resources.cloud
+        if not isinstance(cloud, Kubernetes):
+            return
+        if isinstance(resources.kubernetes_identity, str):
+            # SkyPilot's own fixed identity for a cluster it launches for
+            # itself (execution.launch's _kubernetes_identity), never user
+            # code.
+            return
+        if resources.region is not None:
+            contexts: List[Optional[str]] = [resources.region]
+        else:
+            try:
+                contexts = list(type(cloud).existing_allowed_contexts())
+            except Exception:  # pylint: disable=broad-except
+                # e.g. no kubernetes package: the launch reports it. On a
+                # controller this submit-time check is the only gate (at
+                # launch time there the task config is read as the server
+                # config), so make the skip visible rather than silent.
+                logger.warning(
+                    'Could not list allowed Kubernetes contexts; skipping '
+                    'the fixed-ServiceAccount submit-time check for '
+                    'resources not pinned to a context. The launch-time '
+                    'check still applies on the main API server.')
+                return
+        for context in contexts:
+            cls._refuse_task_fixed_service_account(
+                context, resources.cluster_config_overrides)
+
+    @classmethod
+    def _refuse_untrusted_enable_docker(
+            cls, context: Optional[str],
+            cluster_config_overrides: Optional[Dict[str, Any]]) -> None:
+        """Raises if an untrusted layer turns on privileged Docker-in-Docker.
+
+        ``kubernetes.enable_docker: true`` (ALL) adds a ``privileged: true``
+        DinD sidecar whose socket the main container can use to reach the
+        node's root filesystem -- the same node-root outcome as the
+        ``privileged`` field rejected in task pod_configs (GHSA-4p22). Only
+        the server's own config may enable it (an admin opting a context
+        in); every task there may then use it. ``BUILD`` (rootless BuildKit,
+        unprivileged) stays available to every task.
+
+        Checked at launch time (the consumption site in
+        make_deploy_resources_variables) and at submit time
+        (check_request_keeps_server_identity): a task's own override is
+        still an override on a controller, but a client config merged into
+        the request is read as the server config there, so only the
+        submit-time check can tell that layer apart.
+
+        Raises:
+            exceptions.InvalidCloudConfigs: if an untrusted layer would turn
+                on privileged Docker-in-Docker.
+        """
+        try:
+            server_cfg = kubernetes_utils.normalize_enable_docker_config(
+                skypilot_config.get_server_region_config(
+                    cloud='kubernetes', keys=('enable_docker',),
+                    region=context))
+            effective_cfg = kubernetes_utils.normalize_enable_docker_config(
+                skypilot_config.get_effective_region_config(
+                    cloud='kubernetes',
+                    region=context,
+                    keys=('enable_docker',),
+                    default_value=None,
+                    override_configs=cluster_config_overrides))
+        except ValueError:
+            # Invalid value: the config schema check / the launch's own
+            # normalize call reports it with the full context.
+            return
+        all_mode = kubernetes_utils.DockerMode.ALL
+        if (effective_cfg is not None and effective_cfg.mode == all_mode and
+            (server_cfg is None or server_cfg.mode != all_mode)):
+            raise exceptions.InvalidCloudConfigs(
+                '`kubernetes.enable_docker: true` (ALL) adds a privileged '
+                'Docker-in-Docker sidecar, which would let the task pod '
+                'reach the node as root. Privileged Docker can only be '
+                'enabled by an admin, in the API server\'s config. Use '
+                '`enable_docker: BUILD` (rootless BuildKit) for docker '
+                'builds instead.')
+
+    @classmethod
     def check_request_keeps_server_identity(cls) -> None:
         """Raises if the request's own config loosens a NONE the server's
         config set for an allowed context, or uploads the server's kubeconfig
@@ -433,6 +576,16 @@ class Kubernetes(clouds.Cloud):
             return  # e.g. no kubernetes package: nothing to launch there.
         none = schemas.RemoteIdentityOptions.NONE.value
         for context in contexts:
+            # A non-admin request may not name the API server's own
+            # ServiceAccount (GHSA-4p22 Sink B).
+            cls._refuse_task_fixed_service_account(context, None)
+            # Nor add escalation fields to the pod_config through the
+            # client config this request merged in: on a controller the
+            # request config is read as the server config, so the
+            # launch-time diff cannot tell the layers apart there.
+            kubernetes_utils.check_request_pod_config_no_escalation(context)
+            # Nor turn on privileged Docker-in-Docker (GHSA-4p22).
+            cls._refuse_untrusted_enable_docker(context, None)
             if cls._server_remote_identity(context) != none:
                 continue
             requested = _match_remote_identity(
@@ -460,6 +613,8 @@ class Kubernetes(clouds.Cloud):
         for resources in task.resources:
             cls._refuse_loosening_kubeconfig_upload(
                 resources.cluster_config_overrides)
+        for resources in task.resources:
+            cls.check_resources_no_fixed_service_account(resources)
         errors = []
         for resources in task.resources:
             try:
@@ -1319,6 +1474,12 @@ class Kubernetes(clouds.Cloud):
                 if is_controller else
                 kubernetes_utils.DEFAULT_SERVICE_ACCOUNT_NAME)
         else:
+            # A fixed, literal ServiceAccount name. Verify it came from the
+            # trusted server config, not an untrusted task override naming an
+            # arbitrary account such as the API server's own skypilot-api-sa
+            # (GHSA-4p22 Sink B). No-op for a server/workspace-pinned account.
+            self._refuse_task_fixed_service_account(
+                context, resources.cluster_config_overrides)
             # An operator-supplied account owns its own permissions; SkyPilot
             # creates and reconciles nothing for it, controller or not.
             is_controller = False
@@ -1830,7 +1991,11 @@ class Kubernetes(clouds.Cloud):
                 default_value=None,
                 override_configs=resources.cluster_config_overrides))
 
-        # Docker sidecar (DinD / BuildKit) support.
+        # Docker sidecar (DinD / BuildKit) support. Privileged
+        # Docker-in-Docker (ALL) is admin-only (GHSA-4p22); BUILD (rootless
+        # BuildKit) stays available to every task.
+        self._refuse_untrusted_enable_docker(context,
+                                             resources.cluster_config_overrides)
         raw_docker_cfg = skypilot_config.get_effective_region_config(
             cloud='kubernetes',
             region=context,

@@ -53,10 +53,10 @@ Why sandboxes with SkyPilot
 * **Sandbox-to-sandbox networking:** sandboxes can't reach each other unless a
   sandbox explicitly exposes ports with ``ports=``, which peers then dial via
   stable endpoints that survive pod replacement.
-* **Docker-in-Docker:** pass ``enable_docker=True`` to run ``docker build``,
-  ``docker run``, and ``docker compose`` inside a sandbox, with any base image;
-  the daemon runs in a privileged sidecar while the container your code runs in
-  stays unprivileged.
+* **Docker-in-Docker:** pass ``enable_docker='BUILD'`` to run ``docker
+  build`` inside a sandbox with a rootless sidecar, or ``enable_docker=True``
+  for a full Docker daemon (a privileged sidecar; on a shared API server,
+  enabled by an admin).
 * **Stronger isolation with gVisor:** on GKE, run sandbox pods on the gVisor
   runtime to add a kernel-level isolation boundary around untrusted code, on
   top of the per-pod isolation you get by default.
@@ -451,20 +451,32 @@ Docker-in-Docker
 ----------------
 
 Run ``docker build``, ``docker run``, and ``docker compose`` **inside** a
-sandbox, with any base image. It is a one-flag opt-in: pass
-``enable_docker=True``. The Docker daemon runs in a separate privileged
-sidecar and the ``docker`` CLI is injected automatically, so the container
-your code runs in stays unprivileged and your image needs no changes.
+sandbox, with any base image. The ``docker`` CLI is injected automatically,
+so the container your code runs in needs no changes.
+
+- ``enable_docker='BUILD'`` injects a **rootless** BuildKit sidecar: ``docker
+  build`` and pushes work, no privileged container is involved, and every
+  user can opt in per launch.
+- ``enable_docker=True`` (or ``'ALL'``) runs a full Docker daemon in a
+  **privileged** sidecar, so ``docker run`` works too. On a SkyPilot API
+  server this is enabled by an admin, in the server's
+  ``kubernetes.enable_docker`` config — a task or client config cannot turn
+  it on. On a local SkyPilot install it remains a one-flag opt-in.
 
 .. code-block:: python
 
    import sky.sandbox
 
-   # Ad-hoc launch (fresh pod, cold start).
+   # Builds only (rootless BuildKit sidecar; works for every user).
    sb = sky.sandbox.create(name='dev', image='ubuntu:22.04',
+                           enable_docker='BUILD')
+   sb.exec('docker', 'build', '-t', 'app', '/src').wait()
+
+   # Full Docker daemon (privileged sidecar; on a shared API server the
+   # admin enables kubernetes.enable_docker in the server config first).
+   sb = sky.sandbox.create(name='full', image='ubuntu:22.04',
                            enable_docker=True)
    sb.exec('docker', 'run', '--rm', 'hello-world').wait()
-   sb.exec('docker', 'build', '-t', 'app', '/src').wait()
 
    # Or bake Docker into a warm pool to keep sub-second launches.
    sky.sandbox.create_pool(name='docker-pool', image='ubuntu:22.04',
@@ -473,13 +485,14 @@ your code runs in stays unprivileged and your image needs no changes.
 
 ``enable_docker`` on ``create()`` applies to ad-hoc launches only (pass
 ``image=``); a warm pool's Docker support is fixed at pool creation, so pass
-``enable_docker=True`` to ``create_pool`` instead.
+``enable_docker=`` to ``create_pool`` instead.
 
 .. note::
 
-   The target cluster must admit privileged pods (for the Docker daemon
-   sidecar). Clusters that enforce a no-privileged policy, such as GKE
-   Autopilot, reject the launch.
+   ``enable_docker=True``/``'ALL'`` requires the target cluster to admit
+   privileged pods (for the Docker daemon sidecar); clusters that enforce a
+   no-privileged policy, such as GKE Autopilot, reject the launch.
+   ``enable_docker='BUILD'`` needs no privileged pods.
 
 Stronger isolation with gVisor on GKE
 -------------------------------------
