@@ -95,6 +95,30 @@ except ValueError:
 # Acquire the cluster-wide lock. kubectl create is atomic, so the first run
 # to create the configmap wins; everyone else waits. A lock older than
 # LOCK_STALE_AGE (holder died without releasing) is deleted and retried.
+# Remove exactly this tag from the kind node. crictl rmi resolves the tag to
+# an image and deletes every tag of it, and two runs of the same checkout can
+# build the same image, so it could delete another run's tag.
+remove_kind_image_tag() {
+    local ref="$1"
+    case "$ref" in
+        */*) case "${ref%%/*}" in *.*|*:*|localhost) ;; *) ref="docker.io/$ref" ;; esac ;;
+        *) ref="docker.io/library/$ref" ;;
+    esac
+    docker exec skypilot-control-plane ctr -n k8s.io images rm "$ref" >/dev/null 2>&1 || true
+}
+
+# Delete what runs that died without cleanup left behind. Only the lock holder
+# deploys, so while we hold it any other skypilot-okta-* namespace is
+# abandoned, and its ingresses would keep claiming the shared hosts.
+remove_abandoned_runs() {
+    local ns
+    for ns in $(kubectl get namespaces -o name 2>/dev/null | sed 's|namespace/||' | grep '^skypilot-okta-' | grep -vx "$NAMESPACE"); do
+        echo "Removing abandoned okta run namespace $ns..."
+        kubectl delete ingress --all -n "$ns" --ignore-not-found=true || return 1
+        kubectl delete namespace "$ns" --ignore-not-found=true --wait=false >/dev/null || return 1
+    done
+}
+
 acquire_lock() {
     echo "Acquiring cluster lock $LOCK_NAME (owner $RUN_ID)..."
     local deadline=$(( $(date +%s) + LOCK_MAX_WAIT ))
@@ -188,7 +212,7 @@ cleanup() {
     # skypilot images) from the kind node and the host Docker daemon
     if [[ "$DOCKER_IMAGE_IS_RUN_SCOPED" == "true" ]]; then
         echo "Removing image $DOCKER_IMAGE..."
-        docker exec skypilot-control-plane crictl rmi "$DOCKER_IMAGE" 2>/dev/null || true
+        remove_kind_image_tag "$DOCKER_IMAGE"
         docker image rm "$DOCKER_IMAGE" 2>/dev/null || true
     fi
 
@@ -279,7 +303,7 @@ echo "✅ Docker image built successfully"
 # Remove this run's previous image (exactly $DOCKER_IMAGE) so the tag cannot
 # point at an older build; never touch other runs' skypilot images.
 echo "Removing old $DOCKER_IMAGE image from kind cluster (if present)..."
-docker exec skypilot-control-plane crictl rmi "$DOCKER_IMAGE" 2>/dev/null || true
+remove_kind_image_tag "$DOCKER_IMAGE"
 echo "✅ Old image removed from kind cluster"
 
 # Load the image into kind cluster
@@ -344,6 +368,7 @@ docker exec skypilot-control-plane crictl images | grep -E "(skypilot|local)" ||
 # controller and before deploying. Everything above (image build, load,
 # layer check, helm dependencies) is per-run and safe to do in parallel.
 acquire_lock || exit 1
+remove_abandoned_runs || { echo "❌ Failed to remove an abandoned okta run"; exit 1; }
 
 # Disable nginx ingress admission webhook to allow snippet annotations
 echo "Disabling nginx ingress admission webhook to allow OAuth2 proxy snippet annotations..."
