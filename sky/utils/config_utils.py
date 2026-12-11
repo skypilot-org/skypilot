@@ -1,5 +1,6 @@
 """Utilities for nested config."""
 import copy
+import json
 from typing import Any, Dict, List, Optional, Tuple
 
 from sky import exceptions
@@ -541,37 +542,42 @@ def _merge_node_selector_terms(
     # Remove duplicate and logically absorbed superset terms so re-merging an
     # already-merged multi-term config (e.g. on cluster relaunch) is idempotent:
     # (A OR B) AND (A OR B) -> A OR (A AND B) OR (B AND A) OR B -> A OR B.
-    def _subsumes(weaker: Dict[str, Any], stronger: Dict[str, Any]) -> bool:
-        for field, val in weaker.items():
+    # Pre-encode each term as a frozenset of canonical clause tokens so exact
+    # deduplication is O(N) and subsumption checks use C-level set.issubset,
+    # ordered by ascending clause count (only a smaller term can subsume a
+    # larger one).
+    def _term_clauses(term: Dict[str, Any]) -> frozenset:
+        clauses = []
+        for field, val in term.items():
             if val is None or (isinstance(val, list) and not val):
                 continue
-            if field not in stronger:
-                return False
-            other_val = stronger[field]
             if isinstance(val, list):
-                if not isinstance(other_val, list):
-                    return False
-                if not all(item in other_val for item in val):
-                    return False
-            elif val != other_val:
-                return False
-        return True
+                for item in val:
+                    clauses.append(
+                        (field, 'list', json.dumps(item, sort_keys=True)))
+            else:
+                clauses.append((field, 'scalar', json.dumps(val,
+                                                            sort_keys=True)))
+        return frozenset(clauses)
 
-    reduced_terms: List[Dict[str, Any]] = []
+    seen_sigs: set = set()
+    unique_terms: List[Tuple[int, frozenset, Dict[str, Any]]] = []
     for idx, term in enumerate(merged_terms):
-        absorbed = False
-        for other_idx, other in enumerate(merged_terms):
-            if other_idx == idx:
-                continue
-            if _subsumes(other, term):
-                # Drop term if strictly subsumed by another term, or if
-                # equivalent to an earlier term (preserve first occurrence).
-                if not _subsumes(term, other) or other_idx < idx:
-                    absorbed = True
-                    break
-        if not absorbed:
-            reduced_terms.append(term)
-    return reduced_terms
+        sig = _term_clauses(term)
+        if sig in seen_sigs:
+            continue
+        seen_sigs.add(sig)
+        unique_terms.append((idx, sig, term))
+
+    kept_by_size: List[Tuple[int, frozenset, Dict[str, Any]]] = []
+    for entry in sorted(unique_terms, key=lambda e: (len(e[1]), e[0])):
+        _, sig, _ = entry
+        if any(kept_sig.issubset(sig) for _, kept_sig, _ in kept_by_size):
+            continue
+        kept_by_size.append(entry)
+
+    kept_by_size.sort(key=lambda e: e[0])
+    return [term for _, _, term in kept_by_size]
 
 
 def _drop_replaced_env_source(base_item: Dict[str, Any],
