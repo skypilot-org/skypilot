@@ -230,12 +230,19 @@ class TaskCodeGen:
         env_vars: Dict[str, str],
         log_dir: str,
         setup_cmd: Optional[str] = None,
+        dedicated_app_head: bool = False,
     ) -> None:
         """Generates code to set up the task on each node.
 
         stable_cluster_internal_ips is used to ensure that the
         SKYPILOT_NODE_RANK environment variable is assigned in a
         deterministic order whenever a new task is added.
+
+        dedicated_app_head: when True, ``num_nodes`` is the worker count and
+            ``stable_cluster_internal_ips[0]`` is the dedicated head that
+            receives ``SKYPILOT_NODE_RANK=0`` for ``run:`` (Kubernetes
+            ``head_node_cpus`` / ``head_node_memory``). Ignored by backends
+            that do not support a separate head.
         """
         raise NotImplementedError
 
@@ -323,6 +330,11 @@ class RayCodeGen(TaskCodeGen):
       >> codegen.add_epilogue()
       >> code = codegen.build()
     """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._dedicated_app_head: bool = False
+        self._app_head_ip: Optional[str] = None
 
     def add_prologue(self, job_id: int) -> None:
         assert not self._has_prologue, 'add_prologue() called twice?'
@@ -440,10 +452,21 @@ class RayCodeGen(TaskCodeGen):
         env_vars: Dict[str, str],
         log_dir: str,
         setup_cmd: Optional[str] = None,
+        dedicated_app_head: bool = False,
     ) -> None:
         assert self._has_prologue, ('Call add_prologue() before '
                                     'add_setup().')
         self._has_setup = True
+        self._dedicated_app_head = dedicated_app_head
+        self._app_head_ip = None
+        if dedicated_app_head:
+            if len(stable_cluster_internal_ips) != num_nodes + 1:
+                raise ValueError(
+                    'dedicated_app_head requires '
+                    f'len(stable_cluster_internal_ips) == num_nodes + 1 '
+                    f'(workers={num_nodes}, '
+                    f'ips={len(stable_cluster_internal_ips)}).')
+            self._app_head_ip = stable_cluster_internal_ips[0]
 
         setup_log_path = os.path.join(log_dir, 'setup.log')
 
@@ -475,7 +498,10 @@ class RayCodeGen(TaskCodeGen):
         self._code.append(
             f'pg = ray_util.placement_group({json.dumps(bundles)}, '
             f'\'STRICT_SPREAD\')')
-        self._add_waiting_for_resources_msg(num_nodes)
+        # Placement-group wait is workers only; app head is scheduled via
+        # node:<ip> and does not consume a CPU bundle.
+        wait_nodes = num_nodes
+        self._add_waiting_for_resources_msg(wait_nodes)
         self._code.append(
             textwrap.dedent("""\
             # FIXME: This will print the error message from autoscaler if
@@ -491,10 +517,12 @@ class RayCodeGen(TaskCodeGen):
             self._code += [
                 textwrap.dedent(f"""\
                 setup_cmd = {setup_cmd!r}
-                _SETUP_CPUS = 0.0001
-                # The setup command will be run as a ray task with num_cpus=_SETUP_CPUS as the
-                # requirement; this means Ray will set CUDA_VISIBLE_DEVICES to an empty string.
-                # We unset it so that user setup command may properly use this env var.
+                # Pin each setup task to a Ray node via the per-node ``node:<ip>``
+                # resource (no CPU ask). Dedicated thin heads advertise
+                # ``num-cpus=0`` and cannot satisfy a CPU placement-group bundle;
+                # ``ray start --num-cpus`` is also integer-only, so a fractional
+                # token CPU is not an option. ``num_cpus=0`` still clears
+                # CUDA_VISIBLE_DEVICES in Ray — unset it for user setup.
                 setup_cmd = 'unset CUDA_VISIBLE_DEVICES; ' + setup_cmd
                 job_lib.set_status({job_id!r}, job_lib.JobStatus.SETTING_UP)
 
@@ -508,12 +536,15 @@ class RayCodeGen(TaskCodeGen):
                 # the alive nodes.
                 alive_nodes = [n for n in ray.nodes() if 'Alive' in n and n['Alive']]
                 total_num_nodes = len(alive_nodes)
-                setup_bundles = [{{"CPU": _SETUP_CPUS}} for _ in range(total_num_nodes)]
+                setup_bundles = [
+                    {{f"node:{{n['NodeManagerAddress']}}": 0.001}}
+                    for n in alive_nodes
+                ]
                 setup_pg = ray.util.placement_group(setup_bundles, strategy='STRICT_SPREAD')
                 setup_workers = [run_bash_command_with_log_and_return_pid \\
                     .options(
                         name='setup',
-                        num_cpus=_SETUP_CPUS,
+                        num_cpus=0,
                         scheduling_strategy=ray.util.scheduling_strategies.PlacementGroupSchedulingStrategy(
                             placement_group=setup_pg,
                             placement_group_bundle_index=i)
@@ -558,8 +589,38 @@ class RayCodeGen(TaskCodeGen):
             self._code.append('job_lib.scheduler.schedule_step()')
 
         # Export IP and node rank to the environment variables.
-        self._code += [
-            textwrap.dedent(f"""\
+        # Worker ranks come from the CPU placement group. With a dedicated app
+        # head, rank 0 is the head IP (Sky system Ray advertises num-cpus=0
+        # there, so it cannot join the PG); workers are ranks 1..N.
+        if self._dedicated_app_head:
+            assert self._app_head_ip is not None
+            rank_block = textwrap.dedent(f"""\
+                @ray.remote
+                def check_ip():
+                    return ray.util.get_node_ip_address()
+                gang_scheduling_id_to_ip = ray.get([
+                    check_ip.options(
+                            num_cpus={task_cpu_demand},
+                            scheduling_strategy=ray.util.scheduling_strategies.PlacementGroupSchedulingStrategy(
+                                placement_group=pg,
+                                placement_group_bundle_index=i
+                            )).remote()
+                    for i in range(pg.bundle_count)
+                ])
+
+                cluster_ips_to_node_id = {{ip: i for i, ip in enumerate({stable_cluster_internal_ips!r})}}
+                app_head_ip = {self._app_head_ip!r}
+                # Unmapped IPs (multi-NIC: Ray reports a NIC SkyPilot didn't record)
+                # sort last, deterministically, instead of crashing the whole job.
+                worker_ip_rank_list = sorted(
+                    gang_scheduling_id_to_ip,
+                    key=lambda ip: (cluster_ips_to_node_id.get(ip, len(cluster_ips_to_node_id)), ip))
+                job_ip_rank_list = [app_head_ip] + worker_ip_rank_list
+                job_ip_rank_map = {{ip: i for i, ip in enumerate(job_ip_rank_list)}}
+                job_ip_list_str = '\\n'.join(job_ip_rank_list)
+                """)
+        else:
+            rank_block = textwrap.dedent(f"""\
                 @ray.remote
                 def check_ip():
                     return ray.util.get_node_ip_address()
@@ -581,8 +642,8 @@ class RayCodeGen(TaskCodeGen):
                     key=lambda ip: (cluster_ips_to_node_id.get(ip, len(cluster_ips_to_node_id)), ip))
                 job_ip_rank_map = {{ip: i for i, ip in enumerate(job_ip_rank_list)}}
                 job_ip_list_str = '\\n'.join(job_ip_rank_list)
-                """),
-        ]
+                """)
+        self._code += [rank_block]
 
     def add_task(self,
                  num_nodes: int,
@@ -593,6 +654,16 @@ class RayCodeGen(TaskCodeGen):
                  env_vars: Optional[Dict[str, str]] = None) -> None:
         # TODO(zhwu): The resources limitation for multi-node ray.tune and
         # horovod should be considered.
+        if self._dedicated_app_head:
+            # Rank 0 on the dedicated head (node:<ip>, num_cpus=0); workers on
+            # the placement group as ranks 1..N.
+            self._add_ray_task(bash_script=bash_script,
+                               task_name=task_name,
+                               resources_dict=resources_dict.copy(),
+                               log_dir=log_dir,
+                               env_vars=env_vars,
+                               gang_scheduling_id=None,
+                               app_head=True)
         for i in range(num_nodes):
             # Ray's per-node resources, to constrain scheduling each command to
             # the corresponding node, represented by private IPs.
@@ -609,31 +680,55 @@ class RayCodeGen(TaskCodeGen):
                       resources_dict: Dict[str, float],
                       log_dir: str,
                       env_vars: Optional[Dict[str, str]] = None,
-                      gang_scheduling_id: int = 0) -> None:
-        """Generates code for a ray remote task that runs a bash command."""
+                      gang_scheduling_id: Optional[int] = 0,
+                      app_head: bool = False) -> None:
+        """Generates code for a ray remote task that runs a bash command.
+
+        Args:
+            bash_script: User run script, or None to skip.
+            task_name: Optional display name.
+            resources_dict: Ray resources for worker PG tasks (CPU popped).
+            log_dir: Remote log directory.
+            env_vars: Extra env for the task.
+            gang_scheduling_id: Placement-group bundle index for workers.
+            app_head: Schedule on the dedicated app head via ``node:<ip>``
+                with ``num_cpus=0`` (not a PG bundle).
+        """
         assert self._has_setup, 'Call add_setup() before add_task().'
+        if app_head:
+            assert self._app_head_ip is not None
+            assert gang_scheduling_id is None
 
         task_cpu_demand = resources_dict.pop('CPU')
         # Build remote_task.options(...)
         #   resources=...
         #   num_gpus=...
         options = []
-        options.append(f'num_cpus={task_cpu_demand}')
-
-        acc_name, acc_count = self._get_accelerator_details(resources_dict)
         num_gpus = 0.0
-        if acc_name is not None:
-            assert resources_dict, ('There can only be one type of accelerator '
-                                    'per instance.')
-            options.append(f'resources={json.dumps(resources_dict)}')
-            if not accelerator_registry.is_schedulable_non_gpu_accelerator(
-                    acc_name):
-                num_gpus = acc_count
-                options.append(f'num_gpus={num_gpus}')
-        options.append(
-            'scheduling_strategy=ray.util.scheduling_strategies.PlacementGroupSchedulingStrategy('  # pylint: disable=line-too-long
-            'placement_group=pg, '
-            f'placement_group_bundle_index={gang_scheduling_id})')
+        if app_head:
+            # Head advertises Sky Ray num-cpus=0; pin by node resource only.
+            # num_cpus=0 clears CUDA_VISIBLE_DEVICES in Ray — unset for the
+            # user script (same as setup on thin heads).
+            options.append('num_cpus=0')
+            head_node_resource = {f'node:{self._app_head_ip}': 0.001}
+            options.append(f'resources={json.dumps(head_node_resource)}')
+        else:
+            options.append(f'num_cpus={task_cpu_demand}')
+
+            acc_name, acc_count = self._get_accelerator_details(resources_dict)
+            if acc_name is not None:
+                assert resources_dict, (
+                    'There can only be one type of accelerator '
+                    'per instance.')
+                options.append(f'resources={json.dumps(resources_dict)}')
+                if not accelerator_registry.is_schedulable_non_gpu_accelerator(
+                        acc_name):
+                    num_gpus = acc_count
+                    options.append(f'num_gpus={num_gpus}')
+            options.append(
+                'scheduling_strategy=ray.util.scheduling_strategies.PlacementGroupSchedulingStrategy('  # pylint: disable=line-too-long
+                'placement_group=pg, '
+                f'placement_group_bundle_index={gang_scheduling_id})')
 
         sky_env_vars_dict_str = [
             textwrap.dedent(f"""\
@@ -656,11 +751,20 @@ class RayCodeGen(TaskCodeGen):
                                if self._per_ip_env_vars else '')
         logger.debug('Added Task with options: '
                      f'{options_str}')
-        unset_ray_env_vars = ' && '.join(
-            [f'unset {var}' for var in UNSET_RAY_ENV_VARS])
+        unset_parts = [f'unset {var}' for var in UNSET_RAY_ENV_VARS]
+        if app_head:
+            unset_parts.append('unset CUDA_VISIBLE_DEVICES')
+        unset_ray_env_vars = ' && '.join(unset_parts)
         task_bash_script = (self.build_task_bash_script(
             bash_script, env_prefix=unset_ray_env_vars)
                             if bash_script is not None else None)
+        if app_head:
+            ip_expr = 'app_head_ip'
+            idx_fallback_expr = '0'
+        else:
+            ip_expr = f'gang_scheduling_id_to_ip[{gang_scheduling_id!r}]'
+            idx_fallback_expr = (
+                f'len(cluster_ips_to_node_id) + {gang_scheduling_id!r}')
         self._code += [
             sky_env_vars_dict_str,
             textwrap.dedent(f"""\
@@ -669,14 +773,14 @@ class RayCodeGen(TaskCodeGen):
         if script is not None:
             sky_env_vars_dict['{constants.SKYPILOT_NUM_GPUS_PER_NODE}'] = {int(math.ceil(num_gpus))!r}
 
-            ip = gang_scheduling_id_to_ip[{gang_scheduling_id!r}]
+            ip = {ip_expr}
             rank = job_ip_rank_map[ip]{per_ip_env_vars_str}
 
             if len(cluster_ips_to_node_id) == 1: # Single-node task on single-node cluter
                 name_str = '{task_name},' if {task_name!r} != None else 'task,'
                 log_path = os.path.expanduser(os.path.join({log_dir!r}, 'run.log'))
             else: # Single-node or multi-node task on multi-node cluster
-                idx_in_cluster = cluster_ips_to_node_id.get(ip, len(cluster_ips_to_node_id) + {gang_scheduling_id!r})
+                idx_in_cluster = cluster_ips_to_node_id.get(ip, {idx_fallback_expr})
                 if idx_in_cluster == 0:
                     node_name = 'head'
                 else:
@@ -799,8 +903,10 @@ class SlurmCodeGen(TaskCodeGen):
         env_vars: Dict[str, str],
         log_dir: str,
         setup_cmd: Optional[str] = None,
+        dedicated_app_head: bool = False,
     ) -> None:
         assert self._has_prologue, ('Call add_prologue() before add_setup().')
+        del dedicated_app_head  # Kubernetes / Ray only.
         self._has_setup = True
         self._cluster_num_nodes = len(stable_cluster_internal_ips)
         self._stable_cluster_ips = stable_cluster_internal_ips
