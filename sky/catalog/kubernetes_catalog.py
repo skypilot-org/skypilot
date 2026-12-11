@@ -174,7 +174,7 @@ def list_accelerator_parents() -> Set[str]:
             parts = list_accelerator_parts(context)
         except (kubernetes.max_retry_error(), kubernetes.api_exception(),
                 kubernetes.config_exception(),
-                exceptions.KubeAPIUnreachableError) as e:
+                exceptions.KubeAPIUnreachableError, ValueError) as e:
             logger.debug(f'Skipping Kubernetes context {context!r}: failed to '
                          f'read nodes: {e}')
             continue

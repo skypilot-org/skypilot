@@ -262,13 +262,19 @@ def test_list_accelerator_parents(registered, expected):
             plugin_extensions.AcceleratorSource.unregister()
 
 
-def test_list_accelerator_parents_skips_context_with_failed_node_read():
+# The Kubernetes client loader raises ValueError for a context whose
+# kubeconfig entry cannot be loaded.
+@pytest.mark.parametrize('error', [
+    exceptions.KubeAPIUnreachableError('unreachable'),
+    ValueError('bad kubeconfig')
+])
+def test_list_accelerator_parents_skips_context_with_failed_node_read(error):
     bad_context = 'bad-context'
 
     def _get_nodes(*, context, consistency):
         del consistency
         if context == bad_context:
-            raise exceptions.KubeAPIUnreachableError('unreachable')
+            raise error
         return _NODES
 
     plugin_extensions.AcceleratorSource.register(_list_parts)
