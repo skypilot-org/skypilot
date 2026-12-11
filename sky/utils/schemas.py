@@ -2607,6 +2607,17 @@ def get_config_schema():
                 }
             },
         },
+        'mithril': {
+            'type': 'object',
+            'required': [],
+            'additionalProperties': False,
+            'properties': {
+                'limit_price': {
+                    'type': 'number',
+                    'exclusiveMinimum': 0,
+                },
+            }
+        },
         'vast': {
             'type': 'object',
             'required': [],

@@ -4,9 +4,13 @@ import os
 
 import pytest
 
+import sky
 from sky import clouds
+from sky import skypilot_config
 from sky.clouds import mithril
 from sky.provision.mithril import utils as mithril_utils
+from sky.server import plugins
+from sky.skylet import constants
 
 
 class TestMithrilCredentialsPath:
@@ -363,3 +367,67 @@ profiles:
         with pytest.raises(mithril_utils.MithrilError,
                            match='profile \'nonexistent\' not found'):
             mithril_utils.resolve_current_config()
+
+
+class TestMithrilLimitPrice:
+    """The spot bid's limit price comes from `mithril.limit_price`."""
+
+    @pytest.mark.parametrize('limit_price, expected', [
+        (None, '$32.00'),
+        (4, '$4.00'),
+        (2.5, '$2.50'),
+    ])
+    def test_bid_uses_limit_price(self, monkeypatch, limit_price, expected):
+        requests = []
+
+        def fake_request(method, endpoint, payload=None, **kwargs):
+            del kwargs  # unused
+            requests.append((method, endpoint, payload))
+            return {'fid': 'bid_1'}
+
+        monkeypatch.setattr(mithril_utils, 'resolve_current_config',
+                            lambda: {'project_id': 'proj'})
+        monkeypatch.setattr(mithril_utils, 'get_instance_types',
+                            lambda: {'it_1': {
+                                'name': 'h100-80gb.sxm.1x'
+                            }})
+        monkeypatch.setattr(
+            mithril_utils, 'get_spot_availability', lambda: [{
+                'region': 'us-central2-a',
+                'instance_type': 'it_1'
+            }])
+        monkeypatch.setattr(mithril_utils, '_make_request', fake_request)
+        monkeypatch.setattr(mithril_utils, 'wait_for_bid',
+                            lambda *args, **kwargs: ['inst_1'])
+
+        kwargs = {} if limit_price is None else {'limit_price': limit_price}
+        bid_id, instance_ids = mithril_utils.launch_instances(
+            'h100-80gb.sxm.1x', 'cluster', None, ['key_1'], **kwargs)
+
+        assert (bid_id, instance_ids) == ('bid_1', ['inst_1'])
+        [(method, endpoint, payload)] = requests
+        assert (method, endpoint) == ('POST', '/v2/spot/bids')
+        assert payload['limit_price'] == expected
+
+    def test_task_override_wins_over_server_config(self, monkeypatch):
+        # Deserialize as the API server does, with strict schema validation.
+        monkeypatch.setenv(constants.ENV_VAR_IS_SKYPILOT_SERVER, 'true')
+        monkeypatch.setattr(plugins, '_plugins_loaded', True)
+        [resources] = list(
+            sky.Resources.from_yaml_config({
+                '_cluster_config_overrides': {
+                    'mithril': {
+                        'limit_price': 2.5
+                    }
+                }
+            }))
+        with skypilot_config.override_skypilot_config(
+            {'mithril': {
+                'limit_price': 4.0
+            }}):
+            assert skypilot_config.get_effective_region_config(
+                cloud='mithril',
+                region='us-central2-a',
+                keys=('limit_price',),
+                default_value=mithril_utils.DEFAULT_LIMIT_PRICE,
+                override_configs=resources.cluster_config_overrides) == 2.5
