@@ -138,7 +138,10 @@ _HEAVY_USER_BUSY_BACKOFF_SECONDS = 1.0
 # Backoff after a failed worker turn, so a persistent error (e.g. the queue
 # manager died) does not spin the worker or flood the log.
 _WORKER_BACKOFF_INITIAL_SECONDS = 0.1
-_WORKER_BACKOFF_MAX_FACTOR = 50  # Caps the wait at 5 seconds.
+_WORKER_BACKOFF_MAX_FACTOR = 50
+# Backoff adds jitter after its own cap, so the wait is capped here as well.
+_WORKER_BACKOFF_MAX_SECONDS = (_WORKER_BACKOFF_INITIAL_SECONDS *
+                               _WORKER_BACKOFF_MAX_FACTOR)
 
 _REQUEST_THREAD_EXECUTOR_LOCK = threading.Lock()
 # A dedicated thread pool executor for synced requests execution in coroutine to
@@ -689,7 +692,9 @@ class RequestWorker:
         if failed:
             # Back off after the user lock is released. Waiting on the cancel
             # event keeps cancel() from being delayed.
-            self._cancel_event.wait(self._backoff.current_backoff())
+            self._cancel_event.wait(
+                min(self._backoff.current_backoff(),
+                    _WORKER_BACKOFF_MAX_SECONDS))
 
     def _mark_executor_free(self) -> None:
         """Increment the free-executor gauge for this worker's schedule type.

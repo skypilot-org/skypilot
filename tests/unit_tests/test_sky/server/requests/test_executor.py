@@ -4085,6 +4085,23 @@ def test_worker_backs_off_with_growing_waits_on_persistent_error(
     assert waits == pytest.approx([min(0.1 * 1.6**i, 5.0) for i in range(12)])
 
 
+def test_worker_backoff_wait_is_capped_after_jitter(pause_harness, monkeypatch):
+    """A jittered backoff above the cap still waits only five seconds."""
+    worker = pause_harness.worker
+    waits = []
+    monkeypatch.setattr(
+        worker._cancel_event,  # pylint: disable=protected-access
+        'wait',
+        lambda timeout=None: waits.append(timeout))
+    monkeypatch.setattr(
+        worker._backoff,  # pylint: disable=protected-access
+        'current_backoff',
+        lambda: 7.0)
+    worker.process_request(mock.Mock(), _failing_queue('fail'))
+
+    assert waits == [5.0]
+
+
 def test_worker_backoff_resets_after_a_clean_turn(pause_harness,
                                                   no_backoff_jitter,
                                                   monkeypatch):
