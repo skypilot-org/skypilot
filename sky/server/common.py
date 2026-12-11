@@ -1561,6 +1561,7 @@ def should_enforce_mount_containment() -> bool:
     Reads the server-set flag (see ``set_mount_containment_enforced``). Unset
     defaults to enforce (fail closed).
     """
+    # sky.data.storage_utils.is_server_staged() reads the same flag.
     return os.environ.get(constants.ENV_VAR_ENFORCE_MOUNT_CONTAINMENT,
                           '1') != '0'
 
