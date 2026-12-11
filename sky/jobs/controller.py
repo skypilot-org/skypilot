@@ -105,6 +105,42 @@ def _status_check_gap_seconds(first_check: bool) -> float:
                                 1 + _STATUS_CHECK_GAP_JITTER)
 
 
+def _user_teardown_in_progress(cluster_name: str) -> bool:
+    """Whether the user is stopping or tearing down the cluster.
+
+    True when a status event since the cluster's last launch, and inside the
+    window, is the user's down/stop. A flush longer than the window, or a failed
+    down/stop, falls back to cancelling the job when the window ends.
+    """
+    try:
+        record = global_user_state.get_cluster_from_name(
+            cluster_name, include_user_info=False, summary_response=True)
+        if record is None:
+            # Already torn down: the next poll recovers.
+            return True
+        # Not only the latest event: status refreshes write "All nodes up"
+        # after the user's event while the graceful cancel runs.
+        events = global_user_state.get_cluster_events(
+            cluster_name=cluster_name,
+            cluster_hash=None,
+            event_type=global_user_state.ClusterEventType.STATUS_CHANGE,
+            include_timestamps=True,
+            limit=_USER_TEARDOWN_EVENTS_TO_SCAN)
+    except Exception as e:  # pylint: disable=broad-except
+        # E.g. the row went away mid-read. Poll again rather than cancel.
+        logger.warning(f'Failed to read the status events of {cluster_name}: '
+                       f'{e}. Checking again on the next poll.')
+        return True
+    since = max(
+        record.get('launched_at') or 0,
+        time.time() - _USER_TEARDOWN_WINDOW_SECONDS)
+    prefixes = (global_user_state.user_action_event_prefix('terminated'),
+                global_user_state.user_action_event_prefix('stopped'))
+    return any(
+        int(e['transitioned_at']) >= since and
+        str(e['reason']).startswith(prefixes) for e in events)
+
+
 # One network check per controller process per status-check gap. Every
 # monitor loop checks the network before it polls its job, so a process that
 # monitors thousands of jobs makes thousands of HTTPS requests per gap, all to
@@ -208,6 +244,16 @@ _DEADLINE_CANCELS_PER_CHECK = controller_utils.LAUNCHES_PER_WORKER
 # credential fetch or network call timing out, clear within seconds.
 _STORAGE_TEARDOWN_ATTEMPTS = 4
 _STORAGE_TEARDOWN_INITIAL_BACKOFF_SECONDS = 15
+
+# How long a job group cancel waits for a SUCCEEDED member to finish its event
+# callback and log copy, which have no timeout of their own.
+_SUCCEEDED_MEMBER_WAIT_SECONDS = 60
+
+# `sky down/stop --graceful` cancels the cluster's jobs, then flushes uploads
+# before teardown. A job cancelled within this window after the user's down or
+# stop event is left to it; the cluster then goes away and is recovered.
+_USER_TEARDOWN_WINDOW_SECONDS = 30 * 60
+_USER_TEARDOWN_EVENTS_TO_SCAN = 20
 
 
 async def create_background_task(coro: typing.Coroutine) -> asyncio.Task:
@@ -643,6 +689,8 @@ class JobController:
         # retry attempt in run() (inside its `try`, so that a task.cancel()
         # during the sleep is handled by the normal cancellation path).
         self._emergency_backoff_seconds: Optional[float] = None
+        # The task running run(); set when run() starts.
+        self._run_task: Optional[asyncio.Task] = None
 
         logger.info('Initializing JobsController for job_id=%s', job_id)
 
@@ -651,6 +699,17 @@ class JobController:
         self._pool = pool
         self._rank = rank
         logger.info(f'Rank for job {self._job_id}: {self._rank}')
+
+    def _cancel_run_task(self) -> None:
+        """Cancel run() the way `sky jobs cancel` does, from a task monitor.
+
+        Only acts for a job-group member, whose monitor is a child task. In
+        run()'s own task a self-cancel would stay pending and interrupt the
+        cleanup awaits in run()'s finally; the caller's raise is enough there.
+        """
+        if (self._run_task is not None and
+                self._run_task is not asyncio.current_task()):
+            self._run_task.cancel()
 
     async def load_dag(self) -> None:
         """Load the job's DAG off the event loop; must run before run()."""
@@ -1770,6 +1829,7 @@ class JobController:
                 elif job_status == job_lib.JobStatus.CANCELLED:
                     logger.info(f'Task {task_id} was cancelled by its runtime. '
                                 'Cleaning up the managed job.')
+                    self._cancel_run_task()
                     raise asyncio.CancelledError()
                 elif phase != managed_job_runtime.RuntimePhase.TERMINATED:
                     if phase == managed_job_runtime.RuntimePhase.UNAVAILABLE:
@@ -2143,9 +2203,34 @@ class JobController:
                             callback_func=callback_func)
                         return False
 
+                elif (job_status == job_lib.JobStatus.CANCELLED and
+                      await asyncio.to_thread(_user_teardown_in_progress,
+                                              cluster_name)):
+                    # `sky down/stop --graceful` is flushing uploads: keep
+                    # watching; the cluster then goes away and is recovered.
+                    logger.info(f'Task {task_id}: the user is stopping or '
+                                f'tearing down {cluster_name}. Waiting.')
+                    continue
+                elif job_status == job_lib.JobStatus.CANCELLED:
+                    # CANCELLED comes from a cancel request on the cluster;
+                    # this controller's own cancels never target this job.
+                    reason = ('The job was cancelled on its cluster, outside '
+                              'the managed jobs controller.')
+                    logger.info(f'Task {task_id}: {reason} Cancelling the '
+                                'managed job.')
+                    try:
+                        await managed_job_state.add_job_event_async(
+                            self._job_id, task_id,
+                            managed_job_state.ManagedJobStatus.CANCELLING,
+                            reason)
+                    except Exception as e:  # pylint: disable=broad-except
+                        # The cancel must not depend on the audit row.
+                        logger.warning(f'Task {task_id}: failed to record the '
+                                       f'cancel event: {e}')
+                    self._cancel_run_task()
+                    raise asyncio.CancelledError()
                 elif job_status is not None:
-                    # Either the job is cancelled (should not happen) or in some
-                    # unknown new state that we do not handle.
+                    # Some unknown new state that we do not handle.
                     logger.error(f'Unknown job status: {job_status}')
                     failure_reason = (
                         f'Unknown job status {job_status}. To see the details, '
@@ -3107,6 +3192,40 @@ class JobController:
                             logger.info('All primary jobs completed')
                             await on_all_primaries_done()
 
+        except asyncio.CancelledError:
+            # The managed job is being cancelled. Stop the member monitors so
+            # none outlives the job and recovers a cluster cleanup tears down.
+            # A SUCCEEDED member may still be copying its logs: give it a
+            # bounded wait. Other statuses can be written while it keeps going.
+            try:
+                statuses = dict(
+                    await managed_job_state.get_all_task_ids_statuses_async(
+                        self._job_id))
+            except asyncio.CancelledError:
+                # A second cancel: stop every monitor.
+                statuses = {}
+            except Exception:  # pylint: disable=broad-except
+                # A DB error: stop every monitor.
+                statuses = {}
+            spared = []
+            for task_id, async_task in monitor_async_tasks.items():
+                if (statuses.get(task_id) ==
+                        managed_job_state.ManagedJobStatus.SUCCEEDED):
+                    spared.append(async_task)
+                else:
+                    async_task.cancel()
+            try:
+                if spared:
+                    await asyncio.wait(spared,
+                                       timeout=_SUCCEEDED_MEMBER_WAIT_SECONDS)
+            finally:
+                # Only the spared ones: a cancelled monitor may still be
+                # cancelling its launch request, which must not be cut.
+                for async_task in spared:
+                    async_task.cancel()
+                await asyncio.gather(*monitor_async_tasks.values(),
+                                     return_exceptions=True)
+            raise
         except Exception as e:
             logger.error(f'Monitoring failed: {e}')
             # Cancel all remaining tasks
@@ -3236,6 +3355,7 @@ class JobController:
         per-job budget with exponential backoff) or fail the job as before.
         """
         logger.info(f'Starting JobsController run for job {self._job_id}')
+        self._run_task = asyncio.current_task()
         task_id = 0
         cancelled = False
 
