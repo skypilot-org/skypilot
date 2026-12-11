@@ -1154,6 +1154,10 @@ class GFDLabelFormatter(GPULabelFormatter):
         """Searches against a canonical list of NVIDIA GPUs and pattern
         matches the canonical GPU name against the GFD label.
         """
+        # RTX PRO 6000 is RTXPRO6000 in the GCP catalog, while GFD labels it
+        # e.g. NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition.
+        if 'RTX-PRO-6000' in value.upper():
+            return 'RTXPRO6000'
         for canonical_name in gpu_names.CANONICAL_GPU_NAMES:
             # A100-80GB accelerator is A100-SXM-80GB or A100-PCIE-80GB
             if canonical_name == 'A100-80GB' and re.search(
@@ -1182,8 +1186,12 @@ class GFDLabelFormatter(GPULabelFormatter):
 # _accelerator_name_matches cannot pair, mapped to a shared name. RTX PRO 6000
 # is 'RTXPRO6000' in the GCP catalog, while GKE labels it
 # 'nvidia-rtx-pro-6000', which GKELabelFormatter decodes to 'RTX-PRO-6000'.
+# 'RTXPRO-6000-BLACKWELL-SERVER-EDITION' is the name GFDLabelFormatter gave
+# the GFD label NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition in v0.14.3, which
+# existing tasks and clusters request.
 _ACCELERATOR_NAME_ALIASES = {
     'rtxpro6000': 'rtx-pro-6000',
+    'rtxpro-6000-blackwell-server-edition': 'rtx-pro-6000',
 }
 
 
@@ -1709,7 +1717,7 @@ class GKEAutoscaler(Autoscaler):
                 if 'accelerators' in node_config:
                     accelerator_exists = cls._node_pool_has_gpu_capacity(
                         node_config['accelerators'], requested_acc_type,
-                        requested_acc_count)
+                        math.ceil(requested_acc_count))
 
             if not accelerator_exists:
                 logger.debug(f'{node_pool_name} does not have accelerators '
@@ -3221,6 +3229,46 @@ def _sum_allocated_resources_by_node(
     return allocated_qty_by_node, allocated_cpu_memory_by_node
 
 
+def get_allocated_qty_by_node_and_key(
+    *,
+    context: Optional[str] = None,
+    consistency: reads.Consistency = reads.FRESH,
+) -> Dict[str, Dict[str, int]]:
+    """Gets the quantity of each extended resource that Running and Pending
+    pods request on each node, keyed by node name and then resource key."""
+    if context is None:
+        context = get_current_kube_config_context_name()
+    pods = reads.list_objects(context,
+                              reads.PODS,
+                              consistency=consistency,
+                              convert=V1Pod.from_dict).items
+    return sum_requested_qty_by_node_and_key(pods)
+
+
+def sum_requested_qty_by_node_and_key(
+        pods: Iterable[V1Pod]) -> Dict[str, Dict[str, int]]:
+    """Sums the extended resources pods request on each node.
+
+    See get_allocated_qty_by_node_and_key().
+    """
+    qty_by_node_and_key: Dict[str, Dict[str, int]] = (
+        collections.defaultdict(lambda: collections.defaultdict(int)))
+    for pod in pods:
+        if pod.status.phase not in _ALLOCATING_POD_PHASES:
+            continue
+        if should_exclude_pod_from_gpu_allocation(pod):
+            continue
+        if not pod.spec.node_name:
+            continue
+        for container in pod.spec.containers:
+            for key, value in (container.resources.requests or {}).items():
+                if '/' not in key:
+                    continue
+                qty_by_node_and_key[pod.spec.node_name][key] += int(
+                    parse_cpu_or_gpu_resource(value))
+    return qty_by_node_and_key
+
+
 def get_allocated_gpu_qty_by_node(
     *,
     context: Optional[str] = None,
@@ -3307,11 +3355,198 @@ class AcceleratorNodeFilterResult:
     acc_count: int
 
 
+@dataclasses.dataclass(frozen=True)
+class AcceleratorRequest:
+    """What a pod requests for an accelerator from an AcceleratorSource.
+
+    Attributes:
+        name: The accelerator the request resolved to, e.g.
+            'H100-MIG-2g.20gb' for a request of 'H100:0.25'.
+        resource_key: The extended resource the pod requests.
+        count: The quantity of resource_key the pod requests.
+        label_key: The node label the pod's node affinity requires.
+        label_values: The values of label_key the pod may land on.
+        fraction: The share of its parent accelerator each unit of
+            resource_key is, or None for a whole accelerator.
+    """
+    name: str
+    resource_key: str
+    count: int
+    label_key: str
+    label_values: List[str]
+    fraction: Optional[float] = None
+
+    @property
+    def share(self) -> float:
+        """The number of whole accelerators the request amounts to."""
+        if self.fraction is None:
+            return self.count
+        return self.count * self.fraction
+
+
+def get_node_accelerators(
+        context: Optional[str],
+        node: 'V1Node') -> Optional[List[plugin_extensions.NodeAccelerator]]:
+    """Returns the accelerators the registered AcceleratorSource lists for a
+    node, or None if no source is registered or it has none for the node."""
+    if not plugin_extensions.AcceleratorSource.is_registered():
+        return None
+    if context is None:
+        context = get_current_kube_config_context_name()
+    assert context is not None
+    return plugin_extensions.AcceleratorSource.list_node_accelerators(
+        context, node.metadata.labels or {}, node.status.capacity or {},
+        node.status.allocatable or {})
+
+
+def _is_accelerator_name(acc_type: str, name: str) -> bool:
+    """Returns whether acc_type is the accelerator name or its alias."""
+    requested, listed = acc_type.lower(), name.lower()
+    return (requested == listed or _ACCELERATOR_NAME_ALIASES.get(
+        requested, requested) == _ACCELERATOR_NAME_ALIASES.get(listed, listed))
+
+
+def _names_accelerator(acc_type: str, name: str) -> bool:
+    """Returns whether a request for acc_type names the accelerator name: the
+    name itself, its alias, or a longer name that starts with it.
+
+    'H100' names 'H100-80GB', while 'H100-80GB-MIG-1g.10gb' does not.
+    """
+    return (_is_accelerator_name(acc_type, name) or
+            name.lower().startswith(f'{acc_type.lower()}-'))
+
+
+def _default_inventory_serves(context: Optional[str], node: 'V1Node',
+                              acc_type: str, accelerator: str) -> bool:
+    """Returns whether the default inventory serves acc_type on a node whose
+    GPU label maps to accelerator.
+
+    It does on a node the AcceleratorSource returns None for. On a node the
+    source lists accelerators for, it does only if acc_type names accelerator.
+    """
+    return (get_node_accelerators(context, node) is None or
+            _names_accelerator(acc_type, accelerator))
+
+
+def resolve_accelerator_request(
+        context: Optional[str],
+        acc_type: str,
+        acc_count: Union[int, float],
+        nodes: Optional[List['V1Node']] = None) -> Optional[AcceleratorRequest]:
+    """Resolves acc_type:acc_count against the AcceleratorSource inventory.
+
+    A count of at least 1 of an accelerator the source lists by name is
+    requested as is, rounded up. A count below 1 of an accelerator the source
+    lists parts of is served by one of the smallest parts whose fraction is at
+    least acc_count, with the fewest compute units. An accelerator the source
+    lists with zero capacity and zero allocatable does not exist on the node.
+
+    For example, if the source lists 'H100-80GB-MIG-1g.10gb' (fraction 0.125),
+    'H100-80GB-MIG-1g.20gb' (0.25, 1 compute unit) and
+    'H100-80GB-MIG-2g.20gb' (0.25, 2 compute units), all with parent
+    'H100-80GB':
+      - 'H100:0.25' is served by one 'H100-80GB-MIG-1g.20gb'.
+      - 'H100-80GB-MIG-1g.10gb:2' is served by two 'H100-80GB-MIG-1g.10gb'.
+      - 'H100:1' returns None: the source lists no accelerator named 'H100',
+        so the default inventory serves it with whole GPUs.
+
+    Returns:
+        The request, or None if no source is registered or the source lists
+        no accelerator that serves acc_type:acc_count, in which case the
+        default resolution applies.
+    """
+    if not plugin_extensions.AcceleratorSource.is_registered():
+        return None
+    if nodes is None:
+        nodes = get_kubernetes_nodes(context=context, consistency=reads.CACHED)
+
+    # Collect the listed accelerators that can serve the request, across all
+    # nodes: for a count of at least 1, the ones named acc_type; for a count
+    # below 1, the parts of acc_type whose fraction is at least acc_count.
+    named: List[plugin_extensions.NodeAccelerator] = []
+    parts: List[plugin_extensions.NodeAccelerator] = []
+    for node in nodes:
+        for acc in get_node_accelerators(context, node) or []:
+            if acc.capacity <= 0 and acc.allocatable <= 0:
+                continue
+            if acc_count >= 1:
+                if _is_accelerator_name(acc_type, acc.name):
+                    named.append(acc)
+            elif (acc_count < 1 and acc.parent is not None and
+                  acc.fraction is not None and acc.fraction >= acc_count and
+                  _names_accelerator(acc_type, acc.parent)):
+                parts.append(acc)
+    if parts:
+        # The smallest fraction that serves the request, so a larger part stays
+        # free for a request that needs it.
+        smallest = min(acc.fraction for acc in parts if acc.fraction)
+        candidates = [acc for acc in parts if acc.fraction == smallest]
+        # Of the parts with that fraction, the ones with the fewest compute
+        # units, e.g. 1g.20gb over 2g.20gb. Only parts with allocatable units
+        # count, so a 1g.20gb with none allocatable does not rule out 2g.20gb.
+        units = [
+            acc.compute_units
+            for acc in candidates
+            if acc.compute_units is not None and acc.allocatable > 0
+        ]
+        if units:
+            candidates = [
+                acc for acc in candidates if acc.compute_units == min(units)
+            ]
+        count = 1
+    elif named:
+        # A request names a listed accelerator, e.g. 'H100-80GB-MIG-1g.10gb:2'.
+        # Listed accelerators are whole units of their resource key, so 1.5 is
+        # rounded up to 2.
+        candidates, count = named, math.ceil(acc_count)
+    else:
+        # The source lists nothing that serves the request. The caller falls
+        # back to the default inventory, or, for a count below 1 or a name
+        # the source claims, treats the request as unserved (see
+        # is_unserved_request).
+        return None
+    # A pod requests one resource key and matches one label key, so pick the
+    # (name, resource key, label key) group that has a node with count
+    # allocatable, then the most allocatable.
+    groups: Dict[Tuple[str, str, str],
+                 List[plugin_extensions.NodeAccelerator]] = (
+                     collections.defaultdict(list))
+    for acc in candidates:
+        groups[(acc.name, acc.resource_key, acc.label_key)].append(acc)
+    (name, resource_key,
+     label_key), group = max(groups.items(),
+                             key=lambda item:
+                             (max(acc.allocatable for acc in item[1]) >= count,
+                              sum(acc.allocatable for acc in item[1]), item[0]))
+    return AcceleratorRequest(name=name,
+                              resource_key=resource_key,
+                              count=count,
+                              label_key=label_key,
+                              label_values=sorted(
+                                  {acc.label_value for acc in group}),
+                              fraction=group[0].fraction)
+
+
+def is_unserved_request(context: Optional[str], acc_type: str,
+                        acc_count: Union[int, float]) -> bool:
+    """Returns whether acc_type:acc_count is a request only an
+    AcceleratorSource serves, and no accelerator the source lists serves it.
+
+    Once a source is registered, a count below 1 is served only by a part, and
+    a name the source claims only by an accelerator the source lists. Neither
+    is served by a whole accelerator of the default inventory.
+    """
+    source = plugin_extensions.AcceleratorSource
+    return (source.is_registered() and
+            (0 < acc_count < 1 or source.claims_name(acc_type)) and
+            resolve_accelerator_request(context, acc_type, acc_count) is None)
+
+
 def _filter_nodes_by_accelerator(
     context: Optional[str],
     nodes: List['V1Node'],
     acc_type: Optional[str],
-    acc_count: Optional[int],
+    acc_count: Optional[Union[int, float]],
     tpu_multi_host_shape: Optional[TPUMultiHostShape] = None,
 ) -> AcceleratorNodeFilterResult:
     """Filters nodes down to the ones a pod requesting acc_type:acc_count
@@ -3356,6 +3591,33 @@ def _filter_nodes_by_accelerator(
         # TPU name (e.g. tpu-v6e-4) must be normalized before the label
         # lookup below, or no node matches.
         acc_type, acc_count = normalize_tpu_accelerator(acc_type, acc_count)
+    request = resolve_accelerator_request(context, acc_type, acc_count)
+    if request is not None:
+        labeled_nodes = []
+        candidate_nodes = []
+        for node in nodes:
+            matching = [
+                acc for acc in get_node_accelerators(context, node) or []
+                if acc.name == request.name and
+                acc.resource_key == request.resource_key
+            ]
+            if not matching:
+                continue
+            labeled_nodes.append(node)
+            if max(acc.allocatable for acc in matching) >= request.count:
+                candidate_nodes.append(node)
+        return AcceleratorNodeFilterResult(labeled_nodes=labeled_nodes,
+                                           candidate_nodes=candidate_nodes,
+                                           acc_type=request.name,
+                                           acc_count=request.count)
+    if is_unserved_request(context, acc_type, acc_count):
+        if acc_count < 1:
+            raise exceptions.ResourcesUnavailableError(
+                f'No part of {acc_type} that is at least {acc_count} of it '
+                'found on the cluster.')
+        raise exceptions.ResourcesUnavailableError(
+            f'No {acc_type} found on the cluster.')
+    acc_count = math.ceil(acc_count)
     gpu_label_key, gpu_label_values, _, _ = (get_accelerator_label_key_values(
         context, acc_type, acc_count))
     if gpu_label_key is None or gpu_label_values is None:
@@ -3367,6 +3629,15 @@ def _filter_nodes_by_accelerator(
         node for node in nodes if gpu_label_key in node.metadata.labels and
         node.metadata.labels[gpu_label_key] in gpu_label_values
     ]
+    if plugin_extensions.AcceleratorSource.is_registered():
+        label_formatter, _ = detect_gpu_label_formatter_from_nodes(nodes)
+        if label_formatter is not None:
+            labeled_nodes = [
+                node for node in labeled_nodes if _default_inventory_serves(
+                    context, node, acc_type,
+                    label_formatter.get_accelerator_from_label_value(
+                        node.metadata.labels[gpu_label_key]))
+            ]
     if is_tpu_on_gke(acc_type):
         # A single-host TPU request needs a node with exactly acc_count
         # chips, and never runs on one VM of a multi-host slice.
@@ -3394,7 +3665,7 @@ def adjust_resources_to_allocatable(
     context: Optional[str],
     dryrun: bool = False,
     accelerator_type: Optional[str] = None,
-    accelerator_count: Optional[int] = None,
+    accelerator_count: Optional[Union[int, float]] = None,
     tpu_multi_host_shape: Optional[TPUMultiHostShape] = None,
 ) -> Tuple[float, float]:
     """Clamps resource requests to the minimum allocatable values across
@@ -3959,6 +4230,11 @@ def get_accelerator_label_key_values(
         return formatter.get_label_key(acc_type), formatter.get_label_values(
             acc_type), tpu_topology_label_key, tpu_topology_label_value
 
+    if not check_mode:
+        request = resolve_accelerator_request(context, acc_type, acc_count)
+        if request is not None:
+            return request.label_key, request.label_values, None, None
+
     has_gpus, cluster_resources = detect_accelerator_resource(context)
     if has_gpus:
         # Check if the cluster has GPU labels setup correctly
@@ -4002,12 +4278,27 @@ def get_accelerator_label_key_values(
                 # If check mode is enabled and we reached so far, we can
                 # conclude that the cluster is setup correctly and return.
                 return None, None, None, None
+            nodes_by_name = {}
+            if plugin_extensions.AcceleratorSource.is_registered():
+                nodes_by_name = {
+                    node.metadata.name: node
+                    for node in get_kubernetes_nodes(context=context,
+                                                     consistency=reads.CACHED)
+                }
             # Search in node_labels to see if any node has the requested
             # GPU type.
             # Note - this only checks if the label is available on a
             # node. It does not (and should not) check if the resource
             # quantity is available since that is dynamic and can change
             # during scheduling.
+            # With an AcceleratorSource registered, a GPU request matches the
+            # label values of every node whose label maps to the same
+            # accelerator as the first matching node, e.g. both
+            # NVIDIA-H100-80GB-HBM3 and NVIDIA-H100-80GB-HBM3-MIG-1g.10gb for
+            # 'H100'. Without one, it matches the first matching node's value.
+            gpu_label_key: Optional[str] = None
+            gpu_accelerator: Optional[str] = None
+            gpu_label_values: List[str] = []
             for node_name, label_list in node_labels.items():
                 node_metadata_labels = dict(label_list)
                 # A single-host request never runs on one VM of a
@@ -4023,6 +4314,11 @@ def get_accelerator_label_key_values(
                                        get_accelerator_from_label_value(value))
                         viable = [value.lower(), accelerator.lower()]
                         if not _accelerator_name_matches(acc_type, viable):
+                            continue
+                        if (node_name in nodes_by_name and
+                                not _default_inventory_serves(
+                                    context, nodes_by_name[node_name], acc_type,
+                                    accelerator)):
                             continue
                         if is_tpu_on_gke(acc_type):
                             assert isinstance(label_formatter,
@@ -4050,7 +4346,18 @@ def get_accelerator_label_key_values(
                                 else:
                                     continue
                         else:
-                            return label, [value], None, None
+                            if not plugin_extensions.AcceleratorSource.\
+                                    is_registered():
+                                return label, [value], None, None
+                            if gpu_label_key is None:
+                                gpu_label_key, gpu_accelerator = (label,
+                                                                  accelerator)
+                            if (label == gpu_label_key and
+                                    accelerator == gpu_accelerator and
+                                    value not in gpu_label_values):
+                                gpu_label_values.append(value)
+            if gpu_label_key is not None:
+                return gpu_label_key, gpu_label_values, None, None
 
             # If no node is found with the requested acc_type, raise error
             with ux_utils.print_exception_no_traceback():
@@ -4809,7 +5116,7 @@ class KubernetesInstanceType:
     def __init__(self,
                  cpus: float,
                  memory: float,
-                 accelerator_count: Optional[int] = None,
+                 accelerator_count: Optional[Union[int, float]] = None,
                  accelerator_type: Optional[str] = None):
         self.cpus = cpus
         self.memory = memory
@@ -4835,13 +5142,13 @@ class KubernetesInstanceType:
     def is_valid_instance_type(name: str) -> bool:
         """Returns whether the given name is a valid instance type."""
         pattern = re.compile(
-            r'^(\d+(\.\d+)?CPU--\d+(\.\d+)?GB)(--[\w\d-]+:\d+)?$')
+            r'^(\d+(\.\d+)?CPU--\d+(\.\d+)?GB)(--[\w\d.-]+:\d+(\.\d+)?)?$')
         return bool(pattern.match(name))
 
     @classmethod
     def _parse_instance_type(
-            cls,
-            name: str) -> Tuple[float, float, Optional[int], Optional[str]]:
+        cls, name: str
+    ) -> Tuple[float, float, Optional[Union[int, float]], Optional[str]]:
         """Parses and returns resources from the given InstanceType name
         Returns:
             cpus | float: Number of CPUs
@@ -4850,7 +5157,7 @@ class KubernetesInstanceType:
             accelerator_type | str: Type of accelerator
         """
         pattern = re.compile(
-            r'^(?P<cpus>\d+(\.\d+)?)CPU--(?P<memory>\d+(\.\d+)?)GB(?:--(?P<accelerator_type>[\w\d-]+):(?P<accelerator_count>\d+))?$'  # pylint: disable=line-too-long
+            r'^(?P<cpus>\d+(\.\d+)?)CPU--(?P<memory>\d+(\.\d+)?)GB(?:--(?P<accelerator_type>[\w\d.-]+):(?P<accelerator_count>\d+(\.\d+)?))?$'  # pylint: disable=line-too-long
         )
         match = pattern.match(name)
         if match:
@@ -4859,7 +5166,9 @@ class KubernetesInstanceType:
             accelerator_count = match.group('accelerator_count')
             accelerator_type = match.group('accelerator_type')
             if accelerator_count:
-                accelerator_count = int(accelerator_count)
+                accelerator_count = (int(accelerator_count)
+                                     if accelerator_count.isdigit() else
+                                     float(accelerator_count))
                 accelerator_type = str(accelerator_type)
             else:
                 accelerator_count = None
@@ -4891,8 +5200,12 @@ class KubernetesInstanceType:
         requests in Kubernetes must be int.
         """
         name = f'{cpus}CPU--{memory}GB'
-        # Round up accelerator_count if it is not an int.
-        accelerator_count = math.ceil(accelerator_count)
+        # Round up accelerator_count if it is not an int, unless an
+        # AcceleratorSource may serve the fraction with a part of the
+        # accelerator (see resolve_accelerator_request).
+        if (float(accelerator_count).is_integer() or
+                not plugin_extensions.AcceleratorSource.is_registered()):
+            accelerator_count = math.ceil(accelerator_count)
         if accelerator_count > 0:
             name += f'--{accelerator_type}:{accelerator_count}'
         return cls(cpus=cpus,

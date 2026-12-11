@@ -6,6 +6,7 @@ import pytest
 from sky import core
 from sky import models
 from sky.provision.kubernetes import utils as kubernetes_utils
+from sky.utils import plugin_extensions
 
 
 def _down_is_unreachable(context):
@@ -95,3 +96,16 @@ def test_all_contexts_without_gpus_return_empty(no_gpu_catalog):
                                                            quantity_filter=8)
     assert result == []
     assert no_gpu_catalog == ['cpu-a', 'cpu-b']
+
+
+def test_context_without_gpus_skips_source_node_read(no_gpu_catalog):
+    plugin_extensions.AcceleratorSource.register(lambda *args: None)
+    try:
+        with mock.patch.object(kubernetes_utils,
+                               'get_kubernetes_nodes',
+                               side_effect=RuntimeError('forbidden')):
+            assert core.realtime_kubernetes_gpu_availability(
+                context='no-creds') == []
+    finally:
+        plugin_extensions.AcceleratorSource.unregister()
+    assert no_gpu_catalog == ['no-creds']

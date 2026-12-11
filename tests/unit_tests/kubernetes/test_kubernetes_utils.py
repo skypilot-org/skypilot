@@ -1138,6 +1138,28 @@ def test_get_accelerator_label_key_values_gke_rtx_pro_6000(accelerator):
             1) == (label_key, ['nvidia-rtx-pro-6000'], None, None)
 
 
+@pytest.mark.parametrize(
+    'accelerator',
+    ['RTXPRO-6000-BLACKWELL-SERVER-EDITION', 'RTXPRO6000', 'RTX-PRO-6000'])
+def test_get_accelerator_label_key_values_gfd_rtx_pro_6000(accelerator):
+    """All RTX PRO 6000 names find a GFD node labeled
+    NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition."""
+    label_key = utils.GFDLabelFormatter.LABEL_KEY
+    label_value = 'NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition'
+    node_labels = {'gpu-node': [(label_key, label_value)]}
+    with mock.patch('sky.skypilot_config.get_effective_region_config',
+                    return_value=None), \
+         mock.patch('sky.provision.kubernetes.utils.detect_accelerator_resource',
+                    return_value=(True, set())), \
+         mock.patch('sky.provision.kubernetes.utils.detect_gpu_label_formatter',
+                    return_value=(utils.GFDLabelFormatter(), node_labels)):
+        assert utils.get_accelerator_label_key_values('eks-context',
+                                                      accelerator,
+                                                      1) == (label_key,
+                                                             [label_value
+                                                             ], None, None)
+
+
 @pytest.mark.parametrize('accelerator', ['RTX-PRO-6000', 'RTXPRO6000'])
 def test_gke_autoscaler_node_pool_rtx_pro_6000(accelerator):
     """A GKE autoscaling node pool of nvidia-rtx-pro-6000 GPUs, which may

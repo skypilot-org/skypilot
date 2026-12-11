@@ -11,7 +11,7 @@ from sky.skylet import runtime_utils
 # based on version info is needed.
 # For more details and code guidelines, refer to:
 # https://docs.skypilot.co/en/latest/developers/CONTRIBUTING.html#backward-compatibility-guidelines
-API_VERSION = 76  # enabled_clouds/batch: omitted `workspaces` = all visible
+API_VERSION = 77  # realtime GPU availability: parent and fraction fields
 
 # The minimum peer API version that the code should still work with.
 # Notes (dev):
@@ -106,6 +106,10 @@ MIN_TPU_MULTI_HOST_API_VERSION = 69
 # Minimum server API version that accepts `no_cleanup` on volume delete. An
 # older server ignores the field and would wipe the host path anyway.
 MIN_VOLUME_NO_CLEANUP_API_VERSION = 70
+# Minimum client API version that accepts the parent and fraction fields of
+# RealtimeGpuAvailability. An older client builds the namedtuple from exactly
+# four fields, so the server sends it only those.
+MIN_REALTIME_GPU_PARENT_API_VERSION = 77
 
 # Servers >= this version omit the bulky pickled `handle` from each replica
 # in serve/pool status responses, shipping pre-computed `infra` /

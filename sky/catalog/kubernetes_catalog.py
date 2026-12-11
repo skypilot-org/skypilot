@@ -11,6 +11,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from sky import check as sky_check
 from sky import clouds as sky_clouds
+from sky import exceptions
 from sky import sky_logging
 from sky import skypilot_config
 from sky.adaptors import common as adaptors_common
@@ -146,6 +147,75 @@ def _list_accelerators(
                                          quantity_filter=quantity_filter,
                                          case_sensitive=case_sensitive,
                                          realtime=realtime)
+
+
+def list_accelerator_parents() -> Set[str]:
+    """Returns the parent names of the accelerators the registered
+    AcceleratorSource lists in the allowed Kubernetes contexts.
+
+    A source may list only the parts of an accelerator, e.g., the MIG slices
+    of a GPU whose every unit is partitioned, so list_accelerators() lists the
+    parts but not the accelerator. A context known to be unreachable, or whose
+    nodes cannot be read, is skipped, as in list_accelerators_in_contexts().
+    The node reads are request-cached, so after list_accelerators() in the
+    same request this sends no Kubernetes API requests.
+    """
+    if not plugin_extensions.AcceleratorSource.is_registered():
+        return set()
+    if not _kubernetes_enabled():
+        return set()
+    parents: Set[str] = set()
+    for context in sky_clouds.Kubernetes.existing_allowed_contexts(silent=True):
+        if context is None:
+            continue
+        if kubernetes_utils.known_unreachable_reason(context) is not None:
+            continue
+        try:
+            parts = list_accelerator_parts(context)
+        except (kubernetes.max_retry_error(), kubernetes.api_exception(),
+                kubernetes.config_exception(),
+                exceptions.KubeAPIUnreachableError, ValueError) as e:
+            logger.debug(f'Skipping Kubernetes context {context!r}: failed to '
+                         f'read nodes: {e}')
+            continue
+        parents.update(parent for parent, _ in parts.values())
+    return parents
+
+
+def list_accelerator_parts(
+        context: str) -> Dict[str, Tuple[str, Optional[float]]]:
+    """Returns the parent and fraction of each accelerator the registered
+    AcceleratorSource lists as a part of another accelerator in a context.
+
+    Returns:
+        A dict from accelerator name to (parent, fraction), e.g.,
+        {'H100-MIG-2g.20gb': ('H100', 0.25)}.
+    """
+    if not plugin_extensions.AcceleratorSource.is_registered():
+        return {}
+    parts: Dict[str, Tuple[str, Optional[float]]] = {}
+    for name, acc in _list_accelerator_parts(context).items():
+        assert acc.parent is not None
+        parts[name] = (acc.parent, acc.fraction)
+    return parts
+
+
+def _list_accelerator_parts(
+        context: str) -> Dict[str, plugin_extensions.NodeAccelerator]:
+    """Returns the accelerators with a parent the registered
+    AcceleratorSource lists on the nodes of a context, by name."""
+    parts: Dict[str, plugin_extensions.NodeAccelerator] = {}
+    for node in kubernetes_utils.get_kubernetes_nodes(context=context,
+                                                      consistency=reads.CACHED):
+        for acc in kubernetes_utils.get_node_accelerators(context, node) or []:
+            if acc.parent is None or (acc.capacity <= 0 and
+                                      acc.allocatable <= 0):
+                continue
+            # A part listed with a fraction on one node and without on
+            # another is shown with its fraction.
+            if acc.name not in parts or parts[acc.name].fraction is None:
+                parts[acc.name] = acc
+    return parts
 
 
 def _kubernetes_enabled() -> bool:
@@ -315,7 +385,8 @@ def _list_accelerators_in_context(
             name. The availability is -1 if it cannot be determined.
     """
     snapshot = (plugin_extensions.NodeInfoSource.get_snapshot(
-        context, kubernetes_utils.get_node_snapshot_label_keys(context))
+        context, kubernetes_utils.get_node_snapshot_label_keys(context),
+        plugin_extensions.AcceleratorSource.label_key_prefixes())
                 if realtime else None)
     snapshot_inputs = (kubernetes_utils.read_node_snapshot(context, snapshot)
                        if snapshot is not None else None)
@@ -341,11 +412,13 @@ def _list_accelerators_in_context(
         gpu_resource_key = kubernetes_utils.get_gpu_resource_key(context)
 
     lf, _ = kubernetes_utils.detect_gpu_label_formatter_from_nodes(nodes)
-    if not lf:
+    has_accelerator_source = (
+        plugin_extensions.AcceleratorSource.is_registered())
+    if not lf and not has_accelerator_source:
         return [], {}, {}
 
     accelerators_qtys: Set[Tuple[str, int]] = set()
-    keys = lf.get_label_keys()
+    keys = lf.get_label_keys() if lf else []
 
     # Check if any nodes have accelerators before fetching pods
     has_accelerator_nodes = False
@@ -356,6 +429,8 @@ def _list_accelerators_in_context(
                 break
         if has_accelerator_nodes:
             break
+
+    has_accelerator_nodes = has_accelerator_nodes or has_accelerator_source
 
     # Only fetch pods if we have accelerator nodes and realtime is requested
     error_on_get_allocated_gpu_qty_by_node = False
@@ -375,6 +450,26 @@ def _list_accelerators_in_context(
                 error_on_get_allocated_gpu_qty_by_node = True
             else:
                 raise
+    # Requested quantity of each resource key by node, for the accelerators an
+    # AcceleratorSource lists.
+    allocated_qty_by_node_and_key: Dict[str, Dict[str, int]] = {}
+    if (has_accelerator_source and realtime and
+            not error_on_get_allocated_gpu_qty_by_node):
+        if snapshot is not None and snapshot_inputs is not None:
+            allocated_qty_by_node_and_key = (
+                kubernetes_utils.sum_requested_qty_by_node_and_key(
+                    kubernetes_utils.V1Pod.from_dict(pod)
+                    for pod in snapshot.pods))
+        else:
+            try:
+                allocated_qty_by_node_and_key = (
+                    kubernetes_utils.get_allocated_qty_by_node_and_key(
+                        context=context, consistency=reads.CACHED))
+            except kubernetes.api_exception() as e:
+                if e.status == 403:
+                    error_on_get_allocated_gpu_qty_by_node = True
+                else:
+                    raise
 
     # Total number of GPUs in the cluster
     total_accelerators_capacity: Dict[str, int] = {}
@@ -437,8 +532,52 @@ def _list_accelerators_in_context(
         node_is_cordoned = node.is_cordoned()
         node_is_tainted = _is_tainted(node)
 
+        source_accelerators = kubernetes_utils.get_node_accelerators(
+            context, node)
+        if source_accelerators is not None:
+            regex_flags = 0 if case_sensitive else re.IGNORECASE
+            for acc in source_accelerators:
+                if acc.capacity <= 0 and acc.allocatable <= 0:
+                    continue
+                if name_filter and not re.match(
+                        name_filter, acc.name, flags=regex_flags):
+                    continue
+                acc_capacity = max(acc.capacity, acc.allocatable)
+                count = 1
+                while count <= acc_capacity:
+                    accelerators_qtys.add((acc.name, count))
+                    count *= 2
+                accelerators_qtys.add((acc.name, acc_capacity))
+                if acc_capacity >= min_quantity_filter:
+                    total_accelerators_capacity[acc.name] = (
+                        total_accelerators_capacity.get(acc.name, 0) +
+                        min_quantity_filter *
+                        (acc_capacity // min_quantity_filter))
+                total_accelerators_available.setdefault(acc.name, 0)
+                if not node_is_ready or node_is_cordoned or node_is_tainted:
+                    continue
+                if error_on_get_allocated_gpu_qty_by_node:
+                    total_accelerators_available[acc.name] = -1
+                    continue
+                acc_available = acc.allocatable - (
+                    allocated_qty_by_node_and_key.get(
+                        node.metadata.name, {}).get(acc.resource_key, 0))
+                quantized_availability = min_quantity_filter * (
+                    acc_available // min_quantity_filter)
+                if quantized_availability > 0:
+                    total_accelerators_available[acc.name] += (
+                        quantized_availability)
+            # The default inventory still counts the node's allocatable
+            # accelerators under the GPU resource key.
+            if not kubernetes_utils.get_node_accelerator_count(
+                    context,
+                    node.status.allocatable,
+                    gpu_resource_key=gpu_resource_key):
+                continue
+
         for key in keys:
             if key in node.metadata.labels:
+                assert lf is not None
                 accelerator_name = lf.get_accelerator_from_label_value(
                     node.metadata.labels[key])
 
@@ -481,6 +620,10 @@ def _list_accelerators_in_context(
                         context,
                         node.status.capacity,
                         gpu_resource_key=gpu_resource_key), accelerator_count)
+                # On a node an AcceleratorSource lists accelerators for,
+                # capacity also counts the devices split into parts.
+                if source_accelerators is not None:
+                    accelerator_capacity = accelerator_count
 
                 # The quantity ladder describes the node's hardware shape
                 # (what request sizes fit on it), so it derives from capacity
