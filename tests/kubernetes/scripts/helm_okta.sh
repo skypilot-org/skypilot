@@ -52,7 +52,8 @@ RELEASE_NAME=skypilot-okta-$RUN_ID
 # the controller is patched until cleanup.
 LOCK_NAME=helm-okta-lock
 LOCK_NAMESPACE=kube-system
-LOCK_STALE_AGE=2700 # seconds after which a held lock is considered stale
+# A run is capped at 30 minutes by the smoke test, so an older lock is stale.
+LOCK_STALE_AGE=1860
 LOCK_MAX_WAIT=3600 # seconds to wait for the lock before giving up
 LOCK_ACQUIRED=false
 DOCKER_IMAGE_IS_RUN_SCOPED=false
@@ -146,6 +147,13 @@ release_lock() {
 cleanup() {
     echo ""
     echo "🧹 Cleaning up resources..."
+    # A cancelled CI job gets SIGTERM and is killed a few seconds later, so
+    # first drop this run's ingresses (the only objects on the shared hosts)
+    # and the lock; the slower namespace teardown below can then be cut off
+    # without blocking the next run.
+    kubectl delete ingress --all -n "$NAMESPACE" --ignore-not-found=true \
+        --wait=false >/dev/null 2>&1 || true
+    release_lock
     cleanup_helm_release
 
     # Restore sky/server/common.py to original state
@@ -192,6 +200,9 @@ cleanup() {
 
 # Set up trap to call cleanup function on script exit
 trap cleanup EXIT
+# Turn SIGTERM/SIGINT (job cancelled or timed out) into an exit so cleanup runs.
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 # Assert all required environment variables are provided
 if [[ -z "$OKTA_CLIENT_ID" ]]; then
