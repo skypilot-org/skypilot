@@ -784,6 +784,12 @@ export function InfrastructureSection({
                     : 1;
                   const sharedCellClass =
                     subRowCount > 1 ? 'p-3 align-top' : 'p-3';
+                  // Keep the dot beside the first line of the name when
+                  // the cells span sub-rows or show workspace details.
+                  const nameCellAlignment =
+                    subRowCount > 1 || workspaces.length > 0
+                      ? 'align-top'
+                      : 'align-middle';
 
                   const renderGpuCells = (typeEntry) => {
                     if (!hasGpuData) {
@@ -936,7 +942,7 @@ export function InfrastructureSection({
                             name so a long name can't push the dot onto a second
                             line. Plugin-filled; empty (zero-width) otherwise. */}
                         <td
-                          className="w-0 px-0 py-3 align-top"
+                          className={`w-0 px-0 py-3 ${nameCellAlignment}`}
                           rowSpan={subRowCount}
                         >
                           {/* h-5 matches the name link's line height so the dot
@@ -954,7 +960,10 @@ export function InfrastructureSection({
                             />
                           </div>
                         </td>
-                        <td className={sharedCellClass} rowSpan={subRowCount}>
+                        <td
+                          className={`p-3 ${nameCellAlignment}`}
+                          rowSpan={subRowCount}
+                        >
                           <div className="flex items-center gap-2 flex-wrap">
                             <NonCapitalizedTooltip
                               content={displayName}
