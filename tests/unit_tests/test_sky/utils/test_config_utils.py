@@ -1950,3 +1950,171 @@ workspaces:
             }
         })
     assert result['pod_config']['metadata']['labels'] == {'team': 'base'}
+
+
+def test_merge_k8s_configs_node_selector_terms_single_and():
+    """Merging single-term nodeSelectorTerms ANDs their matchExpressions."""
+    base_config = {
+        'spec': {
+            'affinity': {
+                'nodeAffinity': {
+                    'requiredDuringSchedulingIgnoredDuringExecution': {
+                        'nodeSelectorTerms': [{
+                            'matchExpressions': [{
+                                'key': 'nvidia.com/gpu.product',
+                                'operator': 'In',
+                                'values': ['H100'],
+                            }]
+                        }]
+                    }
+                }
+            }
+        }
+    }
+    override_config = {
+        'spec': {
+            'affinity': {
+                'nodeAffinity': {
+                    'requiredDuringSchedulingIgnoredDuringExecution': {
+                        'nodeSelectorTerms': [{
+                            'matchExpressions': [{
+                                'key': 'topology.kubernetes.io/zone',
+                                'operator': 'In',
+                                'values': ['us-west-2a', 'us-west-2b'],
+                            }]
+                        }]
+                    }
+                }
+            }
+        }
+    }
+
+    config_utils.merge_k8s_configs(base_config, override_config)
+
+    terms = (
+        base_config['spec']['affinity']['nodeAffinity']
+        ['requiredDuringSchedulingIgnoredDuringExecution']['nodeSelectorTerms'])
+    assert terms == [{
+        'matchExpressions': [
+            {
+                'key': 'nvidia.com/gpu.product',
+                'operator': 'In',
+                'values': ['H100'],
+            },
+            {
+                'key': 'topology.kubernetes.io/zone',
+                'operator': 'In',
+                'values': ['us-west-2a', 'us-west-2b'],
+            },
+        ]
+    }]
+
+
+def test_merge_k8s_configs_node_selector_terms_cross_product():
+    """Merging multi-term nodeSelectorTerms computes the Cartesian product."""
+    b1 = {'key': 'gpu', 'operator': 'In', 'values': ['H100']}
+    b2 = {'key': 'gpu', 'operator': 'In', 'values': ['B200']}
+    o1 = {'key': 'zone', 'operator': 'In', 'values': ['zone-a']}
+    o2 = {'key': 'zone', 'operator': 'In', 'values': ['zone-b']}
+    base_config = {
+        'nodeSelectorTerms': [
+            {
+                'matchExpressions': [b1]
+            },
+            {
+                'matchExpressions': [b2]
+            },
+        ]
+    }
+    override_config = {
+        'nodeSelectorTerms': [
+            {
+                'matchExpressions': [o1]
+            },
+            {
+                'matchExpressions': [o2]
+            },
+        ]
+    }
+
+    config_utils.merge_k8s_configs(base_config, override_config)
+
+    assert base_config['nodeSelectorTerms'] == [
+        {
+            'matchExpressions': [b1, o1]
+        },
+        {
+            'matchExpressions': [b1, o2]
+        },
+        {
+            'matchExpressions': [b2, o1]
+        },
+        {
+            'matchExpressions': [b2, o2]
+        },
+    ]
+
+
+def test_merge_k8s_configs_node_selector_terms_match_fields():
+    """Merging nodeSelectorTerms combines matchExpressions and matchFields."""
+    expr_a = {'key': 'gpu', 'operator': 'In', 'values': ['H100']}
+    expr_b = {'key': 'pool', 'operator': 'In', 'values': ['train']}
+    field_a = {'key': 'metadata.name', 'operator': 'In', 'values': ['node-1']}
+    field_b = {
+        'key': 'metadata.name',
+        'operator': 'NotIn',
+        'values': ['node-2']
+    }
+    base_config = {
+        'nodeSelectorTerms': [{
+            'matchExpressions': [expr_a],
+            'matchFields': [field_a],
+        }]
+    }
+    override_config = {
+        'nodeSelectorTerms': [{
+            'matchExpressions': [expr_b],
+            'matchFields': [field_b],
+        }]
+    }
+
+    config_utils.merge_k8s_configs(base_config, override_config)
+
+    assert base_config['nodeSelectorTerms'] == [{
+        'matchExpressions': [expr_a, expr_b],
+        'matchFields': [field_a, field_b],
+    }]
+
+
+def test_merge_k8s_configs_node_selector_terms_empty_and_dedup():
+    """Handles empty base/override lists and deduplicates identical clauses."""
+    expr = {'key': 'gpu', 'operator': 'In', 'values': ['H100']}
+    term = {'matchExpressions': [expr]}
+
+    # Empty base -> takes override (deep-copied)
+    base_empty = {'nodeSelectorTerms': []}
+    override = {'nodeSelectorTerms': [copy.deepcopy(term)]}
+    config_utils.merge_k8s_configs(base_empty, override)
+    assert base_empty['nodeSelectorTerms'] == [term]
+    assert base_empty['nodeSelectorTerms'][0] is not override[
+        'nodeSelectorTerms'][0]
+
+    # Empty override -> preserves base
+    base_non_empty = {'nodeSelectorTerms': [copy.deepcopy(term)]}
+    config_utils.merge_k8s_configs(base_non_empty, {'nodeSelectorTerms': []})
+    assert base_non_empty['nodeSelectorTerms'] == [term]
+
+    # Identical clause in base and override -> deduplicated
+    base_dup = {'nodeSelectorTerms': [copy.deepcopy(term)]}
+    config_utils.merge_k8s_configs(base_dup,
+                                   {'nodeSelectorTerms': [copy.deepcopy(term)]})
+    assert base_dup['nodeSelectorTerms'] == [term]
+
+
+def test_merge_k8s_configs_node_selector_terms_invalid_term():
+    """Raises InvalidSkyPilotConfigError for non-dict nodeSelectorTerms."""
+    base_config = {'nodeSelectorTerms': [{'matchExpressions': []}]}
+    override_config = {'nodeSelectorTerms': ['not-a-dict']}
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='nodeSelectorTerms'):
+        config_utils.merge_k8s_configs(base_config, override_config)

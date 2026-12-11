@@ -406,6 +406,11 @@ def merge_k8s_configs(
     into the first container in the base config (legacy behavior). If the
     container has a 'name' field, patch merge by name is used.
 
+    Special handling for 'nodeSelectorTerms': terms in Kubernetes
+    requiredDuringSchedulingIgnoredDuringExecution are OR'd together, so
+    merging base and override terms takes their cross-product to logically AND
+    both sets of constraints.
+
     Writes only to keys the override names, or inside lists: get_nested's
     partial copy (_copy_for_lookup) relies on this.
     """
@@ -420,9 +425,12 @@ def merge_k8s_configs(
                               next_allowed_override_keys,
                               next_disallowed_override_keys)
         elif isinstance(value, list) and key in base_config:
+            if key == 'nodeSelectorTerms':
+                base_config[key] = _merge_node_selector_terms(
+                    base_config[key], value)
             # For list fields with patch strategy "merge", we merge the list
             # by the patch merge key.
-            if key in _PATCH_MERGE_KEYS:
+            elif key in _PATCH_MERGE_KEYS:
                 patch_merge_key = _PATCH_MERGE_KEYS[key]
                 if patch_merge_key is None:
                     # Atomic list field (e.g., args, command) - replace entirely
@@ -461,6 +469,60 @@ def merge_k8s_configs(
             # Copies keep a later layer's merge (which may drop keys) from
             # changing the caller's override in place.
             base_config[key] = copy.deepcopy(value)
+
+
+def _merge_node_selector_terms(
+        base_terms: List[Any],
+        override_terms: List[Any]) -> List[Dict[str, Any]]:
+    """Logically ANDs two Kubernetes nodeSelectorTerms lists via cross-product.
+
+    In Kubernetes, multiple entries in
+    ``requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms`` are
+    OR'd together, whereas ``matchExpressions`` and ``matchFields`` within a
+    single term are AND'd. Extending the list would OR the override terms with
+    the base terms (for example, an accelerator constraint OR a user affinity),
+    allowing pods to schedule on nodes that satisfy only one side.
+
+    The cross-product ``(B1 OR B2) AND (O1 OR O2)`` distributes to
+    ``(B1 AND O1) OR (B1 AND O2) OR (B2 AND O1) OR (B2 AND O2)``.
+    """
+    if not override_terms:
+        return base_terms
+    if not base_terms:
+        return copy.deepcopy(override_terms)
+
+    for term in (*base_terms, *override_terms):
+        if not isinstance(term, dict):
+            raise exceptions.InvalidSkyPilotConfigError(
+                'Each entry in \'nodeSelectorTerms\' must be a dict, '
+                f'got {type(term).__name__}: {term!r}.')
+
+    merged_terms: List[Dict[str, Any]] = []
+    for base_term in base_terms:
+        for override_term in override_terms:
+            merged_term = copy.deepcopy(base_term)
+            for field, override_val in override_term.items():
+                if isinstance(override_val, list):
+                    base_val = merged_term.get(field)
+                    if base_val is None:
+                        merged_term[field] = copy.deepcopy(override_val)
+                    elif isinstance(base_val, list):
+                        for item in override_val:
+                            if item not in base_val:
+                                base_val.append(copy.deepcopy(item))
+                    else:
+                        _validate_mergeable_types(field, base_val, override_val)
+                elif field in merged_term:
+                    _validate_mergeable_types(field, merged_term[field],
+                                              override_val)
+                    if isinstance(override_val, dict):
+                        merge_k8s_configs(merged_term[field], override_val)
+                    else:
+                        merged_term[field] = copy.deepcopy(override_val)
+                else:
+                    merged_term[field] = copy.deepcopy(override_val)
+            merged_terms.append(merged_term)
+    return merged_terms
 
 
 def _drop_replaced_env_source(base_item: Dict[str, Any],
