@@ -196,6 +196,35 @@ describe('useLogStreamer carriage-return handling', () => {
     ]);
   });
 
+  it('does not erase a line when an ANSI reset after \\r splits across chunks', async () => {
+    const seq = '\x1b[0m';
+    for (let split = 1; split < seq.length; split += 1) {
+      expect(
+        await linesFrom([
+          `\x1b[32m100%|####\r${seq.slice(0, split)}`,
+          `${seq.slice(split)}\n`,
+        ])
+      ).toEqual(['100%|####']);
+    }
+    // Multi-parameter SGR split byte by byte, and split ANSI followed by new text.
+    expect(
+      await linesFrom([
+        '100%|####\r',
+        '\x1b',
+        '[',
+        '3',
+        '2',
+        ';',
+        '1',
+        'm',
+        '\n',
+      ])
+    ).toEqual(['100%|####']);
+    expect(await linesFrom(['50%|##\r\x1b[', '32m100%|####\n'])).toEqual([
+      '100%|####',
+    ]);
+  });
+
   it('still bounds a single over-long segment before \\r', async () => {
     const lines = await linesFrom(
       ['a'.repeat(50) + '\r', 'ignored tail\n', 'next\n'],

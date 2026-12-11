@@ -8,43 +8,68 @@ const TRUNCATION_MARK = ' … [truncated]';
 // escape sequences - where the visible cap alone would never trip.
 const RAW_CARRY_FACTOR = 4;
 
+// Matches an incomplete prefix (<= 7 chars) of the CSI sequences stripped by
+// stripAnsiCodes (`\x1b[...m/G/K/H`). Used to defer overwrite decisions when
+// an ANSI sequence right after `\r` is split across chunk boundaries.
+const INCOMPLETE_ANSI_RE = /^\x1b(?:\[(?:[0-9]{1,2}(?:;[0-9]{0,2})?)?)?$/;
+
 // Apply terminal carriage-return (`\r`) overwrites onto a newline-free
 // segment. A trailing `\r` keeps `line` intact and sets `pendingCr` so a
 // following `\n` (CRLF) completes the line while new visible text overwrites
-// it. Pure ANSI sequences (e.g. `\x1b[0m`) after `\r` do not overwrite.
-function applyCarriageReturns(currentLine, pendingCr, segment) {
+// it. Pure ANSI sequences (including split CSI prefixes) after `\r` do not
+// overwrite.
+function applyCarriageReturns(currentLine, pendingCr, pendingAnsi, segment) {
   if (!segment) {
-    return { line: currentLine, pendingCr };
+    return { line: currentLine, pendingCr, pendingAnsi };
   }
+  const applyPending = (line, ansi, part) => {
+    const candidate = ansi + part;
+    const remainder = stripAnsiCodes(candidate);
+    if (!remainder) {
+      return { line, pending: true, ansi: '' };
+    }
+    if (INCOMPLETE_ANSI_RE.test(remainder)) {
+      return { line, pending: true, ansi: remainder };
+    }
+    return { line: candidate, pending: false, ansi: '' };
+  };
   if (!segment.includes('\r')) {
     if (pendingCr) {
-      if (!stripAnsiCodes(segment)) {
-        return { line: currentLine, pendingCr: true };
-      }
-      return { line: segment, pendingCr: false };
+      const next = applyPending(currentLine, pendingAnsi, segment);
+      return {
+        line: next.line,
+        pendingCr: next.pending,
+        pendingAnsi: next.ansi,
+      };
     }
-    return { line: currentLine + segment, pendingCr: false };
+    return {
+      line: currentLine + segment,
+      pendingCr: false,
+      pendingAnsi: '',
+    };
   }
   const parts = segment.split('\r');
   let line = currentLine;
   let pending = pendingCr;
+  let ansi = pendingAnsi;
   for (let i = 0; i < parts.length; i += 1) {
     const part = parts[i];
     if (part) {
       if (pending) {
-        if (stripAnsiCodes(part)) {
-          line = part;
-          pending = false;
-        }
+        const next = applyPending(line, ansi, part);
+        line = next.line;
+        pending = next.pending;
+        ansi = next.ansi;
       } else {
         line += part;
       }
     }
     if (i < parts.length - 1) {
       pending = true;
+      ansi = '';
     }
   }
-  return { line, pendingCr: pending };
+  return { line, pendingCr: pending, pendingAnsi: ansi };
 }
 
 /**
@@ -74,6 +99,10 @@ export function useLogStreamer({
   // True when the stream paused on `\r`: `\n` finishes partialLineRef as-is
   // (CRLF), while new visible text overwrites it.
   const pendingCrRef = useRef(false);
+  // Bounded (<= 7 chars) incomplete CSI fragment held across chunks while
+  // pendingCrRef is true so a split reset like `\r\x1b[` + `0m\n` does not
+  // erase partialLineRef.
+  const pendingAnsiRef = useRef('');
   // True once the current incomplete line has seen a `\r`, so in-place
   // updates render live while streaming.
   const hasCrRef = useRef(false);
@@ -94,6 +123,7 @@ export function useLogStreamer({
     bufferRef.current = [];
     partialLineRef.current = '';
     pendingCrRef.current = false;
+    pendingAnsiRef.current = '';
     hasCrRef.current = false;
     liveLineRef.current = null;
     overLongLineRef.current = false;
@@ -154,6 +184,7 @@ export function useLogStreamer({
     const clearCarry = () => {
       partialLineRef.current = '';
       pendingCrRef.current = false;
+      pendingAnsiRef.current = '';
       hasCrRef.current = false;
       liveLineRef.current = null;
     };
@@ -240,11 +271,14 @@ export function useLogStreamer({
           applyCarriageReturns(
             partialLineRef.current,
             pendingCrRef.current,
+            pendingAnsiRef.current,
             parts[0]
           ).line
         );
         for (let i = 1; i < parts.length; i += 1) {
-          completedLines.push(applyCarriageReturns('', false, parts[i]).line);
+          completedLines.push(
+            applyCarriageReturns('', false, '', parts[i]).line
+          );
         }
         clearCarry();
       }
@@ -257,10 +291,12 @@ export function useLogStreamer({
         const updated = applyCarriageReturns(
           partialLineRef.current,
           pendingCrRef.current,
+          pendingAnsiRef.current,
           trailing
         );
         partialLineRef.current = updated.line;
         pendingCrRef.current = updated.pendingCr;
+        pendingAnsiRef.current = updated.pendingAnsi;
       }
 
       // Bound the carry on both axes. maxLineChars is a cap on what the
