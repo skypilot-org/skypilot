@@ -2,6 +2,7 @@
 import functools
 import io
 import json
+import re
 from typing import Any, Callable, Dict, List, Optional
 
 import pytest
@@ -104,8 +105,9 @@ class _ApiClient:
             items = self.nodes
         else:
             assert path == _PODS_PATH, path
-            field_selector = dict(query_params)['fieldSelector']
-            excluded = {f.split('!=')[1] for f in field_selector.split(',')}
+            field_selector = dict(query_params).get('fieldSelector')
+            excluded = ({f.split('!=')[1] for f in field_selector.split(',')}
+                        if field_selector else set())
             items = [
                 p for p in self.pods if p['status']['phase'] not in excluded
             ]
@@ -293,7 +295,7 @@ def cluster_env(monkeypatch):
     return configure
 
 
-_Provider = Callable[[str, List[str]],
+_Provider = Callable[[str, List[str], List[str]],
                      Optional[plugin_extensions.KubernetesNodeSnapshot]]
 
 
@@ -333,7 +335,7 @@ def _assert_snapshot_matches_api(monkeypatch, cluster: str, **list_kwargs):
 
     requested_keys: List[str] = []
 
-    def provider(context, label_keys):
+    def provider(context, label_keys, label_key_prefixes):
         # Keeps only the requested labels and the Ready condition, as a cache
         # serving the snapshot may.
         if context != _CONTEXT:
@@ -346,7 +348,8 @@ def _assert_snapshot_matches_api(monkeypatch, cluster: str, **list_kwargs):
                      'labels': {
                          k: v
                          for k, v in node['metadata']['labels'].items()
-                         if k in label_keys
+                         if k in label_keys or
+                         k.startswith(tuple(label_key_prefixes))
                      },
                  },
                  status=dict(node['status'],
@@ -431,18 +434,18 @@ def test_snapshot_counts(monkeypatch, cluster_env):
     assert counts == {'H100-80GB': [1, 2, 4, 8], 'A100-80GB': [1, 2, 4]}
 
 
-def _unserved(context, label_keys):
-    del context, label_keys
+def _unserved(context, label_keys, label_key_prefixes):
+    del context, label_keys, label_key_prefixes
     return None
 
 
-def _failing(context, label_keys):
-    del label_keys
+def _failing(context, label_keys, label_key_prefixes):
+    del label_keys, label_key_prefixes
     raise RuntimeError(f'cache for {context} unavailable')
 
 
-def _malformed(context, label_keys):
-    del context, label_keys
+def _malformed(context, label_keys, label_key_prefixes):
+    del context, label_keys, label_key_prefixes
     return plugin_extensions.KubernetesNodeSnapshot(nodes=[{
         'metadata': {
             'name': 'no-status'
@@ -451,8 +454,8 @@ def _malformed(context, label_keys):
                                                     pods=[])
 
 
-def _not_a_snapshot(context, label_keys):
-    del context, label_keys
+def _not_a_snapshot(context, label_keys, label_key_prefixes):
+    del context, label_keys, label_key_prefixes
     return {'nodes': [], 'pods': []}
 
 
@@ -470,7 +473,8 @@ def test_non_realtime_listing_ignores_snapshot(monkeypatch, cluster_env):
     nodes, pods = _CLUSTERS['gfd']
     api = _ApiClient(nodes, pods)
     snapshot = plugin_extensions.KubernetesNodeSnapshot(nodes=[], pods=[])
-    _serve(monkeypatch, api, lambda context, label_keys: snapshot)
+    _serve(monkeypatch, api,
+           lambda context, label_keys, label_key_prefixes: snapshot)
     qtys = kubernetes_catalog.list_accelerators(gpus_only=True,
                                                 name_filter=None,
                                                 region_filter=_CONTEXT,
@@ -499,3 +503,54 @@ def test_busy_slice_does_not_hide_an_idle_slice(monkeypatch, cluster_env):
     assert counts['tpu7x'] == [8]
     assert capacity['tpu7x'] == 16
     assert available['tpu7x'] == 8
+
+
+_PART_PRODUCT_LABEL_RE = re.compile(
+    r'^example\.com/part-(?P<part>\w+)\.product$')
+
+
+def _list_example_parts(context, labels, capacity, allocatable):
+    del context
+    if labels.get('example.com/part.strategy') != 'mixed':
+        return None
+    accelerators = []
+    for key, value in labels.items():
+        match = _PART_PRODUCT_LABEL_RE.match(key)
+        if match is None:
+            continue
+        resource_key = f'example.com/part-{match["part"]}'
+        accelerators.append(
+            plugin_extensions.NodeAccelerator(
+                name=value,
+                resource_key=resource_key,
+                capacity=int(capacity.get(resource_key, '0')),
+                allocatable=int(allocatable.get(resource_key, '0')),
+                label_key=key,
+                label_value=value,
+                parent='H100-80GB',
+                fraction=0.5))
+    return accelerators
+
+
+def test_snapshot_keeps_labels_of_source_prefixes(monkeypatch, cluster_env):
+    nodes = [
+        _node('part-node',
+              labels={
+                  'nvidia.com/gpu.product': 'NVIDIA-H100-80GB-HBM3',
+                  'example.com/part.strategy': 'mixed',
+                  'example.com/part-half.product': 'H100-80GB-half',
+              },
+              capacity={'example.com/part-half': '2'}),
+    ]
+    pods = [_pod('half', 'part-node', {'example.com/part-half': '1'})]
+    monkeypatch.setitem(_CLUSTERS, 'parts', (nodes, pods))
+    plugin_extensions.AcceleratorSource.register(
+        _list_example_parts, label_key_prefixes=['example.com/part'])
+    try:
+        counts, capacity, available = _assert_snapshot_matches_api(
+            monkeypatch, 'parts')
+    finally:
+        plugin_extensions.AcceleratorSource.unregister()
+    assert counts == {'H100-80GB-half': [1, 2]}
+    assert capacity == {'H100-80GB-half': 2}
+    assert available == {'H100-80GB-half': 1}

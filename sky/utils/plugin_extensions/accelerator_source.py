@@ -19,6 +19,9 @@ partitions. A request for a claimed name is served only by an accelerator the
 source lists: a context where no node lists it does not fit the request, and
 the default inventory does not serve it with a whole accelerator.
 
+A source also declares the node label key prefixes it reads, so that a
+node snapshot served from a cache (see NodeInfoSource) keeps those labels.
+
 The inventory is the only input a source provides. SkyPilot derives from it
 the accelerators listed by `sky gpus list`, the resource key and count a pod
 requests, the node affinity of the pod, fit checks and allocation accounting.
@@ -35,10 +38,11 @@ Example usage in a plugin:
     def claims_name(name):
         return name.startswith('Example-Part-')
 
-    AcceleratorSource.register(list_node_accelerators, claims_name)
+    AcceleratorSource.register(list_node_accelerators, claims_name,
+                               label_key_prefixes=['example.com/accel.'])
 """
 import dataclasses
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Sequence
 
 from sky import sky_logging
 
@@ -104,11 +108,15 @@ class AcceleratorSource:
 
     _func: Optional[NodeAcceleratorsFunc] = None
     _claims_name_func: Optional[ClaimsNameFunc] = None
+    _label_key_prefixes: List[str] = []
 
     @classmethod
-    def register(cls,
-                 func: NodeAcceleratorsFunc,
-                 claims_name: Optional[ClaimsNameFunc] = None) -> None:
+    def register(
+        cls,
+        func: NodeAcceleratorsFunc,
+        claims_name: Optional[ClaimsNameFunc] = None,
+        label_key_prefixes: Sequence[str] = ()
+    ) -> None:
         """Registers the accelerator inventory source.
 
         Only one source can be registered at a time; registering another
@@ -118,19 +126,27 @@ class AcceleratorSource:
             func: Lists the accelerators of a node.
             claims_name: Returns whether a requested accelerator name is one
                 of the source's names, or None if the source claims no names.
+            label_key_prefixes: Prefixes of the node label keys func reads.
         """
         cls._func = func
         cls._claims_name_func = claims_name
+        cls._label_key_prefixes = list(label_key_prefixes)
         logger.debug('Registered external accelerator source')
 
     @classmethod
     def unregister(cls) -> None:
         cls._func = None
         cls._claims_name_func = None
+        cls._label_key_prefixes = []
 
     @classmethod
     def is_registered(cls) -> bool:
         return cls._func is not None
+
+    @classmethod
+    def label_key_prefixes(cls) -> List[str]:
+        """Returns the prefixes of the node label keys the source reads."""
+        return list(cls._label_key_prefixes)
 
     @classmethod
     def list_node_accelerators(
