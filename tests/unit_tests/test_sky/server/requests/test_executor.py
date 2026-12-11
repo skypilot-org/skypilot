@@ -37,6 +37,7 @@ from sky.server.requests import requests as requests_lib
 from sky.server.requests import threads
 from sky.skylet import constants
 from sky.usage import constants as usage_constants
+from sky.utils import common_utils
 from sky.utils import context
 from sky.utils import context_utils
 from sky.utils import timeline
@@ -4050,3 +4051,120 @@ def test_sanitize_request_env_vars_rejects_control_chars():
     # A non-allowlisted key is dropped before the check, not raised on.
     assert executor._sanitize_request_env_vars({'RANDOM_KEY': 'x\ny'},
                                                from_loopback=False) == {}
+
+
+def _failing_queue(*outcomes):
+    """A queue whose get() raises BrokenPipeError for each 'fail' outcome."""
+    queue = mock.Mock()
+    queue.get.side_effect = [
+        BrokenPipeError('queue manager is gone') if o == 'fail' else None
+        for o in outcomes
+    ]
+    return queue
+
+
+@pytest.fixture()
+def no_backoff_jitter(monkeypatch):
+    """Pins Backoff's jitter to zero so the wait sequence is exact."""
+    monkeypatch.setattr(common_utils.Backoff, 'JITTER', 0)
+
+
+def test_worker_backs_off_with_growing_waits_on_persistent_error(
+        pause_harness, no_backoff_jitter, monkeypatch):
+    """A dead queue makes the worker wait longer after each failed turn."""
+    worker = pause_harness.worker
+    waits = []
+    monkeypatch.setattr(
+        worker._cancel_event,  # pylint: disable=protected-access
+        'wait',
+        lambda timeout=None: waits.append(timeout))
+    queue = _failing_queue(*['fail'] * 12)
+    for _ in range(12):
+        worker.process_request(mock.Mock(), queue)
+
+    # 0.1 s, multiplied by 1.6 each turn, capped at 5 s.
+    assert waits == pytest.approx([min(0.1 * 1.6**i, 5.0) for i in range(12)])
+
+
+def test_worker_backoff_wait_is_capped_after_jitter(pause_harness, monkeypatch):
+    """A jittered backoff above the cap still waits only five seconds."""
+    worker = pause_harness.worker
+    waits = []
+    monkeypatch.setattr(
+        worker._cancel_event,  # pylint: disable=protected-access
+        'wait',
+        lambda timeout=None: waits.append(timeout))
+    monkeypatch.setattr(
+        worker._backoff,  # pylint: disable=protected-access
+        'current_backoff',
+        lambda: 7.0)
+    worker.process_request(mock.Mock(), _failing_queue('fail'))
+
+    assert waits == [5.0]
+
+
+def test_worker_backoff_resets_after_a_clean_turn(pause_harness,
+                                                  no_backoff_jitter,
+                                                  monkeypatch):
+    """A turn that raises nothing resets the wait to its initial value."""
+    worker = pause_harness.worker
+    waits = []
+    monkeypatch.setattr(
+        worker._cancel_event,  # pylint: disable=protected-access
+        'wait',
+        lambda timeout=None: waits.append(timeout))
+    queue = _failing_queue(*['fail'] * 8, 'ok', 'fail')
+    for _ in range(10):
+        worker.process_request(mock.Mock(), queue)
+
+    assert len(waits) == 9
+    assert waits == pytest.approx([0.1 * 1.6**i for i in range(8)] + [0.1])
+
+
+def test_worker_backoff_does_not_delay_cancel(pause_harness, monkeypatch):
+    """The backoff waits on the cancel event, so cancel() ends it at once."""
+    worker = pause_harness.worker
+    event = threading.Event()
+    event.set()
+    spy = mock.Mock(wraps=event)
+    worker._cancel_event = spy  # pylint: disable=protected-access
+
+    def _no_sleep(seconds):
+        raise AssertionError(f'time.sleep({seconds}) delays cancel()')
+
+    monkeypatch.setattr('time.sleep', _no_sleep)
+    queue = _failing_queue(*['fail'] * 12)
+    start = time.monotonic()
+    for _ in range(12):
+        worker.process_request(mock.Mock(), queue)
+
+    assert spy.wait.call_count == 12
+    assert all(c.args[0] > 0 for c in spy.wait.call_args_list)
+    assert time.monotonic() - start < 1.0
+
+
+def test_worker_releases_user_lock_before_backing_off(pause_harness,
+                                                      monkeypatch):
+    """A failed heavy turn releases the user's lock before it waits."""
+    worker = executor.RequestWorker(
+        schedule_type=requests_lib.ScheduleType.HEAVY,
+        config=server_config.WorkerConfig(garanteed_parallelism=1,
+                                          burstable_parallelism=0,
+                                          num_db_connections_per_worker=0))
+    events = []
+    user_lock = mock.Mock()
+    user_lock.release.side_effect = lambda: events.append('release')
+    monkeypatch.setattr(worker, '_lock_user', lambda user_id, name:
+                        (True, user_lock))
+    monkeypatch.setattr(
+        worker._cancel_event,  # pylint: disable=protected-access
+        'wait',
+        lambda timeout=None: events.append('wait'))
+    pool = mock.Mock()
+    pool.submit_until_success.side_effect = RuntimeError('pool is gone')
+    queue = mock.Mock()
+    queue.get.return_value = (pause_harness.request_id, False, True)
+
+    worker.process_request(pool, queue)
+
+    assert events == ['release', 'wait']

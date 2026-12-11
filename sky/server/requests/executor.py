@@ -135,6 +135,14 @@ _HEAVY_IDLE_POLL_SECONDS = 1.0
 # runs a heavy request of the same name.
 _HEAVY_USER_BUSY_BACKOFF_SECONDS = 1.0
 
+# Backoff after a failed worker turn, so a persistent error (e.g. the queue
+# manager died) does not spin the worker or flood the log.
+_WORKER_BACKOFF_INITIAL_SECONDS = 0.1
+_WORKER_BACKOFF_MAX_FACTOR = 50
+# Backoff adds jitter after its own cap, so the wait is capped here as well.
+_WORKER_BACKOFF_MAX_SECONDS = (_WORKER_BACKOFF_INITIAL_SECONDS *
+                               _WORKER_BACKOFF_MAX_FACTOR)
+
 _REQUEST_THREAD_EXECUTOR_LOCK = threading.Lock()
 # A dedicated thread pool executor for synced requests execution in coroutine to
 # avoid:
@@ -540,6 +548,12 @@ class RequestWorker:
         # thread that acquired it, since file locks are held per thread.
         self._finished_user_locks: queue_lib.SimpleQueue = (
             queue_lib.SimpleQueue())
+        self._reset_backoff()
+
+    def _reset_backoff(self) -> None:
+        self._backoff = common_utils.Backoff(
+            initial_backoff=_WORKER_BACKOFF_INITIAL_SECONDS,
+            max_backoff_factor=_WORKER_BACKOFF_MAX_FACTOR)
 
     def __str__(self) -> str:
         return f'Worker(schedule_type={self.schedule_type.value})'
@@ -608,11 +622,13 @@ class RequestWorker:
         if heavy:
             self._release_finished_user_locks()
         user_lock: Optional[locks.DistributedLock] = None
+        failed = False
         try:
             request_element = queue.get()
             if request_element is None:
                 time.sleep(
                     _HEAVY_IDLE_POLL_SECONDS if heavy else _IDLE_POLL_SECONDS)
+                self._reset_backoff()
                 return
             request_id, ignore_return_value, _ = request_element
             fields = ['status', 'created_at']
@@ -621,6 +637,7 @@ class RequestWorker:
             request = api_requests.get_request(request_id, fields=fields)
             assert request is not None, f'Request with ID {request_id} is None'
             if request.status == api_requests.RequestStatus.CANCELLED:
+                self._reset_backoff()
                 return
             # Identifies the row this run starts from; see handle_task_result.
             created_at = request.created_at
@@ -661,15 +678,23 @@ class RequestWorker:
             user_lock = None
 
             logger.info(f'[{self}] Submitted request: {request_id}')
+            self._reset_backoff()
         except (Exception, SystemExit) as e:  # pylint: disable=broad-except
             # Catch any other exceptions to avoid crashing the worker process.
             logger.error(
                 f'[{self}] Error processing request: '
                 f'{request_id if "request_id" in locals() else ""} '
                 f'{common_utils.format_exception(e, use_bracket=True)}')
+            failed = True
         finally:
             if user_lock is not None:
                 self._release_user_lock(user_lock)
+        if failed:
+            # Back off after the user lock is released. Waiting on the cancel
+            # event keeps cancel() from being delayed.
+            self._cancel_event.wait(
+                min(self._backoff.current_backoff(),
+                    _WORKER_BACKOFF_MAX_SECONDS))
 
     def _mark_executor_free(self) -> None:
         """Increment the free-executor gauge for this worker's schedule type.
