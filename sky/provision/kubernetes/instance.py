@@ -6,6 +6,7 @@ import functools
 import json
 import re
 import sys
+import threading
 import time
 from typing import (Any, Callable, Dict, Iterable, List, Mapping, NamedTuple,
                     Optional, Set, Tuple, Type, TYPE_CHECKING, Union)
@@ -3472,37 +3473,55 @@ def terminate_instances(
                          for pod_name, pod in pods.items()
                          if not (_is_head(pod) and worker_only)]
 
+    graceful_deleted: List[str] = []
+    graceful_deleted_lock = threading.Lock()
+
     def _terminate_pod_thread(pod_info):
         pod_name, pod = pod_info
+        has_claims = _pod_has_resource_claims(pod)
         logger.debug(f'Terminating instance {pod_name}: {pod}')
         _terminate_node(namespace,
                         context,
                         pod_name,
                         is_head=_is_head(pod),
-                        has_resource_claims=_pod_has_resource_claims(pod),
+                        has_resource_claims=has_claims,
                         wait_for_deletion=False)
+        if has_claims:
+            with graceful_deleted_lock:
+                graceful_deleted.append(pod_name)
 
     # Phase 1: delete services and issue pod deletes for every pod up front
     # without waiting. Blocking per-pod inside the thread pool deadlocks
     # pod-group schedulers (e.g. Kueue) whose finalizer stays on every pod
     # until all pods in the group are terminating, whenever the pod count
     # exceeds the thread pool size.
-    if pods_to_terminate:
-        num_threads = max(1, min(_NUM_THREADS, len(pods_to_terminate)))
-        subprocess_utils.run_in_parallel(_terminate_pod_thread,
-                                         pods_to_terminate, num_threads)
-
-    # Phase 2: wait for all claim-holding pods under one shared deadline,
-    # then force-delete any that did not finish terminating in time.
-    graceful_pods = [
-        pod_name for pod_name, pod in pods_to_terminate
-        if _pod_has_resource_claims(pod)
-    ]
-    if graceful_pods:
-        label_selector = kubernetes_utils.to_label_selector(
-            ray_tag_filter(cluster_name_on_cloud))
-        _wait_and_force_delete_pods(namespace, context, label_selector,
-                                    graceful_pods)
+    # Phase 2 runs in finally so pods whose graceful delete already succeeded
+    # still get their shared wait + force-delete fallback even if another pod
+    # fails in Phase 1 (filter_pods excludes terminating pods on retry).
+    phase1_failed = False
+    try:
+        if pods_to_terminate:
+            num_threads = max(1, min(_NUM_THREADS, len(pods_to_terminate)))
+            subprocess_utils.run_in_parallel(_terminate_pod_thread,
+                                             pods_to_terminate, num_threads)
+    except Exception:
+        phase1_failed = True
+        raise
+    finally:
+        if graceful_deleted:
+            label_selector = kubernetes_utils.to_label_selector(
+                ray_tag_filter(cluster_name_on_cloud))
+            try:
+                _wait_and_force_delete_pods(namespace, context, label_selector,
+                                            graceful_deleted)
+            except Exception as e:  # pylint: disable=broad-except
+                if phase1_failed:
+                    logger.warning(
+                        f'Failed to wait/force-delete pods '
+                        f'{graceful_deleted} after partial teardown failure: '
+                        f'{e}')
+                else:
+                    raise
 
     if not worker_only:
         # Cleanup all services by label selector as a fallback.

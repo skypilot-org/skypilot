@@ -8025,6 +8025,47 @@ def test_terminate_instances_without_claims_skips_wait_poll(monkeypatch):
     api.list_namespaced_pod.assert_not_called()
 
 
+def test_terminate_instances_partial_failure_cleans_up_deleted_pods(
+        monkeypatch):
+    """If one pod fails in Phase 1, already-deleted pods still get Phase 2."""
+    pods_dict = {
+        'cluster-pod-0': _make_pod_obj('cluster-pod-0',
+                                       is_head=True,
+                                       has_claims=True),
+        'cluster-pod-1': _make_pod_obj('cluster-pod-1',
+                                       is_head=False,
+                                       has_claims=True),
+    }
+    api = _setup_terminate_instances_mocks(monkeypatch, pods_dict)
+    monkeypatch.setattr(
+        'time.sleep', lambda *args: monkeypatch.setattr(
+            instance, '_TIMEOUT_FOR_POD_TERMINATION', 0))
+
+    def _delete_namespaced_pod(name, namespace, **kwargs):
+        del namespace
+        if name == 'cluster-pod-1' and 'grace_period_seconds' not in kwargs:
+            raise kubernetes.api_exception()(status=500, reason='boom')
+
+    api.delete_namespaced_pod.side_effect = _delete_namespaced_pod
+    api.list_namespaced_pod.return_value = mock.MagicMock(
+        items=[pods_dict['cluster-pod-0']])
+
+    with pytest.raises(kubernetes.api_exception()):
+        instance.terminate_instances('cluster', {
+            'context': 'ctx',
+            'namespace': 'default',
+        })
+
+    # Phase 2 still waited and force-deleted pod-0 (whose graceful delete
+    # succeeded), without touching pod-1 (whose graceful delete failed).
+    force_calls = [
+        c.kwargs['name']
+        for c in api.delete_namespaced_pod.call_args_list
+        if c.kwargs.get('grace_period_seconds') == 0
+    ]
+    assert force_calls == ['cluster-pod-0']
+
+
 @pytest.mark.parametrize('message,expected', [
     ('Cancelling deletion of Pod ns/p', None),
     ('Marking for deletion Pod ns/p', 'pod was evicted by taint manager'),
