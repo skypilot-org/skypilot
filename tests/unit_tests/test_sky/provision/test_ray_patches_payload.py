@@ -20,6 +20,7 @@ import pytest
 
 from sky.provision import instance_setup
 from sky.skylet import constants
+from sky.skylet import ray_patches
 from sky.skylet.ray_patches import apply_patches
 
 RAY_PATCHES_DIR = os.path.dirname(os.path.abspath(apply_patches.__file__))
@@ -203,6 +204,33 @@ def test_template_uses_the_payload_command():
 # fixture for calling make_deploy_resources_variables.
 
 # --------------------------------------------------------------- the applier
+
+
+def test_patch_skips_a_ray_it_was_not_generated_for(monkeypatch, capsys):
+    """Older Kubernetes templates call patch() from the latest PyPI release.
+
+    That release's patches target its own SKY_REMOTE_RAY_VERSION; applied to
+    the older Ray those templates install, they fail the pod bootstrap.
+    """
+    calls = []
+    monkeypatch.setattr(apply_patches, 'apply_patches', calls.append)
+    monkeypatch.setattr('importlib.metadata.version', lambda _: '0.0.1')
+
+    ray_patches.patch()
+
+    assert not calls
+    assert 'skipping' in capsys.readouterr().out
+
+
+def test_patch_applies_to_the_ray_it_was_generated_for(monkeypatch):
+    calls = []
+    monkeypatch.setattr(apply_patches, 'apply_patches', calls.append)
+    monkeypatch.setattr('importlib.metadata.version',
+                        lambda _: constants.SKY_REMOTE_RAY_VERSION)
+
+    ray_patches.patch()
+
+    assert calls == [constants.SKY_REMOTE_RAY_VERSION]
 
 
 def test_the_applier_patches_every_registered_file(monkeypatch):
