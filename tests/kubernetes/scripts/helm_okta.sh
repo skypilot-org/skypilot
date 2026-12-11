@@ -703,5 +703,11 @@ fi
 # printed but never failed the script (and hid a broken sky api login step).
 python3 "$SCRIPT_DIR/okta_auto_login.py" sky-api --endpoint "$ENDPOINT" --username "$OKTA_TEST_USERNAME" --password "$OKTA_TEST_PASSWORD" || { echo "❌ Failed: sky api login"; exit 1; }
 
+# The deployed API server may only create the skypilot-system namespace it
+# needs for launches if it already exists (its ClusterRole limits namespace
+# access by name, which RBAC cannot apply to create). On a fresh kind cluster
+# no earlier test has created it, so create it here with the admin context.
+kubectl create namespace skypilot-system --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+
 # run basic k8s ssh test
 pytest tests/smoke_tests/test_basic.py::test_kubernetes_slurm_ssh_proxy_connection --kubernetes || { echo "❌ Failed: basic k8s ssh test"; exit 1; }
