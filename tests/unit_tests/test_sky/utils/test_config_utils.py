@@ -2118,3 +2118,37 @@ def test_merge_k8s_configs_node_selector_terms_invalid_term():
     with pytest.raises(exceptions.InvalidSkyPilotConfigError,
                        match='nodeSelectorTerms'):
         config_utils.merge_k8s_configs(base_config, override_config)
+
+
+def test_merge_k8s_configs_node_selector_terms_empty_and_null_fields():
+    """Empty terms do not broaden placement; null fields do not erase base."""
+    gpu = {'key': 'gpu', 'operator': 'In', 'values': ['H100']}
+    zone = {'key': 'zone', 'operator': 'In', 'values': ['us-west-2a']}
+    node = {'key': 'metadata.name', 'operator': 'In', 'values': ['node-1']}
+
+    # Empty override term (FALSE in K8s) is dropped rather than widening base.
+    base_cfg = {'nodeSelectorTerms': [{'matchExpressions': [gpu]}]}
+    override_cfg = {'nodeSelectorTerms': [{}, {'matchExpressions': [zone]}]}
+    config_utils.merge_k8s_configs(base_cfg, override_cfg)
+    assert base_cfg['nodeSelectorTerms'] == [{
+        'matchExpressions': [gpu, zone],
+    }]
+
+    # All-empty side stays unsatisfiable ([{}]).
+    base_only_empty = {'nodeSelectorTerms': [{'matchExpressions': [gpu]}]}
+    config_utils.merge_k8s_configs(base_only_empty, {'nodeSelectorTerms': [{}]})
+    assert base_only_empty['nodeSelectorTerms'] == [{}]
+
+    # matchExpressions: None alongside matchFields preserves base expressions.
+    base_null = {'nodeSelectorTerms': [{'matchExpressions': [gpu]}]}
+    override_null = {
+        'nodeSelectorTerms': [{
+            'matchExpressions': None,
+            'matchFields': [node],
+        }]
+    }
+    config_utils.merge_k8s_configs(base_null, override_null)
+    assert base_null['nodeSelectorTerms'] == [{
+        'matchExpressions': [gpu],
+        'matchFields': [node],
+    }]

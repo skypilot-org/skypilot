@@ -497,11 +497,26 @@ def _merge_node_selector_terms(
                 'Each entry in \'nodeSelectorTerms\' must be a dict, '
                 f'got {type(term).__name__}: {term!r}.')
 
+    # In Kubernetes, an empty NodeSelectorTerm (no matchExpressions and no
+    # matchFields) matches no nodes (logical FALSE). Drop empty terms before
+    # taking the cross-product so an empty branch cannot turn a real constraint
+    # on the other side into an unconstrained match; if either side has only
+    # empty terms, the conjunction matches no nodes ([{}]).
+    def _has_clauses(term: Dict[str, Any]) -> bool:
+        return any(bool(v) for v in term.values())
+
+    non_empty_base = [t for t in base_terms if _has_clauses(t)]
+    non_empty_override = [t for t in override_terms if _has_clauses(t)]
+    if not non_empty_base or not non_empty_override:
+        return [{}]
+
     merged_terms: List[Dict[str, Any]] = []
-    for base_term in base_terms:
-        for override_term in override_terms:
+    for base_term in non_empty_base:
+        for override_term in non_empty_override:
             merged_term = copy.deepcopy(base_term)
             for field, override_val in override_term.items():
+                if override_val is None:
+                    continue
                 if isinstance(override_val, list):
                     base_val = merged_term.get(field)
                     if base_val is None:
