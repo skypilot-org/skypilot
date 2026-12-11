@@ -17,6 +17,16 @@ describe('canonicalizeGpuName', () => {
     expect(canonicalizeGpuName('tpu-v9-something')).toBe('TPU-V9-SOMETHING');
   });
 
+  it.each([
+    ['A100-80GB', 'A100-80GB'],
+    ['NVIDIA-A100-SXM4-80GB', 'A100-80GB'],
+    ['nvidia-a100-pcie-80gb', 'A100-80GB'],
+    ['NVIDIA-A100-SXM4-40GB', 'A100'],
+    ['A100', 'A100'],
+  ])('keeps A100 memory variants distinct: %s', (label, expected) => {
+    expect(canonicalizeGpuName(label)).toBe(expected);
+  });
+
   it('still canonicalizes GPU names', () => {
     expect(canonicalizeGpuName('NVIDIA-H100-80GB-HBM3')).toBe('H100');
     expect(canonicalizeGpuName('nvidia-l4')).toBe('L4');

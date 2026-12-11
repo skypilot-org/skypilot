@@ -22,6 +22,7 @@ export const CANONICAL_GPU_NAMES = [
   'H200',
   'H100-MEGA',
   'H100',
+  'A100-80GB',
   'A100',
   'A10G',
   'A10',
@@ -75,6 +76,12 @@ export function canonicalizeGpuName(rawName) {
   const tpuGeneration = GKE_TPU_ACCELERATOR_TO_GENERATION[value.toLowerCase()];
   if (tpuGeneration) {
     return `TPU-${tpuGeneration}`;
+  }
+
+  // GFD inserts the board type between the model and its memory capacity.
+  // Keep 80 GB cards separate when the inventory is grouped by this name.
+  if (/\bA100-(?:SXM\d*|PCIE)-80GB\b/i.test(value)) {
+    return 'A100-80GB';
   }
 
   for (const canonical of CANONICAL_GPU_NAMES) {
