@@ -1346,6 +1346,9 @@ class StrategyExecutor:
                 A TERMINAL_PRECHECK_FAILURES error raises it regardless of
                 raise_on_failure, and so does a launch that is not narrowed
                 and that every candidate's config refused.
+                4. Every candidate raised ProvisionUnsupportedError, e.g. an
+                invalid Kubernetes pod_config. This is terminal even when
+                raise_on_failure is False, since recovery cannot fix it.
             exceptions.ManagedJobReachedMaxRetriesError: This will be raised
                 when all prechecks passed but the maximum number of retries is
                 reached for `sky.launch`. The failure of `sky.launch` can be
@@ -1819,11 +1822,17 @@ class StrategyExecutor:
                             logger.error(
                                 'Failure happened before provisioning. '
                                 f'Failover reasons: {reasons_str}')
+                            # Every candidate rejected the request itself, so
+                            # retrying cannot help, even during recovery.
+                            unsupported_only = bool(e.failover_history) and all(
+                                isinstance(err,
+                                           exceptions.ProvisionUnsupportedError)
+                                for err in e.failover_history)
                             # Refused by config on every candidate: no retry
                             # can succeed. A narrowed launch returns, so that
                             # recovery goes on to the full search.
-                            if raise_on_failure or (e.refused_by_config() and
-                                                    not narrowed):
+                            if (raise_on_failure or unsupported_only or
+                                (e.refused_by_config() and not narrowed)):
                                 raise exceptions.ProvisionPrechecksError(
                                     reasons)
                             return None

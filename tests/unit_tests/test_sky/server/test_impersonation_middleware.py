@@ -10,6 +10,7 @@ from sky import models
 from sky.server import constants as server_constants
 from sky.server import server
 from sky.server.auth import impersonation
+from sky.users import permission
 
 _ADMIN_SA = models.User(id='sa-admin', name='platform')
 _ALICE = models.User(id='a1b2c3d4', name='alice@example.com')
@@ -138,11 +139,13 @@ async def test_rbac_checks_the_impersonated_user():
         return await rbac_middleware.dispatch(req, _call_next)
 
     with mock.patch('sky.users.permission.permission_service') as perm:
-        perm.check_endpoint_permission.return_value = False  # not blocked
+        perm.authorize_endpoint.return_value = (
+            permission.EndpointAuthorization(blocked=False,
+                                             skip_workspace_check=False))
         response, _, _ = await _dispatch(request, call_next=run_rbac)
     assert response.status_code == 200
-    perm.check_endpoint_permission.assert_called_once_with(
-        _ALICE.id, '/launch', 'POST')
+    perm.authorize_endpoint.assert_called_once_with(_ALICE.id, '/launch',
+                                                    'POST')
 
 
 def test_runs_after_auth_and_before_rbac():

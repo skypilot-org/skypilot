@@ -368,6 +368,39 @@ tests:
           path: spec.template.spec.containers[0].args
           content: "--cookie-expire=7200"
 
+  - it: should append extra args after the chart args (new auth)
+    set:
+      auth.oauth.enabled: true
+      auth.oauth.oidc-issuer-url: "https://example.okta.com/oauth2/default"
+      auth.oauth.client-id: "test-client-id"
+      auth.oauth.client-secret: "test-client-secret"
+      auth.oauth.extra-args:
+        - "--upstream=http://release-grafana:80/grafana/"
+        - "--pass-user-headers=true"
+    template: templates/oauth2-proxy-deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--upstream=file:///dev/null"
+      - equal:
+          path: spec.template.spec.containers[0].args[-2]
+          value: "--upstream=http://release-grafana:80/grafana/"
+      - equal:
+          path: spec.template.spec.containers[0].args[-1]
+          value: "--pass-user-headers=true"
+
+  - it: should add no args when extra args are unset (new auth)
+    set:
+      auth.oauth.enabled: true
+      auth.oauth.oidc-issuer-url: "https://example.okta.com/oauth2/default"
+      auth.oauth.client-id: "test-client-id"
+      auth.oauth.client-secret: "test-client-secret"
+    template: templates/oauth2-proxy-deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args[-1]
+          value: "--redis-connection-url=redis://$(SERVICE_NAME)-oauth2-proxy-redis:6379/0"
+
   - it: should fail when oidc-issuer-url is missing (legacy)
     set:
       auth.oauth.enabled: false

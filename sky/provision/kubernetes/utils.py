@@ -797,7 +797,12 @@ def _retry_on_error(max_retries=DEFAULT_MAX_RETRIES,
                 debug_cmd += f' --context {context}'
 
             if isinstance(last_exception, kubernetes.max_retry_error()):
-                error_msg = f'Timed out{resource_msg} from Kubernetes cluster.'
+                if api_errors.is_timeout(last_exception):
+                    error_msg = (f'Timed out{resource_msg} from Kubernetes '
+                                 'cluster.')
+                else:
+                    error_msg = (f'Failed to communicate with Kubernetes '
+                                 f'cluster{resource_msg}: {last_exception}.')
             elif isinstance(last_exception, kubernetes.api_exception()):
                 error_msg = (f'Kubernetes API error{resource_msg}: '
                              f'{str(last_exception)}')
@@ -4167,7 +4172,9 @@ def check_credentials(context: Optional[str],
             return False, f'Failed to communicate with the cluster: {str(e)}'
     except kubernetes.config_exception() as e:
         return False, f'Invalid configuration file: {str(e)}'
-    except kubernetes.max_retry_error():
+    except kubernetes.max_retry_error() as e:
+        if not api_errors.is_timeout(e):
+            return False, f'Failed to communicate with the cluster: {e}'
         return False, ('Failed to communicate with the cluster - timeout. '
                        'Check if your cluster is running and your network '
                        'is stable.')
@@ -4275,15 +4282,17 @@ class PodValidator:
             return None
 
         if isinstance(klass, str):
-            if klass.startswith('list['):
-                match = re.match(r'list\[(.*)\]', klass)
+            # The legacy generator uses list[T]/dict(K, V), v36 uses
+            # dict[K, V], and the v37 Pydantic generator uses List/Dict.
+            if klass.lower().startswith('list['):
+                match = re.match(r'[Ll]ist\[(.*)\]', klass)
                 if match is None:
                     raise ValueError(f'Invalid list type format: {klass}')
                 sub_kls = match.group(1)
                 return [cls.__validate(sub_data, sub_kls) for sub_data in data]
 
-            if klass.startswith('dict('):
-                match = re.match(r'dict\(([^,]*), (.*)\)', klass)
+            if klass.lower().startswith(('dict(', 'dict[')):
+                match = re.match(r'[Dd]ict[\[(]([^,]*), (.*)[\])]', klass)
                 if match is None:
                     raise ValueError(f'Invalid dict type format: {klass}')
                 sub_kls = match.group(2)
@@ -5754,6 +5763,61 @@ def _deserializing_api_client() -> Any:
         kubernetes.kubernetes.client.Configuration())
 
 
+def normalize_pod_resource_quantities(pod_spec: Dict[str, Any]) -> None:
+    """Normalize resource quantities in a PodSpec in place before sending.
+
+    Kubernetes accepts numeric quantities, but the v37 Python client validates
+    request bodies with Pydantic and requires strings. Keep the internal
+    provisioning config numeric; normalize only the final outgoing pod spec.
+    """
+
+    def normalize_quantity_map(quantities):
+        for name, value in quantities.items():
+            # Do not turn invalid null/bool values into strings.
+            if type(value) in (int, float):
+                quantities[name] = str(value)
+
+    def normalize_resource_field_ref(owner):
+        selector = owner.get('resourceFieldRef') or {}
+        divisor = selector.get('divisor')
+        if type(divisor) in (int, float):
+            selector['divisor'] = str(divisor)
+
+    normalize_quantity_map(pod_spec.get('overhead') or {})
+    resource_owners = [pod_spec]
+    for field in ('containers', 'initContainers', 'ephemeralContainers'):
+        containers = pod_spec.get(field) or []
+        resource_owners.extend(containers)
+        for container in containers:
+            for env in container.get('env') or []:
+                normalize_resource_field_ref(env.get('valueFrom') or {})
+    for volume in pod_spec.get('volumes') or []:
+        # Downward API resource selectors can appear in standalone volumes or
+        # within projected volumes, as well as in container environment vars.
+        downward_apis = [volume.get('downwardAPI') or {}]
+        projected = volume.get('projected') or {}
+        downward_apis.extend(
+            source.get('downwardAPI') or {}
+            for source in projected.get('sources') or [])
+        for downward_api in downward_apis:
+            for item in downward_api.get('items') or []:
+                normalize_resource_field_ref(item)
+        empty_dir = volume.get('emptyDir')
+        if empty_dir is not None:
+            size_limit = empty_dir.get('sizeLimit')
+            if type(size_limit) in (int, float):
+                empty_dir['sizeLimit'] = str(size_limit)
+        # Generic ephemeral volumes embed a PVC whose storage quantities are
+        # also validated as strings by the generated Pod/Deployment APIs.
+        ephemeral = volume.get('ephemeral') or {}
+        claim_template = ephemeral.get('volumeClaimTemplate') or {}
+        resource_owners.append(claim_template.get('spec') or {})
+    for owner in resource_owners:
+        resources = owner.get('resources') or {}
+        for field in ('requests', 'limits'):
+            normalize_quantity_map(resources.get(field) or {})
+
+
 def get_unlabeled_accelerator_nodes(context: Optional[str] = None) -> List[Any]:
     """Gets a list of unlabeled GPU nodes in the cluster.
 
@@ -6401,9 +6465,14 @@ def get_skypilot_pods(context: Optional[str] = None) -> List[Any]:
             context, consistency=reads.CACHED).list_pod_for_all_namespaces(
                 label_selector=provision_constants.TAG_SKYPILOT_CLUSTER_NAME,
                 _request_timeout=kubernetes.API_TIMEOUT).items
-    except kubernetes.max_retry_error():
+    except kubernetes.max_retry_error() as e:
+        if api_errors.is_timeout(e):
+            error_msg = ('Timed out trying to get SkyPilot pods from '
+                         'Kubernetes cluster.')
+        else:
+            error_msg = f'Kubernetes API request failed: {e}.'
         raise exceptions.ResourcesUnavailableError(
-            'Timed out trying to get SkyPilot pods from Kubernetes cluster. '
+            f'{error_msg} '
             'Please check if the cluster is healthy and retry. To debug, run: '
             'kubectl get pods --selector=skypilot-cluster-name --all-namespaces'
         ) from None

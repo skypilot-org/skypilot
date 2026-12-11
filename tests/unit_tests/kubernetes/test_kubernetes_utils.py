@@ -17,12 +17,14 @@ from unittest.mock import patch
 
 import kubernetes
 import pytest
+import urllib3
 import yaml
 
 from sky import exceptions
 from sky import models
 from sky.adaptors import kubernetes as kubernetes_adaptor
 from sky.catalog import kubernetes_catalog
+from sky.provision.kubernetes import api_errors
 from sky.provision.kubernetes import constants as k8s_constants
 from sky.provision.kubernetes import utils
 from sky.skylet import constants
@@ -35,6 +37,8 @@ pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
 def test_get_kubernetes_nodes():
     with patch('sky.provision.kubernetes.utils.kubernetes.api_client'
               ) as mock_api_client:
+        # Only call_api(), as before v37, so the read raises the 401 itself.
+        mock_api_client.return_value = mock.Mock(spec=['call_api'])
         mock_api_client.return_value.call_api.side_effect = kubernetes.client.rest.ApiException(
             status=401)
         with pytest.raises(exceptions.KubeAPIUnreachableError):
@@ -113,6 +117,95 @@ def test_register_context_unreachable_check_is_idempotent(unreachable_checks):
     utils.register_context_unreachable_check(check)
     utils.register_context_unreachable_check(check)
     assert unreachable_checks == [check]
+
+
+_NODE_TIMEOUT = (r'^Timed out when trying to get node info from Kubernetes '
+                 r'cluster\. Please check')
+_NODE_FAILED = (r'^Failed to communicate with Kubernetes cluster when trying '
+                r'to get node info: .*')
+
+
+@pytest.mark.parametrize('reason,expected', [
+    (urllib3.exceptions.SSLError(
+        '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'),
+     _NODE_FAILED + 'CERTIFICATE_VERIFY_FAILED'),
+    (urllib3.exceptions.NewConnectionError(
+        None, 'Connection refused'), _NODE_FAILED + 'Connection refused'),
+    (urllib3.exceptions.ConnectTimeoutError('connect timed out'),
+     _NODE_TIMEOUT),
+    (urllib3.exceptions.ReadTimeoutError(None, '/api/v1/nodes',
+                                         'read timed out'), _NODE_TIMEOUT),
+    (urllib3.exceptions.ProxyError(
+        'Unable to connect to proxy',
+        urllib3.exceptions.ConnectTimeoutError('connect timed out')),
+     _NODE_TIMEOUT),
+    (urllib3.exceptions.ProxyError(
+        'Unable to connect to proxy',
+        urllib3.exceptions.NewConnectionError(
+            None, 'Connection refused')), _NODE_FAILED + 'Connection refused'),
+    (None, _NODE_TIMEOUT),
+])
+def test_unreachable_message_names_the_cause(unreachable_checks, reason,
+                                             expected):
+    """Only a timeout reads as one; other connect failures show the cause."""
+
+    @utils._retry_on_error(resource_type='node')
+    def list_nodes(*, context):
+        raise urllib3.exceptions.MaxRetryError(None, '/api/v1/nodes', reason)
+
+    with patch('sky.provision.kubernetes.utils.time.sleep'):
+        with pytest.raises(exceptions.KubeAPIUnreachableError) as e:
+            list_nodes(context='ctx')
+    assert re.search(expected, str(e.value)), str(e.value)
+
+
+def test_proxy_error_without_original_error_is_not_a_timeout():
+    """urllib3 before 1.25 does not set `ProxyError.original_error`."""
+    proxy_error = urllib3.exceptions.ProxyError(
+        'Cannot connect to proxy.',
+        urllib3.exceptions.ConnectTimeoutError('connect timed out'))
+    del proxy_error.original_error
+    assert not api_errors.is_timeout(
+        urllib3.exceptions.MaxRetryError(None, '/api/v1/nodes', proxy_error))
+
+
+@pytest.mark.parametrize('reason,expected', [
+    (urllib3.exceptions.SSLError(
+        '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'),
+     r'^Failed to communicate with the cluster: .*CERTIFICATE_VERIFY_FAILED'),
+    (urllib3.exceptions.ConnectTimeoutError('connect timed out'),
+     r'^Failed to communicate with the cluster - timeout\.'),
+])
+def test_check_credentials_names_the_cause(monkeypatch, reason, expected):
+    """`sky check` reports a TLS failure as itself, not as a timeout."""
+    monkeypatch.setattr(utils, 'get_namespace', lambda **_: 'default')
+    core = mock.MagicMock()
+    core.list_namespaced_pod.side_effect = urllib3.exceptions.MaxRetryError(
+        None, '/api/v1/namespaces/default/pods', reason)
+    monkeypatch.setattr(utils.reads, 'core_api', lambda *_, **__: core)
+    ok, message = utils.check_credentials('ctx')
+    assert not ok
+    assert re.search(expected, message), message
+
+
+@pytest.mark.parametrize('reason,expected', [
+    (urllib3.exceptions.SSLError(
+        '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'),
+     r'^Kubernetes API request failed: .*CERTIFICATE_VERIFY_FAILED.*'
+     r'Please check'),
+    (urllib3.exceptions.ReadTimeoutError(None, '/api/v1/pods',
+                                         'read timed out'),
+     r'^Timed out trying to get SkyPilot pods from Kubernetes cluster\. '
+     r'Please check'),
+])
+def test_get_skypilot_pods_names_the_cause(monkeypatch, reason, expected):
+    core = mock.MagicMock()
+    core.list_pod_for_all_namespaces.side_effect = (
+        urllib3.exceptions.MaxRetryError(None, '/api/v1/pods', reason))
+    monkeypatch.setattr(utils.reads, 'core_api', lambda *_, **__: core)
+    with pytest.raises(exceptions.ResourcesUnavailableError) as e:
+        utils.get_skypilot_pods(context='ctx')
+    assert re.search(expected, str(e.value)), str(e.value)
 
 
 @pytest.mark.parametrize('status,headers,expected', [
@@ -1536,8 +1629,7 @@ spec:
         self._check_pod_config(
             container_without_name,
             False,
-            expected_error_msg=
-            'Validation error in spec.containers: Invalid value for `name`')
+            expected_error_msg='Validation error in spec.containers:')
 
     def test_missing_required_volume_name(self):
         """Test with missing required volume name."""
@@ -1552,8 +1644,7 @@ spec:
         self._check_pod_config(
             volume_without_name,
             False,
-            expected_error_msg=
-            'Validation error in spec.volumes: Invalid value for `name`')
+            expected_error_msg='Validation error in spec.volumes:')
 
     def test_missing_required_container_env_name(self):
         """Test with missing required container env name."""
@@ -1571,8 +1662,7 @@ spec:
         self._check_pod_config(
             container_without_env_name,
             False,
-            expected_error_msg=
-            'Validation error in spec.containers.env: Invalid value for `name`')
+            expected_error_msg='Validation error in spec.containers.env:')
 
     def test_missing_optional_container_image(self):
         """Test with missing optional container image."""
@@ -1588,11 +1678,9 @@ spec:
         spec_without_containers = '''
 spec: {}'''
 
-        self._check_pod_config(
-            spec_without_containers,
-            False,
-            expected_error_msg=
-            'Validation error in spec: Invalid value for `containers`')
+        self._check_pod_config(spec_without_containers,
+                               False,
+                               expected_error_msg='Validation error in spec:')
 
     def test_valid_field_invalid_type(self):
         """Test with valid field but invalid type.

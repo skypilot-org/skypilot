@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { CircularProgress } from '@mui/material';
 import { Layout } from '@/components/elements/layout';
 import { EmptyState } from '@/components/elements/EmptyState';
+import { ClampedText } from '@/components/elements/ClampedText';
 import { ServerIcon } from '@/components/elements/icons';
 import {
   AlertTriangleIcon,
@@ -431,56 +432,15 @@ export function sortContextsByLoadState(
 }
 
 /**
- * The "(workspaces: a, b, ...)" text under a context name. It is capped at
- * two lines; when the names don't fit, it ends in an ellipsis with a
- * "Show more" button below it that expands the full list in place.
+ * The "(workspaces: a, b, ...)" text under a context name, capped at two
+ * lines with a "Show more" button when the names don't fit.
  */
 function ContextWorkspaces({ workspaces, workspaceName }) {
-  const textRef = React.useRef(null);
-  const [expanded, setExpanded] = useState(false);
-  const [overflows, setOverflows] = useState(false);
-  const text = `(workspaces: ${workspaces.map(workspaceName).join(', ')})`;
-
-  // Show the button only when the collapsed text is actually cut off.
-  React.useLayoutEffect(() => {
-    const el = textRef.current;
-    if (!el || expanded) return undefined;
-    let active = true;
-    const check = () => {
-      if (active) setOverflows(el.scrollHeight > el.clientHeight + 1);
-    };
-    check();
-    // A late web font can change the line count without resizing the
-    // clamped box, so check again once fonts finish loading.
-    document.fonts?.ready.then(check);
-    const observer =
-      typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(check);
-    observer?.observe(el);
-    return () => {
-      active = false;
-      observer?.disconnect();
-    };
-  }, [text, expanded]);
-
   return (
-    <div className="text-sm text-content-tertiary mt-1.5">
-      <div
-        ref={textRef}
-        className={`break-words ${expanded ? '' : 'line-clamp-2'}`}
-      >
-        {text}
-      </div>
-      {(overflows || expanded) && (
-        <button
-          type="button"
-          className="mt-0.5 text-blue-fg hover:underline"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((value) => !value)}
-        >
-          {expanded ? 'Show less' : 'Show more'}
-        </button>
-      )}
-    </div>
+    <ClampedText
+      className="text-sm text-content-tertiary mt-1.5"
+      text={`(workspaces: ${workspaces.map(workspaceName).join(', ')})`}
+    />
   );
 }
 

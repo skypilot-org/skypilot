@@ -175,7 +175,8 @@ def _resolve_managed_secrets(dag: 'sky.Dag') -> None:
                 raise RuntimeError(
                     f'No value available for secret(s): {names}. A secret '
                     'with no inline value must be provided at launch with '
-                    'the --secret flag (e.g. --secret NAME=value), or '
+                    'the --secret flag (e.g. --secret NAME, which reads '
+                    '$NAME from the local environment), or '
                     'resolved by a managed secrets provider. No managed '
                     'secrets provider is configured.')
 

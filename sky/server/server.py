@@ -340,8 +340,8 @@ class RBACMiddleware(middleware_utils.ASGIMiddleware):
         # request on this worker. Fails closed: a timeout is a retryable
         # 503, never an allow.
         try:
-            blocked = await db_lookup.call_with_deadline(
-                permission_service.check_endpoint_permission, auth_user.id,
+            decision = await db_lookup.call_with_deadline(
+                permission_service.authorize_endpoint, auth_user.id,
                 request.url.path, request.method)
         except asyncio.TimeoutError:
             logger.error('RBAC check timed out, path: %s', request.url.path)
@@ -349,12 +349,17 @@ class RBACMiddleware(middleware_utils.ASGIMiddleware):
         except exceptions.ConcurrentWorkerExhaustedError as e:
             logger.error(f'Concurrent worker exhausted during RBAC check: {e}')
             return db_lookup.worker_exhausted_response(request)
-        if blocked:
+        if decision.blocked:
             middleware_utils.mark_rejection(
                 request, middleware_utils.REJECT_REASON_FORBIDDEN)
             return fastapi.responses.JSONResponse(
                 status_code=403, content={'detail': 'Forbidden'})
         middleware_utils.mark_rbac_allowed(request, auth_user.id)
+        # So scheduling this request reuses the decision instead of asking the
+        # permission authorizer again (`executor._may_skip_workspace_check`).
+        workspace_access.record_skip_decision(auth_user.id, request.url.path,
+                                              request.method,
+                                              decision.skip_workspace_check)
 
         return None
 
@@ -5181,7 +5186,8 @@ if __name__ == '__main__':
     config = server_config.compute_server_config(
         cmd_args.deploy,
         max_db_connections,
-        reserved_memory_mb=reserved_memory_mb)
+        reserved_memory_mb=reserved_memory_mb,
+        check_min_pools_fit=True)
 
     num_workers = config.num_server_workers
 
