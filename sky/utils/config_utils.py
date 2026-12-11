@@ -537,7 +537,41 @@ def _merge_node_selector_terms(
                 else:
                     merged_term[field] = copy.deepcopy(override_val)
             merged_terms.append(merged_term)
-    return merged_terms
+
+    # Remove duplicate and logically absorbed superset terms so re-merging an
+    # already-merged multi-term config (e.g. on cluster relaunch) is idempotent:
+    # (A OR B) AND (A OR B) -> A OR (A AND B) OR (B AND A) OR B -> A OR B.
+    def _subsumes(weaker: Dict[str, Any], stronger: Dict[str, Any]) -> bool:
+        for field, val in weaker.items():
+            if val is None or (isinstance(val, list) and not val):
+                continue
+            if field not in stronger:
+                return False
+            other_val = stronger[field]
+            if isinstance(val, list):
+                if not isinstance(other_val, list):
+                    return False
+                if not all(item in other_val for item in val):
+                    return False
+            elif val != other_val:
+                return False
+        return True
+
+    reduced_terms: List[Dict[str, Any]] = []
+    for idx, term in enumerate(merged_terms):
+        absorbed = False
+        for other_idx, other in enumerate(merged_terms):
+            if other_idx == idx:
+                continue
+            if _subsumes(other, term):
+                # Drop term if strictly subsumed by another term, or if
+                # equivalent to an earlier term (preserve first occurrence).
+                if not _subsumes(term, other) or other_idx < idx:
+                    absorbed = True
+                    break
+        if not absorbed:
+            reduced_terms.append(term)
+    return reduced_terms
 
 
 def _drop_replaced_env_source(base_item: Dict[str, Any],

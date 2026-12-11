@@ -2152,3 +2152,48 @@ def test_merge_k8s_configs_node_selector_terms_empty_and_null_fields():
         'matchExpressions': [gpu],
         'matchFields': [node],
     }]
+
+
+def test_merge_k8s_configs_node_selector_terms_idempotent_relaunch():
+    """Reapplying the same multi-term override (e.g. on relaunch) is idempotent.
+
+    Without subsumption reduction, merging [GPU] with [zone-a, zone-b] twice
+    would grow the list from 2 terms to 4 by introducing redundant
+    (GPU AND zone-a AND zone-b) terms.
+    """
+    gpu = {'key': 'gpu', 'operator': 'In', 'values': ['H100']}
+    zone_a = {'key': 'zone', 'operator': 'In', 'values': ['us-west-2a']}
+    zone_b = {'key': 'zone', 'operator': 'In', 'values': ['us-west-2b']}
+
+    base_cfg = {'nodeSelectorTerms': [{'matchExpressions': [gpu]}]}
+    override_cfg = {
+        'nodeSelectorTerms': [
+            {
+                'matchExpressions': [zone_a]
+            },
+            {
+                'matchExpressions': [zone_b]
+            },
+        ]
+    }
+
+    # First merge (initial launch)
+    config_utils.merge_k8s_configs(base_cfg, override_cfg)
+    after_first = copy.deepcopy(base_cfg)
+    assert after_first['nodeSelectorTerms'] == [
+        {
+            'matchExpressions': [gpu, zone_a]
+        },
+        {
+            'matchExpressions': [gpu, zone_b]
+        },
+    ]
+
+    # Second merge with same override (relaunch against already-merged config)
+    config_utils.merge_k8s_configs(base_cfg, override_cfg)
+    assert base_cfg == after_first
+
+    # Self-merge of a multi-term config is also idempotent
+    self_cfg = copy.deepcopy(after_first)
+    config_utils.merge_k8s_configs(self_cfg, copy.deepcopy(after_first))
+    assert self_cfg == after_first
