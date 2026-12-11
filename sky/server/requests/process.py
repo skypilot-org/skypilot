@@ -7,7 +7,8 @@ import os
 import signal
 import threading
 import time
-from typing import Any, Callable, Dict, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+import weakref
 
 from sky import exceptions
 from sky.metrics import utils as metrics_utils
@@ -26,9 +27,14 @@ _WARM_START_POLL_SECONDS = 0.1
 _WARM_START_STALL_SECONDS = 120
 # How long shutdown waits for the warm-start thread to stop.
 _WARM_START_JOIN_SECONDS = 10
+# How long a worker of a broken pool has to exit after SIGTERM before it is
+# killed. Idle workers ignore SIGTERM, and on Python 3.12+ the stdlib waits for
+# every worker of a broken pool without a timeout, holding the pool's lock.
+# Longer than the 10s a cancelled request gives each of its child processes.
+_BROKEN_POOL_STOP_GRACE_SECONDS = 12
 # How long to wait for a broken pool's workers to exit, so their exit codes can
 # tell a start-up failure from a crash while serving.
-_BROKEN_POOL_JOIN_SECONDS = 5
+_BROKEN_POOL_JOIN_SECONDS = _BROKEN_POOL_STOP_GRACE_SECONDS + 3
 
 # Status a worker sends on the start-up pipe after its initializer, followed by
 # its pid.
@@ -58,9 +64,15 @@ def _parse_start_signal(message: bytes) -> Tuple[bytes, int]:
     return message[:1], pid
 
 
-def _run_initializer(ready_conn, initializer: Optional[Callable],
-                     initargs: Tuple) -> None:
-    """Runs the worker's initializer and tells the parent if it succeeded."""
+def _run_initializer(ready_conn,
+                     initializer: Optional[Callable],
+                     initargs: Tuple,
+                     sigterm_handler: Optional[Callable] = None) -> None:
+    """Runs the worker's initializer and tells the parent if it succeeded.
+
+    ``sigterm_handler`` is installed after the initializer and before the
+    worker reports it is ready, so every ready worker has it.
+    """
     try:
         if initializer is not None:
             initializer(*initargs)
@@ -68,7 +80,37 @@ def _run_initializer(ready_conn, initializer: Optional[Callable],
         _send_start_signal(ready_conn, _START_FAILED)
         raise
     _warn_if_sigterm_handled()
+    if sigterm_handler is not None:
+        signal.signal(signal.SIGTERM, sigterm_handler)
     _send_start_signal(ready_conn, _STARTED)
+
+
+def _kill_quietly(process: multiprocessing.Process) -> None:
+    try:
+        # A no-op once the process has been reaped.
+        process.kill()
+    except (ValueError, OSError):
+        pass  # Closed, or already gone.
+
+
+def _kill_after_grace_when_broken(pool: 'PoolExecutor',
+                                  process: multiprocessing.Process) -> None:
+    """Makes ``process.terminate()`` also kill it after a grace period if the
+    pool is broken.
+
+    Only the stdlib calls terminate() on its own when a pool breaks; a running
+    request still gets SIGTERM first so it can clean up.
+    """
+    pool_ref = weakref.ref(pool)
+    sigterm = process.terminate
+
+    def terminate() -> None:
+        sigterm()
+        current = pool_ref()
+        if current is not None and current._broken:  # pylint: disable=protected-access
+            current._kill_after_grace(process)  # pylint: disable=protected-access
+
+    process.terminate = terminate  # type: ignore[method-assign]
 
 
 def _warn_if_sigterm_handled() -> None:
@@ -111,6 +153,7 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
                  max_workers: int,
                  warm_start: bool = False,
                  name: str = 'guaranteed',
+                 sigterm_handler: Optional[Callable] = None,
                  **kwargs):
         # Pool name used as a metric label, e.g. the request schedule type.
         self.name = name
@@ -125,8 +168,20 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
         # Pids of workers that reported they are ready.
         self._ready_pids: Set[int] = set()
         self.start_failures = 0
+        # Workers of this broken pool to kill, each with the time its grace
+        # period ends. One timer serves them all, armed for the earliest.
+        self._grace_kill_lock = threading.Lock()
+        self._grace_kill_deadlines: Dict[multiprocessing.Process, float] = {}
+        self._grace_kill_timer: Optional[threading.Timer] = None
+        # Each worker installs sigterm_handler once it is ready, so a worker
+        # that has not run a task yet handles SIGTERM like one that has. Not on
+        # Python < 3.11: without _spawn_process, workers of a broken pool are
+        # not killed after a grace period (see _kill_after_grace_when_broken).
+        if not hasattr(concurrent.futures.ProcessPoolExecutor,
+                       '_spawn_process'):
+            sigterm_handler = None
         kwargs['initargs'] = (ready_writer, kwargs.get('initializer'),
-                              kwargs.get('initargs', ()))
+                              kwargs.get('initargs', ()), sigterm_handler)
         kwargs['initializer'] = _run_initializer
         super().__init__(max_workers=max_workers, **kwargs)
         self.max_workers: int = max_workers
@@ -312,7 +367,7 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
 
         When a pool breaks, the stdlib stops the remaining workers with
         SIGTERM. A worker that is still starting has no SIGTERM handler (it
-        installs one only when it runs a request), so it exits with -SIGTERM.
+        installs one only once it is ready), so it exits with -SIGTERM.
         Any other exit code from a worker that was not ready means it failed
         to start.
         """
@@ -366,6 +421,66 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
         return (self._warm_start_thread is not None and
                 self._warm_start_end is None and
                 self._warm_start_thread.is_alive())
+
+    def _kill_after_grace(self, process: multiprocessing.Process) -> None:
+        """Kills process once its grace period ends, or now if no timer can
+        start.
+
+        Called from the stdlib's cleanup of a broken pool, once per worker and
+        possibly more than once each, so it must not raise. The grace period
+        starts at the first call for a worker.
+        """
+        with self._grace_kill_lock:
+            self._grace_kill_deadlines.setdefault(
+                process,
+                time.monotonic() + _BROKEN_POOL_STOP_GRACE_SECONDS)
+            if self._grace_kill_timer is not None:
+                return
+            due = self._arm_grace_kill_timer_locked()
+        for target in due:
+            _kill_quietly(target)
+
+    def _kill_grace_targets(self) -> None:
+        """Kills the workers whose grace period has ended; the timer is armed
+        again for the rest."""
+        with self._grace_kill_lock:
+            self._grace_kill_timer = None
+            now = time.monotonic()
+            due = [
+                process
+                for process, deadline in self._grace_kill_deadlines.items()
+                if deadline <= now
+            ]
+            for process in due:
+                del self._grace_kill_deadlines[process]
+            if self._grace_kill_deadlines:
+                due += self._arm_grace_kill_timer_locked()
+        for target in due:
+            _kill_quietly(target)
+
+    def _arm_grace_kill_timer_locked(self) -> List[multiprocessing.Process]:
+        """Starts the timer for the earliest deadline. If it cannot start,
+        returns every waiting worker so the caller kills them now."""
+        delay = max(0.0,
+                    min(self._grace_kill_deadlines.values()) - time.monotonic())
+        timer = threading.Timer(delay, self._kill_grace_targets)
+        timer.daemon = True
+        try:
+            timer.start()
+        except RuntimeError as e:  # e.g. the host's thread limit.
+            logger.warning('Could not start the timer that stops the workers '
+                           f'of a broken pool ({e}); killing them now.')
+            due = list(self._grace_kill_deadlines)
+            self._grace_kill_deadlines.clear()
+            return due
+        self._grace_kill_timer = timer
+        return []
+
+    def _spawn_process(self) -> None:
+        before = set(self._processes)
+        super()._spawn_process()  # type: ignore[misc]
+        for pid in set(self._processes) - before:
+            _kill_after_grace_when_broken(self, self._processes[pid])
 
     def _adjust_process_count(self) -> None:
         """Starts a worker for a new task if none is idle (called by submit).
@@ -607,12 +722,15 @@ class BurstableExecutor:
                  burst_workers: int = 0,
                  warm_start: bool = False,
                  name: str = 'guaranteed',
+                 sigterm_handler: Optional[Callable] = None,
                  **kwargs):
         # Name used as a metric label, e.g. the request schedule type.
         self._name = name
         if garanteed_workers > 0:
             self._guaranteed_workers = garanteed_workers
-            self._guaranteed_pool_kwargs = dict(kwargs, name=name)
+            self._guaranteed_pool_kwargs = dict(kwargs,
+                                                name=name,
+                                                sigterm_handler=sigterm_handler)
             self._guaranteed_pool_lock = threading.Lock()
             # Only the first guaranteed pool uses warm start. A pool rebuilt
             # after a worker died starts workers on demand, so a crash does not

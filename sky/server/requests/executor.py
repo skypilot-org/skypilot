@@ -857,6 +857,7 @@ class RequestWorker:
                 burst_workers=self.burstable_parallelism,
                 warm_start=eager_workers_enabled(),
                 name=proc_group,
+                sigterm_handler=_gated_sigterm_handler,
                 initializer=executor_initializer,
                 initargs=(proc_group, clean_env_module.get_clean_server_env()))
             # Initialize the appropriate gauge for the number of free executors

@@ -3586,6 +3586,7 @@ def test_request_worker_passes_eager_workers_flag(monkeypatch, enabled):
     assert not thread.is_alive()
     assert captured['warm_start'] is enabled
     assert captured['name'] == requests_lib.ScheduleType.SHORT.value
+    assert captured['sigterm_handler'] is executor._gated_sigterm_handler
 
 
 @pytest.mark.parametrize('sizing,warns', [(None, True), ('1', False)])
