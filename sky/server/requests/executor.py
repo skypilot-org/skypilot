@@ -619,6 +619,7 @@ class RequestWorker:
         if heavy:
             self._release_finished_user_locks()
         user_lock: Optional[locks.DistributedLock] = None
+        failed = False
         try:
             request_element = queue.get()
             if request_element is None:
@@ -681,11 +682,14 @@ class RequestWorker:
                 f'[{self}] Error processing request: '
                 f'{request_id if "request_id" in locals() else ""} '
                 f'{common_utils.format_exception(e, use_bracket=True)}')
-            # Wait on the cancel event so that cancel() is not delayed.
-            self._cancel_event.wait(self._backoff.current_backoff())
+            failed = True
         finally:
             if user_lock is not None:
                 self._release_user_lock(user_lock)
+        if failed:
+            # Back off after the user lock is released. Waiting on the cancel
+            # event keeps cancel() from being delayed.
+            self._cancel_event.wait(self._backoff.current_backoff())
 
     def _mark_executor_free(self) -> None:
         """Increment the free-executor gauge for this worker's schedule type.

@@ -37,6 +37,7 @@ from sky.server.requests import requests as requests_lib
 from sky.server.requests import threads
 from sky.skylet import constants
 from sky.usage import constants as usage_constants
+from sky.utils import common_utils
 from sky.utils import context
 from sky.utils import context_utils
 from sky.utils import timeline
@@ -4064,8 +4065,7 @@ def _failing_queue(*outcomes):
 @pytest.fixture()
 def no_backoff_jitter(monkeypatch):
     """Pins Backoff's jitter to zero so the wait sequence is exact."""
-    monkeypatch.setattr('sky.utils.common_utils.random.uniform',
-                        lambda low, high: 0.0)
+    monkeypatch.setattr(common_utils.Backoff, 'JITTER', 0)
 
 
 def test_worker_backs_off_with_growing_waits_on_persistent_error(
@@ -4123,3 +4123,30 @@ def test_worker_backoff_does_not_delay_cancel(pause_harness, monkeypatch):
     assert spy.wait.call_count == 12
     assert all(c.args[0] > 0 for c in spy.wait.call_args_list)
     assert time.monotonic() - start < 1.0
+
+
+def test_worker_releases_user_lock_before_backing_off(pause_harness,
+                                                      monkeypatch):
+    """A failed heavy turn releases the user's lock before it waits."""
+    worker = executor.RequestWorker(
+        schedule_type=requests_lib.ScheduleType.HEAVY,
+        config=server_config.WorkerConfig(garanteed_parallelism=1,
+                                          burstable_parallelism=0,
+                                          num_db_connections_per_worker=0))
+    events = []
+    user_lock = mock.Mock()
+    user_lock.release.side_effect = lambda: events.append('release')
+    monkeypatch.setattr(worker, '_lock_user', lambda user_id, name:
+                        (True, user_lock))
+    monkeypatch.setattr(
+        worker._cancel_event,  # pylint: disable=protected-access
+        'wait',
+        lambda timeout=None: events.append('wait'))
+    pool = mock.Mock()
+    pool.submit_until_success.side_effect = RuntimeError('pool is gone')
+    queue = mock.Mock()
+    queue.get.return_value = (pause_harness.request_id, False, True)
+
+    worker.process_request(pool, queue)
+
+    assert events == ['release', 'wait']
