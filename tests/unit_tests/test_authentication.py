@@ -34,6 +34,111 @@ def test_setup_gcp_authentication():
             auth.setup_gcp_authentication(mock_config)
 
 
+def test_setup_gcp_authentication_uses_username_from_key_import(tmp_path):
+    public_key_path = tmp_path / 'sky-key.pub'
+    public_key_path.write_text('test-public-key')
+    config = {
+        'provider': {
+            'project_id': 'workspace-project'
+        },
+        'auth': {},
+    }
+    project = {
+        'commonInstanceMetadata': {
+            'items': [{
+                'key': 'enable-oslogin',
+                'value': 'True',
+            }]
+        }
+    }
+    key_import_result = MagicMock(
+        returncode=0,
+        stdout=('loginProfile:\n'
+                '  posixAccounts:\n'
+                '  - name: users/me/projects/other-project\n'
+                '    username: other_user\n'
+                '  - name: users/me/projects/workspace-project\n'
+                '    username: workspace_user\n'),
+        stderr=b'')
+    firewall_result = MagicMock(returncode=0, stdout=b'', stderr=b'')
+
+    with patch('sky.adaptors.gcp.build') as mock_build, \
+         patch('sky.authentication.auth_utils.get_or_generate_keys',
+               return_value=('private', str(public_key_path))), \
+         patch('sky.authentication.subprocess.run',
+               side_effect=[key_import_result,
+                            firewall_result]) as mock_run, \
+         patch('sky.authentication.configure_ssh_info',
+               side_effect=lambda result: result):
+        mock_build.return_value.projects.return_value.get.return_value.execute.return_value = (
+            project)
+        result = auth.setup_gcp_authentication(config)
+
+    assert result['auth']['ssh_user'] == 'workspace_user'
+    assert mock_run.call_count == 2
+    key_import_cmd = ' '.join(mock_run.call_args_list[0].args[0])
+    assert 'os-login ssh-keys add' in key_import_cmd
+    assert '--format=yaml' in key_import_cmd
+    assert '--project=workspace-project' in key_import_cmd
+    assert all('describe-profile' not in ' '.join(call.args[0])
+               for call in mock_run.call_args_list)
+
+
+def test_setup_gcp_authentication_falls_back_to_os_login_api(tmp_path):
+    public_key_path = tmp_path / 'sky-key.pub'
+    public_key_path.write_text('test-public-key')
+    config = {
+        'provider': {
+            'project_id': 'workspace-project'
+        },
+        'auth': {},
+    }
+    project = {
+        'commonInstanceMetadata': {
+            'items': [{
+                'key': 'enable-oslogin',
+                'value': 'True',
+            }]
+        }
+    }
+    key_import_result = MagicMock(returncode=0,
+                                  stdout='unexpected output',
+                                  stderr=b'')
+    token_result = MagicMock(returncode=0, stdout='access-token\n', stderr=b'')
+    firewall_result = MagicMock(returncode=0, stdout=b'', stderr=b'')
+    oslogin_profile = {
+        'posixAccounts': [{
+            'name': 'users/me/projects/workspace-project',
+            'username': 'fallback_user',
+        }]
+    }
+
+    with patch('sky.adaptors.gcp.build') as mock_build, \
+         patch('sky.authentication.auth_utils.get_or_generate_keys',
+               return_value=('private', str(public_key_path))), \
+         patch('sky.authentication.subprocess.run',
+               side_effect=[key_import_result, token_result,
+                            firewall_result]) as mock_run, \
+         patch('sky.authentication.requests.get') as mock_get, \
+         patch('sky.authentication.configure_ssh_info',
+               side_effect=lambda result: result):
+        mock_build.return_value.projects.return_value.get.return_value.execute.return_value = (
+            project)
+        mock_get.return_value.json.return_value = oslogin_profile
+        result = auth.setup_gcp_authentication(config)
+
+    assert result['auth']['ssh_user'] == 'fallback_user'
+    assert mock_run.call_count == 3
+    assert mock_run.call_args_list[1].args[0] == [
+        'gcloud', 'auth', 'print-access-token'
+    ]
+    mock_get.assert_called_once_with(
+        'https://oslogin.googleapis.com/v1/users/me/loginProfile',
+        params={'projectId': 'workspace-project'},
+        headers={'Authorization': 'Bearer access-token'},
+        timeout=30)
+
+
 def test_gcp_project_metadata_parsing_normal():
     """Test normal GCP project metadata parsing."""
     # Normal project response with OS Login enabled
