@@ -155,24 +155,47 @@ def setup_gcp_authentication(config: Dict[str, Any]) -> Dict[str, Any]:
             f'OS Login is enabled for GCP project {project_id}. Running '
             'additional authentication steps.')
 
-        # Try to get the os-login user from `gcloud`, as this is the most
-        # accurate way to figure out how this gcp user is meant to log in.
+        # Importing the key first also creates the OS Login POSIX account for
+        # users that have never logged in, so its response contains the
+        # username even when `describe-profile` has no posixAccounts yet.
+        os_login_username = None
         proc = subprocess.run(
-            'gcloud compute os-login describe-profile --format yaml',
+            'gcloud compute os-login ssh-keys add '
+            f'--key-file={public_key_path} --format=yaml',
+            check=True,
             shell=True,
             stdout=subprocess.PIPE,
-            check=False)
-        os_login_username = None
-        if proc.returncode == 0:
+            stderr=subprocess.PIPE,
+            text=True)
+        try:
+            profile = yaml_utils.safe_load(proc.stdout)
+            login_profile = profile.get('loginProfile', profile)
+            username = login_profile['posixAccounts'][0]['username']
+            if username:
+                os_login_username = username
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning('Failed to parse the imported gcloud os-login '
+                           'profile.\n'
+                           f'{common_utils.format_exception(e)}')
+
+        if os_login_username is None:
+            # Older gcloud versions may not return the login profile from
+            # `ssh-keys add`. Retry after the key import has created it.
+            proc = subprocess.run(
+                'gcloud compute os-login describe-profile --format yaml',
+                shell=True,
+                stdout=subprocess.PIPE,
+                check=False,
+                text=True)
             try:
-                profile = yaml_utils.safe_load(proc.stdout)
-                username = profile['posixAccounts'][0]['username']
-                if username:
-                    os_login_username = username
+                if proc.returncode == 0:
+                    profile = yaml_utils.safe_load(proc.stdout)
+                    username = profile['posixAccounts'][0]['username']
+                    if username:
+                        os_login_username = username
             except Exception as e:  # pylint: disable=broad-except
-                logger.debug('Failed to parse gcloud os-login profile.\n'
-                             f'{common_utils.format_exception(e)}')
-                pass
+                logger.warning('Failed to parse gcloud os-login profile.\n'
+                               f'{common_utils.format_exception(e)}')
 
         if os_login_username is None:
             # As a fallback, read the account information from the credential
@@ -196,13 +219,6 @@ def setup_gcp_authentication(config: Dict[str, Any]) -> Dict[str, Any]:
             os_login_username = account.replace('@', '_').replace('.', '_')
         config['auth']['ssh_user'] = os_login_username
 
-        # Add ssh key to GCP with oslogin
-        subprocess.run(
-            'gcloud compute os-login ssh-keys add '
-            f'--key-file={public_key_path}',
-            check=True,
-            shell=True,
-            stdout=subprocess.DEVNULL)
         # Enable ssh port for all the instances
         enable_ssh_cmd = ('gcloud compute firewall-rules create '
                           'allow-ssh-ingress-from-iap '
