@@ -2597,34 +2597,45 @@ def _refused(*histories):
 
 _REFUSAL = exceptions.InvalidCloudConfigs(
     "Invalid pod_config. Details: Validation error in spec.bogus: 'bogus'")
+_UNSUPPORTED = exceptions.ProvisionUnsupportedError(
+    'Invalid Kubernetes Pod spec (check kubernetes.pod_config)')
+# Each candidate refused the request itself, by config or as unsupported.
+_REFUSED_HISTORIES = [
+    (_REFUSAL, _REFUSAL),
+    (_UNSUPPORTED, _UNSUPPORTED),
+    (_REFUSAL, _UNSUPPORTED),
+]
 
 
+@pytest.mark.parametrize('history', _REFUSED_HISTORIES)
 @pytest.mark.parametrize('raise_on_failure', [True, False])
 @pytest.mark.asyncio
 async def test_config_refused_launch_fails_prechecks(monkeypatch,
-                                                     raise_on_failure):
+                                                     raise_on_failure, history):
     """A first launch and a full recovery launch fail instead of retrying."""
     executor = _make_launch_executor()
     _patch_launch_environment(monkeypatch)
     executor._refresh_priority_from_persisted_dag = mock.AsyncMock()
     executor._await_launch_request = mock.AsyncMock(
-        side_effect=[_refused(_REFUSAL, _REFUSAL)])
+        side_effect=[_refused(*history)])
 
     with pytest.raises(exceptions.ProvisionPrechecksError) as e:
         await executor._launch(max_retry=None,
                                raise_on_failure=raise_on_failure,
                                recovery=not raise_on_failure)
-    assert [str(r) for r in e.value.reasons] == [str(_REFUSAL)] * 2
+    assert [str(r) for r in e.value.reasons] == [str(h) for h in history]
 
 
+@pytest.mark.parametrize('history', _REFUSED_HISTORIES)
 @pytest.mark.asyncio
-async def test_config_refused_narrowed_launch_returns_none(monkeypatch):
+async def test_config_refused_narrowed_launch_returns_none(
+        monkeypatch, history):
     """A narrowed recovery step leaves the verdict to the full launch."""
     executor = _make_launch_executor()
     _patch_launch_environment(monkeypatch)
     executor._refresh_priority_from_persisted_dag = mock.AsyncMock()
     executor._await_launch_request = mock.AsyncMock(
-        side_effect=[_refused(_REFUSAL)])
+        side_effect=[_refused(*history)])
 
     assert await executor._launch(
         max_retry=None, raise_on_failure=False, recovery=True,

@@ -1324,7 +1324,7 @@ class StrategyExecutor:
             narrowed: Whether the launch searches less than the task's whole
                 search space (a recovery step pinned to, or skipping, the
                 last region). Only a launch that is not narrowed fails the
-                job when every candidate's config refused it.
+                job when every candidate refused the request itself.
 
         Returns:
             The job's submit timestamp, or None if failed to submit the job
@@ -1343,12 +1343,12 @@ class StrategyExecutor:
                 cloud user identity, or unsupported feature.
                 3. Every attempt for UNREACHABLE_INFRA_TIMEOUT_SECONDS failed
                 with no capacity failure other than unreachable infra.
+                4. Every candidate raised InvalidCloudConfigs or
+                ProvisionUnsupportedError, e.g. an invalid Kubernetes
+                pod_config.
                 A TERMINAL_PRECHECK_FAILURES error raises it regardless of
-                raise_on_failure, and so does a launch that is not narrowed
-                and that every candidate's config refused.
-                4. Every candidate raised ProvisionUnsupportedError, e.g. an
-                invalid Kubernetes pod_config. This is terminal even when
-                raise_on_failure is False, since recovery cannot fix it.
+                raise_on_failure, and so does case 4 when the launch is not
+                narrowed, since recovery cannot fix it.
             exceptions.ManagedJobReachedMaxRetriesError: This will be raised
                 when all prechecks passed but the maximum number of retries is
                 reached for `sky.launch`. The failure of `sky.launch` can be
@@ -1822,17 +1822,15 @@ class StrategyExecutor:
                             logger.error(
                                 'Failure happened before provisioning. '
                                 f'Failover reasons: {reasons_str}')
-                            # Every candidate rejected the request itself, so
-                            # retrying cannot help, even during recovery.
-                            unsupported_only = bool(e.failover_history) and all(
-                                isinstance(err,
-                                           exceptions.ProvisionUnsupportedError)
+                            # Every candidate refused the request itself, so
+                            # no retry can succeed. A narrowed launch returns,
+                            # so that recovery goes on to the full search.
+                            refused = bool(e.failover_history) and all(
+                                isinstance(err, (
+                                    exceptions.InvalidCloudConfigs,
+                                    exceptions.ProvisionUnsupportedError))
                                 for err in e.failover_history)
-                            # Refused by config on every candidate: no retry
-                            # can succeed. A narrowed launch returns, so that
-                            # recovery goes on to the full search.
-                            if (raise_on_failure or unsupported_only or
-                                (e.refused_by_config() and not narrowed)):
+                            if raise_on_failure or (refused and not narrowed):
                                 raise exceptions.ProvisionPrechecksError(
                                     reasons)
                             return None
