@@ -66,9 +66,10 @@ install_requires = [
     # Some pydantic versions are not compatible with ray. Adopted from ray's
     # setup.py:
     # https://github.com/ray-project/ray/blob/ray-2.9.3/python/setup.py#L254
-    # We need pydantic>=2.6.0 for API server/client and pydantic_core.to_json
-    # inf_nan_mode support (added in pydantic-core 2.16.0).
-    'pydantic>=2.6.0,<3',
+    # We need pydantic>=2.7.0 (pydantic-core>=2.18.1) for API server/client and
+    # working pydantic_core.to_json(..., inf_nan_mode='null') support (2.16.x
+    # accepted inf_nan_mode but still emitted NaN/Infinity).
+    'pydantic>=2.7.0,<3',
     # Required for Form data by pydantic
     'python-multipart',
     'aiofiles',
