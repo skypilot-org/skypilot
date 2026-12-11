@@ -98,6 +98,9 @@ spec:
         - --redis-connection-url=redis://$(SERVICE_NAME)-oauth2-proxy-redis:6379/0
         {{- end }}
         {{- end }}
+        {{- range (index $oauth2 "extra-args") }}
+        - {{ . | quote }}
+        {{- end }}
         env:
         {{- with .Values.global.extraEnvs }}
         {{- toYaml . | nindent 8 }}

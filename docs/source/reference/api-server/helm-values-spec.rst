@@ -100,6 +100,7 @@ Below is the available helm value keys and the default value of each key:
       :ref:`redis-secret <helm-values-auth-oauth-redis-secret>`: null
       :ref:`cookie-refresh <helm-values-auth-oauth-cookie-refresh>`: null
       :ref:`cookie-expire <helm-values-auth-oauth-cookie-expire>`: null
+      :ref:`extra-args <helm-values-auth-oauth-extra-args>`: null
     :ref:`serviceAccount <helm-values-auth-serviceAccount>`:
       :ref:`enabled <helm-values-auth-serviceAccount-enabled>`: null
     :ref:`externalProxy <helm-values-auth-externalProxy>`:
@@ -1068,6 +1069,7 @@ Default: see the yaml below.
       redis-url: null
       cookie-refresh: null
       cookie-expire: null
+      extra-args: null
 
 .. _helm-values-auth-oauth-enabled:
 
@@ -1236,6 +1238,24 @@ Default: ``null``
   auth:
     oauth:
       cookie-expire: 86400  # 24 hours
+
+.. _helm-values-auth-oauth-extra-args:
+
+``auth.oauth.extra-args``
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Extra command-line arguments for OAuth2 Proxy, appended after the arguments the chart sets. Use it for `OAuth2 Proxy options <https://oauth2-proxy.github.io/oauth2-proxy/configuration/overview>`_ the chart does not expose.
+
+For example, to serve the bundled Grafana behind the same OAuth2 Proxy session as the dashboard, add an upstream for it and route ``/grafana`` to the OAuth2 Proxy Service. Grafana can then sign users in with ``auth.proxy`` from the ``X-Forwarded-Email`` header OAuth2 Proxy sets. Only OAuth2 Proxy should be able to reach Grafana in that setup, since Grafana trusts the header.
+
+Default: ``null``
+
+.. code-block:: yaml
+
+  auth:
+    oauth:
+      extra-args:
+        - --upstream=http://skypilot-grafana:80/grafana/
 
 .. _helm-values-auth-serviceAccount:
 

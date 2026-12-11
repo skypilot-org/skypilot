@@ -337,6 +337,13 @@ auth:
     # @schema type: [string, number, null]
     cookie-expire: null  # cookie expiration time (should match refresh token lifespan)
     use-https: false
+    # Extra OAuth2 Proxy command-line arguments, appended after the ones the chart sets.
+    # Example: also proxy Grafana, so it can sign users in from the identity headers
+    # OAuth2 Proxy forwards (X-Forwarded-Email) with Grafana's auth.proxy:
+    # extra-args:
+    #   - --upstream=http://<release>-grafana:80/grafana/
+    # @schema type: [array, null]; item: string
+    extra-args: null
 
   # Service account token based authentication for the API server
   # @schema type: [object, null]
