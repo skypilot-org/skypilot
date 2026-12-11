@@ -3335,6 +3335,15 @@ def get_config_schema():
                         'minimum': 1,
                         'maximum': 65535,
                     },
+                    # Series selectors federated in addition to the
+                    # built-in list (GPU_METRICS_MATCH_PATTERNS).
+                    'extra_match_patterns': {
+                        'type': 'array',
+                        'items': {
+                            'type': 'string',
+                            'minLength': 1,
+                        },
+                    },
                 },
             },
         },
