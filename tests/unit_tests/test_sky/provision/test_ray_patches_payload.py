@@ -214,7 +214,8 @@ def test_patch_skips_a_ray_it_was_not_generated_for(monkeypatch, capsys):
     """
     calls = []
     monkeypatch.setattr(apply_patches, 'apply_patches', calls.append)
-    monkeypatch.setattr('importlib.metadata.version', lambda _: '0.0.1')
+    monkeypatch.setattr('importlib.metadata.version',
+                        lambda name: {'ray': '0.0.1'}[name])
 
     ray_patches.patch()
 
@@ -225,8 +226,9 @@ def test_patch_skips_a_ray_it_was_not_generated_for(monkeypatch, capsys):
 def test_patch_applies_to_the_ray_it_was_generated_for(monkeypatch):
     calls = []
     monkeypatch.setattr(apply_patches, 'apply_patches', calls.append)
-    monkeypatch.setattr('importlib.metadata.version',
-                        lambda _: constants.SKY_REMOTE_RAY_VERSION)
+    monkeypatch.setattr(
+        'importlib.metadata.version',
+        lambda name: {'ray': constants.SKY_REMOTE_RAY_VERSION}[name])
 
     ray_patches.patch()
 
