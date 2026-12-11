@@ -257,9 +257,9 @@ def _get_jobs_dict(r: 'row.RowMapping') -> Dict[str, Any]:
     # with tens of thousands of rows and a typical `fields` list, millions of
     # them, and the dominant cost of the whole queue. dict(r) materializes
     # only the columns the query actually selected, so the absent ones become
-    # ordinary dict misses. The two ambiguous columns below stay on the
-    # RowMapping: their Column keys are the only thing that disambiguates
-    # them, and there are just two of them per row.
+    # ordinary dict misses. The ambiguous spot_job_id columns below stay on
+    # the RowMapping: their Column keys are the only thing that
+    # disambiguates them (one pair → two gets per row).
     m = dict(r)
     return {
         '_job_id': m.get('job_id'),  # from spot table
@@ -317,6 +317,9 @@ def _get_jobs_dict(r: 'row.RowMapping') -> Dict[str, Any]:
         'cloud': m.get('cloud'),
         'region': m.get('region'),
         'zone': m.get('zone'),
+        # Per-task value on the spot row (NULL until that task launches).
+        'cluster_name_on_cloud': m.get('cluster_name_on_cloud'),
+        'accelerators': m.get('accelerators'),
         # Batch progress columns
         'is_batch': m.get('is_batch'),
         'batch_total_batches': m.get('batch_total_batches'),
@@ -1911,7 +1914,9 @@ def build_managed_jobs_with_filters_no_status_query(
             not page_roots and fields):
         # Resolve requested field names to explicit ColumnElements from
         # the joined tables.
-        selected_columns = [_map_response_field_to_db_column(f) for f in fields]
+        selected_columns: List[Any] = [
+            _map_response_field_to_db_column(field) for field in fields
+        ]
         query = query.with_only_columns(*selected_columns)
     if job_ids is not None:
         query = query.where(spot_table.c.spot_job_id.in_(job_ids))
@@ -2732,11 +2737,17 @@ def set_job_infra(job_id: int,
                   cloud: Optional[str] = None,
                   region: Optional[str] = None,
                   zone: Optional[str] = None,
-                  current_node_names: Optional[List[str]] = None) -> None:
-    """Update the infrastructure info for a job.
+                  current_node_names: Optional[List[str]] = None,
+                  cluster_name_on_cloud: Optional[str] = None,
+                  task_id: Optional[int] = None,
+                  accelerators: Optional[Dict[str, Union[int, float]]] = None,
+                  *,
+                  accelerators_set: bool = False) -> None:
+    """Update the infrastructure info for a job (and optional task).
 
-    This is called after a job is launched to record the cloud/region/zone
-    and node names for sorting, filtering, and dashboard display purposes.
+    This is called after a job is launched to record the cloud/region/zone,
+    cloud-side cluster name, and node names for sorting, filtering, and
+    dashboard display purposes.
 
     Args:
         job_id: The job ID to update.
@@ -2745,6 +2756,17 @@ def set_job_infra(job_id: int,
         zone: The zone (e.g., 'us-central1-a').
         current_node_names: List of current node names (head first) to merge
             into the existing lineage.
+        cluster_name_on_cloud: Provider-side cluster name (Grafana
+            ``var-cluster``). Written to the spot row for ``task_id`` so
+            finished tasks can still open Telemetry after the live handle
+            is torn down.
+        task_id: Task whose spot row should store per-task Telemetry fields.
+            Required to persist ``cluster_name_on_cloud`` / ``accelerators``;
+            when omitted, only job_info infra fields are updated.
+        accelerators: Launched accelerators dict (or ``None`` for known
+            CPU-only). Only written when ``accelerators_set`` is True so a
+            missing kwarg does not clear a previously stored value.
+        accelerators_set: Whether ``accelerators`` was explicitly provided.
     """
     engine = _db_manager.get_engine()
     with orm.Session(engine) as session:
@@ -2766,6 +2788,20 @@ def set_job_infra(job_id: int,
         if update_values:
             session.query(job_info_table).filter(
                 job_info_table.c.spot_job_id == job_id).update(update_values)
+        spot_update: Dict[Any, Any] = {}
+        if cluster_name_on_cloud is not None:
+            spot_update[
+                spot_table.c.cluster_name_on_cloud] = cluster_name_on_cloud
+        if accelerators_set:
+            # Store {} for known CPU-only so it differs from NULL (unset).
+            spot_update[spot_table.c.accelerators] = (accelerators
+                                                      if accelerators else {})
+        if spot_update and task_id is not None:
+            session.query(spot_table).filter(
+                sqlalchemy.and_(
+                    spot_table.c.spot_job_id == job_id,
+                    spot_table.c.task_id == task_id)).update(spot_update)
+        if update_values or (spot_update and task_id is not None):
             session.commit()
 
 
