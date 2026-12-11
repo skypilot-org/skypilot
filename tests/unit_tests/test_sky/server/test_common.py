@@ -1,10 +1,13 @@
 """Unit tests for the SkyPilot API server common module."""
 from http.cookiejar import Cookie
 from http.cookiejar import MozillaCookieJar
+from http.server import BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer
 import os
 import pathlib
 import sys
 import tempfile
+import threading
 import time
 from unittest import mock
 
@@ -358,6 +361,73 @@ def test_local_api_server_not_disabled_by_default():
     env.pop('SKYPILOT_DISABLE_LOCAL_API_SERVER', None)
     with mock.patch.dict(os.environ, env, clear=True):
         common.check_local_api_server_enabled_or_raise()
+
+
+@pytest.fixture
+def slow_health_server():
+    """A server that accepts at once but answers /api/health after a delay.
+
+    Yields a function that starts the server with the given delay and returns
+    its URL and the number of requests it received so far.
+    """
+    servers = []
+
+    def start(delay_seconds: float):
+        requests_received = []
+
+        class Handler(BaseHTTPRequestHandler):
+
+            def do_GET(self):  # pylint: disable=invalid-name
+                requests_received.append(self.path)
+                time.sleep(delay_seconds)
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(b'{}')
+
+            def log_message(self, *args):  # pylint: disable=arguments-differ
+                pass
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        servers.append(server)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return f'http://127.0.0.1:{server.server_port}', requests_received
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+def test_health_check_waits_for_a_slow_answer(slow_health_server, monkeypatch):
+    """A server that answers after the connect timeout is still healthy.
+
+    The server accepts the connection at once, so only the read timeout
+    applies. Before, one timeout covered both, and every retry gave up the
+    same way.
+    """
+    monkeypatch.setattr(common, 'HEALTH_CHECK_CONNECT_TIMEOUT_SECONDS', 0.2)
+    monkeypatch.setattr(common, 'HEALTH_CHECK_READ_TIMEOUT_SECONDS', 2)
+    url, requests_received = slow_health_server(delay_seconds=0.5)
+    common.get_api_server_status_response.cache_clear()
+
+    response = common.get_api_server_status_response(url)
+
+    assert response is not None
+    assert response.status_code == 200
+    assert requests_received == ['/api/health']
+
+
+def test_health_check_gives_up_after_the_read_timeout(slow_health_server,
+                                                      monkeypatch):
+    """A server that does not answer within the read timeout is unhealthy."""
+    monkeypatch.setattr(common, 'HEALTH_CHECK_CONNECT_TIMEOUT_SECONDS', 0.2)
+    monkeypatch.setattr(common, 'HEALTH_CHECK_READ_TIMEOUT_SECONDS', 0.3)
+    url, requests_received = slow_health_server(delay_seconds=1)
+    common.get_api_server_status_response.cache_clear()
+
+    assert common.get_api_server_status_response(url) is None
+    assert len(requests_received) == common.RETRY_COUNT_ON_TIMEOUT
 
 
 @mock.patch('sky.server.common.get_api_server_status')
