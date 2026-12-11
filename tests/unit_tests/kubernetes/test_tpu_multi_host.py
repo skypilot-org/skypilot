@@ -279,6 +279,33 @@ def test_check_instance_fits_multi_host():
     assert fits, reason
 
 
+def test_check_instance_fits_multi_host_not_ready_ignored():
+    shape = kubernetes_utils.get_tpu_multi_host_shape('tpu-v6e-8', 1, True)
+    not_ready_vm = _node(_tpu_labels('2x4', 4), ready=False)
+    with mock.patch.object(kubernetes_utils,
+                           'get_kubernetes_nodes',
+                           return_value=[not_ready_vm]):
+        fits, reason = kubernetes_utils.check_instance_fits(
+            'ctx', '16CPU--64GB--tpu-v6e-8:1', tpu_multi_host_shape=shape)
+    assert not fits and reason is not None
+    assert 'No ready nodes of a multi-host' in reason
+
+
+def test_check_instance_fits_multi_host_insufficient_cpu_mem():
+    shape = kubernetes_utils.get_tpu_multi_host_shape('tpu-v6e-8', 1, True)
+    multi_vm = _node(_tpu_labels('2x4', 4))
+    # Unrelated node has plenty of CPU, but is not part of the requested slice.
+    large_single_vm = _node(_tpu_labels('2x4', 8))
+    large_single_vm.status.capacity = {'cpu': '512', 'memory': '2048Gi'}
+    with mock.patch.object(kubernetes_utils,
+                           'get_kubernetes_nodes',
+                           return_value=[multi_vm, large_single_vm]):
+        fits, reason = kubernetes_utils.check_instance_fits(
+            'ctx', '256CPU--64GB--tpu-v6e-8:1', tpu_multi_host_shape=shape)
+    assert not fits and reason is not None
+    assert '2x4' in reason and 'CPU' in reason
+
+
 def _node_pool(topology, machine_type, multi_host=True):
     return {
         'name': 'pool',

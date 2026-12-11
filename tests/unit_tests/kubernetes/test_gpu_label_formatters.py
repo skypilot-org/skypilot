@@ -125,6 +125,15 @@ class TestGFDLabelFormatter:
                 input_value)
             assert result == expected, f'Failed for {input_value}'
 
+    def test_rtx_pro_6000(self):
+        """Test RTX PRO 6000 maps to RTXPRO6000, the GCP catalog name."""
+        for value in [
+                'NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition',
+                'NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition-MIG-2g.48gb',
+        ]:
+            assert GFDLabelFormatter.get_accelerator_from_label_value(
+                value) == 'RTXPRO6000'
+
     def test_a100_variants(self):
         """Test A100 variant detection including 80GB models."""
         test_cases = [

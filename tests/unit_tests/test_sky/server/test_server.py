@@ -19,6 +19,7 @@ import prometheus_client as prom
 import pytest
 import sqlalchemy
 from sqlalchemy.ext import asyncio as sqlalchemy_asyncio
+from starlette import datastructures as starlette_datastructures
 import uvicorn
 
 from sky import core
@@ -617,17 +618,33 @@ _CONTROLLER_FIELDS = [
     },
 ]
 
+_INTERNAL_TOKEN = 'internal-token'
+
+
+@pytest.fixture
+def deployed_server(monkeypatch):
+    monkeypatch.setenv(constants.ENV_VAR_INTERNAL_AUTH_TOKEN, _INTERNAL_TOKEN)
+    monkeypatch.setenv(constants.ENV_VAR_SERVER_LOCAL_ONLY, '0')
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('fields', _CONTROLLER_FIELDS)
-@pytest.mark.parametrize('client_host,headers', [
-    ('10.0.0.5', None),
-    ('127.0.0.1', {
-        'X-Forwarded-For': '203.0.113.7'
-    }),
-])
+@pytest.mark.parametrize(
+    'client_host,headers',
+    [
+        ('10.0.0.5', None),
+        ('127.0.0.1', {
+            'X-Forwarded-For': '203.0.113.7'
+        }),
+        # A same-host proxy, port-forward or sidecar on a deployed server.
+        ('127.0.0.1', None),
+        ('127.0.0.1', {
+            server_constants.INTERNAL_AUTH_HEADER: 'wrong'
+        }),
+    ])
 async def test_launch_rejects_controller_fields_from_remote(
-        fields, client_host, headers):
+        deployed_server, fields, client_host, headers):
+    del deployed_server  # Used for its env.
     launch_body = payloads.LaunchBody(task='t', cluster_name='c', **fields)
     with mock.patch('sky.server.server.executor.schedule_request_async',
                     new_callable=mock.AsyncMock) as mock_schedule:
@@ -638,8 +655,7 @@ async def test_launch_rejects_controller_fields_from_remote(
     mock_schedule.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_launch_accepts_controller_fields_from_loopback():
+async def _launch_with_controller_fields(request):
     launch_body = payloads.LaunchBody(task='t',
                                       cluster_name='c',
                                       is_launched_by_jobs_controller=True,
@@ -647,11 +663,31 @@ async def test_launch_accepts_controller_fields_from_loopback():
                                       extra_launch_context={'k': 'v'})
     with mock.patch('sky.server.server.executor.schedule_request_async',
                     new_callable=mock.AsyncMock) as mock_schedule:
-        await server.launch(launch_body, _launch_request('127.0.0.1'))
+        await server.launch(launch_body, request)
     body = mock_schedule.call_args.kwargs['request_body']
     assert body.is_launched_by_jobs_controller
     assert body.is_launched_by_sky_serve_controller
     assert body.extra_launch_context == {'k': 'v'}
+
+
+@pytest.mark.asyncio
+async def test_launch_accepts_controller_fields_from_internal_caller(
+        deployed_server):
+    """Consolidation-mode controllers send the server's own token."""
+    del deployed_server  # Used for its env.
+    await _launch_with_controller_fields(
+        _launch_request(
+            '127.0.0.1',
+            {server_constants.INTERNAL_AUTH_HEADER: _INTERNAL_TOKEN}))
+
+
+@pytest.mark.asyncio
+async def test_launch_accepts_controller_fields_from_loopback_on_local_server(
+        monkeypatch):
+    """A controller's own local server (no --deploy, loopback bind) keeps
+    trusting loopback callers, which send no token."""
+    monkeypatch.setenv(constants.ENV_VAR_SERVER_LOCAL_ONLY, '1')
+    await _launch_with_controller_fields(_launch_request('127.0.0.1'))
 
 
 @pytest.mark.asyncio
@@ -2282,13 +2318,19 @@ def _write_zip(path: pathlib.Path, member_bytes: int) -> None:
         zipf.writestr('payload.bin', b'\0' * member_bytes)
 
 
+def _room(headroom_bytes: int, allowance_bytes=None):
+    """Room at a destination; an allowance means it is charged to us."""
+    return server.local_disk.PathRoom(headroom_bytes=headroom_bytes,
+                                      allowance_bytes=allowance_bytes)
+
+
 @pytest.mark.asyncio
 async def test_unzip_refuses_an_extraction_that_would_not_fit(
         tmp_path, monkeypatch):
     zip_path = tmp_path / 'upload.zip'
     _write_zip(zip_path, 4096)
-    monkeypatch.setattr(server.local_disk, 'available_for_path',
-                        lambda path: 1024)
+    monkeypatch.setattr(server.local_disk, 'room_for_path',
+                        lambda path: _room(1024))
     target = tmp_path / 'out'
     target.mkdir()
 
@@ -2305,8 +2347,8 @@ async def test_unzip_refuses_an_extraction_that_would_not_fit(
 async def test_unzip_proceeds_when_the_extraction_fits(tmp_path, monkeypatch):
     zip_path = tmp_path / 'upload.zip'
     _write_zip(zip_path, 4096)
-    monkeypatch.setattr(server.local_disk, 'available_for_path',
-                        lambda path: 1024**3)
+    monkeypatch.setattr(server.local_disk, 'room_for_path',
+                        lambda path: _room(1024**3))
     target = tmp_path / 'out'
     target.mkdir()
 
@@ -2316,12 +2358,117 @@ async def test_unzip_proceeds_when_the_extraction_fits(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_unzip_makes_room_before_refusing(tmp_path, monkeypatch):
+    """The local disk GC can free what an extraction needs."""
+    headroom = [1024]
+    asked = []
+
+    def reclaim(needed_bytes):
+        asked.append(needed_bytes)
+        headroom[0] = 1024**3
+        return needed_bytes
+
+    monkeypatch.setattr(server.local_disk, 'room_for_path',
+                        lambda path: _room(headroom[0], 1024**3))
+    monkeypatch.setattr(server.local_disk_gc, 'reclaim', reclaim)
+    zip_path = tmp_path / 'upload.zip'
+    _write_zip(zip_path, 4096)
+    target = tmp_path / 'out'
+    target.mkdir()
+
+    await server.unzip_file(zip_path, target)
+
+    assert asked == [server._EXTRACT_BLOCK_BYTES - 1024]
+    assert (target / 'payload.bin').stat().st_size == 4096
+
+
+@pytest.mark.asyncio
+async def test_unzip_refuses_when_reclaiming_frees_too_little(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(server.local_disk, 'room_for_path',
+                        lambda path: _room(1024, 1024**3))
+    monkeypatch.setattr(server.local_disk_gc, 'reclaim', lambda needed: 512)
+    zip_path = tmp_path / 'upload.zip'
+    _write_zip(zip_path, 4096)
+    target = tmp_path / 'out'
+    target.mkdir()
+
+    with pytest.raises(fastapi.HTTPException) as exc_info:
+        await server.unzip_file(zip_path, target)
+
+    assert exc_info.value.status_code == 507
+    assert list(target.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_unzip_does_not_reclaim_for_a_destination_on_a_volume(
+        tmp_path, monkeypatch):
+    """Deleting local data would not give a volume more room."""
+    reclaim = mock.Mock(return_value=1024**3)
+    monkeypatch.setattr(server.local_disk, 'room_for_path',
+                        lambda path: _room(1024))
+    monkeypatch.setattr(server.local_disk_gc, 'reclaim', reclaim)
+    zip_path = tmp_path / 'upload.zip'
+    _write_zip(zip_path, 4096)
+    target = tmp_path / 'out'
+    target.mkdir()
+
+    with pytest.raises(fastapi.HTTPException) as exc_info:
+        await server.unzip_file(zip_path, target)
+
+    assert exc_info.value.status_code == 507
+    reclaim.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unzip_reclaims_the_overage_too(tmp_path, monkeypatch):
+    """Above the allowance, the extraction alone is not enough to free."""
+    overage = 70 * 1024**2
+    asked = []
+    monkeypatch.setattr(server.local_disk, 'room_for_path',
+                        lambda path: _room(-overage, 900 * 1024**2))
+    monkeypatch.setattr(server.local_disk_gc, 'reclaim',
+                        lambda needed: asked.append(needed) or 0)
+    zip_path = tmp_path / 'upload.zip'
+    _write_zip(zip_path, 4096)
+    target = tmp_path / 'out'
+    target.mkdir()
+
+    with pytest.raises(fastapi.HTTPException) as exc_info:
+        await server.unzip_file(zip_path, target)
+
+    assert exc_info.value.status_code == 507
+    assert asked == [server._EXTRACT_BLOCK_BYTES + overage]
+
+
+@pytest.mark.asyncio
+async def test_unzip_refuses_more_than_the_allowance_without_reclaiming(
+        tmp_path, monkeypatch):
+    """No amount of room would admit it, so nothing is deleted."""
+    reclaim = mock.Mock(return_value=1024**3)
+    monkeypatch.setattr(server.local_disk, 'room_for_path',
+                        lambda path: _room(1024, 2048))
+    monkeypatch.setattr(server.local_disk_gc, 'reclaim', reclaim)
+    zip_path = tmp_path / 'upload.zip'
+    _write_zip(zip_path, 4096)
+    target = tmp_path / 'out'
+    target.mkdir()
+
+    with pytest.raises(fastapi.HTTPException) as exc_info:
+        await server.unzip_file(zip_path, target)
+
+    assert exc_info.value.status_code == 507
+    assert 'allows for local data' in exc_info.value.detail
+    reclaim.assert_not_called()
+    assert list(target.iterdir()) == []
+
+
+@pytest.mark.asyncio
 async def test_unzip_proceeds_when_no_budget_is_declared(tmp_path, monkeypatch):
     """With no budget exposed there is nothing to check against."""
     zip_path = tmp_path / 'upload.zip'
     _write_zip(zip_path, 4096)
-    monkeypatch.setattr(server.local_disk, 'available_for_path',
-                        lambda path: None)
+    monkeypatch.setattr(server.local_disk, 'room_for_path', lambda path: None)
     target = tmp_path / 'out'
     target.mkdir()
 
@@ -2400,8 +2547,8 @@ async def test_unzip_refuses_an_archive_of_tiny_files_that_would_not_fit(
     target = tmp_path / 'out'
     target.mkdir()
     # Well above the 64 apparent bytes, well below the 64 blocks on disk.
-    monkeypatch.setattr(server.local_disk, 'available_for_path',
-                        lambda path: 16 * 1024)
+    monkeypatch.setattr(server.local_disk, 'room_for_path',
+                        lambda path: _room(16 * 1024))
 
     with pytest.raises(fastapi.HTTPException) as exc_info:
         await server.unzip_file(zip_path, target)
@@ -2413,8 +2560,8 @@ async def test_unzip_refuses_an_archive_of_tiny_files_that_would_not_fit(
 async def test_unzip_holds_its_space_while_it_writes(tmp_path, monkeypatch):
     """A concurrent extraction must measure against what is left."""
     held = []
-    monkeypatch.setattr(server.local_disk, 'available_for_path',
-                        lambda path: 1024**3)
+    monkeypatch.setattr(server.local_disk, 'room_for_path',
+                        lambda path: _room(1024**3))
     monkeypatch.setattr(server.local_disk, 'reserve',
                         lambda n: held.append(n) or contextlib.nullcontext())
     zip_path = tmp_path / 'upload.zip'
@@ -2542,3 +2689,123 @@ def test_a_configured_store_cap_is_read_as_bytes(monkeypatch):
     monkeypatch.setenv(server_constants.MAX_STORED_FILE_MOUNTS_BYTES_ENV_VAR,
                        '12345')
     assert server._max_stored_file_mounts_bytes() == 12345
+
+
+# --- Tests for the internal auth token ---
+
+
+def test_init_internal_auth_reuses_the_stored_token(monkeypatch):
+    for var in (constants.ENV_VAR_INTERNAL_AUTH_TOKEN,
+                constants.ENV_VAR_INTERNAL_AUTH_PORT,
+                constants.ENV_VAR_SERVER_LOCAL_ONLY):
+        # Registers the var so monkeypatch restores it after the test.
+        monkeypatch.setenv(var, '')
+    stored = {}
+
+    def fake_get_or_set(key, value):
+        return stored.setdefault(key, value)
+
+    monkeypatch.setattr(server.global_user_state, 'get_or_set_system_config',
+                        fake_get_or_set)
+    server._init_internal_auth(deploy=True, host='0.0.0.0', port=46580)
+    first = os.environ[constants.ENV_VAR_INTERNAL_AUTH_TOKEN]
+    assert len(first) >= 32
+    assert os.environ[constants.ENV_VAR_INTERNAL_AUTH_PORT] == '46580'
+    assert os.environ[constants.ENV_VAR_SERVER_LOCAL_ONLY] == '0'
+
+    # A restart keeps the token, so controllers that outlived it still work.
+    server._init_internal_auth(deploy=False, host='127.0.0.1', port=46581)
+    assert os.environ[constants.ENV_VAR_INTERNAL_AUTH_TOKEN] == first
+    assert os.environ[constants.ENV_VAR_SERVER_LOCAL_ONLY] == '1'
+
+
+@pytest.mark.parametrize('deploy,host,env,warns', [
+    (False, '127.0.0.1', {
+        constants.ENV_VAR_ENABLE_BASIC_AUTH: 'true'
+    }, True),
+    (False, 'localhost', {
+        server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR: 'true'
+    }, True),
+    (False, '127.0.0.1', {}, False),
+    (False, '127.0.0.1', {
+        constants.ENV_VAR_ENABLE_BASIC_AUTH: 'true',
+        constants.SKYPILOT_DISABLE_BASIC_AUTH_MIDDLEWARE: 'true'
+    }, True),
+    (False, '127.0.0.1', {
+        constants.SKYPILOT_DISABLE_BASIC_AUTH_MIDDLEWARE: 'true',
+        server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR: 'true'
+    }, True),
+    (True, '0.0.0.0', {
+        constants.ENV_VAR_ENABLE_BASIC_AUTH: 'true'
+    }, False),
+    (False, '0.0.0.0', {
+        server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR: 'true'
+    }, False),
+])
+def test_warn_if_auth_on_local_only(deploy, host, env, warns):
+    with mock.patch.object(server.common, 'logger') as mock_logger:
+        server.common.warn_if_auth_on_local_only(deploy, host, env)
+    assert mock_logger.warning.called == warns
+
+
+def test_init_internal_auth_runs_before_anything_is_spawned():
+    """Workers, serve controllers and HA respawns get the env snapshot taken by
+    capture_clean_server_env() or inherit it at spawn, and plugins start daemon
+    processes while they load; the token must be in os.environ before all."""
+    source = pathlib.Path(server.__file__).read_text(encoding='utf-8')
+    init = source.index(
+        '_init_internal_auth(cmd_args.deploy, cmd_args.host, cmd_args.port)')
+    assert source.index('global_user_state.initialize_and_get_db()') < init
+    assert init < source.index(
+        'plugins.ExtensionContext(context=plugins.PluginContext.MAIN)')
+    assert init < source.index('clean_env_module.capture_clean_server_env()')
+    assert init < source.index('executor.start(config)')
+    assert init < source.index('skyuvicorn.run(')
+
+
+def _basic_auth_request(host, headers=None):
+    request = mock.Mock(spec=fastapi.Request)
+    request.client = mock.Mock()
+    request.client.host = host
+    request.headers = starlette_datastructures.Headers(headers or {})
+    request.url = mock.Mock()
+    request.url.path = '/users/role'
+    request.state = mock.Mock()
+    request.state.auth_user = None
+    return request
+
+
+@pytest.mark.asyncio
+async def test_basic_auth_requires_credentials_from_loopback(monkeypatch):
+    """On a deployed server a same-host proxy, port-forward or sidecar
+    connects from loopback; that alone must not skip basic auth."""
+    monkeypatch.setenv(constants.ENV_VAR_INTERNAL_AUTH_TOKEN, _INTERNAL_TOKEN)
+    monkeypatch.setenv(constants.ENV_VAR_SERVER_LOCAL_ONLY, '0')
+    on_request = server.BasicAuthMiddleware(
+        app=mock.Mock()).middleware.on_request
+
+    response = await on_request(_basic_auth_request('127.0.0.1'))
+    assert response.status_code == 401
+
+    response = await on_request(
+        _basic_auth_request('127.0.0.1',
+                            {server_constants.INTERNAL_AUTH_HEADER: 'wrong'}))
+    assert response.status_code == 401
+
+    assert await on_request(
+        _basic_auth_request(
+            '127.0.0.1',
+            {server_constants.INTERNAL_AUTH_HEADER: _INTERNAL_TOKEN})) is None
+
+
+@pytest.mark.asyncio
+async def test_basic_auth_skipped_from_loopback_on_local_only_server(
+        monkeypatch):
+    """A laptop `sky api start` with basic auth keeps serving its own CLI."""
+    monkeypatch.setenv(constants.ENV_VAR_SERVER_LOCAL_ONLY, '1')
+    on_request = server.BasicAuthMiddleware(
+        app=mock.Mock()).middleware.on_request
+
+    assert await on_request(_basic_auth_request('127.0.0.1')) is None
+    response = await on_request(_basic_auth_request('10.0.0.5'))
+    assert response.status_code == 401

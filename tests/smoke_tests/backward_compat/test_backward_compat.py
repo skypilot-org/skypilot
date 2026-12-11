@@ -163,14 +163,10 @@ class TestBackwardCompatibility:
             # for legacy skypilot versions.
             'uv pip install uvicorn==0.35.0 && '
             f'{pip_install_cmd} && '
-            # Old SkyPilot versions pin `kubernetes>=20.0.0,!=32.0.0` with
-            # no upper bound, so uv resolves kubernetes==36.0.0 (released
-            # 2026-05-20), which breaks in-cluster auth, bearer token
-            # handling, and renames attributes used by sky launch/serve
-            # against k8s. The current branch pins `<36.0.0`; downgrade
-            # the base env to match so quicktest-core --kubernetes works.
-            # TODO: Remove once the base version tested against also
-            # pins `kubernetes<36.0.0`.
+            # Older wheels lack the v36/v37 model compatibility fixes.
+            # Keep the base environment on the legacy client; the current
+            # environment should exercise the latest supported client.
+            # Remove once the base version supports v37.
             'uv pip install "kubernetes<36.0.0" && '
             # FastAPI 0.145.0 rejects the unused `prefix` argument that
             # older API servers pass to FastAPI(), so they exit on start.
@@ -545,26 +541,9 @@ class TestBackwardCompatibility:
             f'echo "$s" | grep -E "Job .* logs: "',
         ]
 
-        # Restart a job that finished in the old version. Its spec was stored
-        # by the old version, and the controller still runs the old version
-        # (it is upgraded on the next launch), so the new server reads the
-        # spec from an old controller. The new job's name must not contain
-        # managed_job_name, so the counts below are unchanged.
-        restart_name = f'rs-{managed_job_name[::-1]}'
-        restart_commands = [
-            f'sky jobs launch -y -d --restart {managed_job_name}-old-1 '
-            f'-n {restart_name}',
-            wait_for_status(restart_name, [sky.ManagedJobStatus.SUCCEEDED]),
-            # By ID: `sky jobs logs -n` only finds running jobs.
-            f'id=$(sky jobs queue | awk \'$3 == "{restart_name}" '
-            f'{{print $1}}\'); echo "id=$id"; [ -n "$id" ] && '
-            f'result="$(sky jobs logs --no-follow $id)"; '
-            f'echo "$result"; echo "$result" | grep hi',
-        ]
-
         # Combine all commands
         current_commands = (common_initial_commands + sync_down_commands +
-                            restart_commands + version_specific_commands)
+                            version_specific_commands)
 
         # Check that for a 4GB memory jobs controller, there is only one controller process spawned.
         # This is a regression test for https://github.com/skypilot-org/skypilot/pull/7278
@@ -607,9 +586,7 @@ class TestBackwardCompatibility:
             *self._switch_to_current(*current_commands),
             check_controller_process_count,
         ]
-        teardown = (f'{self.ACTIVATE_CURRENT} && sky jobs cancel -n '
-                    f'{managed_job_name}* -y; sky jobs cancel -n '
-                    f'{restart_name} -y')
+        teardown = f'{self.ACTIVATE_CURRENT} && sky jobs cancel -n {managed_job_name}* -y'
         self.run_compatibility_test(managed_job_name, commands, teardown)
 
     def test_serve_deployment(self, generic_cloud: str):
@@ -697,16 +674,6 @@ class TestBackwardCompatibility:
              else f'{self.ACTIVATE_CURRENT} && '
              f's="$(sky jobs queue --infra {generic_cloud})" && '
              f'echo "$s" && echo "$s" | grep {job_name}'),
-            # `sky jobs launch --restart`: a server that predates it is
-            # refused by the client with an upgrade hint. Once the base
-            # release has it, restarting the finished job has to work.
-            (f'{self.ACTIVATE_CURRENT} && '
-             f's="$(sky jobs launch -y -d --restart {job_name} 2>&1)" || true; '
-             'echo "$s" && echo "$s" | grep "is introduced after the remote '
-             'server version"'
-             if self.BASE_API_VERSION < constants.MIN_JOBS_RESTART_API_VERSION
-             else f'{self.ACTIVATE_CURRENT} && '
-             f'sky jobs launch -y -d --restart {job_name} -n {job_name}-rs'),
             # sync-down: new client, old server. Verifies the server still
             # writes downloaded logs under the path the client expects to
             # rewrite (api_server_user_logs_dir_prefix); regression check
@@ -744,9 +711,7 @@ class TestBackwardCompatibility:
             f'{self.ACTIVATE_CURRENT} && sky serve down {cluster_name}-0 -y',
         ]
 
-        teardown = (f'{self.ACTIVATE_BASE} && sky jobs cancel -y -n '
-                    f'{job_name}-rs; sky down {cluster_name} -y && '
-                    f'sky serve down {cluster_name}* -y')
+        teardown = f'{self.ACTIVATE_BASE} && sky down {cluster_name} -y && sky serve down {cluster_name}* -y'
 
         if generic_cloud == 'kubernetes':
             commands.extend([

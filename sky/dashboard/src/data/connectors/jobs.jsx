@@ -12,7 +12,7 @@ import {
 } from '@/data/connectors/constants';
 import dashboardCache from '@/lib/cache';
 import jobsCacheManager from '@/lib/jobs-cache-manager';
-import { apiClient } from './client';
+import { apiClient, getCurrentUserInfo } from './client';
 import { fetchResult } from './syncCalls';
 import { trackJobAction } from '@/lib/analytics';
 import { applyEnhancements } from '@/plugins/dataEnhancement';
@@ -957,14 +957,6 @@ export async function handleJobAction(action, jobId, cluster) {
       };
       jobId = 'controller';
       break;
-    case 'rerun':
-      logStarter = 'Re-running';
-      logMiddle = 're-run';
-      apiPath = 'jobs/restart';
-      requestBody = {
-        job_id: jobId,
-      };
-      break;
     default:
       throw new Error(`Invalid action: ${action}`);
   }
@@ -1007,7 +999,6 @@ export async function handleJobAction(action, jobId, cluster) {
       // Check the status code of the final response
       if (finalResponse.status === 200) {
         showToast(`Job ${jobId} ${logMiddle} successfully.`, 'success');
-        return true;
       } else {
         if (finalResponse.status === 500) {
           try {
@@ -1019,11 +1010,8 @@ export async function handleJobAction(action, jobId, cluster) {
 
                 // Handle specific error types
                 if (error.type && error.type === NOT_SUPPORTED_ERROR) {
-                  // Prefer the server's message (e.g. re-run explaining that a
-                  // job used local files) over a generic notice.
                   showToast(
-                    error.message ||
-                      `${logStarter} job ${jobId} is not supported!`,
+                    `${logStarter} job ${jobId} is not supported!`,
                     'error',
                     10000
                   );
@@ -1098,14 +1086,10 @@ export async function handleJobAction(action, jobId, cluster) {
 async function downloadLogsWithRetry(body, maxAttempts = 30) {
   // Step 1: dispatch the request and grab its server-side ID.
   const baseUrl = window.location.origin;
-  const userInfo = await (async () => {
-    // Mirror what apiClient.fetch does — the env_vars path matters.
-    const r = await fetch(`${baseUrl}/internal/dashboard/users/role`).catch(
-      () => null
-    );
-    if (r && r.ok) return r.json();
-    return { id: 'local', name: 'local' };
-  })();
+  // Mirror what apiClient.fetch does — the env_vars path matters. Routed
+  // through the shared getCurrentUserInfo() cache so the download button
+  // does not add its own /users/role round trip.
+  const userInfo = await getCurrentUserInfo();
   const dispatch = await fetch(`${baseUrl}${ENDPOINT}/jobs/download_logs`, {
     method: 'POST',
     headers: {

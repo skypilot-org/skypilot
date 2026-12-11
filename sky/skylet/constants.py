@@ -769,9 +769,9 @@ SKIPPED_CLIENT_OVERRIDE_KEYS: List[Tuple[str, ...]] = [
     ('slurm', 'username_map'),
 ]
 
-# Also skipped when the request did not come from loopback: which
-# infrastructure a request may use is set by the server, not by a remote client.
-# A loopback client (the local API server, or a controller) still layers them.
+# Also skipped unless the request is a trusted local request (see
+# loopback.is_trusted_local_request): which infrastructure a request may use is
+# set by the server, not by a remote client.
 REMOTE_SKIPPED_CLIENT_OVERRIDE_KEYS: List[Tuple[str, ...]] = [
     ('kubernetes', 'allowed_contexts'),
     # Auto-mounts attach volumes without checking who may use them, so only
@@ -862,6 +862,18 @@ ENV_VAR_DB_CONNECTION_URI = (f'{SKYPILOT_ENV_VAR_PREFIX}DB_CONNECTION_URI')
 # sky.server.common.should_enforce_mount_containment.
 ENV_VAR_ENFORCE_MOUNT_CONTAINMENT = (
     f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}ENFORCE_MOUNT_CONTAINMENT')
+
+# Server-set at startup and inherited by the server's own process tree (request
+# workers, consolidation-mode controllers): the internal auth token those
+# processes send back to prove a request is internal, the port it may be sent
+# to, and whether the server is local-only (no --deploy, loopback bind). The
+# SKYPILOT_SERVER_ prefix keeps them out of request bodies and request env
+# overlays.
+ENV_VAR_INTERNAL_AUTH_TOKEN = (
+    f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}INTERNAL_AUTH_TOKEN')
+ENV_VAR_INTERNAL_AUTH_PORT = (
+    f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}INTERNAL_AUTH_PORT')
+ENV_VAR_SERVER_LOCAL_ONLY = f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}LOCAL_ONLY'
 
 # Server-side only: `0` disables the API server's shared cache of
 # `aws eks get-token` output (sky.utils.kubernetes.exec_auth_cache). Read once
@@ -979,6 +991,15 @@ ENV_VAR_SERVER_JOBS_CONTROLLERS = (
 # server processes (`executor.set_execution_policy`).
 ENV_VAR_SERVER_UVICORN_WORKER_MEM_GB = (
     f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}UVICORN_WORKER_MEM_GB')
+# Memory one long, short or heavy request executor process is expected to
+# hold, in GB, overriding the built-in estimates in `sky.server.config`. The
+# pool sizes derived from pod memory follow them.
+ENV_VAR_SERVER_LONG_WORKER_MEM_GB = (
+    f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}LONG_WORKER_MEM_GB')
+ENV_VAR_SERVER_SHORT_WORKER_MEM_GB = (
+    f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}SHORT_WORKER_MEM_GB')
+ENV_VAR_SERVER_HEAVY_WORKER_MEM_GB = (
+    f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}HEAVY_WORKER_MEM_GB')
 
 # Growth of a request executor process's RSS, in MB, since its last memory
 # release that makes it release memory again after a request. 0 releases

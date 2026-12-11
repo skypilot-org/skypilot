@@ -72,7 +72,7 @@ If the `sky` client cannot be installed or run here (no Python or pip, a locked-
 Ask the user:
 > Do you have an existing SkyPilot API server to connect to, or should I start one locally?
 
-- **Connect to existing server:** `sky api login -e <API_SERVER_URL> --no-browser` — get the URL from the user. Always pass `-e` (without it the command waits for interactive input) and `--no-browser` (the user may be on another device). If the server needs SSO login, the command prints an authorize URL and waits up to 5 minutes for the user to open it and click **Authorize**: run it in the background, show the URL to the user right away, then wait for the command to exit. If it times out, run it again. If it instead prints a `/token` URL and asks to paste a token (older servers), ask the user to open that URL and send you the token, then run `echo <TOKEN> | sky api login -e <API_SERVER_URL> --no-browser`.
+- **Connect to existing server:** `sky api login -e <API_SERVER_URL> --no-browser` — get the URL from the user. Always pass `-e` (without it the command waits for interactive input) and `--no-browser` (the user may be on another device). If the server needs SSO login, the command prints an authorize URL and waits up to 5 minutes for the user to open it and click **Authorize**: run it in the background, show the URL to the user right away, then wait for the command to exit. If it times out, run it again. If it instead prints a `/token` URL and asks to paste a token (older servers), ask the user to open that URL and run `sky api login -e <API_SERVER_URL>` themselves, pasting the token there rather than into the conversation.
 - **Start locally:** `sky api start`
 
 After either path, re-run `sky api info` to confirm the server is reachable.
@@ -85,7 +85,7 @@ This shows which clouds are enabled or disabled. If the user's target cloud is n
 
 ## Calling the REST API
 
-When neither the `sky` CLI nor the Python SDK can be used, call the API server's REST API. Get the endpoint (and, on a server with authentication, a service account token) from the user, then read `GET <endpoint>/api-reference/guide.md` from that server before the first call: it lists the headers to send, how background requests return results through `/api/get`, and the retry rules. `/api-reference/openapi.json` has every operation and schema. See [REST API](references/rest-api.md) for the request pattern and pitfalls.
+When neither the `sky` CLI nor the Python SDK can be used, call the API server's REST API. Get the endpoint from the user (on a server with authentication, also a service account token, which the user provides as the `TOKEN` environment variable rather than pasting it into the conversation), then read `GET <endpoint>/api-reference/guide.md` from that server before the first call: it lists the headers to send, how background requests return results through `/api/get`, and the retry rules. `/api-reference/openapi.json` has every operation and schema. See [REST API](references/rest-api.md) for the request pattern and pitfalls.
 
 ## Essential Commands
 
@@ -248,6 +248,9 @@ sky launch -c mycluster task.yaml -i 30 --down # tear down after 30 min idle
 
 # Override or pass environment variables via CLI
 sky launch -c mycluster task.yaml --env MODEL_NAME=llama3 --env BATCH_SIZE=64
+
+# Pass secrets by name: copies $HF_TOKEN from the local environment
+sky launch -c mycluster task.yaml --secret HF_TOKEN
 
 # Re-run a different task on the same cluster (fast, skips provisioning)
 sky exec mycluster another_task.yaml
@@ -458,6 +461,7 @@ See [Job Investigation](references/job-investigation.md) for how to read `detail
 | Forgetting `sky down` or autostop after work is done | Wastes money on idle clusters | Always clean up, or use `-i <minutes> --down` at launch |
 | Hardcoding `infra: aws` without user asking | Limits availability and increases cost | Only set `infra:` when user explicitly requests a cloud |
 | Not using `envs:` for configurable values | Hard to reuse or override from CLI | Use `envs:` in YAML + `--env KEY=VAL` for parameterization |
+| Writing a secret's value into a command, a task YAML, or the conversation | The value is stored in the transcript and shell history | Declare `secrets: {HF_TOKEN: null}` and pass `--secret HF_TOKEN` (or `--secret-file`); if the variable is unset, ask the user to export it in their own shell |
 | Running `sky launch` without `-c <name>` | Creates randomly-named cluster, hard to reference | Always name clusters with `-c` |
 | Parsing table output from status commands | Table formatting is for humans, fragile to parse | Use `-o json` for structured output |
 | Using deprecated `cloud:`/`region:`/`zone:` fields | Deprecated in favor of `infra:` | Use `infra: aws/us-east-1` instead |

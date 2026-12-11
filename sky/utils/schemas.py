@@ -1556,6 +1556,24 @@ def get_default_remote_identity(cloud: str) -> str:
     return RemoteIdentityOptions.LOCAL_CREDENTIALS.value
 
 
+_CANONICAL_REMOTE_IDENTITIES = frozenset(
+    option.value for option in (RemoteIdentityOptions.LOCAL_CREDENTIALS,
+                                RemoteIdentityOptions.SERVICE_ACCOUNT,
+                                RemoteIdentityOptions.NO_UPLOAD))
+
+
+def canonical_remote_identity(value: Any) -> Any:
+    """`value` with an option name upper-cased, as the schema accepts any case.
+
+    Custom names and non-strings are returned unchanged. NONE is not
+    included: it exists for Kubernetes only, where the caller handles it; for
+    other clouds `none` is a role name.
+    """
+    if isinstance(value, str) and value.upper() in _CANONICAL_REMOTE_IDENTITIES:
+        return value.upper()
+    return value
+
+
 _CAPABILITIES_SCHEMA = {
     'capabilities': {
         'type': 'array',
@@ -2039,6 +2057,12 @@ _CONTEXT_CONFIG_SCHEMA_KUBERNETES = {
     },
 }
 
+# Seconds between Slurm scheduler queries while waiting for an allocation.
+_SLURM_POLL_INTERVAL_SCHEMA = {
+    'type': 'number',
+    'exclusiveMinimum': 0,
+}
+
 _SLURM_USERNAME_MAP_SCHEMA = {
     'type': 'object',
     'propertyNames': {
@@ -2415,6 +2439,8 @@ def get_config_schema():
                 'provision_timeout': {
                     'type': 'integer',
                 },
+                'poll_interval': _SLURM_POLL_INTERVAL_SCHEMA,
+                'max_poll_interval': _SLURM_POLL_INTERVAL_SCHEMA,
                 'submit_as_user': {
                     'type': 'boolean',
                 },
@@ -2464,6 +2490,8 @@ def get_config_schema():
                             'tmpdir': {
                                 'type': 'string',
                             },
+                            'poll_interval': _SLURM_POLL_INTERVAL_SCHEMA,
+                            'max_poll_interval': _SLURM_POLL_INTERVAL_SCHEMA,
                             'submit_as_user': {
                                 'type': 'boolean',
                             },

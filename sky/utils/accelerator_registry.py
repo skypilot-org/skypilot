@@ -119,6 +119,14 @@ def canonicalize_accelerator_name(accelerator: str,
         names = list(searched.keys())
         if accelerator in names:
             return accelerator
+        if names:
+            # The listed names may be parts of the requested accelerator,
+            # e.g., its MIG slices, which a fractional count of it requests.
+            # pylint: disable=import-outside-toplevel
+            from sky.catalog import kubernetes_catalog
+            for parent in kubernetes_catalog.list_accelerator_parents():
+                if parent.lower() == accelerator.lower():
+                    return parent
 
     if not names:
         # If no match is found, it is fine to return the original name, as

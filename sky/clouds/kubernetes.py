@@ -27,6 +27,7 @@ from sky.provision.kubernetes import kai
 from sky.provision.kubernetes import network_utils
 from sky.provision.kubernetes import oci_nccl
 from sky.provision.kubernetes import reads
+from sky.provision.kubernetes import registry_secret
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.provision.kubernetes.utils import is_tpu_on_gke
 from sky.provision.kubernetes.utils import KubernetesHighPerformanceNetworkType
@@ -39,6 +40,7 @@ from sky.utils import common_utils
 from sky.utils import config_utils
 from sky.utils import env_options
 from sky.utils import kubernetes_enums
+from sky.utils import plugin_extensions
 from sky.utils import registry
 from sky.utils import resources_utils
 from sky.utils import schemas
@@ -205,6 +207,7 @@ def _match_remote_identity(remote_identity: Any,
         remote_identity = next(
             (sa_name for pattern, sa_name in remote_identity.items()
              if fnmatch.fnmatchcase(context or '', str(pattern))), None)
+    remote_identity = schemas.canonical_remote_identity(remote_identity)
     # NONE is case-insensitive: a security setting must not silently become
     # a service account named `none`.
     none = schemas.RemoteIdentityOptions.NONE.value
@@ -789,6 +792,8 @@ class Kubernetes(clouds.Cloud):
         if instance_type is None:
             return regions
 
+        k8s_instance_type = (kubernetes_utils.KubernetesInstanceType.
+                             from_instance_type(instance_type))
         regions_to_return = []
         for r in regions:
             context = r.name
@@ -824,6 +829,14 @@ class Kubernetes(clouds.Cloud):
                          'not fit in the existing Kubernetes cluster '
                          'with context: '
                          f'{context}. Reason: {reason}')
+            # An autoscaler adds whole accelerators, not the ones only an
+            # AcceleratorSource lists.
+            if (k8s_instance_type.accelerator_type is not None and
+                    k8s_instance_type.accelerator_count is not None and
+                    kubernetes_utils.is_unserved_request(
+                        context, k8s_instance_type.accelerator_type,
+                        k8s_instance_type.accelerator_count)):
+                continue
 
             autoscaler_type = skypilot_config.get_effective_region_config(
                 cloud=cls._REPR.lower(),
@@ -887,6 +900,25 @@ class Kubernetes(clouds.Cloud):
 
     def __repr__(self):
         return self._REPR
+
+    @classmethod
+    def _accelerator_share(cls, acc_type: str,
+                           acc_count: Union[int, float]) -> Union[int, float]:
+        """Returns the number of whole accelerators acc_type:acc_count
+        amounts to in the first allowed context an AcceleratorSource
+        resolves it in, e.g. 0.5 for two parts that are each a quarter of
+        an accelerator, or acc_count if no source resolves it."""
+        if not plugin_extensions.AcceleratorSource.is_registered():
+            return acc_count
+        for context in cls.existing_allowed_contexts(silent=True):
+            try:
+                request = kubernetes_utils.resolve_accelerator_request(
+                    context, acc_type, acc_count)
+            except exceptions.KubeAPIUnreachableError:
+                continue
+            if request is not None:
+                return request.share
+        return acc_count
 
     @classmethod
     def get_default_instance_type(
@@ -1069,11 +1101,6 @@ class Kubernetes(clouds.Cloud):
             resources.instance_type)
         cpus = k.cpus
         mem = k.memory
-        # Clamp resource requests to node allocatable capacity so that
-        # pods can schedule even when the request matches a node's total
-        # capacity (which exceeds allocatable due to system overhead).
-        cpus, mem = kubernetes_utils.adjust_resources_to_allocatable(
-            cpus, mem, context, dryrun=dryrun)
         # Optionally populate accelerator information.
         acc_type = k.accelerator_type
         acc_count = k.accelerator_count
@@ -1091,10 +1118,40 @@ class Kubernetes(clouds.Cloud):
                 acc_count = tpu_multi_host_shape.chips_per_vm
         else:
             acc_count = acc_count or 0
+        # A fractional count is served by a part of the accelerator that an
+        # AcceleratorSource lists, or else rounded up.
+        accelerator_request = None
+        if (tpu_multi_host_shape is None and acc_type is not None and
+                acc_count > 0):
+            accelerator_request = kubernetes_utils.resolve_accelerator_request(
+                context, acc_type, acc_count)
+        if accelerator_request is not None:
+            acc_count = accelerator_request.count
+        else:
+            acc_count = math.ceil(acc_count)
+        # Clamp resource requests to node allocatable capacity so that
+        # pods can schedule even when the request matches a node's total
+        # capacity (which exceeds allocatable due to system overhead). The
+        # accelerator request is passed so that only nodes the pod can
+        # actually land on take part in the clamping decision; on a
+        # heterogeneous cluster, larger nodes without the requested
+        # accelerator must not bypass the clamp.
+        cpus, mem = kubernetes_utils.adjust_resources_to_allocatable(
+            cpus,
+            mem,
+            context,
+            dryrun=dryrun,
+            accelerator_type=k.accelerator_type,
+            accelerator_count=k.accelerator_count,
+            tpu_multi_host_shape=tpu_multi_host_shape)
 
         def _get_image_id(resources: 'resources_lib.Resources') -> str:
             image_id_dict = resources.image_id
-            if image_id_dict is not None:
+            docker_image = resources.extract_docker_image()
+            if image_id_dict is None and docker_image is not None:
+                # Given under the `docker` key of image_id.
+                image_id = docker_image
+            elif image_id_dict is not None:
                 # Use custom image specified in resources
                 if None in image_id_dict:
                     image_id = image_id_dict[None]
@@ -1112,6 +1169,12 @@ class Kubernetes(clouds.Cloud):
             return image_id
 
         image_id = _get_image_id(resources)
+        if (resources.docker_login_config is not None and
+                resources.extract_docker_image() is not None):
+            # Same as on VM clouds: the image may be given without its
+            # registry when SKYPILOT_DOCKER_SERVER names it.
+            image_id = registry_secret.format_image(
+                image_id, resources.docker_login_config.server)
 
         # Set environment variables for the pod. Note that SkyPilot env vars
         # are set separately when the task is run. These env vars are
@@ -1140,6 +1203,10 @@ class Kubernetes(clouds.Cloud):
             tpu_chips_per_vm = tpu_multi_host_shape.chips_per_vm
             tpu_requested = True
             k8s_resource_key = kubernetes_utils.TPU_RESOURCE_KEY
+        elif accelerator_request is not None:
+            k8s_acc_label_key = accelerator_request.label_key
+            k8s_acc_label_values = accelerator_request.label_values
+            k8s_resource_key = accelerator_request.resource_key
         elif acc_count > 0 and acc_type is not None:
             (k8s_acc_label_key, k8s_acc_label_values, k8s_topology_label_key,
              k8s_topology_label_value) = (
@@ -1470,6 +1537,10 @@ class Kubernetes(clouds.Cloud):
                         merged_pod_config.get('spec', {}).get('nodeSelector'))
                     network_env_vars = oci_nccl.get_env_vars(
                         context, namespace, shapes, pod_local_rdma=sriov_mode)
+                elif (network_type
+                      == KubernetesHighPerformanceNetworkType.AWS_EFA and
+                      k8s_efa_count is None):
+                    network_env_vars = {}
                 else:
                     network_env_vars = network_type.get_network_env_vars()
                 k8s_env_vars.update(network_env_vars)
@@ -1883,8 +1954,9 @@ class Kubernetes(clouds.Cloud):
                     # for its VM's chips.
                     per_pod_acc_count = shape.chips_per_vm
             if resources.cpus is None:
-                gpu_task_cpus = (self._DEFAULT_NUM_VCPUS_WITH_GPU *
-                                 per_pod_acc_count)
+                gpu_task_cpus = (
+                    self._DEFAULT_NUM_VCPUS_WITH_GPU *
+                    self._accelerator_share(acc_type, per_pod_acc_count))
             # Special handling to bump up memory multiplier for GPU instances
             gpu_task_memory = (float(resources.memory.strip('+')) if
                                resources.memory is not None else gpu_task_cpus *

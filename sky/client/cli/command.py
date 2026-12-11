@@ -41,8 +41,8 @@ import tempfile
 import time
 import traceback
 import typing
-from typing import (Any, Callable, Dict, Generator, List, Optional, Set, Tuple,
-                    TypeVar, Union)
+from typing import (Any, Callable, Dict, Generator, Iterable, List, Optional,
+                    Set, Tuple, TypeVar, Union)
 import urllib.parse
 
 import click
@@ -195,7 +195,10 @@ def _write_ssh_config_for_cluster(handle: Any, credentials: Dict[str, Any],
             '-o UserKnownHostsFile=/dev/null '
             '-o IdentitiesOnly=yes '
             '-W \'[%h]:%p\' '
-            f'{handle.ssh_user}@127.0.0.1 '
+            # ssh_user comes from `whoami` in the pod image; new clusters
+            # reject shell syntax at the source, but quote here too for
+            # clusters launched before that fix.
+            f'{shlex.quote(handle.ssh_user)}@127.0.0.1 '
             '-o ProxyCommand='
             # TODO(zhwu): write the template to a temp file, don't use
             # the one in skypilot repo, to avoid changing the file when
@@ -4594,6 +4597,42 @@ def _show_gpus_impl(
 
         return ', '.join([format_number(n) for n in lst])
 
+    def _group_gpu_parts(
+        names: Iterable[str],
+        parts: Dict[str, Tuple[str,
+                               Optional[float]]]) -> List[Tuple[str, bool]]:
+        """Orders GPU names so that each part follows its parent.
+
+        Args:
+            names: The GPU names.
+            parts: The (parent, fraction) of each name that is a part of
+                another GPU.
+
+        Returns:
+            (name, is_part) pairs. A parent that is not in names, e.g., a GPU
+            whose every unit is split into parts, is added before its parts.
+            Parts with a larger fraction come first, and parts without a
+            fraction last.
+        """
+        children: Dict[str, List[str]] = collections.defaultdict(list)
+        top_level = set()
+        for name in names:
+            if name in parts:
+                children[parts[name][0]].append(name)
+            else:
+                top_level.add(name)
+        ordered = []
+        for name in sorted(top_level | set(children)):
+            ordered.append((name, False))
+            ordered.extend((part, True)
+                           for part in sorted(children[name],
+                                              key=lambda part:
+                                              (-(parts[part][1] or 0), part)))
+        return ordered
+
+    def _gpu_part_label(name: str, qty: str) -> str:
+        return f'{qty} ({name})'
+
     # TODO(zhwu,romilb): We should move most of these kubernetes related
     # queries into the backend, especially behind the server.
     def _get_kubernetes_realtime_gpu_tables(
@@ -4641,6 +4680,8 @@ def _show_gpus_impl(
         # Stores per-GPU totals as [ready_capacity, available, not_ready].
         total_gpu_info: Dict[str, List[int]] = collections.defaultdict(
             lambda: [0, 0, 0])
+        # The (parent, fraction) of each GPU that is a part of another GPU.
+        gpu_parts: Dict[str, Tuple[str, Optional[float]]] = {}
         all_nodes_info = []
 
         # display an aggregated table for all contexts
@@ -4702,6 +4743,9 @@ def _show_gpus_impl(
 
                 realtime_gpu_table = log_utils.create_table(
                     ['GPU', qty_header, 'UTILIZATION'])
+                # The QTY and UTILIZATION cells of each GPU.
+                gpu_rows: Dict[str, Tuple[str, str]] = {}
+                context_gpu_parts: Dict[str, Tuple[str, Optional[float]]] = {}
                 for realtime_gpu_availability in sorted(availability_list):
                     gpu_availability = models.RealtimeGpuAvailability(
                         *realtime_gpu_availability)
@@ -4724,27 +4768,47 @@ def _show_gpus_impl(
                         f'{available_qty} of {effective_capacity} free')
                     if not_ready_count > 0:
                         utilization += f' ({not_ready_count} not ready)'
-                    realtime_gpu_table.add_row([
-                        gpu_availability.gpu,
-                        _list_to_str(gpu_availability.counts),
-                        utilization,
-                    ])
                     gpu = gpu_availability.gpu
+                    qty = _list_to_str(gpu_availability.counts)
+                    if gpu_availability.parent is not None:
+                        context_gpu_parts[gpu] = (gpu_availability.parent,
+                                                  gpu_availability.fraction)
+                        # A part with a fraction is requested as that
+                        # fraction of its parent, or by its name.
+                        if gpu_availability.fraction is not None:
+                            qty = f'{gpu_availability.fraction}'
+                    gpu_rows[gpu] = (qty, utilization)
                     # we want total, so skip permission denied.
                     if effective_capacity > 0 or not_ready_count > 0:
                         total_gpu_info[gpu][0] += effective_capacity
                         total_gpu_info[gpu][1] += available_for_totals
                         total_gpu_info[gpu][2] += not_ready_count
+                for gpu, is_part in _group_gpu_parts(gpu_rows,
+                                                     context_gpu_parts):
+                    qty, utilization = gpu_rows.get(gpu, ('', ''))
+                    if is_part:
+                        realtime_gpu_table.add_row(
+                            ['', _gpu_part_label(gpu, qty), utilization])
+                    else:
+                        realtime_gpu_table.add_row([gpu, qty, utilization])
+                gpu_parts.update(context_gpu_parts)
                 realtime_gpu_infos.append((display_ctx, realtime_gpu_table))
                 all_nodes_info.append((display_ctx, nodes_info))
         if num_filtered_contexts > 1:
             total_realtime_gpu_table = log_utils.create_table(
                 ['GPU', 'UTILIZATION'])
-            for gpu, stats in total_gpu_info.items():
-                not_ready = stats[2]
-                utilization = f'{stats[1]} of {stats[0]} free'
-                if not_ready > 0:
-                    utilization += f' ({not_ready} not ready)'
+            for gpu, is_part in _group_gpu_parts(total_gpu_info, gpu_parts):
+                utilization = ''
+                if gpu in total_gpu_info:
+                    stats = total_gpu_info[gpu]
+                    not_ready = stats[2]
+                    utilization = f'{stats[1]} of {stats[0]} free'
+                    if not_ready > 0:
+                        utilization += f' ({not_ready} not ready)'
+                if is_part:
+                    fraction = gpu_parts[gpu][1]
+                    gpu = '  ' + (_gpu_part_label(gpu, f'{fraction}')
+                                  if fraction is not None else gpu)
                 total_realtime_gpu_table.add_row([gpu, utilization])
         else:
             total_realtime_gpu_table = None
@@ -6225,9 +6289,8 @@ def _parse_depends_on(value: Optional[str]) -> Optional[List[int]]:
 
 @jobs.command('launch', cls=_DocumentedCodeCommand)
 @flags.config_option(expose_value=True)
-# Optional only so that --restart can stand alone; checked in jobs_launch.
 @click.argument('entrypoint',
-                required=False,
+                required=True,
                 type=str,
                 nargs=-1,
                 **_get_shell_complete_args(_complete_file_name))
@@ -6307,17 +6370,6 @@ def _parse_depends_on(value: Optional[str]) -> Optional[List[int]]:
               help=('Print only the submitted job IDs, for scripts: `id` '
                     'prints one per line, `json` prints {"job_ids": [...]}. '
                     'Everything else goes to stderr. Implies --detach-run.'))
-@click.option('--restart',
-              'restart',
-              metavar='JOB',
-              type=str,
-              default=None,
-              help=('Launch a finished managed job again, by ID or name, as a '
-                    'new job, like running `sky jobs launch` again with its '
-                    'YAML and flags. Resource, --env and --secret flags '
-                    'override it. Takes no ENTRYPOINT. Needs write access to '
-                    'the job\'s workspace. A job group member is restarted '
-                    'on its own, as a standalone job.'))
 @flags.yes_option()
 @timeline.event
 @usage_lib.entrypoint
@@ -6360,7 +6412,6 @@ def jobs_launch(
     no_job_group: bool = False,
     depends_on: Optional[str] = None,
     output_format: Optional[str] = None,
-    restart: Optional[str] = None,
 ):
     """Launch a managed job from a YAML or a command.
 
@@ -6381,15 +6432,7 @@ def jobs_launch(
 
       # Print only the job ID, e.g. to pass it to another command.
       JOB_ID=$(sky jobs launch -y -o id task.yaml)
-
-      # Run finished job 12 again as a new job.
-      sky jobs launch --restart 12
-
-      # Run it again on 8 H100s with a different learning rate.
-      sky jobs launch --restart 12 --gpus H100:8 --env LR=1e-4
     """
-    if not entrypoint and restart is None:
-        raise click.UsageError('Missing argument ENTRYPOINT.')
     if num_jobs is not None and num_jobs < 1:
         raise click.UsageError(
             f'--num-jobs must be a positive integer. Got: {num_jobs}.')
@@ -6408,44 +6451,6 @@ def jobs_launch(
     secret = _merge_cli_and_file_vars([env_file, secret_file], secret)
     cloud, region, zone = _handle_infra_cloud_region_zone_options(
         infra, cloud, region, zone)
-    if restart is not None:
-        _jobs_restart(restart,
-                      entrypoint=entrypoint,
-                      name=name,
-                      workdir=workdir,
-                      git_url=git_url,
-                      git_ref=git_ref,
-                      num_jobs=num_jobs,
-                      job_group=job_group,
-                      no_job_group=no_job_group,
-                      depends_on_ids=depends_on_ids,
-                      override_params=_parse_override_params(
-                          cloud=cloud,
-                          region=region,
-                          zone=zone,
-                          gpus=gpus,
-                          cpus=cpus,
-                          memory=memory,
-                          instance_type=instance_type,
-                          use_spot=use_spot,
-                          image_id=image_id,
-                          disk_size=disk_size,
-                          disk_tier=disk_tier,
-                          network_tier=network_tier,
-                          local_disk=local_disk,
-                          ports=ports,
-                          priority=priority,
-                          config_override=config_override),
-                      job_recovery=job_recovery,
-                      env=env,
-                      secret=secret,
-                      num_nodes=num_nodes,
-                      pool_name=pool,
-                      yes=yes,
-                      detach_run=detach_run,
-                      async_call=async_call,
-                      output_format=output_format)
-        return
     task_or_dag = _make_task_or_dag_from_entrypoint_with_overrides(
         entrypoint,
         name=name,
@@ -6539,75 +6544,6 @@ def jobs_launch(
                                      job_group=job_group_arg,
                                      depends_on=depends_on_ids,
                                      _need_confirmation=not yes)
-    _report_jobs_launch_result(request_id,
-                               async_call=async_call,
-                               output_format=output_format,
-                               detach_run=detach_run,
-                               pool_name=pool)
-
-
-def _jobs_restart(job: str, *, entrypoint: Tuple[str, ...], name: Optional[str],
-                  workdir: Optional[str], git_url: Optional[str],
-                  git_ref: Optional[str], num_jobs: Optional[int],
-                  job_group: Optional[str], no_job_group: bool,
-                  depends_on_ids: Optional[List[int]],
-                  override_params: Dict[str, Any], job_recovery: Optional[str],
-                  env: List[Tuple[str, str]], secret: List[Tuple[str, str]],
-                  num_nodes: Optional[int], pool_name: Optional[str], yes: bool,
-                  detach_run: bool, async_call: bool,
-                  output_format: Optional[str]) -> None:
-    """Handles `sky jobs launch --restart JOB`."""
-    if entrypoint:
-        raise click.UsageError(
-            '--restart takes no ENTRYPOINT: it runs the stored spec of the '
-            'job. Override fields with flags such as --gpus or --env.')
-    # These change where the code comes from or how the job is attached; the
-    # restarted job keeps the original's code and is a top-level job.
-    incompatible = {
-        '--workdir': workdir is not None,
-        '--git-url': git_url is not None,
-        '--git-ref': git_ref is not None,
-        '--num-jobs': num_jobs is not None,
-        '--job-group': job_group is not None,
-        '--no-job-group': no_job_group,
-        '--depends-on': bool(depends_on_ids),
-    }
-    used = [flag for flag, is_set in incompatible.items() if is_set]
-    if used:
-        raise click.UsageError(
-            f'--restart cannot be used with {", ".join(used)}.')
-    if name is not None:
-        common_utils.check_cluster_name_is_valid(name)
-    if job_recovery is not None:
-        override_params['job_recovery'] = job_recovery
-
-    if not yes:
-        click.confirm(
-            f'Launching managed job {job!r} again as a new job. '
-            'Proceed?',
-            default=True,
-            abort=True,
-            show_default=True)
-    request_id = managed_jobs.restart(job,
-                                      name=name,
-                                      pool=pool_name,
-                                      resources_override=override_params or
-                                      None,
-                                      env_overrides=env or None,
-                                      secrets_overrides=secret or None,
-                                      num_nodes=num_nodes)
-    _report_jobs_launch_result(request_id,
-                               async_call=async_call,
-                               output_format=output_format,
-                               detach_run=detach_run,
-                               pool_name=pool_name)
-
-
-def _report_jobs_launch_result(request_id: server_common.RequestId, *,
-                               async_call: bool, output_format: Optional[str],
-                               detach_run: bool,
-                               pool_name: Optional[str]) -> None:
-    """Waits for a jobs launch request and reports or tails the new job(s)."""
     job_id_handle = _async_call_or_wait(request_id, async_call,
                                         'sky.jobs.launch')
 
@@ -6649,11 +6585,11 @@ def _report_jobs_launch_result(request_id: server_common.RequestId, *,
         job_ids_str = managed_job_utils.format_job_ids_as_ranges(job_ids)
         dashboard_hint = ''
         if not server_common.is_api_server_local():
-            if pool_name is not None:
+            if pool is not None:
                 query = urllib.parse.urlencode({
                     'property': 'pool',
                     'operator': ':',
-                    'value': pool_name,
+                    'value': pool,
                 })
                 starting_page = f'jobs?{query}'
                 show_jobs_label = 'Show all jobs in the pool:'
@@ -6665,10 +6601,10 @@ def _report_jobs_launch_result(request_id: server_common.RequestId, *,
             dashboard_hint = (f'\n{ux_utils.INDENT_SYMBOL}{show_jobs_label}'
                               f'\t\t{ux_utils.BOLD}{dashboard_url}'
                               f'{ux_utils.RESET_BOLD}')
-        if pool_name is not None:
+        if pool is not None:
             cancel_hint = (
                 f'\n{ux_utils.INDENT_LAST_SYMBOL}To cancel all jobs on the '
-                f'pool:\t{ux_utils.BOLD}sky jobs cancel --pool {pool_name}'
+                f'pool:\t{ux_utils.BOLD}sky jobs cancel --pool {pool}'
                 f'{ux_utils.RESET_BOLD}')
         else:
             cancel_hint = (

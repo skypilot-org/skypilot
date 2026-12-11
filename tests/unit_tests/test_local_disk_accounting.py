@@ -407,7 +407,8 @@ def test_available_counts_a_request_as_well_as_a_limit(roots, monkeypatch):
 
     Unlike the published headroom gauge, which reports only an enforced
     limit, refusing work that would overrun a declared request is correct
-    on its own terms.
+    on its own terms. Below a limit, it admits writes only up to
+    BUDGET_FRACTION of it, the share the local disk GC keeps use under.
     """
     present, _ = roots
     _write(str(present / 'a.log'), 64 * 1024)
@@ -419,7 +420,8 @@ def test_available_counts_a_request_as_well_as_a_limit(roots, monkeypatch):
 
     monkeypatch.setenv(local_disk.EPHEMERAL_STORAGE_LIMIT_ENV_VAR,
                        str(2 * 1024**3))
-    assert local_disk.available_bytes() == 2 * 1024**3 - used
+    assert local_disk.available_bytes() == (
+        int(2 * 1024**3 * local_disk.BUDGET_FRACTION) - used)
 
 
 def test_available_never_goes_negative(roots, monkeypatch):
@@ -479,18 +481,43 @@ def test_a_destination_not_charged_to_this_container_ignores_the_budget(
     """
     monkeypatch.setattr(local_disk, '_charged_to_ephemeral',
                         lambda mountpoint, sources, device: False)
-    monkeypatch.setattr(local_disk, 'available_bytes', lambda *a, **k: 0)
+    monkeypatch.setattr(local_disk, '_budget_headroom', lambda: (4096, 0))
 
     assert local_disk.available_for_path(str(tmp_path)) > 0
+    room = local_disk.room_for_path(str(tmp_path))
+    assert room is not None
+    assert room.allowance_bytes is None
 
 
 def test_a_charged_destination_is_bounded_by_the_budget_too(
         tmp_path, monkeypatch):
     monkeypatch.setattr(local_disk, '_charged_to_ephemeral',
                         lambda mountpoint, sources, device: True)
-    monkeypatch.setattr(local_disk, 'available_bytes', lambda *a, **k: 4096)
+    monkeypatch.setattr(local_disk, '_budget_headroom', lambda: (8192, 4096))
 
     assert local_disk.available_for_path(str(tmp_path)) == 4096
+    room = local_disk.room_for_path(str(tmp_path))
+    assert room == local_disk.PathRoom(headroom_bytes=4096,
+                                       allowance_bytes=8192)
+
+
+def test_headroom_over_the_allowance_is_negative(roots, monkeypatch):
+    """Admission must see how far over use is, not only that it is."""
+    present, _ = roots
+    _write(str(present / 'a.log'), 64 * 1024)
+    used = local_disk.scan().used_bytes
+    limit = int((used - 8192) / local_disk.BUDGET_FRACTION)
+    monkeypatch.setenv(local_disk.EPHEMERAL_STORAGE_LIMIT_ENV_VAR, str(limit))
+    allowance = int(limit * local_disk.BUDGET_FRACTION)
+
+    room = local_disk.room_for_path(str(present))
+
+    assert room is not None
+    assert room.allowance_bytes == allowance
+    assert room.headroom_bytes == allowance - used < 0
+    assert room.available_bytes == 0
+    assert local_disk.available_for_path(str(present)) == 0
+    assert local_disk.available_bytes() == 0
 
 
 def test_availability_resolves_a_path_that_does_not_exist_yet(
@@ -580,6 +607,25 @@ def test_a_truncated_walk_reports_no_budget_bound(roots, monkeypatch):
     monkeypatch.setattr(local_disk, 'scan',
                         lambda *a, **k: _truncated_snapshot())
     assert local_disk.available_bytes() is None
+
+
+def test_a_truncated_walk_still_reports_the_allowance(monkeypatch):
+    """Admission still knows the allowance, bounded by free space alone."""
+    monkeypatch.setenv(local_disk.EPHEMERAL_STORAGE_LIMIT_ENV_VAR, str(1024**3))
+    monkeypatch.setattr(local_disk, 'scan',
+                        lambda *a, **k: _truncated_snapshot())
+    filesystem = local_disk.FilesystemUsage(mountpoint='/fs',
+                                            size_bytes=1024**4,
+                                            avail_bytes=4096,
+                                            charged_to_ephemeral=True)
+    monkeypatch.setattr(local_disk, '_filesystem_usage',
+                        lambda paths: {'/fs': filesystem})
+
+    room = local_disk.room_for_path('/fs/target')
+
+    assert room == local_disk.PathRoom(
+        headroom_bytes=4096,
+        allowance_bytes=int(1024**3 * local_disk.BUDGET_FRACTION))
 
 
 def _truncated_snapshot():

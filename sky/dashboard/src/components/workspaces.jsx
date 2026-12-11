@@ -69,6 +69,7 @@ import {
   anyAccessCheckAllows,
   usePluginAccessChecks,
 } from '@/plugins/PluginProvider';
+import { PluginSlot } from '@/plugins/PluginSlot';
 import {
   CLOUD_CANONICALIZATIONS,
   CLUSTER_NOT_UP_ERROR,
@@ -362,50 +363,37 @@ export function Workspaces() {
   const isMobile = useMobile();
   const workspaceOpenChecks = usePluginAccessChecks('workspaces.detail.open');
 
-  // Function to get user role with caching
+  // Function to get user role. The network lookup, its TTL and its retry
+  // behavior live in the shared cache in client.js (fetchUserRole); this
+  // wrapper only mirrors the result into page state for rendering.
+  // fetchUserRole never rejects: a failed lookup resolves the anonymous
+  // sentinel (empty role).
   const getUserRole = async () => {
-    // Return cached result if available and less than 5 minutes old
-    if (userRoleCache && Date.now() - userRoleCache.timestamp < 5 * 60 * 1000) {
-      return userRoleCache;
-    }
-
     setRoleLoading(true);
-    try {
-      const response = await apiClient.get(`/users/role`);
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.detail || 'Failed to get user role');
-      }
-      const data = await response.json();
-      const roleData = {
-        role: data.role,
-        name: data.name,
-        timestamp: Date.now(),
-      };
-      setUserRoleCache(roleData);
-      setRoleLoading(false);
-      return roleData;
-    } catch (error) {
-      setRoleLoading(false);
-      throw error;
-    }
+    const data = await fetchUserRole();
+    const roleData = {
+      role: data.role,
+      name: data.name,
+      timestamp: Date.now(),
+    };
+    setUserRoleCache(roleData);
+    setRoleLoading(false);
+    return roleData;
   };
 
   // Known up front (not only on click) so admin-only controls can render.
   // Seeds the same cache; a failure leaves them hidden.
   useEffect(() => {
     let cancelled = false;
-    fetchUserRole()
-      .then((data) => {
-        if (!cancelled) {
-          setUserRoleCache({
-            role: data?.role,
-            name: data?.name,
-            timestamp: Date.now(),
-          });
-        }
-      })
-      .catch((err) => console.error('Failed to fetch user role:', err));
+    fetchUserRole().then((data) => {
+      if (!cancelled) {
+        setUserRoleCache({
+          role: data?.role,
+          name: data?.name,
+          timestamp: Date.now(),
+        });
+      }
+    });
     return () => {
       cancelled = true;
     };
@@ -555,10 +543,9 @@ export function Workspaces() {
 
   // Fetch the enabled clouds of every workspace in one batch request. Same
   // args as the cache preloader, so a preloaded result is reused.
-  const fetchCloudsData = useCallback(async (workspaceNames) => {
+  const fetchCloudsData = useCallback(async () => {
     try {
       const enabledCloudsMap = await dashboardCache.get(getEnabledCloudsBatch, [
-        workspaceNames,
         false,
       ]);
       setWorkspaceDetails((prev) =>
@@ -618,7 +605,7 @@ export function Workspaces() {
 
         // Launch the clouds, clusters and jobs fetches in parallel
         // Each function updates its data immediately when done and sets its loading state to false
-        const cloudsPromise = fetchCloudsData(configuredWorkspaceNames);
+        const cloudsPromise = fetchCloudsData();
         const clustersPromise = fetchClustersData(configuredWorkspaceNames);
         const jobsPromise = fetchJobsData(configuredWorkspaceNames);
 
@@ -895,6 +882,39 @@ export function Workspaces() {
     );
   }
 
+  const workspaceSearchInput = (
+    <div className="relative flex-1 sm:flex-none">
+      <input
+        type="text"
+        placeholder="Filter workspaces"
+        value={searchQuery}
+        onChange={(e) => setSearchQuery(e.target.value)}
+        className="h-8 w-full sm:w-96 px-3 pr-8 text-sm border border-line-strong rounded-md focus:ring-0 focus:outline-none"
+      />
+      {searchQuery && (
+        <button
+          onClick={() => setSearchQuery('')}
+          className="absolute right-2 top-1/2 transform -translate-y-1/2 text-content-faint hover:text-content-secondary"
+          title="Clear search"
+        >
+          <svg
+            className="h-4 w-4"
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+          >
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeWidth={2}
+              d="M6 18L18 6M6 6l12 12"
+            />
+          </svg>
+        </button>
+      )}
+    </div>
+  );
+
   return (
     <div>
       {/* Error/Success messages positioned at top right, below navigation bar */}
@@ -988,36 +1008,18 @@ export function Workspaces() {
 
       {/* Search and Create Workspace Row */}
       <div className="flex items-center justify-between mb-4">
-        <div className="relative flex-1 sm:flex-none">
-          <input
-            type="text"
-            placeholder="Filter workspaces"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="h-8 w-full sm:w-96 px-3 pr-8 text-sm border border-line-strong rounded-md focus:ring-0 focus:outline-none"
-          />
-          {searchQuery && (
-            <button
-              onClick={() => setSearchQuery('')}
-              className="absolute right-2 top-1/2 transform -translate-y-1/2 text-content-faint hover:text-content-secondary"
-              title="Clear search"
-            >
-              <svg
-                className="h-4 w-4"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M6 18L18 6M6 6l12 12"
-                />
-              </svg>
-            </button>
-          )}
-        </div>
+        <PluginSlot
+          name="workspaces.filters.input"
+          context={{
+            searchQuery,
+            setSearchQuery,
+            workspaceNames: workspaceDetails.map((w) => w.displayName),
+            placeholder: 'Filter workspaces',
+            defaultContent: workspaceSearchInput,
+          }}
+          wrapperClassName="w-full sm:w-auto max-w-xl"
+          fallback={workspaceSearchInput}
+        />
 
         {/* Create Workspace Button */}
         <button

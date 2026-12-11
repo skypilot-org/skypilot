@@ -7,6 +7,7 @@ import copy
 import datetime
 import os
 import re
+import subprocess
 import tempfile
 from typing import Optional
 import unittest
@@ -16,12 +17,14 @@ from unittest.mock import patch
 
 import kubernetes
 import pytest
+import urllib3
 import yaml
 
 from sky import exceptions
 from sky import models
 from sky.adaptors import kubernetes as kubernetes_adaptor
 from sky.catalog import kubernetes_catalog
+from sky.provision.kubernetes import api_errors
 from sky.provision.kubernetes import constants as k8s_constants
 from sky.provision.kubernetes import utils
 from sky.skylet import constants
@@ -34,6 +37,8 @@ pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
 def test_get_kubernetes_nodes():
     with patch('sky.provision.kubernetes.utils.kubernetes.api_client'
               ) as mock_api_client:
+        # Only call_api(), as before v37, so the read raises the 401 itself.
+        mock_api_client.return_value = mock.Mock(spec=['call_api'])
         mock_api_client.return_value.call_api.side_effect = kubernetes.client.rest.ApiException(
             status=401)
         with pytest.raises(exceptions.KubeAPIUnreachableError):
@@ -112,6 +117,95 @@ def test_register_context_unreachable_check_is_idempotent(unreachable_checks):
     utils.register_context_unreachable_check(check)
     utils.register_context_unreachable_check(check)
     assert unreachable_checks == [check]
+
+
+_NODE_TIMEOUT = (r'^Timed out when trying to get node info from Kubernetes '
+                 r'cluster\. Please check')
+_NODE_FAILED = (r'^Failed to communicate with Kubernetes cluster when trying '
+                r'to get node info: .*')
+
+
+@pytest.mark.parametrize('reason,expected', [
+    (urllib3.exceptions.SSLError(
+        '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'),
+     _NODE_FAILED + 'CERTIFICATE_VERIFY_FAILED'),
+    (urllib3.exceptions.NewConnectionError(
+        None, 'Connection refused'), _NODE_FAILED + 'Connection refused'),
+    (urllib3.exceptions.ConnectTimeoutError('connect timed out'),
+     _NODE_TIMEOUT),
+    (urllib3.exceptions.ReadTimeoutError(None, '/api/v1/nodes',
+                                         'read timed out'), _NODE_TIMEOUT),
+    (urllib3.exceptions.ProxyError(
+        'Unable to connect to proxy',
+        urllib3.exceptions.ConnectTimeoutError('connect timed out')),
+     _NODE_TIMEOUT),
+    (urllib3.exceptions.ProxyError(
+        'Unable to connect to proxy',
+        urllib3.exceptions.NewConnectionError(
+            None, 'Connection refused')), _NODE_FAILED + 'Connection refused'),
+    (None, _NODE_TIMEOUT),
+])
+def test_unreachable_message_names_the_cause(unreachable_checks, reason,
+                                             expected):
+    """Only a timeout reads as one; other connect failures show the cause."""
+
+    @utils._retry_on_error(resource_type='node')
+    def list_nodes(*, context):
+        raise urllib3.exceptions.MaxRetryError(None, '/api/v1/nodes', reason)
+
+    with patch('sky.provision.kubernetes.utils.time.sleep'):
+        with pytest.raises(exceptions.KubeAPIUnreachableError) as e:
+            list_nodes(context='ctx')
+    assert re.search(expected, str(e.value)), str(e.value)
+
+
+def test_proxy_error_without_original_error_is_not_a_timeout():
+    """urllib3 before 1.25 does not set `ProxyError.original_error`."""
+    proxy_error = urllib3.exceptions.ProxyError(
+        'Cannot connect to proxy.',
+        urllib3.exceptions.ConnectTimeoutError('connect timed out'))
+    del proxy_error.original_error
+    assert not api_errors.is_timeout(
+        urllib3.exceptions.MaxRetryError(None, '/api/v1/nodes', proxy_error))
+
+
+@pytest.mark.parametrize('reason,expected', [
+    (urllib3.exceptions.SSLError(
+        '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'),
+     r'^Failed to communicate with the cluster: .*CERTIFICATE_VERIFY_FAILED'),
+    (urllib3.exceptions.ConnectTimeoutError('connect timed out'),
+     r'^Failed to communicate with the cluster - timeout\.'),
+])
+def test_check_credentials_names_the_cause(monkeypatch, reason, expected):
+    """`sky check` reports a TLS failure as itself, not as a timeout."""
+    monkeypatch.setattr(utils, 'get_namespace', lambda **_: 'default')
+    core = mock.MagicMock()
+    core.list_namespaced_pod.side_effect = urllib3.exceptions.MaxRetryError(
+        None, '/api/v1/namespaces/default/pods', reason)
+    monkeypatch.setattr(utils.reads, 'core_api', lambda *_, **__: core)
+    ok, message = utils.check_credentials('ctx')
+    assert not ok
+    assert re.search(expected, message), message
+
+
+@pytest.mark.parametrize('reason,expected', [
+    (urllib3.exceptions.SSLError(
+        '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'),
+     r'^Kubernetes API request failed: .*CERTIFICATE_VERIFY_FAILED.*'
+     r'Please check'),
+    (urllib3.exceptions.ReadTimeoutError(None, '/api/v1/pods',
+                                         'read timed out'),
+     r'^Timed out trying to get SkyPilot pods from Kubernetes cluster\. '
+     r'Please check'),
+])
+def test_get_skypilot_pods_names_the_cause(monkeypatch, reason, expected):
+    core = mock.MagicMock()
+    core.list_pod_for_all_namespaces.side_effect = (
+        urllib3.exceptions.MaxRetryError(None, '/api/v1/pods', reason))
+    monkeypatch.setattr(utils.reads, 'core_api', lambda *_, **__: core)
+    with pytest.raises(exceptions.ResourcesUnavailableError) as e:
+        utils.get_skypilot_pods(context='ctx')
+    assert re.search(expected, str(e.value)), str(e.value)
 
 
 @pytest.mark.parametrize('status,headers,expected', [
@@ -1044,6 +1138,28 @@ def test_get_accelerator_label_key_values_gke_rtx_pro_6000(accelerator):
             1) == (label_key, ['nvidia-rtx-pro-6000'], None, None)
 
 
+@pytest.mark.parametrize(
+    'accelerator',
+    ['RTXPRO-6000-BLACKWELL-SERVER-EDITION', 'RTXPRO6000', 'RTX-PRO-6000'])
+def test_get_accelerator_label_key_values_gfd_rtx_pro_6000(accelerator):
+    """All RTX PRO 6000 names find a GFD node labeled
+    NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition."""
+    label_key = utils.GFDLabelFormatter.LABEL_KEY
+    label_value = 'NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition'
+    node_labels = {'gpu-node': [(label_key, label_value)]}
+    with mock.patch('sky.skypilot_config.get_effective_region_config',
+                    return_value=None), \
+         mock.patch('sky.provision.kubernetes.utils.detect_accelerator_resource',
+                    return_value=(True, set())), \
+         mock.patch('sky.provision.kubernetes.utils.detect_gpu_label_formatter',
+                    return_value=(utils.GFDLabelFormatter(), node_labels)):
+        assert utils.get_accelerator_label_key_values('eks-context',
+                                                      accelerator,
+                                                      1) == (label_key,
+                                                             [label_value
+                                                             ], None, None)
+
+
 @pytest.mark.parametrize('accelerator', ['RTX-PRO-6000', 'RTXPRO6000'])
 def test_gke_autoscaler_node_pool_rtx_pro_6000(accelerator):
     """A GKE autoscaling node pool of nvidia-rtx-pro-6000 GPUs, which may
@@ -1535,8 +1651,7 @@ spec:
         self._check_pod_config(
             container_without_name,
             False,
-            expected_error_msg=
-            'Validation error in spec.containers: Invalid value for `name`')
+            expected_error_msg='Validation error in spec.containers:')
 
     def test_missing_required_volume_name(self):
         """Test with missing required volume name."""
@@ -1551,8 +1666,7 @@ spec:
         self._check_pod_config(
             volume_without_name,
             False,
-            expected_error_msg=
-            'Validation error in spec.volumes: Invalid value for `name`')
+            expected_error_msg='Validation error in spec.volumes:')
 
     def test_missing_required_container_env_name(self):
         """Test with missing required container env name."""
@@ -1570,8 +1684,7 @@ spec:
         self._check_pod_config(
             container_without_env_name,
             False,
-            expected_error_msg=
-            'Validation error in spec.containers.env: Invalid value for `name`')
+            expected_error_msg='Validation error in spec.containers.env:')
 
     def test_missing_optional_container_image(self):
         """Test with missing optional container image."""
@@ -1587,11 +1700,9 @@ spec:
         spec_without_containers = '''
 spec: {}'''
 
-        self._check_pod_config(
-            spec_without_containers,
-            False,
-            expected_error_msg=
-            'Validation error in spec: Invalid value for `containers`')
+        self._check_pod_config(spec_without_containers,
+                               False,
+                               expected_error_msg='Validation error in spec:')
 
     def test_valid_field_invalid_type(self):
         """Test with valid field but invalid type.
@@ -3458,6 +3569,46 @@ class TestCheckInstanceFits:
             assert reason is not None
             assert 'Requested TPU type was not found' in reason
 
+    def test_gpu_instance_mixed_sku_ignores_larger_other_gpu_node(self):
+        """Larger nodes of another GPU SKU cannot satisfy CPU/mem or GPU count."""
+        a100_node = self._create_mock_node(
+            name='a100-node',
+            cpu_capacity='128',
+            memory_capacity='1024Gi',
+            labels={'skypilot.co/accelerator': 'a100'},
+            gpu_allocatable='8')
+        h100_node = self._create_mock_node(
+            name='h100-node',
+            cpu_capacity='32',
+            memory_capacity='128Gi',
+            labels={'skypilot.co/accelerator': 'h100'},
+            gpu_allocatable='4')
+
+        with mock.patch(
+                'sky.provision.kubernetes.utils.get_kubernetes_nodes',
+                return_value=[a100_node, h100_node]), mock.patch(
+                    'sky.provision.kubernetes.utils.'
+                    'get_accelerator_label_key_values',
+                    return_value=('skypilot.co/accelerator', ['h100'], None,
+                                  None)
+                ), mock.patch(
+                    'sky.provision.kubernetes.utils.get_node_accelerator_count',
+                    side_effect=lambda _ctx, alloc: int(
+                        alloc.get('nvidia.com/gpu', 0))):
+            # A100 node has 128 CPUs / 1024Gi, but H100 node only has 32 / 128Gi.
+            fits, reason = utils.check_instance_fits('test-context',
+                                                     '64CPU--256GB--H100:4')
+            assert fits is False
+            assert reason is not None
+            assert 'GPU nodes with H100 do not have enough CPU' in reason
+
+            # A100 node has 8 GPUs, but H100 node only has 4 GPUs.
+            fits, reason = utils.check_instance_fits('test-context',
+                                                     '16CPU--64GB--H100:8')
+            assert fits is False
+            assert reason is not None
+            assert 'No GPU nodes found with 8 or more GPUs.' in reason
+
 
 class TestV1Node(unittest.TestCase):
     """Tests for V1Node dataclass and its methods."""
@@ -4875,26 +5026,33 @@ def _make_node(cpu_cap: str,
                mem_cap: str,
                cpu_alloc: str,
                mem_alloc: str,
-               ready: bool = True) -> utils.V1Node:
+               ready: bool = True,
+               labels: Optional[dict] = None,
+               gpu_allocatable: Optional[str] = None,
+               unschedulable: bool = False,
+               name: str = 'node') -> utils.V1Node:
     """Helper to build a V1Node for adjust_resources_to_allocatable tests."""
+    allocatable = {
+        'cpu': cpu_alloc,
+        'memory': mem_alloc,
+    }
+    if gpu_allocatable is not None:
+        allocatable['nvidia.com/gpu'] = gpu_allocatable
     return utils.V1Node(
-        metadata=utils.V1ObjectMeta(name='node', labels={}),
+        metadata=utils.V1ObjectMeta(name=name, labels=labels or {}),
         status=utils.V1NodeStatus(
             capacity={
                 'cpu': cpu_cap,
                 'memory': mem_cap
             },
-            allocatable={
-                'cpu': cpu_alloc,
-                'memory': mem_alloc
-            },
+            allocatable=allocatable,
             addresses=[],
             conditions=[
                 utils.V1NodeCondition(type='Ready',
                                       status='True' if ready else 'False')
             ],
         ),
-        spec=utils.V1NodeSpec(unschedulable=False, taints=[]),
+        spec=utils.V1NodeSpec(unschedulable=unschedulable, taints=[]),
     )
 
 
@@ -5004,6 +5162,433 @@ class TestAdjustResourcesToAllocatable:
         ]
         result = utils.adjust_resources_to_allocatable(4.0, 16.0, 'ctx')
         assert result == (4.0, 16.0)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_cordoned_larger_node_does_not_skip_clamping(self, mock_nodes):
+        """A larger cordoned node must not vouch for the request fitting."""
+        mock_nodes.return_value = [
+            _make_node('128', '1024Gi', '127.96', '1000Gi', name='exact'),
+            _make_node('192',
+                       '1536Gi',
+                       '191.96',
+                       '1500Gi',
+                       unschedulable=True,
+                       name='cordoned'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(128.0, 1024.0, 'ctx')
+        assert cpus < 128.0
+        assert mem < 1024.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_cordoned_exact_match_node_still_clamps(self, mock_nodes):
+        """A cordoned node cannot prove the pod fits, but its
+        capacity-to-allocatable overhead still informs the clamp."""
+        mock_nodes.return_value = [
+            _make_node('128',
+                       '1024Gi',
+                       '127.96',
+                       '1000Gi',
+                       unschedulable=True,
+                       name='cordoned'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(128.0, 1024.0, 'ctx')
+        assert cpus < 128.0
+        assert mem < 1024.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_allocatable_capacity_gap_clamps(self, mock_nodes):
+        """A request falling between a node's allocatable and capacity
+        must clamp: the node is nominally bigger than the request, but
+        the pod cannot fit within allocatable."""
+        mock_nodes.return_value = [
+            _make_node('128', '1024Gi', '120', '950Gi'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(125.0, 960.0, 'ctx')
+        # 120 - 128 * 0.1 = 107.2
+        assert cpus == pytest.approx(107.2)
+        # 950 - 1024 * 0.05 = 898.8
+        assert mem == pytest.approx(898.8)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_allocatable_gap_clamps_per_resource(self, mock_nodes):
+        """In the gap, each resource clamps independently: a resource
+        that already fits within allocatable is left unchanged."""
+        mock_nodes.return_value = [
+            _make_node('128', '1024Gi', '120', '950Gi'),
+        ]
+        # CPU is in the gap (120 < 125 < 128); memory fits within
+        # allocatable (900 < 950).
+        cpus, mem = utils.adjust_resources_to_allocatable(125.0, 900.0, 'ctx')
+        assert cpus == pytest.approx(107.2)
+        assert mem == 900.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_fitting_larger_node_skips_clamping(self, mock_nodes):
+        """A node whose allocatable fits the request returns it
+        unchanged, even if another node cannot fit it."""
+        mock_nodes.return_value = [
+            _make_node('8', '32Gi', '7.91', '28Gi'),
+            _make_node('128', '1024Gi', '120', '950Gi'),
+        ]
+        result = utils.adjust_resources_to_allocatable(4.0, 16.0, 'ctx')
+        assert result == (4.0, 16.0)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_exact_allocatable_fit_still_clamps(self, mock_nodes):
+        """A request exactly matching allocatable must clamp: a zero-slack
+        fit leaves no room for the system daemon pods allocatable does not
+        account for. This preserves the unconditional exact-match clamp
+        for nodes where allocatable equals capacity (no kubelet
+        reservations configured)."""
+        mock_nodes.return_value = [
+            # No kubelet reservations: allocatable == capacity.
+            _make_node('8', '32Gi', '8', '32Gi'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(8.0, 32.0, 'ctx')
+        assert cpus == pytest.approx(8 - 8 * 0.1)
+        assert mem == pytest.approx(32 - 32 * 0.05)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_clamp_output_has_milli_precision(self, mock_nodes):
+        """Clamped values must carry at most three decimal places:
+        Kubernetes quantities support milli precision, and floating
+        point subtraction artifacts (127.96 - 12.8 = 115.15999...)
+        must not leak into the pod spec."""
+        mock_nodes.return_value = [
+            _make_node('128', '1024Gi', '127.96', '1000Gi'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(128.0, 1024.0, 'ctx')
+        assert cpus == 115.16
+        assert mem == 948.8
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_nonpositive_clamp_is_not_contributed(self, mock_nodes):
+        """A node so heavily reserved that the headroom alone consumes
+        its allocatable cannot host anything: its clamp would not be
+        positive, so it must not inform the clamp -- and must not abort
+        the launch via the positivity assert."""
+        mock_nodes.return_value = [
+            # CPU allocatable below the 10% capacity headroom.
+            _make_node('8', '32Gi', '500m', '28Gi'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(8.0, 32.0, 'ctx')
+        # No valid CPU clamp contributor: the request passes through so
+        # it can fail over, while memory still clamps.
+        assert cpus == 8.0
+        assert mem == pytest.approx(28 - 32 * 0.05)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_small_shortfall_clamps(self, mock_nodes):
+        """A shortfall smaller than the comparison tolerance must still
+        clamp: the pod strictly does not fit, and passing through would
+        leave it certainly unschedulable."""
+        mock_nodes.return_value = [
+            _make_node('8', '32Gi', '7995m', '31.99Gi'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(8.0, 32.0, 'ctx')
+        assert cpus == pytest.approx(7.995 - 8 * 0.1)
+        assert mem < 32.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_request_beyond_capacity_not_clamped(self, mock_nodes):
+        """A resource no node is big enough to host is never clamped:
+        shrinking it cannot make the pod schedulable, and the original
+        request must be allowed to fail over."""
+        mock_nodes.return_value = [
+            _make_node('128', '1024Gi', '120', '950Gi'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(200.0, 900.0, 'ctx')
+        assert cpus == 200.0
+        # Memory fits within allocatable, so it is left unchanged too.
+        assert mem == 900.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_node_too_small_in_one_dimension_does_not_contribute(
+            self, mock_nodes):
+        """A node whose capacity cannot accommodate the request in both
+        dimensions can never host the pod, so it must not inform the
+        clamp even for the dimension it does fit."""
+        mock_nodes.return_value = [
+            # Exact CPU match with heavy overhead, but memory capacity
+            # far below the request: not a target.
+            _make_node('8', '1Gi', '4000m', '900Mi', name='small-mem'),
+            _make_node('8', '32Gi', '7910m', '28Gi', name='exact'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(8.0, 32.0, 'ctx')
+        # Clamp comes only from the exact node: 7.91 - 8 * 0.1 = 7.11.
+        # Had the small-memory node contributed, CPU would be 4 - 0.8.
+        assert cpus == pytest.approx(7.11)
+        assert mem == pytest.approx(28 - 32 * 0.05)
+
+
+class TestAdjustResourcesToAllocatableAccelerators:
+    """Accelerator-aware node filtering in adjust_resources_to_allocatable."""
+
+    @staticmethod
+    def _patch_gpu_labels(label_values):
+        return patch(
+            'sky.provision.kubernetes.utils.'
+            'get_accelerator_label_key_values',
+            return_value=('accelerator', label_values, None, None))
+
+    @staticmethod
+    def _patch_gpu_resource_key():
+        return patch('sky.provision.kubernetes.utils.get_gpu_resource_key',
+                     return_value='nvidia.com/gpu')
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_gpu_request_clamps_despite_larger_cpu_only_nodes(self, mock_nodes):
+        """The SKY-8269 scenario: larger CPU-only nodes must not bypass the
+        clamp for a GPU request."""
+        mock_nodes.return_value = [
+            _make_node('128',
+                       '1024Gi',
+                       '127.96',
+                       '1000Gi',
+                       labels={'accelerator': 'H100'},
+                       gpu_allocatable='8',
+                       name='h100-node'),
+            _make_node('192', '1536Gi', '191.96', '1500Gi', name='cpu-node'),
+        ]
+        with self._patch_gpu_labels(['H100']), self._patch_gpu_resource_key():
+            cpus, mem = utils.adjust_resources_to_allocatable(
+                128.0,
+                1024.0,
+                'ctx',
+                accelerator_type='H100',
+                accelerator_count=8)
+        # 127.96 - 128 * 0.1 = 115.16
+        assert cpus < 128.0
+        assert mem < 1024.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_gpu_request_skips_clamping_when_matching_node_is_larger(
+            self, mock_nodes):
+        """A larger node with the requested GPU still skips clamping."""
+        mock_nodes.return_value = [
+            _make_node('192',
+                       '1536Gi',
+                       '191.96',
+                       '1500Gi',
+                       labels={'accelerator': 'H100'},
+                       gpu_allocatable='8',
+                       name='big-h100-node'),
+        ]
+        with self._patch_gpu_labels(['H100']), self._patch_gpu_resource_key():
+            result = utils.adjust_resources_to_allocatable(
+                128.0,
+                1024.0,
+                'ctx',
+                accelerator_type='H100',
+                accelerator_count=8)
+        assert result == (128.0, 1024.0)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_gpu_node_allocatable_gap_clamps(self, mock_nodes):
+        """Regression test: the GPU node matches memory exactly but
+        exceeds the CPU request only in total capacity, with allocatable
+        CPU below it. The request must clamp even though no candidate
+        node has exactly-matching CPU capacity -- pre-fix, only a
+        foreign CPU-only node exactly matching the CPU request could
+        accidentally supply that clamp."""
+        mock_nodes.return_value = [
+            _make_node('10',
+                       '32Gi',
+                       '7910m',
+                       '30Gi',
+                       labels={'accelerator': 'H100'},
+                       gpu_allocatable='8',
+                       name='h100-node'),
+            # CPU-only node exactly matching the CPU request: excluded
+            # by the accelerator filter, it must not inform the clamp.
+            _make_node('8', '64Gi', '7910m', '62Gi', name='cpu-node'),
+        ]
+        with self._patch_gpu_labels(['H100']), self._patch_gpu_resource_key():
+            cpus, mem = utils.adjust_resources_to_allocatable(
+                8.0, 32.0, 'ctx', accelerator_type='H100', accelerator_count=8)
+        # 7.91 - 10 * 0.1 = 6.91
+        assert cpus == pytest.approx(6.91)
+        # 30 - 32 * 0.05 = 28.4
+        assert mem == pytest.approx(28.4)
+        # The clamped pod fits within the GPU node's allocatable.
+        assert cpus <= 7.91
+        assert mem <= 30.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_gpu_request_ignores_other_gpu_skus(self, mock_nodes):
+        """Mixed GPU SKUs: larger nodes of a different GPU type must not
+        bypass clamping."""
+        mock_nodes.return_value = [
+            _make_node('128',
+                       '1024Gi',
+                       '127.96',
+                       '1000Gi',
+                       labels={'accelerator': 'H100'},
+                       gpu_allocatable='8',
+                       name='h100-node'),
+            _make_node('192',
+                       '1536Gi',
+                       '191.96',
+                       '1500Gi',
+                       labels={'accelerator': 'B200'},
+                       gpu_allocatable='8',
+                       name='b200-node'),
+        ]
+        with self._patch_gpu_labels(['H100']), self._patch_gpu_resource_key():
+            cpus, mem = utils.adjust_resources_to_allocatable(
+                128.0,
+                1024.0,
+                'ctx',
+                accelerator_type='H100',
+                accelerator_count=8)
+        assert cpus < 128.0
+        assert mem < 1024.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_gpu_count_excludes_nodes_with_fewer_gpus(self, mock_nodes):
+        """Nodes with the right GPU type but too few GPUs are excluded."""
+        mock_nodes.return_value = [
+            _make_node('128',
+                       '1024Gi',
+                       '127.96',
+                       '1000Gi',
+                       labels={'accelerator': 'H100'},
+                       gpu_allocatable='2',
+                       name='small-h100-node'),
+        ]
+        with self._patch_gpu_labels(['H100']), self._patch_gpu_resource_key():
+            # No node can host 8 GPUs, so there is nothing to base a clamp
+            # on and the request is returned unchanged.
+            result = utils.adjust_resources_to_allocatable(
+                128.0,
+                1024.0,
+                'ctx',
+                accelerator_type='H100',
+                accelerator_count=8)
+        assert result == (128.0, 1024.0)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_gpu_request_unavailable_accelerator_returns_original(
+            self, mock_nodes):
+        """If the accelerator is not on the cluster at all, no clamping."""
+        mock_nodes.return_value = [
+            _make_node('128', '1024Gi', '127.96', '1000Gi', name='cpu-node'),
+        ]
+        with patch(
+                'sky.provision.kubernetes.utils.'
+                'get_accelerator_label_key_values',
+                side_effect=exceptions.ResourcesUnavailableError('not found')):
+            result = utils.adjust_resources_to_allocatable(
+                128.0,
+                1024.0,
+                'ctx',
+                accelerator_type='H100',
+                accelerator_count=8)
+        assert result == (128.0, 1024.0)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_tpu_single_host_exact_chip_count(self, mock_nodes):
+        """A single-host TPU request only matches nodes with exactly the
+        requested chip count, never VMs of a multi-host slice."""
+        tpu_labels = {
+            'cloud.google.com/gke-tpu-accelerator': 'tpu-v6e-slice',
+        }
+        mock_nodes.return_value = [
+            # Single-host 4-chip VM: exact match for the request.
+            _make_node('100',
+                       '400Gi',
+                       '99.9',
+                       '390Gi',
+                       labels={
+                           **tpu_labels,
+                           'cloud.google.com/gke-tpu-topology': '2x2',
+                           'cloud.google.com/gke-accelerator-count': '4',
+                       },
+                       name='tpu-4chip'),
+            # Single-host 8-chip VM: larger, but wrong chip count.
+            _make_node('200',
+                       '800Gi',
+                       '199.9',
+                       '790Gi',
+                       labels={
+                           **tpu_labels,
+                           'cloud.google.com/gke-tpu-topology': '2x4',
+                           'cloud.google.com/gke-accelerator-count': '8',
+                       },
+                       name='tpu-8chip'),
+            # VM of a multi-host 2x4 slice: right chip count, wrong kind.
+            _make_node('200',
+                       '800Gi',
+                       '199.9',
+                       '790Gi',
+                       labels={
+                           **tpu_labels,
+                           'cloud.google.com/gke-tpu-topology': '2x4',
+                           'cloud.google.com/gke-accelerator-count': '4',
+                       },
+                       name='tpu-slice-vm'),
+        ]
+        with patch(
+                'sky.provision.kubernetes.utils.'
+                'get_accelerator_label_key_values',
+                return_value=('cloud.google.com/gke-tpu-accelerator',
+                              ['tpu-v6e-slice'
+                              ], 'cloud.google.com/gke-tpu-topology', '2x2')):
+            cpus, mem = utils.adjust_resources_to_allocatable(
+                100.0,
+                400.0,
+                'ctx',
+                accelerator_type='tpu-v6e-slice',
+                accelerator_count=4)
+        # Only the 4-chip single-host VM is a candidate; the larger nodes
+        # must not bypass clamping.
+        assert cpus < 100.0
+        assert mem < 400.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_tpu_multi_host_shape_filters_slice_vms(self, mock_nodes):
+        """A multi-host slice request matches only the slice's VMs."""
+        tpu_labels = {
+            'cloud.google.com/gke-tpu-accelerator': 'tpu-v6e-slice',
+        }
+        mock_nodes.return_value = [
+            # VM of the requested 2x4 slice: exact CPU/memory match.
+            _make_node('100',
+                       '400Gi',
+                       '99.9',
+                       '390Gi',
+                       labels={
+                           **tpu_labels,
+                           'cloud.google.com/gke-tpu-topology': '2x4',
+                           'cloud.google.com/gke-accelerator-count': '4',
+                       },
+                       name='tpu-slice-vm'),
+            # Single-host 8-chip VM: larger, but not part of a 2x4 slice
+            # of 4-chip VMs... it is single-host because chips == topology.
+            _make_node('200',
+                       '800Gi',
+                       '199.9',
+                       '790Gi',
+                       labels={
+                           **tpu_labels,
+                           'cloud.google.com/gke-tpu-topology': '2x4',
+                           'cloud.google.com/gke-accelerator-count': '8',
+                       },
+                       name='tpu-8chip'),
+        ]
+        shape = utils.TPUMultiHostShape(accelerator='tpu-v6e-slice',
+                                        chips_in_slice=8,
+                                        topology='2x4',
+                                        chips_per_vm=4)
+        cpus, mem = utils.adjust_resources_to_allocatable(
+            100.0,
+            400.0,
+            'ctx',
+            accelerator_type='tpu-v6e-slice',
+            accelerator_count=8,
+            tpu_multi_host_shape=shape)
+        assert cpus < 100.0
+        assert mem < 400.0
 
 
 class TestGetNamespace:
@@ -6939,3 +7524,130 @@ def test_get_cluster_uid_rereads_after_kubeconfig_changes(
         os.replace(replacement, kubeconfig)
         assert utils.get_cluster_uid('ctx-a') == 'uid-b'
         assert core.read_namespace.call_count == 2
+
+
+def _install_fake_kubectl(bin_dir) -> None:
+    """Puts a `kubectl` on PATH that prints each argument on its own line."""
+    fake = bin_dir / 'kubectl'
+    fake.write_text(
+        '#!/bin/sh\nfor arg in "$@"; do printf "%s\\n" "$arg"; done\n')
+    fake.chmod(0o755)
+
+
+@pytest.mark.parametrize('context', [
+    'ctx;touch${IFS}{marker};#',
+    'ctx$(touch {marker})',
+    'ctx`touch {marker}`',
+    'ctx && touch {marker}',
+    'arn:aws:eks:us-east-1:123456789012:cluster/my cluster',
+])
+def test_get_kubeconfig_text_for_context_passes_context_verbatim(
+        tmp_path, monkeypatch, context):
+    """A context name reaches kubectl as one argument, never through a shell."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    _install_fake_kubectl(bin_dir)
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    marker = tmp_path / 'marker'
+    context = context.replace('{marker}', str(marker))
+
+    try:
+        text = utils._get_kubeconfig_text_for_context(context)
+    finally:
+        assert not marker.exists()
+    assert text.splitlines() == [
+        'config', 'view', '--minify', f'--context={context}'
+    ]
+
+
+def _write_script(path, body: str) -> None:
+    path.write_text(body)
+    path.chmod(0o755)
+
+
+@pytest.mark.parametrize('context', [
+    'ctx;touch {marker};#',
+    'ctx$(touch {marker})',
+    'ctx`touch {marker}`',
+    "ctx'; touch {marker}; '",
+    'arn:aws:eks:us-east-1:123456789012:cluster/my cluster',
+])
+def test_ssh_jump_proxy_command_passes_context_verbatim(tmp_path, monkeypatch,
+                                                        context):
+    """The ProxyCommand passes the context name to the proxy script as one
+    argument, through both shells that run it: the one that runs the outer
+    ssh command and the one ssh runs the ProxyCommand with."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    # A fake ssh that runs its ProxyCommand option the way ssh does.
+    _write_script(
+        bin_dir / 'ssh', '#!/bin/sh\n'
+        'for arg in "$@"; do\n'
+        '  case "$arg" in ProxyCommand=*) exec /bin/sh -c "${arg#ProxyCommand=}";; esac\n'
+        'done\n'
+        'exit 1\n')
+    proxy_script = tmp_path / 'proxy.sh'
+    _write_script(
+        proxy_script,
+        '#!/bin/sh\nfor arg in "$@"; do printf "%s\\n" "$arg"; done\n')
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    marker = tmp_path / 'marker'
+    context = context.replace('{marker}', str(marker))
+
+    command = utils.construct_ssh_jump_command('key',
+                                               '127.0.0.1',
+                                               proxy_cmd_path=str(proxy_script),
+                                               proxy_cmd_target_pod='pod',
+                                               current_kube_context=context,
+                                               current_kube_namespace='ns')
+    try:
+        proc = subprocess.run(['/bin/sh', '-c', command],
+                              capture_output=True,
+                              text=True,
+                              check=False)
+    finally:
+        assert not marker.exists()
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.splitlines() == ['-c', context, '-n', 'ns', 'pod']
+
+
+def test_ssh_jump_proxy_command_unchanged_for_plain_names(tmp_path):
+    """Names without shell syntax give the same command as before quoting."""
+    proxy_script = tmp_path / 'proxy.sh'
+    _write_script(proxy_script, '#!/bin/sh\n')
+
+    command = utils.construct_ssh_jump_command('key',
+                                               '127.0.0.1',
+                                               ssh_jump_user='sky',
+                                               proxy_cmd_path=str(proxy_script),
+                                               proxy_cmd_target_pod='pod',
+                                               current_kube_context='my-ctx',
+                                               current_kube_namespace='default',
+                                               host_network=True)
+
+    assert command == ('ssh -tt -i key -o StrictHostKeyChecking=no '
+                       '-o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes '
+                       r'-W \[%h\]:%p sky@127.0.0.1 '
+                       f"-o ProxyCommand='{proxy_script} -c my-ctx "
+                       "-n default -N pod'")
+
+
+def test_get_kubeconfig_text_for_context_without_context(tmp_path, monkeypatch):
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    _install_fake_kubectl(bin_dir)
+    monkeypatch.setenv('PATH', str(bin_dir))
+
+    text = utils._get_kubeconfig_text_for_context(None)
+
+    assert text.splitlines() == ['config', 'view', '--minify']
+
+
+def test_get_kubeconfig_text_for_context_kubectl_missing(tmp_path, monkeypatch):
+    """A missing kubectl raises RuntimeError, as a failed kubectl run does."""
+    empty_dir = tmp_path / 'empty'
+    empty_dir.mkdir()
+    monkeypatch.setenv('PATH', str(empty_dir))
+
+    with pytest.raises(RuntimeError, match='Failed to get kubeconfig text'):
+        utils._get_kubeconfig_text_for_context('ctx')

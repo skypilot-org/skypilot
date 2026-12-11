@@ -141,6 +141,17 @@ def _check_kubernetes_contexts(
                      if c not in contexts and c in cached), reason
 
 
+# Stored in place of the allowed_clouds a scoped run could not record. Not a
+# cloud name, so it differs from every config, `[]` included.
+_STALE_ALLOWED_CLOUDS = ['<stale>']
+
+
+def _same_cloud_names(a: List[str], b: List[str]) -> bool:
+    # A check stores canonical names ('AWS'); the config may spell them in any
+    # case ('aws').
+    return sorted(c.lower() for c in a) == sorted(c.lower() for c in b)
+
+
 def _get_workspace_allowed_clouds(workspace: str) -> List[str]:
     # Use allowed_clouds from config if it exists, otherwise check all
     # clouds. Also validate names with get_cloud_tuple.
@@ -361,9 +372,18 @@ def check_capabilities(
             c for c in config_allowed_cloud_names
             if c not in workspace_disabled_clouds
         ]
-        if persist:
-            global_user_state.set_allowed_clouds(
-                [c for c in config_allowed_cloud_names], current_workspace_name)
+        # Only a run over every cloud and capability may record the config it
+        # saw: a narrower one would cancel the refresh a config change is due.
+        records_allowed_clouds = (persist and clouds is None and
+                                  set(capabilities) == set(
+                                      sky_cloud.ALL_CAPABILITIES))
+        if (persist and not records_allowed_clouds and not _same_cloud_names(
+                global_user_state.get_allowed_clouds(current_workspace_name),
+                config_allowed_cloud_names)):
+            # A scoped run still prunes the cached clouds to this config, so
+            # forget the old one: changing the config back must refresh too.
+            global_user_state.set_allowed_clouds(_STALE_ALLOWED_CLOUDS,
+                                                 current_workspace_name)
 
         # Use disallowed_cloud_names for logging the clouds that will be
         # disabled because they are not included in allowed_clouds in
@@ -458,6 +478,12 @@ def check_capabilities(
                     current_workspace_name)
             all_enabled_clouds = all_enabled_clouds.union(
                 enabled_clouds_for_capability)
+
+        # Record the config only after the cached clouds follow it, or a read
+        # meanwhile (or after a failed check) skips the refresh it still needs.
+        if records_allowed_clouds:
+            global_user_state.set_allowed_clouds(
+                list(config_allowed_cloud_names), current_workspace_name)
 
         # Persist the per-(cloud, context) status so downstream consumers
         # (dashboard endpoints, plugins, etc.) can read it without
@@ -762,7 +788,8 @@ def get_cached_enabled_clouds_or_refresh(
         active_workspace)
     skypilot_config_allowed_clouds = _get_workspace_allowed_clouds(
         active_workspace)
-    if sorted(cached_allowed_clouds) != sorted(skypilot_config_allowed_clouds):
+    if not _same_cloud_names(cached_allowed_clouds,
+                             skypilot_config_allowed_clouds):
         allowed_clouds_changed = True
 
     cached_enabled_clouds = global_user_state.get_cached_enabled_clouds(
@@ -773,12 +800,16 @@ def get_cached_enabled_clouds_or_refresh(
         may_store = active_workspace in writable
         if may_store:
             try:
-                check_capability(capability,
-                                 quiet=True,
-                                 workspace=active_workspace)
                 if allowed_clouds_changed:
+                    # One allowed_clouds row covers every capability: refresh
+                    # them all, or the others never see the config change.
+                    check_capabilities(quiet=True, workspace=active_workspace)
                     global_user_state.set_allowed_clouds(
                         skypilot_config_allowed_clouds, active_workspace)
+                else:
+                    check_capability(capability,
+                                     quiet=True,
+                                     workspace=active_workspace)
             except SystemExit:
                 # If no cloud is enabled, check() will raise SystemExit.
                 # Here we catch it and raise the exception later only if

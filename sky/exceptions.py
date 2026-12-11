@@ -977,3 +977,12 @@ class ClientError(Exception):
 class ConcurrentWorkerExhaustedError(Exception):
     """Raised when the concurrent worker is exhausted."""
     pass
+
+
+class PolicyLockTimeoutError(RuntimeError):
+    """The casbin policy lock was not acquired in time.
+
+    A `RuntimeError` so existing handlers keep catching it; not a
+    `LockTimeout`, whose handlers expect a different lock.
+    """
+    pass

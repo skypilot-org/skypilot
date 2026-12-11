@@ -4,6 +4,7 @@ import enum
 import functools
 from multiprocessing import pool
 import re
+import shlex
 import subprocess
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -1923,12 +1924,17 @@ def create_tpu_node(project_id: str, zone: str, tpu_node_config: Dict[str, str],
     tpu_name = tpu_node_config['name']
     tpu_type = tpu_node_config['acceleratorType']
     try:
-        cmd = (f'gcloud compute tpus create {tpu_name} '
-               f'--project={project_id} '
-               f'--zone={zone} '
-               f'--version={tpu_node_config["runtimeVersion"]} '
-               f'--accelerator-type={tpu_type} '
-               f'--network={vpc_name}')
+        # The TPU name and version come from the user's task, and the
+        # command runs in a local shell. tpu_node_config is a YAML round-trip,
+        # so a numeric-looking value (e.g. runtimeVersion '2.1') is read back
+        # as a float/int; str() before quoting.
+        cmd = (
+            f'gcloud compute tpus create {shlex.quote(str(tpu_name))} '
+            f'--project={shlex.quote(project_id)} '
+            f'--zone={shlex.quote(zone)} '
+            f'--version={shlex.quote(str(tpu_node_config["runtimeVersion"]))} '
+            f'--accelerator-type={shlex.quote(str(tpu_type))} '
+            f'--network={shlex.quote(vpc_name)}')
         logger.debug(f'Creating TPU {tpu_name} with command:\n{cmd}')
         proc = subprocess.run(
             f'yes | {cmd}',
@@ -2012,9 +2018,10 @@ def delete_tpu_node(project_id: str, zone: str, tpu_node_config: Dict[str,
     """
     tpu_name = tpu_node_config['name']
     try:
-        cmd = (f'gcloud compute tpus delete {tpu_name} '
-               f'--project={project_id} '
-               f'--zone={zone}')
+        # tpu_name is a YAML round-trip; a numeric name is read back as int.
+        cmd = (f'gcloud compute tpus delete {shlex.quote(str(tpu_name))} '
+               f'--project={shlex.quote(project_id)} '
+               f'--zone={shlex.quote(zone)}')
         logger.debug(f'Deleting TPU {tpu_name} with cmd:\n{cmd}')
         proc = subprocess.run(
             f'yes | {cmd}',

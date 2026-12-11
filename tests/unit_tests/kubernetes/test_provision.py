@@ -1,11 +1,14 @@
 """Tests for Kubernetes provision."""
 
+import copy
 import datetime
 import json
 import re
 from typing import Optional
 from unittest import mock
 
+from kubernetes import client as k8s_client
+import pydantic
 import pytest
 import urllib3
 
@@ -25,6 +28,10 @@ from sky.provision.kubernetes.instance import logger
 from sky.utils import subprocess_utils
 from sky.utils import volume as volume_utils
 from sky.utils.db import db_utils
+
+# Client v37+ uses Pydantic models for request and response validation.
+# Only Pydantic client models have the model_validate method.
+_PYDANTIC_CLIENT = hasattr(k8s_client.V1Pod, 'model_validate')
 
 pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
 
@@ -136,6 +143,273 @@ def test_create_pods_raises_on_more_pods_than_requested(monkeypatch):
     config = _make_provision_config(count=2)
     with pytest.raises(RuntimeError, match='resource leak'):
         instance._create_pods('us', cluster_on_cloud, cluster_on_cloud, config)
+
+
+@pytest.fixture
+def real_client(monkeypatch):
+    """Use real generated APIs with mocked transport and provisioning boundaries."""
+    _patch_create_pods_k8s_boundary(monkeypatch, {}, None)
+    monkeypatch.setattr(kubernetes_utils, 'get_allowed_nodes_config',
+                        lambda *a, **k: None)
+    monkeypatch.setattr(kubernetes_utils, 'get_gpu_resource_key',
+                        lambda *a, **k: 'nvidia.com/gpu')
+    monkeypatch.setattr(instance.volume, 'check_pvc_usage_for_pod',
+                        lambda *a, **k: None)
+    monkeypatch.setattr(instance.volume, 'create_persistent_volume_claim',
+                        lambda *a, **k: None)
+    monkeypatch.setattr(subprocess_utils, 'run_in_parallel',
+                        lambda fn, items, *a, **k: [fn(i) for i in items])
+    with k8s_client.ApiClient() as api_client:
+        send = mock.Mock(side_effect=AssertionError('Unexpected transport'))
+        monkeypatch.setattr(api_client.rest_client, 'request', send)
+        monkeypatch.setattr(kubernetes, 'core_api',
+                            lambda *a, **k: k8s_client.CoreV1Api(api_client))
+        monkeypatch.setattr(kubernetes, 'apps_api',
+                            lambda *a, **k: k8s_client.AppsV1Api(api_client))
+        yield send
+
+
+def _quantity_config(
+        volume_type: Optional[str] = None,
+        deployment: bool = False) -> provision_common.ProvisionConfig:
+    """Build a fresh provisioning config containing numeric quantities."""
+    config = _make_provision_config(count=1)
+    config.node_config['kind'] = 'Pod'  # As in kubernetes-ray.yml.j2.
+    resource_requirements = {
+        'requests': {
+            'cpu': 0.5,
+            'memory': '1Gi',
+            'nvidia.com/gpu': 1
+        },
+        'limits': {
+            'cpu': 2,
+            'nvidia.com/gpu': 1
+        },
+    }
+    config.node_config['spec']['containers'] = [{
+        'name': 'main',
+        'image': 'busybox',
+        'resources': copy.deepcopy(resource_requirements),
+        'ports': [{
+            'containerPort': 8080
+        }],
+    }]
+    config.node_config['spec']['initContainers'] = [{
+        'name': 'init',
+        'image': 'busybox',
+        'resources': {
+            'requests': {
+                'cpu': 0.1
+            }
+        },
+    }]
+    config.node_config['spec']['overhead'] = {'cpu': 0.1}
+    for field in ('containers', 'initContainers'):
+        config.node_config['spec'][field][0]['env'] = [{
+            'name': 'CPU_LIMIT',
+            'valueFrom': {
+                'resourceFieldRef': {
+                    'resource': 'limits.cpu',
+                    'divisor': 1
+                }
+            },
+        }]
+    if volume_type == 'ephemeral':
+        config.node_config['spec']['volumes'] = [{
+            'name': 'scratch',
+            'ephemeral': {
+                'volumeClaimTemplate': {
+                    'spec': {
+                        'accessModes': ['ReadWriteOnce'],
+                        'resources': {
+                            'requests': {
+                                'storage': 1073741824
+                            }
+                        },
+                    },
+                },
+            },
+        }]
+    elif volume_type == 'emptyDir':
+        config.node_config['spec']['volumes'] = [{
+            'name': 'scratch',
+            'emptyDir': {
+                'sizeLimit': 1073741824
+            },
+        }]
+    elif volume_type in ('downwardAPI', 'projected'):
+        source = {
+            'downwardAPI': {
+                'items': [{
+                    'path': 'cpu',
+                    'resourceFieldRef': {
+                        'containerName': 'main',
+                        'resource': 'limits.cpu',
+                        'divisor': 1
+                    },
+                }]
+            }
+        }
+        if volume_type == 'projected':
+            source = {'projected': {'sources': [source]}}
+        config.node_config['spec']['volumes'] = [dict(name='scratch', **source)]
+    if volume_type is not None:
+        config.node_config['spec']['containers'][0]['volumeMounts'] = [{
+            'name': 'scratch',
+            'mountPath': '/scratch',
+        }]
+    if deployment:
+        config.node_config['deployment_spec'] = {
+            'kind': 'Deployment',
+            'metadata': {
+                'name': 'test-deployment'
+            },
+            'spec': {
+                'selector': {
+                    'matchLabels': {
+                        'app': 'test'
+                    }
+                },
+                'template': {
+                    'spec': {}
+                }
+            },
+        }
+        config.node_config['pvc_spec'] = {}
+    return config
+
+
+@pytest.mark.parametrize('deployment', [False, True])
+@pytest.mark.parametrize(
+    'volume_type', [None, 'ephemeral', 'emptyDir', 'downwardAPI', 'projected'])
+def test_create_pods_normalizes_quantities_before_api_validation(
+        real_client, deployment: bool, volume_type: Optional[str]) -> None:
+    config = _quantity_config(volume_type, deployment)
+    original = copy.deepcopy(config.node_config)
+    send = real_client
+    send.side_effect = RuntimeError('request reached transport')
+    with pytest.raises(RuntimeError, match='request reached transport'):
+        instance._create_pods('us', 'test', 'test', config)
+    send.assert_called_once()
+    body = send.call_args.kwargs['body']
+    spec = body['spec']['template']['spec'] if deployment else body['spec']
+    assert spec['containers'][0]['resources'] == {
+        'requests': {
+            'cpu': '0.5',
+            'memory': '1Gi',
+            'nvidia.com/gpu': '1'
+        },
+        'limits': {
+            'cpu': '2',
+            'nvidia.com/gpu': '1'
+        },
+    }
+    assert spec['initContainers'][0]['resources']['requests']['cpu'] == '0.1'
+    assert spec['containers'][0]['ports'][0]['containerPort'] == 8080
+    assert spec['overhead'] == {'cpu': '0.1'}
+    for field in ('containers', 'initContainers'):
+        selector = spec[field][0]['env'][0]['valueFrom']['resourceFieldRef']
+        assert selector['divisor'] == '1'
+    if volume_type == 'ephemeral':
+        claim_spec = spec['volumes'][0]['ephemeral']['volumeClaimTemplate'][
+            'spec']
+        assert claim_spec['resources']['requests']['storage'] == '1073741824'
+    elif volume_type == 'emptyDir':
+        assert spec['volumes'][0]['emptyDir']['sizeLimit'] == '1073741824'
+    elif volume_type in ('downwardAPI', 'projected'):
+        source = spec['volumes'][0]
+        if volume_type == 'projected':
+            source = source['projected']['sources'][0]
+        selector = source['downwardAPI']['items'][0]['resourceFieldRef']
+        assert selector['divisor'] == '1'
+    # In particular, accelerator counts must stay numeric in stored configs:
+    # _create_pods compares them to zero to select runtime classes/tolerations.
+    assert config.node_config == original
+
+
+@pytest.mark.skipif(not _PYDANTIC_CLIENT,
+                    reason='Legacy clients do not perform Pydantic validation.')
+@pytest.mark.parametrize('deployment', [False, True])
+@pytest.mark.parametrize('case', ['invalid_request', 'invalid_response'])
+def test_create_pods_classifies_validation_errors(real_client, deployment,
+                                                  case):
+    config = _quantity_config(deployment=deployment)
+    send = real_client
+    if case == 'invalid_request':
+        config.node_config['spec']['containers'][0]['ports'][0][
+            'containerPort'] = 'not-a-port'
+    else:
+        # Valid HTTP response, but an invalid model field in its body.
+        send.side_effect = None
+        send.return_value = k8s_client.rest.RESTResponse(
+            urllib3.HTTPResponse(body=b'{"metadata": {"name": []}}',
+                                 status=201,
+                                 headers={'Content-Type': 'application/json'}))
+    original = copy.deepcopy(config.node_config)
+    if case == 'invalid_request':
+        kind = 'Deployment' if deployment else 'Pod'
+        with pytest.raises(sky_exceptions.ProvisionUnsupportedError) as exc:
+            instance._create_pods('us', 'test', 'test', config)
+        # The path matches pod_config's layout for Pods and Deployments alike.
+        assert str(exc.value) == (
+            f'Invalid Kubernetes {kind} spec (check kubernetes.pod_config):\n'
+            '  spec.containers[].ports[].containerPort: Input should be a '
+            "valid integer (got 'not-a-port')")
+        send.assert_not_called()
+    else:
+        with pytest.raises(pydantic.ValidationError, match='V1ObjectMeta'):
+            instance._create_pods('us', 'test', 'test', config)
+        send.assert_called_once()
+    assert config.node_config == original
+
+
+@pytest.mark.skipif(not _PYDANTIC_CLIENT,
+                    reason='Legacy clients do not perform Pydantic validation.')
+def test_validation_error_message_is_bounded():
+    pod = {
+        'kind': 'Pod',
+        'spec': {
+            'containers': [{
+                'name': 'main',
+                # A missing name reports its whole env var as the input, which
+                # is not repeated in the message.
+                'env': [{
+                    'value': 'unnamed'
+                }] + [{
+                    'name': f'VAR{i}',
+                    'value': i
+                } for i in range(5)],
+            }]
+        }
+    }
+    with pytest.raises(sky_exceptions.ProvisionUnsupportedError) as exc:
+        instance._validate_request_body(pod, k8s_client.V1Pod)
+    assert str(exc.value) == (
+        'Invalid Kubernetes Pod spec (check kubernetes.pod_config):\n'
+        '  spec.containers[].env[].name: Field required\n'
+        '  spec.containers[].env[].value: Input should be a valid string '
+        '(got 0)\n'
+        '  spec.containers[].env[].value: Input should be a valid string '
+        '(got 1)\n'
+        '  spec.containers[].env[].value: Input should be a valid string '
+        '(got 2)\n'
+        '  spec.containers[].env[].value: Input should be a valid string '
+        '(got 3)\n'
+        '  ... and 1 more')
+
+
+@pytest.mark.skipif(not _PYDANTIC_CLIENT,
+                    reason='Legacy clients do not perform Pydantic validation.')
+def test_validation_error_without_kind():
+    """`kind` is optional, so its absence must not mask the error."""
+    pod = {'spec': {'containers': [{'name': 'main', 'env': [{'name': 'A'}]}]}}
+    pod['spec']['containers'][0]['env'][0]['value'] = 1
+    with pytest.raises(sky_exceptions.ProvisionUnsupportedError) as exc:
+        instance._validate_request_body(pod, k8s_client.V1Pod)
+    assert str(exc.value) == (
+        'Invalid Kubernetes resource spec (check kubernetes.pod_config):\n'
+        '  spec.containers[].env[].value: Input should be a valid string '
+        '(got 1)')
 
 
 @pytest.mark.parametrize('kai_queue', ['team-queue', None])
@@ -1006,6 +1280,38 @@ def test_get_pvc_binding_status_pending_pvc(monkeypatch):
     assert 'storageclass does not support ReadWriteMany' in result
     assert 'kubectl describe pvc' in result
     assert 'test-namespace' in result
+
+
+def test_raise_pod_scheduling_errors_real_pod(monkeypatch):
+    """Generated models must preserve the scheduler's failure reason."""
+    pod = k8s_client.V1Pod(
+        metadata=k8s_client.V1ObjectMeta(name='pending-pod'),
+        spec=k8s_client.V1PodSpec(
+            containers=[k8s_client.V1Container(name='main', image='busybox')]),
+        status=k8s_client.V1PodStatus(phase='Pending'))
+    event_message = '0/1 nodes are available: 1 Insufficient nvidia.com/gpu.'
+    event = k8s_client.CoreV1Event(metadata=k8s_client.V1ObjectMeta(
+        name='scheduling-event',
+        creation_timestamp=datetime.datetime.now(datetime.timezone.utc)),
+                                   involved_object=k8s_client.V1ObjectReference(
+                                       name='pending-pod', kind='Pod'),
+                                   reason='FailedScheduling',
+                                   message=event_message)
+    core_api = mock.Mock()
+    core_api.read_namespaced_pod.return_value = pod
+    core_api.list_namespaced_event.return_value = k8s_client.CoreV1EventList(
+        items=[event])
+    monkeypatch.setattr(kubernetes, 'core_api', lambda *a, **k: core_api)
+    monkeypatch.setattr(kubernetes_utils, 'get_gpu_resource_key',
+                        lambda *a, **k: 'nvidia.com/gpu')
+
+    with pytest.raises(config_lib.KubernetesError,
+                       match='Insufficient nvidia.com/gpu'):
+        instance._raise_pod_scheduling_errors('default', 'test-context', [pod])
+
+    assert core_api.list_namespaced_event.call_args.kwargs[
+        'field_selector'] == (
+            'involvedObject.name=pending-pod,involvedObject.kind=Pod')
 
 
 def test_raise_pod_scheduling_errors_pvc_unbound(monkeypatch):
@@ -3821,6 +4127,213 @@ class TestGetPodMissingReason:
         assert instance._get_pod_missing_reason('ctx', 'ns', 'cn', 'pod-0',
                                                 True) is None
 
+    @pytest.mark.parametrize(
+        'make_error',
+        [
+            # What an API server answers when listing the events of a large
+            # namespace runs past its own request timeout.
+            lambda: kubernetes.api_exception()
+            (status=504, reason='Gateway Timeout'),
+            # What the client raises when its own timeout fires first.
+            lambda: urllib3.exceptions.MaxRetryError(
+                None, '/api/v1/namespaces/ns/events',
+                urllib3.exceptions.ReadTimeoutError(None, None,
+                                                    'Read timed out.')),
+        ],
+        ids=['server_timeout', 'client_timeout'])
+    def test_a_failed_events_lookup_reports_no_reason(self, monkeypatch,
+                                                      make_error):
+        """The events only explain why the pod went away; failing to read
+        them must not fail the caller, which still has to learn that the pod
+        is gone."""
+        gus = self._setup(monkeypatch, [])
+
+        def fail(*args, **kwargs):
+            del args, kwargs
+            raise make_error()
+
+        monkeypatch.setattr(instance, '_get_pod_events', fail)
+        assert instance._get_missing_pod_reasons('ctx', 'ns', 'cn',
+                                                 ['pod-0']) == {
+                                                     'pod-0': None
+                                                 }
+        gus.add_cluster_event.assert_not_called()
+
+    def test_lookups_stop_after_the_first_failure(self, monkeypatch):
+        """Every lookup lists events in the same namespace, so after one
+        fails the rest are skipped instead of each waiting for its own
+        timeout. Reasons found before the failure are kept."""
+        self._setup(monkeypatch, [
+            self._make_event(
+                'Stopped', 'Exceeded the PodsReady timeout default/wl', at=20),
+        ])
+        looked_up = []
+        real_get_pod_events = instance._get_pod_events
+
+        def fail_after_the_first(context, namespace, pod_name):
+            looked_up.append(pod_name)
+            if len(looked_up) > 1:
+                raise kubernetes.api_exception()(status=504,
+                                                 reason='Gateway Timeout')
+            return real_get_pod_events(context, namespace, pod_name)
+
+        monkeypatch.setattr(instance, '_get_pod_events', fail_after_the_first)
+        assert instance._get_missing_pod_reasons(
+            'ctx', 'ns', 'cn', ['pod-0', 'pod-1', 'pod-2', 'pod-3']) == {
+                'pod-0': ('Stopped by Kueue: Exceeded the PodsReady timeout '
+                          'default/wl'),
+                'pod-1': None,
+                'pod-2': None,
+                'pod-3': None,
+            }
+        assert looked_up == ['pod-0', 'pod-1']
+
+    def test_a_failed_node_lookup_keeps_the_pods_own_reason(self, monkeypatch):
+        gus = self._setup(monkeypatch, [
+            self._make_event(
+                'Stopped', 'Exceeded the PodsReady timeout default/wl', at=20),
+            self._make_event(
+                'Scheduled', 'Successfully assigned ns/pod-0 to n1', at=10),
+        ])
+        api = mock.MagicMock()
+        api.list_namespaced_event.side_effect = kubernetes.api_exception()(
+            status=504, reason='Gateway Timeout')
+        monkeypatch.setattr('sky.adaptors.kubernetes.core_api',
+                            lambda *a, **kw: api)
+        recorded = self._keyed_store(gus)
+        assert instance._get_pod_missing_reason(
+            'ctx', 'ns', 'cn', 'pod-0',
+            True) == ('Stopped by Kueue: Exceeded the PodsReady timeout '
+                      'default/wl')
+        api.list_namespaced_event.assert_called_once()
+        assert recorded == [
+            '[kubernetes pod pod-0] Stopped Exceeded the PodsReady timeout '
+            'default/wl',
+            '[kubernetes pod pod-0] Scheduled Successfully assigned ns/pod-0 '
+            'to n1',
+        ]
+
+    def _setup_scheduled_pods_with_failing_node_lookups(self, monkeypatch):
+        """Each pod's own events read fine and name a node of its own; every
+        listing of a node's events times out."""
+        gus = self._setup(monkeypatch, [])
+        looked_up = []
+
+        def get_pod_events(context, namespace, pod_name):
+            del context, namespace
+            looked_up.append(pod_name)
+            return [
+                self._make_event('Stopped',
+                                 'Exceeded the PodsReady timeout default/wl',
+                                 at=20),
+                self._make_event('Scheduled',
+                                 f'Successfully assigned ns/{pod_name} to '
+                                 f'node-of-{pod_name}',
+                                 at=10),
+            ]
+
+        monkeypatch.setattr(instance, '_get_pod_events', get_pod_events)
+        api = mock.MagicMock()
+        api.list_namespaced_event.side_effect = kubernetes.api_exception()(
+            status=504, reason='Gateway Timeout')
+        monkeypatch.setattr('sky.adaptors.kubernetes.core_api',
+                            lambda *a, **kw: api)
+        return gus, api, looked_up
+
+    def test_node_lookups_stop_after_the_first_failure(self, monkeypatch):
+        """The node lookups list events in the same namespace too, so after
+        one fails the remaining pods' nodes are not looked up. Each pod's own
+        events are still read and recorded, and give its reason."""
+        gus, api, looked_up = (
+            self._setup_scheduled_pods_with_failing_node_lookups(monkeypatch))
+        recorded = self._keyed_store(gus)
+        pod_names = ['pod-0', 'pod-1', 'pod-2']
+        stopped = 'Stopped by Kueue: Exceeded the PodsReady timeout default/wl'
+        assert instance._get_missing_pod_reasons(
+            'ctx', 'ns', 'cn',
+            pod_names) == {name: stopped for name in pod_names}
+        assert looked_up == pod_names
+        api.list_namespaced_event.assert_called_once()
+        assert api.list_namespaced_event.call_args.kwargs['field_selector'] == (
+            'involvedObject.kind=Node,involvedObject.name=node-of-pod-0')
+        assert recorded == [
+            line for name in pod_names for line in (
+                f'[kubernetes pod {name}] Stopped Exceeded the PodsReady '
+                'timeout default/wl',
+                f'[kubernetes pod {name}] Scheduled Successfully assigned '
+                f'ns/{name} to node-of-{name}',
+            )
+        ]
+
+    def test_a_failed_node_lookup_affects_only_its_own_call(self, monkeypatch):
+        """A later status refresh tries the node lookup again, and a lookup
+        made outside _get_missing_pod_reasons is not affected at all."""
+        _, api, _ = self._setup_scheduled_pods_with_failing_node_lookups(
+            monkeypatch)
+        for _ in range(2):
+            instance._get_missing_pod_reasons('ctx', 'ns', 'cn',
+                                              ['pod-0', 'pod-1'])
+        assert api.list_namespaced_event.call_count == 2
+        assert instance._missing_pod_lookup_pass.get() is None
+        instance._get_pod_missing_reason('ctx', 'ns', 'cn', 'pod-2', True)
+        instance._get_pod_missing_reason('ctx', 'ns', 'cn', 'pod-3', False)
+        assert api.list_namespaced_event.call_count == 4
+
+
+@pytest.mark.parametrize('pod_names', [
+    ['test-cluster-head'],
+    ['test-cluster-head', 'test-cluster-worker1', 'test-cluster-worker2'],
+],
+                         ids=['one_pod', 'three_pods'])
+def test_query_instances_reports_a_pod_missing_when_its_events_time_out(
+        monkeypatch, pod_names):
+    """A missing pod is reported as gone even when its events cannot be read.
+
+    The status check raised instead, so a managed job whose pod was preempted
+    was never recovered for as long as the events lookup kept timing out.
+    With several missing pods only the first is looked up: the others would
+    time out the same way, each after its own timeout.
+    """
+    monkeypatch.setattr(instance, 'list_namespaced_pod', lambda *a, **kw: [])
+    monkeypatch.setattr(
+        'sky.provision.kubernetes.utils.get_namespace_from_config',
+        lambda *args: 'default')
+    monkeypatch.setattr(
+        'sky.provision.kubernetes.utils.get_control_context_from_config',
+        lambda *args: 'test-context')
+    looked_up = []
+
+    def time_out(context, namespace, pod_name):
+        del context, namespace
+        looked_up.append(pod_name)
+        raise kubernetes.api_exception()(status=504, reason='Gateway Timeout')
+
+    monkeypatch.setattr(instance, '_get_pod_events', time_out)
+    provider_config = {
+        'namespace': 'default',
+        'services': [{
+            'spec': {
+                'selector': {
+                    'component': name
+                }
+            }
+        } for name in pod_names],
+    }
+
+    assert instance.query_instances(
+        cluster_name='test-cluster',
+        cluster_name_on_cloud='test-cluster-on-cloud',
+        provider_config=provider_config,
+        non_terminated_only=False) == {
+            name: (None, None) for name in pod_names
+        }
+    assert looked_up == ['test-cluster-head']
+    assert instance.query_instances(
+        cluster_name='test-cluster',
+        cluster_name_on_cloud='test-cluster-on-cloud',
+        provider_config=provider_config) == {}
+    assert looked_up == ['test-cluster-head', 'test-cluster-head']
+
 
 # ---------------------------------------------------------------------------
 # Helpers and tests for _condensed_pod_reason()
@@ -6293,7 +6806,16 @@ class TestCreatePodFinalizerHandling:
         monkeypatch.setattr('sky.adaptors.kubernetes.api_exception',
                             lambda *a, **k: FakeApiException)
 
-        pod_spec = {'metadata': {'name': 't-reco-head'}, 'spec': {}}
+        pod_spec = {
+            'metadata': {
+                'name': 't-reco-head'
+            },
+            'spec': {
+                'containers': [{
+                    'name': 'main'
+                }]
+            }
+        }
         result = instance._create_namespaced_pod_with_retries(
             'default', pod_spec, None)
 
@@ -6336,7 +6858,16 @@ class TestCreatePodFinalizerHandling:
         monkeypatch.setattr('sky.adaptors.kubernetes.api_exception',
                             lambda *a, **k: FakeApiException)
 
-        pod_spec = {'metadata': {'name': 't-reco-head'}, 'spec': {}}
+        pod_spec = {
+            'metadata': {
+                'name': 't-reco-head'
+            },
+            'spec': {
+                'containers': [{
+                    'name': 'main'
+                }]
+            }
+        }
         result = instance._create_namespaced_pod_with_retries(
             'default', pod_spec, None)
 
@@ -6374,7 +6905,16 @@ class TestCreatePodFinalizerHandling:
         monkeypatch.setattr('sky.adaptors.kubernetes.api_exception',
                             lambda *a, **k: FakeApiException)
 
-        pod_spec = {'metadata': {'name': 't-reco-head'}, 'spec': {}}
+        pod_spec = {
+            'metadata': {
+                'name': 't-reco-head'
+            },
+            'spec': {
+                'containers': [{
+                    'name': 'main'
+                }]
+            }
+        }
         result = instance._create_namespaced_pod_with_retries(
             'default', pod_spec, None)
 
@@ -6402,7 +6942,16 @@ class TestCreatePodFinalizerHandling:
         monkeypatch.setattr('sky.adaptors.kubernetes.api_exception',
                             lambda *a, **k: FakeApiException)
 
-        pod_spec = {'metadata': {'name': 't-reco-head'}, 'spec': {}}
+        pod_spec = {
+            'metadata': {
+                'name': 't-reco-head'
+            },
+            'spec': {
+                'containers': [{
+                    'name': 'main'
+                }]
+            }
+        }
         with pytest.raises(AssertionError):
             instance._create_namespaced_pod_with_retries(
                 'default', pod_spec, None)
@@ -6451,7 +7000,16 @@ class TestCreatePodWebhookUnavailable:
 
     @staticmethod
     def _create():
-        pod_spec = {'metadata': {'name': 'c-head'}, 'spec': {}}
+        pod_spec = {
+            'metadata': {
+                'name': 'c-head'
+            },
+            'spec': {
+                'containers': [{
+                    'name': 'main'
+                }]
+            }
+        }
         return instance._create_namespaced_pod_with_retries(
             'default', pod_spec, 'ctx-a')
 
@@ -6565,7 +7123,11 @@ class TestCreatePodWebhookUnavailable:
                     f'{k8s_constants.RAY_NODE_CONTAINER_NAME}': 'unconfined'
                 },
             },
-            'spec': {},
+            'spec': {
+                'containers': [{
+                    'name': 'main'
+                }]
+            },
         }
 
         assert instance._create_namespaced_pod_with_retries(
@@ -6675,7 +7237,11 @@ class TestCreatePodInvalidSpec:
                 'name': 'c-head',
                 'annotations': {}
             },
-            'spec': {}
+            'spec': {
+                'containers': [{
+                    'name': 'main'
+                }]
+            }
         }
         return instance._create_namespaced_pod_with_retries(
             'default', pod_spec, 'ctx-a')
@@ -6744,7 +7310,11 @@ class TestCreatePodInvalidSpec:
                     f'{instance.k8s_constants.RAY_NODE_CONTAINER_NAME}': 'unconfined'
                 }
             },
-            'spec': {}
+            'spec': {
+                'containers': [{
+                    'name': 'main'
+                }]
+            }
         }
 
         assert instance._create_namespaced_pod_with_retries(
@@ -6767,7 +7337,11 @@ class TestCreatePodInvalidSpec:
                     f'{instance.k8s_constants.RAY_NODE_CONTAINER_NAME}': 'unconfined'
                 }
             },
-            'spec': {}
+            'spec': {
+                'containers': [{
+                    'name': 'main'
+                }]
+            }
         }
 
         with pytest.raises(sky_exceptions.ProvisionUnsupportedError):

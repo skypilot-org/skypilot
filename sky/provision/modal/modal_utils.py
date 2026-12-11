@@ -15,6 +15,7 @@ from sky.adaptors import cloudflare
 from sky.adaptors import modal as modal_adaptor
 from sky.provision import common
 from sky.skylet import constants
+from sky.users import permission
 from sky.utils import schemas
 
 logger = sky_logging.init_logger(__name__)
@@ -67,14 +68,23 @@ def _check_bucket_mount_credentials(store_type: str) -> None:
     """
     reason = None
     if store_type == 'S3':
-        remote_identity = skypilot_config.get_effective_region_config(
-            cloud='aws',
-            region=None,
-            keys=('remote_identity',),
-            default_value=schemas.get_default_remote_identity('aws'))
+        default = schemas.get_default_remote_identity('aws')
+        identities = [
+            skypilot_config.get_effective_workspace_region_config(
+                cloud='aws', keys=('remote_identity',), default_value=default)
+        ]
+        if not permission.caller_is_admin():
+            # The keys are the server's: a non-admin cannot loosen its value.
+            identities.append(
+                skypilot_config.get_server_workspace_region_config(
+                    cloud='aws',
+                    keys=('remote_identity',),
+                    default_value=default))
         local_credentials = (
             schemas.RemoteIdentityOptions.LOCAL_CREDENTIALS.value)
-        if remote_identity != local_credentials:
+        if any(
+                schemas.canonical_remote_identity(identity) != local_credentials
+                for identity in identities):
             reason = ('`aws.remote_identity` is not LOCAL_CREDENTIALS, so the '
                       'AWS credentials must not be copied to a cluster.')
         elif not _has_aws_credentials():

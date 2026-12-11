@@ -54,6 +54,8 @@ jest.mock('@/data/connectors/client', () => ({
       json: async () => ({ role: mockRole, name: 'Alice' }),
     })),
   },
+  getUserRole: jest.fn(async () => ({ role: mockRole, name: 'Alice' })),
+  invalidateCurrentUserRole: jest.fn(),
 }));
 
 let mockChecks = [];
@@ -69,7 +71,7 @@ jest.mock('@/plugins/PluginProvider', () => {
 });
 jest.mock('@/plugins/PluginSlot', () => ({
   __esModule: true,
-  PluginSlot: () => null,
+  PluginSlot: ({ fallback = null }) => fallback,
 }));
 
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
