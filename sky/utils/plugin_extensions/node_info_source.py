@@ -65,10 +65,9 @@ class KubernetesNodeSnapshot:
 
 
 # Function signature:
-# (context: str, label_keys: List[str], label_key_prefixes: List[str])
+# (context: str, label_keys: List[str], label_key_prefixes: List[str] = ())
 #     -> Optional[KubernetesNodeSnapshot]
-NodeSnapshotProviderFunc = Callable[[str, List[str], List[str]],
-                                    Optional[KubernetesNodeSnapshot]]
+NodeSnapshotProviderFunc = Callable[..., Optional[KubernetesNodeSnapshot]]
 
 
 class NodeInfoSource:
@@ -136,8 +135,9 @@ class NodeInfoSource:
                 at least the labels of each node whose key is one of the
                 given label keys or starts with one of the given prefixes.
                 Signature: (context: str, label_keys: List[str],
-                label_key_prefixes: List[str]) ->
-                Optional[KubernetesNodeSnapshot]
+                label_key_prefixes: List[str] = ()) ->
+                Optional[KubernetesNodeSnapshot]. label_key_prefixes is
+                passed only when non-empty.
                 Returns KubernetesNodeSnapshot if available, None otherwise.
         """
         cls._snapshot_provider_func = provider
@@ -165,8 +165,10 @@ class NodeInfoSource:
             return None
         try:
             # pylint: disable=not-callable
-            return cls._snapshot_provider_func(context, label_keys,
-                                               label_key_prefixes)
+            if label_key_prefixes:
+                return cls._snapshot_provider_func(
+                    context, label_keys, label_key_prefixes=label_key_prefixes)
+            return cls._snapshot_provider_func(context, label_keys)
         except Exception as e:  # pylint: disable=broad-except
             logger.debug(f'External node snapshot provider failed: {e}')
             return None

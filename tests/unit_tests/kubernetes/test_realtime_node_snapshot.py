@@ -295,8 +295,7 @@ def cluster_env(monkeypatch):
     return configure
 
 
-_Provider = Callable[[str, List[str], List[str]],
-                     Optional[plugin_extensions.KubernetesNodeSnapshot]]
+_Provider = Callable[..., Optional[plugin_extensions.KubernetesNodeSnapshot]]
 
 
 def _serve(monkeypatch, api: _ApiClient, provider: Optional[_Provider]) -> None:
@@ -335,7 +334,7 @@ def _assert_snapshot_matches_api(monkeypatch, cluster: str, **list_kwargs):
 
     requested_keys: List[str] = []
 
-    def provider(context, label_keys, label_key_prefixes):
+    def provider(context, label_keys, label_key_prefixes=()):
         # Keeps only the requested labels and the Ready condition, as a cache
         # serving the snapshot may.
         if context != _CONTEXT:
@@ -434,18 +433,18 @@ def test_snapshot_counts(monkeypatch, cluster_env):
     assert counts == {'H100-80GB': [1, 2, 4, 8], 'A100-80GB': [1, 2, 4]}
 
 
-def _unserved(context, label_keys, label_key_prefixes):
-    del context, label_keys, label_key_prefixes
+def _unserved(context, label_keys):
+    del context, label_keys
     return None
 
 
-def _failing(context, label_keys, label_key_prefixes):
-    del label_keys, label_key_prefixes
+def _failing(context, label_keys):
+    del label_keys
     raise RuntimeError(f'cache for {context} unavailable')
 
 
-def _malformed(context, label_keys, label_key_prefixes):
-    del context, label_keys, label_key_prefixes
+def _malformed(context, label_keys):
+    del context, label_keys
     return plugin_extensions.KubernetesNodeSnapshot(nodes=[{
         'metadata': {
             'name': 'no-status'
@@ -454,8 +453,8 @@ def _malformed(context, label_keys, label_key_prefixes):
                                                     pods=[])
 
 
-def _not_a_snapshot(context, label_keys, label_key_prefixes):
-    del context, label_keys, label_key_prefixes
+def _not_a_snapshot(context, label_keys):
+    del context, label_keys
     return {'nodes': [], 'pods': []}
 
 
@@ -473,8 +472,7 @@ def test_non_realtime_listing_ignores_snapshot(monkeypatch, cluster_env):
     nodes, pods = _CLUSTERS['gfd']
     api = _ApiClient(nodes, pods)
     snapshot = plugin_extensions.KubernetesNodeSnapshot(nodes=[], pods=[])
-    _serve(monkeypatch, api,
-           lambda context, label_keys, label_key_prefixes: snapshot)
+    _serve(monkeypatch, api, lambda context, label_keys: snapshot)
     qtys = kubernetes_catalog.list_accelerators(gpus_only=True,
                                                 name_filter=None,
                                                 region_filter=_CONTEXT,
@@ -532,7 +530,7 @@ def _list_example_parts(context, labels, capacity, allocatable):
     return accelerators
 
 
-def test_snapshot_keeps_labels_of_source_prefixes(monkeypatch, cluster_env):
+def _part_cluster(monkeypatch):
     nodes = [
         _node('part-node',
               labels={
@@ -544,6 +542,11 @@ def test_snapshot_keeps_labels_of_source_prefixes(monkeypatch, cluster_env):
     ]
     pods = [_pod('half', 'part-node', {'example.com/part-half': '1'})]
     monkeypatch.setitem(_CLUSTERS, 'parts', (nodes, pods))
+    return nodes, pods
+
+
+def test_snapshot_keeps_labels_of_source_prefixes(monkeypatch, cluster_env):
+    _part_cluster(monkeypatch)
     plugin_extensions.AcceleratorSource.register(
         _list_example_parts, label_key_prefixes=['example.com/part'])
     try:
@@ -554,3 +557,27 @@ def test_snapshot_keeps_labels_of_source_prefixes(monkeypatch, cluster_env):
     assert counts == {'H100-80GB-half': [1, 2]}
     assert capacity == {'H100-80GB-half': 2}
     assert available == {'H100-80GB-half': 1}
+
+
+def test_provider_without_prefixes_param(monkeypatch, cluster_env):
+    """A provider that takes no label_key_prefixes serves when no source
+    declares prefixes, and is skipped when one does."""
+    nodes, pods = _part_cluster(monkeypatch)
+
+    def provider(context, label_keys):
+        del context, label_keys
+        return plugin_extensions.KubernetesNodeSnapshot(nodes=nodes, pods=pods)
+
+    api = _ApiClient(nodes, pods)
+    _list_realtime(monkeypatch, api, provider=provider)
+    assert api.calls == []
+
+    plugin_extensions.AcceleratorSource.register(
+        _list_example_parts, label_key_prefixes=['example.com/part'])
+    try:
+        expected = _list_realtime(monkeypatch, _ApiClient(nodes, pods))
+        api = _ApiClient(nodes, pods)
+        assert _list_realtime(monkeypatch, api, provider=provider) == expected
+    finally:
+        plugin_extensions.AcceleratorSource.unregister()
+    assert _NODES_PATH in api.calls
