@@ -20,7 +20,7 @@ import time
 from typing import List, Optional
 from unittest import mock
 
-import orjson
+import pydantic_core
 import pytest
 
 from sky.serve import replica_managers
@@ -196,7 +196,7 @@ class TestSerializeServeStatusVersionAware:
         }]
 
     def _decode_wire(self, wire: str):
-        return orjson.loads(wire)
+        return pydantic_core.from_json(wire)
 
     def test_new_client_strips_handle(self):
         with mock.patch(
@@ -241,7 +241,7 @@ class TestSerializeServeStatusVersionAware:
                 return_value=server_constants.
                 MIN_LAZY_REPLICA_HANDLE_API_VERSION):
             wire = return_value_serializers.serialize_serve_status(None)
-        assert orjson.loads(wire) is None
+        assert pydantic_core.from_json(wire) is None
 
     def test_registered_for_both_request_names(self):
         """Both ``serve.status`` and ``jobs.pool_status`` must dispatch to

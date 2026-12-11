@@ -4,8 +4,8 @@ import time
 from unittest import mock
 
 import numpy as np
-import orjson
 import pandas as pd
+import pydantic_core
 import pytest
 
 from sky import catalog
@@ -249,7 +249,7 @@ def test_get_hourly_cost_returns_python_float():
 
 
 def test_catalog_prices_are_json_serializable():
-    """Test that catalog prices can be serialized with orjson.
+    """Test that catalog prices can be serialized with pydantic_core.
 
     This is a regression test for GitHub issue #7969 where the API server
     failed to serialize cost_report responses containing numpy.float64 values.
@@ -269,14 +269,14 @@ def test_catalog_prices_are_json_serializable():
                                                region=None,
                                                zone=None)
 
-    # Should serialize without TypeError
-    serialized = orjson.dumps(cost)
+    # Should serialize without error
+    serialized = pydantic_core.to_json(cost)
     assert serialized == b'2.5'
 
     # Should also work in a dict (simulating API response)
     response = {'total_cost': cost}
-    serialized_dict = orjson.dumps(response)
-    assert orjson.loads(serialized_dict) == {'total_cost': 2.5}
+    serialized_dict = pydantic_core.to_json(response)
+    assert pydantic_core.from_json(serialized_dict) == {'total_cost': 2.5}
 
 
 # Synthetic catalog DataFrame for local disk tests.

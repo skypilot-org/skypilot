@@ -9,7 +9,7 @@ with version-aware field filtering for backward compatibility.
 """
 from typing import Any, Callable, Dict, List
 
-import orjson
+import pydantic_core
 
 from sky.server import constants as server_constants
 from sky.server import versions
@@ -38,10 +38,14 @@ def get_serializer(name: str) -> Callable[[Any], str]:
     return handlers.get(name, handlers[server_constants.DEFAULT_HANDLER_NAME])
 
 
+def _dumps(value: Any) -> str:
+    return pydantic_core.to_json(value, inf_nan_mode='null').decode('utf-8')
+
+
 @register_serializer(server_constants.DEFAULT_HANDLER_NAME)
 def default_serializer(return_value: Any) -> str:
     """The default serializer."""
-    return orjson.dumps(return_value).decode('utf-8')
+    return _dumps(return_value)
 
 
 @register_serializer('kubernetes_node_info')
@@ -72,7 +76,7 @@ def serialize_kubernetes_node_info(return_value: Dict[str, Any]) -> str:
                 # don't recognize them
                 node_info.pop('is_cordoned', None)
                 node_info.pop('taints', None)
-    return orjson.dumps(return_value).decode('utf-8')
+    return _dumps(return_value)
 
 
 def _needs_autostopping_compat() -> bool:
@@ -93,7 +97,7 @@ def serialize_status(return_value: Any) -> str:
         for cluster in return_value:
             if cluster['status'] == 'AUTOSTOPPING':
                 cluster['status'] = 'INIT'
-    return orjson.dumps(return_value).decode('utf-8')
+    return _dumps(return_value)
 
 
 @register_serializer('status_kubernetes')
@@ -103,7 +107,7 @@ def serialize_status_kubernetes(return_value: Any) -> str:
         for cluster in return_value[0] + return_value[1]:
             if cluster['status'] == 'AUTOSTOPPING':
                 cluster['status'] = 'INIT'
-    return orjson.dumps(return_value).decode('utf-8')
+    return _dumps(return_value)
 
 
 @register_serializer('cost_report')
@@ -113,7 +117,7 @@ def serialize_cost_report(return_value: Any) -> str:
         for cluster_report in return_value:
             if cluster_report['status'] == 'AUTOSTOPPING':
                 cluster_report['status'] = 'INIT'
-    return orjson.dumps(return_value).decode('utf-8')
+    return _dumps(return_value)
 
 
 @register_serializer('jobs.pool_status')
@@ -140,7 +144,7 @@ def serialize_serve_status(return_value: Any) -> str:
             for replica_info in service_status.get('replica_info', []):
                 if 'handle' in replica_info:
                     replica_info['handle'] = None
-    return orjson.dumps(return_value).decode('utf-8')
+    return _dumps(return_value)
 
 
 def _needs_gpu_availability_compat() -> bool:
@@ -163,7 +167,7 @@ def serialize_realtime_kubernetes_gpu_availability(
         encoded = [[context, [gpu[:4]
                               for gpu in gpu_list]]
                    for context, gpu_list in return_value]
-    return orjson.dumps(encoded).decode('utf-8')
+    return _dumps(encoded)
 
 
 @register_serializer('realtime_slurm_gpu_availability')
@@ -176,7 +180,7 @@ def serialize_realtime_slurm_gpu_availability(return_value: List[Any]) -> str:
     Strip them for old clients that don't recognize them.
     """
     if not return_value:
-        return orjson.dumps(return_value).decode('utf-8')
+        return _dumps(return_value)
     encoded = return_value
     if _needs_gpu_availability_compat():
         encoded = [[item[0], [gpu[:4]
@@ -189,4 +193,4 @@ def serialize_realtime_slurm_gpu_availability(return_value: List[Any]) -> str:
         encoded = [
             item[:2] for item in encoded if len(item) < 3 or item[2] is None
         ]
-    return orjson.dumps(encoded).decode('utf-8')
+    return _dumps(encoded)
