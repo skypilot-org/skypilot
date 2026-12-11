@@ -244,16 +244,26 @@ echo "Loading image $DOCKER_IMAGE into kind cluster..."
 kind load docker-image $DOCKER_IMAGE --name skypilot
 echo "✅ Docker image loaded into kind cluster"
 
-# Get the image ID of the image we just built
-LATEST_IMAGE_ID=$(docker images --format "{{.ID}}" $DOCKER_IMAGE | head -1)
-echo "Latest built image ID: $LATEST_IMAGE_ID"
+# Compare layer diff IDs, not image IDs: with Docker's containerd image store
+# (the default since Docker 29), `docker images` shows the image index digest
+# while crictl shows the config digest, so the two IDs never match.
+image_layers() {
+    python3 -c 'import json, sys
+d = json.load(sys.stdin)
+if isinstance(d, dict):
+    d = d.get("info", {}).get("imageSpec", {}).get("rootfs", {}).get("diff_ids")
+print(" ".join(d or []))'
+}
+LATEST_IMAGE_LAYERS=$(docker image inspect -f '{{json .RootFS.Layers}}' "$DOCKER_IMAGE" | image_layers)
+KIND_IMAGE_LAYERS=$(docker exec skypilot-control-plane crictl inspecti -o json "$DOCKER_IMAGE" 2>/dev/null | image_layers)
+echo "Latest built image layers: $LATEST_IMAGE_LAYERS"
 
-# Verify the specific image ID is loaded in the cluster
-echo "Verifying latest image ID is loaded in Kind cluster..."
-if docker exec skypilot-control-plane crictl images | grep -q "$LATEST_IMAGE_ID"; then
-    echo "✅ Latest image ID $LATEST_IMAGE_ID confirmed in Kind cluster"
+# Verify the image we just built is the one loaded in the cluster
+echo "Verifying latest image is loaded in Kind cluster..."
+if [ -n "$LATEST_IMAGE_LAYERS" ] && [ "$LATEST_IMAGE_LAYERS" = "$KIND_IMAGE_LAYERS" ]; then
+    echo "✅ Latest image $DOCKER_IMAGE confirmed in Kind cluster"
 else
-    echo "❌ Latest image ID $LATEST_IMAGE_ID not found in Kind cluster"
+    echo "❌ Latest image $DOCKER_IMAGE not found in Kind cluster (layers: ${KIND_IMAGE_LAYERS:-none})"
     echo "Available skypilot images in cluster:"
     docker exec skypilot-control-plane crictl images | grep skypilot
     exit 1
