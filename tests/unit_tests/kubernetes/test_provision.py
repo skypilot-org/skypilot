@@ -7849,6 +7849,182 @@ def test_terminate_node_passes_claim_state_to_delete(monkeypatch,
     assert recorded['graceful'] is expected_graceful
 
 
+def _make_pod_obj(name: str, is_head: bool = False, has_claims: bool = True):
+    pod = mock.MagicMock()
+    pod.metadata.name = name
+    pod.metadata.labels = {'ray-node-type': 'head' if is_head else 'worker'}
+    pod.spec.resource_claims = [mock.MagicMock()] if has_claims else []
+    return pod
+
+
+def _setup_terminate_instances_mocks(monkeypatch, pods_dict):
+    api = _mock_core_api(monkeypatch)
+    monkeypatch.setattr(instance.kubernetes_utils, 'filter_pods',
+                        lambda *a, **kw: pods_dict)
+    monkeypatch.setattr(instance, 'is_high_availability_cluster_by_kubectl',
+                        lambda *a, **kw: False)
+    monkeypatch.setattr(instance, '_delete_services', lambda *a, **kw: None)
+    monkeypatch.setattr(instance, '_delete_cluster_services',
+                        lambda *a, **kw: None)
+    monkeypatch.setattr(instance.registry_secret, 'delete',
+                        lambda *a, **kw: None)
+    return api
+
+
+def test_terminate_instances_issues_all_graceful_deletes_before_waiting(
+        monkeypatch):
+    """All pods must receive DELETE before waiting, even when pods > threads.
+
+    Simulates a pod-group finalizer (e.g. Kueue) that keeps every pod alive
+    until all pods in the group have been deleted.
+    """
+    pod_names = [f'cluster-pod-{i}' for i in range(5)]
+    pods_dict = {
+        name: _make_pod_obj(name, is_head=(i == 0), has_claims=True)
+        for i, name in enumerate(pod_names)
+    }
+    api = _setup_terminate_instances_mocks(monkeypatch, pods_dict)
+    monkeypatch.setattr(instance, '_NUM_THREADS', 2)
+
+    deleted = set()
+    events = []
+
+    def _delete_namespaced_pod(name, namespace, **kwargs):
+        del namespace
+        grace = kwargs.get('grace_period_seconds')
+        events.append(('delete', name, grace))
+        if grace is None:
+            deleted.add(name)
+
+    def _list_namespaced_pod(namespace, label_selector, **kwargs):
+        del namespace, label_selector, kwargs
+        events.append(('list', len(deleted)))
+        # Simulate pod-group finalizer: pods only disappear once every pod in
+        # the group has been sent a graceful DELETE.
+        if deleted == set(pod_names):
+            return mock.MagicMock(items=[])
+        return mock.MagicMock(items=list(pods_dict.values()))
+
+    api.delete_namespaced_pod.side_effect = _delete_namespaced_pod
+    api.list_namespaced_pod.side_effect = _list_namespaced_pod
+
+    instance.terminate_instances('cluster', {
+        'context': 'ctx',
+        'namespace': 'default',
+    })
+
+    # All 5 graceful deletes land before the first wait poll, and none are
+    # force-deleted.
+    assert sorted(events[:5]) == [('delete', name, None) for name in pod_names]
+    assert events[5:] == [('list', 5)]
+    api.read_namespaced_pod.assert_not_called()
+
+
+def test_terminate_instances_force_deletes_only_remaining_pods_on_timeout(
+        monkeypatch):
+    pods_dict = {
+        f'cluster-pod-{i}': _make_pod_obj(f'cluster-pod-{i}',
+                                          is_head=(i == 0),
+                                          has_claims=True) for i in range(3)
+    }
+    api = _setup_terminate_instances_mocks(monkeypatch, pods_dict)
+    # One poll sees pod-0 gone and pod-1/pod-2 still present; next check times
+    # out without waiting on wall-clock time.
+    monkeypatch.setattr(
+        'time.sleep', lambda *args: monkeypatch.setattr(
+            instance, '_TIMEOUT_FOR_POD_TERMINATION', 0))
+    api.list_namespaced_pod.return_value = mock.MagicMock(
+        items=[pods_dict['cluster-pod-1'], pods_dict['cluster-pod-2']])
+
+    instance.terminate_instances('cluster', {
+        'context': 'ctx',
+        'namespace': 'default',
+    })
+
+    graceful_calls = [
+        c.kwargs['name']
+        for c in api.delete_namespaced_pod.call_args_list
+        if 'grace_period_seconds' not in c.kwargs
+    ]
+    force_calls = [
+        c.kwargs['name']
+        for c in api.delete_namespaced_pod.call_args_list
+        if c.kwargs.get('grace_period_seconds') == 0
+    ]
+    assert sorted(graceful_calls) == [
+        'cluster-pod-0', 'cluster-pod-1', 'cluster-pod-2'
+    ]
+    assert sorted(force_calls) == ['cluster-pod-1', 'cluster-pod-2']
+
+
+def test_terminate_instances_wait_keeps_polling_through_transient_errors(
+        monkeypatch):
+    pods_dict = {
+        'cluster-pod-0': _make_pod_obj('cluster-pod-0',
+                                       is_head=True,
+                                       has_claims=True),
+    }
+    api = _setup_terminate_instances_mocks(monkeypatch, pods_dict)
+    api.list_namespaced_pod.side_effect = [
+        kubernetes.api_exception()(status=500),
+        mock.MagicMock(items=[]),
+    ]
+
+    instance.terminate_instances('cluster', {
+        'context': 'ctx',
+        'namespace': 'default',
+    })
+
+    assert api.list_namespaced_pod.call_count == 2
+    api.delete_namespaced_pod.assert_called_once()
+    assert ('grace_period_seconds'
+            not in api.delete_namespaced_pod.call_args.kwargs)
+
+
+def test_terminate_instances_worker_only_ignores_head_during_wait(monkeypatch):
+    head = _make_pod_obj('cluster-head', is_head=True, has_claims=True)
+    worker = _make_pod_obj('cluster-worker', is_head=False, has_claims=True)
+    pods_dict = {'cluster-head': head, 'cluster-worker': worker}
+    api = _setup_terminate_instances_mocks(monkeypatch, pods_dict)
+    # Head stays alive; worker is gone on first poll.
+    api.list_namespaced_pod.return_value = mock.MagicMock(items=[head])
+
+    instance.terminate_instances(
+        'cluster',
+        {
+            'context': 'ctx',
+            'namespace': 'default',
+        },
+        worker_only=True,
+    )
+
+    api.delete_namespaced_pod.assert_called_once()
+    assert api.delete_namespaced_pod.call_args.kwargs[
+        'name'] == 'cluster-worker'
+    assert ('grace_period_seconds'
+            not in api.delete_namespaced_pod.call_args.kwargs)
+    api.list_namespaced_pod.assert_called_once()
+
+
+def test_terminate_instances_without_claims_skips_wait_poll(monkeypatch):
+    pods_dict = {
+        'cluster-head': _make_pod_obj('cluster-head',
+                                      is_head=True,
+                                      has_claims=False),
+    }
+    api = _setup_terminate_instances_mocks(monkeypatch, pods_dict)
+
+    instance.terminate_instances('cluster', {
+        'context': 'ctx',
+        'namespace': 'default',
+    })
+
+    api.delete_namespaced_pod.assert_called_once()
+    assert api.delete_namespaced_pod.call_args.kwargs[
+        'grace_period_seconds'] == 0
+    api.list_namespaced_pod.assert_not_called()
+
+
 @pytest.mark.parametrize('message,expected', [
     ('Cancelling deletion of Pod ns/p', None),
     ('Marking for deletion Pod ns/p', 'pod was evicted by taint manager'),
