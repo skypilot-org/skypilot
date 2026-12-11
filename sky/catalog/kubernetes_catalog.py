@@ -385,7 +385,8 @@ def _list_accelerators_in_context(
             name. The availability is -1 if it cannot be determined.
     """
     snapshot = (plugin_extensions.NodeInfoSource.get_snapshot(
-        context, kubernetes_utils.get_node_snapshot_label_keys(context))
+        context, kubernetes_utils.get_node_snapshot_label_keys(context),
+        plugin_extensions.AcceleratorSource.label_key_prefixes())
                 if realtime else None)
     snapshot_inputs = (kubernetes_utils.read_node_snapshot(context, snapshot)
                        if snapshot is not None else None)
