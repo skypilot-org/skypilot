@@ -172,22 +172,22 @@ describe('useLogStreamer carriage-return handling', () => {
     ).toEqual(['progress 30%']);
   });
 
-  it('renders Ray Data / tqdm carriage-return progress bars cleanly', async () => {
+  it('renders tqdm-style carriage-return progress bars cleanly', async () => {
     const lines = await linesFrom([
-      '\x1b[36m(tokenize-abc, pid=6326)\x1b[0m Running Dataset: 1%| | 8/604\r' +
-        'Running Dataset: 3%| | 17/604\r' +
-        'Running Dataset: 4%| | 25/604\r',
+      '\x1b[36mDownloading weights:\x1b[0m   1%| | 8/604\r' +
+        'Downloading weights:   3%| | 17/604\r' +
+        'Downloading weights:   4%| | 25/604\r',
     ]);
-    expect(lines).toEqual(['Running Dataset: 4%| | 25/604']);
+    expect(lines).toEqual(['Downloading weights:   4%| | 25/604']);
   });
 
   it('keeps the latest tick across many \\r updates without tripping maxLineChars', async () => {
     const chunks = Array.from(
       { length: 100 },
-      (_, i) => `Running Dataset: ${i}%|###| ${i}/100\r`
+      (_, i) => `Epoch 1: ${i}%|###| ${i}/100\r`
     );
     const lines = await linesFrom(chunks, { maxLineChars: 40 });
-    expect(lines).toEqual(['Running Dataset: 99%|###| 99/100']);
+    expect(lines).toEqual(['Epoch 1: 99%|###| 99/100']);
   });
 
   it('does not erase a line when only ANSI codes follow \\r', async () => {
