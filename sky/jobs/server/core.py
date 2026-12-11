@@ -6,6 +6,7 @@ import inspect
 import ipaddress
 import os
 import pathlib
+import re
 import shlex
 import sys
 import tempfile
@@ -19,7 +20,6 @@ import colorama
 from pydantic import SecretStr as _SecretStr
 
 from sky import backends
-from sky import clouds
 from sky import core
 from sky import exceptions
 from sky import execution
@@ -463,7 +463,7 @@ def _consolidated_launch(
     # Originally this is done in ray jobs submission but now
     # we have to do it manually because there is no ray
     # runtime on the API server.
-    env_cmds = [f'export {k}={v!r}' for k, v in controller_task.envs.items()]
+    env_cmds = controller_utils.build_env_export_cmds(controller_task.envs)
     run_script = '\n'.join(env_cmds + [run_script])
     # Dump script for high availability recovery.
     assert job_ids is not None, 'job_ids not set'
@@ -1126,6 +1126,26 @@ def launch(
                            depends_on=dependencies)
 
 
+def _validate_launch_dag_name(dag_name: Any) -> None:
+    """Rejects a pipeline/job name that could inject shell into the controller.
+
+    ``dag.name`` is interpolated into the controller launch-script file paths
+    (remote_env_file_path, remote_user_yaml_path, ...), which the template
+    passes to a shell. A single-task dag's name is already validated as a task
+    name, but a pipeline header-only name otherwise reaches here unchecked.
+    Validate on this launch path only: the shared dag loader also reloads
+    already-stored dags for recovery, where rejecting a name that predates this
+    check would break it.
+    """
+    if dag_name is None:
+        return
+    if not task_lib.is_valid_name(str(dag_name)):
+        with ux_utils.print_exception_no_traceback():
+            raise ValueError(
+                f'Invalid managed job / pipeline name {dag_name!r}. Valid '
+                f'name: {task_lib.VALID_NAME_DESCR}')
+
+
 def _launch(
     task: Union['sky.Task', 'sky.Dag'],
     dag: 'sky.Dag',
@@ -1166,6 +1186,12 @@ def _launch(
         with ux_utils.print_exception_no_traceback():
             raise ValueError('Job Groups do not support pools. Please remove '
                              'the --pool argument when launching a job group.')
+    # The pool name reaches the controller launch script; pools are services,
+    # whose names must match this regex, so no existing pool is rejected.
+    if pool is not None and (not isinstance(pool, str) or re.fullmatch(
+            skylet_constants.CLUSTER_NAME_VALID_REGEX, pool) is None):
+        with ux_utils.print_exception_no_traceback():
+            raise ValueError(f'Invalid pool name {pool!r}.')
     # A remote controller checks this when the job is submitted.
     if pool is not None and managed_job_utils.is_consolidation_mode():
         refusal = serve_utils.get_pool_refusal(
@@ -1181,9 +1207,8 @@ def _launch(
         for storage in (task_.storage_mounts or {}).values():
             storage.check_accessible()
     if pool is None:  # A pool job launches no cluster of its own.
-        clouds.Kubernetes.check_request_keeps_server_identity()
-        for task_ in dag.tasks:
-            clouds.Kubernetes.check_task_keeps_server_identity(task_)
+        backend_utils.check_request_keeps_server_credentials(
+            dag.tasks, mutated_user_config)
     # TODO(aylei): use consolidated job controller instead of performing
     # pre-mount operations when submitting jobs.
     dag.pre_mount_volumes()
@@ -1259,6 +1284,17 @@ def _launch(
         dag, use_user_specified_yaml=True)
 
     dag_utils.maybe_infer_and_fill_dag_and_task_names(dag)
+
+    # Validate the (now final) dag name before anything is persisted or any
+    # controller launch-script path is built from it: it is interpolated into
+    # the controller launch-script file paths, which the template passes to a
+    # shell. Doing this here (not at the loader) keeps job recovery working for
+    # names created before this check, and rejects a bad name before any job
+    # row is written. A job group's name is already validated by its own loader
+    # (`_load_job_group`, alphanumeric + `-`/`_` only), which accepts names this
+    # pipeline-name check would wrongly reject, so skip it for job groups.
+    if not dag.is_job_group():
+        _validate_launch_dag_name(dag.name)
 
     task_names = set()
     priority = None
@@ -1497,9 +1533,13 @@ def _launch(
             ),
         }
 
+        # Strip any path components from the launch name: a direct API caller
+        # can set it to e.g. ``../../x`` and the dag-name validation above does
+        # not cover it (and is skipped entirely for job groups), so basename
+        # keeps this YAML inside the prefix.
         yaml_path = os.path.join(
             managed_job_constants.JOBS_CONTROLLER_YAML_PREFIX,
-            f'{name}-{dag_uuid}.yaml')
+            f'{os.path.basename(str(name))}-{dag_uuid}.yaml')
 
         # Launch with the api server's user hash, so that sky status does
         # not show the owner of the controller as whatever user launched

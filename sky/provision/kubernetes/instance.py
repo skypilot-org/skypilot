@@ -1,4 +1,5 @@
 """Kubernetes instance provisioning."""
+import contextvars
 import copy
 import datetime
 import functools
@@ -7,7 +8,9 @@ import re
 import sys
 import time
 from typing import (Any, Callable, Dict, List, Mapping, NamedTuple, Optional,
-                    Set, Tuple, TYPE_CHECKING, Union)
+                    Set, Tuple, Type, TYPE_CHECKING, Union)
+
+import pydantic
 
 from sky import exceptions
 from sky import global_user_state
@@ -24,6 +27,7 @@ from sky.provision.kubernetes import host_network_ports
 from sky.provision.kubernetes import host_network_probe
 from sky.provision.kubernetes import kai
 from sky.provision.kubernetes import reads
+from sky.provision.kubernetes import registry_secret
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.provision.kubernetes import volume
 from sky.utils import command_runner
@@ -40,6 +44,7 @@ from sky.utils import volume as volume_utils
 from sky.utils.db import db_utils
 
 if TYPE_CHECKING:
+    from kubernetes.client import V1Deployment
     from kubernetes.client import V1Pod
 
 POLL_INTERVAL = 2
@@ -815,7 +820,7 @@ def _raise_pod_scheduling_errors(
         # the error message from the pod that is already scheduled.
         if pod_status != 'Pending':
             continue
-        pod_name = pod._metadata._name  # pylint: disable=protected-access
+        pod_name = pod.metadata.name
         events = reads.core_api(
             context, consistency=reads.CACHED).list_namespaced_event(
                 namespace,
@@ -888,6 +893,19 @@ def _raise_pod_scheduling_errors(
                         if gpu_resource_key not in out_of or len(
                                 out_of[gpu_resource_key][0]) < len(extra_msg):
                             out_of[f'{gpu_resource_key}'] = (extra_msg, 'GPUs')
+                # The pod may request an accelerator resource other than the
+                # context's GPU resource key, e.g. one an AcceleratorSource
+                # lists.
+                for container in pod.spec.containers:
+                    requests = (container.resources.requests
+                                if container.resources is not None else
+                                None) or {}
+                    for key in requests:
+                        if ('/' in key and key not in out_of and
+                                f'Insufficient {key}' in event_message):
+                            out_of[key] = (
+                                ': Run \'sky gpus list --infra kubernetes\' '
+                                'to see the available GPUs.', 'GPUs')
 
             if len(out_of) > 0:
                 # We are out of some resources. We should raise an error.
@@ -1871,16 +1889,13 @@ def _wait_for_pods_to_run(namespace, context, cluster_name, new_pods):
             # TODO(kevin): Should we take provision_timeout into account here,
             # instead of hardcoding the number of retries?
             if missing_pods_retry >= _MAX_MISSING_PODS_RETRIES:
-                first_pod = True
                 missing_pod_reasons: List[str] = []
-                for pod_name in sorted(missing_pod_names):
-                    reason = _get_pod_missing_reason(context, namespace,
-                                                     cluster_name, pod_name,
-                                                     first_pod)
+                for pod_name, reason in _get_missing_pod_reasons(
+                        context, namespace, cluster_name,
+                        sorted(missing_pod_names)).items():
                     logger.warning(f'Pod {pod_name} missing: {reason}')
                     if reason is not None:
                         missing_pod_reasons.append(f'{pod_name}: {reason}')
-                    first_pod = False
                 # Surface whatever the events said. Without this the only
                 # signal is the generic sentence below, which reads the same
                 # whether the pod was evicted, deleted by another controller,
@@ -1889,10 +1904,11 @@ def _wait_for_pods_to_run(namespace, context, cluster_name, new_pods):
                     missing_detail = '; '.join(missing_pod_reasons)
                 else:
                     # A reason of None does not mean the pod had no events:
-                    # _get_pod_missing_reason also returns None when the events
-                    # were all seen on an earlier pass, and when they simply do
-                    # not name one of the causes it recognises. Say only what
-                    # was established -- that no cause could be derived.
+                    # the reason is also None when the events were all seen on
+                    # an earlier pass, when they simply do not name one of the
+                    # causes _get_pod_missing_reason recognises, and when they
+                    # could not be read. Say only what was established -- that
+                    # no cause could be derived.
                     missing_detail = (
                         f'{sorted(missing_pod_names)} may have been terminated '
                         'or failed unexpectedly, and no cause could be derived '
@@ -2214,6 +2230,79 @@ def _force_remove_terminating_pod(pod_name: str, namespace: str,
                 f'Force delete of terminating pod {pod_name} failed: {e}')
 
 
+_MAX_REPORTED_VALIDATION_ERRORS = 5
+
+
+def _format_validation_errors(error: pydantic.ValidationError,
+                              pod_loc: Tuple[str, ...]) -> str:
+    """Describe validation errors by field path, as written in pod_config.
+
+    Indices into the merged pod spec do not match the user's YAML (SkyPilot
+    merges in its own env vars, volumes and other entries), so lists are
+    shown as `[]`.
+    """
+    details = []
+    for err in error.errors()[:_MAX_REPORTED_VALIDATION_ERRORS]:
+        loc = tuple(err['loc'])
+        if loc[:len(pod_loc)] == pod_loc:
+            loc = loc[len(pod_loc):]
+        path = ''
+        for part in loc:
+            if isinstance(part, int):
+                path += '[]'
+            else:
+                path += f'.{part}' if path else str(part)
+        detail = f'{path}: {err["msg"]}'
+        value = err.get('input')
+        if not isinstance(value, (dict, list)):
+            detail += f' (got {value!r})'
+        details.append(detail)
+    remaining = error.error_count() - len(details)
+    if remaining > 0:
+        details.append(f'... and {remaining} more')
+    return '\n'.join(f'  {detail}' for detail in details)
+
+
+def _validate_request_body(
+    body: Dict[str, Any],
+    model: Union[Type['V1Pod'], Type['V1Deployment']],
+    pod_loc: Tuple[str, ...] = ()
+) -> None:
+    """Validate an outgoing request before sending it.
+
+    Skip validation for legacy clients without Pydantic models. Validate before
+    the API call so response-validation errors are not treated as config errors.
+
+    Args:
+        body: The request body.
+        model: The generated client model for the body.
+        pod_loc: Where the pod from pod_config sits in `body`, e.g.
+            ('spec', 'template') for a Deployment. Stripped from error paths
+            so they match the user's YAML.
+
+    Raises:
+        exceptions.ProvisionUnsupportedError: The request is invalid, so this
+            Kubernetes context can never serve it. Failover moves on to other
+            candidates instead of waiting for capacity.
+    """
+    if not hasattr(model, 'model_validate'):
+        # Legacy clients do not perform Pydantic request validation.
+        # This fallback can be removed once the minimum supported Kubernetes
+        # Python client version is 37.
+        return
+    # The API call can raise ValidationError for either the request or response.
+    # Validate here so only invalid requests are reported as config errors.
+    try:
+        model.model_validate(body)
+    except pydantic.ValidationError as e:
+        # `kind` is optional, and a missing one must not mask this error.
+        resource_kind = body.get('kind', 'resource')
+        raise exceptions.ProvisionUnsupportedError(
+            f'Invalid Kubernetes {resource_kind} spec (check '
+            f'kubernetes.pod_config):\n'
+            f'{_format_validation_errors(e, pod_loc)}') from e
+
+
 # How long pod creation keeps retrying while an admission webhook on the
 # cluster cannot be called. A webhook whose service has no ready endpoints
 # (e.g. its controller is restarting) fails every pod create with a 500, and
@@ -2313,6 +2402,8 @@ def _create_namespaced_pod_handling_known_errors(namespace: str, pod_spec: dict,
 
     Returns: The created Pod object.
     """
+    kubernetes_utils.normalize_pod_resource_quantities(pod_spec['spec'])
+    _validate_request_body(pod_spec, kubernetes.kubernetes.client.V1Pod)
     try:
         # Attempt to create the Pod with the AppArmor annotation
         pod = _create_namespaced_pod_retrying_webhook_errors(
@@ -2536,6 +2627,16 @@ def _create_pods(region: str, cluster_name: str, cluster_name_on_cloud: str,
         # Created before the pods so KAI schedules them as one gang.
         kai.ensure_pod_group(context, namespace, cluster_name_on_cloud,
                              provider_config, config.node_config, config.count)
+
+    # Added here, not in the template: pod_config replaces imagePullSecrets
+    # rather than merging it, and this one must stack with whatever an
+    # administrator configured there.
+    pull_secret_name = registry_secret.ensure(context, namespace,
+                                              cluster_name_on_cloud,
+                                              provider_config)
+    if pull_secret_name is not None:
+        registry_secret.add_to_pod_spec(pod_spec, pull_secret_name, context,
+                                        namespace)
 
     ephemeral_volumes = provider_config.get('ephemeral_volume_infos')
     if ephemeral_volumes:
@@ -2892,9 +2993,14 @@ def _create_pods(region: str, cluster_name: str, cluster_name_on_cloud: str,
                 k8s_constants.TAG_SKYPILOT_DEPLOYMENT_NAME] = deployment_name
             template_pod_spec['metadata'] = pod_spec_copy['metadata']
             template_pod_spec['spec'].update(pod_spec_copy['spec'])
+            kubernetes_utils.normalize_pod_resource_quantities(
+                template_pod_spec['spec'])
             # Propagate the labels to the deployment for identification.
             deployment_spec['metadata']['labels'] = pod_spec_copy['metadata'][
                 'labels']
+            _validate_request_body(deployment_spec,
+                                   kubernetes.kubernetes.client.V1Deployment,
+                                   pod_loc=('spec', 'template'))
             try:
                 return kubernetes.apps_api(
                     context).create_namespaced_deployment(
@@ -3277,6 +3383,8 @@ def terminate_instances(
         # For high availability controllers, terminate the deployment
         logger.debug(f'Terminating deployment {cluster_name_on_cloud}')
         _terminate_deployment(cluster_name_on_cloud, namespace, context)
+        registry_secret.delete(context, namespace, cluster_name_on_cloud,
+                               provider_config)
         return
 
     if worker_only and kai.uses_kai(provider_config):
@@ -3305,6 +3413,8 @@ def terminate_instances(
         # Only do this when terminating the entire cluster, not when
         # terminating workers only (head services should remain).
         _delete_cluster_services(cluster_name_on_cloud, namespace, context)
+        registry_secret.delete(context, namespace, cluster_name_on_cloud,
+                               provider_config)
 
 
 def cleanup_cluster_resources(
@@ -3325,6 +3435,8 @@ def cleanup_cluster_resources(
     namespace = kubernetes_utils.get_namespace_from_config(provider_config)
     context = kubernetes_utils.get_control_context_from_config(provider_config)
     _delete_cluster_services(cluster_name_on_cloud, namespace, context)
+    registry_secret.delete(context, namespace, cluster_name_on_cloud,
+                           provider_config)
     if kai.uses_kai(provider_config):
         kai.delete_pod_group(context, namespace, cluster_name_on_cloud)
 
@@ -4806,6 +4918,26 @@ def _event_pod_uid(event: Any) -> Optional[str]:
     return uid if isinstance(uid, str) else None
 
 
+class _MissingPodLookupPass:
+    """State shared by the lookups of one _get_missing_pod_reasons call."""
+
+    def __init__(self) -> None:
+        # Set when listing a node's events fails. The node events of the pods
+        # looked up after that are then not listed.
+        self.node_lookup_failed = False
+
+
+# The _get_missing_pod_reasons call in progress, or None outside one. Its
+# lookups reach _record_pod_missing_events through _get_pod_missing_reason,
+# which may be wrapped by code that relies on its signature, so the pass is not
+# an argument. _get_missing_pod_reasons sets it before its loop and resets it
+# after; the lookups run synchronously in the same thread, so they read the
+# value it set.
+_missing_pod_lookup_pass: contextvars.ContextVar[
+    Optional[_MissingPodLookupPass]] = contextvars.ContextVar(
+        'missing_pod_lookup_pass', default=None)
+
+
 def _record_pod_missing_events(context: Optional[str], namespace: str,
                                cluster_name: str, pod_name: str,
                                first_pod: bool) -> Tuple[List[Any], bool]:
@@ -4819,6 +4951,11 @@ def _record_pod_missing_events(context: Optional[str], namespace: str,
     different callers. A status refresh must not re-report a failure it has
     already reported, so it gates on the flag; a launch that is about to fail
     needs the events whether or not they have been seen before.
+
+    Raises what listing the pod's events, or reading and recording cluster
+    events, raises. Listing the node's events is best effort: on a failure the
+    node's events are skipped, and within one _get_missing_pod_reasons call so
+    are the node events of the pods looked up after it.
     """
     logger.debug(f'Analyzing events for pod {pod_name}')
     pod_events = _get_pod_events(context, namespace, pod_name)
@@ -4908,14 +5045,36 @@ def _record_pod_missing_events(context: Optional[str], namespace: str,
                  f'inserted {inserted_pod_events} new pod events '
                  'previously unseen')
 
-    if last_scheduled_node is not None:
+    node_events: Optional[List[Any]] = None
+    lookup_pass = _missing_pod_lookup_pass.get()
+    if last_scheduled_node is None:
+        logger.debug(f'[pod {pod_name}] could not determine the node '
+                     'the pod was scheduled to')
+    elif lookup_pass is not None and lookup_pass.node_lookup_failed:
+        # Every node lookup lists events in the same namespace, so after one
+        # failed the others would most likely fail the same way, each only
+        # after its own timeout.
+        logger.debug(f'[pod {pod_name}] not listing the events of node '
+                     f'{last_scheduled_node}: listing node events already '
+                     'failed for another missing pod')
+    else:
         node_field_selector = ('involvedObject.kind=Node,'
                                f'involvedObject.name={last_scheduled_node}')
-        node_events = reads.core_api(
-            context, consistency=reads.CACHED).list_namespaced_event(
-                namespace,
-                field_selector=node_field_selector,
-                _request_timeout=kubernetes.API_TIMEOUT).items
+        try:
+            node_events = reads.core_api(
+                context, consistency=reads.CACHED).list_namespaced_event(
+                    namespace,
+                    field_selector=node_field_selector,
+                    _request_timeout=kubernetes.API_TIMEOUT).items
+        except Exception as e:  # pylint: disable=broad-except
+            # The pod's own events are recorded already, and a failed node
+            # lookup must not discard them.
+            logger.warning(f'[pod {pod_name}] Failed to list the events of '
+                           f'node {last_scheduled_node}: '
+                           f'{common_utils.format_exception(e)}')
+            if lookup_pass is not None:
+                lookup_pass.node_lookup_failed = True
+    if node_events is not None:
         node_events = sorted(
             kubernetes_utils.events_since(node_events, since),
             key=lambda event: event.metadata.creation_timestamp,
@@ -4957,9 +5116,6 @@ def _record_pod_missing_events(context: Optional[str], namespace: str,
                      f'processed {len(node_events)} node events and '
                      f'inserted {inserted_node_events} new node events '
                      'previously unseen')
-    else:
-        logger.debug(f'[pod {pod_name}] could not determine the node '
-                     'the pod was scheduled to')
 
     return [e for e in pod_events if id(e) in current], new_event_inserted
 
@@ -5007,7 +5163,11 @@ def _derive_missing_pod_reason_from_cluster_events(
 def _get_pod_missing_reason(context: Optional[str], namespace: str,
                             cluster_name: str, pod_name: str,
                             first_pod: bool) -> Optional[str]:
-    """Get events for missing pod and write to cluster events."""
+    """Get events for missing pod and write to cluster events.
+
+    Raises what _record_pod_missing_events raises. Callers go through
+    _get_missing_pod_reasons, which makes the lookup best effort.
+    """
     pod_events, new_event_inserted = _record_pod_missing_events(
         context, namespace, cluster_name, pod_name, first_pod)
     if not new_event_inserted:
@@ -5030,6 +5190,56 @@ def _get_pod_missing_reason(context: Optional[str], namespace: str,
         # predecessor are dropped by _record_pod_missing_events.
         reason = kubernetes_utils.reason_from_pod_events(pod_events)
     return reason
+
+
+def _get_missing_pod_reasons(context: Optional[str], namespace: str,
+                             cluster_name: str,
+                             pod_names: List[str]) -> Dict[str, Optional[str]]:
+    """Why each missing pod went away, as far as its events say; best effort.
+
+    Returns a reason, or None, for every pod in `pod_names`, in that order.
+
+    The events only say why a pod went away. When they cannot be read or
+    recorded, the pod's reason is None and the caller still reports the pod as
+    missing. An error here would fail the caller's whole status check, so a
+    managed job whose pod was preempted would not be recovered for as long as
+    the lookup kept failing -- for example while the API server timed out
+    listing the events of a namespace with many pods.
+
+    Every lookup lists events in the same namespace, so once one fails the
+    others would most likely fail the same way, each only after its own
+    timeout. After the first failure the remaining pods are not looked up. The
+    same goes for the events of the nodes the pods ran on: after listing one
+    node's events fails, the remaining pods' nodes are not looked up, while
+    each pod's own events still are.
+    """
+    reasons: Dict[str, Optional[str]] = {}
+    lookup_failed = False
+    token = _missing_pod_lookup_pass.set(_MissingPodLookupPass())
+    try:
+        for i, pod_name in enumerate(pod_names):
+            if lookup_failed:
+                reasons[pod_name] = None
+                continue
+            try:
+                reasons[pod_name] = _get_pod_missing_reason(context,
+                                                            namespace,
+                                                            cluster_name,
+                                                            pod_name,
+                                                            first_pod=i == 0)
+            except Exception as e:  # pylint: disable=broad-except
+                skipped = len(pod_names) - i - 1
+                not_looked_up = (f', and not looking up the other {skipped} '
+                                 'missing pod(s)' if skipped else '')
+                logger.warning(
+                    f'Failed to look up why pod {pod_name} is missing; '
+                    f'reporting it missing with no reason{not_looked_up}'
+                    f': {common_utils.format_exception(e)}')
+                reasons[pod_name] = None
+                lookup_failed = True
+    finally:
+        _missing_pod_lookup_pass.reset(token)
+    return reasons
 
 
 def _termination_reason_line(text: str) -> str:
@@ -5480,17 +5690,15 @@ def query_instances(
         pod_name = pod.metadata.name
         cluster_status[pod_name] = (pod_status, reason)
 
-    first_pod = True
-    for target_pod_name in target_pod_names:
-        if target_pod_name not in cluster_status:
-            # If the pod is not in the cluster_status, it means it's not
-            # running.
-            # Analyze what happened to the pod based on events.
-            reason = _get_pod_missing_reason(context, namespace, cluster_name,
-                                             target_pod_name, first_pod)
-            first_pod = False
-            if not non_terminated_only:
-                cluster_status[target_pod_name] = (None, reason)
+    # A pod not in cluster_status is not running. Analyze what happened to it
+    # based on events.
+    missing_pod_names = sorted(
+        name for name in target_pod_names if name not in cluster_status)
+    for pod_name, reason in _get_missing_pod_reasons(context, namespace,
+                                                     cluster_name,
+                                                     missing_pod_names).items():
+        if not non_terminated_only:
+            cluster_status[pod_name] = (None, reason)
 
     return cluster_status
 

@@ -41,8 +41,8 @@ import tempfile
 import time
 import traceback
 import typing
-from typing import (Any, Callable, Dict, Generator, List, Optional, Set, Tuple,
-                    TypeVar, Union)
+from typing import (Any, Callable, Dict, Generator, Iterable, List, Optional,
+                    Set, Tuple, TypeVar, Union)
 import urllib.parse
 
 import click
@@ -4597,6 +4597,42 @@ def _show_gpus_impl(
 
         return ', '.join([format_number(n) for n in lst])
 
+    def _group_gpu_parts(
+        names: Iterable[str],
+        parts: Dict[str, Tuple[str,
+                               Optional[float]]]) -> List[Tuple[str, bool]]:
+        """Orders GPU names so that each part follows its parent.
+
+        Args:
+            names: The GPU names.
+            parts: The (parent, fraction) of each name that is a part of
+                another GPU.
+
+        Returns:
+            (name, is_part) pairs. A parent that is not in names, e.g., a GPU
+            whose every unit is split into parts, is added before its parts.
+            Parts with a larger fraction come first, and parts without a
+            fraction last.
+        """
+        children: Dict[str, List[str]] = collections.defaultdict(list)
+        top_level = set()
+        for name in names:
+            if name in parts:
+                children[parts[name][0]].append(name)
+            else:
+                top_level.add(name)
+        ordered = []
+        for name in sorted(top_level | set(children)):
+            ordered.append((name, False))
+            ordered.extend((part, True)
+                           for part in sorted(children[name],
+                                              key=lambda part:
+                                              (-(parts[part][1] or 0), part)))
+        return ordered
+
+    def _gpu_part_label(name: str, qty: str) -> str:
+        return f'{qty} ({name})'
+
     # TODO(zhwu,romilb): We should move most of these kubernetes related
     # queries into the backend, especially behind the server.
     def _get_kubernetes_realtime_gpu_tables(
@@ -4644,6 +4680,8 @@ def _show_gpus_impl(
         # Stores per-GPU totals as [ready_capacity, available, not_ready].
         total_gpu_info: Dict[str, List[int]] = collections.defaultdict(
             lambda: [0, 0, 0])
+        # The (parent, fraction) of each GPU that is a part of another GPU.
+        gpu_parts: Dict[str, Tuple[str, Optional[float]]] = {}
         all_nodes_info = []
 
         # display an aggregated table for all contexts
@@ -4705,6 +4743,9 @@ def _show_gpus_impl(
 
                 realtime_gpu_table = log_utils.create_table(
                     ['GPU', qty_header, 'UTILIZATION'])
+                # The QTY and UTILIZATION cells of each GPU.
+                gpu_rows: Dict[str, Tuple[str, str]] = {}
+                context_gpu_parts: Dict[str, Tuple[str, Optional[float]]] = {}
                 for realtime_gpu_availability in sorted(availability_list):
                     gpu_availability = models.RealtimeGpuAvailability(
                         *realtime_gpu_availability)
@@ -4727,27 +4768,47 @@ def _show_gpus_impl(
                         f'{available_qty} of {effective_capacity} free')
                     if not_ready_count > 0:
                         utilization += f' ({not_ready_count} not ready)'
-                    realtime_gpu_table.add_row([
-                        gpu_availability.gpu,
-                        _list_to_str(gpu_availability.counts),
-                        utilization,
-                    ])
                     gpu = gpu_availability.gpu
+                    qty = _list_to_str(gpu_availability.counts)
+                    if gpu_availability.parent is not None:
+                        context_gpu_parts[gpu] = (gpu_availability.parent,
+                                                  gpu_availability.fraction)
+                        # A part with a fraction is requested as that
+                        # fraction of its parent, or by its name.
+                        if gpu_availability.fraction is not None:
+                            qty = f'{gpu_availability.fraction}'
+                    gpu_rows[gpu] = (qty, utilization)
                     # we want total, so skip permission denied.
                     if effective_capacity > 0 or not_ready_count > 0:
                         total_gpu_info[gpu][0] += effective_capacity
                         total_gpu_info[gpu][1] += available_for_totals
                         total_gpu_info[gpu][2] += not_ready_count
+                for gpu, is_part in _group_gpu_parts(gpu_rows,
+                                                     context_gpu_parts):
+                    qty, utilization = gpu_rows.get(gpu, ('', ''))
+                    if is_part:
+                        realtime_gpu_table.add_row(
+                            ['', _gpu_part_label(gpu, qty), utilization])
+                    else:
+                        realtime_gpu_table.add_row([gpu, qty, utilization])
+                gpu_parts.update(context_gpu_parts)
                 realtime_gpu_infos.append((display_ctx, realtime_gpu_table))
                 all_nodes_info.append((display_ctx, nodes_info))
         if num_filtered_contexts > 1:
             total_realtime_gpu_table = log_utils.create_table(
                 ['GPU', 'UTILIZATION'])
-            for gpu, stats in total_gpu_info.items():
-                not_ready = stats[2]
-                utilization = f'{stats[1]} of {stats[0]} free'
-                if not_ready > 0:
-                    utilization += f' ({not_ready} not ready)'
+            for gpu, is_part in _group_gpu_parts(total_gpu_info, gpu_parts):
+                utilization = ''
+                if gpu in total_gpu_info:
+                    stats = total_gpu_info[gpu]
+                    not_ready = stats[2]
+                    utilization = f'{stats[1]} of {stats[0]} free'
+                    if not_ready > 0:
+                        utilization += f' ({not_ready} not ready)'
+                if is_part:
+                    fraction = gpu_parts[gpu][1]
+                    gpu = '  ' + (_gpu_part_label(gpu, f'{fraction}')
+                                  if fraction is not None else gpu)
                 total_realtime_gpu_table.add_row([gpu, utilization])
         else:
             total_realtime_gpu_table = None

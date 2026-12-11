@@ -1333,6 +1333,9 @@ class StrategyExecutor:
                 only because the infra could not be reached.
                 A TERMINAL_PRECHECK_FAILURES error raises it regardless of
                 raise_on_failure.
+                4. Every candidate raised ProvisionUnsupportedError, e.g. an
+                invalid Kubernetes pod_config. This is terminal even when
+                raise_on_failure is False, since recovery cannot fix it.
             exceptions.ManagedJobReachedMaxRetriesError: This will be raised
                 when all prechecks passed but the maximum number of retries is
                 reached for `sky.launch`. The failure of `sky.launch` can be
@@ -1806,7 +1809,13 @@ class StrategyExecutor:
                             logger.error(
                                 'Failure happened before provisioning. '
                                 f'Failover reasons: {reasons_str}')
-                            if raise_on_failure:
+                            # Every candidate rejected the request itself, so
+                            # retrying cannot help, even during recovery.
+                            unsupported_only = bool(e.failover_history) and all(
+                                isinstance(err,
+                                           exceptions.ProvisionUnsupportedError)
+                                for err in e.failover_history)
+                            if raise_on_failure or unsupported_only:
                                 raise exceptions.ProvisionPrechecksError(
                                     reasons)
                             return None
@@ -1880,10 +1889,13 @@ class StrategyExecutor:
                                         handle, 'cached_cluster_info') and
                                         handle.cached_cluster_info is not None):
                                     cluster_info = handle.cached_cluster_info
-                                    instance_links = (instance_links_utils.
-                                                      generate_instance_links(
-                                                          cluster_info,
-                                                          self.cluster_name))
+                                    # Instances are tagged with the name
+                                    # on the cloud, not the display name.
+                                    instance_links = (
+                                        instance_links_utils.
+                                        generate_instance_links(
+                                            cluster_info,
+                                            handle.cluster_name_on_cloud))
                                     if instance_links:
                                         # Store instance links directly in
                                         # database

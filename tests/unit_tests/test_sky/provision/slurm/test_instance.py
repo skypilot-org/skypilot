@@ -76,6 +76,7 @@ def test_orphaned_snapshot_isolated_from_new_cluster(tmp_path, monkeypatch,
                                       _snapshot_manifest(num_nodes=2))
     client = mock.MagicMock()
     client.query_jobs.return_value = []
+    client.query_job_states.return_value = {}
     client.get_jobs_state_by_name.return_value = []
     monkeypatch.setattr(instance, '_make_slurm_client', lambda _: client)
     monkeypatch.setattr(instance, '_make_login_node_runner', lambda _: runner)
@@ -670,6 +671,52 @@ class TestWaitForJobStates:
             255, 'squeue', 'ssh dropped', None)
         assert not instance._wait_for_job_states(
             client, 'job', instance._EXITING_JOB_STATES, timeout=0)
+
+
+class TestWaitForJobNodesPolling:
+    """Test _wait_for_job_nodes() polling intervals."""
+
+    @staticmethod
+    def _wait(states, timeout=-1):
+        """Runs the wait on a fake clock; returns the sleeps."""
+        client = mock.MagicMock()
+        client.get_job_state.side_effect = states
+        # Nodes appear on the last query.
+        client.check_job_has_nodes.side_effect = ([False] * (len(states) - 1) +
+                                                  [True])
+        now = [0.0]
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        with mock.patch.object(instance.time, 'sleep', side_effect=sleep), \
+             mock.patch.object(instance.time, 'time',
+                               side_effect=lambda: now[0]):
+            instance._wait_for_job_nodes(client,
+                                         '1',
+                                         timeout,
+                                         'gpu',
+                                         mock.MagicMock(),
+                                         poll_interval=2,
+                                         max_poll_interval=10)
+        return sleeps
+
+    def test_backs_off_to_max(self):
+        assert self._wait(['PENDING'] * 6) == [2, 4, 8, 10, 10]
+
+    def test_state_change_resets_interval(self):
+        states = ['PENDING'] * 4 + ['CONFIGURING'] * 2
+        assert self._wait(states) == [2, 4, 8, 10, 2]
+
+    def test_sleep_stops_at_timeout(self):
+        with pytest.raises(TimeoutError):
+            self._wait(['PENDING'] * 10, timeout=10)
+
+    def test_checks_nodes_at_deadline(self):
+        # Polls at 0, 2, 6 and 10 s; nodes granted by the last, at the deadline.
+        assert self._wait(['PENDING'] * 4, timeout=10) == [2, 4, 4]
 
 
 class TestDrainSlurmWorkloadSteps:
@@ -1547,7 +1594,7 @@ class TestQueryInstances:
 
     def test_manifest_reports_each_rank_stopped(self, monkeypatch):
         client = mock.MagicMock()
-        client.query_jobs.return_value = []
+        client.query_job_states.return_value = {}
         monkeypatch.setattr(instance.slurm, 'SlurmClient',
                             mock.MagicMock(return_value=client))
         login_runner = mock.MagicMock()
@@ -1581,22 +1628,17 @@ class TestQueryInstances:
         }
         read_manifest.assert_called_once_with(
             login_runner, '/home/test/.sky_snapshots/test-cluster')
-        assert client.query_jobs.call_count == 8
+        client.query_job_states.assert_called_once_with(_CLUSTER)
         sleep.assert_not_called()
         get_config.assert_not_called()
 
     def test_running_job_ignores_recent_terminal_allocation(self, monkeypatch):
         client = mock.MagicMock()
 
-        def query_jobs(job_name, states):
-            del job_name
-            if states == ['running']:
-                return ['new-job']
-            if states == ['completed']:
-                return ['old-job']
-            return []
-
-        client.query_jobs.side_effect = query_jobs
+        client.query_job_states.return_value = {
+            'new-job': 'running',
+            'old-job': 'completed',
+        }
         client.get_job_nodes.return_value = (['node-a'], ['10.0.0.1'])
         client.get_job_reason.return_value = 'None'
         monkeypatch.setattr(instance.slurm, 'SlurmClient',
@@ -1617,9 +1659,7 @@ class TestQueryInstances:
 
     def test_configuring_job_is_init(self, monkeypatch):
         client = mock.MagicMock()
-        client.query_jobs.side_effect = (
-            lambda job_name, states: ['booting-job']
-            if states == ['configuring'] else [])
+        client.query_job_states.return_value = {'booting-job': 'configuring'}
         client.get_job_nodes.return_value = (['node-a'], ['10.0.0.1'])
         monkeypatch.setattr(instance.slurm, 'SlurmClient',
                             mock.MagicMock(return_value=client))
@@ -1634,7 +1674,7 @@ class TestQueryInstances:
         }
 
     def test_container_snapshot_denial_keeps_status_unknown(self, mock_client):
-        mock_client.query_jobs.return_value = []
+        mock_client.query_job_states.return_value = {}
         mock_client.test_login_runner.run.return_value = (
             2, '', 'sudo: a password is required')
         with pytest.raises(exceptions.CommandError):
@@ -1642,18 +1682,7 @@ class TestQueryInstances:
                 _CLUSTER, _CLUSTER, provider_config=_CONTAINER_PROVIDER_CONFIG)
 
     def test_retries_missing_job(self, mock_client, monkeypatch):
-        running_queries = 0
-
-        def query_jobs(job_name, state_filters):
-            nonlocal running_queries
-            assert job_name == _CLUSTER
-            if state_filters == ['running']:
-                running_queries += 1
-                if running_queries == 2:
-                    return ['386700']
-            return []
-
-        mock_client.query_jobs.side_effect = query_jobs
+        mock_client.query_job_states.side_effect = [{}, {'386700': 'running'}]
         mock_client.get_job_nodes.return_value = (['node-a'], None)
         monkeypatch.setattr(instance, '_read_snapshot_manifest',
                             mock.MagicMock(return_value=None))
@@ -1668,20 +1697,17 @@ class TestQueryInstances:
         assert result == {
             'job386700-node-a': (instance.status_lib.ClusterStatus.UP, None)
         }
-        assert running_queries == 2
+        assert mock_client.query_job_states.call_count == 2
         sleep.assert_called_once_with(
             instance._QUERY_INSTANCES_RETRY_INTERVAL_SECONDS)
 
     def test_does_not_retry_when_terminal_job_is_found(self, mock_client,
                                                        monkeypatch):
-
-        def query_jobs(job_name, state_filters):
-            assert job_name == _CLUSTER
-            if state_filters == ['completed']:
-                return ['386700']
-            return []
-
-        mock_client.query_jobs.side_effect = query_jobs
+        mock_client.query_job_states.return_value = {
+            '386700': 'completed',
+            # States SkyPilot does not map are ignored.
+            '386701': 'timeout',
+        }
         mock_client.get_job_reason.return_value = 'Completed'
         read_manifest = mock.MagicMock(return_value=None)
         monkeypatch.setattr(instance, '_read_snapshot_manifest', read_manifest)
@@ -1694,13 +1720,13 @@ class TestQueryInstances:
                                           retry_if_missing=True)
 
         assert not result
-        assert mock_client.query_jobs.call_count == 8
+        mock_client.query_job_states.assert_called_once_with(_CLUSTER)
         mock_client.get_job_reason.assert_called_once_with('386700')
         read_manifest.assert_not_called()
         sleep.assert_not_called()
 
     def test_does_not_retry_by_default(self, mock_client, monkeypatch):
-        mock_client.query_jobs.return_value = []
+        mock_client.query_job_states.return_value = {}
         monkeypatch.setattr(instance, '_read_snapshot_manifest',
                             mock.MagicMock(return_value=None))
         sleep = mock.MagicMock()
@@ -1712,11 +1738,11 @@ class TestQueryInstances:
                                           retry_if_missing=False)
 
         assert not result
-        assert mock_client.query_jobs.call_count == 8
+        mock_client.query_job_states.assert_called_once_with(_CLUSTER)
         sleep.assert_not_called()
 
     def test_retry_exhaustion_returns_empty(self, mock_client, monkeypatch):
-        mock_client.query_jobs.return_value = []
+        mock_client.query_job_states.return_value = {}
         read_manifest = mock.MagicMock(return_value=None)
         monkeypatch.setattr(instance, '_read_snapshot_manifest', read_manifest)
         monkeypatch.setattr(instance.time, 'sleep', mock.MagicMock())
@@ -1728,7 +1754,7 @@ class TestQueryInstances:
 
         assert not result
         expected_rounds = 1 + instance._MAX_QUERY_INSTANCES_RETRIES
-        assert mock_client.query_jobs.call_count == 8 * expected_rounds
+        assert mock_client.query_job_states.call_count == expected_rounds
         read_manifest.assert_not_called()
 
 
@@ -2026,3 +2052,8 @@ def test_allocation_exit_code_without_system_python(tmp_path, has_database):
                             check=True)
     assert result.stdout.strip() == '0'
     assert result.stderr == ''
+
+
+def test_srun_on_node_does_not_propagate_login_limits():
+    argv = shlex.split(instance._srun_on_node('123', 'node1', 'true'))
+    assert argv[:2] == ['srun', '--propagate=NONE']

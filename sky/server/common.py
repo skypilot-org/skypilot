@@ -1214,6 +1214,11 @@ def _start_api_server(deploy: bool = False,
         if metrics_port is not None:
             args += [f'--metrics-port={metrics_port}']
 
+        warn_env = dict(os.environ)
+        if enable_basic_auth:
+            warn_env[constants.ENV_VAR_ENABLE_BASIC_AUTH] = 'true'
+        warn_if_auth_on_local_only(deploy, host, warn_env)
+
         if foreground:
             # Replaces the current process with the API server
             os.environ[constants.ENV_VAR_IS_SKYPILOT_SERVER] = 'true'
@@ -1508,6 +1513,26 @@ def mount_containment_enforced(deploy: bool, host: str) -> bool:
     except ValueError:
         # A hostname we cannot classify as loopback -> treat as reachable.
         return True
+
+
+def warn_if_auth_on_local_only(deploy: bool, host: str, env: Dict[str,
+                                                                  str]) -> None:
+    """Warn that a local-only server skips the auth it was started with.
+
+    Such a server trusts loopback callers (see `is_trusted_local_request`).
+    """
+    # Auth plugins that replace the basic auth middleware keep this env var on
+    # and also trust loopback callers.
+    basic_auth = env.get(constants.ENV_VAR_ENABLE_BASIC_AUTH,
+                         'false').lower() == 'true'
+    oauth2 = env.get(server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR,
+                     'false') == 'true'
+    if (basic_auth or oauth2) and not mount_containment_enforced(deploy, host):
+        logger.warning(
+            'Authentication is enabled, but this API server runs without '
+            '--deploy on a loopback address, so connections from this host '
+            'skip authentication. Start the API server with --deploy to '
+            'require authentication for them.')
 
 
 def set_mount_containment_enforced(enforced: bool) -> None:

@@ -688,6 +688,16 @@ Following tabs describe how to configure credentials for different clouds on the
                   credentials_file_path: ~/.nebius/serviceaccount-2-credentials.json
                   tenant_id: tenant-52czfp5clbtq0er1ol
 
+        To use Nebius Object Storage, include its credential files in the same secret (see the Nebius section of :doc:`/getting-started/installation`). If the secret already exists, delete it first or add ``--dry-run=client -o yaml | kubectl apply -f -`` to the command below:
+
+        .. code-block:: bash
+
+            kubectl create secret generic nebius-credentials \
+              --namespace $NAMESPACE \
+              --from-file=credentials.json=$HOME/.nebius/credentials.json \
+              --from-file=s3.credentials=$HOME/.nebius/s3.credentials \
+              --from-file=s3.config=$HOME/.nebius/s3.config
+
         When installing or upgrading the Helm chart, enable Nebius credentials by setting ``nebiusCredentials.enabled=true`` and ``nebiusCredentials.tenantId`` to your tenant ID:
 
         .. code-block:: bash
@@ -1416,6 +1426,8 @@ To enable debug logging for all requests on server side, set
 Debug level logs for each request are saved to ``~/.sky/api_server/request_debug_logs/<request_id>.log`` on the API server.
 Server-side debug logging does not affect output seen by the clients.
 
+Debug logs are deleted with their request when it expires. If the API server pod declares an ``ephemeral-storage`` limit (``apiService.resources.limits``), each API server also deletes the oldest debug logs of finished requests whenever its local disk use passes 90% of that limit.
+
 Upgrade the API server
 -----------------------
 
@@ -1724,7 +1736,7 @@ If all looks good, you can now start using the API server. Refer to :ref:`sky-ap
 
 .. note::
 
-    API server deployment using the above YAML does not have any authentication by default. We recommend adding a authentication layer (e.g., nginx reverse proxy) or using the :ref:`SkyPilot helm chart <sky-api-server-deploy>` on a Kubernetes cluster for a more secure deployment.
+    API server deployment using the above YAML does not have any authentication by default. We recommend using the :ref:`SkyPilot helm chart <sky-api-server-deploy>` on a Kubernetes cluster for a more secure deployment.
 
 .. tip::
 

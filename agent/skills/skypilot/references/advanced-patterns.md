@@ -379,7 +379,7 @@ envs:
   HF_HUB_ENABLE_HF_TRANSFER: "1"
 
 setup: |
-  pip install "ray[default,train]" torch transformers
+  pip install "ray[default,train]<2.61" torch transformers
 
 run: |
   head_ip=$(echo "$SKYPILOT_NODE_IPS" | head -n1)
@@ -1231,24 +1231,16 @@ helm upgrade skypilot ./charts/skypilot -n skypilot --reuse-values \
 For production deployments, use PostgreSQL instead of SQLite:
 
 ```bash
-# Create a secret with the database connection string
+# Create a secret from a file that holds the PostgreSQL connection URI.
+# The user writes db-uri.txt themselves; the password stays out of the command.
 kubectl create secret generic db-uri -n skypilot \
-  --from-literal=uri="postgresql://user:pass@host:5432/skypilot"
+  --from-file=uri=db-uri.txt
 
 # Deploy with PostgreSQL backend
 helm upgrade --install skypilot ./charts/skypilot --devel \
   -n skypilot --create-namespace \
   --set apiService.dbConnectionSecretName=db-uri \
   --set storage.enabled=false
-```
-
-Or set the connection string directly (less secure, not recommended for
-production):
-
-```bash
-helm upgrade --install skypilot ./charts/skypilot --devel \
-  -n skypilot --create-namespace \
-  --set apiService.dbConnectionString="postgresql://user:pass@host:5432/db"
 ```
 
 ### 6.4 Authentication

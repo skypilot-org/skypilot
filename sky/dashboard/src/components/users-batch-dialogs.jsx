@@ -25,6 +25,7 @@ import {
   getServiceAccountTokens,
   serviceAccountsAboveRole,
 } from '@/data/connectors/users';
+import { invalidateCurrentUserRole } from '@/data/connectors/client';
 import {
   batchAddUsersToWorkspaces,
   batchRemoveUsersFromWorkspaces,
@@ -191,6 +192,9 @@ export function BatchRoleDialog({ open, onClose, selectedUsers }) {
     try {
       const userIds = selectedUsers.map((u) => u.userId);
       const res = await batchUpdateUserRoles(userIds, role);
+      // A batch can include the viewer's own account; drop the shared
+      // /users/role cache so the next lookup re-reads it from the server.
+      invalidateCurrentUserRole();
       setResult(res);
     } catch (e) {
       setError(e?.message || String(e));

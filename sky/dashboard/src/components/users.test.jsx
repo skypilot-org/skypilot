@@ -126,13 +126,10 @@ describe('USER_FILTER_SCHEMA', () => {
     ).toEqual({ gpu: 'A100,A10G' });
   });
 
-  it('treats infra the same way', () => {
-    expect(
-      filtersToQuery(USER_FILTER_SCHEMA, [
-        chip('Infra', 'AWS'),
-        chip('Infra', 'GCP'),
-      ])
-    ).toEqual({ infra: 'AWS,GCP' });
+  it('drops the Infra filter from an old link', () => {
+    expect(queryToFilters(USER_FILTER_SCHEMA, { infra: 'AWS,GCP' })).toEqual(
+      []
+    );
   });
 
   it('keeps the single-valued properties single', () => {

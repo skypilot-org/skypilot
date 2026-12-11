@@ -3,16 +3,24 @@
 import collections
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from sky import clouds
 from sky import exceptions
 from sky import global_user_state
 from sky import models
 from sky import sky_logging
 from sky import skypilot_config
+from sky import task as task_lib
+from sky.jobs import file_content_utils
+from sky.jobs import state as managed_job_state
 from sky.serve import serve_state
 from sky.serve import serve_utils
 from sky.skylet import constants
+from sky.utils import common
 from sky.utils import common_utils
 from sky.utils import context_utils
+from sky.utils import controller_utils
+from sky.utils import dag_utils
+from sky.utils import status_lib
 
 logger = sky_logging.init_logger(__name__)
 
@@ -20,7 +28,9 @@ _Rows = List[Dict[str, Any]]
 
 # Lists live resources of one kind in the given workspace ids, owned by the
 # given user hashes (no filter when None), as dicts with 'name', 'workspace'
-# (an id) and 'user_hash'.
+# (an id) and 'user_hash'. A row may add 'k8s_contexts': the Kubernetes
+# contexts the resource occupies ([] for none). Without it, the resource
+# blocks every narrowing of kubernetes.allowed_contexts.
 ActiveResourceLister = Callable[[Optional[List[str]], Optional[List[str]]],
                                 List[Dict[str, Any]]]
 # Kind shown in messages ('volume', 'endpoint', ...) -> lister.
@@ -32,6 +42,12 @@ _CONTROLLER_LAUNCHED_HINT = (
     f' A {_CONTROLLER_LAUNCHED_CLUSTER} goes away when its service, pool or '
     'managed job is terminated.')
 _MAX_NAMES_PER_KIND = 10
+# Managed job statuses whose placement can be read from the job row. Any
+# other status (STARTING, RECOVERING, or one added later) may have a launch in
+# flight, planned with the allowed_contexts it loaded at start.
+_PLACED_JOB_STATUSES = ('RUNNING', 'WINDING_DOWN', 'CANCELLING')
+_FINISHED_JOB_STATUSES = tuple(
+    s.value for s in managed_job_state.ManagedJobStatus.terminal_statuses())
 
 
 def register_active_resource_lister(kind: str,
@@ -53,6 +69,127 @@ def register_active_resource_lister(kind: str,
 
 def _workspace_of(resource: Dict[str, Any]) -> Optional[str]:
     return resource.get('workspace', constants.SKYPILOT_DEFAULT_WORKSPACE)
+
+
+def _k8s_contexts(cloud: Any, region: Any) -> Optional[List[str]]:
+    """The Kubernetes contexts of a placement, [] if not on Kubernetes.
+
+    SSH node pools subclass Kubernetes but are governed by
+    ssh.allowed_node_pools, so only the exact Kubernetes cloud counts.
+    """
+    if cloud is None or str(cloud) in ('', '-'):
+        return None
+    if str(cloud).lower() != 'kubernetes':
+        return []
+    if region is None or region in ('', '-'):
+        return None
+    return [region]
+
+
+def _pinned_k8s_contexts(task: 'task_lib.Task') -> List[str]:
+    """The contexts a task's next launch needs allowed.
+
+    Mirrors the optimizer's region check: when every resource option is on
+    Kubernetes, one option naming a disallowed context fails the launch even
+    if another option is unpinned. Otherwise the optimizer just skips them.
+    """
+    if not all(
+            isinstance(resources.cloud, clouds.Kubernetes)
+            for resources in task.resources):
+        return []
+    return sorted({
+        context for resources in task.resources
+        for context in _k8s_contexts(resources.cloud, resources.region) or []
+    })
+
+
+def _service_k8s_contexts(service_name: str) -> Optional[List[str]]:
+    version = serve_state.get_latest_version(service_name)
+    yaml_content = (None if version is None else serve_state.get_yaml_content(
+        service_name, version))
+    if not yaml_content:
+        return None
+    try:
+        task = task_lib.Task.from_yaml_str(yaml_content)
+    except Exception:  # pylint: disable=broad-except
+        return None
+    return _pinned_k8s_contexts(task)
+
+
+def _task_k8s_contexts(
+        job: Dict[str, Any],
+        dag_yamls: Dict[int, Optional[str]]) -> Optional[List[str]]:
+    """The contexts the job's current task needs for its next launch."""
+    try:
+        job_id = job['job_id']
+        if job_id not in dag_yamls:
+            dag_yamls[job_id] = file_content_utils.get_job_dag_content(job_id)
+        yaml_content = dag_yamls[job_id]
+        if not yaml_content:
+            return None
+        # Chain DAG or job group, as the controller loads it.
+        tasks = dag_utils.load_dag_from_yaml_str(yaml_content).tasks
+        return _pinned_k8s_contexts(tasks[job.get('task_id') or 0])
+    except Exception:  # pylint: disable=broad-except
+        return None
+
+
+def _cluster_k8s_contexts(cluster: Dict[str, Any]) -> Optional[List[str]]:
+    name = cluster.get('name') or ''
+    if name.startswith(common.JOB_CONTROLLER_PREFIX):
+        controller_consolidated = (
+            controller_utils.effective_jobs_consolidation_mode())
+    elif name.startswith(common.SKY_SERVE_CONTROLLER_PREFIX):
+        controller_consolidated = serve_utils.is_consolidation_mode(pool=False)
+    else:
+        controller_consolidated = True
+    # A dedicated controller relaunches its jobs and replicas with the
+    # workspaces config from submit time, and their clusters live in its own
+    # DB, so nothing it runs can be placed from here.
+    if not controller_consolidated:
+        return None
+    # An INIT cluster may be mid-launch, failing over with the
+    # allowed_contexts its request loaded at start.
+    if cluster.get('status') == status_lib.ClusterStatus.INIT:
+        return None
+    resources = getattr(cluster.get('handle'), 'launched_resources', None)
+    if resources is None:
+        return None
+    return _k8s_contexts(resources.cloud, resources.region)
+
+
+def _job_k8s_contexts(
+        job: Dict[str, Any], consolidated: bool,
+        dag_yamls: Dict[int, Optional[str]]) -> Optional[List[str]]:
+    status = job.get('status')
+    status = str(getattr(status, 'value', status))
+    # A finished task of a multi-task job that is still running; its cluster
+    # is gone.
+    if status in _FINISHED_JOB_STATUSES:
+        return []
+    # A dedicated jobs controller replays the workspaces config from submit
+    # time on every launch and recovery (controller_utils), so even a pending
+    # job would launch with the old allowed_contexts.
+    if not consolidated:
+        return None
+    if status == 'PENDING':
+        # Its launch has not started; it goes through the API server, which
+        # gives it the live allowed_contexts. A job on a pool runs on the
+        # pool's workers, listed as clusters.
+        if job.get('pool'):
+            return []
+        return _task_k8s_contexts(job, dag_yamls)
+    if status not in _PLACED_JOB_STATUSES:
+        return None
+    placed = _k8s_contexts(job.get('cloud'), job.get('region'))
+    # A running job relaunches its whole task on recovery; one on a pool waits
+    # for the pool's workers instead.
+    if status != 'RUNNING' or job.get('pool') or placed is None:
+        return placed
+    needed = _task_k8s_contexts(job, dag_yamls)
+    if needed is None:
+        return None
+    return sorted(set(placed) | set(needed))
 
 
 def _format_names(names: List[str]) -> str:
@@ -130,6 +267,57 @@ def check_no_active_resources_for_workspaces(
     _check_active_resources(workspace_operations, filter_by_workspace,
                             'workspace', resources)
     _check_no_storage_in_deleted_workspaces(workspace_operations)
+
+
+def check_no_active_resources_outside_k8s_contexts(
+        workspace_name: str,
+        allowed_contexts: List[str],
+        resources: Optional['ResourceSnapshot'] = None) -> None:
+    """Refuses narrowing a workspace's kubernetes.allowed_contexts to
+    `allowed_contexts` while a resource in it runs on another context, or its
+    context is unknown.
+
+    Raises:
+        ValueError: Naming the resources that block, by kind.
+    """
+    if resources is None:
+        resources = ResourceSnapshot.fetch_for_workspaces([workspace_name])
+    allowed = set(allowed_contexts)
+    outside: Tuple[_Rows, _Rows, _Rows] = ([], [], [])
+    unknown: Tuple[_Rows, _Rows, _Rows] = ([], [], [])
+    contexts: Set[str] = set()
+    for i, rows in enumerate(resources.for_workspace(workspace_name)):
+        for row in rows:
+            row_contexts = row.get('k8s_contexts')
+            if row_contexts is None:
+                unknown[i].append(row)
+                continue
+            removed = [c for c in row_contexts if c not in allowed]
+            if removed:
+                outside[i].append(row)
+                contexts.update(removed)
+    reasons = []
+    if any(outside):
+        reasons.append(' and '.join(_describe_resources(*outside)) +
+                       ' on context(s) ' +
+                       ', '.join(repr(c) for c in sorted(contexts)))
+    if any(unknown):
+        reasons.append(' and '.join(_describe_resources(*unknown)) +
+                       ' whose Kubernetes context is unknown or may still '
+                       'change (e.g. launching, recovering, run by a '
+                       'dedicated controller, or its task is unreadable)')
+    if not reasons:
+        return
+    ws_name = skypilot_config.get_workspace_name(workspace_name)
+    message = (f'Cannot set kubernetes.allowed_contexts of workspace '
+               f'{ws_name!r} to {sorted(allowed)} because it has ' +
+               '; and '.join(reasons) + '. Please terminate these resources '
+               'first, or keep their contexts in allowed_contexts.')
+    if any(
+            r.get('kind') == _CONTROLLER_LAUNCHED_CLUSTER
+            for r in outside[2] + unknown[2]):
+        message += _CONTROLLER_LAUNCHED_HINT
+    raise ValueError(message)
 
 
 def _check_no_storage_in_deleted_workspaces(
@@ -577,7 +765,12 @@ def _list_volumes(workspace_names: Optional[List[str]],
     volumes = global_user_state.get_volume_owners(
         is_ephemeral=False,
         workspaces_filter=(set(workspace_names)
-                           if workspace_names is not None else None))
+                           if workspace_names is not None else None),
+        with_handle=True)
+    for volume in volumes:
+        handle = volume.pop('handle')
+        volume['k8s_contexts'] = (None if handle is None else _k8s_contexts(
+            getattr(handle, 'cloud', None), getattr(handle, 'region', None)))
     if user_hashes is None:
         return volumes
     return [v for v in volumes if v['user_hash'] in user_hashes]
@@ -594,8 +787,13 @@ def _service_lister(pool: bool) -> ActiveResourceLister:
             return []
         services = serve_state.get_live_services_in_workspaces(
             set(workspace_names) if workspace_names is not None else None)
+        # Its replicas and workers are clusters, placed on their own. The
+        # service itself limits where the next one can go (one scaled to
+        # zero has no cluster at all).
         return [
-            s for s in services if s['pool'] == pool and
+            dict(s, k8s_contexts=_service_k8s_contexts(s['name']))
+            for s in services
+            if s['pool'] == pool and
             (user_hashes is None or s['user_hash'] in user_hashes)
         ]
 
@@ -616,7 +814,11 @@ def _get_active_resources(
     Args:
         workspace_names: If given, clusters and the registered listers are
             limited to these workspaces. Managed jobs are always fetched
-            whole.
+            whole. Only then does each row get 'k8s_contexts' (see
+            check_no_active_resources_outside_k8s_contexts); the user
+            checks never need it, and it costs the jobs fetch a handle
+            lookup. Jobs of other workspaces get None without reading
+            their job files; the caller drops them.
         user_hashes: If given, only these users' resources are returned.
             The listers filter in their query; clusters and managed jobs are
             fetched whole and filtered here.
@@ -636,15 +838,20 @@ def _get_active_resources(
                                if workspace_names is not None else None),
             summary_response=True)
 
+    with_placement = workspace_names is not None
+
     def get_all_managed_jobs() -> List[Dict[str, Any]]:
         # pylint: disable=import-outside-toplevel
         from sky.jobs.server import core as managed_jobs_core
+        fields = ['job_id', 'user_hash', 'workspace']
+        if with_placement:
+            fields += ['status', 'cloud', 'region', 'task_id', 'pool']
         try:
             filtered_jobs, _, _, _, _ = managed_jobs_core.queue_v2(
                 refresh=False,
                 skip_finished=True,
                 all_users=True,
-                fields=['job_id', 'user_hash', 'workspace'])
+                fields=fields)
             return filtered_jobs
         except exceptions.ClusterNotUpError:
             logger.warning('All jobs should be finished.')
@@ -677,6 +884,18 @@ def _get_active_resources(
         all_managed_jobs = jobs_future.result()
         all_others = [r for f in lister_futures for r in f.result()]
 
+    if with_placement:
+        for cluster in all_clusters:
+            cluster['k8s_contexts'] = _cluster_k8s_contexts(cluster)
+        jobs_consolidated = controller_utils.effective_jobs_consolidation_mode()
+        dag_yamls: Dict[int, Optional[str]] = {}
+        for job in all_managed_jobs:
+            # Rows of other workspaces are dropped by the caller; skip their
+            # job file reads.
+            job['k8s_contexts'] = (_job_k8s_contexts(
+                job, jobs_consolidated, dag_yamls) if _workspace_of(job)
+                                   in (workspace_names or ()) else None)
+
     # Clusters launched by a controller: a managed job's cluster is also
     # listed as its job; serve replicas and pool workers only here.
     controller_launched = [{
@@ -684,6 +903,7 @@ def _get_active_resources(
         'workspace': c.get('workspace'),
         'user_hash': c.get('user_hash'),
         'kind': _CONTROLLER_LAUNCHED_CLUSTER,
+        'k8s_contexts': c.get('k8s_contexts'),
     } for c in all_clusters if c.get('is_managed')]
     all_clusters = [c for c in all_clusters if not c.get('is_managed')]
     if user_hashes is not None:

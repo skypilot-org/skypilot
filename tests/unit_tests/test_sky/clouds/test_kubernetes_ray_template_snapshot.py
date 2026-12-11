@@ -173,6 +173,8 @@ def base_variables() -> Dict[str, Any]:
         'k8s_enable_docker_all': False,
         'k8s_enable_docker_build': False,
         'k8s_docker_config_dict': None,
+        # --- Resources.make_deploy_variables ---
+        'docker_login_config': None,
         # --- backend_utils.write_cluster_config ---
         'cluster_name_on_cloud': 'sky-cluster-abc123',
         'num_nodes': 1,
@@ -482,6 +484,15 @@ CASES: Dict[str, Dict[str, Any]] = {
         },
         'preemption_hook_timeout': 300,
         'k8s_apt_mirrors': ['mirror.example.com', 'mirror2.example.com'],
+    },
+    # A password that would break the YAML if it were not quoted.
+    'docker_login': {
+        'image_id': 'registry.example.com/team/image:v1',
+        'docker_login_config': {
+            'username': 'robot$puller',
+            'password': 'p@ss: "word" #1\n{{x}}',
+            'server': 'registry.example.com',
+        },
     },
 }
 
@@ -798,3 +809,13 @@ def test_kubernetes_ray_template_render_is_deterministic(
     first = _normalize(_render(copy.deepcopy(variables)))
     second = _normalize(_render(copy.deepcopy(variables)))
     assert first == second
+
+
+def test_original_user_annotation_is_escaped() -> None:
+    """A username with YAML-significant characters round-trips verbatim."""
+    user = 'al"ice\\x41 \\N, "k": "v" #c'
+    variables = _build_variables('base_cpu')
+    variables['original_user'] = user
+    pod = yaml.safe_load(_render(
+        variables))['available_node_types']['ray_head_default']['node_config']
+    assert pod['metadata']['annotations']['skypilot-user'] == user

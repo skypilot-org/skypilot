@@ -990,7 +990,7 @@ def get_hourly_cost_from_pricing(
     cpus: float,
     memory: float,
     accelerator_name: Optional[str],
-    accelerator_count: Optional[int],
+    accelerator_count: Optional[Union[int, float]],
 ) -> float:
     """Compute hourly cost from a pricing config dict.
 

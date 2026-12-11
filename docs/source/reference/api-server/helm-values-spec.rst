@@ -82,6 +82,8 @@ Below is the available helm value keys and the default value of each key:
         :ref:`enabled <helm-values-apiService-logs-retention-enabled>`: false
         :ref:`size <helm-values-apiService-logs-retention-size>`: 10M
     :ref:`imagePullPolicy <helm-values-apiService-imagePullPolicy>`: Always
+    :ref:`topologySpreadTopologyKey <helm-values-apiService-topologySpreadTopologyKey>`: null
+    :ref:`topologySpreadPreferredTopologyKey <helm-values-apiService-topologySpreadPreferredTopologyKey>`: null
 
   :ref:`auth <helm-values-auth>`:
     :ref:`allowUnauthenticated <helm-values-auth-allowUnauthenticated>`: false
@@ -98,6 +100,7 @@ Below is the available helm value keys and the default value of each key:
       :ref:`redis-secret <helm-values-auth-oauth-redis-secret>`: null
       :ref:`cookie-refresh <helm-values-auth-oauth-cookie-refresh>`: null
       :ref:`cookie-expire <helm-values-auth-oauth-cookie-expire>`: null
+      :ref:`extra-args <helm-values-auth-oauth-extra-args>`: null
     :ref:`serviceAccount <helm-values-auth-serviceAccount>`:
       :ref:`enabled <helm-values-auth-serviceAccount-enabled>`: null
     :ref:`externalProxy <helm-values-auth-externalProxy>`:
@@ -966,6 +969,35 @@ Default: ``10M``
         size: 50M
 
 
+.. _helm-values-apiService-topologySpreadTopologyKey:
+
+``apiService.topologySpreadTopologyKey``
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Spread API server pods across the topology domains of this node label, such as nodes or zones. When set, the chart adds a ``topologySpreadConstraints`` entry with ``maxSkew: 1`` and ``whenUnsatisfiable: DoNotSchedule``. A pod that cannot be spread stays Pending. On Kubernetes 1.27 and later, the entry also sets ``matchLabelKeys: [pod-template-hash]``, so each rollout spreads its new pods independently of the pods it replaces.
+
+Default: ``null``
+
+.. code-block:: yaml
+
+  apiService:
+    topologySpreadTopologyKey: topology.kubernetes.io/zone
+
+.. _helm-values-apiService-topologySpreadPreferredTopologyKey:
+
+``apiService.topologySpreadPreferredTopologyKey``
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Like :ref:`apiService.topologySpreadTopologyKey <helm-values-apiService-topologySpreadTopologyKey>`, but the spread is a preference (``whenUnsatisfiable: ScheduleAnyway``): the pod is scheduled even when it cannot be spread. Both keys can be set to different labels, for example a hard spread across zones and a soft spread across nodes.
+
+Default: ``null``
+
+.. code-block:: yaml
+
+  apiService:
+    topologySpreadPreferredTopologyKey: kubernetes.io/hostname
+
+
 .. _helm-values-auth:
 
 ``auth``
@@ -1037,6 +1069,7 @@ Default: see the yaml below.
       redis-url: null
       cookie-refresh: null
       cookie-expire: null
+      extra-args: null
 
 .. _helm-values-auth-oauth-enabled:
 
@@ -1205,6 +1238,24 @@ Default: ``null``
   auth:
     oauth:
       cookie-expire: 86400  # 24 hours
+
+.. _helm-values-auth-oauth-extra-args:
+
+``auth.oauth.extra-args``
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Extra command-line arguments for OAuth2 Proxy, appended after the arguments the chart sets. Use it for `OAuth2 Proxy options <https://oauth2-proxy.github.io/oauth2-proxy/configuration/overview>`_ the chart does not expose.
+
+For example, to serve the bundled Grafana behind the same OAuth2 Proxy session as the dashboard, add an upstream for it and route ``/grafana`` to the OAuth2 Proxy Service. Grafana can then sign users in with ``auth.proxy`` from the ``X-Forwarded-Email`` header OAuth2 Proxy sets. Only OAuth2 Proxy should be able to reach Grafana in that setup, since Grafana trusts the header.
+
+Default: ``null``
+
+.. code-block:: yaml
+
+  auth:
+    oauth:
+      extra-args:
+        - --upstream=http://skypilot-grafana:80/grafana/
 
 .. _helm-values-auth-serviceAccount:
 

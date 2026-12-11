@@ -60,6 +60,9 @@ class WorkspaceConfigComparison:
         additive_allowed_contexts: True if the only non-user-access change is an
             additive kubernetes.allowed_contexts change (old contexts remain a
             subset of the new contexts)
+        narrowed_allowed_contexts: The new kubernetes.allowed_contexts when
+            that is the only non-user-access change, it is not additive, and
+            the new value is an explicit list. None otherwise.
     """
     only_user_access_changes: bool
     private_changed: bool
@@ -71,6 +74,7 @@ class WorkspaceConfigComparison:
     removed_users: List[str]
     added_users: List[str]
     additive_allowed_contexts: bool = False
+    narrowed_allowed_contexts: Optional[List[str]] = None
 
 
 # =========================
@@ -378,19 +382,26 @@ def _extract_k8s_allowed_contexts(
     """Split out kubernetes.allowed_contexts from a workspace config.
 
     Returns a tuple of (config_without_that_field, allowed_contexts_value). The
-    value is None when the field is absent. The input config is not mutated.
+    value is None when the field is absent. An empty or null kubernetes block
+    is dropped from the returned config, so `{}` and
+    `{'kubernetes': {'allowed_contexts': [...]}}` differ only in the value.
+    The input config is not mutated.
     """
     # The kubernetes block may be missing or explicitly null (e.g. a bare
     # `kubernetes:` in YAML), so guard against non-dict values.
     kubernetes_config = config.get('kubernetes')
-    if (not isinstance(kubernetes_config, dict) or
-            'allowed_contexts' not in kubernetes_config):
-        return config, None
+    allowed_contexts = None
     remaining = dict(config)
-    remaining['kubernetes'] = {
-        k: v for k, v in kubernetes_config.items() if k != 'allowed_contexts'
-    }
-    return remaining, kubernetes_config['allowed_contexts']
+    if isinstance(kubernetes_config, dict):
+        allowed_contexts = kubernetes_config.get('allowed_contexts')
+        remaining['kubernetes'] = {
+            k: v
+            for k, v in kubernetes_config.items()
+            if k != 'allowed_contexts'
+        }
+    if not remaining.get('kubernetes'):
+        remaining.pop('kubernetes', None)
+    return remaining, allowed_contexts
 
 
 def _is_additive_contexts(current_allowed_contexts: Any,
@@ -494,9 +505,17 @@ def _compare_workspace_configs(
         _extract_k8s_allowed_contexts(current_without_access))
     new_without_contexts, new_allowed_contexts = (
         _extract_k8s_allowed_contexts(new_without_access))
-    additive_allowed_contexts = (
-        current_without_contexts == new_without_contexts and
-        _is_additive_contexts(current_allowed_contexts, new_allowed_contexts))
+    only_contexts_changed = (current_without_contexts == new_without_contexts
+                             and
+                             current_allowed_contexts != new_allowed_contexts)
+    additive_allowed_contexts = (only_contexts_changed and
+                                 _is_additive_contexts(current_allowed_contexts,
+                                                       new_allowed_contexts))
+    # An explicit list is the new allowed set as written. Other values resolve
+    # through the global config and the kubeconfig, so keep the full check.
+    narrowed_allowed_contexts = (list(new_allowed_contexts) if (
+        only_contexts_changed and not additive_allowed_contexts and
+        isinstance(new_allowed_contexts, list)) else None)
 
     # Dropping a queue needs the workspace to have no active resources.
     # TODO(amithadke): Only refuse when active work is in a removed queue, not
@@ -504,6 +523,7 @@ def _compare_workspace_configs(
     if _narrows_allowed_queues(current_config, new_config):
         only_user_access_changes = False
         additive_allowed_contexts = False
+        narrowed_allowed_contexts = None
 
     return WorkspaceConfigComparison(
         only_user_access_changes=only_user_access_changes,
@@ -515,7 +535,8 @@ def _compare_workspace_configs(
         allowed_users_new=allowed_users_new,
         removed_users=removed_users,
         added_users=added_users,
-        additive_allowed_contexts=additive_allowed_contexts)
+        additive_allowed_contexts=additive_allowed_contexts,
+        narrowed_allowed_contexts=narrowed_allowed_contexts)
 
 
 def _validate_workspace_config_changes_with_lock(
@@ -570,6 +591,9 @@ def _validate_workspace_config_changes(
     Additive kubernetes.allowed_contexts changes (old contexts remain a subset
     of the new contexts) are safe because every existing context stays allowed,
     so running clusters and jobs keep resolving to a still-allowed context.
+    Narrowing it to an explicit list only checks that no active resource runs
+    on, or may still launch onto, a context outside the list; then the
+    user-access checks run as above.
 
     Args:
         workspace_name: The name of the workspace.
@@ -594,10 +618,21 @@ def _validate_workspace_config_changes(
                                                    resolver=resolver)
 
     if (config_comparison.only_user_access_changes or
-            config_comparison.additive_allowed_contexts):
-        # Only user access settings changed, and/or allowed_contexts grew
-        # additively. Both are safe for active resources; still run the
-        # user-access validation below (a no-op when only contexts changed).
+            config_comparison.additive_allowed_contexts or
+            config_comparison.narrowed_allowed_contexts is not None):
+        # Only user access settings changed, and/or allowed_contexts changed.
+        # Growing it is safe for active resources, narrowing it is checked
+        # against their contexts; still run the user-access validation below
+        # (a no-op when only contexts changed).
+        if config_comparison.narrowed_allowed_contexts is not None:
+            logger.info(
+                f'Workspace {ws_label} narrows Kubernetes allowed_contexts to '
+                f'{config_comparison.narrowed_allowed_contexts}. Checking that '
+                'no active resource runs on another context.')
+            resource_checker.check_no_active_resources_outside_k8s_contexts(
+                workspace_name,
+                config_comparison.narrowed_allowed_contexts,
+                resources=resources)
         if config_comparison.additive_allowed_contexts:
             logger.info(
                 f'Workspace {ws_label} only adds Kubernetes '

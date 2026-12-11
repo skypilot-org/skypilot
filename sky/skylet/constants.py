@@ -991,6 +991,15 @@ ENV_VAR_SERVER_JOBS_CONTROLLERS = (
 # server processes (`executor.set_execution_policy`).
 ENV_VAR_SERVER_UVICORN_WORKER_MEM_GB = (
     f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}UVICORN_WORKER_MEM_GB')
+# Memory one long, short or heavy request executor process is expected to
+# hold, in GB, overriding the built-in estimates in `sky.server.config`. The
+# pool sizes derived from pod memory follow them.
+ENV_VAR_SERVER_LONG_WORKER_MEM_GB = (
+    f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}LONG_WORKER_MEM_GB')
+ENV_VAR_SERVER_SHORT_WORKER_MEM_GB = (
+    f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}SHORT_WORKER_MEM_GB')
+ENV_VAR_SERVER_HEAVY_WORKER_MEM_GB = (
+    f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}HEAVY_WORKER_MEM_GB')
 
 # Growth of a request executor process's RSS, in MB, since its last memory
 # release that makes it release memory again after a request. 0 releases

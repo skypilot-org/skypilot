@@ -143,23 +143,50 @@ def serialize_serve_status(return_value: Any) -> str:
     return orjson.dumps(return_value).decode('utf-8')
 
 
+def _needs_gpu_availability_compat() -> bool:
+    """Check if the client builds RealtimeGpuAvailability from 4 fields."""
+    remote_api_version = versions.get_remote_api_version()
+    return (remote_api_version is not None and remote_api_version <
+            server_constants.MIN_REALTIME_GPU_PARENT_API_VERSION)
+
+
+@register_serializer('realtime_kubernetes_gpu_availability')
+def serialize_realtime_kubernetes_gpu_availability(
+        return_value: List[Any]) -> str:
+    """Serialize Kubernetes GPU availability with version compatibility.
+
+    The parent and fraction fields of each GPU were added in API version 77.
+    Strip them for old clients that don't recognize them.
+    """
+    encoded = return_value
+    if return_value and _needs_gpu_availability_compat():
+        encoded = [[context, [gpu[:4]
+                              for gpu in gpu_list]]
+                   for context, gpu_list in return_value]
+    return orjson.dumps(encoded).decode('utf-8')
+
+
 @register_serializer('realtime_slurm_gpu_availability')
 def serialize_realtime_slurm_gpu_availability(return_value: List[Any]) -> str:
     """Serialize Slurm GPU availability with version compatibility.
 
     The error field (3rd element) was added in API version 35. Strip it
     for old clients that don't recognize it.
+    The parent and fraction fields of each GPU were added in API version 77.
+    Strip them for old clients that don't recognize them.
     """
     if not return_value:
         return orjson.dumps(return_value).decode('utf-8')
     encoded = return_value
+    if _needs_gpu_availability_compat():
+        encoded = [[item[0], [gpu[:4]
+                              for gpu in item[1]], *item[2:]]
+                   for item in encoded]
     remote_api_version = versions.get_remote_api_version()
     if remote_api_version is not None and remote_api_version < 36:
         # Strip error field and filter out error entries for old clients.
         # Old servers never included failed clusters in the response.
         encoded = [
-            item[:2]
-            for item in return_value
-            if len(item) < 3 or item[2] is None
+            item[:2] for item in encoded if len(item) < 3 or item[2] is None
         ]
     return orjson.dumps(encoded).decode('utf-8')
