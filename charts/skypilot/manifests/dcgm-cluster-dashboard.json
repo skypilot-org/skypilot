@@ -85,7 +85,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "avg(avg by (node, gpu, cluster) (DCGM_FI_DEV_GPU_TEMP{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}))",
+          "expr": "avg(avg by (node, gpu, cluster) ((DCGM_FI_DEV_GPU_TEMP{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} or DCGM_FI_DEV_GPU_TEMP_CELSIUS{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"})))",
           "interval": "",
           "legendFormat": "",
           "range": true,
@@ -169,7 +169,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(avg by (node, gpu, cluster) (DCGM_FI_DEV_POWER_USAGE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}))",
+          "expr": "sum(avg by (node, gpu, cluster) ((DCGM_FI_DEV_POWER_USAGE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} or DCGM_FI_DEV_BOARD_POWER_WATTS{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"})))",
           "instant": true,
           "interval": "",
           "legendFormat": "",
@@ -283,7 +283,7 @@
           },
           "editorMode": "code",
           "exemplar": false,
-          "expr": "sum(increase(avg by (node, gpu, cluster) (DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}))[1h]) / 3600000)",
+          "expr": "sum(increase(avg by (node, gpu, cluster) ((DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} or DCGM_FI_DEV_GPU_ENERGY_JOULES_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} * 1000))[1h:])) / 3600000",
           "instant": false,
           "interval": "",
           "legendFormat": "Last 1h",
@@ -296,7 +296,7 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "sum(increase(avg by (node, gpu, cluster) (DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}))[24h]) / 3600000)",
+          "expr": "sum(increase(avg by (node, gpu, cluster) ((DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} or DCGM_FI_DEV_GPU_ENERGY_JOULES_TOTAL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} * 1000))[24h:])) / 3600000",
           "hide": false,
           "instant": false,
           "legendFormat": "Last 24h",
@@ -428,7 +428,7 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "avg by (node, gpu, cluster) (DCGM_FI_DEV_POWER_USAGE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"})",
+          "expr": "avg by (node, gpu, cluster) ((DCGM_FI_DEV_POWER_USAGE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} or DCGM_FI_DEV_BOARD_POWER_WATTS{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}))",
           "interval": "",
           "legendFormat": "{{node}} - GPU {{gpu}}",
           "range": true,
@@ -543,7 +543,7 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "avg by (node, gpu, cluster) (DCGM_FI_DEV_FB_USED{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"})",
+          "expr": "avg by (node, gpu, cluster) ((DCGM_FI_DEV_FB_USED{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} or DCGM_FI_DEV_FB_USED_BYTES{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} / 1048576))",
           "interval": "",
           "legendFormat": "{{node}} - {{modelName}} GPU {{gpu}}",
           "range": true,
@@ -660,7 +660,7 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "avg by (node, gpu, cluster) (DCGM_FI_DEV_FB_USED{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}) / (avg by (node, gpu, cluster) (DCGM_FI_DEV_FB_USED{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}) + avg by (node, gpu, cluster) (DCGM_FI_DEV_FB_FREE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}))",
+          "expr": "avg by (node, gpu, cluster) ((DCGM_FI_DEV_FB_USED{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} or DCGM_FI_DEV_FB_USED_BYTES{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} / 1048576)) / (avg by (node, gpu, cluster) ((DCGM_FI_DEV_FB_USED{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} or DCGM_FI_DEV_FB_USED_BYTES{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} / 1048576)) + avg by (node, gpu, cluster) ((DCGM_FI_DEV_FB_FREE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} or DCGM_FI_DEV_FB_FREE_BYTES{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} / 1048576)))",
           "interval": "",
           "legendFormat": "{{node}} - {{modelName}} GPU {{gpu}}",
           "range": true,
@@ -777,7 +777,7 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "avg by (node, gpu, cluster) (DCGM_FI_DEV_GPU_UTIL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"})",
+          "expr": "avg by (node, gpu, cluster) ((DCGM_FI_DEV_GPU_UTIL{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} or DCGM_FI_DEV_GPU_UTIL_RATIO{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} * 100))",
           "interval": "",
           "legendFormat": "{{node}} - {{modelName}} GPU {{gpu}}",
           "range": true,
@@ -894,7 +894,7 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "avg by (node, gpu, cluster) (DCGM_FI_PROF_PIPE_TENSOR_ACTIVE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"})",
+          "expr": "avg by (node, gpu, cluster) ((DCGM_FI_PROF_PIPE_TENSOR_ACTIVE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} or DCGM_FI_PROF_TENSOR_UTIL_RATIO{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}))",
           "interval": "",
           "legendFormat": "{{node}} - {{modelName}} GPU {{gpu}}",
           "range": true,
@@ -1009,7 +1009,7 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "avg by (node, gpu, cluster) (DCGM_FI_DEV_GPU_TEMP{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"})",
+          "expr": "avg by (node, gpu, cluster) ((DCGM_FI_DEV_GPU_TEMP{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} or DCGM_FI_DEV_GPU_TEMP_CELSIUS{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}))",
           "instant": false,
           "interval": "",
           "legendFormat": "{{node}} - {{modelName}} GPU {{gpu}}",
@@ -1124,7 +1124,7 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "avg by (node, gpu, cluster) (DCGM_FI_DEV_SM_CLOCK{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"}) * 1000000",
+          "expr": "avg by (node, gpu, cluster) ((DCGM_FI_DEV_SM_CLOCK{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} or DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\"} / 1000000)) * 1000000",
           "format": "time_series",
           "interval": "",
           "intervalFactor": 1,
@@ -3099,13 +3099,13 @@
           "type": "prometheus",
           "uid": "prometheus"
         },
-        "definition": "query_result(label_replace(DCGM_FI_DEV_GPU_UTIL, \"host\", \"$1\", \"node\", \"(.*)\") or label_replace(amd_gpu_gfx_activity, \"host\", \"$1\", \"hostname\", \"(.*)\"))",
+        "definition": "query_result(label_replace((DCGM_FI_DEV_GPU_UTIL or DCGM_FI_DEV_GPU_UTIL_RATIO * 100), \"host\", \"$1\", \"node\", \"(.*)\") or label_replace(amd_gpu_gfx_activity, \"host\", \"$1\", \"hostname\", \"(.*)\"))",
         "includeAll": true,
         "label": "Host",
         "multi": true,
         "name": "host",
         "options": [],
-        "query": "query_result(label_replace(DCGM_FI_DEV_GPU_UTIL, \"host\", \"$1\", \"node\", \"(.*)\") or label_replace(amd_gpu_gfx_activity, \"host\", \"$1\", \"hostname\", \"(.*)\"))",
+        "query": "query_result(label_replace((DCGM_FI_DEV_GPU_UTIL or DCGM_FI_DEV_GPU_UTIL_RATIO * 100), \"host\", \"$1\", \"node\", \"(.*)\") or label_replace(amd_gpu_gfx_activity, \"host\", \"$1\", \"hostname\", \"(.*)\"))",
         "refresh": 1,
         "regex": "/host=\"([^\"]+)\"/",
         "type": "query"
@@ -3124,13 +3124,13 @@
           "type": "prometheus",
           "uid": "prometheus"
         },
-        "definition": "query_result(label_replace(DCGM_FI_DEV_GPU_UTIL{node=~\"$host\"}, \"gpu\", \"$1\", \"gpu\", \"(.*)\") or label_replace(amd_gpu_gfx_activity{hostname=~\"$host\"}, \"gpu\", \"$1\", \"gpu_id\", \"(.*)\"))",
+        "definition": "query_result(label_replace((DCGM_FI_DEV_GPU_UTIL{node=~\"$host\"} or DCGM_FI_DEV_GPU_UTIL_RATIO{node=~\"$host\"} * 100), \"gpu\", \"$1\", \"gpu\", \"(.*)\") or label_replace(amd_gpu_gfx_activity{hostname=~\"$host\"}, \"gpu\", \"$1\", \"gpu_id\", \"(.*)\"))",
         "includeAll": true,
         "label": "GPU ID",
         "multi": true,
         "name": "gpu",
         "options": [],
-        "query": "query_result(label_replace(DCGM_FI_DEV_GPU_UTIL{node=~\"$host\"}, \"gpu\", \"$1\", \"gpu\", \"(.*)\") or label_replace(amd_gpu_gfx_activity{hostname=~\"$host\"}, \"gpu\", \"$1\", \"gpu_id\", \"(.*)\"))",
+        "query": "query_result(label_replace((DCGM_FI_DEV_GPU_UTIL{node=~\"$host\"} or DCGM_FI_DEV_GPU_UTIL_RATIO{node=~\"$host\"} * 100), \"gpu\", \"$1\", \"gpu\", \"(.*)\") or label_replace(amd_gpu_gfx_activity{hostname=~\"$host\"}, \"gpu\", \"$1\", \"gpu_id\", \"(.*)\"))",
         "refresh": 1,
         "regex": "/gpu=\"([^\"]+)/",
         "sort": 3,

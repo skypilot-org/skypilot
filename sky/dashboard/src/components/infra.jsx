@@ -1427,11 +1427,12 @@ export function ContextDetails({
     try {
       const grafanaUrl = getGrafanaUrl();
 
-      // Build query to get nodes for specific cluster
+      // Build query to get nodes for specific cluster. dcgm-exporter 4.9.0
+      // renamed DCGM_FI_DEV_GPU_TEMP to DCGM_FI_DEV_GPU_TEMP_CELSIUS.
       const query =
         'query=' +
         encodeURIComponent(
-          `group by (node) (DCGM_FI_DEV_GPU_TEMP{cluster=~"${clusterParam}"} or label_replace(amd_gpu_gfx_activity{cluster=~"${clusterParam}"}, "node", "$1", "hostname", "(.*)"))`
+          `group by (node) (DCGM_FI_DEV_GPU_TEMP{cluster=~"${clusterParam}"} or DCGM_FI_DEV_GPU_TEMP_CELSIUS{cluster=~"${clusterParam}"} or label_replace(amd_gpu_gfx_activity{cluster=~"${clusterParam}"}, "node", "$1", "hostname", "(.*)"))`
         );
 
       const endpoint = `/api/datasources/proxy/1/api/v1/query?${query}`;
