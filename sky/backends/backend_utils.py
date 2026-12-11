@@ -2866,15 +2866,43 @@ def tag_filter_for_cluster(cluster_name: str) -> Dict[str, str]:
     }
 
 
+def query_cluster_node_statuses_from_cloud(
+    handle: 'cloud_vm_ray_backend.CloudVmRayResourceHandle'
+) -> Dict[str, Tuple[Optional[status_lib.ClusterStatus], Optional[str]]]:
+    """Returns each node's status and reason as the cloud reports them now.
+
+    Unlike a status refresh, this skips the SkyPilot runtime health check and
+    changes no cluster record: a node whose instance or pod is running reads
+    UP even if the runtime on it does not respond. It is meant for control
+    decisions, so it asks for terminated nodes too, which on Kubernetes also
+    makes the pod list come from the API server rather than a cache. A None
+    status means the node is terminated or terminating, or (on Kubernetes) an
+    expected pod is missing.
+
+    Raises:
+        exceptions.ClusterStatusFetchingError: the cluster status cannot be
+          fetched from the cloud provider.
+    """
+    node_statuses = _query_cluster_status_via_cloud_api(
+        handle, retry_if_missing=False, non_terminated_only=False)
+    # Re-typed: with non_terminated_only=False a status can be None.
+    return {name: status for name, status in node_statuses.items()}
+
+
 @context_utils.cancellation_guard
 def _query_cluster_status_via_cloud_api(
     handle: 'cloud_vm_ray_backend.CloudVmRayResourceHandle',
     retry_if_missing: bool,
+    non_terminated_only: bool = True,
 ) -> Dict[str, Tuple[status_lib.ClusterStatus, Optional[str]]]:
     """Returns a dict mapping instance/pod name to (status, reason).
 
     For the new provisioner API, keys are instance IDs (e.g., pod names
     on Kubernetes). For the legacy query_status API, keys are str(index).
+
+    non_terminated_only=False (new provisioner API only) also returns
+    terminated instances, with a None status, although the return type does
+    not say so; only query_cluster_node_statuses_from_cloud passes it.
 
     Raises:
         exceptions.ClusterStatusFetchingError: the cluster status cannot be
@@ -2902,6 +2930,7 @@ def _query_cluster_status_via_cloud_api(
                 cluster_name,
                 cluster_name_on_cloud,
                 provider_config,
+                non_terminated_only=non_terminated_only,
                 retry_if_missing=retry_if_missing)
             logger.debug(f'Querying {cloud_name} cluster '
                          f'{cluster_name_in_hint} '
