@@ -1,5 +1,6 @@
 """Unit tests for sky.server.requests.requests module."""
 import asyncio
+import gc
 import json
 import logging
 import os
@@ -2906,6 +2907,29 @@ async def test_listing_does_not_read_request_bodies(isolated_database,
     assert listing[0]['request_body'] == json.dumps(None)
     assert unpickled
     assert stored_body not in unpickled
+
+
+@pytest.mark.asyncio
+async def test_listing_pauses_automatic_collection(isolated_database,
+                                                   monkeypatch):
+    await requests.create_if_not_exists_async(_running_request('list-gc-req'))
+    collection_enabled = []
+    encode_requests = requests.encode_requests
+
+    def recording_encode_requests(rows):
+        collection_enabled.append(gc.isenabled())
+        return encode_requests(rows)
+
+    monkeypatch.setattr(requests, 'encode_requests', recording_encode_requests)
+    assert gc.isenabled()
+
+    listing = orjson.loads(
+        requests.list_requests_json(
+            requests.RequestTaskFilter(fields=requests.DISPLAY_COLUMNS)))
+
+    assert [item['request_id'] for item in listing] == ['list-gc-req']
+    assert collection_enabled == [False]
+    assert gc.isenabled()
 
 
 @pytest.mark.asyncio
