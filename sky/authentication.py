@@ -421,6 +421,17 @@ def setup_verda_authentication(config: Dict[str, Any]) -> Dict[str, Any]:
     return configure_ssh_info(config)
 
 
+def setup_fluence_authentication(config: Dict[str, Any]) -> Dict[str, Any]:
+    """Sets up SSH authentication for Fluence.
+
+    The public key is sent with the instance creation request, so there is
+    nothing to register in the Fluence account.
+    """
+    _, public_key_path = auth_utils.get_or_generate_keys()
+    config['auth']['ssh_public_key'] = public_key_path
+    return configure_ssh_info(config)
+
+
 def setup_fluidstack_authentication(config: Dict[str, Any]) -> Dict[str, Any]:
 
     _, public_key_path = auth_utils.get_or_generate_keys()

@@ -1090,7 +1090,7 @@ ALL_CLOUDS = ('aws', 'azure', 'gcp', 'ibm', 'lambda', 'scp', 'oci',
               'kubernetes', 'runpod', 'vast', 'vsphere', 'cudo', 'fluidstack',
               'paperspace', 'primeintellect', 'do', 'nebius', 'ssh', 'slurm',
               'hyperbolic', 'seeweb', 'shadeform', 'yotta', 'mithril', 'modal',
-              'verda')
+              'verda', 'fluence')
 # END constants used for service catalog.
 
 # The user ID of the SkyPilot system.

@@ -2180,6 +2180,28 @@ Verda |community-badge|
 4. Alternatively, you can set the environment variables :code:`VERDA_CLIENT_ID` and :code:`VERDA_CLIENT_SECRET`.
 5. You are all set! Verda Cloud does not require any additional setup or dependencies.
 
+Fluence |community-badge|
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+`Fluence <https://www.fluence.network/>`_ is a marketplace of GPU virtual machines. To use Fluence with SkyPilot:
+
+1. Log into the `Fluence Console <https://console.fluence.ai/>`__.
+2. Create an API key with the :code:`gpu:read` and :code:`gpu:write` scopes.
+3. Save the key to :code:`~/.fluence/api_key`:
+
+.. code-block:: shell
+
+      mkdir -p ~/.fluence
+      echo "YOUR_API_KEY" > ~/.fluence/api_key
+      chmod 600 ~/.fluence/api_key
+
+4. Alternatively, set the environment variable :code:`FLUENCE_API_KEY`.
+5. You are all set! Fluence does not require any additional setup or dependencies.
+
+Fluence supports on-demand GPU virtual machines with one node per cluster. Instance types are named after their hardware, for example :code:`nvidia-h100-80gb-sxm-8x-128vcpu-1024gb`; use :code:`sky gpus list --infra fluence` to see what is on sale.
+
+The Fluence API key stays on the machine that runs the SkyPilot API server and is never copied to clusters. Because of this, Fluence cannot host controllers, and it cannot run as a worker pool whose jobs controller runs on a remote cluster. Use a consolidated jobs controller if you want Fluence workers in a pool.
+
 
 .. _docker-image:
 
