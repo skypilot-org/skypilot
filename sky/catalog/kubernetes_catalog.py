@@ -11,6 +11,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from sky import check as sky_check
 from sky import clouds as sky_clouds
+from sky import exceptions
 from sky import sky_logging
 from sky import skypilot_config
 from sky.adaptors import common as adaptors_common
@@ -155,7 +156,9 @@ def list_accelerator_parents() -> Set[str]:
     A source may list only the parts of an accelerator, e.g., the MIG slices
     of a GPU whose every unit is partitioned, so list_accelerators() lists the
     parts but not the accelerator. A context known to be unreachable, or whose
-    credentials are invalid, is skipped, as in list_accelerators_in_contexts().
+    nodes cannot be read, is skipped, as in list_accelerators_in_contexts().
+    The node reads are request-cached, so after list_accelerators() in the
+    same request this sends no Kubernetes API requests.
     """
     if not plugin_extensions.AcceleratorSource.is_registered():
         return set()
@@ -167,11 +170,15 @@ def list_accelerator_parents() -> Set[str]:
             continue
         if kubernetes_utils.known_unreachable_reason(context) is not None:
             continue
-        if not kubernetes_utils.check_credentials(context,
-                                                  cloud='kubernetes')[0]:
+        try:
+            parts = list_accelerator_parts(context)
+        except (kubernetes.max_retry_error(), kubernetes.api_exception(),
+                kubernetes.config_exception(),
+                exceptions.KubeAPIUnreachableError) as e:
+            logger.debug(f'Skipping Kubernetes context {context!r}: failed to '
+                         f'read nodes: {e}')
             continue
-        parents.update(
-            parent for parent, _ in list_accelerator_parts(context).values())
+        parents.update(parent for parent, _ in parts.values())
     return parents
 
 
