@@ -1610,7 +1610,7 @@ function UsersTable({
   });
   const [editingUserId, setEditingUserId] = useState(null);
   const [currentEditingRole, setCurrentEditingRole] = useState('');
-  // A role change waiting for confirmation: { userId, role, accounts }.
+  // A role change waiting for confirmation: { userId, role, accounts, resolve }.
   const [roleChangeConfirm, setRoleChangeConfirm] = useState(null);
 
   // Multi-select state for batch operations on users.
@@ -2270,18 +2270,28 @@ function UsersTable({
       setCreateError(new Error('User ID or role is missing.'));
       return;
     }
-    // Service accounts above the new role keep it: let the admin review them.
-    const tokens = await getServiceAccountTokens().catch(() => []);
-    const accounts = serviceAccountsAboveRole(
-      tokens,
-      [userId],
-      currentEditingRole
-    );
-    if (accounts.length > 0) {
-      setRoleChangeConfirm({ userId, role: currentEditingRole, accounts });
-      return;
+    if (await confirmRoleChange(userId, currentEditingRole)) {
+      await saveRole(userId, currentEditingRole);
+    } else {
+      handleCancelEdit();
     }
-    await saveRole(userId, currentEditingRole);
+  };
+
+  // Service accounts above the new role keep it: let the admin review them.
+  // Resolves true to go ahead, false if cancelled. Plugin role cells go
+  // through this too.
+  const confirmRoleChange = async (userId, role) => {
+    const tokens = await getServiceAccountTokens().catch(() => []);
+    const accounts = serviceAccountsAboveRole(tokens, [userId], role);
+    if (accounts.length === 0) return true;
+    return new Promise((resolve) =>
+      setRoleChangeConfirm({ userId, role, accounts, resolve })
+    );
+  };
+
+  const closeRoleChangeConfirm = (confirmed) => {
+    roleChangeConfirm?.resolve(confirmed);
+    setRoleChangeConfirm(null);
   };
 
   const saveRole = async (userId, role) => {
@@ -2718,8 +2728,11 @@ function UsersTable({
                             user,
                             canEdit:
                               currentUserRole === 'admin' && !isSystemUser,
-                            setBaseRole: (role) =>
-                              updateUserRole(user.userId, role),
+                            setBaseRole: async (role) => {
+                              if (await confirmRoleChange(user.userId, role)) {
+                                await updateUserRole(user.userId, role);
+                              }
+                            },
                           }}
                         >
                           <div className="flex items-center gap-2">
@@ -2938,7 +2951,7 @@ function UsersTable({
       <Dialog
         open={roleChangeConfirm !== null}
         onOpenChange={(open) => {
-          if (!open) setRoleChangeConfirm(null);
+          if (!open) closeRoleChangeConfirm(false);
         }}
       >
         <DialogContent className="sm:max-w-md">
@@ -2960,19 +2973,12 @@ function UsersTable({
           <DialogFooter>
             <Button
               variant="outline"
-              onClick={() => {
-                setRoleChangeConfirm(null);
-                handleCancelEdit();
-              }}
+              onClick={() => closeRoleChangeConfirm(false)}
             >
               Cancel
             </Button>
             <Button
-              onClick={() => {
-                const { userId, role } = roleChangeConfirm;
-                setRoleChangeConfirm(null);
-                saveRole(userId, role);
-              }}
+              onClick={() => closeRoleChangeConfirm(true)}
               className="bg-sky-solid text-white hover:bg-sky-solid-hover"
             >
               Change role
