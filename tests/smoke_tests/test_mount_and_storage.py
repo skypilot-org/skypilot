@@ -1110,6 +1110,10 @@ def test_ignore_exclusions(generic_cloud: str, ignore_file: str):
             '.cfg/other.yaml',  # Excluded only by .skyignore
         ]
 
+        # Negation is checked for .gitignore: *.log is excluded, one is kept.
+        if ignore_file == constants.GIT_IGNORE_FILE:
+            files.append('important.log')
+
         # Create directories
         for dir_name in dirs:
             os.makedirs(os.path.join(temp_dir, dir_name), exist_ok=True)
@@ -1130,8 +1134,9 @@ exclude.py
 /exclude_dir
 /nested/exclude_subdir
 """
+        if ignore_file == constants.GIT_IGNORE_FILE:
+            ignore_content += '!important.log\n'
         if ignore_file == constants.SKY_IGNORE_FILE:
-            # The rsync .gitignore path does not support negation.
             ignore_content += """
 # Re-include JSON files, including paths inside hidden directories
 *.json
