@@ -1,11 +1,15 @@
 # Smoke tests for SkyPilot
 # Default options are set in pyproject.toml
+# Each test launches real cloud clusters. Run one test or a few with -k while
+# developing, and use the /smoke-test PR comment to run the suite in CI.
+# See docs/source/developers/CONTRIBUTING.md, which also covers cleaning up
+# after an interrupted run.
 # Example usage:
-# Run all tests except for AWS and Lambda Cloud
-# > pytest tests/test_smoke.py
+# Run the whole suite (asks for confirmation unless the flag is given)
+# > pytest tests/test_smoke.py --run-all-smoke-tests
 #
-# Terminate failed clusters after test finishes
-# > pytest tests/test_smoke.py --terminate-on-failure
+# Keep failed clusters for debugging (the default is to tear them down)
+# > pytest tests/test_smoke.py::test_minimal --no-terminate-on-failure
 #
 # Re-run last failed tests
 # > pytest --lf
