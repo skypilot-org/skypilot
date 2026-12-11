@@ -68,6 +68,9 @@ _DEFAULT_SETUP_COMMAND_TIMEOUT = 1800
 # has no sshd and it could not be installed.
 NO_SSHD_MARKER = 'WARNING: sshd is not installed in this image'
 _DEFAULT_FILE_MOUNT_TIMEOUT = 600
+# Most per-node setup threads only wait on SSH, so the pool grows with the
+# node count up to this cap. Not yet measured on large clusters.
+_MAX_NODE_SETUP_THREADS = 64
 
 
 def _timeout_from_config(key: str, default: int) -> Optional[int]:
@@ -468,6 +471,16 @@ class SSHThreadPoolExecutor(futures.ThreadPoolExecutor):
         return False
 
 
+def _node_setup_threads(provider_name: str, num_nodes: int) -> int:
+    """Threads for per-node setup: one per node, up to a cap.
+
+    Never fewer than get_parallel_threads(), so no cloud gets fewer threads
+    than before.
+    """
+    return max(subprocess_utils.get_parallel_threads(provider_name),
+               min(num_nodes, _MAX_NODE_SETUP_THREADS))
+
+
 def _parallel_ssh_with_cache(func,
                              cluster_name: str,
                              stage_name: str,
@@ -475,15 +488,13 @@ def _parallel_ssh_with_cache(func,
                              cluster_info: common.ClusterInfo,
                              ssh_credentials: Dict[str, Any],
                              max_workers: Optional[int] = None) -> List[Any]:
+    runners = provision.get_command_runners(cluster_info.provider_name,
+                                            cluster_info, **ssh_credentials)
     if max_workers is None:
-        # Not using the default value of `max_workers` in ThreadPoolExecutor,
-        # as 32 is too large for some machines.
-        max_workers = subprocess_utils.get_parallel_threads(
-            cluster_info.provider_name)
+        max_workers = _node_setup_threads(cluster_info.provider_name,
+                                          len(runners))
     with SSHThreadPoolExecutor(max_workers=max_workers) as pool:
         results = []
-        runners = provision.get_command_runners(cluster_info.provider_name,
-                                                cluster_info, **ssh_credentials)
         # instance_ids is guaranteed to be in the same order as runners.
         instance_ids = cluster_info.instance_ids()
         for i, runner in enumerate(runners):
@@ -844,8 +855,8 @@ def start_ray_on_worker_nodes(cluster_name: str, no_restart: bool,
             source_bashrc=True,
             timeout=_setup_command_timeout())
 
-    num_threads = subprocess_utils.get_parallel_threads(
-        cluster_info.provider_name)
+    num_threads = _node_setup_threads(cluster_info.provider_name,
+                                      len(worker_runners))
     results = subprocess_utils.run_in_parallel(
         _setup_ray_worker, list(zip(worker_runners, cache_ids)), num_threads)
     for returncode, stdout, stderr in results:
