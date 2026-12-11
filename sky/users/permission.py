@@ -484,8 +484,10 @@ class PermissionService:
         # event loop by `probably_has_role`, which must not touch the enforcer.
         self._role_seen: Set[str] = set()
         # When this worker may next reload on an unrecognized principal's
-        # behalf, and the lock guarding it. See `_probe_unknown_principal`.
+        # behalf, whether its last such reload failed, and the lock guarding
+        # them. See `_probe_unknown_principal`.
         self._probe_cooldown_until: float = 0.0
+        self._probe_reload_failed = False
         self._probe_lock = threading.Lock()
         # Queued repairs, the worker draining them, and the lock over both --
         # started on first use so importing this module (the CLI does) never
@@ -1233,8 +1235,12 @@ class PermissionService:
 
         Only the database distinguishes "assigned elsewhere" from "never
         seeded", so pay for one load -- bounded per principal by TTL and per
-        worker by `_PROBE_DUTY_CYCLE`. A failed reload answers "no roles" (the
-        caller denies): raising would leave the middleware with a bare 500.
+        worker by `_PROBE_DUTY_CYCLE`. The worker bound yields to a stored
+        version newer than the model, since the reload behind it may predate
+        this principal's role: at most one rebuild per policy change, counted
+        in the bound, and never after a failed reload or behind a running
+        rebuild. A failed reload answers "no roles" (the caller denies):
+        raising would leave the middleware with a bare 500.
         """
         roles = lambda: self._ensure_enforcer().get_roles_for_user(user_id)
         if not _take_ttl_permit(self._no_role_probe_cache, user_id,
@@ -1242,25 +1248,42 @@ class PermissionService:
                                 _NO_ROLE_PROBE_CACHE_MAX):
             return roles()
         with self._probe_lock:
-            if time.time() < self._probe_cooldown_until:
-                # Another principal's probe is paying for the whole worker
-                # right now. Theirs refreshes the model this one reads.
-                return roles()
-            self._probe_cooldown_until = float('inf')
+            cooling = time.time() < self._probe_cooldown_until
+            if not cooling:
+                self._probe_cooldown_until = float('inf')
+        if cooling and (self._probe_reload_failed or
+                        not self._policy_version_moved()):
+            return roles()
         started = time.time()
         try:
-            self._load_policy_no_lock()
+            if cooling:
+                self._load_policy_no_lock(blocking=False)
+            else:
+                self._load_policy_no_lock()
         except Exception as e:  # pylint: disable=broad-except
+            self._probe_reload_failed = True
             logger.warning(f'Policy reload for unrecognized principal '
                            f'{user_id} failed; treating them as role-less: '
                            f'{common_utils.format_exception(e)}')
             return []
+        else:
+            self._probe_reload_failed = False
         finally:
             elapsed = time.time() - started
             with self._probe_lock:
-                self._probe_cooldown_until = time.time() + elapsed * (
-                    1.0 / _PROBE_DUTY_CYCLE - 1.0)
+                until = time.time() + elapsed * (1.0 / _PROBE_DUTY_CYCLE - 1.0)
+                if not cooling or until > self._probe_cooldown_until:
+                    self._probe_cooldown_until = until
         return roles()
+
+    def _policy_version_moved(self) -> bool:
+        """Whether the stored version is known to be past this model's."""
+        state = self._policy_version
+        if (state is None or state.enforcer is not self._ensure_enforcer() or
+                state.reload_lock.locked()):
+            return False
+        version = state.read()
+        return version is not None and not state.is_loaded(version)
 
     def _schedule_role_repair(self,
                               user_id: str,
@@ -1811,11 +1834,14 @@ class PermissionService:
                 return True
         return False
 
-    def _load_policy_no_lock(self, known_version: Optional[int] = None):
+    def _load_policy_no_lock(self,
+                             known_version: Optional[int] = None,
+                             blocking: bool = True):
         """Load policy from storage, unless its stored version is unchanged.
 
         `known_version` is a version read before this call, used if this
         process cannot read one, so the load is still labelled and converges.
+        `blocking=False` skips the load instead of waiting for another one.
         """
         enforcer = self._ensure_enforcer()
         state = self._policy_version
@@ -1824,7 +1850,9 @@ class PermissionService:
             return
         if state.is_loaded(state.read()):
             return
-        with state.reload_lock:
+        if not state.reload_lock.acquire(blocking=blocking):
+            return
+        try:
             # Read before loading, so a write that lands during the load moves
             # the version past it and the next call loads again.
             version = state.read()
@@ -1837,6 +1865,8 @@ class PermissionService:
             _swap_enforcer(enforcer, casbin.Enforcer(_MODEL_PATH,
                                                      state.adapter), state,
                            version)
+        finally:
+            state.reload_lock.release()
 
     def _local_write(self) -> ContextManager:
         """Hold while changing the in-memory model through the enforcer API.
