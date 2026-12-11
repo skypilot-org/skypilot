@@ -3225,7 +3225,9 @@ def get_allowed_clouds(workspace: str) -> List[str]:
             key=_get_allowed_clouds_key(workspace)).first()
     if row:
         return json.loads(row.value)
-    return []
+    # Nothing recorded yet: return the stale marker (sky.check), which unlike
+    # `[]` matches no config, so the next read refreshes.
+    return ['<stale>']
 
 
 @metrics_lib.time_me
@@ -3250,7 +3252,9 @@ def set_allowed_clouds(allowed_clouds: List[str], workspace: str) -> None:
 
 
 def _get_allowed_clouds_key(workspace: str) -> str:
-    return _ALLOWED_CLOUDS_KEY_PREFIX + workspace
+    # Per user like the enabled clouds rows: one user's refresh must not mark
+    # the config as applied for another user's rows.
+    return _scope_config_key_to_user(_ALLOWED_CLOUDS_KEY_PREFIX + workspace)
 
 
 @metrics_lib.time_me
