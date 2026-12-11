@@ -3,6 +3,7 @@ import contextvars
 import time
 
 import pytest
+from sqlalchemy import orm
 
 from sky import clouds as sky_clouds
 from sky import dag as dag_lib
@@ -34,6 +35,14 @@ def _fresh_db(tmp_path, monkeypatch):
             ),
         ),
     )
+
+
+def _allowed_clouds_recorded(workspace):
+    """Whether any allowed_clouds row was written (a stale marker included)."""
+    with orm.Session(global_user_state._db_manager.get_engine()) as session:  # pylint: disable=protected-access
+        return session.query(global_user_state.config_table).filter_by(
+            key=global_user_state._get_allowed_clouds_key(  # pylint: disable=protected-access
+                workspace)).first() is not None
 
 
 def _common_mocks(monkeypatch):
@@ -380,7 +389,7 @@ def test_readable_workspace_is_checked_without_persisting(
     }
     assert not writes
     assert global_user_state.get_cached_check_results('ws-ro') == {}
-    assert global_user_state.get_allowed_clouds('ws-ro') == []
+    assert not _allowed_clouds_recorded('ws-ro')
 
 
 def test_readable_workspace_cannot_be_persisted(tmp_path, monkeypatch):
@@ -439,7 +448,7 @@ def test_refresh_for_a_reader_returns_fresh_clouds_without_persisting(
     assert [repr(c) for c in enabled] == [repr(sky_clouds.AWS())]
     assert not writes
     assert global_user_state.get_cached_check_results('ws-ro') == {}
-    assert global_user_state.get_allowed_clouds('ws-ro') == []
+    assert not _allowed_clouds_recorded('ws-ro')
 
 
 def test_refresh_for_a_writer_still_persists(tmp_path, monkeypatch):
@@ -451,7 +460,8 @@ def test_refresh_for_a_writer_still_persists(tmp_path, monkeypatch):
     with skypilot_config.local_active_workspace_ctx('default'):
         sky_check.get_cached_enabled_clouds_or_refresh(CloudCapability.COMPUTE)
 
-    assert writes == ['default']
+    # No allowed_clouds row yet, so every capability is refreshed.
+    assert writes == ['default'] * len(CloudCapability)
     assert global_user_state.get_cached_check_results('default') != {}
 
 
@@ -538,7 +548,7 @@ def test_recheck_for_a_reader_returns_without_persisting(tmp_path, monkeypatch):
     assert enabled == {repr(sky_clouds.GCP())}
     assert not writes
     assert global_user_state.get_cached_check_results('ws-ro') == {}
-    assert global_user_state.get_allowed_clouds('ws-ro') == []
+    assert not _allowed_clouds_recorded('ws-ro')
 
 
 def test_recheck_for_a_writer_still_persists(tmp_path, monkeypatch):
@@ -774,9 +784,7 @@ def test_lowercase_allowed_clouds_do_not_force_a_refresh(tmp_path, monkeypatch):
     runs = _probes(monkeypatch, {repr(sky_clouds.AWS())})
 
     with skypilot_config.local_active_workspace_ctx('default'):
-        sky_check.check_capabilities(quiet=True,
-                                     workspace='default',
-                                     capabilities=[CloudCapability.COMPUTE])
+        sky_check.check_capabilities(quiet=True, workspace='default')
         assert global_user_state.get_allowed_clouds('default') == ['AWS', 'GCP']
         runs.clear()
         enabled = sky_check.get_cached_enabled_clouds_or_refresh(
@@ -1114,3 +1122,151 @@ def test_kubernetes_contexts_unreadable_cache_checks_every_context(
     assert result['default'] == {
         repr(sky_clouds.Kubernetes()): [CloudCapability.COMPUTE]
     }
+
+
+def test_allowed_clouds_change_refreshes_every_capability(
+        tmp_path, monkeypatch):
+    _fresh_db(tmp_path, monkeypatch)
+    cached_enabled_clouds = global_user_state.get_cached_enabled_clouds
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr(global_user_state, 'get_cached_enabled_clouds',
+                        cached_enabled_clouds)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    runs = _probes(monkeypatch, {'AWS', 'GCP'})
+    # Both rows were cached before GCP was added to allowed_clouds.
+    for capability in (CloudCapability.COMPUTE, CloudCapability.STORAGE):
+        global_user_state.set_enabled_clouds(['AWS'], capability, 'default')
+    global_user_state.set_allowed_clouds(['AWS'], 'default')
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None:
+                        (['AWS', 'GCP']
+                         if keys == ('allowed_clouds',) else default_value))
+
+    with skypilot_config.local_active_workspace_ctx('default'):
+        compute = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.COMPUTE)
+        probe_runs = len(runs)
+        storage = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.STORAGE)
+
+    assert sorted(repr(c) for c in compute) == ['AWS', 'GCP']
+    # The compute refresh recorded the new config, so storage must have
+    # been refreshed along with it.
+    assert sorted(repr(c) for c in storage) == ['AWS', 'GCP']
+    assert len(runs) == probe_runs
+
+
+def test_single_capability_check_does_not_record_allowed_clouds(
+        tmp_path, monkeypatch):
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    _probes(monkeypatch, {'AWS', 'GCP'})
+    global_user_state.set_allowed_clouds(['AWS'], 'default')
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None:
+                        (['AWS', 'GCP']
+                         if keys == ('allowed_clouds',) else default_value))
+
+    sky_check.check_capability(CloudCapability.COMPUTE,
+                               quiet=True,
+                               workspace='default')
+
+    # Storage was not refreshed, so the config change is still pending.
+    assert global_user_state.get_allowed_clouds('default') == ['<stale>']
+
+
+def test_allowed_clouds_change_refreshes_every_user_with_submit_as_user(
+        tmp_path, monkeypatch):
+    """One user's refresh must not mark the change applied for another."""
+    real_get_cached_enabled_clouds = global_user_state.get_cached_enabled_clouds
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr('sky.global_user_state.get_cached_enabled_clouds',
+                        real_get_cached_enabled_clouds)
+    monkeypatch.setattr(global_user_state, '_slurm_submit_as_user_enabled',
+                        lambda: True)
+    user = [models.User(id='alice-id', name='alice')]
+    monkeypatch.setattr('sky.utils.common_utils.get_current_user',
+                        lambda: user[0])
+    config = {'allowed_clouds': ['aws', 'gcp']}
+    monkeypatch.setattr(
+        'sky.skypilot_config.get_nested',
+        lambda keys, default_value=None: config['allowed_clouds']
+        if keys == ('allowed_clouds',) else default_value)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    _probes(monkeypatch, {repr(sky_clouds.AWS()), repr(sky_clouds.GCP())})
+    with skypilot_config.local_active_workspace_ctx('default'):
+        for name in ('alice', 'bob'):
+            user[0] = models.User(id=f'{name}-id', name=name)
+            sky_check.check_capabilities(quiet=True, workspace='default')
+
+        # The admin removes gcp; alice reads first.
+        config['allowed_clouds'] = ['aws']
+        user[0] = models.User(id='alice-id', name='alice')
+        alice = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.COMPUTE)
+        user[0] = models.User(id='bob-id', name='bob')
+        bob = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.COMPUTE)
+
+    assert [repr(c) for c in alice] == ['AWS']
+    assert [repr(c) for c in bob] == ['AWS']
+
+
+def test_full_check_records_allowed_clouds_after_the_cached_clouds(
+        tmp_path, monkeypatch):
+    """While a check probes, reads must still see the config as pending."""
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None:
+                        (['AWS', 'GCP']
+                         if keys == ('allowed_clouds',) else default_value))
+    global_user_state.set_allowed_clouds(['AWS'], 'default')
+    seen_while_probing = []
+
+    def _run(func, combinations, *args, **kwargs):
+        del func, args, kwargs
+        seen_while_probing.append(
+            global_user_state.get_allowed_clouds('default'))
+        return [
+            (capability, True, 'checked') for _, capability, _ in combinations
+        ]
+
+    monkeypatch.setattr('sky.utils.subprocess_utils.run_in_parallel', _run)
+    monkeypatch.setattr(sky_check, '_print_checked_cloud',
+                        lambda *args, **kwargs: None)
+    monkeypatch.setattr(sky_check, '_summary_message',
+                        lambda *args, **kwargs: '')
+
+    sky_check.check_capabilities(quiet=True, workspace='default')
+
+    assert seen_while_probing == [['AWS']]
+    assert global_user_state.get_allowed_clouds('default') == ['AWS', 'GCP']
+
+
+def test_unrecorded_allowed_clouds_still_refresh_under_an_empty_config(
+        tmp_path, monkeypatch):
+    """A missing record must not read as `[]`, a valid config."""
+    real_get_cached_enabled_clouds = global_user_state.get_cached_enabled_clouds
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr('sky.global_user_state.get_cached_enabled_clouds',
+                        real_get_cached_enabled_clouds)
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None: []
+                        if keys == ('allowed_clouds',) else default_value)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    _probes(monkeypatch, {repr(sky_clouds.AWS())})
+    # Cached before the allowed_clouds record existed for this key, e.g.
+    # under the workspace-wide key before it became per user.
+    global_user_state.set_enabled_clouds(['AWS'], CloudCapability.COMPUTE,
+                                         'default')
+
+    with skypilot_config.local_active_workspace_ctx('default'):
+        enabled = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.COMPUTE)
+
+    assert not enabled
