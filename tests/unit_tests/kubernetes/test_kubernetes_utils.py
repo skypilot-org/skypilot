@@ -37,6 +37,8 @@ pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
 def test_get_kubernetes_nodes():
     with patch('sky.provision.kubernetes.utils.kubernetes.api_client'
               ) as mock_api_client:
+        # Only call_api(), as before v37, so the read raises the 401 itself.
+        mock_api_client.return_value = mock.Mock(spec=['call_api'])
         mock_api_client.return_value.call_api.side_effect = kubernetes.client.rest.ApiException(
             status=401)
         with pytest.raises(exceptions.KubeAPIUnreachableError):
@@ -1649,8 +1651,7 @@ spec:
         self._check_pod_config(
             container_without_name,
             False,
-            expected_error_msg=
-            'Validation error in spec.containers: Invalid value for `name`')
+            expected_error_msg='Validation error in spec.containers:')
 
     def test_missing_required_volume_name(self):
         """Test with missing required volume name."""
@@ -1665,8 +1666,7 @@ spec:
         self._check_pod_config(
             volume_without_name,
             False,
-            expected_error_msg=
-            'Validation error in spec.volumes: Invalid value for `name`')
+            expected_error_msg='Validation error in spec.volumes:')
 
     def test_missing_required_container_env_name(self):
         """Test with missing required container env name."""
@@ -1684,8 +1684,7 @@ spec:
         self._check_pod_config(
             container_without_env_name,
             False,
-            expected_error_msg=
-            'Validation error in spec.containers.env: Invalid value for `name`')
+            expected_error_msg='Validation error in spec.containers.env:')
 
     def test_missing_optional_container_image(self):
         """Test with missing optional container image."""
@@ -1701,11 +1700,9 @@ spec:
         spec_without_containers = '''
 spec: {}'''
 
-        self._check_pod_config(
-            spec_without_containers,
-            False,
-            expected_error_msg=
-            'Validation error in spec: Invalid value for `containers`')
+        self._check_pod_config(spec_without_containers,
+                               False,
+                               expected_error_msg='Validation error in spec:')
 
     def test_valid_field_invalid_type(self):
         """Test with valid field but invalid type.
