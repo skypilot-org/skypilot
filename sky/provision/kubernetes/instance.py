@@ -6,9 +6,10 @@ import functools
 import json
 import re
 import sys
+import threading
 import time
-from typing import (Any, Callable, Dict, List, Mapping, NamedTuple, Optional,
-                    Set, Tuple, Type, TYPE_CHECKING, Union)
+from typing import (Any, Callable, Dict, Iterable, List, Mapping, NamedTuple,
+                    Optional, Set, Tuple, Type, TYPE_CHECKING, Union)
 
 import pydantic
 
@@ -3239,6 +3240,18 @@ def _force_delete_pod(namespace: str, context: Optional[str],
         resource_name=pod_name)
 
 
+def _graceful_delete_pod(namespace: str, context: Optional[str],
+                         pod_name: str) -> None:
+    """Issue a graceful delete using the pod's terminationGracePeriodSeconds."""
+    kubernetes_utils.delete_k8s_resource_with_retry(
+        delete_func=lambda: kubernetes.core_api(context).delete_namespaced_pod(
+            name=pod_name,
+            namespace=namespace,
+            _request_timeout=config_lib.DELETION_TIMEOUT),
+        resource_type='pod',
+        resource_name=pod_name)
+
+
 def _wait_for_pod_gone(namespace: str, context: Optional[str],
                        pod_name: str) -> bool:
     """Polls until the pod object is gone. False if it is still there."""
@@ -3261,8 +3274,64 @@ def _wait_for_pod_gone(namespace: str, context: Optional[str],
     return False
 
 
-def _delete_pod(namespace: str, context: Optional[str], pod_name: str,
-                graceful: bool) -> None:
+def _wait_for_pods_gone(namespace: str, context: Optional[str],
+                        label_selector: str,
+                        pod_names: Iterable[str]) -> List[str]:
+    """Polls by label_selector until all ``pod_names`` are gone.
+
+    Returns the sorted subset of ``pod_names`` still present after
+    ``_TIMEOUT_FOR_POD_TERMINATION`` seconds (empty list if all disappeared).
+    """
+    remaining = set(pod_names)
+    if not remaining:
+        return []
+    start_time = time.monotonic()
+    while time.monotonic() - start_time < _TIMEOUT_FOR_POD_TERMINATION:
+        try:
+            live_pods = reads.core_api(
+                context, consistency=reads.FRESH).list_namespaced_pod(
+                    namespace,
+                    label_selector=label_selector,
+                    _request_timeout=kubernetes.API_TIMEOUT).items
+            remaining &= {pod.metadata.name for pod in live_pods}
+            if not remaining:
+                return []
+        except (kubernetes.api_exception(),
+                kubernetes.urllib3_http_error()) as e:
+            # A transient API error should not short-circuit the wait into a
+            # force delete; keep polling until the timeout.
+            logger.debug(f'Error while waiting for pods {sorted(remaining)} to '
+                         f'terminate: {e}')
+        time.sleep(POLL_INTERVAL)
+    return sorted(remaining)
+
+
+def _wait_and_force_delete_pods(namespace: str, context: Optional[str],
+                                label_selector: str,
+                                pod_names: Iterable[str]) -> None:
+    """Wait for gracefully-deleted pods under one shared deadline.
+
+    Force-deletes any pods that remain after ``_TIMEOUT_FOR_POD_TERMINATION``.
+    """
+    still_present = _wait_for_pods_gone(namespace, context, label_selector,
+                                        pod_names)
+    if not still_present:
+        return
+    logger.warning(f'Pods {still_present} did not finish terminating within '
+                   f'{_TIMEOUT_FOR_POD_TERMINATION}s. Force deleting them - '
+                   'devices held by the pods may have to be reclaimed by their '
+                   'driver before they can be used again.')
+    num_threads = max(1, min(_NUM_THREADS, len(still_present)))
+    subprocess_utils.run_in_parallel(
+        lambda pod_name: _force_delete_pod(namespace, context, pod_name),
+        still_present, num_threads)
+
+
+def _delete_pod(namespace: str,
+                context: Optional[str],
+                pod_name: str,
+                graceful: bool,
+                wait: bool = True) -> None:
     """Deletes a pod, optionally waiting for the kubelet to finish with it.
 
     A zero grace period removes the pod object from etcd immediately, without
@@ -3282,18 +3351,19 @@ def _delete_pod(namespace: str, context: Optional[str], pod_name: str,
     bounded (and independent of ``terminationGracePeriodSeconds``) so that a
     pod the container runtime cannot stop still cannot hang teardown: on
     timeout we fall back to the force delete.
+
+    Callers tearing down a group of pods should pass ``wait=False`` when
+    issuing deletes in parallel and then call ``_wait_and_force_delete_pods``
+    once for the whole group so pod-group finalizers do not deadlock when the
+    pod count exceeds the thread pool size.
     """
     if not graceful:
         _force_delete_pod(namespace, context, pod_name)
         return
 
-    kubernetes_utils.delete_k8s_resource_with_retry(
-        delete_func=lambda: kubernetes.core_api(context).delete_namespaced_pod(
-            name=pod_name,
-            namespace=namespace,
-            _request_timeout=config_lib.DELETION_TIMEOUT),
-        resource_type='pod',
-        resource_name=pod_name)
+    _graceful_delete_pod(namespace, context, pod_name)
+    if not wait:
+        return
 
     if _wait_for_pod_gone(namespace, context, pod_name):
         return
@@ -3309,13 +3379,17 @@ def _terminate_node(namespace: str,
                     context: Optional[str],
                     pod_name: str,
                     is_head: bool = False,
-                    has_resource_claims: bool = False) -> None:
+                    has_resource_claims: bool = False,
+                    wait_for_deletion: bool = True) -> None:
     """Terminate a pod and its associated services.
 
     Args:
         has_resource_claims: whether the pod requests DRA devices, in which
             case it is deleted gracefully rather than force deleted. See
             ``_delete_pod``.
+        wait_for_deletion: whether to block until a gracefully deleted pod
+            disappears before returning. Multi-pod callers pass False and wait
+            for all claim-holding pods together after issuing all deletes.
     """
     logger.debug(f'terminate_instances: namespace: {namespace}, context: '
                  f'{context}, pod_name: {pod_name}, is_head: {is_head}')
@@ -3331,7 +3405,11 @@ def _terminate_node(namespace: str,
     # Note - delete pod after all other resources are deleted.
     # This is to ensure there are no leftover resources if this down is run
     # from within the pod, e.g., for autodown.
-    _delete_pod(namespace, context, pod_name, graceful=has_resource_claims)
+    _delete_pod(namespace,
+                context,
+                pod_name,
+                graceful=has_resource_claims,
+                wait=wait_for_deletion)
 
 
 def _terminate_deployment(cluster_name: str, namespace: str,
@@ -3391,21 +3469,59 @@ def terminate_instances(
         # Without this, KAI evicts the head as a gang below its minMember.
         kai.set_gang_size(context, namespace, cluster_name_on_cloud, 1)
 
+    pods_to_terminate = [(pod_name, pod)
+                         for pod_name, pod in pods.items()
+                         if not (_is_head(pod) and worker_only)]
+
+    graceful_deleted: List[str] = []
+    graceful_deleted_lock = threading.Lock()
+
     def _terminate_pod_thread(pod_info):
         pod_name, pod = pod_info
-        if _is_head(pod) and worker_only:
-            return
+        has_claims = _pod_has_resource_claims(pod)
         logger.debug(f'Terminating instance {pod_name}: {pod}')
         _terminate_node(namespace,
                         context,
                         pod_name,
                         is_head=_is_head(pod),
-                        has_resource_claims=_pod_has_resource_claims(pod))
+                        has_resource_claims=has_claims,
+                        wait_for_deletion=False)
+        if has_claims:
+            with graceful_deleted_lock:
+                graceful_deleted.append(pod_name)
 
-    # Run pod termination in parallel
-    num_threads = max(1, min(_NUM_THREADS, len(pods)))
-    subprocess_utils.run_in_parallel(_terminate_pod_thread, list(pods.items()),
-                                     num_threads)
+    # Phase 1: delete services and issue pod deletes for every pod up front
+    # without waiting. Blocking per-pod inside the thread pool deadlocks
+    # pod-group schedulers (e.g. Kueue) whose finalizer stays on every pod
+    # until all pods in the group are terminating, whenever the pod count
+    # exceeds the thread pool size.
+    # Phase 2 runs in finally so pods whose graceful delete already succeeded
+    # still get their shared wait + force-delete fallback even if another pod
+    # fails in Phase 1 (filter_pods excludes terminating pods on retry).
+    phase1_failed = False
+    try:
+        if pods_to_terminate:
+            num_threads = max(1, min(_NUM_THREADS, len(pods_to_terminate)))
+            subprocess_utils.run_in_parallel(_terminate_pod_thread,
+                                             pods_to_terminate, num_threads)
+    except Exception:
+        phase1_failed = True
+        raise
+    finally:
+        if graceful_deleted:
+            label_selector = kubernetes_utils.to_label_selector(
+                ray_tag_filter(cluster_name_on_cloud))
+            try:
+                _wait_and_force_delete_pods(namespace, context, label_selector,
+                                            graceful_deleted)
+            except Exception as e:  # pylint: disable=broad-except
+                if phase1_failed:
+                    logger.warning(
+                        f'Failed to wait/force-delete pods '
+                        f'{graceful_deleted} after partial teardown failure: '
+                        f'{e}')
+                else:
+                    raise
 
     if not worker_only:
         # Cleanup all services by label selector as a fallback.
