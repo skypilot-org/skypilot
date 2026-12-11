@@ -553,11 +553,13 @@ def _merge_node_selector_terms(
                 continue
             if isinstance(val, list):
                 for item in val:
-                    clauses.append(
-                        (field, 'list', json.dumps(item, sort_keys=True)))
+                    clauses.append((field, 'list',
+                                    json.dumps(item,
+                                               sort_keys=True,
+                                               default=repr)))
             else:
-                clauses.append((field, 'scalar', json.dumps(val,
-                                                            sort_keys=True)))
+                clauses.append((field, 'scalar',
+                                json.dumps(val, sort_keys=True, default=repr)))
         return frozenset(clauses)
 
     seen_sigs: set = set()
