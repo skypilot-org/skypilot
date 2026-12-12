@@ -15,6 +15,15 @@ Kubernetes API access: it used to pick ports itself and publish them
 to a ConfigMap, which required ``configmaps: create/update`` on the
 pod's service account.
 
+``hostNetwork`` is a privilege-escalating field, so the pod_config
+validation on master allows it only from the API server's own config,
+never from a client config or a task override. Every test here
+restarts the local API server with
+``kubernetes.pod_config.spec.hostNetwork: true`` for the test's
+duration; the benign per-test bits (labels, affinities) still travel
+in the client ``--config``. That also means these tests cannot run
+against a remote API server, whose config is fixed at deploy time.
+
 SkyPilot also injects a required, per-cluster ``podAntiAffinity``
 for every hostNetwork pod (mode b: one cluster pod per K8s node),
 so a single cluster's pods never share a node -- which both removes
@@ -36,6 +45,26 @@ import sky
 from sky.client import sdk as sky_sdk
 
 _kc = smoke_tests_utils.kubectl_for_cluster
+
+# hostNetwork may only come from the API server's own config (see the
+# module docstring), so every test restarts the local server with it.
+_HOST_NETWORK_KUBERNETES_FIELDS = {
+    'pod_config': {
+        'spec': {
+            'hostNetwork': True
+        }
+    }
+}
+
+
+def _hostnet_restart() -> tuple:
+    """(restart, restore, cleanup) for the server config enabling hostNetwork.
+
+    hostNetwork may only come from the API server's own config (see the
+    module docstring), so every test using it restarts the local server.
+    """
+    return smoke_tests_utils.restart_api_server_with_kubernetes_config(
+        _HOST_NETWORK_KUBERNETES_FIELDS)
 
 
 def _schedulable_nodes() -> int:
@@ -69,14 +98,14 @@ def _require_two_nodes() -> None:
 
 @pytest.mark.kubernetes
 @pytest.mark.no_dependency
+@pytest.mark.no_remote_server
 def test_kubernetes_host_network_coexistence():
     """Two hostNetwork SkyPilot clusters on the same K8s node coexist.
 
     Co-location is enforced via Kubernetes ``podAffinity`` (cluster B
     requires the same node as cluster A's anchor pod) rather than a
-    kubectl-queried nodeSelector — so the test runs against both
-    local and remote API servers, and on any K8s cluster regardless
-    of node count. Verifies:
+    kubectl-queried nodeSelector — so the test runs on any K8s cluster
+    regardless of node count. Verifies:
 
     1. Both launches succeed (probe avoided port collision).
     2. SSH to both heads works (per-pod sshd port rebind worked).
@@ -96,26 +125,26 @@ def test_kubernetes_host_network_coexistence():
     cfg_a = f'/tmp/sky-coexist-{anchor_val}-a.yaml'
     cfg_b = f'/tmp/sky-coexist-{anchor_val}-b.yaml'
 
-    # Cluster A: hostNetwork + a unique label. No affinity (it's the
-    # anchor, and K8s podAffinity required-during-scheduling cannot be
-    # self-satisfied — the matching pod must already be running).
+    restart, restore, cleanup = _hostnet_restart()
+
+    # Cluster A: a unique label. No affinity (it's the anchor, and K8s
+    # podAffinity required-during-scheduling cannot be self-satisfied —
+    # the matching pod must already be running). hostNetwork itself comes
+    # from the API server's config (see the module docstring).
     write_cfg_a = (f'cat > {cfg_a} <<EOF\n'
                    f'kubernetes:\n'
                    f'  pod_config:\n'
                    f'    metadata:\n'
                    f'      labels:\n'
                    f'        {anchor_key}: "{anchor_val}"\n'
-                   f'    spec:\n'
-                   f'      hostNetwork: true\n'
                    f'EOF')
 
-    # Cluster B: hostNetwork + podAffinity onto cluster A's pod.
+    # Cluster B: podAffinity onto cluster A's pod.
     write_cfg_b = (
         f'cat > {cfg_b} <<EOF\n'
         f'kubernetes:\n'
         f'  pod_config:\n'
         f'    spec:\n'
-        f'      hostNetwork: true\n'
         f'      affinity:\n'
         f'        podAffinity:\n'
         f'          requiredDuringSchedulingIgnoredDuringExecution:\n'
@@ -128,6 +157,7 @@ def test_kubernetes_host_network_coexistence():
     test = smoke_tests_utils.Test(
         'kubernetes_host_network_coexistence',
         [
+            restart,
             write_cfg_a,
             write_cfg_b,
 
@@ -174,14 +204,16 @@ def test_kubernetes_host_network_coexistence():
             f' && echo "$s" | grep "RAN_ON={name_b}-"',
         ],
         teardown=(f'sky down -y {name_a}; sky down -y {name_b}; '
-                  f'rm -f {cfg_a} {cfg_b}'),
+                  f'rm -f {cfg_a} {cfg_b}; {restore}'),
         timeout=smoke_tests_utils.get_timeout('kubernetes'),
     )
     smoke_tests_utils.run_one_test(test)
+    cleanup()
 
 
 @pytest.mark.kubernetes
 @pytest.mark.no_dependency
+@pytest.mark.no_remote_server
 def test_kubernetes_host_network_multi_node_same_node():
     """A 2-node hostNetwork SkyPilot cluster exercises mode-b's
     per-cluster ``podAntiAffinity`` in *both* documented regimes —
@@ -218,19 +250,13 @@ def test_kubernetes_host_network_multi_node_same_node():
     multi_node = _schedulable_nodes() > 1
 
     name = smoke_tests_utils.get_cluster_name()
-    cfg = f'/tmp/sky-hostnet-multinode-{uuid.uuid4().hex[:12]}.yaml'
+    restart, restore, cleanup = _hostnet_restart()
 
-    # hostNetwork only. SkyPilot injects the per-cluster podAntiAffinity
+    # hostNetwork comes from the API server's config (see the module
+    # docstring). SkyPilot injects the per-cluster podAntiAffinity
     # (mode b).
-    write_cfg = (f'cat > {cfg} <<EOF\n'
-                 f'kubernetes:\n'
-                 f'  pod_config:\n'
-                 f'    spec:\n'
-                 f'      hostNetwork: true\n'
-                 f'EOF')
-
     launch = (f'sky launch -y -c {name} --infra kubernetes '
-              f'--config {cfg} --num-nodes 2 --cpus 1 --memory 2')
+              f'--num-nodes 2 --cpus 1 --memory 2')
 
     if not multi_node:
         assertion = (
@@ -268,27 +294,17 @@ def test_kubernetes_host_network_multi_node_same_node():
     test = smoke_tests_utils.Test(
         'kubernetes_host_network_multi_node_same_node',
         [
-            write_cfg,
+            restart,
             assertion,
         ],
         # Best-effort cleanup: a failed launch still leaves a cluster
         # record (and the head pod that did schedule); a successful
         # multi-node launch leaves both pods.
-        teardown=f'sky down -y {name}; rm -f {cfg}',
+        teardown=f'sky down -y {name}; {restore}',
         timeout=10 * 60,
     )
     smoke_tests_utils.run_one_test(test)
-
-
-def _hostnet_cfg(tag: str) -> tuple:
-    """A hostNetwork config file and the command that writes it."""
-    cfg = f'/tmp/sky-hostnet-{tag}-{uuid.uuid4().hex[:12]}.yaml'
-    return cfg, (f'cat > {cfg} <<EOF\n'
-                 f'kubernetes:\n'
-                 f'  pod_config:\n'
-                 f'    spec:\n'
-                 f'      hostNetwork: true\n'
-                 f'EOF')
+    cleanup()
 
 
 # The on-cloud cluster name, which is what the pod label carries.
@@ -310,6 +326,7 @@ def _head_env(var: str) -> str:
 
 @pytest.mark.kubernetes
 @pytest.mark.no_dependency
+@pytest.mark.no_remote_server
 def test_kubernetes_host_network_block_shape():
     """The assigned block reaches the pod spec in the shape everything
     downstream assumes.
@@ -322,13 +339,13 @@ def test_kubernetes_host_network_block_shape():
     nothing is listening on. skylet must run on its slot of the block.
     """
     name = smoke_tests_utils.get_cluster_name()
-    cfg, write_cfg = _hostnet_cfg('shape')
+    restart, restore, cleanup = _hostnet_restart()
     test = smoke_tests_utils.Test(
         'kubernetes_host_network_block_shape',
         [
-            write_cfg,
+            restart,
             f'sky launch -y -c {name} --infra kubernetes '
-            f'--config {cfg} --cpus 1 --memory 2',
+            f'--cpus 1 --memory 2',
             _RESOLVE_PODC.format(name=name) + ' && ' +
             f'PORTS=$({_HEAD_PORTS}) && echo "ports=$PORTS" && '
             'python3 -c "'
@@ -364,15 +381,17 @@ def test_kubernetes_host_network_block_shape():
             'echo "skylet_env=$SK last_port=$LAST skylet_port_file=$RUN" && '
             '[ -n "$SK" ] && [ "$SK" = "$LAST" ] && [ "$RUN" = "$SK" ]',
         ],
-        teardown=f'sky down -y {name}; rm -f {cfg}',
+        teardown=f'sky down -y {name}; {restore}',
         timeout=smoke_tests_utils.get_timeout('kubernetes'),
     )
     smoke_tests_utils.run_one_test(test)
+    cleanup()
 
 
 # resource_heavy: needs two nodes, which one-node kind does not have.
 @pytest.mark.kubernetes
 @pytest.mark.no_dependency
+@pytest.mark.no_remote_server
 @pytest.mark.resource_heavy
 def test_kubernetes_host_network_worker_recovery_keeps_head_ports():
     """A worker lost to node failure is recreated without moving the head.
@@ -386,17 +405,19 @@ def test_kubernetes_host_network_worker_recovery_keeps_head_ports():
     """
     _require_two_nodes()
     name = smoke_tests_utils.get_cluster_name()
-    cfg, write_cfg = _hostnet_cfg('recover')
+    restart, restore, cleanup = _hostnet_restart()
+    # Each step is its own shell; the head's ports are kept for later steps
+    # in this scratch file.
+    before = f'/tmp/{name}-ports.before'
     test = smoke_tests_utils.Test(
         'kubernetes_host_network_worker_recovery_keeps_head_ports',
         [
-            write_cfg,
+            restart,
             f'sky launch -y -c {name} --infra kubernetes '
-            f'--config {cfg} --num-nodes 2 --cpus 1 --memory 2',
+            f'--num-nodes 2 --cpus 1 --memory 2',
             _RESOLVE_PODC.format(name=name) + ' && ' +
             f'BEFORE=$({_HEAD_PORTS}) && echo "head_before=$BEFORE" && '
-            # Each step is its own shell; keep BEFORE for the later step.
-            f'[ -n "$BEFORE" ] && echo "$BEFORE" > {cfg}.before && '
+            f'[ -n "$BEFORE" ] && echo "$BEFORE" > {before} && '
             # Lose the worker the way a node failure would: delete the pod,
             # not the cluster. `sky down` would take the record with it and
             # make this a fresh launch instead of a recovery.
@@ -406,22 +427,24 @@ def test_kubernetes_host_network_worker_recovery_keeps_head_ports():
             # Same node count: this is recovery, not scaling. Scaling an
             # existing cluster is refused before provisioning.
             f'sky launch -y -c {name} --infra kubernetes '
-            f'--config {cfg} --num-nodes 2 --cpus 1 --memory 2',
+            f'--num-nodes 2 --cpus 1 --memory 2',
             _RESOLVE_PODC.format(name=name) + ' && ' +
             f'AFTER=$({_HEAD_PORTS}) && echo "head_after=$AFTER" && '
-            f'[ -n "$AFTER" ] && [ "$(cat {cfg}.before)" = "$AFTER" ]',
+            f'[ -n "$AFTER" ] && [ "$(cat {before})" = "$AFTER" ]',
             # The rebuilt worker actually joined.
             f'sky exec {name} --num-nodes 2 "echo recovered_ok" && '
             f'sky logs {name} --status',
         ],
-        teardown=f'sky down -y {name}; rm -f {cfg} {cfg}.before',
+        teardown=f'sky down -y {name}; rm -f {before}; {restore}',
         timeout=smoke_tests_utils.get_timeout('kubernetes'),
     )
     smoke_tests_utils.run_one_test(test)
+    cleanup()
 
 
 @pytest.mark.kubernetes
 @pytest.mark.no_dependency
+@pytest.mark.no_remote_server
 def test_kubernetes_host_network_relaunch_after_all_pods_gone():
     """With no pod left to read, the cluster gets a fresh block.
 
@@ -430,28 +453,29 @@ def test_kubernetes_host_network_relaunch_after_all_pods_gone():
     and again, and a cluster whose ports are taken could never come back.
     """
     name = smoke_tests_utils.get_cluster_name()
-    cfg, write_cfg = _hostnet_cfg('wedge')
+    restart, restore, cleanup = _hostnet_restart()
     test = smoke_tests_utils.Test(
         'kubernetes_host_network_relaunch_after_all_pods_gone',
         [
-            write_cfg,
+            restart,
             f'sky launch -y -c {name} --infra kubernetes '
-            f'--config {cfg} --cpus 1 --memory 2',
+            f'--cpus 1 --memory 2',
             _RESOLVE_PODC.format(name=name) + ' && ' +
             f'BEFORE=$({_HEAD_PORTS}) && echo "before=$BEFORE" && '
             'kubectl delete pod -l skypilot-cluster-name=$PODC '
             '--wait=true',
             f'sky launch -y -c {name} --infra kubernetes '
-            f'--config {cfg} --cpus 1 --memory 2',
+            f'--cpus 1 --memory 2',
             _RESOLVE_PODC.format(name=name) + ' && ' +
             f'AFTER=$({_HEAD_PORTS}) && echo "after=$AFTER" && '
             '[ -n "$AFTER" ]',
             f'sky exec {name} "echo relaunch_ok" && sky logs {name} --status',
         ],
-        teardown=f'sky down -y {name}; rm -f {cfg}',
+        teardown=f'sky down -y {name}; {restore}',
         timeout=smoke_tests_utils.get_timeout('kubernetes'),
     )
     smoke_tests_utils.run_one_test(test)
+    cleanup()
 
 
 def _relaunch_after_ray_stopped(test_name: str, name: str,
@@ -463,9 +487,12 @@ def _relaunch_after_ray_stopped(test_name: str, name: str,
     fail against them. A restarted head comes back on its assigned port,
     and its workers must be told that port rather than the default.
     """
-    cfg, write_cfg = _hostnet_cfg('raystop')
+    restart, restore, cleanup = _hostnet_restart()
+    # Each step is its own shell; the head's ports are kept for later steps
+    # in this scratch file.
+    before = f'/tmp/{name}-ports.before'
     launch = (f'sky launch -y -c {name} --infra kubernetes '
-              f'--config {cfg} --num-nodes {num_nodes} --cpus 1 --memory 2')
+              f'--num-nodes {num_nodes} --cpus 1 --memory 2')
     ray_stop = '"skypilot-runtime/bin/ray stop"'
     # Wait for the refresh to report INIT: until Ray is seen down, a
     # relaunch would not re-run the start command at all.
@@ -474,18 +501,18 @@ def _relaunch_after_ray_stopped(test_name: str, name: str,
                 'sleep 5; done; echo "$s"; exit 1')
     same_ports = (_RESOLVE_PODC.format(name=name) + ' && ' +
                   f'AFTER=$({_HEAD_PORTS}) && echo "head_after=$AFTER" && '
-                  f'[ "$(cat {cfg}.before)" = "$AFTER" ] && '
+                  f'[ "$(cat {before})" = "$AFTER" ] && '
                   f'GCS=$({_head_env("SKYPILOT_RAY_PORT")}) && '
                   f'ssh {name} "cat ~/.sky/ray_port.json" | '
                   'grep -qE "\\"ray_port\\": $GCS[,}]"')
     ran = (f'sky exec {name} --num-nodes {num_nodes} "echo restarted_ok" && '
            f'sky logs {name} --status')
     steps = [
-        write_cfg,
+        restart,
         launch,
         _RESOLVE_PODC.format(name=name) + ' && ' +
         f'BEFORE=$({_HEAD_PORTS}) && echo "head_before=$BEFORE" && '
-        f'[ -n "$BEFORE" ] && echo "$BEFORE" > {cfg}.before',
+        f'[ -n "$BEFORE" ] && echo "$BEFORE" > {before}',
         # Ray dies on every pod of a live cluster.
         ' && '.join(
             [f'ssh {name} {ray_stop}'] +
@@ -503,14 +530,16 @@ def _relaunch_after_ray_stopped(test_name: str, name: str,
     test = smoke_tests_utils.Test(
         test_name,
         steps,
-        teardown=f'sky down -y {name}; rm -f {cfg} {cfg}.before',
+        teardown=f'sky down -y {name}; rm -f {before}; {restore}',
         timeout=smoke_tests_utils.get_timeout('kubernetes'),
     )
     smoke_tests_utils.run_one_test(test)
+    cleanup()
 
 
 @pytest.mark.kubernetes
 @pytest.mark.no_dependency
+@pytest.mark.no_remote_server
 def test_kubernetes_host_network_relaunch_after_head_ray_stopped():
     """Single node, so it also runs on a one-node kind cluster."""
     _relaunch_after_ray_stopped(
@@ -522,6 +551,7 @@ def test_kubernetes_host_network_relaunch_after_head_ray_stopped():
 # cluster puts each pod on its own node, so one-node kind cannot run it.
 @pytest.mark.kubernetes
 @pytest.mark.no_dependency
+@pytest.mark.no_remote_server
 @pytest.mark.resource_heavy
 def test_kubernetes_host_network_relaunch_after_ray_stopped():
     """The workers also learn the port the restarted head took."""
@@ -533,6 +563,7 @@ def test_kubernetes_host_network_relaunch_after_ray_stopped():
 
 @pytest.mark.kubernetes
 @pytest.mark.no_dependency
+@pytest.mark.no_remote_server
 def test_kubernetes_host_network_ssh_port_needs_no_configmap():
     """The sshd port is discoverable from the pod alone.
 
@@ -544,13 +575,13 @@ def test_kubernetes_host_network_ssh_port_needs_no_configmap():
     nothing if the port were coming from somewhere else again.
     """
     name = smoke_tests_utils.get_cluster_name()
-    cfg, write_cfg = _hostnet_cfg('nocm')
+    restart, restore, cleanup = _hostnet_restart()
     test = smoke_tests_utils.Test(
         'kubernetes_host_network_ssh_port_needs_no_configmap',
         [
-            write_cfg,
+            restart,
             f'sky launch -y -c {name} --infra kubernetes '
-            f'--config {cfg} --cpus 1 --memory 2',
+            f'--cpus 1 --memory 2',
             # The port the SSH proxy command selects, by name, from the pod.
             _RESOLVE_PODC.format(name=name) + ' && ' +
             'P=$(kubectl get pod -l skypilot-cluster-name=$PODC -o jsonpath='
@@ -565,7 +596,8 @@ def test_kubernetes_host_network_ssh_port_needs_no_configmap():
             f's=$(ssh -o StrictHostKeyChecking=no {name} '
             f'"echo ssh_no_cm_ok" 2>&1) && echo "$s" | grep ssh_no_cm_ok',
         ],
-        teardown=f'sky down -y {name}; rm -f {cfg}',
+        teardown=f'sky down -y {name}; {restore}',
         timeout=smoke_tests_utils.get_timeout('kubernetes'),
     )
     smoke_tests_utils.run_one_test(test)
+    cleanup()

@@ -25,7 +25,7 @@ import secrets
 import shlex
 import tempfile
 import textwrap
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 import jinja2
 from passlib import context as passlib_context
@@ -2000,14 +2000,38 @@ def test_volumes_on_kubernetes():
          'buildkitd', '/home/user/.local/share/buildkit'),
     ],
 )
-def test_enable_docker_on_kubernetes(yaml_file, case, uses_volumes, sidecar,
-                                     cache_mount):
+def test_enable_docker_on_kubernetes(request, yaml_file, case, uses_volumes,
+                                     sidecar, cache_mount):
     # Volume names are shared with any concurrent run, and get_cluster_name()
     # keys off the (shared) test function name -- so the case id goes into both
     # the cluster name and the volume names.
     name = f'{smoke_tests_utils.get_cluster_name()}-{case}'
     name_on_cloud = common_utils.make_cluster_name_on_cloud(
         name, sky.Kubernetes.max_cluster_name_length())
+
+    # enable_docker ALL (privileged Docker-in-Docker) may only come from the
+    # API server's own config (the enable_docker validation added on master
+    # refuses it from a task or client config), so the dind cases restart
+    # the local server with it. BUILD (rootless BuildKit) stays on the task
+    # path and needs no server-config change.
+    restart_server: List[str] = []
+    restore_server = ''
+    cleanup_server: Optional[Callable[[], None]] = None
+    if sidecar == 'dind':
+        if smoke_tests_utils.is_remote_server_test():
+            pytest.skip(
+                'The dind cases need kubernetes.enable_docker: true in the '
+                'API server\'s own config; a remote server\'s config cannot '
+                'be changed at runtime.')
+        if request.config.getoption('--dependency') != 'all':
+            pytest.skip(
+                'The dind cases restart the API server with '
+                'kubernetes.enable_docker: true, which needs the server '
+                'dependencies.')
+        restart, restore_server, cleanup_server = (
+            smoke_tests_utils.restart_api_server_with_kubernetes_config(
+                {'enable_docker': True}))
+        restart_server = [restart]
 
     volumes = [f'{name}-vol0', f'{name}-vol1'] if uses_volumes else []
     setup_cmds: List[str] = []
@@ -2036,6 +2060,7 @@ def test_enable_docker_on_kubernetes(yaml_file, case, uses_volumes, sidecar,
         f.write(content)
         f.flush()
         test_cmds: List[str] = [
+            *restart_server,
             *setup_cmds,
             f'sky launch -y -c {name} --infra kubernetes {f.name}',
             f'sky logs {name} 1 --status',
@@ -2050,6 +2075,8 @@ def test_enable_docker_on_kubernetes(yaml_file, case, uses_volumes, sidecar,
             f'sky down -y {name}',
             smoke_tests_utils.down_cluster_for_cloud_cmd(name),
         ]
+        if restore_server:
+            teardown_parts.append(restore_server)
         for vol in volumes:
             teardown_parts.append(f'sky volumes delete {vol} -y || true')
         teardown = smoke_tests_utils.chain_teardown(*teardown_parts)
@@ -2060,6 +2087,8 @@ def test_enable_docker_on_kubernetes(yaml_file, case, uses_volumes, sidecar,
             teardown,
         )
         smoke_tests_utils.run_one_test(test)
+        if cleanup_server is not None:
+            cleanup_server()
 
 
 @pytest.mark.kubernetes
@@ -3978,14 +4007,27 @@ def test_kubernetes_container_status_unknown_status_refresh():
     smoke_tests_utils.run_one_test(test)
 
 
+def _render_pending_volume_yaml(name: str) -> str:
+    """A task yaml whose pod mounts a Secret that does not exist.
+
+    The pod stays ContainerCreating with FailedMount events, which is what
+    the pending-reason tests assert on. The hostPath volume this template
+    used before is refused by the pod_config validation added on master (a
+    task pod_config may not mount host paths), so the mount failure now
+    comes from a nonexistent Secret, which stays task-allowed. The secret
+    name is unique per run: two runs may share the K8s cluster.
+    """
+    template_str = pathlib.Path(
+        'tests/test_yamls/test_k8s_pending_volume.yaml.j2').read_text()
+    return jinja2.Template(template_str).render(
+        secret_name=f'does-not-exist-{name}')
+
+
 @pytest.mark.kubernetes
 def test_kubernetes_pod_pending_reason():
     """Ensure pending pod reasons are surfaced in provision logs."""
     name = smoke_tests_utils.get_cluster_name()
-    template_str = pathlib.Path(
-        'tests/test_yamls/test_k8s_pending_volume.yaml.j2').read_text()
-    template = jinja2.Template(template_str)
-    task_yaml_content = template.render()
+    task_yaml_content = _render_pending_volume_yaml(name)
 
     with tempfile.NamedTemporaryFile(suffix='.yaml', mode='w') as f:
         f.write(task_yaml_content)
@@ -4019,10 +4061,7 @@ def test_kubernetes_pod_failed_mount_escalation():
     forever in ContainerCreating), and the error must carry the kubelet
     FailedMount event message so the user can act on it."""
     name = smoke_tests_utils.get_cluster_name()
-    template_str = pathlib.Path(
-        'tests/test_yamls/test_k8s_pending_volume.yaml.j2').read_text()
-    template = jinja2.Template(template_str)
-    task_yaml_content = template.render()
+    task_yaml_content = _render_pending_volume_yaml(name)
 
     with tempfile.NamedTemporaryFile(suffix='.yaml', mode='w') as f:
         f.write(task_yaml_content)
@@ -5367,6 +5406,11 @@ def test_kubernetes_remote_identity_none():
 def test_kubernetes_remote_identity_none_refusals():
     """NONE refuses what would need, or hand back, pod credentials: autodown,
     and a pod_config that mounts the token. Dryrun only, so no pods.
+
+    The automount refusal is the pod_config validation added on master: an
+    ``automountServiceAccountToken`` in a client config may only come from
+    the API server's own config, so it is refused with or without NONE, and
+    under NONE it fires before the NONE-specific refusal.
     """
     name = smoke_tests_utils.get_cluster_name()
     launch = (f'sky launch -y -c {name} --infra kubernetes --dryrun '
@@ -5375,15 +5419,19 @@ def test_kubernetes_remote_identity_none_refusals():
     automount = (f'{launch} --config '
                  'kubernetes.pod_config.spec.automountServiceAccountToken=true'
                  ' echo hi')
+    automount_refused = ('s=$({cmd} 2>&1) && exit 1; echo "$s"; '
+                         'echo "$s" | grep '
+                         '"pod_config.spec.automountServiceAccountToken"')
     commands = [
         f's=$({autodown} {_K8S_IDENTITY_NONE} 2>&1) && exit 1; echo "$s"; '
         'echo "$s" | grep "Autodown needs the pod to delete itself"',
-        f's=$({automount} {_K8S_IDENTITY_NONE} 2>&1) && exit 1; echo "$s"; '
-        'echo "$s" | grep "automountServiceAccountToken would give them some"',
+        automount_refused.format(cmd=f'{automount} {_K8S_IDENTITY_NONE}'),
     ]
     if not smoke_tests_utils.is_remote_identity_none_test():
-        # Controls: the same commands without NONE are accepted.
-        commands += [autodown, automount]
+        # Controls without NONE: autodown is accepted, but the automount
+        # override is refused by the pod_config validation too (it used to
+        # be accepted).
+        commands += [autodown, automount_refused.format(cmd=automount)]
     test = smoke_tests_utils.Test(
         'kubernetes_remote_identity_none_refusals',
         commands,
