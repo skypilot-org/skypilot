@@ -631,6 +631,11 @@ class InstanceAwareRequestRateAutoscaler(RequestRateAutoscaler):
         # Re-assign with correct type using setattr to avoid typing issues
         self.target_qps_per_replica = spec.target_qps_per_replica
 
+    def _calculate_target_num_replicas(self) -> int:
+        # Keep the clipped target from the version update until the next
+        # scaling decision can recalculate it using live replica information.
+        return self.target_num_replicas
+
     def _generate_scaling_decisions(
         self,
         replica_infos: List['replica_managers.ReplicaInfo'],
