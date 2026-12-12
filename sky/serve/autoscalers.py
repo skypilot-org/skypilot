@@ -1105,12 +1105,16 @@ class FallbackRequestRateAutoscaler(RequestRateAutoscaler):
 
 
 class QueueLengthAutoscaler(_AutoscalerWithHysteresis):
-    """QueueLengthAutoscaler: Autoscale pools based on queue length.
+    """QueueLengthAutoscaler: Autoscale pools based on active job backlog.
 
-    Scales pool workers based on the number of pending jobs in the queue.
-    When queue length exceeds the threshold, scales up by 1 worker.
-    When queue length is below the threshold, scales down by 1 worker.
-    Uses hysteresis to prevent rapid scaling decisions.
+    Scales pool workers based on the count of non-terminal, non-cancelling jobs
+    in the pool (PENDING, STARTING, RUNNING, WINDING_DOWN, RECOVERING).
+    When the waiting backlog (non-terminal jobs minus current target replicas)
+    reaches ``queue_length_threshold``, scales directly to the active job count
+    (clipped to ``[min_replicas, max_replicas]``) instead of incrementing by +1
+    per tick. When active jobs drop below the current target, scales down to
+    match active demand (idle workers only). Uses hysteresis to prevent rapid
+    scaling decisions.
     """
 
     def __init__(self,
@@ -1120,9 +1124,10 @@ class QueueLengthAutoscaler(_AutoscalerWithHysteresis):
         """Initialize the queue length autoscaler.
 
         Variables:
-            queue_length_threshold: Threshold for queue length to trigger
-            scaling up or down.
-            service_name: The pool name (used to query pending jobs).
+            queue_length_threshold: Minimum waiting backlog (non-terminal jobs
+                exceeding current target replicas) required to trigger scaling
+                up.
+            service_name: The pool name (used to query active jobs).
         """
         super().__init__(service_name, spec, version)
         # Use default threshold if not specified
@@ -1137,50 +1142,68 @@ class QueueLengthAutoscaler(_AutoscalerWithHysteresis):
                     f'queue_length_threshold={self.queue_length_threshold}')
 
     def _calculate_target_num_replicas(self) -> int:
-        """Calculate target number of replicas based on queue length."""
-        queue_length = managed_job_state.get_pending_jobs_count_by_pool(
-            self._service_name)
+        """Calculate target number of replicas based on active worker demand.
+
+        Queries ``(active_workers, unassigned_jobs)`` for non-terminal,
+        non-cancelling jobs in the pool and sets
+        ``desired = active_workers + unassigned_jobs``, so that:
+          - Multiple jobs sharing a single worker via resource-aware scheduling
+            count as 1 active worker (never launching idle extra workers).
+          - Jobs transitioning PENDING -> STARTING -> RUNNING maintain a stable
+            demand signal (preventing premature scale-down or under-scaling).
+          - Provisioning capacity is credited via
+            ``waiting = max(0, desired - current_num_replicas)``, so slow cold
+            boots never overscale past ``desired``.
+          - Large bursts jump directly to ``clip(desired, min, max)`` once
+            ``waiting >= queue_length_threshold`` (with a 1-worker floor when
+            scaling from 0 so small queues are never starved).
+          - Shrinking workloads reduce the target to ``desired`` (or 0 when
+            empty), letting ``_get_idle_replicas`` reclaim idle workers after
+            ``downscale_delay_seconds`` without interrupting busy workers.
+        """
+        active_workers, unassigned_jobs = (
+            managed_job_state.get_pool_worker_demand(self._service_name))
+        desired_replicas = active_workers + unassigned_jobs
         current_num_replicas = self.target_num_replicas
+        waiting = max(0, desired_replicas - current_num_replicas)
 
         logger.info(f'[QueueLengthAutoscaler] Pool "{self._service_name}": '
-                    f'queue_length={queue_length}, '
+                    f'active_workers={active_workers}, '
+                    f'unassigned_jobs={unassigned_jobs}, '
+                    f'desired_replicas={desired_replicas}, '
+                    f'waiting={waiting}, '
                     f'threshold={self.queue_length_threshold}, '
                     f'current_target_replicas={current_num_replicas}, '
                     f'min_replicas={self.min_replicas}, '
                     f'max_replicas={self.max_replicas}')
 
-        # Determine target based on queue length vs threshold
-        if queue_length == 0:
-            # There are no pending jobs, we should quickly scale down to 0.
+        if desired_replicas == 0:
+            # No active jobs: scale down to 0 (clipped to min_replicas).
             target_num_replicas = 0
             decision = 'SCALE_DOWN_TO_ZERO'
-        elif queue_length > self.queue_length_threshold:
-            # Scale up by 1
-            # TODO(lloyd): we probably want support for scaling up by more than
-            # 1 in the future. We are punting on this currently because without
-            # an understanding of the workload the right number of replicas to
-            # scale up by is not clear and the user can just tweak the upscale
-            # delay to control the rate of scaling up.
-            target_num_replicas = current_num_replicas + 1
-            decision = 'SCALE_UP'
-        elif queue_length < self.queue_length_threshold:
-            # Scale down by 1
-            target_num_replicas = current_num_replicas - 1
+        elif desired_replicas < current_num_replicas:
+            # Fewer needed workers than current target: scale down toward active
+            # demand. Idle-only selection in _generate_scaling_decisions
+            # protects busy workers.
+            target_num_replicas = desired_replicas
             decision = 'SCALE_DOWN'
+        elif waiting >= self.queue_length_threshold:
+            # Waiting backlog meets threshold: scale directly to active demand
+            # (clipped to max_replicas) instead of +1 per upscale window.
+            target_num_replicas = desired_replicas
+            decision = 'SCALE_UP'
+        elif current_num_replicas == 0:
+            # Prevent starvation at zero replicas when
+            # 0 < desired_replicas < queue_length_threshold: boot 1 worker.
+            target_num_replicas = 1
+            decision = 'SCALE_UP'
         else:
-            # Queue length equals threshold, keep current
+            # 0 <= waiting < queue_length_threshold with >= 1 replica targeted.
             target_num_replicas = current_num_replicas
             decision = 'NO_CHANGE'
+
         logger.info(f'[QueueLengthAutoscaler] Decision: {decision} '
                     f'{current_num_replicas} -> {target_num_replicas}')
-
-        # Special case: if target_num_replicas is 0 and queue_length is greater
-        # than 0, we should not scale down to 0. This is to prevent the service
-        # from scaling to zero when there are jobs in the queue.
-        if target_num_replicas == 0 and queue_length > 0:
-            target_num_replicas = 1
-            logger.info('Preventing scale to zero since there are jobs in the'
-                        f'queue: {queue_length}')
 
         clipped_target = self._clip_target_num_replicas(target_num_replicas)
         if clipped_target != target_num_replicas:
@@ -1192,10 +1215,11 @@ class QueueLengthAutoscaler(_AutoscalerWithHysteresis):
 
     def update_version(self, version: int, spec: 'service_spec.SkyServiceSpec',
                        update_mode: serve_utils.UpdateMode) -> None:
-        super().update_version(version, spec, update_mode)
-        # Update threshold.
-        if isinstance(spec.queue_length_threshold, int):
+        # Update threshold before super().update_version() recalculates target.
+        if (version > self.latest_version and
+                isinstance(spec.queue_length_threshold, int)):
             self.queue_length_threshold = spec.queue_length_threshold
+        super().update_version(version, spec, update_mode)
 
     def collect_request_information(
             self, request_aggregator_info: Dict[str, Any]) -> None:

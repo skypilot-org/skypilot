@@ -3139,6 +3139,96 @@ def get_pending_jobs_count_by_pool(pool: str) -> int:
         return result[0] if result else 0
 
 
+def get_pool_worker_demand(pool: str,
+                           include_cancelling: bool = False) -> Tuple[int, int]:
+    """Get active worker occupancy and unassigned job count for a pool.
+
+    Splits active managed jobs in the pool into two counts:
+      - ``active_workers``: distinct non-null ``current_cluster_name`` values
+        with at least one active non-recovering job. Multiple jobs sharing a
+        single worker via resource-aware scheduling count as 1 active worker
+        rather than creating false backlog.
+      - ``unassigned_jobs``: distinct active ``spot_job_id`` values (per
+        logical job, not per task) that are waiting for a worker — either
+        ``current_cluster_name IS NULL`` (e.g. ``PENDING`` or ``STARTING``
+        retrying ``get_next_cluster_name``) or in ``RECOVERING`` status.
+        ``RECOVERING`` jobs retain their previous ``current_cluster_name``
+        until a new worker is assigned, so treating them as waiting ensures
+        a recovering job on a shared worker still contributes demand rather
+        than being folded into the occupied worker.
+
+    By default, excludes ``CANCELLING`` in addition to terminal statuses (i.e.
+    matches ``ManagedJobStatus.processing_statuses()``: PENDING, STARTING,
+    RUNNING, WINDING_DOWN, RECOVERING) so cancelling jobs do not trigger new
+    worker scale-ups or keep pool workers pinned.
+
+    Args:
+        pool: The pool name.
+        include_cancelling: If True, also include jobs in ``CANCELLING`` status.
+
+    Returns:
+        A tuple ``(active_workers, unassigned_jobs)``.
+    """
+    if include_cancelling:
+        status_filter = ~spot_table.c.status.in_(
+            [status.value for status in ManagedJobStatus.terminal_statuses()])
+    else:
+        status_filter = spot_table.c.status.in_(
+            [status.value for status in ManagedJobStatus.processing_statuses()])
+    engine = _db_manager.get_engine()
+    with orm.Session(engine) as session:
+        # Aggregate per logical job first so a multi-task job with one
+        # RECOVERING task and another PENDING task is classified solely as
+        # waiting (and never counted in both active_workers and
+        # unassigned_jobs).
+        per_job = sqlalchemy.select(
+            spot_table.c.spot_job_id,
+            job_info_table.c.current_cluster_name,
+            sqlalchemy.func.max(
+                sqlalchemy.case(
+                    (spot_table.c.status
+                     == ManagedJobStatus.RECOVERING.value, 1),
+                    else_=0,
+                )).label('is_recovering'),
+        ).select_from(
+            job_info_table.join(
+                spot_table,
+                job_info_table.c.spot_job_id == spot_table.c.spot_job_id,
+            )).where(
+                sqlalchemy.and_(
+                    status_filter,
+                    job_info_table.c.pool == pool,
+                )).group_by(
+                    spot_table.c.spot_job_id,
+                    job_info_table.c.current_cluster_name,
+                ).subquery()
+
+        is_waiting = sqlalchemy.or_(
+            per_job.c.current_cluster_name.is_(None),
+            per_job.c.is_recovering == 1,
+        )
+        is_active_worker = sqlalchemy.and_(
+            per_job.c.current_cluster_name.is_not(None),
+            per_job.c.is_recovering == 0,
+        )
+        query = sqlalchemy.select(
+            sqlalchemy.func.count(  # pylint: disable=not-callable
+                sqlalchemy.case(
+                    (is_active_worker, per_job.c.current_cluster_name),
+                    else_=None,
+                ).distinct()),
+            sqlalchemy.func.count(  # pylint: disable=not-callable
+                sqlalchemy.case(
+                    (is_waiting, per_job.c.spot_job_id),
+                    else_=None,
+                )),
+        )
+        result = session.execute(query).fetchone()
+        if not result:
+            return 0, 0
+        return result[0] or 0, result[1] or 0
+
+
 def get_nonterminal_job_ids_by_pool(
         pool: str,
         cluster_name: Optional[str] = None,

@@ -550,3 +550,123 @@ def test_get_nonterminal_job_ids_by_pool_grouped_all_terminal(
                   cluster_name='replica-x')
     _new_pool_job(engine, pool='pool-done', status=ManagedJobStatus.FAILED)
     assert not state.get_nonterminal_job_ids_by_pool_grouped('pool-done')
+
+
+def test_get_pool_worker_demand(_mock_managed_jobs_db_conn):
+    """Count distinct active workers and unassigned active jobs in a pool."""
+    engine = state._db_manager.get_engine()
+
+    # Two running jobs sharing worker-1 count as 1 active worker, 0 unassigned.
+    _new_pool_job(engine,
+                  pool='pool-a',
+                  status=ManagedJobStatus.RUNNING,
+                  cluster_name='worker-1')
+    _new_pool_job(engine,
+                  pool='pool-a',
+                  status=ManagedJobStatus.RUNNING,
+                  cluster_name='worker-1')
+    # Another active worker running a WINDING_DOWN job.
+    _new_pool_job(engine,
+                  pool='pool-a',
+                  status=ManagedJobStatus.WINDING_DOWN,
+                  cluster_name='worker-2')
+
+    # Unassigned jobs across processing statuses count individually.
+    for status in (
+            ManagedJobStatus.PENDING,
+            ManagedJobStatus.STARTING,
+            ManagedJobStatus.RECOVERING,
+    ):
+        _new_pool_job(engine, pool='pool-a', status=status)
+
+    # Unassigned multi-task job with multiple active tasks counts once.
+    multi_job_id = state.set_job_info_without_job_id(
+        name='multi-task',
+        workspace='default',
+        entrypoint='echo hi',
+        pool='pool-a',
+        pool_hash=None,
+        user_hash='u',
+    )
+    _insert_task(engine, multi_job_id, 0, status=ManagedJobStatus.SUCCEEDED)
+    _insert_task(engine, multi_job_id, 1, status=ManagedJobStatus.STARTING)
+    _insert_task(engine, multi_job_id, 2, status=ManagedJobStatus.PENDING)
+
+    # CANCELLING jobs (assigned or unassigned) are excluded by default.
+    _new_pool_job(engine,
+                  pool='pool-a',
+                  status=ManagedJobStatus.CANCELLING,
+                  cluster_name='worker-3')
+    _new_pool_job(engine, pool='pool-a', status=ManagedJobStatus.CANCELLING)
+
+    # Terminal statuses are always excluded (even with a cluster_name set).
+    for terminal_status in ManagedJobStatus.terminal_statuses():
+        _new_pool_job(engine,
+                      pool='pool-a',
+                      status=terminal_status,
+                      cluster_name='worker-done')
+
+    # Jobs in other pools or without a pool are excluded.
+    _new_pool_job(engine,
+                  pool='pool-b',
+                  status=ManagedJobStatus.RUNNING,
+                  cluster_name='worker-b')
+    no_pool_id = state.set_job_info_without_job_id(
+        name='no-pool',
+        workspace='default',
+        entrypoint='echo hi',
+        pool=None,
+        pool_hash=None,
+        user_hash='u',
+    )
+    _insert_task(engine, no_pool_id, 0, status=ManagedJobStatus.RUNNING)
+
+    # 2 active workers (worker-1, worker-2) + 4 unassigned (3 + 1 multi-task).
+    assert state.get_pool_worker_demand('pool-a') == (2, 4)
+    # Opting into include_cancelling counts worker-3 and unassigned CANCELLING.
+    assert state.get_pool_worker_demand('pool-a',
+                                        include_cancelling=True) == (3, 5)
+    assert state.get_pool_worker_demand('pool-b') == (1, 0)
+    assert state.get_pool_worker_demand('nonexistent') == (0, 0)
+
+
+def test_get_pool_worker_demand_recovering_with_stale_cluster_name(
+        _mock_managed_jobs_db_conn):
+    """RECOVERING jobs with a previous cluster_name count as waiting."""
+    engine = state._db_manager.get_engine()
+
+    # Shared worker with one RUNNING job and one RECOVERING job still
+    # referencing the same cluster_name: should report 1 active worker + 1
+    # waiting job (demand=2), not collapse both into 1 active worker.
+    _new_pool_job(engine,
+                  pool='pool-shared',
+                  status=ManagedJobStatus.RUNNING,
+                  cluster_name='worker-1')
+    _new_pool_job(engine,
+                  pool='pool-shared',
+                  status=ManagedJobStatus.RECOVERING,
+                  cluster_name='worker-1')
+    assert state.get_pool_worker_demand('pool-shared') == (1, 1)
+
+    # Single RECOVERING job alone with stale cluster_name: counted once as
+    # waiting, never double-counted in active_workers.
+    _new_pool_job(engine,
+                  pool='pool-single',
+                  status=ManagedJobStatus.RECOVERING,
+                  cluster_name='worker-dead')
+    assert state.get_pool_worker_demand('pool-single') == (0, 1)
+
+    # Multi-task job with Task 0 RECOVERING and Task 1 PENDING sharing stale
+    # cluster_name: counted once as waiting, not in active_workers too.
+    mt_job_id = state.set_job_info_without_job_id(
+        name='mt-recovering',
+        workspace='default',
+        entrypoint='echo hi',
+        pool='pool-mt',
+        pool_hash=None,
+        user_hash='u',
+    )
+    _insert_task(engine, mt_job_id, 0, status=ManagedJobStatus.RECOVERING)
+    _insert_task(engine, mt_job_id, 1, status=ManagedJobStatus.PENDING)
+    state.set_current_cluster_name(mt_job_id, 'worker-mt')
+    assert state.get_pool_worker_demand('pool-mt') == (0, 1)
