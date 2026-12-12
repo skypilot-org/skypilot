@@ -34,6 +34,10 @@ class TestCanonicalGPUNames:
         # A10G must come before A10
         assert names.index('A10G') < names.index('A10')
 
+        # Workstation names must not be mistaken for A40 or P40.
+        assert names.index('A4000') < names.index('A40')
+        assert names.index('P4000') < names.index('P40')
+
         # T4g must come before T4
         assert names.index('T4g') < names.index('T4')
 
