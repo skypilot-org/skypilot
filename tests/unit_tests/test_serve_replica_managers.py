@@ -46,10 +46,91 @@ def test_unsupported_only_launch_stops_replica_launch_retries(
     terminate.assert_not_called()
 
 
-def test_launch_cluster_persists_request_id_while_in_flight(
+def test_launch_cluster_records_preallocated_id_before_launch(
         monkeypatch, tmp_path):
-    """`launch_cluster` records the launch request_id before streaming and
-    clears it once the launch finishes or fails."""
+    """`launch_cluster` persists a pre-allocated UUID4 request_id BEFORE
+    calling `sdk.launch()` and clears it on success."""
+    monkeypatch.setattr(replica_managers.context, 'get', mock.MagicMock())
+    monkeypatch.setattr(replica_managers.task_lib.Task, 'from_yaml_str',
+                        mock.Mock(return_value=mock.Mock()))
+
+    req_id_file = tmp_path / 'replica_1_launch_request_id'
+    seen_during_launch = []
+
+    def fake_launch(_task, _cluster_name, **kwargs):
+        preallocated = kwargs['_request_id']
+        # Must already be durably written before POST /launch is sent.
+        assert req_id_file.read_text(encoding='utf-8').splitlines() == [
+            preallocated
+        ]
+        seen_during_launch.append(preallocated)
+        return preallocated
+
+    monkeypatch.setattr(replica_managers.sdk, 'launch', fake_launch)
+    monkeypatch.setattr(replica_managers.sdk, 'stream_and_get', mock.Mock())
+
+    replica_managers.launch_cluster(
+        1,
+        'unused',
+        'test-replica',
+        str(tmp_path / 'launch.log'),
+        {},
+        {},
+        max_retry=1,
+        launch_request_id_file=str(req_id_file),
+    )
+
+    assert len(seen_during_launch) == 1
+    assert not req_id_file.exists()
+
+
+def test_launch_cluster_preserves_prior_request_ids_on_recovery(
+        monkeypatch, tmp_path):
+    """Appending new IDs ensures recovery does not overwrite an earlier
+    in-flight launch request_id."""
+    monkeypatch.setattr(replica_managers.context, 'get', mock.MagicMock())
+    monkeypatch.setattr(replica_managers.task_lib.Task, 'from_yaml_str',
+                        mock.Mock(return_value=mock.Mock()))
+
+    req_id_file = tmp_path / 'replica_1_launch_request_id'
+    req_id_file.write_text('req-from-prior-controller\n', encoding='utf-8')
+    observed_during_stream = []
+
+    def fake_launch(_task, _cluster_name, **kwargs):
+        return kwargs['_request_id']
+
+    def fake_stream_and_get(request_id):
+        observed_during_stream.append(
+            (request_id, req_id_file.read_text(encoding='utf-8').splitlines()))
+
+    monkeypatch.setattr(replica_managers.sdk, 'launch', fake_launch)
+    monkeypatch.setattr(replica_managers.sdk, 'stream_and_get',
+                        fake_stream_and_get)
+
+    replica_managers.launch_cluster(
+        1,
+        'unused',
+        'test-replica',
+        str(tmp_path / 'launch.log'),
+        {},
+        {},
+        max_retry=1,
+        launch_request_id_file=str(req_id_file),
+    )
+
+    assert len(observed_during_stream) == 1
+    new_id, recorded = observed_during_stream[0]
+    assert recorded == ['req-from-prior-controller', new_id]
+    # Only the newly completed ID is removed; prior unconfirmed ID stays.
+    assert req_id_file.read_text(encoding='utf-8').splitlines() == [
+        'req-from-prior-controller'
+    ]
+
+
+def test_launch_cluster_keeps_request_id_when_stream_failure_cancel_fails(
+        monkeypatch, tmp_path):
+    """When log streaming fails and cancellation also fails, keep the first
+    request_id alongside subsequent retries so cleanup can cancel both."""
     monkeypatch.setattr(replica_managers.context, 'get', mock.MagicMock())
     monkeypatch.setattr(replica_managers.task_lib.Task, 'from_yaml_str',
                         mock.Mock(return_value=mock.Mock()))
@@ -57,18 +138,24 @@ def test_launch_cluster_persists_request_id_while_in_flight(
                         'current_backoff', lambda self: 0)
 
     req_id_file = tmp_path / 'replica_1_launch_request_id'
-    observed_during_stream = []
+    submitted_ids = []
+    observed_on_second_attempt = []
+
+    def fake_launch(_task, _cluster_name, **kwargs):
+        submitted_ids.append(kwargs['_request_id'])
+        return kwargs['_request_id']
 
     def fake_stream_and_get(request_id):
-        observed_during_stream.append(
-            (request_id, req_id_file.read_text(encoding='utf-8')))
-        if request_id == 'request-1':
-            raise RuntimeError('transient failure')
+        if len(submitted_ids) == 1:
+            raise ConnectionError('stream disconnected while queued')
+        observed_on_second_attempt.extend(
+            req_id_file.read_text(encoding='utf-8').splitlines())
 
-    monkeypatch.setattr(replica_managers.sdk, 'launch',
-                        mock.Mock(side_effect=['request-1', 'request-2']))
+    monkeypatch.setattr(replica_managers.sdk, 'launch', fake_launch)
     monkeypatch.setattr(replica_managers.sdk, 'stream_and_get',
                         fake_stream_and_get)
+    monkeypatch.setattr(replica_managers.sdk, 'api_cancel',
+                        mock.Mock(side_effect=RuntimeError('server down')))
     monkeypatch.setattr(replica_managers, 'terminate_cluster', mock.Mock())
 
     replica_managers.launch_cluster(
@@ -82,11 +169,12 @@ def test_launch_cluster_persists_request_id_while_in_flight(
         launch_request_id_file=str(req_id_file),
     )
 
-    assert observed_during_stream == [
-        ('request-1', 'request-1'),
-        ('request-2', 'request-2'),
+    assert len(submitted_ids) == 2
+    assert observed_on_second_attempt == submitted_ids
+    # Second attempt succeeded and removed itself; uncancelled first stays.
+    assert req_id_file.read_text(encoding='utf-8').splitlines() == [
+        submitted_ids[0]
     ]
-    assert not req_id_file.exists()
 
 
 def test_launch_cluster_clears_request_id_on_non_retryable_failure(
@@ -97,12 +185,14 @@ def test_launch_cluster_clears_request_id_on_non_retryable_failure(
     req_id_file = tmp_path / 'replica_1_launch_request_id'
     observed = []
 
+    def fake_launch(_task, _cluster_name, **kwargs):
+        return kwargs['_request_id']
+
     def fake_stream_and_get(request_id):
-        observed.append(req_id_file.read_text(encoding='utf-8'))
+        observed.append(req_id_file.read_text(encoding='utf-8').splitlines())
         raise exceptions.InvalidClusterNameError(f'bad {request_id}')
 
-    monkeypatch.setattr(replica_managers.sdk, 'launch',
-                        mock.Mock(return_value='request-bad'))
+    monkeypatch.setattr(replica_managers.sdk, 'launch', fake_launch)
     monkeypatch.setattr(replica_managers.sdk, 'stream_and_get',
                         fake_stream_and_get)
 
@@ -117,7 +207,8 @@ def test_launch_cluster_clears_request_id_on_non_retryable_failure(
             launch_request_id_file=str(req_id_file),
         )
 
-    assert observed == ['request-bad']
+    assert len(observed) == 1
+    assert len(observed[0]) == 1
     assert not req_id_file.exists()
 
 

@@ -679,7 +679,9 @@ class TestCleanupCancelsLiveLaunchRequests:
         r3 = self._make_replica(3)
         req1_file = tmp_path / 'my-pool_replica_1_launch_request_id'
         req2_file = tmp_path / 'my-pool_replica_2_launch_request_id'
-        req1_file.write_text('req-1', encoding='utf-8')
+        # Multiple newline-delimited IDs (e.g. recovery or failed stream
+        # cancel) must all be cancelled.
+        req1_file.write_text('req-1a\nreq-1b\n', encoding='utf-8')
         req2_file.write_text('req-2\n', encoding='utf-8')
 
         def fake_api_cancel(request_ids):
@@ -688,7 +690,7 @@ class TestCleanupCancelsLiveLaunchRequests:
 
         def fake_get(request_id):
             events.append(('get', request_id))
-            return ['req-1', 'req-2']
+            return ['req-1a', 'req-1b', 'req-2']
 
         def fake_existing_clusters(service_name):
             events.append(('get_clusters', service_name))
@@ -720,7 +722,7 @@ class TestCleanupCancelsLiveLaunchRequests:
         # Cancellation and its completion wait must precede the cluster
         # snapshot so cancelled launches cannot slip past `_cleanup`.
         assert events == [
-            ('api_cancel', ['req-1', 'req-2']),
+            ('api_cancel', ['req-1a', 'req-1b', 'req-2']),
             ('get', 'cancel-req-id'),
             ('get_clusters', 'my-pool'),
         ]

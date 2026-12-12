@@ -10,6 +10,7 @@ import time
 import traceback
 import typing
 from typing import Any, Dict, List, Optional, Tuple
+import uuid
 
 import colorama
 import filelock
@@ -99,46 +100,95 @@ def launch_progress_detail(launch_progress: Optional[str]) -> Optional[str]:
 ProcessStatus = common_utils.ProcessStatus
 
 
-def _record_launch_request_id(launch_request_id_file: Optional[str],
-                              request_id: str) -> None:
-    """Persist the active sky.launch request_id for a replica.
-
-    Written atomically right after `sdk.launch()` returns so that
-    `sky/serve/service.py::_cleanup` can cancel only the exact request_id(s)
-    submitted by this controller if `controller_process` is SIGKILLed before
-    `launch_cluster` finishes.
-    """
-    if launch_request_id_file is None:
-        return
+def _write_launch_request_ids(launch_request_id_file: str,
+                              request_ids: List[str]) -> None:
+    """Atomically write the remaining launch request_ids or remove the file."""
     path = pathlib.Path(launch_request_id_file)
+    if not request_ids:
+        try:
+            os.unlink(launch_request_id_file)
+        except FileNotFoundError:
+            pass
+        return
     tmp_path = path.with_name(
         f'.{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path.write_text(request_id, encoding='utf-8')
+        tmp_path.write_text('\n'.join(request_ids) + '\n', encoding='utf-8')
         os.replace(tmp_path, path)
-    except OSError as e:
-        logger.warning(f'Failed to record launch request_id {request_id} to '
-                       f'{launch_request_id_file}: '
-                       f'{common_utils.format_exception(e)}')
+    except OSError:
         try:
             tmp_path.unlink()
         except OSError:
             pass
+        raise
 
 
-def _clear_launch_request_id(launch_request_id_file: Optional[str]) -> None:
-    """Remove the persisted sky.launch request_id file for a replica."""
+def _read_launch_request_ids(launch_request_id_file: str) -> List[str]:
+    """Read persisted launch request_ids for a replica, preserving order."""
+    try:
+        with open(launch_request_id_file, 'r', encoding='utf-8') as f:
+            return [line.strip() for line in f if line.strip()]
+    except FileNotFoundError:
+        return []
+
+
+def _record_launch_request_id(launch_request_id_file: Optional[str],
+                              request_id: str) -> None:
+    """Append an active sky.launch request_id for a replica.
+
+    Written atomically before `sdk.launch()` is submitted (using a
+    pre-allocated UUID4 request_id) and appended rather than overwritten so
+    neither a SIGKILL mid-submit nor a recovery resubmission can lose an
+    in-flight request_id.
+    """
     if launch_request_id_file is None:
         return
     try:
-        os.unlink(launch_request_id_file)
-    except FileNotFoundError:
-        pass
+        existing = _read_launch_request_ids(launch_request_id_file)
+        if request_id not in existing:
+            existing.append(request_id)
+        _write_launch_request_ids(launch_request_id_file, existing)
     except OSError as e:
-        logger.warning(f'Failed to remove launch request_id file '
+        logger.warning(f'Failed to record launch request_id {request_id} to '
                        f'{launch_request_id_file}: '
                        f'{common_utils.format_exception(e)}')
+
+
+def _remove_launch_request_id(launch_request_id_file: Optional[str],
+                              request_id: Optional[str]) -> None:
+    """Remove a single confirmed-terminal launch request_id for a replica."""
+    if launch_request_id_file is None or request_id is None:
+        return
+    try:
+        existing = _read_launch_request_ids(launch_request_id_file)
+        remaining = [rid for rid in existing if rid != request_id]
+        if len(remaining) != len(existing):
+            _write_launch_request_ids(launch_request_id_file, remaining)
+    except OSError as e:
+        logger.warning(f'Failed to remove launch request_id {request_id} from '
+                       f'{launch_request_id_file}: '
+                       f'{common_utils.format_exception(e)}')
+
+
+def _cancel_and_remove_launch_request_id(launch_request_id_file: str,
+                                         request_id: str) -> None:
+    """Ensure a failed/interrupted launch request is cancelled before dropping.
+
+    Client-side stream failures (or HTTP errors mid-submit) can raise while the
+    server-side request is still PENDING or RUNNING. Only remove the recorded
+    request_id once cancellation is confirmed so `_cleanup()` will still cancel
+    it if the server is temporarily unreachable.
+    """
+    try:
+        cancel_request_id = sdk.api_cancel(request_id)
+        sdk.get(cancel_request_id)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(f'Failed to cancel replica launch request {request_id}; '
+                       f'retaining it in {launch_request_id_file} for cleanup: '
+                       f'{common_utils.format_exception(e)}')
+        return
+    _remove_launch_request_id(launch_request_id_file, request_id)
 
 
 # TODO(tian): Combine this with
@@ -218,18 +268,33 @@ def launch_cluster(replica_id: int,
     backoff = common_utils.Backoff(_RETRY_INIT_GAP_SECONDS)
     while True:
         retry_cnt += 1
+        preallocated_request_id: Optional[str] = None
+        request_id: Optional[str] = None
         try:
             if _check_is_cancelled():
                 return
             usage_lib.messages.usage.set_internal()
-            request_id = sdk.launch(task,
-                                    cluster_name,
-                                    retry_until_up=retry_until_up,
-                                    _is_launched_by_sky_serve_controller=True,
-                                    _file_mounts_blob_id=file_mounts_blob_id)
+            launch_kwargs: Dict[str, Any] = {
+                'retry_until_up': retry_until_up,
+                '_is_launched_by_sky_serve_controller': True,
+                '_file_mounts_blob_id': file_mounts_blob_id,
+            }
+            if launch_request_id_file is not None:
+                preallocated_request_id = str(uuid.uuid4())
+                _record_launch_request_id(launch_request_id_file,
+                                          preallocated_request_id)
+                launch_kwargs['_request_id'] = preallocated_request_id
+            request_id = sdk.launch(task, cluster_name, **launch_kwargs)
             logger.info(f'Replica cluster {cluster_name} launch requested '
                         f'with request_id: {request_id}.')
-            _record_launch_request_id(launch_request_id_file, request_id)
+            if (launch_request_id_file is not None and
+                    request_id != preallocated_request_id):
+                # Older API servers ignore LaunchBody.request_id and allocate
+                # their own ID; record the returned ID and drop the unused
+                # pre-allocated one.
+                _record_launch_request_id(launch_request_id_file, request_id)
+                _remove_launch_request_id(launch_request_id_file,
+                                          preallocated_request_id)
             replica_to_request_id[replica_id] = request_id
             sdk.stream_and_get(request_id)
             logger.info(f'Replica cluster {cluster_name} launched.')
@@ -237,7 +302,8 @@ def launch_cluster(replica_id: int,
                 exceptions.NoCloudAccessError,
                 exceptions.ResourcesMismatchError,
                 exceptions.QueueNotAllowedError) as e:
-            _clear_launch_request_id(launch_request_id_file)
+            _remove_launch_request_id(launch_request_id_file, request_id or
+                                      preallocated_request_id)
             logger.error('Failure happened before provisioning. '
                          f'{common_utils.format_exception(e)}')
             raise RuntimeError('Failed to launch the sky serve replica '
@@ -246,7 +312,8 @@ def launch_cluster(replica_id: int,
             if not any(
                     isinstance(err, exceptions.ResourcesUnavailableError)
                     for err in e.failover_history):
-                _clear_launch_request_id(launch_request_id_file)
+                _remove_launch_request_id(launch_request_id_file, request_id or
+                                          preallocated_request_id)
                 raise RuntimeError('Failed to launch the sky serve replica '
                                    f'cluster {cluster_name}.') from e
             logger.info('Failed to launch the sky serve replica cluster with '
@@ -257,12 +324,17 @@ def launch_cluster(replica_id: int,
             with ux_utils.enable_traceback():
                 logger.info(f'  Traceback: {traceback.format_exc()}')
         else:  # No exception, the launch succeeds.
-            _clear_launch_request_id(launch_request_id_file)
+            _remove_launch_request_id(launch_request_id_file, request_id)
             return
 
         # Cleanup the request id and the failed cluster.
-        replica_to_request_id.pop(replica_id)
-        _clear_launch_request_id(launch_request_id_file)
+        if replica_id in replica_to_request_id:
+            replica_to_request_id.pop(replica_id)
+        tracked_request_id = request_id or preallocated_request_id
+        if (launch_request_id_file is not None and
+                tracked_request_id is not None):
+            _cancel_and_remove_launch_request_id(launch_request_id_file,
+                                                 tracked_request_id)
         # If it is cancelled, no need to terminate the cluster. It will be
         # handled by the termination thread.
         if _check_is_cancelled():

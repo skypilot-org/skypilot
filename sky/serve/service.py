@@ -76,7 +76,9 @@ def _cancel_replica_launch_requests(
                 service_name, info.replica_id))
         try:
             with open(request_id_file, 'r', encoding='utf-8') as f:
-                request_id = f.read().strip()
+                request_ids_for_replica = [
+                    line.strip() for line in f if line.strip()
+                ]
         except FileNotFoundError:
             continue
         except OSError as e:
@@ -87,7 +89,7 @@ def _cancel_replica_launch_requests(
             failed_replica_ids.add(info.replica_id)
             continue
         files_to_remove.append(request_id_file)
-        if request_id:
+        for request_id in request_ids_for_replica:
             request_id_to_replica_id[request_id] = info.replica_id
 
     if request_id_to_replica_id:
