@@ -212,6 +212,52 @@ def test_launch_cluster_clears_request_id_on_non_retryable_failure(
     assert not req_id_file.exists()
 
 
+def test_launch_cluster_retains_id_when_submit_times_out_before_registration(
+        monkeypatch, tmp_path):
+    """If `sdk.launch()` times out before returning and `api_cancel` finds no
+    registered row yet, keep the pre-allocated ID in case the POST registers
+    later."""
+    monkeypatch.setattr(replica_managers.context, 'get', mock.MagicMock())
+    monkeypatch.setattr(replica_managers.task_lib.Task, 'from_yaml_str',
+                        mock.Mock(return_value=mock.Mock()))
+    monkeypatch.setattr(replica_managers.common_utils.Backoff,
+                        'current_backoff', lambda self: 0)
+
+    req_id_file = tmp_path / 'replica_1_launch_request_id'
+    submitted_ids = []
+
+    def fake_launch(_task, _cluster_name, **kwargs):
+        submitted_ids.append(kwargs['_request_id'])
+        if len(submitted_ids) == 1:
+            raise TimeoutError('POST /launch timed out before response')
+        return kwargs['_request_id']
+
+    monkeypatch.setattr(replica_managers.sdk, 'launch', fake_launch)
+    monkeypatch.setattr(replica_managers.sdk, 'stream_and_get', mock.Mock())
+    monkeypatch.setattr(replica_managers.sdk, 'api_cancel',
+                        mock.Mock(return_value='cancel-req'))
+    # Empty list: server had not registered the timed-out POST yet.
+    monkeypatch.setattr(replica_managers.sdk, 'get', mock.Mock(return_value=[]))
+    monkeypatch.setattr(replica_managers, 'terminate_cluster', mock.Mock())
+
+    replica_managers.launch_cluster(
+        1,
+        'unused',
+        'test-replica',
+        str(tmp_path / 'launch.log'),
+        {},
+        {},
+        max_retry=2,
+        launch_request_id_file=str(req_id_file),
+    )
+
+    assert len(submitted_ids) == 2
+    # Second attempt succeeded and dropped itself; first timed-out ID stays.
+    assert req_id_file.read_text(encoding='utf-8').splitlines() == [
+        submitted_ids[0]
+    ]
+
+
 class TestSkyPilotReplicaManagerInitOrdering:
     """`SkyPilotReplicaManager.__init__` must run `_recover_replica_operations`
     BEFORE starting the `_job_status_fetcher` / `_thread_pool_refresher` /

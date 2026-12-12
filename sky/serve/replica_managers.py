@@ -171,22 +171,35 @@ def _remove_launch_request_id(launch_request_id_file: Optional[str],
                        f'{common_utils.format_exception(e)}')
 
 
-def _cancel_and_remove_launch_request_id(launch_request_id_file: str,
-                                         request_id: str) -> None:
+def _cancel_and_remove_launch_request_id(
+        launch_request_id_file: str,
+        request_id: str,
+        require_cancelled_match: bool = False) -> None:
     """Ensure a failed/interrupted launch request is cancelled before dropping.
 
     Client-side stream failures (or HTTP errors mid-submit) can raise while the
     server-side request is still PENDING or RUNNING. Only remove the recorded
     request_id once cancellation is confirmed so `_cleanup()` will still cancel
     it if the server is temporarily unreachable.
+
+    When `require_cancelled_match` is True (used when `sdk.launch()` itself
+    errored/timed out before returning), retain the pre-allocated ID if the
+    server returned no matching cancelled request — the original POST may still
+    be in flight before DB registration.
     """
     try:
         cancel_request_id = sdk.api_cancel(request_id)
-        sdk.get(cancel_request_id)
+        cancelled_ids = sdk.get(cancel_request_id)
     except Exception as e:  # pylint: disable=broad-except
         logger.warning(f'Failed to cancel replica launch request {request_id}; '
                        f'retaining it in {launch_request_id_file} for cleanup: '
                        f'{common_utils.format_exception(e)}')
+        return
+    if require_cancelled_match and not cancelled_ids:
+        logger.warning(
+            f'Pre-allocated replica launch request {request_id} was not '
+            f'registered on the server when cancelling; retaining it in '
+            f'{launch_request_id_file} in case submission completes later.')
         return
     _remove_launch_request_id(launch_request_id_file, request_id)
 
@@ -333,8 +346,10 @@ def launch_cluster(replica_id: int,
         tracked_request_id = request_id or preallocated_request_id
         if (launch_request_id_file is not None and
                 tracked_request_id is not None):
-            _cancel_and_remove_launch_request_id(launch_request_id_file,
-                                                 tracked_request_id)
+            _cancel_and_remove_launch_request_id(
+                launch_request_id_file,
+                tracked_request_id,
+                require_cancelled_match=request_id is None)
         # If it is cancelled, no need to terminate the cluster. It will be
         # handled by the termination thread.
         if _check_is_cancelled():
