@@ -3207,10 +3207,14 @@ def get_pool_worker_demand(pool: str,
             per_job.c.current_cluster_name.is_(None),
             per_job.c.is_recovering == 1,
         )
+        is_active_worker = sqlalchemy.and_(
+            per_job.c.current_cluster_name.is_not(None),
+            per_job.c.is_recovering == 0,
+        )
         query = sqlalchemy.select(
             sqlalchemy.func.count(  # pylint: disable=not-callable
                 sqlalchemy.case(
-                    (~is_waiting, per_job.c.current_cluster_name),
+                    (is_active_worker, per_job.c.current_cluster_name),
                     else_=None,
                 ).distinct()),
             sqlalchemy.func.count(  # pylint: disable=not-callable
