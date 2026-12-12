@@ -115,6 +115,12 @@ remove_abandoned_runs() {
     for ns in $(kubectl get namespaces -o name 2>/dev/null | sed 's|namespace/||' | grep '^skypilot-okta-' | grep -vx "$NAMESPACE"); do
         echo "Removing abandoned okta run namespace $ns..."
         kubectl delete ingress --all -n "$ns" --ignore-not-found=true || return 1
+        # The release is named after its namespace. Uninstall it before the
+        # namespace goes, or its cluster-scoped and skypilot-system RBAC is
+        # left with no release record to remove it.
+        if helm status "$ns" -n "$ns" >/dev/null 2>&1; then
+            helm uninstall "$ns" -n "$ns" --wait || return 1
+        fi
         kubectl delete namespace "$ns" --ignore-not-found=true --wait=false >/dev/null || return 1
     done
 }
