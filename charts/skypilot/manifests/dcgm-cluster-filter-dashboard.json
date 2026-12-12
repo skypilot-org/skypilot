@@ -301,6 +301,191 @@
             }
           },
           "mappings": [],
+          "max": 1,
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green"
+              }
+            ]
+          },
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 0,
+        "y": 8
+      },
+      "id": 20,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "12.0.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "(\n  (DCGM_FI_PROF_TENSOR_UTIL_RATIO{node=~\"$node\", gpu=~\"$gpu\"} or DCGM_FI_PROF_PIPE_TENSOR_ACTIVE{node=~\"$node\", gpu=~\"$gpu\"})\n  * on(UUID) group_left()\n  clamp_max(\n    max by (UUID) (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\"} / 1e6 or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\"})\n    / (max by (UUID) (\n      0 * (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*GB300.*\"} or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*GB300.*\"}) + 2070\n      or 0 * (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*GB200.*\"} or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*GB200.*\"}) + 2062\n      or 0 * (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*B200.*\"} or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*B200.*\"}) + 1965\n      or 0 * (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*H[12]00.*\", modelName!~\"(?i).*(PCIe|NVL|GH200).*\"} or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*H[12]00.*\", modelName!~\"(?i).*(PCIe|NVL|GH200).*\"}) + 1830\n      or 0 * (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*A100.*\"} or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*A100.*\"}) + 1410\n    )\n    or max by (UUID) (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\"} / 1e6 or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\"})),\n    1\n  )\n)\n* on(pod, namespace) group_left(label_skypilot_cluster_name) group by (pod, namespace, label_skypilot_cluster_name) (kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"})",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{label_skypilot_cluster_name}} - {{node}} - {{modelName}} GPU {{gpu}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Tensor FLOP Utilization (TFU)",
+      "type": "timeseries",
+      "description": "Share of peak Tensor Core FLOP/s achieved per GPU: Tensor Core pipe activity x (SM clock / reference clock). Reference clocks: A100 1410, H100/H200 SXM 1830, B200 1965, GB200 2062, GB300 2070 MHz; other GPU models show Tensor Core activity without clock scaling. Requires DCGM profiling metrics. See https://developer.nvidia.com/blog/measure-gpu-compute-efficiency-at-scale-with-nvidia-tensor-flop-utilization/"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Mean TFU over all GPU samples of each SkyPilot cluster in the selected time range. Well-tuned LLM training typically reaches 30-40%; training below 5% usually points to a fixable bottleneck. Inference and RL rollouts run lower by nature.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "max": 1,
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red"
+              },
+              {
+                "color": "yellow",
+                "value": 0.05
+              },
+              {
+                "color": "green",
+                "value": 0.3
+              }
+            ]
+          },
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 8
+      },
+      "id": 21,
+      "options": {
+        "displayMode": "gradient",
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": false
+        },
+        "maxVizHeight": 300,
+        "minVizHeight": 16,
+        "minVizWidth": 8,
+        "namePlacement": "auto",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showUnfilled": true,
+        "sizing": "auto",
+        "valueMode": "color"
+      },
+      "pluginVersion": "12.0.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (label_skypilot_cluster_name) (sum_over_time(((\n  (DCGM_FI_PROF_TENSOR_UTIL_RATIO{node=~\"$node\", gpu=~\"$gpu\"} or DCGM_FI_PROF_PIPE_TENSOR_ACTIVE{node=~\"$node\", gpu=~\"$gpu\"})\n  * on(UUID) group_left()\n  clamp_max(\n    max by (UUID) (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\"} / 1e6 or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\"})\n    / (max by (UUID) (\n      0 * (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*GB300.*\"} or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*GB300.*\"}) + 2070\n      or 0 * (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*GB200.*\"} or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*GB200.*\"}) + 2062\n      or 0 * (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*B200.*\"} or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*B200.*\"}) + 1965\n      or 0 * (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*H[12]00.*\", modelName!~\"(?i).*(PCIe|NVL|GH200).*\"} or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*H[12]00.*\", modelName!~\"(?i).*(PCIe|NVL|GH200).*\"}) + 1830\n      or 0 * (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*A100.*\"} or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*A100.*\"}) + 1410\n    )\n    or max by (UUID) (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\"} / 1e6 or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\"})),\n    1\n  )\n)\n* on(pod, namespace) group_left(label_skypilot_cluster_name) group by (pod, namespace, label_skypilot_cluster_name) (kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}))[$__range:]))\n/\nsum by (label_skypilot_cluster_name) (count_over_time(((\n  (DCGM_FI_PROF_TENSOR_UTIL_RATIO{node=~\"$node\", gpu=~\"$gpu\"} or DCGM_FI_PROF_PIPE_TENSOR_ACTIVE{node=~\"$node\", gpu=~\"$gpu\"})\n  * on(UUID) group_left()\n  clamp_max(\n    max by (UUID) (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\"} / 1e6 or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\"})\n    / (max by (UUID) (\n      0 * (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*GB300.*\"} or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*GB300.*\"}) + 2070\n      or 0 * (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*GB200.*\"} or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*GB200.*\"}) + 2062\n      or 0 * (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*B200.*\"} or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*B200.*\"}) + 1965\n      or 0 * (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*H[12]00.*\", modelName!~\"(?i).*(PCIe|NVL|GH200).*\"} or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*H[12]00.*\", modelName!~\"(?i).*(PCIe|NVL|GH200).*\"}) + 1830\n      or 0 * (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*A100.*\"} or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\", modelName=~\"(?i).*A100.*\"}) + 1410\n    )\n    or max by (UUID) (DCGM_FI_DEV_SM_CLOCK_HERTZ{node=~\"$node\", gpu=~\"$gpu\"} / 1e6 or DCGM_FI_DEV_SM_CLOCK{node=~\"$node\", gpu=~\"$gpu\"})),\n    1\n  )\n)\n* on(pod, namespace) group_left(label_skypilot_cluster_name) group by (pod, namespace, label_skypilot_cluster_name) (kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"}))[$__range:]))",
+          "instant": true,
+          "legendFormat": "{{label_skypilot_cluster_name}}",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Mean TFU by Cluster",
+      "type": "bargauge"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 18,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 1,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -322,7 +507,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 8
+        "y": 16
       },
       "id": 3,
       "options": {
@@ -439,7 +624,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 8
+        "y": 16
       },
       "id": 4,
       "options": {
@@ -554,7 +739,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 16
+        "y": 24
       },
       "id": 5,
       "options": {
@@ -663,7 +848,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 16
+        "y": 24
       },
       "id": 8,
       "options": {
@@ -781,7 +966,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 24
+        "y": 32
       },
       "id": 6,
       "options": {
@@ -886,7 +1071,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 24
+        "y": 32
       },
       "id": 7,
       "options": {
@@ -1133,7 +1318,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 32
+        "y": 40
       },
       "id": 9,
       "options": {
@@ -1344,7 +1529,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 40
+        "y": 48
       },
       "id": 10,
       "options": {
@@ -1502,7 +1687,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 40
+        "y": 48
       },
       "id": 11,
       "options": {
@@ -1664,7 +1849,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 48
+        "y": 56
       },
       "id": 12,
       "options": {
@@ -1761,7 +1946,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 48
+        "y": 56
       },
       "id": 13,
       "options": {
@@ -2016,7 +2201,7 @@
         "h": 5,
         "w": 24,
         "x": 0,
-        "y": 55
+        "y": 63
       },
       "id": 14,
       "options": {
@@ -2158,7 +2343,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 60
+        "y": 68
       },
       "id": 15,
       "options": {
@@ -2311,7 +2496,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 60
+        "y": 68
       },
       "id": 16,
       "options": {
@@ -2436,7 +2621,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 68
+        "y": 76
       },
       "id": 17,
       "options": {
@@ -2591,7 +2776,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 68
+        "y": 76
       },
       "id": 18,
       "options": {
@@ -2701,7 +2886,7 @@
         "h": 7,
         "w": 24,
         "x": 0,
-        "y": 76
+        "y": 84
       },
       "id": 19,
       "options": {
