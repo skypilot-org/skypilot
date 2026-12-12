@@ -2823,8 +2823,8 @@ async def launch(launch_body: payloads.LaunchBody,
     # admin policy request name and the provisioning path.
     if ((launch_body.is_launched_by_jobs_controller or
          launch_body.is_launched_by_sky_serve_controller or
-         launch_body.extra_launch_context) and
-            not loopback.is_trusted_local_request(request)):
+         launch_body.extra_launch_context or launch_body.request_id is not None)
+            and not loopback.is_trusted_local_request(request)):
         peer = request.client.host if request.client else None
         logger.warning(f'Rejected launch request {request_id} for cluster '
                        f'{launch_body.cluster_name!r} from {peer}: '
@@ -2833,6 +2833,20 @@ async def launch(launch_body: payloads.LaunchBody,
             status_code=403,
             detail='Controller-only launch fields are not accepted from '
             'remote clients.')
+    if launch_body.request_id is not None:
+        try:
+            parsed_uuid = uuid.UUID(launch_body.request_id)
+        except ValueError as e:
+            raise fastapi.HTTPException(
+                status_code=400,
+                detail='Invalid launch request_id; expected UUID4.') from e
+        if (parsed_uuid.version != 4 or
+                str(parsed_uuid) != launch_body.request_id):
+            raise fastapi.HTTPException(
+                status_code=400,
+                detail='Invalid launch request_id; expected canonical UUID4.')
+        request_id = launch_body.request_id
+        request.state.request_id = request_id
     logger.info(f'Launching request: {request_id}')
     await executor.schedule_request_async(
         request_id,

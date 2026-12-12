@@ -616,6 +616,9 @@ _CONTROLLER_FIELDS = [
             }
         }
     },
+    {
+        'request_id': '11111111-1111-4111-8111-111111111111'
+    },
 ]
 
 _INTERNAL_TOKEN = 'internal-token'
@@ -668,6 +671,55 @@ async def _launch_with_controller_fields(request):
     assert body.is_launched_by_jobs_controller
     assert body.is_launched_by_sky_serve_controller
     assert body.extra_launch_context == {'k': 'v'}
+
+
+@pytest.mark.asyncio
+async def test_launch_accepts_preallocated_request_id_from_internal_caller(
+        deployed_server):
+    del deployed_server  # Used for its env.
+    preallocated_id = '11111111-1111-4111-8111-111111111111'
+    launch_body = payloads.LaunchBody(
+        task='t',
+        cluster_name='c',
+        is_launched_by_sky_serve_controller=True,
+        request_id=preallocated_id,
+    )
+    request = _launch_request(
+        '127.0.0.1', {server_constants.INTERNAL_AUTH_HEADER: _INTERNAL_TOKEN})
+    with mock.patch('sky.server.server.executor.schedule_request_async',
+                    new_callable=mock.AsyncMock) as mock_schedule:
+        await server.launch(launch_body, request)
+    assert request.state.request_id == preallocated_id
+    assert mock_schedule.call_args.args[0] == preallocated_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'bad_id',
+    [
+        'not-a-uuid',
+        '',
+        'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'.upper(),
+        # Non-version-4 UUID must be rejected as well.
+        '11111111-1111-1111-8111-111111111111',
+    ])
+async def test_launch_rejects_non_canonical_uuid4_request_id(
+        deployed_server, bad_id):
+    del deployed_server  # Used for its env.
+    launch_body = payloads.LaunchBody(
+        task='t',
+        cluster_name='c',
+        is_launched_by_sky_serve_controller=True,
+        request_id=bad_id,
+    )
+    request = _launch_request(
+        '127.0.0.1', {server_constants.INTERNAL_AUTH_HEADER: _INTERNAL_TOKEN})
+    with mock.patch('sky.server.server.executor.schedule_request_async',
+                    new_callable=mock.AsyncMock) as mock_schedule:
+        with pytest.raises(fastapi.HTTPException) as exc_info:
+            await server.launch(launch_body, request)
+    assert exc_info.value.status_code == 400
+    mock_schedule.assert_not_awaited()
 
 
 @pytest.mark.asyncio

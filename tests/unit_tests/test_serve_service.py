@@ -625,3 +625,223 @@ class TestCleanupStorageLocalSources:
         # E.g. an earlier cleanup attempt removed it before failing elsewhere.
         assert self._cleanup(
             {'/remote/gone': str(two_hop_base / 'run-1' / '0')}) is True
+
+
+class TestCleanupCancelsLiveLaunchRequests:
+    """`_cleanup` must cancel recorded in-flight `sky.launch` requests before
+    snapshotting `global_user_state` so `PROVISIONING` replicas whose launch
+    has not yet written a cluster row cannot finish provisioning into orphaned
+    clusters after the service/pool is removed.
+
+    Only exact `request_id`s persisted by this controller's `launch_cluster`
+    are cancelled, so teardown can never affect unrelated launches sharing a
+    cluster name.
+    """
+
+    @staticmethod
+    def _make_replica(replica_id: int, service_name: str = 'my-pool'):
+        info = mock.MagicMock()
+        info.replica_id = replica_id
+        info.cluster_name = f'{service_name}-{replica_id}'
+        info.status_property = mock.MagicMock()
+        return info
+
+    def _base_patches(self, replica_infos, existing_cluster_names, tmp_path):
+        return [
+            mock.patch('sky.serve.service.serve_state.get_service_from_name',
+                       return_value={
+                           'controller_pid': 1234,
+                           'controller_ip': '10.0.0.1',
+                           'status': 'SHUTTING_DOWN',
+                       }),
+            mock.patch(
+                'sky.serve.service.serve_state.remove_ha_recovery_script'),
+            mock.patch('sky.serve.service.serve_state.get_replica_infos',
+                       return_value=replica_infos),
+            mock.patch('sky.serve.service.serve_state.get_service_versions',
+                       return_value=[]),
+            mock.patch(
+                'sky.serve.service.global_user_state.'
+                'get_cluster_names_start_with',
+                return_value=existing_cluster_names),
+            mock.patch(
+                'sky.serve.service.serve_utils.'
+                'generate_replica_launch_request_id_file_name',
+                side_effect=lambda svc, rid: str(
+                    tmp_path / f'{svc}_replica_{rid}_launch_request_id')),
+        ]
+
+    def test_cancels_recorded_launch_requests_before_cluster_snapshot(
+            self, tmp_path):
+        events = []
+        r1 = self._make_replica(1)
+        r2 = self._make_replica(2)
+        r3 = self._make_replica(3)
+        req1_file = tmp_path / 'my-pool_replica_1_launch_request_id'
+        req2_file = tmp_path / 'my-pool_replica_2_launch_request_id'
+        # Multiple newline-delimited IDs (e.g. recovery or failed stream
+        # cancel) must all be cancelled.
+        req1_file.write_text('req-1a\nreq-1b\n', encoding='utf-8')
+        req2_file.write_text('req-2\n', encoding='utf-8')
+
+        def fake_api_cancel(request_ids):
+            events.append(('api_cancel', list(request_ids)))
+            return 'cancel-req-id'
+
+        def fake_get(request_id):
+            events.append(('get', request_id))
+            return ['req-1a', 'req-1b', 'req-2']
+
+        def fake_existing_clusters(service_name):
+            events.append(('get_clusters', service_name))
+            return []
+
+        patches = self._base_patches([r1, r2, r3], [], tmp_path)
+        with mock.patch('sky.serve.service.sdk.api_status') as mock_status, \
+             mock.patch('sky.serve.service.sdk.api_cancel',
+                        side_effect=fake_api_cancel), \
+             mock.patch('sky.serve.service.sdk.get', side_effect=fake_get), \
+             mock.patch('sky.serve.service.serve_state.remove_replica') as (
+                 mock_remove_replica):
+            for p in patches:
+                p.start()
+            try:
+                with mock.patch(
+                        'sky.serve.service.global_user_state.'
+                        'get_cluster_names_start_with',
+                        side_effect=fake_existing_clusters):
+                    failed = service._cleanup('my-pool', pool=True)
+            finally:
+                for p in patches:
+                    p.stop()
+
+        assert failed is False
+        # Never queries api_status by cluster_name (prevents cancelling
+        # unrelated launches that happen to share a cluster name).
+        mock_status.assert_not_called()
+        # Cancellation and its completion wait must precede the cluster
+        # snapshot so cancelled launches cannot slip past `_cleanup`.
+        assert events == [
+            ('api_cancel', ['req-1a', 'req-1b', 'req-2']),
+            ('get', 'cancel-req-id'),
+            ('get_clusters', 'my-pool'),
+        ]
+        assert not req1_file.exists()
+        assert not req2_file.exists()
+        assert mock_remove_replica.call_count == 3
+
+    def test_skips_cancel_when_no_launch_requests_recorded(self, tmp_path):
+        r1 = self._make_replica(1)
+        patches = self._base_patches([r1], [], tmp_path)
+        with mock.patch('sky.serve.service.sdk.api_status') as mock_status, \
+             mock.patch('sky.serve.service.sdk.api_cancel') as mock_cancel, \
+             mock.patch('sky.serve.service.serve_state.remove_replica') as (
+                 mock_remove_replica):
+            for p in patches:
+                p.start()
+            try:
+                failed = service._cleanup('my-pool', pool=True)
+            finally:
+                for p in patches:
+                    p.stop()
+
+        assert failed is False
+        mock_status.assert_not_called()
+        mock_cancel.assert_not_called()
+        mock_remove_replica.assert_called_once_with('my-pool', 1)
+
+    def test_preserves_replica_and_file_when_api_cancel_errors(self, tmp_path):
+        r1 = self._make_replica(1)
+        req1_file = tmp_path / 'my-pool_replica_1_launch_request_id'
+        req1_file.write_text('req-1', encoding='utf-8')
+        patches = self._base_patches([r1], [], tmp_path)
+        with mock.patch('sky.serve.service.sdk.api_cancel',
+                        side_effect=RuntimeError('cancel failed')), \
+             mock.patch('sky.serve.service.serve_state.remove_replica') as (
+                 mock_remove_replica), \
+             mock.patch(
+                 'sky.serve.service.serve_state.add_or_update_replica') as (
+                     mock_update_replica):
+            for p in patches:
+                p.start()
+            try:
+                failed = service._cleanup('my-pool', pool=True)
+            finally:
+                for p in patches:
+                    p.stop()
+
+        assert failed is True
+        mock_remove_replica.assert_not_called()
+        mock_update_replica.assert_called_once()
+        assert (r1.status_property.sky_down_status ==
+                service.replica_managers.common_utils.ProcessStatus.FAILED)
+        # Preserve the recorded request_id file so retries/inspection still
+        # know which launch request failed to cancel.
+        assert req1_file.read_text(encoding='utf-8') == 'req-1'
+
+    def test_preserves_replica_when_request_id_file_unreadable(self, tmp_path):
+        r1 = self._make_replica(1)
+        r2 = self._make_replica(2)
+        # Using a directory at the expected file path triggers OSError on open.
+        (tmp_path / 'my-pool_replica_1_launch_request_id').mkdir()
+        req2_file = tmp_path / 'my-pool_replica_2_launch_request_id'
+        req2_file.write_text('req-2', encoding='utf-8')
+        patches = self._base_patches([r1, r2], [], tmp_path)
+        with mock.patch('sky.serve.service.sdk.api_cancel',
+                        return_value='cancel-req') as mock_cancel, \
+             mock.patch('sky.serve.service.sdk.get', return_value=['req-2']), \
+             mock.patch('sky.serve.service.serve_state.remove_replica') as (
+                 mock_remove_replica), \
+             mock.patch(
+                 'sky.serve.service.serve_state.add_or_update_replica') as (
+                     mock_update_replica):
+            for p in patches:
+                p.start()
+            try:
+                failed = service._cleanup('my-pool', pool=True)
+            finally:
+                for p in patches:
+                    p.stop()
+
+        assert failed is True
+        mock_cancel.assert_called_once_with(['req-2'])
+        assert not req2_file.exists()
+        mock_remove_replica.assert_called_once_with('my-pool', 2)
+        mock_update_replica.assert_called_once()
+        assert (r1.status_property.sky_down_status ==
+                service.replica_managers.common_utils.ProcessStatus.FAILED)
+
+    def test_cancels_launch_and_terminates_existing_cluster(self, tmp_path):
+        r1 = self._make_replica(1)
+        req1_file = tmp_path / 'my-pool_replica_1_launch_request_id'
+        req1_file.write_text('req-1', encoding='utf-8')
+        patches = self._base_patches([r1], ['my-pool-1'], tmp_path)
+        with mock.patch('sky.serve.service.sdk.api_cancel',
+                        return_value='cancel-req') as mock_cancel, \
+             mock.patch('sky.serve.service.sdk.get',
+                        return_value=['req-1']) as mock_get, \
+             mock.patch(
+                 'sky.serve.service.replica_managers.terminate_cluster') as (
+                     mock_terminate), \
+             mock.patch('sky.serve.service.controller_utils.can_terminate',
+                        return_value=True), \
+             mock.patch(
+                 'sky.serve.service.serve_state.add_or_update_replica'), \
+             mock.patch('sky.serve.service.serve_state.remove_replica') as (
+                 mock_remove_replica), \
+             mock.patch('sky.serve.service.time.sleep'):
+            for p in patches:
+                p.start()
+            try:
+                failed = service._cleanup('my-pool', pool=True)
+            finally:
+                for p in patches:
+                    p.stop()
+
+        assert failed is False
+        mock_cancel.assert_called_once_with(['req-1'])
+        mock_get.assert_called_once_with('cancel-req')
+        assert not req1_file.exists()
+        mock_terminate.assert_called_once()
+        assert mock_terminate.call_args[0][0] == 'my-pool-1'
+        mock_remove_replica.assert_called_once_with('my-pool', 1)

@@ -780,6 +780,7 @@ def launch(
     _file_mounts_blob_id: Optional[str] = None,
     _extra_launch_context: Optional[Dict[str, Any]] = None,
     _include_credentials: bool = False,
+    _request_id: Optional[str] = None,
 ) -> server_common.RequestId[Tuple[Optional[int],
                                    Optional['backends.ResourceHandle']]]:
     """Launches a cluster or task.
@@ -968,6 +969,7 @@ def launch(
             _file_mounts_blob_id,
             _extra_launch_context,
             _include_credentials,
+            _request_id,
         )
 
 
@@ -993,6 +995,7 @@ def _launch(
     _file_mounts_blob_id: Optional[str] = None,
     _extra_launch_context: Optional[Dict[str, Any]] = None,
     _include_credentials: bool = False,
+    _request_id: Optional[str] = None,
 ) -> server_common.RequestId[Tuple[Optional[int],
                                    Optional['backends.ResourceHandle']]]:
     """Auxiliary function for launch(), refer to launch() for details."""
@@ -1155,6 +1158,7 @@ def _launch(
         resize=resize,
         extra_launch_context=_extra_launch_context or {},
         include_credentials=include_credentials,
+        request_id=_request_id,
     )
     response = server_common.make_authenticated_request(
         'POST', '/launch', json=json.loads(body.model_dump_json()), timeout=5)

@@ -365,6 +365,10 @@ class LaunchBody(RequestBody):
     # continue to return the 2-tuple, so it is safe for new clients to
     # set against any server.
     include_credentials: bool = False
+    # Pre-allocated UUID4 request ID for trusted local controller launches so
+    # the controller can durably record the ID before enqueueing. Old servers
+    # ignore this field via Pydantic ``extra='ignore'``.
+    request_id: Optional[str] = None
 
     def to_kwargs(self) -> Dict[str, Any]:
 
@@ -386,6 +390,7 @@ class LaunchBody(RequestBody):
             'is_launched_by_sky_serve_controller')
         kwargs['_extra_launch_context'] = kwargs.pop('extra_launch_context')
         kwargs['_include_credentials'] = kwargs.pop('include_credentials')
+        kwargs.pop('request_id', None)
         return kwargs
 
 
