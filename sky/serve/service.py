@@ -11,7 +11,7 @@ import socket
 import sys
 import time
 import traceback
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Set
 
 import filelock
 
@@ -22,6 +22,7 @@ from sky import skypilot_config
 from sky import task as task_lib
 from sky.backends import backend_utils
 from sky.backends import cloud_vm_ray_backend
+from sky.client import sdk
 from sky.data import data_utils
 from sky.serve import constants
 from sky.serve import controller
@@ -29,6 +30,9 @@ from sky.serve import load_balancer
 from sky.serve import replica_managers
 from sky.serve import serve_state
 from sky.serve import serve_utils
+from sky.server import constants as server_constants
+from sky.server.requests import request_names
+from sky.server.requests import requests as requests_lib
 from sky.skylet import constants as skylet_constants
 from sky.utils import auth_utils
 from sky.utils import common_utils
@@ -41,6 +45,68 @@ from sky.utils import ux_utils
 # `sky.serve.service` namespace when executed directly, so as
 # to inherit the setup from the `sky` logger.
 logger = sky_logging.init_logger('sky.serve.service')
+
+_LAUNCH_REQUEST_NAME = (server_constants.REQUEST_NAME_PREFIX +
+                        request_names.RequestName.CLUSTER_LAUNCH.value)
+_LIVE_REQUEST_STATUS_VALUES = frozenset(
+    s.value for s in requests_lib.RequestStatus.active_statuses())
+
+
+def _cancel_replica_launch_requests(
+        replica_infos: List['replica_managers.ReplicaInfo']) -> Set[int]:
+    """Cancel any live API-server sky.launch requests for these replicas.
+
+    `_start()` SIGKILLs `controller_process` before entering `_cleanup()`,
+    leaving in-flight `sdk.launch()` requests queued or running on the API
+    server. Any replica whose launch has not yet written a row to the clusters
+    table would otherwise be dropped by `_cleanup()` and finish provisioning
+    into an orphaned cluster after the service/pool row is removed.
+
+    Returns:
+        Replica IDs whose live launch requests could not be queried or
+        cancelled. Callers must treat cleanup as failed and preserve those
+        replica records.
+    """
+    if not replica_infos:
+        return set()
+
+    failed_replica_ids: Set[int] = set()
+    request_id_to_replica_id: Dict[str, int] = {}
+    for info in replica_infos:
+        try:
+            payloads = sdk.api_status(
+                cluster_name=info.cluster_name,
+                fields=['request_id', 'name', 'cluster_name', 'status'])
+        except Exception as e:  # pylint: disable=broad-except
+            logger.error(f'Failed to list live launch requests for replica '
+                         f'{info.replica_id} ({info.cluster_name}): '
+                         f'{common_utils.format_exception(e)}')
+            failed_replica_ids.add(info.replica_id)
+            continue
+        for payload in payloads:
+            # Match cluster_name client-side as well in case an older API
+            # server ignores the cluster_name query filter.
+            if (payload.name == _LAUNCH_REQUEST_NAME and
+                    payload.cluster_name == info.cluster_name and
+                    payload.status in _LIVE_REQUEST_STATUS_VALUES):
+                request_id_to_replica_id[payload.request_id] = info.replica_id
+
+    if not request_id_to_replica_id:
+        return failed_replica_ids
+
+    request_ids = list(request_id_to_replica_id.keys())
+    logger.info(
+        f'Cancelling {len(request_ids)} live replica launch request(s): '
+        f'{request_ids}')
+    try:
+        cancel_request_id = sdk.api_cancel(request_ids)
+        sdk.get(cancel_request_id)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.error(f'Failed to cancel live replica launch request(s) '
+                     f'{request_ids}: {common_utils.format_exception(e)}')
+        failed_replica_ids.update(request_id_to_replica_id.values())
+
+    return failed_replica_ids
 
 
 def _handle_signal(service_name: str) -> None:
@@ -197,6 +263,19 @@ def _cleanup(service_name: str, pool: bool) -> bool:
     serve_state.remove_ha_recovery_script(service_name)
     failed = False
     replica_infos = serve_state.get_replica_infos(service_name)
+    cancel_failed_replica_ids = _cancel_replica_launch_requests(replica_infos)
+    if cancel_failed_replica_ids:
+        failed = True
+
+    def _set_to_failed_cleanup(info: replica_managers.ReplicaInfo) -> None:
+        nonlocal failed
+        # Set replica status to `FAILED_CLEANUP`
+        info.status_property.sky_down_status = (
+            replica_managers.common_utils.ProcessStatus.FAILED)
+        serve_state.add_or_update_replica(service_name, info.replica_id, info)
+        failed = True
+        logger.error(f'Replica {info.replica_id} failed to terminate.')
+
     info2thr: Dict[replica_managers.ReplicaInfo,
                    thread_utils.SafeThread] = dict()
     # NOTE(dev): This relies on `sky/serve/serve_utils.py::
@@ -205,6 +284,13 @@ def _cleanup(service_name: str, pool: bool) -> bool:
         service_name)
     for info in replica_infos:
         if info.cluster_name not in existing_cluster_names:
+            if info.replica_id in cancel_failed_replica_ids:
+                logger.error(
+                    f'Cluster {info.cluster_name} for replica '
+                    f'{info.replica_id} not found, but cancelling its launch '
+                    'request failed. Keeping replica record as FAILED_CLEANUP.')
+                _set_to_failed_cleanup(info)
+                continue
             logger.info(f'Cluster {info.cluster_name} for replica '
                         f'{info.replica_id} not found. Might be a failed '
                         'cluster. Removing replica from database.')
@@ -228,15 +314,6 @@ def _cleanup(service_name: str, pool: bool) -> bool:
             replica_managers.common_utils.ProcessStatus.SCHEDULED)
         serve_state.add_or_update_replica(service_name, info.replica_id, info)
         logger.info(f'Scheduling to terminate replica {info.replica_id} ...')
-
-    def _set_to_failed_cleanup(info: replica_managers.ReplicaInfo) -> None:
-        nonlocal failed
-        # Set replica status to `FAILED_CLEANUP`
-        info.status_property.sky_down_status = (
-            replica_managers.common_utils.ProcessStatus.FAILED)
-        serve_state.add_or_update_replica(service_name, info.replica_id, info)
-        failed = True
-        logger.error(f'Replica {info.replica_id} failed to terminate.')
 
     # Please reference to sky/serve/replica_managers.py::_refresh_process_pool.
     # TODO(tian): Refactor to use the same logic and code.
