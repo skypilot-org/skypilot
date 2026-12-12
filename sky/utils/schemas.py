@@ -3427,7 +3427,13 @@ def get_config_schema():
                     },
                     **_extra_jobs_properties,
                 },),
-            'serve': _get_controller_schema(),
+            'serve':
+                _get_controller_schema(extra_properties={
+                    'redact_query_params': {
+                        'type': 'boolean',
+                        'default': False,
+                    },
+                }),
             'allowed_clouds': allowed_clouds,
             'admin_policy': admin_policy_schema,
             'docker': docker_configs,

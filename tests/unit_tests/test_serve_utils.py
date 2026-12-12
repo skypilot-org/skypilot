@@ -1,3 +1,4 @@
+import logging
 import os
 import pathlib
 import pickle
@@ -17,6 +18,68 @@ from sky.serve import serve_utils
 # mock.patch needs the dotted path to the attribute being patched.
 _SIGNAL_FILE_CONST = (
     'sky.jobs.constants.JOBS_CONSOLIDATION_RELOADED_SIGNAL_FILE')
+
+
+def test_redact_request_fields():
+    fields = {
+        'Authorization': 'Bearer secret-token',
+        'X-Api-Key': 'secret-api-key',
+        'Cookie': 'session=secret-cookie',
+        'X-Request-ID': 'request-id',
+        'query': 'safe-value',
+    }
+
+    assert serve_utils.redact_request_fields(fields) == {
+        'Authorization': '<redacted>',
+        'X-Api-Key': '<redacted>',
+        'Cookie': '<redacted>',
+        'X-Request-ID': 'request-id',
+        'query': 'safe-value',
+    }
+
+
+def test_redact_query_params():
+    query_params = {
+        'api_key': 'secret-api-key',
+        'prompt': 'hello world',
+    }
+
+    with mock.patch.object(serve_utils.skypilot_config,
+                           'get_nested',
+                           return_value=False):
+        assert serve_utils.redact_query_params(query_params) == {
+            'api_key': '<redacted>',
+            'prompt': 'hello world',
+        }
+
+    with mock.patch.object(serve_utils.skypilot_config,
+                           'get_nested',
+                           return_value=True):
+        assert serve_utils.redact_query_params(query_params) == {
+            'api_key': '<redacted>',
+            'prompt': '<redacted>',
+        }
+
+
+def test_redact_urls():
+    text = ('Request URL: https://user:password@example.com/generate?'
+            'api_key=query-secret&prompt=hello (retrying)')
+
+    assert serve_utils.redact_urls(text) == (
+        'Request URL: https://user:<redacted>@example.com/generate '
+        '(retrying)')
+
+
+def test_uvicorn_access_log_filter_redacts_query_values():
+    record = logging.LogRecord(
+        'uvicorn.access', logging.INFO, '', 0,
+        '127.0.0.1 - "GET /v1/generate?api_key=secret&prompt=hello '
+        'HTTP/1.1" 200', (), None)
+
+    assert serve_utils.UvicornAccessLogFilter().filter(record)
+    assert record.getMessage() == (
+        '127.0.0.1 - "GET /v1/generate?api_key=<redacted>&'
+        'prompt=<redacted> HTTP/1.1" 200')
 
 
 def test_task_fits():
