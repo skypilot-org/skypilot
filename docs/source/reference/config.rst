@@ -45,6 +45,7 @@ Below is the configuration syntax and some example values. See detailed explanat
     :ref:`status_check <config-yaml-jobs-status-check>`:
       min_elapsed_seconds: 60
       min_retries: 5
+      :ref:`network_check <config-yaml-jobs-status-check-network-check>`: true
     :ref:`max_launching_jobs_per_user <config-yaml-jobs-max-launching-jobs-per-user>`: 200
     :ref:`allow_event_callback <config-yaml-jobs-allow-event-callback>`: false
     controller:
@@ -522,6 +523,34 @@ Example:
     status_check:
       min_elapsed_seconds: 600
       min_retries: 10
+
+.. _config-yaml-jobs-status-check-network-check:
+
+``jobs.status_check.network_check``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Whether the managed jobs controller checks its own network connection before each status check of a job (optional).
+
+The check sends an HTTPS ``HEAD`` request to ``https://8.8.8.8``, and to ``https://1.1.1.1`` if that fails. It does not use an HTTP proxy. If neither address answers, the controller assumes its own network is down, skips that status check and tries again about 15 seconds later, so that a network outage on the controller is not mistaken for a failed job. One successful check is shared by all jobs in a controller process for one status-check interval.
+
+On a network that blocks outbound traffic to these addresses, the check always fails and the controller never checks its jobs: they show ``RUNNING`` after they finish, and preemptions and failures are not recovered. ``sky jobs pool status`` runs the same check and fails with ``Failed to refresh pools status due to network error``. Set this to ``false`` on such networks. The controller then checks job status directly, and ``sky jobs pool status`` skips the check. ``sky serve status`` still runs it.
+
+With the check off, a status check that fails on a network error is handled like any other failed status check: the controller then asks the cloud provider for the cluster's status and checks that it can reach the cluster.
+
+- If the provider cannot be reached either, as in an outage of the controller's own network, the controller retries within the ``min_elapsed_seconds`` and ``min_retries`` budgets above, and recovers the job once both are used up. If such outages are expected, raise the budgets as well.
+- If the provider reports the cluster's nodes as running but the controller cannot reach the cluster, the controller treats the cluster as unhealthy and recovers the job right away. It does the same with the check on whenever the check succeeds.
+
+Set this in the API server's config. It cannot be set from a client's config. The setting applies to jobs submitted after it is set. Jobs that are already running keep checking. To apply it to a job that is already running, cancel the job and submit it again.
+
+Default: ``true``.
+
+Example:
+
+.. code-block:: yaml
+
+  jobs:
+    status_check:
+      network_check: false
 
 .. _config-yaml-jobs-max-launching-jobs-per-user:
 

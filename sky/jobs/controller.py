@@ -174,8 +174,18 @@ async def check_network_connection() -> None:
     A recovery strategy that owns its monitor loop
     (StrategyExecutor.monitor_task) should check the network through this
     function as well, so that its loops share the process's check.
+
+    Returns at once, without sending a request, when
+    jobs.status_check.network_check is false (see
+    controller_utils.jobs_network_check_enabled). On a network that blocks
+    the check it always fails, and a loop that requires it never polls its
+    job. With it off, a poll that fails on a network error is handled like
+    any other failed poll: it is retried within the jobs.status_check budgets
+    before the job is recovered.
     """
     global _network_check_in_flight
+    if not controller_utils.jobs_network_check_enabled():
+        return
     if _network_check_is_fresh():
         return
     check = _network_check_in_flight
@@ -1646,7 +1656,11 @@ class JobController:
                     logger.info(
                         'Network is not available. Retrying again in about '
                         f'{managed_job_utils.JOB_STATUS_CHECK_GAP_SECONDS} '
-                        'seconds.')
+                        'seconds. If this network blocks outbound HTTPS to '
+                        'the public addresses the check uses, set '
+                        'jobs.status_check.network_check: false in the API '
+                        'server config (applies to jobs submitted after it is '
+                        'set).')
                     continue
 
             # A runtime observation can preserve a viable allocation even when
