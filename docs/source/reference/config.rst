@@ -2665,6 +2665,34 @@ Example:
 When a config field is specified for both the ``kubernetes`` and specific context ``kubernetes.context_configs.context-name``,
 the context-specific config overrides the general config according to the :ref:`config-overrides` rules.
 
+.. _config-yaml-kubernetes-context-configs-display-name:
+
+``kubernetes.context_configs.<context>.display_name``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A human-readable name for a Kubernetes context (optional).
+
+The context name stays the identifier of the cluster. The display name is shown next to it in
+``sky check``, ``sky gpus list``, ``sky status`` and the dashboard, and can be used in place of
+the context name in ``--infra k8s/<display_name>``. It can be changed at any time without
+affecting running clusters and jobs. See :ref:`multi-kubernetes-display-name`.
+
+It can only be set per context. It must start with a letter or a digit, contain only letters,
+digits, ``.``, ``_`` and ``-``, and be at most 63 characters long.
+
+The display name is set in the API server's config, so that every user and the dashboard see the
+same name. With a remote API server, a ``display_name`` in a user's own config (``~/.sky/config.yaml``,
+a project config or ``--config``) is ignored with a warning.
+
+Example:
+
+.. code-block:: yaml
+
+  kubernetes:
+    context_configs:
+      cluster-a1b2c3d4:
+        display_name: training-prod
+
 .. _config-yaml-ssh:
 
 ``ssh``

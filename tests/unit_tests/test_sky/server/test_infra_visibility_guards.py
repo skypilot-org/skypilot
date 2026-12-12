@@ -311,3 +311,121 @@ def test_slurm_cluster_names_unauthenticated_is_unscoped(scheduled):
     assert _call(server.slurm_cluster_names, None) == 200
     assert (scheduled.await_args.kwargs['func'] is
             server.slurm_utils.slurm_cluster_names)
+
+
+def _display_names(monkeypatch, display_names):
+    monkeypatch.setattr(server.kubernetes_utils, 'get_context_display_names',
+                        lambda: display_names)
+    monkeypatch.setattr(server.kubernetes_utils, 'get_all_kube_context_names',
+                        lambda: ['ctx-a', 'ctx-b', 'gb300'])
+
+
+def test_display_name_resolves_within_the_callers_contexts(
+        scheduled, monkeypatch):
+    _display_names(monkeypatch, {'ctx-a': 'train', 'ctx-b': 'bobs'})
+    assert _call(server.kubernetes_node_info, 'alice',
+                 _node_info('train')) == 200
+    # The worker gets the context name, never the display name.
+    assert _scheduled_body(scheduled).context == 'ctx-a'
+
+
+def test_display_name_of_a_hidden_context_is_not_found(scheduled, monkeypatch):
+    # ctx-b is bob's: its display name is as unknown to alice as its name.
+    _display_names(monkeypatch, {'ctx-a': 'train', 'ctx-b': 'bobs'})
+    assert _call(server.kubernetes_node_info, 'alice',
+                 _node_info('bobs')) == 404
+    scheduled.assert_not_awaited()
+
+
+def test_ambiguous_display_name_names_only_visible_contexts(
+        scheduled, monkeypatch):
+    _display_names(monkeypatch, {
+        'ctx-a': 'shared',
+        'gb300': 'shared',
+        'ctx-b': 'shared'
+    })
+    with pytest.raises(fastapi.HTTPException) as exc_info:
+        asyncio.run(
+            server.kubernetes_node_info(_request('alice'),
+                                        _node_info('shared')))
+    assert exc_info.value.status_code == 400
+    assert 'ctx-a, gb300' in exc_info.value.detail
+    assert 'ctx-b' not in exc_info.value.detail
+    scheduled.assert_not_awaited()
+    # bob reads one of them only, so the name is not ambiguous to him.
+    assert _call(server.kubernetes_node_info, 'bob',
+                 _node_info('shared')) == 200
+    assert _scheduled_body(scheduled).context == 'ctx-b'
+
+
+def test_context_name_wins_over_a_display_name(scheduled, monkeypatch):
+    # ctx-b is a real context alice cannot read. That ctx-a carries "ctx-b"
+    # as its display name must not hand her ctx-a under that name.
+    _display_names(monkeypatch, {'ctx-a': 'ctx-b'})
+    assert _call(server.kubernetes_node_info, 'alice',
+                 _node_info('ctx-b')) == 404
+    scheduled.assert_not_awaited()
+
+
+def _node_info_error(user_id, context):
+    with pytest.raises(fastapi.HTTPException) as exc_info:
+        asyncio.run(
+            server.kubernetes_node_info(_request(user_id), _node_info(context)))
+    return exc_info.value.status_code, exc_info.value.detail
+
+
+@pytest.mark.parametrize(
+    'display_names',
+    [
+        # The display name of one of alice's contexts.
+        {
+            'ctx-a': 'ctx-b'
+        },
+        # The display name of several of them: no 400 either, which would
+        # tell it apart from a name that does not exist.
+        {
+            'ctx-a': 'ctx-b',
+            'gb300': 'ctx-b'
+        },
+    ])
+def test_shadowed_display_name_answers_as_an_unknown_context(
+        scheduled, monkeypatch, display_names):
+    """A hidden context with the name of a display name is a plain 404.
+
+    A context name wins over a display name, so alice does not get ctx-a
+    under the name of ctx-b, which she cannot read. The answer is the one
+    for a name that does not exist at all.
+    """
+    _display_names(monkeypatch, display_names)
+    shadowed = _node_info_error('alice', 'ctx-b')
+    assert shadowed == _node_info_error('alice', 'ctx-unknown')
+    assert shadowed[0] == 404
+    assert 'ctx-a' not in str(shadowed[1])
+    scheduled.assert_not_awaited()
+
+
+def test_shadowed_display_name_is_dropped_from_accelerator_listing(
+        scheduled, monkeypatch):
+    _display_names(monkeypatch, {'ctx-a': 'ctx-b'})
+    for region_filter in ('ctx-b', 'ctx-unknown'):
+        body = payloads.ListAcceleratorsBody(clouds='kubernetes',
+                                             region_filter=region_filter,
+                                             env_vars=_ENV)
+        assert _call(server.list_accelerators, 'alice', body) == 404
+    scheduled.assert_not_awaited()
+
+
+def test_resolution_errors_other_than_ambiguity_are_not_mapped(
+        scheduled, monkeypatch):
+    """Only the resolver's own error becomes a 400."""
+    _display_names(monkeypatch, {'ctx-a': 'train'})
+
+    def broken():
+        raise ValueError('kubeconfig is broken')
+
+    monkeypatch.setattr(server.kubernetes_utils, 'get_all_kube_context_names',
+                        broken)
+    with pytest.raises(ValueError, match='kubeconfig is broken'):
+        asyncio.run(
+            server.kubernetes_node_info(_request('alice'), _node_info('train')))
+    scheduled.assert_not_awaited()

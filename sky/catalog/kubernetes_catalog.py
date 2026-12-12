@@ -129,7 +129,8 @@ def _list_accelerators(
     if not _kubernetes_enabled():
         return {}, {}, {}
     if region_filter is not None:
-        contexts = [region_filter]
+        # The filter may be a context display name.
+        contexts = [sky_clouds.Kubernetes.resolve_context(region_filter)]
     else:
         # List accelerators from all contexts allowed by the active workspace,
         # never falling back to a context it does not allow. The in-cluster

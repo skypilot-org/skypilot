@@ -113,6 +113,36 @@ class TestInfraUtils(unittest.TestCase):
             self.assertEqual(result, expected,
                              f'Failed: Expected {expected}, got {result}')
 
+    def test_formatted_str_with_display_name(self):
+        """A display name replaces the region, or is shown with it."""
+        info = infra_utils.InfraInfo('Kubernetes', 'cluster-a1b2c3d4', None)
+        self.assertEqual(info.formatted_str(display_name='training-prod'),
+                         'Kubernetes (training-prod)')
+        self.assertEqual(
+            info.formatted_str(truncate=False, display_name='training-prod'),
+            'Kubernetes (training-prod, cluster-a1b2c3d4)')
+        # Long display names are truncated like regions.
+        self.assertEqual(info.formatted_str(display_name='x' * 26),
+                         'Kubernetes (' + 'x' * 11 + '...' + 'x' * 11 + ')')
+        # A display name shared with another region is shown with the
+        # region, to tell them apart.
+        self.assertEqual(
+            info.formatted_str(display_name='shared',
+                               display_name_ambiguous=True),
+            'Kubernetes (shared, cluster-a1b2c3d4)')
+        self.assertEqual(
+            info.formatted_str(truncate=False,
+                               display_name='shared',
+                               display_name_ambiguous=True),
+            'Kubernetes (shared, cluster-a1b2c3d4)')
+        # No display name: unchanged.
+        self.assertEqual(info.formatted_str(display_name=None),
+                         'Kubernetes (cluster-a1b2c3d4)')
+        self.assertEqual(info.formatted_str(truncate=False),
+                         'Kubernetes (cluster-a1b2c3d4)')
+        # Machine-facing string never carries the display name.
+        self.assertEqual(info.to_str(), 'kubernetes/cluster-a1b2c3d4')
+
     def test_formatted_str(self):
         """Test the formatted_str function with various inputs."""
         test_cases = [

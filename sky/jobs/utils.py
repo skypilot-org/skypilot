@@ -4841,6 +4841,7 @@ def format_job_table(
                         zone = None
                     infra_str = infra_utils.InfraInfo(cloud, region,
                                                       zone).formatted_str()
+                infra_str = _infra_str_with_region_display_name(task, infra_str)
                 values.extend([
                     task.get('current_cluster_name', '-'),
                     task.get('job_id_on_pool_cluster', '-'),
@@ -4874,6 +4875,29 @@ def format_job_table(
     if return_rows:
         return job_table.rows
     return output
+
+
+def _infra_str_with_region_display_name(task: Dict[str, Any],
+                                        infra_str: str) -> str:
+    """Returns the INFRA cell of a task, with the region's display name.
+
+    The API server sets `region_display_name` for a task on a Kubernetes
+    context that has one configured. The infra string built by the jobs
+    controller, which does not see that config, is then rebuilt with it, the
+    way `sky status` shows it. Without it (e.g. from an older API server),
+    the given infra string is returned as is.
+    """
+    display_name = task.get('region_display_name')
+    cloud = task.get('cloud')
+    region = task.get('region')
+    if not display_name or not cloud or not region or '-' in (cloud, region):
+        return infra_str
+    zone = task.get('zone')
+    if zone == '-':
+        zone = None
+    return infra_utils.InfraInfo(cloud, region, zone).formatted_str(
+        display_name=display_name,
+        display_name_ambiguous=bool(task.get('region_display_name_ambiguous')))
 
 
 def decode_managed_job_protos(

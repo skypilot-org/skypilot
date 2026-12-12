@@ -98,6 +98,8 @@ import {
   evaluateCondition,
 } from '@/components/shared/FilterSystem';
 import { useUrlFilterState } from '@/hooks/useUrlFilterState';
+import { useContextDisplayNames } from '@/hooks/useContextDisplayNames';
+import { getInfraWithContextDisplayName } from '@/utils/infraUtils';
 import { trackJobAction, trackFilterUsed } from '@/lib/analytics';
 
 // Page-size ("rows per page") options for the managed jobs queue, and the
@@ -744,6 +746,7 @@ export function ManagedJobsTable({
   // Plugin-registered filter properties (see ManagedJobs): their values are
   // forwarded to the data provider verbatim as {property: key, value}.
   const pluginFilterProps = usePluginTableFilters('jobs');
+  const contextDisplayNames = useContextDisplayNames();
   // Records carry `workspace_name`; the config covers rows without it.
   const { workspacesConfig } = useWorkspacesConfig();
   const workspaceLabel = React.useCallback(
@@ -2125,13 +2128,22 @@ export function ManagedJobsTable({
             );
           }
 
+          // A Kubernetes context is shown by its display name, if it has
+          // one. Only what is shown changes: the Infra filter and its
+          // options keep using the job's cloud and region (the context
+          // name), see jobInfraSpec.
+          const { infra, fullInfra } = getInfraWithContextDisplayName(
+            item,
+            contextDisplayNames
+          );
+
           // Single task or group child - show full infra with tooltip
           return (
             <TableCell className="whitespace-nowrap">
               {slotted(
                 item.infra && item.infra !== '-' ? (
                   <NonCapitalizedTooltip
-                    content={item.full_infra || item.infra}
+                    content={fullInfra}
                     className="text-sm text-muted-foreground"
                   >
                     <span>
@@ -2141,14 +2153,14 @@ export function ManagedJobsTable({
                       >
                         {item.cloud || item.infra.split('(')[0].trim()}
                       </Link>
-                      {item.infra.includes('(') && (
+                      {infra.includes('(') && (
                         <span>
                           {' ' +
                             (() => {
                               const NAME_TRUNCATE_LENGTH =
                                 UI_CONFIG.NAME_TRUNCATE_LENGTH;
-                              const fullRegionPart = item.infra.substring(
-                                item.infra.indexOf('(')
+                              const fullRegionPart = infra.substring(
+                                infra.indexOf('(')
                               );
                               const regionContent = fullRegionPart.substring(
                                 1,
@@ -2351,6 +2363,7 @@ export function ManagedJobsTable({
       poolsData,
       onUserFilter,
       workspaceLabel,
+      contextDisplayNames,
     ]
   );
 
