@@ -1142,52 +1142,59 @@ class QueueLengthAutoscaler(_AutoscalerWithHysteresis):
                     f'queue_length_threshold={self.queue_length_threshold}')
 
     def _calculate_target_num_replicas(self) -> int:
-        """Calculate target number of replicas based on non-terminal backlog.
+        """Calculate target number of replicas based on active worker demand.
 
-        Counts distinct non-terminal, non-cancelling jobs in the pool so that:
+        Queries ``(active_workers, unassigned_jobs)`` for non-terminal,
+        non-cancelling jobs in the pool and sets
+        ``desired = active_workers + unassigned_jobs``, so that:
+          - Multiple jobs sharing a single worker via resource-aware scheduling
+            count as 1 active worker (never launching idle extra workers).
           - Jobs transitioning PENDING -> STARTING -> RUNNING maintain a stable
             demand signal (preventing premature scale-down or under-scaling).
-          - Running and provisioning capacity is accounted for via
-            ``waiting = max(0, nonterminal - current_num_replicas)``, so cold
-            boots never overscale past ``nonterminal``.
-          - Large bursts jump directly to ``clip(nonterminal, min, max)`` once
+          - Provisioning capacity is credited via
+            ``waiting = max(0, desired - current_num_replicas)``, so slow cold
+            boots never overscale past ``desired``.
+          - Large bursts jump directly to ``clip(desired, min, max)`` once
             ``waiting >= queue_length_threshold`` (with a 1-worker floor when
             scaling from 0 so small queues are never starved).
-          - Shrinking workloads reduce the target to ``nonterminal`` (or 0 when
+          - Shrinking workloads reduce the target to ``desired`` (or 0 when
             empty), letting ``_get_idle_replicas`` reclaim idle workers after
             ``downscale_delay_seconds`` without interrupting busy workers.
         """
-        nonterminal = managed_job_state.get_nonterminal_jobs_count_by_pool(
-            self._service_name)
+        active_workers, unassigned_jobs = (
+            managed_job_state.get_pool_worker_demand(self._service_name))
+        desired_replicas = active_workers + unassigned_jobs
         current_num_replicas = self.target_num_replicas
-        waiting = max(0, nonterminal - current_num_replicas)
+        waiting = max(0, desired_replicas - current_num_replicas)
 
         logger.info(f'[QueueLengthAutoscaler] Pool "{self._service_name}": '
-                    f'nonterminal={nonterminal}, '
+                    f'active_workers={active_workers}, '
+                    f'unassigned_jobs={unassigned_jobs}, '
+                    f'desired_replicas={desired_replicas}, '
                     f'waiting={waiting}, '
                     f'threshold={self.queue_length_threshold}, '
                     f'current_target_replicas={current_num_replicas}, '
                     f'min_replicas={self.min_replicas}, '
                     f'max_replicas={self.max_replicas}')
 
-        if nonterminal == 0:
+        if desired_replicas == 0:
             # No active jobs: scale down to 0 (clipped to min_replicas).
             target_num_replicas = 0
             decision = 'SCALE_DOWN_TO_ZERO'
-        elif nonterminal < current_num_replicas:
-            # Fewer active jobs than current target: scale down toward active
+        elif desired_replicas < current_num_replicas:
+            # Fewer needed workers than current target: scale down toward active
             # demand. Idle-only selection in _generate_scaling_decisions
             # protects busy workers.
-            target_num_replicas = nonterminal
+            target_num_replicas = desired_replicas
             decision = 'SCALE_DOWN'
         elif waiting >= self.queue_length_threshold:
             # Waiting backlog meets threshold: scale directly to active demand
             # (clipped to max_replicas) instead of +1 per upscale window.
-            target_num_replicas = nonterminal
+            target_num_replicas = desired_replicas
             decision = 'SCALE_UP'
         elif current_num_replicas == 0:
             # Prevent starvation at zero replicas when
-            # 0 < nonterminal < queue_length_threshold: boot 1 worker.
+            # 0 < desired_replicas < queue_length_threshold: boot 1 worker.
             target_num_replicas = 1
             decision = 'SCALE_UP'
         else:

@@ -233,13 +233,13 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
     """Unit tests for QueueLengthAutoscaler target math and scaling."""
 
     @mock.patch('sky.serve.autoscalers.managed_job_state.'
-                'get_nonterminal_jobs_count_by_pool')
-    def test_bulk_scale_up_from_zero(self, mock_count):
+                'get_pool_worker_demand')
+    def test_bulk_scale_up_from_zero(self, mock_demand):
         """0 -> 30 bulk jump in a single tick (no +1/20s crawl)."""
         autoscaler = autoscalers.QueueLengthAutoscaler(
             'test-pool',
             _pool_spec(min_workers=0, max_workers=30, upscale_delay_seconds=60))
-        mock_count.return_value = 30
+        mock_demand.return_value = (0, 30)
 
         decisions = autoscaler.generate_scaling_decisions([],
                                                           active_versions=[1])
@@ -250,8 +250,8 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
                 for d in decisions))
 
     @mock.patch('sky.serve.autoscalers.managed_job_state.'
-                'get_nonterminal_jobs_count_by_pool')
-    def test_small_burst_capped_no_cold_boot_overscaling(self, mock_count):
+                'get_pool_worker_demand')
+    def test_small_burst_capped_no_cold_boot_overscaling(self, mock_demand):
         """0 -> 3 retry jobs stay at 3 across a 20-min cold boot (never 30)."""
         autoscaler = autoscalers.QueueLengthAutoscaler(
             'test-pool',
@@ -259,7 +259,7 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
                        max_workers=30,
                        upscale_delay_seconds=0,
                        downscale_delay_seconds=60))
-        mock_count.return_value = 3
+        mock_demand.return_value = (0, 3)
 
         # Tick 1: jump 0 -> 3 immediately.
         decisions = autoscaler.generate_scaling_decisions([],
@@ -268,7 +268,7 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
         self.assertEqual(len(decisions), 3)
 
         # Ticks 2..61 (20 min at 20s/tick): 3 replicas PROVISIONING, 3 jobs
-        # still PENDING/STARTING. Must emit zero additional scale-ups.
+        # still unassigned (PENDING/STARTING). Must emit zero extra scale-ups.
         provisioning = [
             _pool_replica(i, status=serve_state.ReplicaStatus.PROVISIONING)
             for i in range(1, 4)
@@ -280,10 +280,10 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
             self.assertEqual(decisions, [])
 
     @mock.patch('sky.serve.autoscalers.managed_job_state.'
-                'get_nonterminal_jobs_count_by_pool')
+                'get_pool_worker_demand')
     def test_pending_to_starting_to_running_keeps_target_stable(
-            self, mock_count):
-        """Jobs moving PENDING -> STARTING -> RUNNING keep nonterminal count."""
+            self, mock_demand):
+        """Jobs moving PENDING -> STARTING -> RUNNING keep demand stable."""
         autoscaler = autoscalers.QueueLengthAutoscaler(
             'test-pool',
             _pool_spec(min_workers=0,
@@ -294,7 +294,7 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
         # Staggered arrivals 1 -> 2 -> 3 -> 4 (issue #11397).
         replicas = []
         for expected in range(1, 5):
-            mock_count.return_value = expected
+            mock_demand.return_value = (expected - 1, 1)
             decisions = autoscaler.generate_scaling_decisions(
                 replicas, active_versions=[1])
             self.assertEqual(autoscaler.target_num_replicas, expected)
@@ -303,8 +303,8 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
                              autoscalers.AutoscalerDecisionOperator.SCALE_UP)
             replicas.append(_pool_replica(expected))
 
-        # All 4 transition to STARTING/RUNNING (nonterminal still 4): no drop.
-        mock_count.return_value = 4
+        # All 4 assigned and running (active_workers=4, unassigned=0): no drop.
+        mock_demand.return_value = (4, 0)
         decisions = autoscaler.generate_scaling_decisions(replicas,
                                                           active_versions=[1])
         self.assertEqual(autoscaler.target_num_replicas, 4)
@@ -315,9 +315,60 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
     @mock.patch('sky.serve.autoscalers.managed_job_state.'
                 'get_nonterminal_job_ids_by_pool')
     @mock.patch('sky.serve.autoscalers.managed_job_state.'
-                'get_nonterminal_jobs_count_by_pool')
+                'get_pool_worker_demand')
+    def test_shared_worker_multiple_running_jobs_no_idle_scale_up(
+            self, mock_demand, mock_job_ids, mock_cluster_counts):
+        """Multiple jobs sharing 1 ready worker must not launch idle workers."""
+        autoscaler = autoscalers.QueueLengthAutoscaler(
+            'test-pool',
+            _pool_spec(min_workers=1,
+                       max_workers=5,
+                       queue_length_threshold=1,
+                       upscale_delay_seconds=0,
+                       downscale_delay_seconds=0))
+        self.assertEqual(autoscaler.target_num_replicas, 1)
+        replicas = [_pool_replica(1)]
+
+        # Two jobs placed onto worker-1 -> active_workers=1, unassigned=0.
+        mock_demand.return_value = (1, 0)
+        decisions = autoscaler.generate_scaling_decisions(replicas,
+                                                          active_versions=[1])
+        self.assertEqual(autoscaler.target_num_replicas, 1)
+        self.assertEqual(decisions, [])
+
+        # A third job does not fit on worker-1 -> active_workers=1,
+        # unassigned=1 -> scales up to 2.
+        mock_demand.return_value = (1, 1)
+        decisions = autoscaler.generate_scaling_decisions(replicas,
+                                                          active_versions=[1])
+        self.assertEqual(autoscaler.target_num_replicas, 2)
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(decisions[0].operator,
+                         autoscalers.AutoscalerDecisionOperator.SCALE_UP)
+
+        # If worker-2 ends up idle while worker-1 holds all active jobs ->
+        # active_workers=1, unassigned=0 -> reclaims idle worker-2.
+        replicas_2 = [_pool_replica(1), _pool_replica(2)]
+        mock_demand.return_value = (1, 0)
+        mock_job_ids.side_effect = (lambda pool, cluster_name=None: [1, 2]
+                                    if cluster_name == 'pool-worker-1' else [])
+        mock_cluster_counts.return_value = {'pool-worker-1': 2}
+        decisions = autoscaler.generate_scaling_decisions(replicas_2,
+                                                          active_versions=[1])
+        self.assertEqual(autoscaler.target_num_replicas, 1)
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(decisions[0].operator,
+                         autoscalers.AutoscalerDecisionOperator.SCALE_DOWN)
+        self.assertEqual(decisions[0].target, 2)
+
+    @mock.patch('sky.serve.autoscalers.managed_job_state.'
+                'get_nonterminal_job_counts_by_pool')
+    @mock.patch('sky.serve.autoscalers.managed_job_state.'
+                'get_nonterminal_job_ids_by_pool')
+    @mock.patch('sky.serve.autoscalers.managed_job_state.'
+                'get_pool_worker_demand')
     def test_provisioning_overshoot_trims_excess_never_overscales(
-            self, mock_count, mock_job_ids, mock_cluster_counts):
+            self, mock_demand, mock_job_ids, mock_cluster_counts):
         """10 PROVISIONING replicas with 3 active jobs trim cleanly to 3."""
         autoscaler = autoscalers.QueueLengthAutoscaler(
             'test-pool',
@@ -330,7 +381,7 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
             _pool_replica(i, status=serve_state.ReplicaStatus.PROVISIONING)
             for i in range(1, 11)
         ]
-        mock_count.return_value = 3
+        mock_demand.return_value = (0, 3)
         mock_job_ids.return_value = []
         mock_cluster_counts.return_value = {}
 
@@ -354,8 +405,8 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
     @mock.patch('sky.serve.autoscalers.managed_job_state.'
                 'get_nonterminal_job_ids_by_pool')
     @mock.patch('sky.serve.autoscalers.managed_job_state.'
-                'get_nonterminal_jobs_count_by_pool')
-    def test_long_tail_scale_down_protects_busy_workers(self, mock_count,
+                'get_pool_worker_demand')
+    def test_long_tail_scale_down_protects_busy_workers(self, mock_demand,
                                                         mock_job_ids,
                                                         mock_cluster_counts):
         """30 -> 10 -> 0 scales down idle workers and protects busy ones."""
@@ -369,7 +420,7 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
         replicas = [_pool_replica(i) for i in range(1, 31)]
         busy_clusters = {f'pool-worker-{i}' for i in range(1, 11)}
 
-        mock_count.return_value = 10
+        mock_demand.return_value = (10, 0)
         mock_job_ids.side_effect = (lambda pool, cluster_name=None: [1]
                                     if cluster_name in busy_clusters else [])
         mock_cluster_counts.return_value = {c: 1 for c in busy_clusters}
@@ -388,9 +439,9 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
         scaled_down_ids = {d.target for d in decisions}
         self.assertEqual(scaled_down_ids, set(range(11, 31)))
 
-        # Remaining 10 jobs finish -> nonterminal = 0 -> scale down to 0.
+        # Remaining 10 jobs finish -> demand = (0, 0) -> scale down to 0.
         remaining = replicas[:10]
-        mock_count.return_value = 0
+        mock_demand.return_value = (0, 0)
         mock_job_ids.side_effect = lambda pool, cluster_name=None: []
         mock_cluster_counts.return_value = {}
 
@@ -405,8 +456,8 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
         self.assertEqual({d.target for d in decisions}, set(range(1, 11)))
 
     @mock.patch('sky.serve.autoscalers.managed_job_state.'
-                'get_nonterminal_jobs_count_by_pool')
-    def test_min_and_max_replica_bounds(self, mock_count):
+                'get_pool_worker_demand')
+    def test_min_and_max_replica_bounds(self, mock_demand):
         """Target respects min_replicas floor and max_replicas cap."""
         autoscaler = autoscalers.QueueLengthAutoscaler(
             'test-pool',
@@ -416,17 +467,17 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
                        downscale_delay_seconds=0))
 
         # Empty and 1-job workloads stay floored at min_replicas=2.
-        for jobs in (0, 1):
-            mock_count.return_value = jobs
+        for demand in ((0, 0), (1, 0)):
+            mock_demand.return_value = demand
             self.assertEqual(autoscaler._calculate_target_num_replicas(), 2)
 
         # Large burst caps at max_replicas=5.
-        mock_count.return_value = 200
+        mock_demand.return_value = (0, 200)
         self.assertEqual(autoscaler._calculate_target_num_replicas(), 5)
 
     @mock.patch('sky.serve.autoscalers.managed_job_state.'
-                'get_nonterminal_jobs_count_by_pool')
-    def test_custom_queue_length_threshold_gates_upscaling(self, mock_count):
+                'get_pool_worker_demand')
+    def test_custom_queue_length_threshold_gates_upscaling(self, mock_demand):
         """Custom threshold=5 holds capacity for waiting < 5, scales at >= 5."""
         autoscaler = autoscalers.QueueLengthAutoscaler(
             'test-pool',
@@ -439,18 +490,17 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
         self.assertEqual(autoscaler.target_num_replicas, 1)
         replicas = [_pool_replica(1)]
 
-        # 1 running + 1..4 waiting (nonterminal=2..5): must NOT scale up.
-        for nonterminal in (1, 2, 3, 4, 5):
-            mock_count.return_value = nonterminal
+        # 1 active worker + 0..4 unassigned waiting jobs: must NOT scale up.
+        for unassigned in (0, 1, 2, 3, 4):
+            mock_demand.return_value = (1, unassigned)
             decisions = autoscaler.generate_scaling_decisions(
                 replicas, active_versions=[1])
             self.assertEqual(autoscaler.target_num_replicas, 1)
             self.assertEqual(autoscaler.upscale_counter, 0)
             self.assertEqual(decisions, [])
 
-        # 1 running + 5 waiting (nonterminal=6 == current + threshold): scales
-        # up after upscale_delay_seconds.
-        mock_count.return_value = 6
+        # 1 active worker + 5 unassigned waiting jobs: scales up after delay.
+        mock_demand.return_value = (1, 5)
         decisions = autoscaler.generate_scaling_decisions(replicas,
                                                           active_versions=[1])
         self.assertEqual(autoscaler.target_num_replicas, 1)
@@ -465,14 +515,14 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
             all(d.operator == autoscalers.AutoscalerDecisionOperator.SCALE_UP
                 for d in decisions))
 
-        # With 6 workers targeted, 1..4 new waiting jobs (nonterminal=7..10)
-        # stay at 6; 5+ waiting jobs (nonterminal=11) scale to max_replicas=10.
+        # With 6 workers targeted, 1..4 new waiting jobs stay at 6;
+        # 5+ waiting jobs scale to max_replicas=10.
         replicas_6 = [_pool_replica(i) for i in range(1, 7)]
-        for nonterminal in (7, 8, 9, 10):
-            mock_count.return_value = nonterminal
+        for unassigned in (1, 2, 3, 4):
+            mock_demand.return_value = (6, unassigned)
             self.assertEqual(autoscaler._calculate_target_num_replicas(), 6)
 
-        mock_count.return_value = 15
+        mock_demand.return_value = (6, 9)
         autoscaler.generate_scaling_decisions(replicas_6, active_versions=[1])
         decisions = autoscaler.generate_scaling_decisions(replicas_6,
                                                           active_versions=[1])
@@ -480,8 +530,8 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
         self.assertEqual(len(decisions), 4)
 
     @mock.patch('sky.serve.autoscalers.managed_job_state.'
-                'get_nonterminal_jobs_count_by_pool')
-    def test_custom_threshold_cold_start_from_zero(self, mock_count):
+                'get_pool_worker_demand')
+    def test_custom_threshold_cold_start_from_zero(self, mock_demand):
         """From 0 replicas with threshold=5: boots 1 for <5 jobs, N for >=5."""
         # Small queue (< threshold): boots 1 worker to avoid starvation, then
         # holds at 1 without scaling further.
@@ -491,35 +541,36 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
                        max_workers=10,
                        queue_length_threshold=5,
                        upscale_delay_seconds=0))
-        mock_count.return_value = 3
+        mock_demand.return_value = (0, 3)
         decisions = autoscaler.generate_scaling_decisions([],
                                                           active_versions=[1])
         self.assertEqual(autoscaler.target_num_replicas, 1)
         self.assertEqual(len(decisions), 1)
 
-        # Next tick: current=1, nonterminal=3, waiting=2 < 5 -> holds at 1.
+        # Next tick: current=1, active=1, unassigned=2 -> waiting=2 < 5 -> 1.
+        mock_demand.return_value = (1, 2)
         decisions = autoscaler.generate_scaling_decisions([_pool_replica(1)],
                                                           active_versions=[1])
         self.assertEqual(autoscaler.target_num_replicas, 1)
         self.assertEqual(decisions, [])
 
-        # Large burst (>= threshold) from 0: fans out directly to nonterminal.
+        # Large burst (>= threshold) from 0: fans out directly to desired.
         autoscaler2 = autoscalers.QueueLengthAutoscaler(
             'test-pool',
             _pool_spec(min_workers=0,
                        max_workers=10,
                        queue_length_threshold=5,
                        upscale_delay_seconds=0))
-        mock_count.return_value = 7
+        mock_demand.return_value = (0, 7)
         decisions = autoscaler2.generate_scaling_decisions([],
                                                            active_versions=[1])
         self.assertEqual(autoscaler2.target_num_replicas, 7)
         self.assertEqual(len(decisions), 7)
 
     @mock.patch('sky.serve.autoscalers.managed_job_state.'
-                'get_nonterminal_jobs_count_by_pool')
+                'get_pool_worker_demand')
     def test_update_version_applies_new_threshold_before_recalc(
-            self, mock_count):
+            self, mock_demand):
         """New queue_length_threshold takes effect during update_version."""
         autoscaler = autoscalers.QueueLengthAutoscaler(
             'test-pool',
@@ -527,7 +578,7 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
                        max_workers=10,
                        queue_length_threshold=5,
                        upscale_delay_seconds=0))
-        mock_count.return_value = 3
+        mock_demand.return_value = (1, 2)
         # With threshold=5, target stays 1 (waiting=2 < 5).
         self.assertEqual(autoscaler._calculate_target_num_replicas(), 1)
 
@@ -547,9 +598,9 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
     @mock.patch('sky.serve.autoscalers.managed_job_state.'
                 'get_nonterminal_job_ids_by_pool')
     @mock.patch('sky.serve.autoscalers.managed_job_state.'
-                'get_nonterminal_jobs_count_by_pool')
+                'get_pool_worker_demand')
     def test_cancelling_job_does_not_scale_up_yet_protects_cleanup_worker(
-            self, mock_count, mock_job_ids, mock_cluster_counts):
+            self, mock_demand, mock_job_ids, mock_cluster_counts):
         """CANCELLING is excluded from demand but still protects its worker."""
         autoscaler = autoscalers.QueueLengthAutoscaler(
             'test-pool',
@@ -561,8 +612,8 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
         replicas = [_pool_replica(1), _pool_replica(2)]
 
         # Worker 1 is cleaning up a CANCELLING job; Worker 2 is idle.
-        # Demand count excludes CANCELLING -> 0, target drops to 0.
-        mock_count.return_value = 0
+        # Demand count excludes CANCELLING -> (0, 0), target drops to 0.
+        mock_demand.return_value = (0, 0)
         mock_job_ids.side_effect = (lambda pool, cluster_name=None: [42]
                                     if cluster_name == 'pool-worker-1' else [])
         mock_cluster_counts.return_value = {'pool-worker-1': 1}
@@ -585,8 +636,8 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
         self.assertEqual(decisions[0].target, 1)
 
     @mock.patch('sky.serve.autoscalers.managed_job_state.'
-                'get_nonterminal_jobs_count_by_pool')
-    def test_hysteresis_resets_when_demand_stabilizes(self, mock_count):
+                'get_pool_worker_demand')
+    def test_hysteresis_resets_when_demand_stabilizes(self, mock_demand):
         """Partial upscale/downscale counters reset if demand returns."""
         autoscaler = autoscalers.QueueLengthAutoscaler(
             'test-pool',
@@ -599,26 +650,26 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
         replicas = [_pool_replica(i) for i in range(1, 6)]
 
         # Brief spike to 8 for 2 ticks, then back to 5 -> no scale-up.
-        mock_count.return_value = 8
+        mock_demand.return_value = (5, 3)
         autoscaler.generate_scaling_decisions(replicas, active_versions=[1])
         autoscaler.generate_scaling_decisions(replicas, active_versions=[1])
         self.assertEqual(autoscaler.upscale_counter, 2)
         self.assertEqual(autoscaler.target_num_replicas, 5)
 
-        mock_count.return_value = 5
+        mock_demand.return_value = (5, 0)
         autoscaler.generate_scaling_decisions(replicas, active_versions=[1])
         self.assertEqual(autoscaler.upscale_counter, 0)
         self.assertEqual(autoscaler.downscale_counter, 0)
         self.assertEqual(autoscaler.target_num_replicas, 5)
 
         # Brief dip to 2 for 2 ticks, then back to 5 -> no scale-down.
-        mock_count.return_value = 2
+        mock_demand.return_value = (2, 0)
         autoscaler.generate_scaling_decisions(replicas, active_versions=[1])
         autoscaler.generate_scaling_decisions(replicas, active_versions=[1])
         self.assertEqual(autoscaler.downscale_counter, 2)
         self.assertEqual(autoscaler.target_num_replicas, 5)
 
-        mock_count.return_value = 5
+        mock_demand.return_value = (5, 0)
         autoscaler.generate_scaling_decisions(replicas, active_versions=[1])
         self.assertEqual(autoscaler.downscale_counter, 0)
         self.assertEqual(autoscaler.target_num_replicas, 5)

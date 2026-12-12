@@ -3139,24 +3139,31 @@ def get_pending_jobs_count_by_pool(pool: str) -> int:
         return result[0] if result else 0
 
 
-def get_nonterminal_jobs_count_by_pool(pool: str,
-                                       include_cancelling: bool = False) -> int:
-    """Get the count of distinct non-terminal jobs in a pool.
+def get_pool_worker_demand(pool: str,
+                           include_cancelling: bool = False) -> Tuple[int, int]:
+    """Get active worker occupancy and unassigned job count for a pool.
 
-    Counts distinct ``spot_job_id`` values (per logical managed job, not per
-    task) whose tasks are still active in the pool. By default, excludes
-    ``CANCELLING`` in addition to terminal statuses (i.e. matches
-    ``ManagedJobStatus.processing_statuses()``: PENDING, STARTING, RUNNING,
-    WINDING_DOWN, RECOVERING) so cancelling jobs do not trigger new worker
-    scale-ups or keep pool workers pinned.
+    Splits active managed jobs in the pool into two counts:
+      - ``active_workers``: distinct non-null ``current_cluster_name`` values
+        with at least one active job. Multiple jobs sharing a single worker via
+        resource-aware scheduling count as 1 active worker rather than creating
+        false backlog.
+      - ``unassigned_jobs``: distinct active ``spot_job_id`` values (per
+        logical job, not per task) with ``current_cluster_name IS NULL``, i.e.
+        jobs waiting for a worker (including ``PENDING`` and ``STARTING`` jobs
+        retrying ``get_next_cluster_name``).
+
+    By default, excludes ``CANCELLING`` in addition to terminal statuses (i.e.
+    matches ``ManagedJobStatus.processing_statuses()``: PENDING, STARTING,
+    RUNNING, WINDING_DOWN, RECOVERING) so cancelling jobs do not trigger new
+    worker scale-ups or keep pool workers pinned.
 
     Args:
         pool: The pool name.
-        include_cancelling: If True, also count jobs in ``CANCELLING`` status
-            (matching ``get_nonterminal_job_ids_by_pool``).
+        include_cancelling: If True, also include jobs in ``CANCELLING`` status.
 
     Returns:
-        The number of distinct active non-terminal jobs in the pool.
+        A tuple ``(active_workers, unassigned_jobs)``.
     """
     if include_cancelling:
         status_filter = ~spot_table.c.status.in_(
@@ -3168,16 +3175,25 @@ def get_nonterminal_jobs_count_by_pool(pool: str,
     with orm.Session(engine) as session:
         query = sqlalchemy.select(
             sqlalchemy.func.count(  # pylint: disable=not-callable
-                spot_table.c.spot_job_id.distinct())).select_from(
-                    job_info_table.join(
-                        spot_table, job_info_table.c.spot_job_id ==
-                        spot_table.c.spot_job_id)).where(
-                            sqlalchemy.and_(
-                                status_filter,
-                                job_info_table.c.pool == pool,
-                            ))
+                job_info_table.c.current_cluster_name.distinct()),
+            sqlalchemy.func.count(  # pylint: disable=not-callable
+                sqlalchemy.case(
+                    (job_info_table.c.current_cluster_name.is_(None),
+                     spot_table.c.spot_job_id),
+                    else_=None,
+                ).distinct()),
+        ).select_from(
+            job_info_table.join(
+                spot_table, job_info_table.c.spot_job_id ==
+                spot_table.c.spot_job_id)).where(
+                    sqlalchemy.and_(
+                        status_filter,
+                        job_info_table.c.pool == pool,
+                    ))
         result = session.execute(query).fetchone()
-        return result[0] if result else 0
+        if not result:
+            return 0, 0
+        return result[0] or 0, result[1] or 0
 
 
 def get_nonterminal_job_ids_by_pool(
