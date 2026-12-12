@@ -272,3 +272,21 @@ def test_new_failed_replica_termination_requires_logs():
         manager._terminate_replica(1,
                                    sync_down_logs=False,
                                    replica_drain_delay_seconds=0)
+
+
+class TestReplicaManagerReplicaIds:
+    """Replica IDs continue above IDs persisted before recovery."""
+
+    def test_initializes_next_replica_id_from_state(self):
+        spec = mock.MagicMock()
+        spec.pool = False
+        spec.readiness_headers = None
+        with mock.patch(
+                'sky.serve.replica_managers.serve_state.get_replica_infos',
+                return_value=[
+                    mock.Mock(replica_id=2),
+                    mock.Mock(replica_id=5),
+                ]):
+            manager = replica_managers.ReplicaManager('svc', spec, 1)
+
+        assert manager._next_replica_id == 6
