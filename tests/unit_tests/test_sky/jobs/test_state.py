@@ -628,3 +628,45 @@ def test_get_pool_worker_demand(_mock_managed_jobs_db_conn):
                                         include_cancelling=True) == (3, 5)
     assert state.get_pool_worker_demand('pool-b') == (1, 0)
     assert state.get_pool_worker_demand('nonexistent') == (0, 0)
+
+
+def test_get_pool_worker_demand_recovering_with_stale_cluster_name(
+        _mock_managed_jobs_db_conn):
+    """RECOVERING jobs with a previous cluster_name count as waiting."""
+    engine = state._db_manager.get_engine()
+
+    # Shared worker with one RUNNING job and one RECOVERING job still
+    # referencing the same cluster_name: should report 1 active worker + 1
+    # waiting job (demand=2), not collapse both into 1 active worker.
+    _new_pool_job(engine,
+                  pool='pool-shared',
+                  status=ManagedJobStatus.RUNNING,
+                  cluster_name='worker-1')
+    _new_pool_job(engine,
+                  pool='pool-shared',
+                  status=ManagedJobStatus.RECOVERING,
+                  cluster_name='worker-1')
+    assert state.get_pool_worker_demand('pool-shared') == (1, 1)
+
+    # Single RECOVERING job alone with stale cluster_name: counted once as
+    # waiting, never double-counted in active_workers.
+    _new_pool_job(engine,
+                  pool='pool-single',
+                  status=ManagedJobStatus.RECOVERING,
+                  cluster_name='worker-dead')
+    assert state.get_pool_worker_demand('pool-single') == (0, 1)
+
+    # Multi-task job with Task 0 RECOVERING and Task 1 PENDING sharing stale
+    # cluster_name: counted once as waiting, not in active_workers too.
+    mt_job_id = state.set_job_info_without_job_id(
+        name='mt-recovering',
+        workspace='default',
+        entrypoint='echo hi',
+        pool='pool-mt',
+        pool_hash=None,
+        user_hash='u',
+    )
+    _insert_task(engine, mt_job_id, 0, status=ManagedJobStatus.RECOVERING)
+    _insert_task(engine, mt_job_id, 1, status=ManagedJobStatus.PENDING)
+    state.set_current_cluster_name(mt_job_id, 'worker-mt')
+    assert state.get_pool_worker_demand('pool-mt') == (0, 1)
