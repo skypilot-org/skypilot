@@ -99,6 +99,48 @@ def launch_progress_detail(launch_progress: Optional[str]) -> Optional[str]:
 ProcessStatus = common_utils.ProcessStatus
 
 
+def _record_launch_request_id(launch_request_id_file: Optional[str],
+                              request_id: str) -> None:
+    """Persist the active sky.launch request_id for a replica.
+
+    Written atomically right after `sdk.launch()` returns so that
+    `sky/serve/service.py::_cleanup` can cancel only the exact request_id(s)
+    submitted by this controller if `controller_process` is SIGKILLed before
+    `launch_cluster` finishes.
+    """
+    if launch_request_id_file is None:
+        return
+    path = pathlib.Path(launch_request_id_file)
+    tmp_path = path.with_name(
+        f'.{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path.write_text(request_id, encoding='utf-8')
+        os.replace(tmp_path, path)
+    except OSError as e:
+        logger.warning(f'Failed to record launch request_id {request_id} to '
+                       f'{launch_request_id_file}: '
+                       f'{common_utils.format_exception(e)}')
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+
+
+def _clear_launch_request_id(launch_request_id_file: Optional[str]) -> None:
+    """Remove the persisted sky.launch request_id file for a replica."""
+    if launch_request_id_file is None:
+        return
+    try:
+        os.unlink(launch_request_id_file)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logger.warning(f'Failed to remove launch request_id file '
+                       f'{launch_request_id_file}: '
+                       f'{common_utils.format_exception(e)}')
+
+
 # TODO(tian): Combine this with
 # sky/spot/recovery_strategy.py::StrategyExecutor::launch
 # Use context.contextual to enable per-launch output redirection.
@@ -113,7 +155,8 @@ def launch_cluster(replica_id: int,
                    resources_override: Optional[Dict[str, Any]] = None,
                    retry_until_up: bool = True,
                    max_retry: int = 3,
-                   file_mounts_blob_id: Optional[str] = None) -> None:
+                   file_mounts_blob_id: Optional[str] = None,
+                   launch_request_id_file: Optional[str] = None) -> None:
     """Launch a sky serve replica cluster.
 
     This function will not wait for the job starts running. It will return
@@ -186,6 +229,7 @@ def launch_cluster(replica_id: int,
                                     _file_mounts_blob_id=file_mounts_blob_id)
             logger.info(f'Replica cluster {cluster_name} launch requested '
                         f'with request_id: {request_id}.')
+            _record_launch_request_id(launch_request_id_file, request_id)
             replica_to_request_id[replica_id] = request_id
             sdk.stream_and_get(request_id)
             logger.info(f'Replica cluster {cluster_name} launched.')
@@ -193,6 +237,7 @@ def launch_cluster(replica_id: int,
                 exceptions.NoCloudAccessError,
                 exceptions.ResourcesMismatchError,
                 exceptions.QueueNotAllowedError) as e:
+            _clear_launch_request_id(launch_request_id_file)
             logger.error('Failure happened before provisioning. '
                          f'{common_utils.format_exception(e)}')
             raise RuntimeError('Failed to launch the sky serve replica '
@@ -201,6 +246,7 @@ def launch_cluster(replica_id: int,
             if not any(
                     isinstance(err, exceptions.ResourcesUnavailableError)
                     for err in e.failover_history):
+                _clear_launch_request_id(launch_request_id_file)
                 raise RuntimeError('Failed to launch the sky serve replica '
                                    f'cluster {cluster_name}.') from e
             logger.info('Failed to launch the sky serve replica cluster with '
@@ -211,10 +257,12 @@ def launch_cluster(replica_id: int,
             with ux_utils.enable_traceback():
                 logger.info(f'  Traceback: {traceback.format_exc()}')
         else:  # No exception, the launch succeeds.
+            _clear_launch_request_id(launch_request_id_file)
             return
 
         # Cleanup the request id and the failed cluster.
         replica_to_request_id.pop(replica_id)
+        _clear_launch_request_id(launch_request_id_file)
         # If it is cancelled, no need to terminate the cluster. It will be
         # handled by the termination thread.
         if _check_is_cancelled():
@@ -960,6 +1008,9 @@ class SkyPilotReplicaManager(ReplicaManager):
             self._service_name, replica_id)
         log_file_name = serve_utils.generate_replica_launch_log_file_name(
             self._service_name, replica_id)
+        launch_request_id_file = (
+            serve_utils.generate_replica_launch_request_id_file_name(
+                self._service_name, replica_id))
         use_spot = _should_use_spot(self.yaml_content, resources_override)
         retry_until_up = True
         location = None
@@ -989,7 +1040,10 @@ class SkyPilotReplicaManager(ReplicaManager):
                   self._replica_to_request_id,
                   self._replica_to_launch_cancelled, resources_override,
                   retry_until_up),
-            kwargs={'file_mounts_blob_id': self._file_mounts_blob_id},
+            kwargs={
+                'file_mounts_blob_id': self._file_mounts_blob_id,
+                'launch_request_id_file': launch_request_id_file,
+            },
         )
         replica_port = _get_resources_ports(self.yaml_content)
 

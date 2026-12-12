@@ -46,6 +46,81 @@ def test_unsupported_only_launch_stops_replica_launch_retries(
     terminate.assert_not_called()
 
 
+def test_launch_cluster_persists_request_id_while_in_flight(
+        monkeypatch, tmp_path):
+    """`launch_cluster` records the launch request_id before streaming and
+    clears it once the launch finishes or fails."""
+    monkeypatch.setattr(replica_managers.context, 'get', mock.MagicMock())
+    monkeypatch.setattr(replica_managers.task_lib.Task, 'from_yaml_str',
+                        mock.Mock(return_value=mock.Mock()))
+    monkeypatch.setattr(replica_managers.common_utils.Backoff,
+                        'current_backoff', lambda self: 0)
+
+    req_id_file = tmp_path / 'replica_1_launch_request_id'
+    observed_during_stream = []
+
+    def fake_stream_and_get(request_id):
+        observed_during_stream.append(
+            (request_id, req_id_file.read_text(encoding='utf-8')))
+        if request_id == 'request-1':
+            raise RuntimeError('transient failure')
+
+    monkeypatch.setattr(replica_managers.sdk, 'launch',
+                        mock.Mock(side_effect=['request-1', 'request-2']))
+    monkeypatch.setattr(replica_managers.sdk, 'stream_and_get',
+                        fake_stream_and_get)
+    monkeypatch.setattr(replica_managers, 'terminate_cluster', mock.Mock())
+
+    replica_managers.launch_cluster(
+        1,
+        'unused',
+        'test-replica',
+        str(tmp_path / 'launch.log'),
+        {},
+        {},
+        max_retry=2,
+        launch_request_id_file=str(req_id_file),
+    )
+
+    assert observed_during_stream == [
+        ('request-1', 'request-1'),
+        ('request-2', 'request-2'),
+    ]
+    assert not req_id_file.exists()
+
+
+def test_launch_cluster_clears_request_id_on_non_retryable_failure(
+        monkeypatch, tmp_path):
+    monkeypatch.setattr(replica_managers.context, 'get', mock.MagicMock())
+    monkeypatch.setattr(replica_managers.task_lib.Task, 'from_yaml_str',
+                        mock.Mock(return_value=mock.Mock()))
+    req_id_file = tmp_path / 'replica_1_launch_request_id'
+    observed = []
+
+    def fake_stream_and_get(request_id):
+        observed.append(req_id_file.read_text(encoding='utf-8'))
+        raise exceptions.InvalidClusterNameError(f'bad {request_id}')
+
+    monkeypatch.setattr(replica_managers.sdk, 'launch',
+                        mock.Mock(return_value='request-bad'))
+    monkeypatch.setattr(replica_managers.sdk, 'stream_and_get',
+                        fake_stream_and_get)
+
+    with pytest.raises(RuntimeError):
+        replica_managers.launch_cluster(
+            1,
+            'unused',
+            'test-replica',
+            str(tmp_path / 'launch.log'),
+            {},
+            {},
+            launch_request_id_file=str(req_id_file),
+        )
+
+    assert observed == ['request-bad']
+    assert not req_id_file.exists()
+
+
 class TestSkyPilotReplicaManagerInitOrdering:
     """`SkyPilotReplicaManager.__init__` must run `_recover_replica_operations`
     BEFORE starting the `_job_status_fetcher` / `_thread_pool_refresher` /

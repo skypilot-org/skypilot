@@ -30,9 +30,6 @@ from sky.serve import load_balancer
 from sky.serve import replica_managers
 from sky.serve import serve_state
 from sky.serve import serve_utils
-from sky.server import constants as server_constants
-from sky.server.requests import request_names
-from sky.server.requests import requests as requests_lib
 from sky.skylet import constants as skylet_constants
 from sky.utils import auth_utils
 from sky.utils import common_utils
@@ -46,15 +43,11 @@ from sky.utils import ux_utils
 # to inherit the setup from the `sky` logger.
 logger = sky_logging.init_logger('sky.serve.service')
 
-_LAUNCH_REQUEST_NAME = (server_constants.REQUEST_NAME_PREFIX +
-                        request_names.RequestName.CLUSTER_LAUNCH.value)
-_LIVE_REQUEST_STATUS_VALUES = frozenset(
-    s.value for s in requests_lib.RequestStatus.active_statuses())
-
 
 def _cancel_replica_launch_requests(
+        service_name: str,
         replica_infos: List['replica_managers.ReplicaInfo']) -> Set[int]:
-    """Cancel any live API-server sky.launch requests for these replicas.
+    """Cancel any recorded in-flight sky.launch requests for these replicas.
 
     `_start()` SIGKILLs `controller_process` before entering `_cleanup()`,
     leaving in-flight `sdk.launch()` requests queued or running on the API
@@ -62,8 +55,12 @@ def _cancel_replica_launch_requests(
     table would otherwise be dropped by `_cleanup()` and finish provisioning
     into an orphaned cluster after the service/pool row is removed.
 
+    Only exact `request_id`s persisted by this controller's `launch_cluster`
+    are cancelled, so teardown can never affect unrelated launches that share
+    a cluster name.
+
     Returns:
-        Replica IDs whose live launch requests could not be queried or
+        Replica IDs whose recorded launch request could not be read or
         cancelled. Callers must treat cleanup as failed and preserve those
         replica records.
     """
@@ -72,39 +69,46 @@ def _cancel_replica_launch_requests(
 
     failed_replica_ids: Set[int] = set()
     request_id_to_replica_id: Dict[str, int] = {}
+    files_to_remove: List[str] = []
     for info in replica_infos:
+        request_id_file = (
+            serve_utils.generate_replica_launch_request_id_file_name(
+                service_name, info.replica_id))
         try:
-            payloads = sdk.api_status(
-                cluster_name=info.cluster_name,
-                fields=['request_id', 'name', 'cluster_name', 'status'])
-        except Exception as e:  # pylint: disable=broad-except
-            logger.error(f'Failed to list live launch requests for replica '
-                         f'{info.replica_id} ({info.cluster_name}): '
+            with open(request_id_file, 'r', encoding='utf-8') as f:
+                request_id = f.read().strip()
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            logger.error(f'Failed to read launch request_id file '
+                         f'{request_id_file} for replica {info.replica_id} '
+                         f'({info.cluster_name}): '
                          f'{common_utils.format_exception(e)}')
             failed_replica_ids.add(info.replica_id)
             continue
-        for payload in payloads:
-            # Match cluster_name client-side as well in case an older API
-            # server ignores the cluster_name query filter.
-            if (payload.name == _LAUNCH_REQUEST_NAME and
-                    payload.cluster_name == info.cluster_name and
-                    payload.status in _LIVE_REQUEST_STATUS_VALUES):
-                request_id_to_replica_id[payload.request_id] = info.replica_id
+        files_to_remove.append(request_id_file)
+        if request_id:
+            request_id_to_replica_id[request_id] = info.replica_id
 
-    if not request_id_to_replica_id:
-        return failed_replica_ids
+    if request_id_to_replica_id:
+        request_ids = list(request_id_to_replica_id.keys())
+        logger.info(
+            f'Cancelling {len(request_ids)} live replica launch request(s): '
+            f'{request_ids}')
+        try:
+            cancel_request_id = sdk.api_cancel(request_ids)
+            sdk.get(cancel_request_id)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.error(f'Failed to cancel live replica launch request(s) '
+                         f'{request_ids}: {common_utils.format_exception(e)}')
+            failed_replica_ids.update(request_id_to_replica_id.values())
+            return failed_replica_ids
 
-    request_ids = list(request_id_to_replica_id.keys())
-    logger.info(
-        f'Cancelling {len(request_ids)} live replica launch request(s): '
-        f'{request_ids}')
-    try:
-        cancel_request_id = sdk.api_cancel(request_ids)
-        sdk.get(cancel_request_id)
-    except Exception as e:  # pylint: disable=broad-except
-        logger.error(f'Failed to cancel live replica launch request(s) '
-                     f'{request_ids}: {common_utils.format_exception(e)}')
-        failed_replica_ids.update(request_id_to_replica_id.values())
+    for request_id_file in files_to_remove:
+        try:
+            os.unlink(request_id_file)
+        except OSError:
+            pass
 
     return failed_replica_ids
 
@@ -263,7 +267,8 @@ def _cleanup(service_name: str, pool: bool) -> bool:
     serve_state.remove_ha_recovery_script(service_name)
     failed = False
     replica_infos = serve_state.get_replica_infos(service_name)
-    cancel_failed_replica_ids = _cancel_replica_launch_requests(replica_infos)
+    cancel_failed_replica_ids = _cancel_replica_launch_requests(
+        service_name, replica_infos)
     if cancel_failed_replica_ids:
         failed = True
 
