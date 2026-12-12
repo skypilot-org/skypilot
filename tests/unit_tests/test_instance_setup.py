@@ -1,7 +1,9 @@
 """Tests for sky.provision.instance_setup."""
 import resource
 import subprocess
+import threading
 from typing import Tuple
+from unittest import mock
 
 import pytest
 
@@ -69,3 +71,53 @@ def test_set_usage_run_id_cmd_does_not_expand_run_id(tmp_path, monkeypatch):
         check=True)
     assert not marker.exists()
     assert (tmp_path / '.sky' / 'usage_run_id').read_text() == run_id + '\n'
+
+
+@pytest.mark.parametrize(
+    'cpus,cloud,num_nodes,expected',
+    [
+        (4, 'aws', 2, 4),  # Small clusters keep the CPU-based pool.
+        (4, 'aws', 8, 8),  # One thread per node.
+        (4, 'aws', 200, 64),  # Capped.
+        (40, 'aws', 8, 39),  # Never below the CPU-based pool.
+        (40, 'kubernetes', 200, 156),  # Kubernetes keeps its multiplier.
+    ])
+def test_node_setup_threads(monkeypatch, cpus, cloud, num_nodes, expected):
+    monkeypatch.setenv('SKYPILOT_POD_CPU_CORE_LIMIT', str(cpus))
+    assert instance_setup._node_setup_threads(cloud, num_nodes) == expected
+
+
+def test_parallel_ssh_with_cache_sets_up_all_nodes_at_once(
+        monkeypatch, tmp_path):
+    """8 nodes on a 4-CPU API server are set up in one batch, not two."""
+    monkeypatch.setenv('SKYPILOT_POD_CPU_CORE_LIMIT', '4')
+    num_nodes = 8
+    # Every node's setup waits until all of them have started; with fewer
+    # threads than nodes the barrier times out.
+    barrier = threading.Barrier(num_nodes, timeout=10)
+
+    def _setup(runner, log_path):
+        del log_path
+        barrier.wait()
+        return runner
+
+    cluster_info = mock.MagicMock(provider_name='aws')
+    cluster_info.instance_ids.return_value = [
+        f'node-{i}' for i in range(num_nodes)
+    ]
+    runners = [f'runner-{i}' for i in range(num_nodes)]
+    with mock.patch.object(instance_setup.provision, 'get_command_runners',
+                           return_value=runners), \
+         mock.patch.object(instance_setup.provision_logging, 'get_log_path',
+                           return_value=tmp_path / 'provision.log'), \
+         mock.patch.object(instance_setup.metadata_utils,
+                           'get_instance_log_dir',
+                           return_value=tmp_path):
+        results = instance_setup._parallel_ssh_with_cache(
+            _setup,
+            cluster_name='test-cluster',
+            stage_name='test_stage',
+            digest=None,
+            cluster_info=cluster_info,
+            ssh_credentials={})
+    assert results == runners
