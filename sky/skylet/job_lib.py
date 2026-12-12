@@ -1132,8 +1132,16 @@ def cancel_jobs(jobs: Optional[List[int]],
                 # The process group pid should be the same as the job pid as we
                 # use start_new_session=True, but we use os.getpgid() to be
                 # extra cautious.
-                job_pgid = os.getpgid(job['pid'])
-                os.killpg(job_pgid, signal.SIGTERM)
+                try:
+                    job_pgid = os.getpgid(job['pid'])
+                    os.killpg(job_pgid, signal.SIGTERM)
+                except ProcessLookupError:
+                    # The driver exited after the check above, for example
+                    # because the job finished just now. There is nothing
+                    # left to signal; the status read below decides whether
+                    # the job counts as cancelled.
+                    logger.debug(f'Job {job_id}: its driver process exited '
+                                 'before it could be signaled.')
                 # We don't have to start a daemon to forcefully kill the process
                 # as our job driver process will clean up the underlying
                 # child processes.
