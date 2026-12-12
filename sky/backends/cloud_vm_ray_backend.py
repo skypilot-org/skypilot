@@ -145,6 +145,7 @@ _NODES_LAUNCHING_PROGRESS_TIMEOUT = {
     clouds.Paperspace: 600,
     clouds.Kubernetes: 300,
     clouds.Shadeform: 300,
+    clouds.EverXCloud: 300,
     clouds.Vsphere: 240,
 }
 
@@ -346,6 +347,7 @@ def _get_cluster_config_template(cloud):
         clouds.Kubernetes: 'kubernetes-ray.yml.j2',
         clouds.SSH: 'kubernetes-ray.yml.j2',
         clouds.Shadeform: 'shadeform-ray.yml.j2',
+        clouds.EverXCloud: 'everxcloud-ray.yml.j2',
         clouds.Vsphere: 'vsphere-ray.yml.j2',
         clouds.Vast: 'vast-ray.yml.j2',
         clouds.Fluidstack: 'fluidstack-ray.yml.j2',
