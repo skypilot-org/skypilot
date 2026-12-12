@@ -194,5 +194,68 @@ class TestAutoscalerOnRecoveredVersion(unittest.TestCase):
                                                   active_versions=[3]), [])
 
 
+def _make_instance_aware_autoscaler(min_replicas):
+    spec = service_spec.SkyServiceSpec.from_yaml_config({
+        'readiness_probe': '/',
+        'load_balancing_policy': 'instance_aware_least_load',
+        'replica_policy': {
+            'min_replicas': min_replicas,
+            'max_replicas': 3,
+            'target_qps_per_replica': {
+                'A100': 10
+            },
+        },
+    })
+    autoscaler = autoscalers.Autoscaler.from_spec('svc', spec)
+    assert isinstance(autoscaler,
+                      autoscalers.InstanceAwareRequestRateAutoscaler)
+    return autoscaler
+
+
+def _make_ready_a100_replica(replica_id):
+    replica = mock.Mock(spec=replica_managers.ReplicaInfo)
+    replica.replica_id = replica_id
+    replica.version = 1
+    replica.status = serve_state.ReplicaStatus.READY
+    replica.is_terminal = False
+    replica.handle.return_value.launched_resources.accelerators = {'A100': 1}
+    return replica
+
+
+def test_instance_aware_autoscaler_scales_to_zero_without_traffic():
+    autoscaler = _make_instance_aware_autoscaler(min_replicas=0)
+    autoscaler.target_num_replicas = 2
+    autoscaler.scale_down_threshold = 1
+    replicas = [_make_ready_a100_replica(1), _make_ready_a100_replica(2)]
+
+    autoscaler._set_target_num_replicas_with_instance_aware_logic(replicas)
+
+    assert autoscaler.target_num_replicas == 0
+
+
+def test_instance_aware_autoscaler_no_traffic_keeps_min_replicas():
+    autoscaler = _make_instance_aware_autoscaler(min_replicas=1)
+    autoscaler.target_num_replicas = 2
+    autoscaler.scale_down_threshold = 1
+    replicas = [_make_ready_a100_replica(1), _make_ready_a100_replica(2)]
+
+    autoscaler._set_target_num_replicas_with_instance_aware_logic(replicas)
+
+    assert autoscaler.target_num_replicas == 1
+
+
+def test_instance_aware_autoscaler_low_traffic_keeps_one_replica():
+    autoscaler = _make_instance_aware_autoscaler(min_replicas=0)
+    autoscaler.target_num_replicas = 2
+    autoscaler.scale_down_threshold = 1
+    # 1 request in the window is below one A100 replica's 10 QPS target.
+    autoscaler.request_timestamps = [0.0]
+    replicas = [_make_ready_a100_replica(1), _make_ready_a100_replica(2)]
+
+    autoscaler._set_target_num_replicas_with_instance_aware_logic(replicas)
+
+    assert autoscaler.target_num_replicas == 1
+
+
 if __name__ == '__main__':
     unittest.main()
