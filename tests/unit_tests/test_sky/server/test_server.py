@@ -140,7 +140,7 @@ async def test_validate_keeps_the_shared_log_handler():
     """
     mock_dag = mock.MagicMock()
     mock_validate_body = mock.MagicMock()
-    mock_validate_body.dag = 'test_dag_yaml'
+    mock_validate_body.dag = 'run: echo hello'
     mock_validate_body.request_options = {}
     mock_validate_body.env_vars = {'SKYPILOT_DEBUG': '1'}
     mock_request = mock.MagicMock()
@@ -164,7 +164,7 @@ async def test_validate():
     """Test the validate endpoint."""
     mock_dag = mock.MagicMock()
     mock_validate_body = mock.MagicMock()
-    mock_validate_body.dag = 'test_dag_yaml'
+    mock_validate_body.dag = 'run: echo hello'
     mock_validate_body.request_options = {}
     mock_validate_body.env_vars = {}
     mock_request = mock.MagicMock()
