@@ -122,7 +122,7 @@ Volumes on Kubernetes
 
 In Kubernetes clusters, SkyPilot Volumes map to `PVCs (Persistent Volume Claims) <https://kubernetes.io/docs/concepts/storage/persistent-volumes/#persistentvolumeclaims>`_.
 
-PVCs can be backed by various storage backends, including **block storage** solutions (AWS EBS, GCP Persistent Disk) and **distributed file systems** (JuiceFS, Nebius shared file system, AWS EFS, GCP Filestore).
+PVCs can be backed by various storage backends, including **block storage** solutions (AWS EBS, GCP Persistent Disk, Azure Disk) and **distributed file systems** (JuiceFS, Nebius shared file system, AWS EFS, GCP Filestore, Azure Files).
 
 SkyPilot Volumes can be of two types:
 
@@ -294,6 +294,64 @@ Create a SkyPilot volume. Its ``config.storage_class_name`` and ``config.access_
 
 You can then mount the volume in your task YAML as described in :ref:`Quickstart <volumes-quickstart>`.
 
+Using Azure Files on AKS
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+On Azure Kubernetes Service (AKS), you can back SkyPilot ``ReadWriteMany`` volumes with **Azure Files SSD (NFS 4.1)** using the built-in ``file.csi.azure.com`` CSI driver.
+
+**Step 1: Create an Azure Files NFS 4.1 StorageClass**
+
+For AI workloads, **Azure Files SSD Provisioned v2** (``PremiumV2_LRS`` / ``PremiumV2_ZRS``, available on AKS 1.35+ with Azure Files CSI driver ``v1.35.0+``) lets you provision IOPS and throughput independently of storage capacity. On earlier AKS versions (1.33/1.34), use ``skuName: Premium_LRS`` and omit ``provisionedIops`` and ``provisionedBandwidth``:
+
+.. code-block:: yaml
+
+  apiVersion: storage.k8s.io/v1
+  kind: StorageClass
+  metadata:
+    name: azurefiles-ai-nfs-v2
+  provisioner: file.csi.azure.com
+  parameters:
+    skuName: PremiumV2_LRS
+    protocol: nfs
+    provisionedIops: "10000"
+    provisionedBandwidth: "250"
+  reclaimPolicy: Retain  # Use Delete for ephemeral volumes so sky volumes delete removes the share
+  volumeBindingMode: Immediate
+  allowVolumeExpansion: true
+  mountOptions:
+    - nconnect=4
+    - noatime
+    - actimeo=30
+
+.. code-block:: console
+
+  $ kubectl apply -f azurefiles-sc.yaml
+
+**Step 2: Create a ReadWriteMany SkyPilot volume**
+
+Set ``config.storage_class_name`` to your Azure Files ``StorageClass`` and ``config.access_mode`` to ``ReadWriteMany`` (required for multi-node SkyPilot clusters and shared workspaces):
+
+.. code-block:: yaml
+
+  # azurefiles-volume.yaml
+  name: azurefiles-workspace
+  type: k8s-pvc
+  infra: k8s
+  size: 100Gi  # Minimum 32Gi for Provisioned v2, 100Gi for Provisioned v1
+  config:
+    namespace: default
+    storage_class_name: azurefiles-ai-nfs-v2
+    access_mode: ReadWriteMany
+
+.. code-block:: console
+
+  $ sky volumes apply azurefiles-volume.yaml
+
+.. note::
+
+  ``sky volumes apply`` returns immediately while AKS dynamically provisions the Azure Files share, so ``sky volumes ls`` may briefly report ``NOT_READY`` until the PVC transitions to ``Bound``. Running ``sky launch`` waits cleanly for the PVC to bind.
+
+You can then mount ``azurefiles-workspace`` (or isolated subdirectories via ``sub_path``) across single-node or multi-node SkyPilot tasks.
 Mounting a subdirectory of a volume
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
