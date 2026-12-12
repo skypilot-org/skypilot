@@ -19,7 +19,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { batchUpdateUserRoles } from '@/data/connectors/users';
+import {
+  batchUpdateUserRoles,
+  effectiveRole,
+  getServiceAccountTokens,
+  serviceAccountsAboveRole,
+} from '@/data/connectors/users';
 import { invalidateCurrentUserRole } from '@/data/connectors/client';
 import {
   batchAddUsersToWorkspaces,
@@ -117,11 +122,46 @@ SelectedUsersPanel.propTypes = {
   includeRole: PropTypes.bool,
 };
 
+/** Service accounts that will outrank their creator after a role change. */
+export function ServiceAccountsAboveRoleNotice({ accounts, role }) {
+  if (!accounts || accounts.length === 0) return null;
+  return (
+    <div
+      className="border border-amber-line bg-amber-tint rounded-md text-sm text-content"
+      data-testid="service-accounts-above-role"
+    >
+      <div className="px-3 py-2 border-b border-amber-line text-amber-fg-stronger">
+        These service accounts have a higher role than &quot;{role}&quot; and
+        keep it, so anyone with their tokens keeps that access. Under Service
+        Accounts, lower their role to limit it, or delete them to end it.
+      </div>
+      <ul className="max-h-32 overflow-y-auto divide-y divide-line-subtle">
+        {accounts.map((t) => (
+          <li key={t.token_id} className="px-3 py-1.5 truncate">
+            {t.service_account_name || t.token_name}
+            <span className="text-content-faint">
+              {' '}
+              ({effectiveRole(t.service_account_roles)}, created by{' '}
+              {t.creator_name})
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+ServiceAccountsAboveRoleNotice.propTypes = {
+  accounts: PropTypes.array,
+  role: PropTypes.string.isRequired,
+};
+
 export function BatchRoleDialog({ open, onClose, selectedUsers }) {
   const [role, setRole] = useState('user');
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
+  const [tokens, setTokens] = useState([]);
 
   useEffect(() => {
     if (open) {
@@ -129,8 +169,22 @@ export function BatchRoleDialog({ open, onClose, selectedUsers }) {
       setSubmitting(false);
       setResult(null);
       setError(null);
+      setTokens([]);
+      getServiceAccountTokens()
+        .then(setTokens)
+        .catch(() => setTokens([]));
     }
   }, [open]);
+
+  const accountsAboveRole = useMemo(
+    () =>
+      serviceAccountsAboveRole(
+        tokens,
+        selectedUsers.map((u) => u.userId),
+        role
+      ),
+    [tokens, selectedUsers, role]
+  );
 
   const handleApply = async () => {
     setSubmitting(true);
@@ -171,7 +225,7 @@ export function BatchRoleDialog({ open, onClose, selectedUsers }) {
 
         {!result && (
           <>
-            <div className="flex flex-col gap-4 py-2">
+            <div className="flex flex-col gap-4 py-4">
               <div className="grid gap-2">
                 <label
                   htmlFor="batch-role-select"
@@ -198,6 +252,10 @@ export function BatchRoleDialog({ open, onClose, selectedUsers }) {
                 </Select>
               </div>
               <SelectedUsersPanel selectedUsers={selectedUsers} includeRole />
+              <ServiceAccountsAboveRoleNotice
+                accounts={accountsAboveRole}
+                role={role}
+              />
               {error && <div className="text-sm text-red-fg">{error}</div>}
             </div>
             <DialogFooter>
@@ -374,7 +432,7 @@ function WorkspacePickerDialog({
 
         {!result && (
           <>
-            <div className="flex flex-col gap-4 py-2">
+            <div className="flex flex-col gap-4 py-4">
               {loadingWorkspaces && (
                 <div className="flex items-center text-sm text-content-tertiary">
                   <CircularProgress size={14} className="mr-2" />
