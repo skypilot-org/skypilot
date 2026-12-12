@@ -1631,6 +1631,30 @@ RESTORE_API_SERVER_CONFIG = (
     f'{SKY_API_RESTART}')
 
 
+def restart_api_server_with_kubernetes_config(
+        kubernetes_fields: Dict[str,
+                                Any]) -> Tuple[str, str, Callable[[], None]]:
+    """Restarts the local API server with `kubernetes_fields` in its config.
+
+    The pod_config / enable_docker validation added on master allows
+    privilege-escalating fields (``hostNetwork``, privileged
+    Docker-in-Docker, ...) only from the API server's own config, so a test
+    that needs one of them restarts the local server with it for the
+    duration of the test. Tests using this must be marked ``no_remote_server``
+    (a remote server's config cannot be changed at runtime) and
+    ``no_dependency`` (restarting the API server needs the server
+    dependencies), and their teardown must end with the restore command.
+
+    Returns:
+        (restart, restore, cleanup): prepend `restart` to the test's steps,
+        append `restore` to its teardown, and call `cleanup` after the test
+        passed and the server was restored, to remove the config file.
+    """
+    path = write_api_server_config({'kubernetes': kubernetes_fields})
+    return (restart_api_server_with_config(path), RESTORE_API_SERVER_CONFIG,
+            lambda: os.unlink(path))
+
+
 def assert_header_user_role_cmd(email: str, role: str) -> str:
     """Shell command asserting the auth-proxy identity `email` has `role`.
 
