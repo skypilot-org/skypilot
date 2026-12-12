@@ -1,0 +1,15 @@
+# Every node SSHes to every node in the cluster, as MPI and pdsh do.
+# Fails if any connection fails.
+num_nodes: 2
+
+run: |
+  fail=0
+  for ip in $SKYPILOT_NODE_IPS; do
+    if out=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$ip" hostname 2>&1); then
+      echo "SSH OK: rank $SKYPILOT_NODE_RANK -> $ip ($out)"
+    else
+      echo "SSH FAILED: rank $SKYPILOT_NODE_RANK -> $ip: $out"
+      fail=1
+    fi
+  done
+  exit $fail
