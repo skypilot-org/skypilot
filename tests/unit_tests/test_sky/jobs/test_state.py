@@ -550,3 +550,58 @@ def test_get_nonterminal_job_ids_by_pool_grouped_all_terminal(
                   cluster_name='replica-x')
     _new_pool_job(engine, pool='pool-done', status=ManagedJobStatus.FAILED)
     assert not state.get_nonterminal_job_ids_by_pool_grouped('pool-done')
+
+
+def test_get_nonterminal_jobs_count_by_pool(_mock_managed_jobs_db_conn):
+    """Count distinct active non-terminal jobs in a pool accurately."""
+    engine = state._db_manager.get_engine()
+
+    # Every active processing status counts as 1 job.
+    for status in (
+            ManagedJobStatus.PENDING,
+            ManagedJobStatus.STARTING,
+            ManagedJobStatus.RUNNING,
+            ManagedJobStatus.WINDING_DOWN,
+            ManagedJobStatus.RECOVERING,
+    ):
+        _new_pool_job(engine, pool='pool-a', status=status)
+
+    # Multi-task job with multiple active tasks counts once (DISTINCT job_id).
+    multi_job_id = state.set_job_info_without_job_id(
+        name='multi-task',
+        workspace='default',
+        entrypoint='echo hi',
+        pool='pool-a',
+        pool_hash=None,
+        user_hash='u',
+    )
+    _insert_task(engine, multi_job_id, 0, status=ManagedJobStatus.SUCCEEDED)
+    _insert_task(engine, multi_job_id, 1, status=ManagedJobStatus.RUNNING)
+    _insert_task(engine, multi_job_id, 2, status=ManagedJobStatus.PENDING)
+
+    # CANCELLING is excluded by default so cancelling jobs don't pin workers.
+    _new_pool_job(engine, pool='pool-a', status=ManagedJobStatus.CANCELLING)
+
+    # Terminal statuses are always excluded.
+    for terminal_status in ManagedJobStatus.terminal_statuses():
+        _new_pool_job(engine, pool='pool-a', status=terminal_status)
+
+    # Jobs in other pools or without a pool are excluded.
+    _new_pool_job(engine, pool='pool-b', status=ManagedJobStatus.RUNNING)
+    no_pool_id = state.set_job_info_without_job_id(
+        name='no-pool',
+        workspace='default',
+        entrypoint='echo hi',
+        pool=None,
+        pool_hash=None,
+        user_hash='u',
+    )
+    _insert_task(engine, no_pool_id, 0, status=ManagedJobStatus.RUNNING)
+
+    # 5 single-task processing jobs + 1 multi-task job = 6.
+    assert state.get_nonterminal_jobs_count_by_pool('pool-a') == 6
+    # Opting into include_cancelling counts the CANCELLING job as well.
+    assert state.get_nonterminal_jobs_count_by_pool(
+        'pool-a', include_cancelling=True) == 7
+    assert state.get_nonterminal_jobs_count_by_pool('pool-b') == 1
+    assert state.get_nonterminal_jobs_count_by_pool('nonexistent') == 0

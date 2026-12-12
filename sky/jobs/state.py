@@ -3139,6 +3139,47 @@ def get_pending_jobs_count_by_pool(pool: str) -> int:
         return result[0] if result else 0
 
 
+def get_nonterminal_jobs_count_by_pool(pool: str,
+                                       include_cancelling: bool = False) -> int:
+    """Get the count of distinct non-terminal jobs in a pool.
+
+    Counts distinct ``spot_job_id`` values (per logical managed job, not per
+    task) whose tasks are still active in the pool. By default, excludes
+    ``CANCELLING`` in addition to terminal statuses (i.e. matches
+    ``ManagedJobStatus.processing_statuses()``: PENDING, STARTING, RUNNING,
+    WINDING_DOWN, RECOVERING) so cancelling jobs do not trigger new worker
+    scale-ups or keep pool workers pinned.
+
+    Args:
+        pool: The pool name.
+        include_cancelling: If True, also count jobs in ``CANCELLING`` status
+            (matching ``get_nonterminal_job_ids_by_pool``).
+
+    Returns:
+        The number of distinct active non-terminal jobs in the pool.
+    """
+    if include_cancelling:
+        status_filter = ~spot_table.c.status.in_(
+            [status.value for status in ManagedJobStatus.terminal_statuses()])
+    else:
+        status_filter = spot_table.c.status.in_(
+            [status.value for status in ManagedJobStatus.processing_statuses()])
+    engine = _db_manager.get_engine()
+    with orm.Session(engine) as session:
+        query = sqlalchemy.select(
+            sqlalchemy.func.count(  # pylint: disable=not-callable
+                spot_table.c.spot_job_id.distinct())).select_from(
+                    job_info_table.join(
+                        spot_table, job_info_table.c.spot_job_id ==
+                        spot_table.c.spot_job_id)).where(
+                            sqlalchemy.and_(
+                                status_filter,
+                                job_info_table.c.pool == pool,
+                            ))
+        result = session.execute(query).fetchone()
+        return result[0] if result else 0
+
+
 def get_nonterminal_job_ids_by_pool(
         pool: str,
         cluster_name: Optional[str] = None,
