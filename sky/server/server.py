@@ -471,14 +471,23 @@ def _extract_user_from_header(
     user_hash = hashlib.md5(
         user_name.encode(),
         usedforsecurity=False).hexdigest()[:common_utils.USER_HASH_LENGTH]
+    groups_header = None
+    if proxy_config.groups_header_name is not None:
+        for key, value in request.scope['headers']:
+            if key.lower() == proxy_config.groups_header_name.encode().lower():
+                groups_header = value.decode('utf-8')
+                break
+    groups = models.parse_groups(groups_header)
     if proxy_config.enabled:
         return models.User(id=user_hash,
                            name=user_name,
-                           user_type=models.UserType.LEGACY.value)
+                           user_type=models.UserType.LEGACY.value,
+                           groups=groups)
     else:
         return models.User(id=user_hash,
                            name=user_name,
-                           user_type=models.UserType.SSO.value)
+                           user_type=models.UserType.SSO.value,
+                           groups=groups)
 
 
 def _get_auth_user_header(request: fastapi.Request) -> Optional[models.User]:
