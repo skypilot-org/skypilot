@@ -100,6 +100,7 @@ _KNOWN_VIEWER_DENIED: set = {
     ('/users/service-account-tokens/update-role', 'POST'),
     ('/users/service-account-tokens/get-role', 'POST'),
     ('/users/service-account-tokens/rotate', 'POST'),
+    ('/users/default-role', 'GET'),  # feeds the admin-only SA create dialog
     # --- Workspaces writes (incl. sensitive config read) ---
     ('/workspaces/create', 'POST'),
     ('/workspaces/update', 'POST'),
@@ -123,10 +124,7 @@ _KNOWN_VIEWER_DENIED: set = {
     ('/ssh_node_pools/{pool_name}/down', 'POST'),
     ('/ssh_node_pools/down', 'POST'),
     # --- Debug ---
-    # /debug/dump_create is intentionally on the viewer allowlist (see
-    # _DEFAULT_VIEWER_ALLOWLIST) so viewers can capture support diagnostics;
-    # only the download endpoint stays admin-only because the dump file
-    # itself may contain sensitive state.
+    ('/debug/dump_create', 'POST'),
     ('/debug/dump_download/{dump_filename}', 'GET'),
     # --- /api/* paths: RBAC-skipped at middleware level, not on
     # viewer allowlist; explicitly enumerated here for documentation.
@@ -215,9 +213,9 @@ def _route_pairs():
             if verb in _HTTP_METHODS and verb not in _IGNORED_METHODS:
                 seen.add((path, verb))
     # Safety net: routes registered with ``include_in_schema=False`` are
-    # absent from the OpenAPI schema.  The app has none today, but this is
-    # a security-coverage test -- a future hidden route must not silently
-    # escape a viewer decision.  Recurse the router tree to catch hidden
+    # absent from the OpenAPI schema (e.g. the API reference routes), and a
+    # hidden route must not silently escape a viewer decision.  Recurse the
+    # router tree to catch hidden
     # routes at any nesting depth (a top-level-only scan would miss ones
     # added to a prefixed sub-router under FastAPI >=0.137).
     for full_path, route in _iter_api_routes(app.routes):
@@ -293,9 +291,11 @@ def test_allowlist_entries_match_real_routes():
         method = entry['method']
         if (pattern_path, method) in out_of_tree:
             continue
+        # The route list leaves out HEAD; a HEAD entry targets a GET route.
+        route_method = 'GET' if method == 'HEAD' else method
         matched = False
         for actual_path, actual_method in casbin_pairs:
-            if actual_method != method:
+            if actual_method != route_method:
                 continue
             if casbin_util.key_match2(actual_path, pattern_path):
                 matched = True
@@ -306,3 +306,20 @@ def test_allowlist_entries_match_real_routes():
         'Viewer allowlist entries that do not match any registered '
         f'route: {unknown!r}.  If the endpoint was renamed, update '
         'rbac._DEFAULT_VIEWER_ALLOWLIST.')
+
+
+def test_debug_dump_endpoints_denied_to_viewer():
+    """Both /debug/dump endpoints must be off the viewer allowlist.
+
+    A debug dump collects other users' request records and log files into a
+    downloadable archive, so the strictly-read-only viewer role must not be
+    able to trigger or fetch one. This guards against re-adding
+    /debug/dump_create to rbac._DEFAULT_VIEWER_ALLOWLIST.
+    """
+    allowlist = rbac._DEFAULT_VIEWER_ALLOWLIST  # pylint: disable=protected-access
+    assert not _matches_any('/debug/dump_create', 'POST', allowlist)
+    assert not _matches_any('/debug/dump_download/{dump_filename}', 'GET',
+                            allowlist)
+    # Sanity: a genuinely-allowlisted read is still matched, so the matcher
+    # isn't just returning False for everything.
+    assert _matches_any('/users', 'GET', allowlist)

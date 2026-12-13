@@ -158,7 +158,7 @@ class GcsCloudStorage(CloudStorage):
         name is a prefix of other objects.
         """
         commands = [self._INSTALL_GSUTIL]
-        commands.append(f'{self._gsutil_command} ls -d {url}')
+        commands.append(f'{self._gsutil_command} ls -d {shlex.quote(url)}')
         command = ' && '.join(commands)
         p = subprocess.run(command,
                            stdout=subprocess.PIPE,
@@ -388,9 +388,8 @@ class R2CloudStorage(CloudStorage):
 
     # List of commands to install AWS CLI
     _GET_AWSCLI = [
-        'awscli_path=$(which aws) || '
-        f'{{ {constants.SKY_UV_PIP_CMD} install awscli && '
-        f'awscli_path={constants.SKY_REMOTE_PYTHON_ENV}/bin/aws; }}',
+        'aws --version >/dev/null 2>&1 || '
+        f'{constants.SKY_UV_PIP_CMD} install awscli',
     ]
 
     def is_directory(self, url: str) -> bool:
@@ -425,7 +424,7 @@ class R2CloudStorage(CloudStorage):
             source = source.replace('r2://', 's3://')
         download_via_awscli = ('AWS_SHARED_CREDENTIALS_FILE='
                                f'{cloudflare.R2_CREDENTIALS_PATH} '
-                               '$awscli_path s3 '
+                               f'{constants.SKY_REMOTE_PYTHON_ENV}/bin/aws s3 '
                                'sync --no-follow-symlinks '
                                f'{source} {destination} '
                                f'--endpoint {endpoint_url} '
@@ -442,7 +441,7 @@ class R2CloudStorage(CloudStorage):
             source = source.replace('r2://', 's3://')
         download_via_awscli = ('AWS_SHARED_CREDENTIALS_FILE='
                                f'{cloudflare.R2_CREDENTIALS_PATH} '
-                               '$awscli_path s3 '
+                               f'{constants.SKY_REMOTE_PYTHON_ENV}/bin/aws s3 '
                                f'cp {source} {destination} '
                                f'--endpoint {endpoint_url} '
                                f'--profile={cloudflare.R2_PROFILE_NAME}')
@@ -586,9 +585,8 @@ class OciS3CloudStorage(CloudStorage):
 
     # List of commands to install AWS CLI
     _GET_AWSCLI = [
-        'awscli_path=$(which aws) || '
-        f'{{ {constants.SKY_UV_PIP_CMD} install awscli && '
-        f'awscli_path={constants.SKY_REMOTE_PYTHON_ENV}/bin/aws; }}',
+        'aws --version >/dev/null 2>&1 || '
+        f'{constants.SKY_UV_PIP_CMD} install awscli',
     ]
 
     def is_directory(self, url: str) -> bool:
@@ -629,7 +627,7 @@ class OciS3CloudStorage(CloudStorage):
             # upload path and OCI's S3 SDK guidance.
             'AWS_REQUEST_CHECKSUM_CALCULATION=when_required '
             'AWS_RESPONSE_CHECKSUM_VALIDATION=when_required '
-            '$awscli_path s3 '
+            f'{constants.SKY_REMOTE_PYTHON_ENV}/bin/aws s3 '
             'sync --no-follow-symlinks '
             f'{source} {destination} '
             f'--profile={oci_s3.OCI_S3_PROFILE_NAME}')
@@ -651,7 +649,7 @@ class OciS3CloudStorage(CloudStorage):
             # upload path and OCI's S3 SDK guidance.
             'AWS_REQUEST_CHECKSUM_CALCULATION=when_required '
             'AWS_RESPONSE_CHECKSUM_VALIDATION=when_required '
-            '$awscli_path s3 '
+            f'{constants.SKY_REMOTE_PYTHON_ENV}/bin/aws s3 '
             f'cp {source} {destination} '
             f'--profile={oci_s3.OCI_S3_PROFILE_NAME}')
 
@@ -665,9 +663,8 @@ class NebiusCloudStorage(CloudStorage):
 
     # List of commands to install AWS CLI
     _GET_AWSCLI = [
-        'awscli_path=$(which aws) || '
-        f'{{ {constants.SKY_UV_PIP_CMD} install awscli && '
-        f'awscli_path={constants.SKY_REMOTE_PYTHON_ENV}/bin/aws; }}',
+        'aws --version >/dev/null 2>&1 || '
+        f'{constants.SKY_UV_PIP_CMD} install awscli',
     ]
 
     def is_directory(self, url: str) -> bool:
@@ -695,11 +692,12 @@ class NebiusCloudStorage(CloudStorage):
     def make_sync_dir_command(self, source: str, destination: str) -> str:
         """Downloads using AWS CLI."""
         # AWS Sync by default uses 10 threads to upload files to the bucket.
-        # To increase parallelism, modify max_concurrent_requests in your
-        # aws config file (Default path: ~/.aws/config).
+        # To increase parallelism, modify max_concurrent_requests in the
+        # nebius profile (~/.nebius/s3.config, or else ~/.aws/config).
         assert 'nebius://' in source, 'nebius:// is not in source'
         source = source.replace('nebius://', 's3://')
-        download_via_awscli = ('$awscli_path s3 '
+        download_via_awscli = (f'{nebius.storage_credentials_env()}'
+                               f'{constants.SKY_REMOTE_PYTHON_ENV}/bin/aws s3 '
                                'sync --no-follow-symlinks '
                                f'{source} {destination} '
                                f'--profile={nebius.NEBIUS_PROFILE_NAME}')
@@ -712,7 +710,8 @@ class NebiusCloudStorage(CloudStorage):
         """Downloads a file using AWS CLI."""
         assert 'nebius://' in source, 'nebius:// is not in source'
         source = source.replace('nebius://', 's3://')
-        download_via_awscli = ('$awscli_path s3 '
+        download_via_awscli = (f'{nebius.storage_credentials_env()}'
+                               f'{constants.SKY_REMOTE_PYTHON_ENV}/bin/aws s3 '
                                f'cp {source} {destination} '
                                f'--profile={nebius.NEBIUS_PROFILE_NAME}')
 
@@ -726,9 +725,8 @@ class CoreWeaveCloudStorage(CloudStorage):
 
     # List of commands to install AWS CLI
     _GET_AWSCLI = [
-        'awscli_path=$(which aws) || '
-        f'{{ {constants.SKY_UV_PIP_CMD} install awscli && '
-        f'awscli_path={constants.SKY_REMOTE_PYTHON_ENV}/bin/aws; }}',
+        'aws --version >/dev/null 2>&1 || '
+        f'{constants.SKY_UV_PIP_CMD} install awscli',
     ]
 
     def is_directory(self, url: str) -> bool:
@@ -767,7 +765,7 @@ class CoreWeaveCloudStorage(CloudStorage):
             'AWS_SHARED_CREDENTIALS_FILE='
             f'{coreweave.COREWEAVE_CREDENTIALS_PATH} '
             f'AWS_CONFIG_FILE={coreweave.COREWEAVE_CONFIG_PATH} '
-            '$awscli_path s3 '
+            f'{constants.SKY_REMOTE_PYTHON_ENV}/bin/aws s3 '
             'sync --no-follow-symlinks '
             f'{source} {destination} '
             f'--profile={coreweave.COREWEAVE_PROFILE_NAME}')
@@ -784,7 +782,7 @@ class CoreWeaveCloudStorage(CloudStorage):
             'AWS_SHARED_CREDENTIALS_FILE='
             f'{coreweave.COREWEAVE_CREDENTIALS_PATH} '
             f'AWS_CONFIG_FILE={coreweave.COREWEAVE_CONFIG_PATH} '
-            '$awscli_path s3 '
+            f'{constants.SKY_REMOTE_PYTHON_ENV}/bin/aws s3 '
             f'cp {source} {destination} '
             f'--profile={coreweave.COREWEAVE_PROFILE_NAME}')
 
@@ -801,9 +799,8 @@ class VastDataCloudStorage(CloudStorage):
     """
 
     _GET_AWSCLI = [
-        'awscli_path=$(which aws) || '
-        f'{{ {constants.SKY_UV_PIP_CMD} install awscli && '
-        f'awscli_path={constants.SKY_REMOTE_PYTHON_ENV}/bin/aws; }}',
+        'aws --version >/dev/null 2>&1 || '
+        f'{constants.SKY_UV_PIP_CMD} install awscli',
     ]
 
     def is_directory(self, url: str) -> bool:
@@ -831,7 +828,7 @@ class VastDataCloudStorage(CloudStorage):
             'AWS_SHARED_CREDENTIALS_FILE='
             f'{vastdata.VASTDATA_CREDENTIALS_PATH} '
             f'AWS_CONFIG_FILE={vastdata.VASTDATA_CONFIG_PATH} '
-            '$awscli_path s3 '
+            f'{constants.SKY_REMOTE_PYTHON_ENV}/bin/aws s3 '
             'sync --no-follow-symlinks '
             f'{source} {destination} '
             f'--endpoint {endpoint_url} '
@@ -850,7 +847,7 @@ class VastDataCloudStorage(CloudStorage):
             'AWS_SHARED_CREDENTIALS_FILE='
             f'{vastdata.VASTDATA_CREDENTIALS_PATH} '
             f'AWS_CONFIG_FILE={vastdata.VASTDATA_CONFIG_PATH} '
-            '$awscli_path s3 '
+            f'{constants.SKY_REMOTE_PYTHON_ENV}/bin/aws s3 '
             f'cp {source} {destination} '
             f'--endpoint {endpoint_url} '
             f'--profile={vastdata.VASTDATA_PROFILE_NAME}')

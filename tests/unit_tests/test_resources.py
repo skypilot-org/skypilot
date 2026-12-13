@@ -217,6 +217,7 @@ def test_aws_make_deploy_variables(*mocks) -> None:
         'instance_type': resource.instance_type,
         'custom_resources': '{"fake-acc":2}',
         'max_efa_interfaces': 0,
+        'enforce_tags': [],
         'use_spot': False,
         'region': 'fake-region',
         'image_id': 'fake-image',
@@ -306,6 +307,7 @@ def test_aws_make_deploy_variables_ssh_user(*mocks) -> None:
         'instance_type': resource.instance_type,
         'custom_resources': '{"fake-acc":2}',
         'max_efa_interfaces': 0,
+        'enforce_tags': [],
         'use_spot': False,
         'region': 'fake-region',
         'image_id': 'fake-image',
@@ -1271,6 +1273,17 @@ def test_priority_class_yaml_serialization():
     assert r2.priority == 100 and r2.priority_class == 'tier1'
     y2 = r2.to_yaml_config()
     assert y2['priority'] == 100 and y2['priority_class'] == 'tier1'
+
+
+def test_priority_class_rejects_shell_metacharacters():
+    """priority_class is interpolated into the controller launch script
+    (--priority-class), so it must reject shell metacharacters."""
+    for bad in ['a; id', 'x$(id)', 'a`id`', 'a b', 'a|b', "a'b", 'a\nb']:
+        with pytest.raises(ValueError):
+            Resources(priority_class=bad)
+    # Legit Kueue-style priority class names still pass.
+    for ok in ['tier1', 'kueue-high', 'high.priority_1']:
+        assert Resources(priority_class=ok).priority_class == ok
 
 
 def test_priority_copy():
