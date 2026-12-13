@@ -156,7 +156,8 @@ def test_same_name_in_different_release_files():
         env['PYTHONPATH'] = f"{pathlib.Path.cwd()}/tests:{env.get('PYTHONPATH', '')}"
         subprocess.run([
             'python', '.buildkite/generate_pipeline.py', '--args',
-            '--kubernetes', '--file_pattern', f'{first.name},{second.name}'
+            '--kubernetes --rootdir=tests', '--file_pattern',
+            f'{first.name},{second.name}'
         ],
                        env=env,
                        check=True)
@@ -164,9 +165,8 @@ def test_same_name_in_different_release_files():
             '.buildkite/pipeline_smoke_tests_release.yaml')
         assert len(steps) == 2
         for path, retry in [(first, False), (second, True)]:
-            step, = [
-                s for s in steps if f'{path.name}::test_shared ' in s['command']
-            ]
+            node_id = f'{os.path.relpath(path)}::test_shared'
+            step, = [s for s in steps if node_id in s['command'].split()]
             assert step['retry']['automatic'] is retry
 
 
