@@ -10,6 +10,8 @@ import pytest
 
 from sky.metrics import utils
 from sky.utils import annotations
+from sky.utils import common_utils
+from sky.utils import schemas
 
 pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
 
@@ -846,6 +848,65 @@ def test_get_metrics_for_context_patterns_unchanged_and_stamps():
     assert kwargs['service_port'] == 80
     assert kwargs['match_patterns'] == utils.GPU_METRICS_MATCH_PATTERNS
     assert result == 'foo{cluster="ctx-remote",bar="baz"} 1.0'
+
+
+_EXTRA_FEDERATE_MATCH = [
+    '{__name__=~"node_disk_(read|written)_bytes_total"}',
+    'node_cpu_seconds_total{mode="iowait"}',
+]
+
+
+def _with_extra_federate_match(extra):
+    return mock.patch.object(utils.skypilot_config,
+                             'get_nested',
+                             side_effect=lambda keys, default:
+                             (extra if keys ==
+                              ('metrics', 'extra_federate_match') else default))
+
+
+def test_gpu_metrics_match_patterns_default():
+    with _with_extra_federate_match(None):
+        assert utils._get_gpu_metrics_match_patterns() == (  # pylint: disable=protected-access
+            utils.GPU_METRICS_MATCH_PATTERNS)
+
+
+def test_gpu_metrics_match_patterns_appends_extra_selectors():
+    builtin = utils.GPU_METRICS_MATCH_PATTERNS[1]
+    with _with_extra_federate_match(_EXTRA_FEDERATE_MATCH + [builtin]):
+        patterns = utils._get_gpu_metrics_match_patterns()  # pylint: disable=protected-access
+    # Built-ins first and unchanged; extras after, in order, without
+    # repeating a built-in.
+    assert patterns == utils.GPU_METRICS_MATCH_PATTERNS + _EXTRA_FEDERATE_MATCH
+    # The module-level list is not mutated.
+    assert _EXTRA_FEDERATE_MATCH[0] not in utils.GPU_METRICS_MATCH_PATTERNS
+
+
+def test_get_metrics_for_context_sends_extra_federate_match():
+    send_port_forward = mock.AsyncMock(return_value='foo{bar="baz"} 1.0')
+    with _with_extra_federate_match(_EXTRA_FEDERATE_MATCH), \
+         mock.patch.object(utils, 'send_metrics_request_with_port_forward',
+                           send_port_forward):
+        asyncio.run(utils.get_metrics_for_context('ctx-remote'))
+    assert send_port_forward.await_args.kwargs['match_patterns'] == (
+        utils.GPU_METRICS_MATCH_PATTERNS + _EXTRA_FEDERATE_MATCH)
+
+
+@pytest.mark.parametrize('extra,valid', [
+    (_EXTRA_FEDERATE_MATCH, True),
+    ([], True),
+    ('node_cpu_seconds_total', False),
+    ([''], False),
+    ([1], False),
+])
+def test_extra_federate_match_config_schema(extra, valid):
+    config = {'metrics': {'extra_federate_match': extra}}
+    if valid:
+        common_utils.validate_schema(config, schemas.get_config_schema(),
+                                     'Invalid sky config: ')
+    else:
+        with pytest.raises(Exception):
+            common_utils.validate_schema(config, schemas.get_config_schema(),
+                                         'Invalid sky config: ')
 
 
 def test_get_endpoint_metrics_for_context_patterns_unchanged_and_stamps():

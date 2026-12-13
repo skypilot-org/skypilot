@@ -3343,6 +3343,15 @@ def get_config_schema():
                     },
                 },
             },
+            # Prometheus series selectors /gpu-metrics federates from each
+            # context in addition to the built-in ones.
+            'extra_federate_match': {
+                'type': 'array',
+                'items': {
+                    'type': 'string',
+                    'minLength': 1,
+                },
+            },
         },
     }
 

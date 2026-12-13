@@ -3799,6 +3799,27 @@ By default, SkyPilot federates from the Prometheus deployed by the SkyPilot Helm
 
     When a kubeconfig context points back at the cluster the API server itself runs in, SkyPilot auto-detects this (by comparing the UID of the ``kube-system`` namespace as seen through the context's credentials with the UID seen through the in-cluster credentials) and skips that context during federation: the central Prometheus (the one deployed next to the API server, e.g. by the SkyPilot Helm chart) already scrapes the local cluster's exporters directly, so federating it again would only duplicate the series. The dashboard queries the local cluster's series by their missing ``cluster`` label instead of a context name. If detection fails (e.g. the context's credentials cannot ``get`` the ``kube-system`` namespace), the context is treated as remote and federated over port-forward — the previous behavior for every context.
 
+.. _config-yaml-metrics-extra-federate-match:
+
+``metrics.extra_federate_match``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Prometheus series selectors that ``/gpu-metrics`` federates from each Kubernetes context and SSH node pool, in addition to the built-in ones (optional).
+
+By default, SkyPilot federates DCGM GPU series, host CPU and memory, RDMA and EFA counters, ``kube_pod_labels``, cAdvisor container CPU and memory, and GPU allocation series. Add selectors here to bring other series your Prometheus already collects, such as node-exporter disk, network or InfiniBand counters, to the API server's Prometheus. Each entry is a ``match[]`` selector for Prometheus's ``/federate`` endpoint.
+
+.. code-block:: yaml
+
+  metrics:
+    extra_federate_match:
+      - '{__name__=~"node_disk_(read|written)_bytes_total|node_disk_io_time_seconds_total"}'
+      - '{__name__=~"node_infiniband_port_data_(received|transmitted)_bytes_total"}'
+      - 'node_cpu_seconds_total{mode="iowait"}'
+
+.. note::
+
+    Every added selector makes each federation response larger, so match only the series you need. Prometheus rejects the whole ``/federate`` request if a selector is invalid, which leaves no GPU metrics for that context. A context skipped as the API server's own cluster (see above) is not federated, so its series depend on what the central Prometheus scrapes.
+
 .. _config-yaml-dashboard:
 
 ``dashboard``
