@@ -1,3 +1,5 @@
+{{- /* Type-check first so a quoted boolean reports the real cause. */ -}}
+{{- include "skypilot.validateAuthBooleans" . }}
 {{- if or .Values.auth.oauth.enabled (and .Values.ingress.enabled (index .Values.ingress "oauth2-proxy" "enabled")) }}
 {{- $oauth2 := .Values.auth.oauth -}}
 {{- if not .Values.auth.oauth.enabled -}}
@@ -95,6 +97,9 @@ spec:
         {{- else }}
         - --redis-connection-url=redis://$(SERVICE_NAME)-oauth2-proxy-redis:6379/0
         {{- end }}
+        {{- end }}
+        {{- range (index $oauth2 "extra-args") }}
+        - {{ . | quote }}
         {{- end }}
         env:
         {{- with .Values.global.extraEnvs }}

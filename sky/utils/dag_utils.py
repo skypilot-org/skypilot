@@ -103,6 +103,12 @@ def _load_chain_dag(
     if is_header:
         assert first_config is not None  # For mypy
         dag_name = first_config['name']
+        # NB: the pipeline header name is NOT validated here. This loader also
+        # reloads already-stored dags for job recovery (jobs/controller.py,
+        # recovery_strategy.py via load_dag_from_yaml_str), where rejecting a
+        # pre-existing name would break recovery. The launch path validates the
+        # name before it reaches the controller launch script (see
+        # jobs/server/core.py _validate_launch_dag_name).
         # Validate execution mode if specified
         execution = first_config.get('execution')
         if (execution is not None and
@@ -523,9 +529,11 @@ def _load_job_group(
 
     group_name = header['name']
 
-    # Validate job group name is safe for shell/filesystem use
-    # (alphanumeric, hyphens, underscores only)
-    if not group_name or not all(c.isalnum() or c in '-_' for c in group_name):
+    # Validate job group name is safe for shell/filesystem use (alphanumeric,
+    # hyphens, underscores only). Require a str: all() would accept a list name
+    # element-wise, and the launch path skips its own check for job groups.
+    if (not isinstance(group_name, str) or not group_name or
+            not all(c.isalnum() or c in '-_' for c in group_name)):
         with ux_utils.print_exception_no_traceback():
             raise ValueError(
                 f'Invalid job group name: {group_name!r}. '

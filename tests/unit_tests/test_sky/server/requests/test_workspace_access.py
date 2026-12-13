@@ -100,8 +100,10 @@ def _discover_server_modules(root: pathlib.Path) -> Dict[str, str]:
     return modules
 
 
+# Wrappers that schedule a request on the handler's behalf count too, as
+# long as the handler names the request explicitly.
 _SCHEDULERS = ('schedule_request_async', 'schedule_request',
-               'prepare_request_async')
+               'prepare_request_async', 'schedule_update_config')
 _HTTP_METHODS = ('GET', 'POST', 'PUT', 'DELETE', 'PATCH')
 
 # The access level every executor-backed endpoint needs on the caller's active
@@ -140,6 +142,7 @@ _EXPECTED: Dict[Tuple[str, str], str] = {
     ('POST', '/logs'): READ,
     ('POST', '/optimize'): READ,
     ('POST', '/queue'): READ,
+    ('POST', '/cluster_job_spec'): READ,
     ('POST', '/realtime_kubernetes_gpu_availability'): READ,
     ('GET', '/recipes'): READ,
     ('POST', '/recipes/get'): READ,
@@ -553,3 +556,28 @@ class TestEveryExecutorEndpointIsClassified:
         assert not wrong, ('workspace access level changed for '
                            f'(method, path, request, expected, actual): '
                            f'{wrong}')
+
+
+class TestWorkspaceIndependentEndpoints:
+    """`none` is given only when the caller decided, off the event loop, that
+    this request may skip the workspace check."""
+
+    @pytest.fixture
+    def delegated_route(self, monkeypatch):
+        monkeypatch.setattr(permission.permission_service,
+                            'is_read_only_endpoint', lambda path, method: False)
+        workspace_access.set_request_endpoint('/plugins/api/x/op', 'POST')
+
+    def test_skip_decided_is_stamped_none(self, delegated_route):
+        del delegated_route
+        assert (workspace_access.for_current_request(True) ==
+                workspace_constants.WORKSPACE_ACTION_NONE)
+
+    def test_otherwise_the_usual_classification(self, delegated_route):
+        del delegated_route
+        assert workspace_access.for_current_request(False) == WRITE
+        assert workspace_access.for_current_request() == WRITE
+
+    def test_never_none_outside_an_endpoint(self):
+        workspace_access._request_endpoint.set(None)  # pylint: disable=protected-access
+        assert workspace_access.for_current_request(True) == WRITE

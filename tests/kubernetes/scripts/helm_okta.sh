@@ -168,6 +168,30 @@ else
     echo "nginx ingress admission webhook not found, skipping deletion"
 fi
 
+# Enable snippet annotations on the ingress controller itself.
+# Since ingress-nginx 1.9 the controller drops snippet directives
+# (configuration-snippet, auth-snippet) when rendering nginx.conf unless
+# allow-snippet-annotations is true in its ConfigMap (the default is false,
+# and the kind deploy.yaml leaves the ConfigMap empty). Deleting the
+# admission webhook above only bypasses the admission-time rejection — the
+# controller still strips the snippets at runtime. The chart's
+# configuration-snippet carries the trusted-proxy secret
+# (proxy_set_header X-SkyPilot-Proxy-Auth) that the API server requires
+# when auth is enforced at the ingress, so without this every authenticated
+# request is rejected with 401.
+echo "Enabling snippet annotations on the ingress-nginx controller..."
+kubectl patch configmap ingress-nginx-controller -n ingress-nginx --type merge -p '{
+    "data": {
+        "allow-snippet-annotations": "true",
+        "annotations-risk-level": "Critical"
+    }
+}'
+if kubectl get deployment ingress-nginx-controller -n ingress-nginx >/dev/null 2>&1; then
+    kubectl -n ingress-nginx rollout restart deployment ingress-nginx-controller
+    kubectl -n ingress-nginx rollout status deployment ingress-nginx-controller --timeout=180s
+fi
+echo "✅ snippet annotations enabled on the ingress-nginx controller"
+
 # Patch the nginx ingress controller service to use NodePort $NODEPORT
 echo "Configuring nginx ingress controller to use NodePort $NODEPORT..."
 kubectl patch svc ingress-nginx-controller -n ingress-nginx -p '{
@@ -405,14 +429,23 @@ deploy_and_login() {
     }'
 
     if [[ "$mode" == "legacy" ]]; then
-        # Add oauth2-proxy annotations to main ingress
+        # Add oauth2-proxy annotations to main ingress.
+        # Only override auth-url / auth-signin (kind-cluster networking: the
+        # auth request must go to the in-cluster oauth2-proxy service, and the
+        # sign-in page must use the NodePort). Keep the chart-rendered
+        # auth-snippet and configuration-snippet: the configuration-snippet
+        # carries the trusted-proxy secret (proxy_set_header
+        # X-SkyPilot-Proxy-Auth) that proves a request passed the
+        # authenticated ingress. Nulling it out strips that header, and the
+        # API server (SKYPILOT_SERVER_TRUSTED_PROXY_SECRET set) then rejects
+        # every authenticated request with 401. The auth-snippet declares
+        # $x_skypilot_auth_mode, which the configuration-snippet references,
+        # so the two must stay paired.
         kubectl patch ingress skypilot-ingress -n $NAMESPACE --type='merge' -p='{
           "metadata": {
             "annotations": {
               "nginx.ingress.kubernetes.io/auth-url": "http://skypilot-oauth2-proxy.'$NAMESPACE'.svc.cluster.local:4180/oauth2/auth",
-              "nginx.ingress.kubernetes.io/auth-signin": "http://$host:'$NODEPORT'/oauth2/start?rd=$escaped_request_uri",
-              "nginx.ingress.kubernetes.io/auth-snippet": null,
-              "nginx.ingress.kubernetes.io/configuration-snippet": null
+              "nginx.ingress.kubernetes.io/auth-signin": "http://$host:'$NODEPORT'/oauth2/start?rd=$escaped_request_uri"
             }
           }
         }'
@@ -484,6 +517,8 @@ deploy_and_login() {
         echo "Last HTTP code: $HTTP_CODE"
         echo "Debugging info:"
         kubectl get ingress -n $NAMESPACE -o yaml 2>&1 | head -60
+        echo "=== Ingress controller logs (last 50 lines) ==="
+        kubectl logs -n ingress-nginx deployment/ingress-nginx-controller --tail=50 2>&1
         exit 1
     fi
 
@@ -542,7 +577,10 @@ else
 fi
 
 # sky api login
-python3 "$SCRIPT_DIR/okta_auto_login.py" sky-api --endpoint "$ENDPOINT" --username "$OKTA_TEST_USERNAME" --password "$OKTA_TEST_PASSWORD" || (echo "❌ Failed: sky api login" && exit 1)
+# NOTE: the failure branches must use { ...; exit 1; }, not ( ... && exit 1 ):
+# the parentheses run the exit in a subshell, so a failure here used to be
+# printed but never failed the script (and hid a broken sky api login step).
+python3 "$SCRIPT_DIR/okta_auto_login.py" sky-api --endpoint "$ENDPOINT" --username "$OKTA_TEST_USERNAME" --password "$OKTA_TEST_PASSWORD" || { echo "❌ Failed: sky api login"; exit 1; }
 
 # run basic k8s ssh test
-pytest tests/smoke_tests/test_basic.py::test_kubernetes_slurm_ssh_proxy_connection --kubernetes || (echo "❌ Failed: basic k8s ssh test" && exit 1)
+pytest tests/smoke_tests/test_basic.py::test_kubernetes_slurm_ssh_proxy_connection --kubernetes || { echo "❌ Failed: basic k8s ssh test"; exit 1; }

@@ -50,9 +50,8 @@ def request_owner_scope(request: fastapi.Request) -> Optional[str]:
     auth_user = getattr(request.state, 'auth_user', None)
     if auth_user is None:
         return None
-    # In-memory Casbin lookup (no DB roundtrip), matching `_is_viewer`.
-    enforcer = permission.permission_service._ensure_enforcer()  # pylint: disable=protected-access
-    roles = enforcer.get_roles_for_user(auth_user.id)
+    # In-memory lookup (no DB roundtrip), matching `_is_viewer`.
+    roles = permission.permission_service.roles_in_memory(auth_user.id)
     if rbac.RoleName.ADMIN.value in roles:
         return None
     return auth_user.id
@@ -65,10 +64,14 @@ def force_caller_scope_cancel_body(
     """Bind `POST /api/cancel` to the caller unless they are an admin.
 
     A non-admin caller may only cancel their own requests, regardless of the
-    ``user_id`` they put in the body. Admins (and no-auth servers) keep the
-    client-supplied value, so ``--all-users`` (``user_id=None`` => every
-    request) still works for them. The strictly-read-only viewer role may not
-    cancel anything at all.
+    ``user_id`` they put in the body. Admins (and no-auth servers) may cancel
+    any request they name by id, whatever ``user_id`` the client sent: older
+    clients send their own user hash along with the ids, which would hide
+    every other user's request. Without ids they keep the client-supplied
+    value, so ``--all-users`` (``user_id=None`` => every request) and
+    ``--all`` (their own) still work. An impersonated caller's own requests
+    are the impersonated user's, not those of the client machine's user hash.
+    The strictly-read-only viewer role may not cancel anything at all.
     """
     if _is_viewer(request):
         raise fastapi.HTTPException(
@@ -76,6 +79,11 @@ def force_caller_scope_cancel_body(
     scope = request_owner_scope(request)
     if scope is not None:
         request_cancel_body.user_id = scope
+    elif request_cancel_body.request_ids is not None:
+        request_cancel_body.user_id = None
+    elif (request_cancel_body.user_id is not None and
+          getattr(request.state, 'impersonator', None) is not None):
+        request_cancel_body.user_id = request.state.auth_user.id
     return request_cancel_body
 
 
@@ -91,8 +99,7 @@ def _is_viewer(request: fastapi.Request) -> bool:
         return False
     # Trust the in-memory grouping policy; same source the middleware
     # already consulted to gate this request to here.
-    enforcer = permission.permission_service._ensure_enforcer()  # pylint: disable=protected-access
-    roles = enforcer.get_roles_for_user(auth_user.id)
+    roles = permission.permission_service.roles_in_memory(auth_user.id)
     # Admin wins over viewer when both roles are present.
     return (rbac.RoleName.VIEWER.value in roles and
             rbac.RoleName.ADMIN.value not in roles)

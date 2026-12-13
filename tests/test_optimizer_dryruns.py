@@ -1,9 +1,11 @@
 import io
+import re
 import sys
 import tempfile
 import textwrap
 import time
 from typing import Callable, Optional, Set
+import uuid
 
 from click import testing as cli_testing
 import pytest
@@ -13,6 +15,7 @@ from sky import clouds
 from sky import exceptions
 from sky import optimizer
 from sky import skypilot_config
+from sky.catalog import common as catalog_common
 from sky.client.cli import command
 from sky.utils import registry
 from sky.utils import resources_utils
@@ -73,7 +76,21 @@ def _test_resources(
         assert expected_cloud.is_same_cloud(resources.cloud)
 
 
+def _unique_cluster_name() -> str:
+    """A per-call unique cluster name for dryrun launches.
+
+    An unnamed launch falls back to the default cluster name, which is
+    deterministic per user -- so under pytest-xdist every unnamed dryrun
+    test in this file contends for the SAME cluster status lock, and a
+    loser surfaces ExecutionPausedError ("locked by another operation")
+    as a spurious failure. Unique names make the tests lock-disjoint.
+    """
+    return f'dryrun-{uuid.uuid4().hex[:8]}'
+
+
 def _test_resources_from_yaml(spec: str, cluster_name: str = None):
+    if cluster_name is None:
+        cluster_name = _unique_cluster_name()
     resources = sky.Resources.from_yaml_config(spec)
     with sky.Dag() as dag:
         task = sky.Task('test_task')
@@ -86,6 +103,8 @@ def _test_resources_launch(*resources_args,
                            cluster_name: str = None,
                            **resources_kwargs):
     """This function is testing for the core functions on client side."""
+    if cluster_name is None:
+        cluster_name = _unique_cluster_name()
     resources = _make_resources(*resources_args, **resources_kwargs)
     resources.validate()
     with sky.Dag() as dag:
@@ -262,6 +281,39 @@ def test_instance_type_matches_memory(enable_all_clouds):
     _test_resources_launch(sky.AWS(), instance_type='g4dn.2xlarge', memory=32)
 
 
+def _cheapest_lambda_instance_types(min_cpus: float,
+                                    min_memory_gb: float) -> Set[str]:
+    """Cheapest Lambda instance types with >= min_cpus and >= min_memory_gb.
+
+    Lambda's hosted catalog only lists instance types Lambda currently
+    offers, so it gains and loses whole families from day to day (e.g. all
+    A6000 types disappeared on 2026-11-30). Deriving the expectation from the
+    catalog keeps the test checking that the optimizer picks the cheapest
+    feasible Lambda instance without pinning a name that can vanish.
+    """
+    df = catalog_common.read_catalog('lambda/vms.csv')
+    df = df[(df['vCPUs'] >= min_cpus) & (df['MemoryGiB'] >= min_memory_gb)]
+    df = df.dropna(subset=['Price'])
+    if df.empty:
+        return set()
+    return set(df[df['Price'] == df['Price'].min()]['InstanceType'])
+
+
+def _assert_lambda_choice(stdout: str, min_cpus: float,
+                          min_memory_gb: float) -> None:
+    expected = _cheapest_lambda_instance_types(min_cpus, min_memory_gb)
+    if not expected:
+        # Nothing in the current Lambda catalog satisfies the request.
+        return
+    # Match whole instance names so e.g. 'gpu_1x_a100' does not match
+    # 'gpu_1x_a100_sxm4'.
+    assert any(
+        re.search(rf'(?<![\w.-]){re.escape(instance_type)}(?![\w.-])', stdout)
+        for instance_type in expected
+    ), (f'Expected one of the cheapest Lambda instance types {expected} with '
+        f'>= {min_cpus} vCPUs and >= {min_memory_gb} GB memory in:\n{stdout}')
+
+
 def test_instance_type_from_cpu_memory(enable_all_clouds, capfd):
     _test_resources_launch(cpus=8)
     stdout, _ = capfd.readouterr()
@@ -284,7 +336,7 @@ def test_instance_type_from_cpu_memory(enable_all_clouds, capfd):
     assert 'r6i.2xlarge' in stdout  # AWS, 8 vCPUs, 64 GB memory
     assert 'Standard_E8s_v5' in stdout  # Azure, 8 vCPUs, 64 GB memory
     assert 'n4-highmem-8' in stdout  # GCP, 8 vCPUs, 64 GB memory
-    assert 'gpu_1x_a6000' in stdout  # Lambda, 14 vCPUs, 100 GB memory
+    _assert_lambda_choice(stdout, min_cpus=0, min_memory_gb=64)
 
     _test_resources_launch(cpus='4+', memory='4+')
     stdout, _ = capfd.readouterr()
@@ -294,7 +346,7 @@ def test_instance_type_from_cpu_memory(enable_all_clouds, capfd):
     assert 'n2-highcpu-4' in stdout  # GCP, 4 vCPUs, 4 GB memory
     assert 'c6i.xlarge' in stdout  # AWS, 4 vCPUs, 8 GB memory
     assert 'Standard_F4s_v2' in stdout  # Azure, 4 vCPUs, 8 GB memory
-    assert 'cpu_4x_general' in stdout  # Lambda, 4 vCPUs, 16 GB memory
+    _assert_lambda_choice(stdout, min_cpus=4, min_memory_gb=4)
 
     _test_resources_launch(accelerators='T4')
     stdout, _ = capfd.readouterr()
@@ -749,7 +801,9 @@ def test_ordered_resources(enable_all_clouds):
             ])
         dag = sky.optimize(dag)
         cli_runner = cli_testing.CliRunner()
-        request_id = sky.launch(task, dryrun=True)
+        request_id = sky.launch(task,
+                                dryrun=True,
+                                cluster_name=_unique_cluster_name())
         result = cli_runner.invoke(command.api_logs, [request_id])
         assert not result.exit_code
 
@@ -779,8 +833,9 @@ def test_optimize_disk_tier(enable_all_clouds):
     def _get_all_candidate_cloud(r: sky.Resources) -> Set[clouds.Cloud]:
         task = sky.Task()
         task.set_resources(r)
-        _, per_cloud_candidates, _, _ = optimizer._fill_in_launchable_resources(
-            task, blocked_resources=None)
+        _, per_cloud_candidates, _, _, _ = (
+            optimizer._fill_in_launchable_resources(task,
+                                                    blocked_resources=None))
         return set(per_cloud_candidates.keys())
 
     all_clouds = set(registry.CLOUD_REGISTRY.values())
@@ -946,7 +1001,8 @@ def test_candidate_logging(enable_all_clouds, capfd):
             sky.Resources(accelerators={'H200': 1}, use_spot=True),
         ])
     sky.optimize(dag)
-    sky.stream_and_get(sky.launch(dag, dryrun=True))
+    sky.stream_and_get(
+        sky.launch(dag, dryrun=True, cluster_name=_unique_cluster_name()))
     stdout, _ = capfd.readouterr()
     l4_section = any(
         'L4:1' in line and '✔' in line for line in stdout.splitlines())

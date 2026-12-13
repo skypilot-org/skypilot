@@ -24,9 +24,12 @@ ALIAS_SUDO_TO_EMPTY_FOR_ROOT_CMD: str
 DEFAULT_SSH_CONTROL_NAME: str
 
 
-def wrap_command_as_user(command: str,
+def validate_username_is_shell_safe(user: str, kind: str) -> None:
+    ...
+
+
+def wrap_command_as_user(argv: List[str],
                          user: str,
-                         shell_argv0: Optional[str] = ...,
                          use_sudo: bool = ...) -> str:
     ...
 
@@ -86,6 +89,7 @@ class CommandRunner:
             source_bashrc: bool = ...,
             skip_lines: int = ...,
             run_in_background: bool = ...,
+            timeout: Optional[int] = ...,
             **kwargs) -> int:
         ...
 
@@ -102,6 +106,7 @@ class CommandRunner:
             source_bashrc: bool = ...,
             skip_lines: int = ...,
             run_in_background: bool = ...,
+            timeout: Optional[int] = ...,
             **kwargs) -> Tuple[int, str, str]:
         ...
 
@@ -118,10 +123,14 @@ class CommandRunner:
             source_bashrc: bool = ...,
             skip_lines: int = ...,
             run_in_background: bool = ...,
+            timeout: Optional[int] = ...,
             **kwargs) -> Union[Tuple[int, str, str], int]:
         ...
 
-    def get_remote_home_dir(self) -> str:
+    def get_remote_home_dir(self, timeout: Optional[int] = ...) -> str:
+        ...
+
+    def command_as_user(self, argv: List[str]) -> str:
         ...
 
     def rsync(
@@ -133,6 +142,7 @@ class CommandRunner:
         log_path: str = ...,
         stream_logs: bool = ...,
         max_retry: int = ...,
+        timeout: Optional[int] = ...,
     ) -> None:
         ...
 
@@ -187,7 +197,8 @@ class CommandRunner:
                      up: bool,
                      log_path: str = ...,
                      stream_logs: bool = ...,
-                     max_retry: int = ...) -> None:
+                     max_retry: int = ...,
+                     timeout: Optional[int] = ...) -> None:
         ...
 
     def rsync_setup(self,
@@ -197,7 +208,8 @@ class CommandRunner:
                     up: bool,
                     log_path: str = ...,
                     stream_logs: bool = ...,
-                    max_retry: int = ...) -> None:
+                    max_retry: int = ...,
+                    timeout: Optional[int] = ...) -> None:
         ...
 
     def port_forward_command(
@@ -263,6 +275,7 @@ class SSHCommandRunner(CommandRunner):
             source_bashrc: bool = ...,
             skip_lines: int = ...,
             run_in_background: bool = ...,
+            timeout: Optional[int] = ...,
             **kwargs) -> int:
         ...
 
@@ -281,6 +294,7 @@ class SSHCommandRunner(CommandRunner):
             source_bashrc: bool = ...,
             skip_lines: int = ...,
             run_in_background: bool = ...,
+            timeout: Optional[int] = ...,
             **kwargs) -> Tuple[int, str, str]:
         ...
 
@@ -299,6 +313,7 @@ class SSHCommandRunner(CommandRunner):
             source_bashrc: bool = ...,
             skip_lines: int = ...,
             run_in_background: bool = ...,
+            timeout: Optional[int] = ...,
             **kwargs) -> Union[Tuple[int, str, str], int]:
         ...
 
@@ -320,7 +335,7 @@ class SSHCommandRunner(CommandRunner):
         log_path: str = ...,
         stream_logs: bool = ...,
         max_retry: int = ...,
-        get_remote_home_dir: Callable[[], str] = ...,
+        get_remote_home_dir: Callable[..., str] = ...,
         timeout: Optional[int] = ...,
         remote_rsync_command: Optional[str] = ...,
     ) -> None:
@@ -360,6 +375,7 @@ class KubernetesCommandRunner(CommandRunner):
             source_bashrc: bool = ...,
             skip_lines: int = ...,
             run_in_background: bool = ...,
+            timeout: Optional[int] = ...,
             **kwargs) -> int:
         ...
 
@@ -378,6 +394,7 @@ class KubernetesCommandRunner(CommandRunner):
             source_bashrc: bool = ...,
             skip_lines: int = ...,
             run_in_background: bool = ...,
+            timeout: Optional[int] = ...,
             **kwargs) -> Tuple[int, str, str]:
         ...
 
@@ -396,6 +413,7 @@ class KubernetesCommandRunner(CommandRunner):
             source_bashrc: bool = ...,
             skip_lines: int = ...,
             run_in_background: bool = ...,
+            timeout: Optional[int] = ...,
             **kwargs) -> Union[Tuple[int, str, str], int]:
         ...
 
@@ -408,6 +426,7 @@ class KubernetesCommandRunner(CommandRunner):
         log_path: str = ...,
         stream_logs: bool = ...,
         max_retry: int = ...,
+        timeout: Optional[int] = ...,
     ) -> None:
         ...
 
@@ -480,6 +499,7 @@ class LocalProcessCommandRunner(CommandRunner):
             source_bashrc: bool = ...,
             skip_lines: int = ...,
             run_in_background: bool = ...,
+            timeout: Optional[int] = ...,
             **kwargs) -> int:
         ...
 
@@ -498,6 +518,7 @@ class LocalProcessCommandRunner(CommandRunner):
             source_bashrc: bool = ...,
             skip_lines: int = ...,
             run_in_background: bool = ...,
+            timeout: Optional[int] = ...,
             **kwargs) -> Tuple[int, str, str]:
         ...
 
@@ -516,5 +537,6 @@ class LocalProcessCommandRunner(CommandRunner):
             source_bashrc: bool = ...,
             skip_lines: int = ...,
             run_in_background: bool = ...,
+            timeout: Optional[int] = ...,
             **kwargs) -> Union[Tuple[int, str, str], int]:
         ...

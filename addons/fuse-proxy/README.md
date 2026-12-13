@@ -23,7 +23,7 @@ docker build . -t fusermount-server:latest
 
 2. Deploy the server as a privileged DaemonSet: [example manifest](https://raw.githubusercontent.com/skypilot-org/skypilot/master/sky/provision/kubernetes/manifests/fusermount-server-daemonset.yaml)
 
-3. In the application Pod, mount the shared directory:
+3. In the application Pod, mount the shared directory read-only, so that one Pod cannot replace the shim that other Pods run:
 
 ```yaml
 spec:
@@ -32,6 +32,7 @@ spec:
     volumeMounts:
       - mountPath: /var/run/fusermount
         name: fusermount-shared-dir
+        readOnly: true
   volumes:
     - hostPath:
         path: /var/run/fusermount
@@ -42,25 +43,25 @@ spec:
 4. Mask the `fusermount` binary in an init-container or in init script in your application container:
 
 ```bash
-# Install fuse2 and fuse3
-apt-get install -y fuse fuse3
-# Locate the original fusermount binary.
+# On Ubuntu 22.04 and later, fuse3 ships both fusermount and fusermount3 and
+# conflicts with the fuse (FUSE 2) package.
+apt-get install -y fuse3
+# Locate the original fusermount binaries.
 FUSERMOUNT_PATH=$(which fusermount)
 if [ -z "$FUSERMOUNT_PATH" ]; then
     echo "Error: fusermount binary not found"
     exit 1
 fi
-FOURSMOUNE3_PATH=$(which fusemount3)
-if [ -z "$FOURSMOUNE3_PATH" ]; then
-    echo "Error: fusemount3 binary not found"
+FUSERMOUNT3_PATH=$(which fusermount3)
+if [ -z "$FUSERMOUNT3_PATH" ]; then
+    echo "Error: fusermount3 binary not found"
     exit 1
 fi
-# The -original suffix is crucial: the server will enter the mnt namespace of application container and find the original fusermount binary
-# by searching `fusermount-original` executable in PATH.
-cp -p "$FUSERMOUNT_PATH" "${FUSERMOUNT_PATH}-original"
-# Mask the fusermount/fusemount3 binary by the shim provided by fusermount-server.
+# Mask the fusermount/fusermount3 binary by the shim provided by fusermount-server.
+# The server does the mount itself with system calls, so no original fusermount
+# needs to be kept in the application container.
 ln -sf /var/run/fusermount/fusermount-shim "$FUSERMOUNT_PATH"
-ln -sf /var/run/fusermount/fusermount-shim "$FOURSMOUNE3_PATH"
+ln -sf /var/run/fusermount/fusermount-shim "$FUSERMOUNT3_PATH"
 ```
 
 ## How it Works
@@ -71,8 +72,8 @@ ln -sf /var/run/fusermount/fusermount-shim "$FOURSMOUNE3_PATH"
 2. The FUSE adapter executes `fusermount-shim` (instead of the regular `fusermount`)
 3. `fusermount-shim` forwards the request to the privileged daemon pod
 4. The daemon pod:
-   - Identifies the caller's mnt namespace
-   - Performs the mount operation using `nsenter` and real `fusermount` in the caller's mnt namespace
+   - Identifies the caller's mnt namespace from the descriptor the shim passes
+   - Opens `/dev/fuse` in its own namespace and runs `sky-fuse-helper`, which joins the caller's mnt namespace and performs the mount with system calls (no binary from the caller's container is executed)
    - Returns the mounted file descriptor back to the FUSE adapter
 
 ```mermaid
@@ -86,12 +87,13 @@ sequenceDiagram
     fusermount-shim->>+shim-server: RPC
     box pink Daemon Pod (Privileged)
     participant shim-server
-    participant fusermount
+    participant sky-fuse-helper
     end
-    Note over shim-server,fusermount: Set mnt namespace
-    shim-server->>fusermount: exec
-    fusermount->>fusermount: mount(/dev/fuse)
-    fusermount->>shim-server: send fd
+    shim-server->>shim-server: open(/dev/fuse)
+    shim-server->>sky-fuse-helper: exec with ns + fuse fd
+    Note over sky-fuse-helper: setns to caller's mnt namespace
+    sky-fuse-helper->>sky-fuse-helper: mount(2)
+    sky-fuse-helper->>shim-server: exit
     shim-server->>fusermount-shim: return fd
     fusermount-shim->>Fuse Adapter: send fd
     Fuse Adapter->>Fuse Adapter: start working

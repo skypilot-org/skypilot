@@ -1,29 +1,64 @@
 """Admin policy utils."""
 import contextlib
 import copy
+import dataclasses
 import importlib
 import typing
-from typing import Iterator, Optional, Tuple, Union
+from typing import Any, Iterator, List, Optional, Set, Tuple, Union
 from urllib import parse as urlparse
 
 import colorama
 
 from sky import admin_policy
+from sky import clouds
 from sky import dag as dag_lib
 from sky import exceptions
+from sky import global_user_state
 from sky import sky_logging
 from sky import skypilot_config
 from sky import task as task_lib
+from sky.adaptors import common as adaptors_common
+from sky.server import plugin_hooks
 from sky.server import versions
 from sky.server.requests import request_names
+from sky.skylet import constants
 from sky.utils import common_utils
 from sky.utils import config_utils
 from sky.utils import ux_utils
+from sky.workspaces import constants as workspace_constants
 
 logger = sky_logging.init_logger(__name__)
 
 if typing.TYPE_CHECKING:
     from sky import models
+    from sky.workspaces import core as workspaces_core
+else:
+    # Server-only, and heavy for the clients that import this module.
+    workspaces_core = adaptors_common.LazyImport('sky.workspaces.core')
+
+# Requests whose named volumes are not checked. Controller tasks carry no user
+# volumes and run as the server user; controllers relaunch tasks whose volumes
+# were checked at submit. Exec and validate mount nothing: the launch that
+# follows a validate is checked itself.
+_VOLUME_CHECK_EXEMPT_REQUESTS = frozenset({
+    request_names.AdminPolicyRequestName.VALIDATE,
+    request_names.AdminPolicyRequestName.JOBS_LAUNCH_CONTROLLER,
+    request_names.AdminPolicyRequestName.JOBS_LAUNCH_CLUSTER,
+    request_names.AdminPolicyRequestName.SERVE_LAUNCH_CONTROLLER,
+    request_names.AdminPolicyRequestName.SERVE_LAUNCH_REPLICA,
+    request_names.AdminPolicyRequestName.CLUSTER_EXEC,
+})
+
+# Requests a controller issues for resources it already placed; they keep
+# their workspace. The names are trustworthy: server.py rejects the
+# controller-only LaunchBody fields from untrusted callers, and the
+# *_controller requests are in-process only.
+_CONTROLLER_REQUEST_NAMES = frozenset({
+    request_names.AdminPolicyRequestName.JOBS_LAUNCH_CONTROLLER,
+    request_names.AdminPolicyRequestName.SERVE_LAUNCH_CONTROLLER,
+    request_names.AdminPolicyRequestName.JOBS_LAUNCH_CLUSTER,
+    request_names.AdminPolicyRequestName.SERVE_LAUNCH_REPLICA,
+})
 
 
 def _is_url(policy_string: str) -> bool:
@@ -99,11 +134,261 @@ def apply_and_use_config_in_current_request(
     original_config = skypilot_config.resolved_config()
     dag, mutated_config = apply(entrypoint, request_name, request_options,
                                 at_client_side)
-    if mutated_config != original_config:
+    if mutated_config == original_config:
+        yield dag
+    elif at_client_side:
         with skypilot_config.replace_skypilot_config(mutated_config):
             yield dag
     else:
-        yield dag
+        with skypilot_config.replace_skypilot_config(mutated_config):
+            with use_policy_workspace(mutated_config['active_workspace']):
+                yield dag
+
+
+@contextlib.contextmanager
+def use_policy_workspace(workspace: str) -> Iterator[None]:
+    """Runs the body in `workspace`, leaving the rest of the config as is.
+
+    The config is installed before the context, so threads and subprocesses
+    see it, and a nested local_active_workspace_ctx (a controller launch in
+    'default') really switches. A no-op if the request is in `workspace`.
+    """
+    if workspace == skypilot_config.get_active_workspace():
+        yield
+        return
+    config = skypilot_config.to_dict()
+    config['active_workspace'] = workspace
+    # Replaced in this request's scope (its context, or the process), so
+    # threads and subprocesses started inside see it.
+    with skypilot_config.replace_skypilot_config(config):
+        # Overrides a workspace the per-user resolver set in this thread.
+        with skypilot_config.local_active_workspace_ctx(workspace):
+            yield
+
+
+def _policy_workspace_id(ref: str) -> str:
+    """Returns the id of the workspace a policy's `active_workspace` names.
+
+    Raises:
+        exceptions.UserRequestRejectedByPolicy: no such workspace, or more than
+            one workspace has that name.
+    """
+    workspaces = skypilot_config.get_nested(('workspaces',), {})
+    try:
+        workspace = skypilot_config.resolve_workspace_ref(ref, workspaces)
+    except ValueError as e:
+        with ux_utils.print_exception_no_traceback():
+            raise exceptions.UserRequestRejectedByPolicy(
+                f'Workspace {ref} set by the admin policy: {e}') from None
+    if (workspace != constants.SKYPILOT_DEFAULT_WORKSPACE and
+            workspace not in workspaces):
+        with ux_utils.print_exception_no_traceback():
+            raise exceptions.UserRequestRejectedByPolicy(
+                f'Workspace {ref} set by the admin policy does not exist. '
+                'Use `sky check` to see if it is defined on the API server and '
+                'try again.')
+    return workspace
+
+
+def _route_workspace(
+    mutated_config: config_utils.Config,
+    request_name: request_names.AdminPolicyRequestName,
+    request_options: Optional[admin_policy.RequestOptions],
+    user: 'models.User',
+    existing_resource: Optional[Tuple[str, str]],
+) -> None:
+    """Sets the workspace a server-side request runs in after the policy.
+
+    A user request follows the policy's `active_workspace`. A controller
+    request and a request on an existing resource (a cluster, or
+    `existing_resource`) keep their workspace unless the policy names the
+    resource's. The result is always written back to
+    `mutated_config['active_workspace']`.
+
+    Raises:
+        exceptions.UserRequestRejectedByPolicy: the policy's workspace does not
+            resolve to one workspace, or the request would move to a workspace
+            the user cannot access.
+    """
+    # Controllers call /validate before every relaunch. It never rejects a
+    # route; the request it precedes is checked itself.
+    precheck = request_name == request_names.AdminPolicyRequestName.VALIDATE
+    request_ws = skypilot_config.get_active_workspace()
+    policy_ref = mutated_config.get('active_workspace')
+    policy_ws: Optional[str] = request_ws
+    error = None
+    if policy_ref:
+        try:
+            policy_ws = _policy_workspace_id(policy_ref)
+        except exceptions.UserRequestRejectedByPolicy as e:
+            # Raised below only if the request would move: a deleted or
+            # renamed target must not block what keeps its workspace.
+            policy_ws, error = None, e
+    workspace = request_ws
+    if policy_ws != request_ws:
+        cluster_name = (request_options.cluster_name
+                        if request_options is not None else None)
+        if existing_resource is None and cluster_name:
+            cluster_ws = global_user_state.get_cluster_workspace(cluster_name)
+            if cluster_ws is not None:
+                existing_resource = (f'existing cluster {cluster_name!r}',
+                                     cluster_ws)
+        source = 'admin policy'
+        reason = None
+        if request_name in _CONTROLLER_REQUEST_NAMES:
+            reason = 'it is issued by a controller'
+        elif existing_resource is not None:
+            # Don't move a request off a resource's workspace, or onto it unless
+            # the policy routes there: a mismatch keeps the usual error.
+            resource, resource_ws = existing_resource
+            if resource_ws != policy_ws:
+                label = workspaces_core.workspace_label_for_caller(resource_ws)
+                reason = f'{resource} is in workspace {label!r}'
+        elif request_name == request_names.AdminPolicyRequestName.SERVE_UPDATE:
+            reason = 'the workspace of the service is unknown'
+        if reason is not None:
+            # The user never enters policy_ws here and may not be able to read
+            # it, so don't leak its name.
+            target = (
+                'an unknown or ambiguous workspace'
+                if policy_ws is None else 'workspace '
+                f'{workspaces_core.workspace_label_for_caller(policy_ws)!r}')
+            logger.warning(
+                f'The admin policy set {target} for request {request_name}, '
+                'but it stays in workspace '
+                f'{skypilot_config.workspace_label(request_ws)}: {reason}.')
+        elif policy_ws is None:
+            if not precheck:
+                assert error is not None
+                with ux_utils.print_exception_no_traceback():
+                    raise error
+        else:
+            workspace = policy_ws
+            if not precheck:
+                # A policy may route a request, but cannot grant access.
+                # Optimize creates nothing, so read access is enough, as for
+                # the endpoint itself.
+                action = (workspace_constants.WORKSPACE_ACTION_READ
+                          if request_name
+                          == request_names.AdminPolicyRequestName.OPTIMIZE else
+                          workspace_constants.WORKSPACE_ACTION_WRITE)
+                try:
+                    workspaces_core.check_workspace_permission(user,
+                                                               workspace,
+                                                               action=action)
+                except exceptions.PermissionDeniedError:
+                    label = workspaces_core.workspace_label_for_caller(
+                        workspace)
+                    with ux_utils.print_exception_no_traceback():
+                        raise exceptions.UserRequestRejectedByPolicy(
+                            f'Cannot run this request in workspace {label!r} '
+                            f'(source: {source}): user {user.name!r} has no '
+                            f'{action} access to it.') from None
+                logger.info('Using workspace '
+                            f'{skypilot_config.workspace_label(workspace)} '
+                            f'(source: {source}).')
+    mutated_config['active_workspace'] = workspace
+
+
+def _cache_volume(docker_config: Any) -> Optional[str]:
+    if isinstance(docker_config, dict):
+        return docker_config.get('cache_volume')
+    return None
+
+
+def _user_set_cache_volumes(task: 'task_lib.Task') -> Set[str]:
+    """Docker cache volumes the requester set, in a task override or their
+    own client config, rather than the server's config.
+
+    Resolved per context the way provisioning resolves `enable_docker`, since a
+    context's value wins over the top-level one.
+    """
+    configured: Set[Optional[str]] = {None}
+    configured.update(
+        skypilot_config.get_nested(('kubernetes', 'context_configs'), {}))
+    names: Set[str] = set()
+    for resources in task.resources:
+        # isinstance: SSH node pools read the Kubernetes config too.
+        if (resources.cloud is not None and
+                not isinstance(resources.cloud, clouds.Kubernetes)):
+            continue
+        overrides = resources.cluster_config_overrides
+        # A resource pinned to a context provisions only there.
+        if resources.region is not None:
+            contexts: Set[Optional[str]] = {resources.region}
+        else:
+            contexts = configured | set(
+                overrides.get('kubernetes', {}).get('context_configs', {}))
+        for context in contexts:
+            name = _cache_volume(
+                skypilot_config.get_effective_region_config(
+                    cloud='kubernetes',
+                    keys=('enable_docker',),
+                    region=context,
+                    override_configs=overrides))
+            server_name = _cache_volume(
+                skypilot_config.get_server_region_config(
+                    cloud='kubernetes', keys=('enable_docker',),
+                    region=context))
+            if name is not None and name != server_name:
+                names.add(name)
+    return names
+
+
+def _check_user_named_volumes(
+        entrypoint: Union['dag_lib.Dag', 'task_lib.Task']) -> None:
+    """Refuses a request naming a volume the user cannot write to.
+
+    Runs before the policy: volumes an admin adds, through a policy or the
+    server config, are the admin's choice and are not checked.
+
+    Raises:
+        PermissionDeniedError: If the user cannot write to the workspace of a
+            volume they named.
+    """
+    tasks = ([entrypoint]
+             if isinstance(entrypoint, task_lib.Task) else entrypoint.tasks)
+    names: Set[str] = set()
+    for task in tasks:
+        # Already-resolved mounts skip name resolution entirely, so their
+        # names are not looked up either.
+        if task.volume_mounts is None:
+            names.update(task.named_volumes())
+        names.update(_user_set_cache_volumes(task))
+    if not names:
+        return
+    user = common_utils.get_current_user()
+    for name in sorted(names):
+        workspaces_core.check_volume_write_permission(user, name)
+
+
+def _requested_queues(
+    entrypoint: Union['dag_lib.Dag', 'task_lib.Task']
+) -> List[Tuple[Optional[str], str, Optional[str]]]:
+    """(task name, cloud, queue) for each task's resources and cloud."""
+    tasks = ([entrypoint]
+             if isinstance(entrypoint, task_lib.Task) else entrypoint.tasks)
+    queues = []
+    for task in tasks:
+        for resources in task.resources:
+            job_config = resources.cluster_config_overrides or {}
+            for cloud in ('kubernetes', 'slurm'):
+                queue = ((job_config.get(cloud) or {}).get('quota') or
+                         {}).get('queue')
+                queues.append((task.name, cloud, queue))
+    return queues
+
+
+def _check_requested_queues(
+        queues: List[Tuple[Optional[str], str, Optional[str]]]) -> None:
+    """Checks that each queue is allowed in the active workspace."""
+    for task_name, cloud, queue in queues:
+        try:
+            skypilot_config.check_active_workspace_queue(cloud, queue)
+        except ValueError as e:
+            with ux_utils.print_exception_no_traceback():
+                raise exceptions.QueueNotAllowedError(
+                    f'Task {task_name or ""!r}: {e}') from None
 
 
 def apply(
@@ -111,6 +396,7 @@ def apply(
     request_name: request_names.AdminPolicyRequestName,
     request_options: Optional[admin_policy.RequestOptions] = None,
     at_client_side: bool = False,
+    existing_resource: Optional[Tuple[str, str]] = None,
 ) -> Tuple['dag_lib.Dag', config_utils.Config]:
     """Applies an admin policy (if registered) to a DAG or a task.
 
@@ -123,11 +409,46 @@ def apply(
         use_mutated_config_in_current_request: Whether to use the mutated
             config in the current request.
         request_options: Additional options user passed for the current request.
+        existing_resource: (description, workspace) of an existing resource
+            the request acts on, e.g. ("parent job 3", "team-a"). At server
+            side, the request keeps that workspace.
 
     Returns:
         - The new copy of dag after applying the policy
-        - The new copy of skypilot config after applying the policy.
+        - The new copy of skypilot config after applying the policy. At server
+          side, its `active_workspace` is the workspace the request runs in.
     """
+    # Only new submissions are checked; relaunches and recoveries were
+    # checked when submitted.
+    check = (not at_client_side and
+             request_name not in _VOLUME_CHECK_EXEMPT_REQUESTS)
+    queues = []
+    if check:
+        _check_user_named_volumes(entrypoint)
+        # Read before the policy, which may change the tasks in place: queues
+        # an admin sets are not checked.
+        queues = _requested_queues(entrypoint)
+    dag, config = _apply(entrypoint, request_name, request_options,
+                         at_client_side, existing_resource)
+    if not at_client_side:
+        # Queues and hooks see the workspace the request runs in.
+        routed_ws = config.get('active_workspace')
+        with (skypilot_config.local_active_workspace_ctx(routed_ws)
+              if routed_ws else contextlib.nullcontext()):
+            _check_requested_queues(queues)
+            plugin_hooks.fire_admin_policy_applied(dag, config, request_name,
+                                                   request_options)
+    return dag, config
+
+
+def _apply(
+    entrypoint: Union['dag_lib.Dag', 'task_lib.Task'],
+    request_name: request_names.AdminPolicyRequestName,
+    request_options: Optional[admin_policy.RequestOptions],
+    at_client_side: bool,
+    existing_resource: Optional[Tuple[str, str]],
+) -> Tuple['dag_lib.Dag', config_utils.Config]:
+    """Applies the registered admin policy, if any. See `apply()`."""
     if isinstance(entrypoint, task_lib.Task):
         dag = dag_lib.Dag()
         dag.add(entrypoint)
@@ -208,6 +529,10 @@ def apply(
                         'admin for details.')
         mutated_dag.add(mutated_user_request.task)
     assert mutated_config is not None, dag
+    if not at_client_side:
+        assert user is not None
+        _route_workspace(mutated_config, request_name, request_options, user,
+                         existing_resource)
 
     # Update the new_dag's graph with the old dag's graph
     for u, v in dag.graph.edges:
@@ -216,6 +541,15 @@ def apply(
         mutated_dag.graph.add_edge(mutated_dag.tasks[u_idx],
                                    mutated_dag.tasks[v_idx])
 
-    logger.debug(f'Mutated user request: {mutated_user_request}')
+    # MutatedUserRequest carries the whole SkyPilot config, so its repr would
+    # print api_server.service_account_token and any docker-login password in
+    # full. Log a copy whose config is redacted; dataclasses.replace keeps the
+    # repr shape, so this keeps working if the request grows a field.
+    logger.debug(
+        'Mutated user request: %s',
+        dataclasses.replace(mutated_user_request,
+                            skypilot_config=config_utils.Config(
+                                config_utils.redact_sensitive_values(
+                                    mutated_user_request.skypilot_config))))
     mutated_dag.policy_applied = True
     return mutated_dag, mutated_config

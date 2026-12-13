@@ -159,7 +159,6 @@ def match_links(candidate_urls: Iterable[str],
             # built-in pattern carries its own ^...$ anchors.
             if pattern.search(url):
                 links[label] = url
-                break
     return links
 
 
@@ -194,5 +193,4 @@ def extract_links_from_lines(
                 if pattern.search(clean):
                     links[label] = clean
                     found.add(label)
-                    break
     return links

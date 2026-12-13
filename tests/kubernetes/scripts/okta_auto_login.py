@@ -22,7 +22,6 @@ import logging
 import sys
 import threading
 import time
-import webbrowser
 
 import click
 from selenium import webdriver
@@ -332,7 +331,9 @@ class OktaAutoLogin:
         Perform login by calling SDK's api_login and intercepting the browser.
 
         This method:
-        1. Patches webbrowser.open to intercept the authorize/token URL
+        1. Patches sdk.common_utils.open_browser to intercept the
+           authorize/token URL (the SDK opens the browser through
+           common_utils.open_browser, not webbrowser directly)
         2. Calls sdk.api_login() which triggers the OAuth flow
         3. Runs the Selenium flow in a background thread (so SDK polling
            can start concurrently for the PKCE flow)
@@ -345,11 +346,11 @@ class OktaAutoLogin:
         intercepted_url = [None]
         selenium_thread = [None]
 
-        # Store original webbrowser.open
-        original_webbrowser_open = webbrowser.open
+        # Store the original browser opener used by the SDK.
+        original_open_browser = sdk.common_utils.open_browser
 
         def intercept_webbrowser_open(url: str) -> bool:
-            """Intercept webbrowser.open() and run Selenium flow in background.
+            """Intercept open_browser() and run Selenium flow in background.
 
             The Selenium flow runs in a background thread so that
             sdk.api_login() can start its polling loop concurrently. The
@@ -368,10 +369,11 @@ class OktaAutoLogin:
             return True
 
         try:
-            sdk.webbrowser.open = intercept_webbrowser_open
+            sdk.common_utils.open_browser = intercept_webbrowser_open
 
             logger.info(
-                "Patched webbrowser.open to intercept all browser calls")
+                "Patched sdk.common_utils.open_browser to intercept all "
+                "browser calls")
 
             logger.info(f"Calling sdk.api_login(endpoint='{self.endpoint}')...")
             try:
@@ -391,8 +393,8 @@ class OktaAutoLogin:
             logger.error(f"❌ Error during sky api login: {str(e)}")
             return False
         finally:
-            sdk.webbrowser.open = original_webbrowser_open
-            logger.debug("Restored original webbrowser.open")
+            sdk.common_utils.open_browser = original_open_browser
+            logger.debug("Restored original open_browser")
 
             # Wait for Selenium thread to finish
             if selenium_thread[0]:
