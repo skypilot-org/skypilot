@@ -6287,6 +6287,43 @@ def _parse_depends_on(value: Optional[str]) -> Optional[List[int]]:
     return [int(part) for part in ids]
 
 
+def _select_pipeline_tasks(dag: dag_lib.Dag, only_task: Optional[str],
+                           from_task: Optional[str]) -> None:
+    """Drops the pipeline tasks that ``--task`` / ``--from`` leave out.
+
+    ``--task NAME`` keeps only the task named NAME; ``--from NAME`` keeps it
+    and the tasks after it. A pipeline is a chain, so what is kept is still
+    one. Task names must already be filled in, so that unnamed tasks can be
+    picked by their inferred ``<pipeline>-<index>`` names.
+    """
+    selected = only_task if only_task is not None else from_task
+    if selected is None:
+        return
+    flag = '--task' if only_task is not None else '--from'
+    if dag.is_job_group() or len(dag.tasks) < 2:
+        raise click.UsageError(
+            f'{flag} needs a pipeline YAML with more than one task.')
+    names = [task.name for task in dag.tasks]
+    if selected not in names:
+        listed = ', '.join(repr(name) for name in names)
+        raise click.UsageError(
+            f'{flag}: pipeline {dag.name!r} has no task named {selected!r}. '
+            f'Its tasks are: {listed}.')
+    if names.count(selected) > 1:
+        raise click.UsageError(
+            f'{flag}: pipeline {dag.name!r} has more than one task named '
+            f'{selected!r}.')
+    first = names.index(selected)
+    end = first + 1 if only_task is not None else len(dag.tasks)
+    for index, task in reversed(list(enumerate(dag.tasks))):
+        if not first <= index < end:
+            dag.remove(task)
+    kept = ', '.join(repr(task.name) for task in dag.tasks)
+    plural = 's' if len(dag.tasks) > 1 else ''
+    click.secho(f'Launching task{plural} {kept} of pipeline {dag.name!r}.',
+                fg='cyan')
+
+
 @jobs.command('launch', cls=_DocumentedCodeCommand)
 @flags.config_option(expose_value=True)
 @click.argument('entrypoint',
@@ -6340,6 +6377,20 @@ def _parse_depends_on(value: Optional[str]) -> Optional[List[int]]:
               required=False,
               help=('Launch a top-level job even when running inside a job '
                     'group (do not attach to it).'))
+@click.option('--task',
+              'only_task',
+              default=None,
+              type=str,
+              required=False,
+              help=('For a pipeline YAML, launch only the task with this '
+                    'name, e.g. to re-run it.'))
+@click.option('--from',
+              'from_task',
+              default=None,
+              type=str,
+              required=False,
+              help=('For a pipeline YAML, launch the task with this name and '
+                    'the tasks after it, e.g. to continue a failed pipeline.'))
 @click.option('--depends-on',
               default=None,
               type=str,
@@ -6410,6 +6461,8 @@ def jobs_launch(
     git_ref: Optional[str] = None,
     job_group: Optional[str] = None,
     no_job_group: bool = False,
+    only_task: Optional[str] = None,
+    from_task: Optional[str] = None,
     depends_on: Optional[str] = None,
     output_format: Optional[str] = None,
 ):
@@ -6430,6 +6483,11 @@ def jobs_launch(
       # Start after managed jobs 12 and 13 succeed.
       sky jobs launch --depends-on 12,13 task.yaml
 
+      # Run only the `train` task of a pipeline, or `train` and the
+      # tasks after it.
+      sky jobs launch --task train pipeline.yaml
+      sky jobs launch --from train pipeline.yaml
+
       # Print only the job ID, e.g. to pass it to another command.
       JOB_ID=$(sky jobs launch -y -o id task.yaml)
     """
@@ -6441,6 +6499,8 @@ def jobs_launch(
         raise click.UsageError(
             '--output cannot be used with --async, which returns before the '
             'job IDs exist.')
+    if only_task is not None and from_task is not None:
+        raise click.UsageError('--task and --from are mutually exclusive.')
 
     if cluster is not None:
         if name is not None and name != cluster:
@@ -6491,6 +6551,7 @@ def jobs_launch(
         dag.name = name
 
     dag_utils.maybe_infer_and_fill_dag_and_task_names(dag)
+    _select_pipeline_tasks(dag, only_task, from_task)
     dag_utils.fill_default_config_in_dag_for_job_launch(dag)
 
     common_utils.check_cluster_name_is_valid(name)
