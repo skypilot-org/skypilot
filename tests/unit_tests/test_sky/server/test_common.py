@@ -1238,3 +1238,53 @@ def test_reload_for_new_request_passes_sync_refresh(mock_all_dependencies,
         )
     mock_clear.assert_called_once_with(sync_refresh=sync_refresh)
     assert mock_all_dependencies['reload_logger'].called is not sync_refresh
+
+
+def _credentialed_response(status_code: int,
+                           reason: str = 'Error') -> requests.Response:
+    """A real requests.Response from an endpoint with inline credentials."""
+    resp = requests.Response()
+    resp.status_code = status_code
+    resp.reason = reason
+    resp.url = 'http://alice:s3cr3t@api.example.com:8080/api/get'
+    resp._content = b'body-text'  # pylint: disable=protected-access
+    return resp
+
+
+@pytest.mark.parametrize('status_code', [401, 403, 404, 500, 503])
+def test_handle_request_error_http_error_redacts_password(status_code):
+    """requests keeps an endpoint's basic-auth credentials in `response.url`
+    and HTTPError's message quotes it, so the error must not repeat them."""
+    resp = _credentialed_response(status_code)
+    with pytest.raises(requests.exceptions.HTTPError) as exc_info:
+        common.handle_request_error(resp)
+
+    message = str(exc_info.value)
+    assert 's3cr3t' not in message
+    assert 'http://alice:<redacted>@api.example.com:8080/api/get' in message
+    assert str(status_code) in message
+    # retry_transient_errors decides on e.response.status_code.
+    assert exc_info.value.response is resp
+    # The original exception, which still names the password, is not chained
+    # into the traceback.
+    assert exc_info.value.__suppress_context__
+
+
+def test_handle_request_error_http_error_without_password_is_unchanged():
+    resp = _credentialed_response(502, 'Bad Gateway')
+    resp.url = 'http://api.example.com:8080/api/get'
+    with pytest.raises(requests.exceptions.HTTPError) as exc_info:
+        common.handle_request_error(resp)
+
+    assert str(exc_info.value) == ('502 Server Error: Bad Gateway for url: '
+                                   'http://api.example.com:8080/api/get')
+
+
+def test_handle_request_error_unexpected_status_redacts_password():
+    resp = _credentialed_response(302, 'Found')
+    with pytest.raises(RuntimeError) as exc_info:
+        common.handle_request_error(resp)
+
+    message = str(exc_info.value)
+    assert 's3cr3t' not in message
+    assert 'alice:<redacted>@api.example.com:8080' in message

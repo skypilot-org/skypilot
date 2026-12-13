@@ -1030,8 +1030,20 @@ def handle_request_error(response: 'requests.Response') -> None:
             with ux_utils.print_exception_no_traceback():
                 raise exceptions.InfraTargetNotFoundError(
                     str(detail.get('message', 'Not found.')))
-    # Keep the original HTTPError if the response code >= 400
-    response.raise_for_status()
+    # Keep the original HTTPError if the response code >= 400, minus the
+    # basic-auth password: requests leaves an endpoint's inline credentials in
+    # `response.url`, and the HTTPError message quotes that URL.
+    try:
+        response.raise_for_status()
+    except requests.exceptions.HTTPError as e:
+        redacted_url = redact_url_password(response.url)
+        if redacted_url == response.url:
+            raise
+        # `from None`: the original exception would print the password again
+        # as the context of this one.
+        message = str(e).replace(response.url, redacted_url)
+        raise requests.exceptions.HTTPError(message,
+                                            response=response) from None
 
     # Other status codes are not expected neither, e.g. we do not expect to
     # handle redirection here.
@@ -1039,7 +1051,7 @@ def handle_request_error(response: 'requests.Response') -> None:
         with ux_utils.print_exception_no_traceback():
             raise RuntimeError(
                 'Failed to process response from SkyPilot API server at '
-                f'{response.url}. '
+                f'{redact_url_password(response.url)}. '
                 f'Response: {response.status_code} '
                 f'{response.text}')
 
