@@ -183,6 +183,12 @@ class ResourcesUnavailableError(Exception):
         self.failover_history = list(failover_history)
         return self
 
+    def refused_by_config(self) -> bool:
+        """Whether every failover candidate was refused by its config, so no
+        retry can succeed."""
+        return bool(self.failover_history) and all(
+            isinstance(e, InvalidCloudConfigs) for e in self.failover_history)
+
 
 class KubernetesResourceNotServedError(Exception):
     """The Kubernetes API server does not serve a resource type.
@@ -214,7 +220,13 @@ class KubernetesValidationError(Exception):
 
 
 class InvalidCloudConfigs(Exception):
-    """Raised when invalid configurations are provided for a given cloud."""
+    """Raised when invalid configurations are provided for a given cloud.
+
+    Raise it only before provisioning: its handlers assume nothing was
+    provisioned. During a launch, the launchable it refuses is blocked in
+    every region, except on Kubernetes and SSH, where only its context is
+    (see RetryingVmProvisioner._retry_zones).
+    """
     pass
 
 
