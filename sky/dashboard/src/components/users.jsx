@@ -104,18 +104,19 @@ const ACTIVE_JOB_STATUSES = new Set(statusGroups.active);
 
 // Statuses for which a managed job's GPUs count toward a user's GPU usage. A
 // job's accelerators come from its current or most recent cluster, not from
-// what it holds right now, so only RUNNING is counted:
+// what it holds right now, so only these are counted:
+// - RUNNING: the job holds its cluster's GPUs.
+// - CANCELLING: the cluster still holds its GPUs until teardown completes,
+//   and then the job becomes CANCELLED.
+// Not counted, because counting them pushes per-user totals above physical
+// cluster capacity:
 // - STARTING: the cluster is still provisioning (e.g. a k8s pod sitting
 //   Pending), so the GPUs are not allocated yet.
 // - RECOVERING: the job lost its cluster to preemption or failure and waits
 //   for new capacity; on a shared cluster another job may now hold its GPUs.
-// - CANCELLING: the job may have been cancelled while STARTING or RECOVERING,
-//   when it held no GPUs.
-// Counting these pushes per-user totals above physical cluster capacity. A job
-// that still holds its GPUs for a short time while it recovers or is cancelled
-// shows 0 until it is RUNNING again or gone. PENDING/SUBMITTED jobs have no
-// cluster handle and report no accelerators.
-const GPU_CONSUMING_JOB_STATUSES = new Set(['RUNNING']);
+//   A recovering job that still holds its GPUs for a short time shows 0.
+// - PENDING/SUBMITTED: no cluster handle, so no accelerators are reported.
+const GPU_CONSUMING_JOB_STATUSES = new Set(['RUNNING', 'CANCELLING']);
 
 // The filterable properties, declared once. `key` is the URL parameter and the
 // `valueList` key for the typeahead; `label` is what lands on a chip, which
