@@ -40,6 +40,13 @@ class TestInfraUtils(unittest.TestCase):
             # Test local and lambda clouds
             ('local', 'local', None, None),
             ('lambda', 'lambda', None, None),
+            # Test SSH node pools and wildcard handling
+            ('ssh', 'ssh', None, None),
+            ('ssh/*', 'ssh', None, None),
+            ('SSH/*', 'ssh', None, None),
+            ('ssh/*/', 'ssh', None, None),
+            ('ssh/my-pool', 'ssh', 'ssh-my-pool', None),
+            ('ssh/my/pool', 'ssh', 'ssh-my/pool', None),
         ]
 
         for infra_str, expected_cloud, expected_region, expected_zone in test_cases:
@@ -106,6 +113,13 @@ class TestInfraUtils(unittest.TestCase):
             # Test local and lambda clouds
             ('local', None, None, 'local'),
             ('lambda', 'region-name', None, 'lambda/region-name'),
+            # Test SSH prefix stripping only applies to SSH cloud
+            ('ssh', 'ssh-my-pool', None, 'ssh/my-pool'),
+            ('SSH', 'ssh-my-pool', None, 'ssh/my-pool'),
+            ('ssh', None, None, 'ssh'),
+            ('kubernetes', 'ssh-bastion', None, 'kubernetes/ssh-bastion'),
+            ('slurm', 'ssh-cluster', None, 'slurm/ssh-cluster'),
+            (None, 'ssh-bastion', None, '*/ssh-bastion'),
         ]
 
         for cloud, region, zone, expected in test_cases:
@@ -155,6 +169,12 @@ class TestInfraUtils(unittest.TestCase):
             # Test Slurm shows cluster (region) not partition (zone)
             ('slurm', 'gpu-cluster', 'dev', True, 'slurm (gpu-cluster)'),
             ('slurm', 'sunk', 'all', True, 'slurm (sunk)'),
+            # Test SSH prefix stripping only applies to SSH cloud
+            ('ssh', 'ssh-my-pool', None, True, 'ssh (my-pool)'),
+            ('SSH', 'ssh-my-pool', None, True, 'SSH (my-pool)'),
+            ('kubernetes', 'ssh-bastion', None, True,
+             'kubernetes (ssh-bastion)'),
+            ('slurm', 'ssh-cluster', 'dev', True, 'slurm (ssh-cluster)'),
         ]
 
         for cloud, region, zone, truncate, expected in test_cases:
