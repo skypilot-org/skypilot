@@ -256,5 +256,28 @@ def test_pool_downscale_uses_elapsed_time(monkeypatch, delay, observations,
         assert decisions == expected
 
 
+def test_pool_version_update_can_lower_target_immediately(monkeypatch):
+    spec = service_spec.SkyServiceSpec.from_yaml_config({
+        'pool': {
+            'min_workers': 0,
+            'max_workers': 2,
+            'queue_length_threshold': 1,
+            'downscale_delay_seconds': 600,
+        },
+    })
+    autoscaler = autoscalers.Autoscaler.from_spec('pool', spec, version=1)
+    autoscaler.target_num_replicas = 2
+    monkeypatch.setattr(autoscalers.managed_job_state,
+                        'get_pending_jobs_count_by_pool', lambda _: 0)
+
+    # The first empty poll starts the delay, but a version update bypasses it.
+    replicas = [_ready_replica(1, 1), _ready_replica(2, 1)]
+    assert autoscaler.generate_scaling_decisions(replicas,
+                                                 active_versions=[1]) == []
+    assert autoscaler.target_num_replicas == 2
+    autoscaler.update_version(2, spec, serve_utils.DEFAULT_UPDATE_MODE)
+    assert autoscaler.target_num_replicas == 0
+
+
 if __name__ == '__main__':
     unittest.main()

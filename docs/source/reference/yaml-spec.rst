@@ -1829,6 +1829,8 @@ Controls how frequently the pool evaluates whether to add workers.
 Seconds that the pool must observe a lower worker target before reducing it
 (default: 1200). The delay starts on the first observation of a lower target.
 After the delay, the next controller evaluation can remove idle workers.
+A pool version update recalculates the target immediately, even if that
+reduces it. The next observation of lower demand starts a new delay.
 
 .. code-block:: yaml
 
