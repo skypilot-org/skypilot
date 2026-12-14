@@ -4,15 +4,16 @@ The signal directory can be on a network filesystem shared by API server
 replicas, where a call can take seconds and a listing costs more the more
 entries there are. These tests pin down that:
 
-  - writing or taking a signal leaves no file behind;
-  - a signal is taken whole or left in place, without a lock, also next to an
-    older writer that still writes under one;
+  - writing or taking a signal leaves no temporary file behind on success;
+  - a signal is taken whole or left in place, including when an older writer
+    or controller is running;
   - a controller process calls into the directory neither on its event loop
     nor in the thread pool it shares with its jobs;
   - the files that older code left behind are cleaned up, and nothing else.
 """
 import asyncio
 import concurrent.futures
+import errno
 import io
 import os
 import threading
@@ -32,8 +33,8 @@ from sky.jobs import utils as managed_job_utils
 _OLD = cancel_signal._TEMPORARY_FILE_MAX_AGE_SECONDS + 600  # pylint: disable=protected-access
 
 
-@pytest.fixture
-def signal_dir(tmp_path, monkeypatch):
+@pytest.fixture(name='signal_dir')
+def fixture_signal_dir(tmp_path, monkeypatch):
     directory = tmp_path / 'signals'
     directory.mkdir()
     monkeypatch.setattr(jobs_constants, 'CONSOLIDATED_SIGNAL_PATH',
@@ -60,17 +61,15 @@ def _make(directory, name: str, age_seconds: float = 0, content: str = ''):
 
 
 @pytest.mark.parametrize('content', ['', 'graceful', 'graceful:60'])
-def test_write_leaves_only_the_signal(signal_dir, content):
+def test_write_leaves_the_signal_and_compatibility_lock(signal_dir, content):
     cancel_signal.write(42, content)
 
-    # In particular no lock file and no temporary file.
-    assert _names(signal_dir) == ['42']
+    assert _names(signal_dir) == ['42', '42.lock']
     assert (signal_dir / '42').read_text(encoding='utf-8') == content
 
 
-def test_cancelling_a_job_leaves_one_file(signal_dir):
-    """`sky jobs cancel` leaves the signal of the job in the directory, and
-    nothing else. It used to leave a lock file too, forever."""
+def test_cancelling_a_job_writes_the_signal(signal_dir):
+    """`sky jobs cancel` publishes the signal and leaves the lock for GC."""
     with mock.patch.object(managed_job_state, 'is_legacy_controller_process',
                            return_value=False), \
          mock.patch.object(
@@ -84,17 +83,40 @@ def test_cancelling_a_job_leaves_one_file(signal_dir):
                                             graceful=True,
                                             graceful_timeout=60)
 
-    assert _names(signal_dir) == ['42']
+    assert _names(signal_dir) == ['42', '42.lock']
     assert cancel_signal.take(42) == 'graceful:60'
-    assert _names(signal_dir) == []
+    assert _names(signal_dir) == ['42.lock']
 
 
 def test_write_replaces_an_earlier_signal(signal_dir):
     cancel_signal.write(42, 'graceful:60')
     cancel_signal.write(42, '')
 
-    assert _names(signal_dir) == ['42']
+    assert _names(signal_dir) == ['42', '42.lock']
     assert (signal_dir / '42').read_text(encoding='utf-8') == ''
+
+
+def test_write_waits_for_an_older_controller_to_remove_the_signal(signal_dir):
+    signal_path = _make(signal_dir, '42', content='graceful:180')
+    started = threading.Event()
+
+    def write_plain_cancel():
+        started.set()
+        cancel_signal.write(42, '')
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        # An old controller reads and unlinks the signal under this lock.
+        with filelock.FileLock(str(signal_path) + '.lock'):
+            assert signal_path.read_text(encoding='utf-8') == 'graceful:180'
+            replacement = executor.submit(write_plain_cancel)
+            assert started.wait(timeout=10)
+            with pytest.raises(concurrent.futures.TimeoutError):
+                replacement.result(timeout=0.2)
+            assert signal_path.read_text(encoding='utf-8') == 'graceful:180'
+            signal_path.unlink()
+        replacement.result(timeout=10)
+
+    assert signal_path.read_text(encoding='utf-8') == ''
 
 
 def test_signal_is_never_visible_half_written(signal_dir):
@@ -116,12 +138,12 @@ def test_signal_is_never_visible_half_written(signal_dir):
     assert cancel_signal.take(42) == 'graceful:60'
 
 
-def test_failed_write_leaves_nothing_behind(signal_dir):
+def test_failed_write_removes_the_temporary_file(signal_dir):
     with mock.patch.object(os, 'replace', side_effect=OSError('disk full')):
         with pytest.raises(OSError):
             cancel_signal.write(42, 'graceful')
 
-    assert _names(signal_dir) == []
+    assert _names(signal_dir) == ['42.lock']
 
 
 def test_write_makes_a_missing_directory(tmp_path, monkeypatch):
@@ -133,7 +155,7 @@ def test_write_makes_a_missing_directory(tmp_path, monkeypatch):
 
     cancel_signal.write(42, 'graceful')
 
-    assert _names(directory) == ['42']
+    assert _names(directory) == ['42', '42.lock']
 
 
 @pytest.mark.parametrize('content', ['', 'graceful', 'graceful:60'])
@@ -144,12 +166,24 @@ def test_take_returns_the_content_and_removes_the_signal(signal_dir, content):
     assert cancel_signal.take(42) == content
 
     assert not cancel_signal.exists(42)
-    assert _names(signal_dir) == []
+    assert _names(signal_dir) == ['42.lock']
 
 
 def test_take_without_a_signal(signal_dir):
     assert cancel_signal.take(42) is None
     assert _names(signal_dir) == []
+
+
+def test_take_returns_the_signal_when_unlink_fails(signal_dir):
+    _make(signal_dir, '42', content='graceful:60')
+
+    with mock.patch.object(cancel_signal.os,
+                           'remove',
+                           side_effect=OSError(errno.EIO, 'I/O error')):
+        assert cancel_signal.take(42) == 'graceful:60'
+
+    assert not cancel_signal.exists(42)
+    assert len(list(signal_dir.glob('42.*.tmp'))) == 1
 
 
 def test_signal_written_during_a_take_is_left_in_place(signal_dir):
@@ -177,9 +211,9 @@ def test_signal_written_during_a_take_is_left_in_place(signal_dir):
         assert cancel_signal.take(42) == 'graceful:60'
 
     assert second_written
-    assert _names(signal_dir) == ['42']
+    assert _names(signal_dir) == ['42', '42.lock']
     assert cancel_signal.take(42) == ''
-    assert _names(signal_dir) == []
+    assert _names(signal_dir) == ['42.lock']
 
 
 def test_take_survives_a_rename_reported_as_failed(signal_dir):
@@ -195,7 +229,7 @@ def test_take_survives_a_rename_reported_as_failed(signal_dir):
     with mock.patch.object(os, 'rename', rename_then_report_failure):
         assert cancel_signal.take(42) == 'graceful'
 
-    assert _names(signal_dir) == []
+    assert _names(signal_dir) == ['42.lock']
 
 
 def test_take_reads_the_signal_whole_from_an_older_writer(signal_dir):
@@ -238,8 +272,7 @@ def test_signal_of_an_older_writer_that_starts_during_a_take_is_left_in_place(
     """An older writer that takes its lock just after the controller looked
     for it writes a new signal file: the one being taken has a private name
     by then. Neither signal is read half-written, and neither is lost."""
-    signal_path = signal_dir / '42'
-    cancel_signal.write(42, 'graceful')
+    signal_path = _make(signal_dir, '42', content='graceful')
     real_exists = os.path.exists
     older_writers = []
 
@@ -281,6 +314,25 @@ def test_remove(signal_dir):
 # --------------------------------------------------------------------------
 # Stale files
 # --------------------------------------------------------------------------
+
+
+def test_gc_does_not_remove_an_old_signal_while_it_is_being_taken(signal_dir):
+    _make(signal_dir, '42', age_seconds=_OLD, content='graceful:60')
+    stale = _make(signal_dir, '43.0123abcd.tmp', age_seconds=_OLD)
+    real_rename = os.rename
+
+    def rename_then_collect(source, destination):
+        real_rename(source, destination)
+        cancel_signal.remove_stale_files()
+
+    with mock.patch.object(managed_job_state,
+                           'get_nonterminal_job_ids_by_name',
+                           return_value=[42]), \
+         mock.patch.object(cancel_signal.os, 'rename', rename_then_collect):
+        assert cancel_signal.take(42) == 'graceful:60'
+
+    assert not stale.exists()
+    assert _names(signal_dir) == []
 
 
 def test_remove_stale_files(signal_dir):
@@ -343,15 +395,15 @@ def test_remove_stale_files_does_not_look_at_each_file(signal_dir):
     unfinished.assert_called_once_with(None, all_users=True)
 
 
-def test_remove_stale_files_asks_nothing_without_a_job_file(signal_dir):
-    _make(signal_dir, '3.0123abcd.tmp', age_seconds=_OLD)
+def test_remove_stale_files_asks_nothing_without_a_candidate(signal_dir):
+    _make(signal_dir, '3.0123abcd.tmp')
     _make(signal_dir, 'waiting_jobs.marker')
 
     with mock.patch.object(managed_job_state,
                            'get_nonterminal_job_ids_by_name') as unfinished:
-        assert cancel_signal.remove_stale_files() == 1
+        assert cancel_signal.remove_stale_files() == 0
 
-    assert _names(signal_dir) == ['waiting_jobs.marker']
+    assert _names(signal_dir) == ['3.0123abcd.tmp', 'waiting_jobs.marker']
     unfinished.assert_not_called()
 
 
@@ -370,6 +422,7 @@ def test_stale_files_are_removed_by_the_elected_garbage_collector():
     started = []
 
     class _Thread:
+        """Records the garbage collector tasks without starting threads."""
 
         def __init__(self, target, daemon):
             del daemon
@@ -446,7 +499,6 @@ async def test_controller_takes_signals_off_the_event_loop(signal_dir):
     job_task = mock.MagicMock()
     manager.job_tasks[7] = job_task
     cancel_signal.write(7, 'graceful:30')
-    _make(signal_dir, '7.lock')  # As left by an older writer.
     cancel_signal.write(8, '')  # A job of another controller process.
     _make(signal_dir, 'waiting_jobs.marker')
 
@@ -496,7 +548,9 @@ async def test_controller_takes_signals_off_the_event_loop(signal_dir):
     # is left to the garbage collector.
     job_task.cancel.assert_called_once_with()
     assert manager._cancel_info[7] == (True, 30)  # pylint: disable=protected-access
-    assert _names(signal_dir) == ['7.lock', '8', 'waiting_jobs.marker']
+    assert _names(signal_dir) == [
+        '7.lock', '8', '8.lock', 'waiting_jobs.marker'
+    ]
 
 
 @pytest.mark.asyncio
@@ -606,7 +660,6 @@ async def test_claimed_job_is_checked_without_listing(signal_dir):
     manager = controller_module.ControllerManager('test-uuid')
     manager.start_job = mock.AsyncMock()
     cancel_signal.write(7, '')
-    _make(signal_dir, '7.lock')  # As left by an older writer.
     cancel_signal.write(8, '')  # Not the claimed job.
     waiting = [{'job_id': 7, 'pool': None}]
 
@@ -656,4 +709,4 @@ async def test_claimed_job_is_checked_without_listing(signal_dir):
     assert set_cancelled.await_args.kwargs['job_id'] == 7
     assert _all_in_the_signal_pool(lookup_threads)
     assert _all_in_the_signal_pool(removal_threads)
-    assert _names(signal_dir) == ['7.lock', '8']
+    assert _names(signal_dir) == ['7.lock', '8', '8.lock']

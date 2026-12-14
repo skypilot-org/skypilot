@@ -9,18 +9,18 @@ see ``sky.jobs.utils.parse_job_cancel_file`` for the other contents.
 When the API server has several replicas, the directory is on a volume they
 share, which is usually a network filesystem: a call on it can take
 seconds, and listing it costs more the more entries it has. So a controller
-makes these calls off its event loop (see in_thread), and no file is left
-behind once its signal was taken.
+makes these calls off its event loop (see in_thread). The garbage collector
+removes files left by finished jobs.
 
-No lock is involved. A writer puts a whole signal in place with one rename,
-and a controller takes a signal away with one rename. A signal is therefore
-either taken with its whole content or still in place, also when a second
-cancel arrives while the first is being taken.
+A writer puts a whole signal in place with one rename, and a controller
+takes a signal away with one rename. Writers also take the per-job lock
+while publishing so an older controller cannot unlink a replacement it
+has not read.
 """
 import concurrent.futures
 import os
 import time
-from typing import Any, Awaitable, Callable, List, Optional, Set, TypeVar
+from typing import Any, Awaitable, Callable, Dict, Optional, Set, TypeVar
 import uuid
 
 import filelock
@@ -34,14 +34,15 @@ logger = sky_logging.init_logger(__name__)
 
 T = TypeVar('T')
 
-# Until this module existed, writers wrote the signal in place while holding
-# a file lock named '<job id>.lock', and nobody removed the lock file.
+# Older processes use this lock when writing in place or reading and unlinking
+# a signal. The garbage collector removes the lock file once the job is over.
+# TODO(cooperc): Remove the lock protocol once all supported versions use
+# atomic publication and consumption.
 _LEGACY_LOCK_SUFFIX = '.lock'
 # A signal is written under this kind of name first and then renamed.
 _TEMPORARY_SUFFIX = '.tmp'
 
-# A temporary file is renamed moments after it is created. One that is this
-# old was left by a writer that died.
+# Remove temporary files of finished jobs after this grace period.
 _TEMPORARY_FILE_MAX_AGE_SECONDS = 3600
 _GC_INTERVAL_SECONDS = 3600
 
@@ -94,7 +95,10 @@ def write(job_id: int, content: str = '') -> None:
                     exist_ok=True)
         with open(temporary_path, 'w', encoding='utf-8') as f:
             f.write(content)
-        os.replace(temporary_path, signal_path)
+        # An older controller reads and unlinks the original path under this
+        # lock. Publish after its unlink so it cannot discard this signal.
+        with filelock.FileLock(signal_path + _LEGACY_LOCK_SUFFIX):
+            os.replace(temporary_path, signal_path)
     except OSError:
         _remove_if_exists(temporary_path)
         raise
@@ -134,8 +138,6 @@ def take(job_id: int) -> Optional[str]:
         # have opened the file before it was taken here. Such a writer makes
         # the lock file before it opens the signal, so once the lock is free
         # the file is whole.
-        # TODO(cooperc): Remove once no supported API server writes signals
-        # under a lock.
         with filelock.FileLock(lock_path):
             pass
     try:
@@ -146,7 +148,11 @@ def take(job_id: int) -> Optional[str]:
         logger.debug('Problem occurred when reading the cancel signal of '
                      f'job {job_id}: {e}')
         content = ''
-    _remove_if_exists(taken_path)
+    try:
+        _remove_if_exists(taken_path)
+    except OSError as e:
+        logger.warning(f'Could not remove the consumed cancel signal for job '
+                       f'{job_id}: {e}')
     return content
 
 
@@ -162,12 +168,12 @@ def remove_stale_files() -> int:
       - The signal of a job that is over. This happens when a job ends by
         itself just as it is cancelled: its controller process has let go of
         it and never looks at the signal.
-      - The legacy lock file of a job that is over. A signal is only written
-        for an unfinished job, so nobody takes that lock again. Nothing else
-        removes a lock file: removing one that a writer still waits for
-        would let two writers hold "the" lock, on two files.
-      - A temporary file that a writer or a controller left behind when it
-        died between its two steps.
+      - The compatibility lock file of a job that is over. New cancels only
+        target unfinished jobs. Removing the lock of an unfinished job
+        could let two writers acquire locks on different files.
+      - An old temporary file of a job that is over. A controller that just
+        took an old signal can still be about to read it under its temporary
+        name, so files of unfinished jobs are protected regardless of age.
 
     Which jobs are over is asked from the database once. The files are not
     looked at one by one: on a network filesystem that takes far longer than
@@ -186,7 +192,8 @@ def remove_stale_files() -> int:
         return 0
     signal_job_ids: Set[int] = set()
     lock_job_ids: Set[int] = set()
-    temporary_names: List[str] = []
+    stale_temporaries: Dict[str, int] = {}
+    oldest_kept = time.time() - _TEMPORARY_FILE_MAX_AGE_SECONDS
     for name in names:
         if name.isdigit():
             signal_job_ids.add(int(name))
@@ -194,11 +201,18 @@ def remove_stale_files() -> int:
             job_id_part = name[:-len(_LEGACY_LOCK_SUFFIX)]
             if job_id_part.isdigit():
                 lock_job_ids.add(int(job_id_part))
-        elif (name.endswith(_TEMPORARY_SUFFIX) and
-              name.split('.', 1)[0].isdigit()):
-            temporary_names.append(name)
+        elif name.endswith(_TEMPORARY_SUFFIX):
+            job_id_part = name.split('.', 1)[0]
+            if job_id_part.isdigit():
+                path = os.path.join(directory, name)
+                try:
+                    is_old = os.stat(path).st_mtime < oldest_kept
+                except FileNotFoundError:
+                    continue
+                if is_old:
+                    stale_temporaries[path] = int(job_id_part)
     removed = 0
-    if signal_job_ids or lock_job_ids:
+    if signal_job_ids or lock_job_ids or stale_temporaries:
         # Read after the directory was listed: a job that had a file then
         # and is not unfinished now is over.
         unfinished_job_ids = set(
@@ -209,15 +223,9 @@ def remove_stale_files() -> int:
         for job_id in sorted(lock_job_ids - unfinished_job_ids):
             removed += int(
                 _remove_if_exists(_signal_path(job_id) + _LEGACY_LOCK_SUFFIX))
-    oldest_kept = time.time() - _TEMPORARY_FILE_MAX_AGE_SECONDS
-    for name in temporary_names:
-        path = os.path.join(directory, name)
-        try:
-            is_old = os.stat(path).st_mtime < oldest_kept
-        except FileNotFoundError:
-            continue
-        if is_old:
-            removed += int(_remove_if_exists(path))
+        for path, job_id in stale_temporaries.items():
+            if job_id not in unfinished_job_ids:
+                removed += int(_remove_if_exists(path))
     return removed
 
 
