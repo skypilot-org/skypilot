@@ -10,6 +10,7 @@ from unittest import mock
 
 import pytest
 import requests
+import urllib3
 
 import sky
 from sky import exceptions
@@ -73,9 +74,16 @@ def test_unhealthy_server(mock_get_status):
         common.check_server_healthy()
 
 
-def _health_response(status_code: int) -> mock.Mock:
-    response = mock.Mock(spec=requests.Response)
+def _health_response(status_code: int,
+                     text: str = '',
+                     reason: str = '',
+                     content_type: str = 'text/plain') -> requests.Response:
+    response = requests.Response()
     response.status_code = status_code
+    response.reason = reason
+    response._content = text.encode()  # pylint: disable=protected-access
+    response.headers['Content-Type'] = content_type
+    response.url = 'https://remote.test/api/health'
     return response
 
 
@@ -88,11 +96,14 @@ def clear_health_cache():
 
 @pytest.mark.parametrize('failure', [
     requests.exceptions.ConnectionError('connection reset'),
+    requests.exceptions.ReadTimeout('read timed out'),
+    _health_response(500),
     _health_response(502),
     _health_response(504),
+    _health_response(522),
 ])
 @pytest.mark.usefixtures('clear_health_cache')
-@mock.patch('sky.server.common.time.sleep')
+@mock.patch('time.sleep')
 @mock.patch('sky.server.common.is_api_server_local', return_value=False)
 @mock.patch('sky.server.common.make_authenticated_request')
 def test_health_check_retries_transient_failure_on_remote_server(
@@ -108,37 +119,148 @@ def test_health_check_retries_transient_failure_on_remote_server(
 
 
 @pytest.mark.usefixtures('clear_health_cache')
-@mock.patch('sky.server.common.time.sleep')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_does_not_retry_client_error_on_remote_server(
+        mock_make_request, unused_mock_is_local, mock_sleep):
+    mock_make_request.return_value = _health_response(401)
+
+    server_info = common.get_api_server_status('https://remote.test')
+
+    assert server_info.status == ApiServerStatus.NEEDS_AUTH
+    assert mock_make_request.call_count == 1
+    mock_sleep.assert_not_called()
+
+
+@pytest.mark.parametrize('failure, expected_error', [
+    (requests.exceptions.ConnectionError('connection refused'),
+     'connection refused'),
+    (_health_response(502, reason='Bad Gateway'), 'HTTP 502: Bad Gateway'),
+])
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
 @mock.patch('sky.server.common.is_api_server_local', return_value=True)
 @mock.patch('sky.server.common.make_authenticated_request')
-def test_health_check_does_not_retry_connection_error_on_local_server(
-        mock_make_request, unused_mock_is_local, mock_sleep):
-    """A local server that refuses connections is not running yet."""
-    mock_make_request.side_effect = requests.exceptions.ConnectionError(
-        'connection refused')
+def test_health_check_does_not_retry_local_server(mock_make_request,
+                                                  unused_mock_is_local,
+                                                  mock_sleep, failure,
+                                                  expected_error):
+    """A failing local server is reported at once so the caller can start
+    it."""
+    mock_make_request.side_effect = [failure]
 
     server_info = common.get_api_server_status('http://127.0.0.1:46580')
 
     assert server_info.status == ApiServerStatus.UNHEALTHY
-    assert server_info.error == 'connection refused'
+    assert server_info.error == expected_error
     assert mock_make_request.call_count == 1
     mock_sleep.assert_not_called()
 
 
 @pytest.mark.usefixtures('clear_health_cache')
-@mock.patch('sky.server.common.time.sleep')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=True)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_retries_timeout_on_local_server(mock_make_request,
+                                                      unused_mock_is_local,
+                                                      mock_sleep):
+    mock_make_request.side_effect = requests.exceptions.ReadTimeout(
+        'read timed out')
+
+    server_info = common.get_api_server_status('http://127.0.0.1:46580')
+
+    assert server_info.status == ApiServerStatus.UNHEALTHY
+    assert server_info.error == 'health check timed out: read timed out'
+    assert mock_make_request.call_count == common.RETRY_COUNT_ON_TIMEOUT
+    mock_sleep.assert_not_called()
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
 @mock.patch('sky.server.common.is_api_server_local', return_value=False)
 @mock.patch('sky.server.common.make_authenticated_request')
 def test_health_check_gives_up_after_retries(mock_make_request,
                                              unused_mock_is_local,
                                              unused_mock_sleep):
-    mock_make_request.return_value = _health_response(502)
+    mock_make_request.return_value = _health_response(502, reason='Bad Gateway')
 
     server_info = common.get_api_server_status('https://remote.test')
 
     assert server_info.status == ApiServerStatus.UNHEALTHY
-    assert server_info.error == 'HTTP 502'
-    assert mock_make_request.call_count == common.RETRY_COUNT_ON_TIMEOUT
+    assert server_info.error == 'HTTP 502: Bad Gateway'
+    assert mock_make_request.call_count == 3
+
+
+@pytest.mark.parametrize('response, expected_error', [
+    (_health_response(
+        522,
+        text=('<!DOCTYPE html><html><head><title>remote.test | 522: '
+              'Connection timed out</title></head><body>...</body></html>'),
+        content_type='text/html'),
+     'HTTP 522: remote.test | 522: Connection timed out'),
+    (_health_response(
+        500,
+        text='{"detail": "Internal Server Error"}',
+        reason='Internal Server Error',
+        content_type='application/json'), 'HTTP 500: Internal Server Error'),
+    (_health_response(502,
+                      text='upstream connect error\nreset',
+                      reason='Bad Gateway'), 'HTTP 502: Bad Gateway'),
+    (_health_response(504,
+                      text='<html><body>no title</body></html>',
+                      reason='Gateway Timeout',
+                      content_type='text/html'), 'HTTP 504: Gateway Timeout'),
+    (_health_response(520), 'HTTP 520'),
+])
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_error_says_why(mock_make_request, unused_mock_is_local,
+                                     unused_mock_sleep, response,
+                                     expected_error):
+    mock_make_request.return_value = response
+
+    server_info = common.get_api_server_status('https://remote.test')
+
+    assert server_info.error == expected_error
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_reports_other_request_errors(mock_make_request,
+                                                   unused_mock_is_local,
+                                                   unused_mock_sleep):
+    mock_make_request.side_effect = requests.exceptions.TooManyRedirects(
+        'Exceeded 30 redirects.')
+
+    server_info = common.get_api_server_status('https://remote.test')
+
+    assert server_info.status == ApiServerStatus.UNHEALTHY
+    assert server_info.error == 'Exceeded 30 redirects.'
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_connect_timeout_message_names_cause(
+        mock_make_request, unused_mock_is_local, unused_mock_sleep):
+    cause = urllib3.exceptions.MaxRetryError(
+        pool=None,
+        url='/api/health',
+        reason=urllib3.exceptions.ConnectTimeoutError(
+            object(),
+            'Connection to remote.test timed out. (connect timeout=2.5)'))
+    mock_make_request.side_effect = requests.exceptions.ConnectTimeout(cause)
+
+    server_info = common.get_api_server_status('https://remote.test')
+
+    assert server_info.error == ('health check timed out: Connection to '
+                                 'remote.test timed out. (connect timeout=2.5)')
 
 
 @mock.patch('sky.server.common.is_api_server_local', return_value=False)
@@ -155,6 +277,23 @@ def test_check_server_healthy_or_start_reports_cause_once(
     # Raised once, not re-raised chained to a copy of itself.
     assert exc_info.value.__cause__ is None
     assert exc_info.value.__context__ is None
+
+
+@mock.patch('sky.server.common._start_api_server')
+@mock.patch('sky.server.common.is_running_in_api_server', return_value=True)
+@mock.patch('sky.server.common.is_api_server_local', return_value=True)
+@mock.patch('sky.server.common.get_api_server_status')
+def test_check_server_healthy_or_start_in_server_reports_cause(
+        mock_get_status, unused_mock_is_local, unused_mock_in_server,
+        mock_start):
+    mock_get_status.return_value = ApiServerInfo(
+        status=ApiServerStatus.UNHEALTHY, error='connection refused')
+
+    with pytest.raises(exceptions.ApiServerConnectionError) as exc_info:
+        common.check_server_healthy_or_start_fn()
+
+    assert '(connection refused)' in str(exc_info.value)
+    mock_start.assert_not_called()
 
 
 @mock.patch('sky.server.common._start_api_server')

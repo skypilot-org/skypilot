@@ -132,10 +132,8 @@ API_SERVER_CMD = '-m sky.server.server'
 API_SERVER_CLIENT_DIR = pathlib.Path(
     runtime_utils.runtime_tilde_path('~/.sky/api_server/clients'))
 RETRY_COUNT_ON_TIMEOUT = 3
-# Gateway errors a reverse proxy in front of a remote API server returns when
-# its upstream blips. The health check retries them like a timeout.
-_HEALTH_CHECK_RETRY_STATUS_CODES = (502, 504)
-_HEALTH_CHECK_INITIAL_BACKOFF_SECONDS = 0.5
+# Longest error text taken from a failed health check's response body.
+_HEALTH_CHECK_MAX_REASON_LENGTH = 200
 
 # The maximum time to wait for the API server to start, set to a conservative
 # value that unlikely to reach since the server might be just starting slowly
@@ -864,14 +862,71 @@ def _handle_non_200_server_status(
         except requests.JSONDecodeError:
             pass
     return ApiServerInfo(status=ApiServerStatus.UNHEALTHY,
-                         error=f'HTTP {response.status_code}')
+                         error=_http_error_reason(response))
 
 
-def _connection_error_reason(e: requests.exceptions.ConnectionError) -> str:
+def _http_error_reason(response: 'requests.Response') -> str:
+    """Returns the status code and, if short, the reason the server gave."""
+    reason = ''
+    try:
+        body = response.json()
+        if isinstance(body, dict) and isinstance(body.get('detail'), str):
+            reason = body['detail']
+    except ValueError:
+        reason = rest.handle_response_text(response)
+    reason = reason.strip()
+    if ('\n' in reason or reason.startswith('<') or
+            len(reason) > _HEALTH_CHECK_MAX_REASON_LENGTH):
+        reason = ''
+    reason = reason or response.reason or ''
+    if not reason:
+        return f'HTTP {response.status_code}'
+    return f'HTTP {response.status_code}: {reason}'
+
+
+def _request_error_reason(e: requests.exceptions.RequestException) -> str:
     # requests wraps urllib3's MaxRetryError, whose `reason` is the error that
-    # actually happened, e.g. a refused connection or a failed DNS lookup.
+    # actually happened, e.g. a refused connection or a connect timeout. The
+    # last argument of that error is its message.
     cause = e.args[0] if e.args else None
-    return str(getattr(cause, 'reason', None) or e)
+    reason = getattr(cause, 'reason', None)
+    if (isinstance(reason, Exception) and reason.args and
+            isinstance(reason.args[-1], str)):
+        return reason.args[-1]
+    return str(reason or e)
+
+
+def _send_health_check(server_url: str) -> 'requests.Response':
+    """Sends one health check.
+
+    Raises HTTPError for a 4xx or 5xx response. A 503 is retried by
+    rest.request first, and raises ServerTemporarilyUnavailableError if the
+    server stays unavailable.
+    """
+    response = make_authenticated_request('GET',
+                                          '/api/health',
+                                          server_url=server_url,
+                                          timeout=2.5)
+    response.raise_for_status()
+    return response
+
+
+@rest.retry_transient_errors()
+def _send_remote_health_check(server_url: str) -> 'requests.Response':
+    return _send_health_check(server_url)
+
+
+def _send_local_health_check(server_url: str) -> 'requests.Response':
+    # Only timeouts are retried: a local server that refuses the connection or
+    # returns an error is reported at once, so the caller can start it.
+    attempt = 1
+    while True:
+        try:
+            return _send_health_check(server_url)
+        except requests.exceptions.Timeout:
+            if attempt >= RETRY_COUNT_ON_TIMEOUT:
+                raise
+            attempt += 1
 
 
 @cachetools.cached(cache=cachetools.TTLCache(maxsize=10,
@@ -882,53 +937,38 @@ def get_api_server_status_response(
         endpoint: Optional[str] = None) -> Union['requests.Response', str]:
     """Sends the health check request to the API server.
 
-    Timeouts are retried. For a remote server, connection errors and gateway
-    errors from a reverse proxy are retried too, with a short backoff.
+    For a remote server, connection errors, timeouts and 5xx responses are
+    retried as transient errors (see rest.retry_transient_errors). For a local
+    server, only timeouts are retried.
 
     Returns:
-        The response, or a string describing why no usable response was
-        received.
+        The response, or a string describing why no response was received.
     """
     # Cache the response to set the api version across multiple threads.
     # Refer to https://github.com/skypilot-org/skypilot/issues/8879
     server_url = endpoint if endpoint is not None else get_server_url()
-    # A refused connection to a local server means it is not running yet, and
-    # the caller starts it. Retrying would only delay that.
-    retry_on_connection_error = not is_api_server_local(server_url)
-    backoff = common_utils.Backoff(
-        initial_backoff=_HEALTH_CHECK_INITIAL_BACKOFF_SECONDS)
-    attempt = 0
-    while True:
-        attempt += 1
-        is_last_attempt = attempt >= RETRY_COUNT_ON_TIMEOUT
-        try:
-            response = make_authenticated_request('GET',
-                                                  '/api/health',
-                                                  server_url=server_url,
-                                                  timeout=2.5)
-        except requests.exceptions.Timeout as e:
-            if is_last_attempt:
-                return f'health check timed out: {e}'
-            continue
-        except requests.exceptions.ConnectionError as e:
-            if is_last_attempt or not retry_on_connection_error:
-                return _connection_error_reason(e)
-        else:
-            if (is_last_attempt or response.status_code
-                    not in _HEALTH_CHECK_RETRY_STATUS_CODES):
-                return response
-        sleep_time = backoff.current_backoff()
-        logger.debug(f'Health check to {server_url} failed, retrying in '
-                     f'{sleep_time:.1f}s (attempt {attempt}).')
-        time.sleep(sleep_time)
+    if is_api_server_local(server_url):
+        send = _send_local_health_check
+    else:
+        send = _send_remote_health_check
+    try:
+        return send(server_url)
+    except requests.exceptions.HTTPError as e:
+        if e.response is None:
+            raise
+        return e.response
+    except requests.exceptions.Timeout as e:
+        return f'health check timed out: {_request_error_reason(e)}'
+    except requests.exceptions.RequestException as e:
+        return _request_error_reason(e)
 
 
 def get_api_server_status(endpoint: Optional[str] = None) -> ApiServerInfo:
     """Retrieve the status of the API server.
 
     This function checks the health of the API server by sending a request
-    to the server's health endpoint. It retries the connection a specified
-    number of times in case of a timeout.
+    to the server's health endpoint, retrying transient errors (see
+    get_api_server_status_response).
 
     As a side effect, this function will set the remote api version and
     remote version to this thread's context vars (will not set to the
