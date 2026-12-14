@@ -4,6 +4,7 @@ Tests for sky status -o json, sky jobs queue -o json, sky gpus list -o json,
 sky api status -o json, sky queue -o json, and sky cost-report -o json.
 """
 import datetime
+import inspect
 import json
 import time
 from unittest import mock
@@ -737,6 +738,10 @@ class TestQueueJsonOutput:
         monkeypatch.setattr(cluster_utils, 'get_wsl_windows_home',
                             lambda: str(windows_home))
         monkeypatch.setattr(helper, '_windows_ssh_setup_warned', False)
+        # add_cluster captures the user's lock path at import time. Only this
+        # test writes the temporary configs, so run the undecorated method.
+        monkeypatch.setattr(helper, 'add_cluster',
+                            classmethod(inspect.unwrap(helper.add_cluster)))
         monkeypatch.setattr(helper, 'ssh_conf_path',
                             str(tmp_path / 'ssh' / 'config'))
         monkeypatch.setattr(helper, 'ssh_cluster_path',
