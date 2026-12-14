@@ -37,10 +37,10 @@ describe('getJobGpuCount', () => {
     ).toBe(32);
   });
 
-  // Regression: these states report accelerators the job does not hold right
-  // now (not yet allocated, or lost to preemption while it waits for new
-  // capacity), inflating the total above cluster capacity.
-  it.each(['STARTING', 'PENDING', 'SUBMITTED', 'RECOVERING'])(
+  // Regression: a job in these states may hold no GPUs right now (not
+  // allocated yet, lost to preemption, or cancelled before it ran again), so
+  // counting it can push the total above cluster capacity.
+  it.each(['STARTING', 'PENDING', 'SUBMITTED', 'RECOVERING', 'CANCELLING'])(
     'does not count GPUs for a %s job',
     (status) => {
       expect(getJobGpuCount(makeJob({ status }))).toBe(0);
@@ -55,15 +55,6 @@ describe('getJobGpuCount', () => {
         makeJob({ status: 'RECOVERING', resources_str_full: '16x(H100:8)' })
       )
     ).toBe(0);
-  });
-
-  // A CANCELLING job still holds GPUs until its cluster is torn down.
-  it('counts GPUs for a CANCELLING job', () => {
-    expect(
-      getJobGpuCount(
-        makeJob({ status: 'CANCELLING', accelerators: { A100: 4 } })
-      )
-    ).toBe(4);
   });
 
   it('returns 0 for a RUNNING job with no accelerators (CPU-only)', () => {

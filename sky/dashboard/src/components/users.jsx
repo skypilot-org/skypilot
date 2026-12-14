@@ -102,18 +102,20 @@ import { trackUserAction, trackFilterUsed } from '@/lib/analytics';
 
 const ACTIVE_JOB_STATUSES = new Set(statusGroups.active);
 
-// Statuses for which a managed job actually occupies GPUs and should be
-// counted toward a user's GPU usage. A job's accelerators come from its current
-// or most recent cluster, not from what it holds right now. A STARTING job
-// (cluster still provisioning, e.g. a k8s pod sitting Pending) reports GPUs it
-// has not been allocated yet. A RECOVERING job keeps reporting the GPUs it lost
-// to preemption or failure while its old cluster is torn down and it waits for
-// new capacity. Counting either inflates per-user GPU totals above physical
-// cluster capacity, and on a shared cluster double-counts GPUs that another
-// job now holds. Only count RUNNING and CANCELLING (the cluster still holds
-// GPUs until teardown completes). PENDING/SUBMITTED jobs have no cluster
-// handle and already report no accelerators.
-const GPU_CONSUMING_JOB_STATUSES = new Set(['RUNNING', 'CANCELLING']);
+// Statuses for which a managed job's GPUs count toward a user's GPU usage. A
+// job's accelerators come from its current or most recent cluster, not from
+// what it holds right now, so only RUNNING is counted:
+// - STARTING: the cluster is still provisioning (e.g. a k8s pod sitting
+//   Pending), so the GPUs are not allocated yet.
+// - RECOVERING: the job lost its cluster to preemption or failure and waits
+//   for new capacity; on a shared cluster another job may now hold its GPUs.
+// - CANCELLING: the job may have been cancelled while STARTING or RECOVERING,
+//   when it held no GPUs.
+// Counting these pushes per-user totals above physical cluster capacity. A job
+// that still holds its GPUs for a short time while it recovers or is cancelled
+// shows 0 until it is RUNNING again or gone. PENDING/SUBMITTED jobs have no
+// cluster handle and report no accelerators.
+const GPU_CONSUMING_JOB_STATUSES = new Set(['RUNNING']);
 
 // The filterable properties, declared once. `key` is the URL parameter and the
 // `valueList` key for the typeahead; `label` is what lands on a chip, which
