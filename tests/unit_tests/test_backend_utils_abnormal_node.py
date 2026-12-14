@@ -316,19 +316,21 @@ class TestNodeTaints:
 
     def _check(self, monkeypatch, node, tolerations=()):
 
-        def get_object(context, resource, name, *, consistency, convert,
-                       attempts):
-            assert (context, resource, name) == ('ctx', reads.NODES, 'n1')
-            assert isinstance(consistency, reads.Cached)
-            assert attempts == 1
+        def read_node(name):
+            assert name == 'n1'
             if isinstance(node, Exception):
                 raise node
-            return reads.ReadResult(items=[convert(node)] if node else [],
-                                    resource_version='',
-                                    staleness_seconds=0,
-                                    reason=None)
+            if not node:
+                raise k8s_instance.kubernetes.api_exception()(
+                    status=404, reason='Not Found')
+            return kubernetes_utils.k8s_node_from_dict(node)
 
-        monkeypatch.setattr(k8s_instance.reads, 'get_object', get_object)
+        def core_api(context, *, consistency):
+            assert context == 'ctx'
+            assert isinstance(consistency, reads.Cached)
+            return SimpleNamespace(read_node=read_node)
+
+        monkeypatch.setattr(k8s_instance.reads, 'core_api', core_api)
         monkeypatch.setattr(k8s_instance.plugin_extensions.NodeInfoSource,
                             'get', staticmethod(lambda context: None))
         return k8s_instance._check_nodes_health(

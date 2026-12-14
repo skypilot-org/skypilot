@@ -8,6 +8,8 @@ import {
   ENDPOINT,
   VERSION_HEADER,
 } from './constants';
+import { waitForPlugins } from './pluginsReady';
+import { isSyncAnswer, sendRequest } from './syncCalls';
 
 // The server's APIVersionMiddleware uses these headers to (a) negotiate
 // protocol compatibility and (b) populate the `_remote_api_version`
@@ -25,77 +27,129 @@ function withVersionHeader(headers) {
   };
 }
 
-// Cache for current user info
-let cachedUserInfo = null;
-let userInfoPromise = null;
+// The raw {id, name, role} payload of GET /users/role, shared by every
+// dashboard component and (through SkyDashboardPluginAPI.getContext()) by
+// every plugin bundle. Components used to fetch this endpoint on their own,
+// which sent the same request 6-9 times per page load; the promise below
+// deduplicates concurrent callers and caches the resolved payload, so a
+// full page load pays exactly one round trip.
+//
+// Freshness: the payload is cached for USER_ROLE_TTL_MS (matching the
+// per-page caches this replaces), so a role changed server-side — e.g.
+// another admin promoting the viewer — is picked up on the next lookup
+// after the TTL, without extra requests while it is fresh. A transport
+// failure or 5xx is never cached, so the next caller retries.
+// invalidateCurrentUserRole() drops the caches immediately (e.g. after the
+// viewer's own role changed server-side through this dashboard).
+const USER_ROLE_TTL_MS = 5 * 60 * 1000;
+const ANONYMOUS_USER_ROLE = { id: 'local', name: 'local', role: '' };
+let cachedUserRole = null; // { data, fetchedAt }
+let userRolePromise = null;
+// Bumped by invalidateCurrentUserRole(); a request started before an
+// invalidation must not repopulate the cache with its (now stale) result.
+let userRoleGeneration = 0;
 
-// Fetch and cache the current user info
-export async function getCurrentUserInfo() {
-  if (cachedUserInfo) {
-    return cachedUserInfo;
+export function invalidateCurrentUserRole() {
+  userRoleGeneration += 1;
+  cachedUserRole = null;
+  userRolePromise = null;
+}
+
+// Fetch the current user's {id, name, role}. Never rejects: a failed lookup
+// resolves to the anonymous 'local' sentinel so callers can treat it as a
+// value. Concurrent callers share one in-flight request.
+export function getUserRole() {
+  if (
+    cachedUserRole &&
+    Date.now() - cachedUserRole.fetchedAt < USER_ROLE_TTL_MS
+  ) {
+    return Promise.resolve(cachedUserRole.data);
   }
-
-  if (userInfoPromise) {
-    return userInfoPromise;
+  if (userRolePromise) {
+    return userRolePromise;
   }
-
-  userInfoPromise = (async () => {
+  const generation = userRoleGeneration;
+  const request = (async () => {
+    let data;
     try {
       const baseUrl = window.location.origin;
-      const response = await fetch(`${baseUrl}/internal/dashboard/users/role`, {
+      // ENDPOINT is derived from the dashboard's URL path, so a
+      // path-prefixed deployment (e.g. behind an ingress that serves the
+      // dashboard under /first-server/dashboard) reaches the API server the
+      // same way apiClient.get does.
+      const response = await fetch(`${baseUrl}${ENDPOINT}/users/role`, {
         headers: withVersionHeader({}),
       });
       if (response.ok) {
-        const data = await response.json();
-        cachedUserInfo = {
-          id: data.id || 'local',
-          name: data.name || data.id || 'local',
-          role: data.role,
-        };
+        data = await response.json();
+      } else if (response.status === 401 || response.status === 403) {
+        // Not authenticated. A definitive not-signed-in answer is cached
+        // like a success, so an unauthenticated session does not re-ask on
+        // every component mount.
+        data = ANONYMOUS_USER_ROLE;
       } else {
-        // Not authenticated or error - use 'local' as fallback
-        cachedUserInfo = { id: 'local', name: 'local' };
+        // Server error: resolve the sentinel but leave the cache empty so
+        // the next caller retries the lookup.
+        if (userRolePromise === request) {
+          userRolePromise = null;
+        }
+        return ANONYMOUS_USER_ROLE;
       }
     } catch (error) {
+      // Transport failure: resolve the sentinel but leave the cache empty
+      // so the next caller retries the lookup.
       console.error('Failed to get user info:', error);
-      cachedUserInfo = { id: 'local', name: 'local' };
+      if (userRolePromise === request) {
+        userRolePromise = null;
+      }
+      return ANONYMOUS_USER_ROLE;
     }
-    return cachedUserInfo;
+    // The in-flight slot is only needed for deduplication while the request
+    // runs; later callers take the cache path (and refetch past the TTL).
+    if (userRolePromise === request) {
+      userRolePromise = null;
+    }
+    // Only a request from the current generation may repopulate the cache:
+    // one that was in flight across an invalidateCurrentUserRole() would
+    // otherwise undo the invalidation with its stale result.
+    if (generation === userRoleGeneration) {
+      cachedUserRole = { data, fetchedAt: Date.now() };
+    }
+    return data;
   })();
-
-  return userInfoPromise;
+  userRolePromise = request;
+  return userRolePromise;
 }
 
-// Wait for plugins that need early initialization (e.g., fetch interceptors)
-// Such plugins are marked with data-requires-early-init="true" and set
-// window.__skyPluginsReady = true when ready
-let pluginsReadyPromise = null;
-
-async function waitForPlugins() {
-  if (window.__skyPluginsReady) return;
-  if (pluginsReadyPromise) return pluginsReadyPromise;
-
-  // Check if any plugin needs early init
-  const needsWait = document.querySelector(
-    'script[src*="/plugins/"][data-requires-early-init="true"]'
-  );
-  if (!needsWait) return;
-
-  // Wait for plugin to signal ready (max 1s)
-  pluginsReadyPromise = new Promise((resolve) => {
-    const start = Date.now();
-    const check = setInterval(() => {
-      if (window.__skyPluginsReady || Date.now() - start >= 1000) {
-        clearInterval(check);
-        resolve();
-      }
-    }, 50);
-  });
-  return pluginsReadyPromise;
+// The identity apiClient.fetchImmediate stamps onto request bodies
+// (SKYPILOT_USER_ID / SKYPILOT_USER). A signed-in user's id and name do not
+// change, so once the shared cache holds a value it is returned immediately
+// — even past the TTL — while the refresh runs in the background: request
+// dispatch never waits on a role round-trip after the first lookup.
+// Consumers that gate on the ROLE must call getUserRole() instead, which
+// waits for the refresh past the TTL.
+export function getCurrentUserInfo() {
+  const cached = cachedUserRole;
+  if (cached) {
+    if (Date.now() - cached.fetchedAt >= USER_ROLE_TTL_MS) {
+      // Serve the stale identity now; refresh for later callers.
+      getUserRole().catch(() => {});
+    }
+    return Promise.resolve({
+      id: cached.data.id || 'local',
+      name: cached.data.name || cached.data.id || 'local',
+      role: cached.data.role,
+    });
+  }
+  return getUserRole().then((data) => ({
+    id: data.id || 'local',
+    name: data.name || data.id || 'local',
+    role: data.role,
+  }));
 }
 
 // Returns the result carried by an /api/get response.
-export async function readRequestResult(path, fetchedData) {
+async function readRequestResult(path, fetchedData) {
   if (!fetchedData.ok) {
     const errorMessage = await getErrorMessageFromResponse(fetchedData);
     const msg = `API request to get ${path} result failed with status ${fetchedData.status}, error: ${errorMessage}`;
@@ -107,7 +161,7 @@ export async function readRequestResult(path, fetchedData) {
 
 // Returns the result of the request that `response` scheduled, read from
 // /api/get by the request ID in the response headers.
-export async function getRequestResult(path, response) {
+async function getRequestResult(path, response) {
   if (!response.ok) {
     const msg = `Initial API request ${path} failed with status ${response.status}`;
     throw new Error(msg);
@@ -160,21 +214,23 @@ export const apiClient = {
       signal: options.signal,
     });
   },
-  fetch: async (path, body, method = 'POST') => {
-    // Call the server API and get the result of the request it schedules
+  // Calls the server API and returns the result of the request. The request
+  // is sent as a sync call (see syncCalls.js) unless options.sync is false; a
+  // body with a `limit` is answered as one only within the server's maximum.
+  fetch: async (path, body, method = 'POST', options = {}) => {
     try {
       await waitForPlugins();
-      // A plugin may take over how the result is obtained; it gets the same
-      // building blocks this function uses.
-      if (typeof window.__skyApiFetch === 'function') {
-        return await window.__skyApiFetch(path, body, method, {
-          fetchImmediate: apiClient.fetchImmediate,
-          getRequestResult,
-          readRequestResult,
-        });
-      }
-      const response = await apiClient.fetchImmediate(path, body, method);
-      return await getRequestResult(path, response);
+      const limit =
+        body && typeof body === 'object' && 'limit' in body
+          ? body.limit
+          : undefined;
+      const response = await sendRequest(
+        (headers) => apiClient.fetchImmediate(path, body, method, { headers }),
+        { sync: options.sync ?? true, limit }
+      );
+      return isSyncAnswer(response)
+        ? await readRequestResult(path, response)
+        : await getRequestResult(path, response);
     } catch (error) {
       const msg = `Error in apiClient.fetch for ${path}: ${error}`;
       console.error(msg);
@@ -227,7 +283,7 @@ export const apiClient = {
     const baseUrl = window.location.origin;
     const fullUrl = `${baseUrl}${ENDPOINT}${path}`;
     return await fetch(fullUrl, {
-      headers: withVersionHeader({}),
+      headers: withVersionHeader(options.headers || {}),
       signal: options.signal,
     });
   },

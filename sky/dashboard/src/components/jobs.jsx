@@ -63,6 +63,7 @@ import {
   CheckIcon,
   InfoIcon,
   Layers,
+  FilterX,
 } from 'lucide-react';
 import {
   handleJobAction,
@@ -74,6 +75,7 @@ import { StatusBadge, getStatusStyle } from '@/components/elements/StatusBadge';
 import { PrimaryBadge } from '@/components/elements/PrimaryBadge';
 import { BatchBadge } from '@/components/elements/BatchBadge';
 import { UserDisplay } from '@/components/elements/UserDisplay';
+import { ClampedText } from '@/components/elements/ClampedText';
 import {
   TruncatedDetails,
   ExpandedDetailsRow,
@@ -597,6 +599,7 @@ export function ManagedJobs() {
         setLoading={setLoading}
         refreshDataRef={jobsRefreshRef}
         filters={filters}
+        onClearFilters={() => setFilters([])}
         view={view}
         setView={setView}
         onUserFilter={handleUserFilterClick}
@@ -723,6 +726,7 @@ export function ManagedJobsTable({
   setLoading,
   refreshDataRef,
   filters,
+  onClearFilters,
   view,
   setView,
   onUserFilter,
@@ -2187,16 +2191,11 @@ export function ManagedJobsTable({
           if (renderMode === 'groupParent') {
             return (
               <TableCell>
-                {aggregates?.resourcesTooltip ? (
-                  <NonCapitalizedTooltip
-                    content={aggregates.resourcesTooltip}
-                    className="text-sm text-muted-foreground"
-                  >
-                    <span>{aggregates.resourcesDisplay}</span>
-                  </NonCapitalizedTooltip>
-                ) : (
-                  <span>{aggregates?.resourcesDisplay}</span>
-                )}
+                <ClampedText
+                  className="max-w-[240px]"
+                  text={aggregates?.resourcesDisplay}
+                  tooltip={aggregates?.resourcesTooltip}
+                />
               </TableCell>
             );
           }
@@ -2204,19 +2203,15 @@ export function ManagedJobsTable({
           // Single task or group child
           return (
             <TableCell>
-              <NonCapitalizedTooltip
-                content={
+              <ClampedText
+                className="max-w-[240px]"
+                text={item.requested_resources || item.resources_str || '-'}
+                tooltip={
                   item.requested_resources ||
                   item.resources_str_full ||
-                  item.resources_str ||
-                  '-'
+                  item.resources_str
                 }
-                className="text-sm text-muted-foreground"
-              >
-                <span>
-                  {item.requested_resources || item.resources_str || '-'}
-                </span>
-              </NonCapitalizedTooltip>
+              />
             </TableCell>
           );
         },
@@ -3004,6 +2999,36 @@ export function ManagedJobsTable({
                               {infraFilterUnsupported}
                             </p>
                           </div>
+                        ) : filters?.length > 0 ||
+                          selectedStatuses.length > 0 ? (
+                          // A filter or status pill emptied the table, not
+                          // the scope: the scope hint below counts everyone's
+                          // jobs with no filter, and its button keeps the
+                          // filters. Pills live in `view.status`, so clear
+                          // them here too or the table can stay empty.
+                          <EmptyState
+                            icon={<FilterX size={20} strokeWidth={1.75} />}
+                            title="No jobs match your filters"
+                            description="Try adjusting your filters"
+                            action={
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={() => {
+                                  onClearFilters?.();
+                                  // Keep the Active/All toggle: only pills
+                                  // are filters.
+                                  if (selectedStatuses.length > 0) {
+                                    setSelectedStatuses([]);
+                                  }
+                                }}
+                                className="text-brand hover:text-brand-bright"
+                              >
+                                Clear filters
+                              </Button>
+                            }
+                            minHeight={0}
+                          />
                         ) : userScope === 'mine' &&
                           currentUser &&
                           activeTab === 'all' &&

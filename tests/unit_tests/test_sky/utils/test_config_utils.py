@@ -1,9 +1,11 @@
 import copy
+import random
 
 import pytest
 
 from sky import exceptions
 from sky.utils import config_utils
+from sky.utils import yaml_utils
 
 
 def test_nested_config(monkeypatch) -> None:
@@ -1558,3 +1560,640 @@ def test_merge_k8s_configs_does_not_mutate_override_layers(base_container):
         'name': 'NEW',
         'value': 'x'
     }]
+
+
+class _NoDeepcopy:
+    """Fails the test if a lookup deep-copies a subtree it does not need."""
+
+    def __deepcopy__(self, memo):
+        raise AssertionError('off-path subtree was deep-copied')
+
+
+def _old_get_nested(config, keys, default_value, override_configs,
+                    allowed_override_keys, disallowed_override_keys):
+    """get_nested as it was: deep-copy the whole config, then merge."""
+    config = copy.deepcopy(config)
+    if override_configs is not None:
+        config = config_utils._recursive_update(config, override_configs,
+                                                allowed_override_keys,
+                                                disallowed_override_keys)
+    return config_utils._get_nested(config, keys, default_value, pop=False)
+
+
+_KEYS = [
+    'kubernetes', 'pod_config', 'custom_metadata', 'spec', 'containers', 'env',
+    'labels', 'workspaces', 'w1', 'w2', 'aws', 'args', 'name', 'a', 'metadata'
+]
+
+
+def _random_value(rng, depth=0):
+    r = rng.random()
+    if depth > 3 or r < 0.3:
+        return rng.choice([1, 'x', None, True])
+    if r < 0.45:
+        if rng.random() < 0.5:
+            # Shaped like a patch-merge list (merged by 'name').
+            return [{
+                'name': rng.choice(['c1', 'c2']),
+                'v': _random_value(rng, depth + 1)
+            } for _ in range(rng.randint(0, 2))]
+        return [rng.choice([1, 'y']) for _ in range(rng.randint(0, 3))]
+    return {
+        rng.choice(_KEYS): _random_value(rng, depth + 1)
+        for _ in range(rng.randint(0, 4))
+    }
+
+
+def _random_k8s_config(rng):
+    """Kubernetes blocks at the top and under workspaces, to reach the
+    in-place list merge of merge_k8s_configs."""
+    config = {}
+    for path in rng.sample([('kubernetes',), ('workspaces', 'w1', 'kubernetes'),
+                            ('workspaces', 'w2', 'kubernetes')],
+                           rng.randint(1, 3)):
+        containers = [{
+            'name': rng.choice(['c1', 'c2']),
+            'env': [{
+                'name': rng.choice(['A', 'B']),
+                'value': rng.choice(['1', '2'])
+            } for _ in range(rng.randint(0, 2))],
+            'args': [rng.choice(['x', 'y'])],
+        } for _ in range(rng.randint(0, 2))]
+        block = {
+            'pod_config': {
+                'metadata': {
+                    'labels': {
+                        rng.choice(['a', 'b']): 'v'
+                    }
+                },
+                'spec': {
+                    'containers': containers
+                },
+            }
+        }
+        if rng.random() < 0.3:
+            block['custom_metadata'] = {'labels': {rng.choice(['a', 'b']): 'v'}}
+        node = config
+        for key in path[:-1]:
+            node = node.setdefault(key, {})
+        node[path[-1]] = block
+    return config
+
+
+def _random_key_list(rng):
+    return [
+        tuple(rng.choice(_KEYS)
+              for _ in range(rng.randint(1, 2)))
+        for _ in range(rng.randint(1, 3))
+    ]
+
+
+def _random_path(rng, config):
+    """A key path that exists in `config`, 0-3 levels deep."""
+    keys = []
+    node = config
+    for _ in range(rng.randint(0, 3)):
+        if not isinstance(node, dict) or not node:
+            break
+        keys.append(rng.choice(sorted(node)))
+        node = node[keys[-1]]
+    return tuple(keys)
+
+
+def _mutate_everywhere(value):
+    if isinstance(value, dict):
+        for v in list(value.values()):
+            _mutate_everywhere(v)
+        value['probe'] = 1
+    elif isinstance(value, list):
+        for v in list(value):
+            _mutate_everywhere(v)
+        value.append('probe')
+
+
+def _outcome(fn, default_value, *args):
+    try:
+        result = fn(*args)
+        return ('ok', result, result is default_value)
+    except Exception as e:  # pylint: disable=broad-except
+        return ('error', type(e), str(e))
+
+
+def test_get_nested_matches_full_deepcopy_semantics():
+    """get_nested gives what the full-deepcopy version gave, on random input.
+
+    Also checks that neither the lookup nor a mutation of its result changes
+    the config. Configs here never share objects; YAML anchors are pinned
+    separately.
+    """
+    rng = random.Random(0)
+    sentinel = object()
+    for _ in range(2000):
+        k8s_shaped = rng.random() < 0.5
+        value = _random_k8s_config(rng) if k8s_shaped else _random_value(rng)
+        config = config_utils.Config(
+            value if isinstance(value, dict) else {'kubernetes': value})
+        snapshot = copy.deepcopy(config)
+        if rng.random() < 0.5:
+            keys = _random_path(rng, snapshot)
+        else:
+            keys = tuple(rng.choice(_KEYS) for _ in range(rng.randint(0, 3)))
+        default = rng.choice([None, sentinel, {}, 'd'])
+        override = None
+        if rng.random() > 0.3:
+            override = (_random_k8s_config(rng)
+                        if k8s_shaped else _random_value(rng))
+            if not isinstance(override, dict):
+                override = {rng.choice(_KEYS): override}
+        allowed = None if rng.random() < 0.6 else _random_key_list(rng)
+        disallowed = None if rng.random() < 0.6 else _random_key_list(rng)
+
+        expected = _outcome(_old_get_nested, default,
+                            copy.deepcopy(snapshot), keys, default,
+                            copy.deepcopy(override), allowed, disallowed)
+        actual = _outcome(config.get_nested, default, keys, default,
+                          copy.deepcopy(override), allowed, disallowed)
+        assert actual == expected, (keys, snapshot, override)
+        assert config == snapshot, (keys, override)
+        if actual[0] == 'ok' and not actual[2]:
+            _mutate_everywhere(actual[1])
+            assert config == snapshot, (keys, override)
+
+
+def test_get_nested_does_not_copy_off_path_subtrees():
+    config = config_utils.Config({
+        'kubernetes': {
+            'allowed_contexts': ['a']
+        },
+        'workspaces': {
+            'mine': {
+                'kubernetes': {
+                    'allowed_contexts': ['b']
+                }
+            },
+            'other': {
+                'kubernetes': _NoDeepcopy()
+            },
+        },
+    })
+    assert config.get_nested(('workspaces', 'mine'), None) == {
+        'kubernetes': {
+            'allowed_contexts': ['b']
+        }
+    }
+    assert config.get_nested(
+        ('kubernetes',),
+        None,
+        override_configs={'kubernetes': {
+            'allowed_contexts': ['c']
+        }}) == {
+            'allowed_contexts': ['c']
+        }
+
+
+def _workspace_k8s_config():
+    return config_utils.Config({
+        'aws': {
+            'labels': {
+                'a': 'b'
+            }
+        },
+        'workspaces': {
+            'w': {
+                'kubernetes': {
+                    'pod_config': {
+                        'spec': {
+                            'containers': [{
+                                'name': 'c',
+                                'env': [{
+                                    'name': 'BASE',
+                                    'value': '1'
+                                }]
+                            }]
+                        }
+                    }
+                }
+            }
+        },
+    })
+
+
+def test_get_nested_k8s_merge_under_workspace_keeps_config():
+    config = _workspace_k8s_config()
+    snapshot = copy.deepcopy(config)
+    override = {
+        'workspaces': {
+            'w': {
+                'kubernetes': {
+                    'pod_config': {
+                        'spec': {
+                            'containers': [{
+                                'name': 'c',
+                                'env': [{
+                                    'name': 'TASK',
+                                    'value': '2'
+                                }]
+                            }]
+                        }
+                    }
+                }
+            }
+        }
+    }
+    result = config.get_nested(('workspaces', 'w', 'kubernetes'), None,
+                               copy.deepcopy(override))
+    assert result['pod_config']['spec']['containers'] == [{
+        'name': 'c',
+        'env': [{
+            'name': 'BASE',
+            'value': '1'
+        }, {
+            'name': 'TASK',
+            'value': '2'
+        }]
+    }]
+    assert config == snapshot
+    # A lookup elsewhere still merges the override; the merge never reaches
+    # the config.
+    assert config.get_nested(('aws',), None, copy.deepcopy(override)) == {
+        'labels': {
+            'a': 'b'
+        }
+    }
+    assert config == snapshot
+
+
+def test_get_nested_result_is_independent_of_config():
+    config = config_utils.Config({
+        'kubernetes': {
+            'allowed_contexts': ['a'],
+            'pod_config': {
+                'spec': {
+                    'containers': [{
+                        'name': 'c',
+                        'args': ['x']
+                    }]
+                }
+            },
+        }
+    })
+    snapshot = copy.deepcopy(config)
+    result = config.get_nested(
+        ('kubernetes',),
+        None,
+        override_configs={'kubernetes': {
+            'allowed_contexts': ['b']
+        }})
+    result['pod_config']['spec']['containers'][0]['args'].append('y')
+    result['allowed_contexts'].append('c')
+    config.get_nested(('kubernetes', 'pod_config', 'spec', 'containers'),
+                      None).append({'name': 'd'})
+    config.get_nested(('kubernetes', 'allowed_contexts'), None).append('d')
+    assert config == snapshot
+
+
+def test_get_nested_rejects_disallowed_off_path_override():
+    config = config_utils.Config({
+        'kubernetes': {
+            'pod_config': {}
+        },
+        'gcp': {
+            'labels': {
+                'a': 'b'
+            }
+        },
+        'aws': {
+            'labels': {
+                'a': 'b'
+            }
+        },
+    })
+    snapshot = copy.deepcopy(config)
+    with pytest.raises(ValueError):
+        config.get_nested(
+            ('kubernetes',),
+            None,
+            override_configs={
+                'kubernetes': {
+                    'pod_config': {
+                        'x': 1
+                    }
+                },
+                'gcp': {
+                    'labels': {
+                        'c': 'd'
+                    }
+                },
+                'aws': {
+                    'labels': {
+                        'c': 'd'
+                    }
+                },
+            },
+            allowed_override_keys=[('kubernetes', 'pod_config'),
+                                   ('gcp', 'labels')])
+    # The writes merged before the rejected key never reach the config.
+    assert config == snapshot
+
+
+def test_get_nested_empty_keys_returns_copy():
+    config = config_utils.Config({'kubernetes': {'allowed_contexts': ['a']}})
+    result = config.get_nested((), None)
+    assert isinstance(result, config_utils.Config)
+    assert result == config
+    assert result is not config
+    assert result['kubernetes'] is not config['kubernetes']
+
+
+def test_get_nested_returns_default_by_identity():
+    config = config_utils.Config({'kubernetes': {'allowed_contexts': ['a']}})
+    sentinel = object()
+    assert config.get_nested(('aws', 'labels'), sentinel) is sentinel
+    assert config.get_nested(
+        ('aws', 'labels'),
+        sentinel,
+        override_configs={'kubernetes': {
+            'pod_config': {}
+        }}) is sentinel
+
+
+def test_get_nested_override_does_not_leak_through_yaml_anchor():
+    # A YAML anchor makes both 'kubernetes' blocks the same dict object. A
+    # lookup that returns both blocks (their parent) still shares them.
+    config = config_utils.Config(
+        yaml_utils.safe_load('''
+kubernetes: &k8s
+  pod_config:
+    metadata:
+      labels:
+        team: base
+workspaces:
+  w:
+    kubernetes: *k8s
+'''))
+    result = config.get_nested(
+        ('kubernetes',),
+        None,
+        override_configs={
+            'workspaces': {
+                'w': {
+                    'kubernetes': {
+                        'pod_config': {
+                            'metadata': {
+                                'labels': {
+                                    'team': 'w'
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    assert result['pod_config']['metadata']['labels'] == {'team': 'base'}
+
+
+def test_merge_k8s_configs_node_selector_terms_single_and():
+    """Merging single-term nodeSelectorTerms ANDs their matchExpressions."""
+    base_config = {
+        'spec': {
+            'affinity': {
+                'nodeAffinity': {
+                    'requiredDuringSchedulingIgnoredDuringExecution': {
+                        'nodeSelectorTerms': [{
+                            'matchExpressions': [{
+                                'key': 'nvidia.com/gpu.product',
+                                'operator': 'In',
+                                'values': ['H100'],
+                            }]
+                        }]
+                    }
+                }
+            }
+        }
+    }
+    override_config = {
+        'spec': {
+            'affinity': {
+                'nodeAffinity': {
+                    'requiredDuringSchedulingIgnoredDuringExecution': {
+                        'nodeSelectorTerms': [{
+                            'matchExpressions': [{
+                                'key': 'topology.kubernetes.io/zone',
+                                'operator': 'In',
+                                'values': ['us-west-2a', 'us-west-2b'],
+                            }]
+                        }]
+                    }
+                }
+            }
+        }
+    }
+
+    config_utils.merge_k8s_configs(base_config, override_config)
+
+    terms = (
+        base_config['spec']['affinity']['nodeAffinity']
+        ['requiredDuringSchedulingIgnoredDuringExecution']['nodeSelectorTerms'])
+    assert terms == [{
+        'matchExpressions': [
+            {
+                'key': 'nvidia.com/gpu.product',
+                'operator': 'In',
+                'values': ['H100'],
+            },
+            {
+                'key': 'topology.kubernetes.io/zone',
+                'operator': 'In',
+                'values': ['us-west-2a', 'us-west-2b'],
+            },
+        ]
+    }]
+
+
+def test_merge_k8s_configs_node_selector_terms_cross_product():
+    """Merging multi-term nodeSelectorTerms computes the Cartesian product."""
+    b1 = {'key': 'gpu', 'operator': 'In', 'values': ['H100']}
+    b2 = {'key': 'gpu', 'operator': 'In', 'values': ['B200']}
+    o1 = {'key': 'zone', 'operator': 'In', 'values': ['zone-a']}
+    o2 = {'key': 'zone', 'operator': 'In', 'values': ['zone-b']}
+    base_config = {
+        'nodeSelectorTerms': [
+            {
+                'matchExpressions': [b1]
+            },
+            {
+                'matchExpressions': [b2]
+            },
+        ]
+    }
+    override_config = {
+        'nodeSelectorTerms': [
+            {
+                'matchExpressions': [o1]
+            },
+            {
+                'matchExpressions': [o2]
+            },
+        ]
+    }
+
+    config_utils.merge_k8s_configs(base_config, override_config)
+
+    assert base_config['nodeSelectorTerms'] == [
+        {
+            'matchExpressions': [b1, o1]
+        },
+        {
+            'matchExpressions': [b1, o2]
+        },
+        {
+            'matchExpressions': [b2, o1]
+        },
+        {
+            'matchExpressions': [b2, o2]
+        },
+    ]
+
+
+def test_merge_k8s_configs_node_selector_terms_match_fields():
+    """Merging nodeSelectorTerms combines matchExpressions and matchFields."""
+    expr_a = {'key': 'gpu', 'operator': 'In', 'values': ['H100']}
+    expr_b = {'key': 'pool', 'operator': 'In', 'values': ['train']}
+    field_a = {'key': 'metadata.name', 'operator': 'In', 'values': ['node-1']}
+    field_b = {
+        'key': 'metadata.name',
+        'operator': 'NotIn',
+        'values': ['node-2']
+    }
+    base_config = {
+        'nodeSelectorTerms': [{
+            'matchExpressions': [expr_a],
+            'matchFields': [field_a],
+        }]
+    }
+    override_config = {
+        'nodeSelectorTerms': [{
+            'matchExpressions': [expr_b],
+            'matchFields': [field_b],
+        }]
+    }
+
+    config_utils.merge_k8s_configs(base_config, override_config)
+
+    assert base_config['nodeSelectorTerms'] == [{
+        'matchExpressions': [expr_a, expr_b],
+        'matchFields': [field_a, field_b],
+    }]
+
+
+def test_merge_k8s_configs_node_selector_terms_empty_and_dedup():
+    """Handles empty base/override lists and deduplicates identical clauses."""
+    expr = {'key': 'gpu', 'operator': 'In', 'values': ['H100']}
+    term = {'matchExpressions': [expr]}
+
+    # Empty base -> takes override (deep-copied)
+    base_empty = {'nodeSelectorTerms': []}
+    override = {'nodeSelectorTerms': [copy.deepcopy(term)]}
+    config_utils.merge_k8s_configs(base_empty, override)
+    assert base_empty['nodeSelectorTerms'] == [term]
+    assert base_empty['nodeSelectorTerms'][0] is not override[
+        'nodeSelectorTerms'][0]
+
+    # Empty override -> preserves base
+    base_non_empty = {'nodeSelectorTerms': [copy.deepcopy(term)]}
+    config_utils.merge_k8s_configs(base_non_empty, {'nodeSelectorTerms': []})
+    assert base_non_empty['nodeSelectorTerms'] == [term]
+
+    # Identical clause in base and override -> deduplicated
+    base_dup = {'nodeSelectorTerms': [copy.deepcopy(term)]}
+    config_utils.merge_k8s_configs(base_dup,
+                                   {'nodeSelectorTerms': [copy.deepcopy(term)]})
+    assert base_dup['nodeSelectorTerms'] == [term]
+
+
+def test_merge_k8s_configs_node_selector_terms_invalid_term():
+    """Raises InvalidSkyPilotConfigError for non-dict nodeSelectorTerms."""
+    base_config = {'nodeSelectorTerms': [{'matchExpressions': []}]}
+    override_config = {'nodeSelectorTerms': ['not-a-dict']}
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='nodeSelectorTerms'):
+        config_utils.merge_k8s_configs(base_config, override_config)
+
+
+def test_merge_k8s_configs_node_selector_terms_empty_and_null_fields():
+    """Empty terms do not broaden placement; null fields do not erase base."""
+    gpu = {'key': 'gpu', 'operator': 'In', 'values': ['H100']}
+    zone = {'key': 'zone', 'operator': 'In', 'values': ['us-west-2a']}
+    node = {'key': 'metadata.name', 'operator': 'In', 'values': ['node-1']}
+
+    # Empty override term (FALSE in K8s) is dropped rather than widening base.
+    base_cfg = {'nodeSelectorTerms': [{'matchExpressions': [gpu]}]}
+    override_cfg = {'nodeSelectorTerms': [{}, {'matchExpressions': [zone]}]}
+    config_utils.merge_k8s_configs(base_cfg, override_cfg)
+    assert base_cfg['nodeSelectorTerms'] == [{
+        'matchExpressions': [gpu, zone],
+    }]
+
+    # All-empty side stays unsatisfiable ([{}]).
+    base_only_empty = {'nodeSelectorTerms': [{'matchExpressions': [gpu]}]}
+    config_utils.merge_k8s_configs(base_only_empty, {'nodeSelectorTerms': [{}]})
+    assert base_only_empty['nodeSelectorTerms'] == [{}]
+
+    # matchExpressions: None alongside matchFields preserves base expressions.
+    base_null = {'nodeSelectorTerms': [{'matchExpressions': [gpu]}]}
+    override_null = {
+        'nodeSelectorTerms': [{
+            'matchExpressions': None,
+            'matchFields': [node],
+        }]
+    }
+    config_utils.merge_k8s_configs(base_null, override_null)
+    assert base_null['nodeSelectorTerms'] == [{
+        'matchExpressions': [gpu],
+        'matchFields': [node],
+    }]
+
+
+def test_merge_k8s_configs_node_selector_terms_idempotent_relaunch():
+    """Reapplying the same multi-term override (e.g. on relaunch) is idempotent.
+
+    Without subsumption reduction, merging [GPU] with [zone-a, zone-b] twice
+    would grow the list from 2 terms to 4 by introducing redundant
+    (GPU AND zone-a AND zone-b) terms.
+    """
+    gpu = {'key': 'gpu', 'operator': 'In', 'values': ['H100']}
+    zone_a = {'key': 'zone', 'operator': 'In', 'values': ['us-west-2a']}
+    zone_b = {'key': 'zone', 'operator': 'In', 'values': ['us-west-2b']}
+
+    base_cfg = {'nodeSelectorTerms': [{'matchExpressions': [gpu]}]}
+    override_cfg = {
+        'nodeSelectorTerms': [
+            {
+                'matchExpressions': [zone_a]
+            },
+            {
+                'matchExpressions': [zone_b]
+            },
+        ]
+    }
+
+    # First merge (initial launch)
+    config_utils.merge_k8s_configs(base_cfg, override_cfg)
+    after_first = copy.deepcopy(base_cfg)
+    assert after_first['nodeSelectorTerms'] == [
+        {
+            'matchExpressions': [gpu, zone_a]
+        },
+        {
+            'matchExpressions': [gpu, zone_b]
+        },
+    ]
+
+    # Second merge with same override (relaunch against already-merged config)
+    config_utils.merge_k8s_configs(base_cfg, override_cfg)
+    assert base_cfg == after_first
+
+    # Self-merge of a multi-term config is also idempotent
+    self_cfg = copy.deepcopy(after_first)
+    config_utils.merge_k8s_configs(self_cfg, copy.deepcopy(after_first))
+    assert self_cfg == after_first

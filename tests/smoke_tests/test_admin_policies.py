@@ -22,3 +22,18 @@ class EchoClientVersionPolicy(sky.AdminPolicy):
         return sky.MutatedUserRequest(
             task=user_request.task,
             skypilot_config=user_request.skypilot_config)
+
+
+class RouteWorkspaceByEnvPolicy(sky.AdminPolicy):
+    """Server side: routes to the task's SMOKE_POLICY_WORKSPACE env var."""
+
+    @classmethod
+    def validate_and_mutate(
+            cls, user_request: sky.UserRequest) -> sky.MutatedUserRequest:
+        config = user_request.skypilot_config
+        task = user_request.task
+        workspace = (task.envs.get('SMOKE_POLICY_WORKSPACE')
+                     if task is not None else None)
+        if not user_request.at_client_side and workspace:
+            config.set_nested(('active_workspace',), workspace)
+        return sky.MutatedUserRequest(task=task, skypilot_config=config)

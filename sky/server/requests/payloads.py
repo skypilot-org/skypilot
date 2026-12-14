@@ -179,7 +179,8 @@ class RequestBody(BasePayload):
     # the header — i.e. an old client.
     client_api_version: Optional[int] = None
     # The access level this request needs on the caller's *active* workspace
-    # ('read' or 'write'), classified server-side in `prepare_request_async`
+    # ('read' or 'write', or 'none' for delegated admin work that skips the
+    # workspace check), classified server-side in `prepare_request_async`
     # from the dispatched endpoint. Like `client_api_version` above, it exists
     # because the worker process that runs the request cannot see the
     # dispatch-context ContextVar it is derived from. Clients do NOT populate
@@ -188,8 +189,8 @@ class RequestBody(BasePayload):
     # worker-side gate then requires 'write'. See
     # `sky.server.requests.workspace_access`.
     workspace_access: Optional[str] = None
-    # Whether the request came from loopback, i.e. the local API server or a
-    # controller calling its own server. Set server-side in
+    # Whether the request is trusted as local: the server's own process tree,
+    # or a loopback caller of a local-only server. Set server-side in
     # `stamp_request_body`, like `workspace_access`; a client-sent value is
     # overwritten. The default is False, so a body that is constructed but
     # never stamped (a future code path) is treated as remote (fail closed). A
@@ -269,7 +270,8 @@ class EnabledCloudsBody(RequestBody):
 
 class EnabledCloudsBatchBody(RequestBody):
     """The request body for the batch enabled clouds endpoint."""
-    workspaces: List[str]
+    # None: every workspace visible to the caller.
+    workspaces: Optional[List[str]] = None
     expand: bool = False
 
 
@@ -734,6 +736,11 @@ class JobsQueueV2Body(RequestBody):
     # in job id order. Servers older than MIN_JOBS_QUEUE_CURSOR_API_VERSION
     # ignore this field, so the client checks the server version first.
     after_job_id: Optional[int] = None
+    # Whether to compute total, total_no_filter, status_counts and
+    # infra_options; each reads every matching job. Without it they come back
+    # as None. Servers older than MIN_JOBS_QUEUE_INCLUDE_COUNTS_API_VERSION
+    # ignore this field and compute them.
+    include_counts: bool = True
     statuses: Optional[List[str]] = None
     # The fields to return in the response.
     # Refer to the fields in the `class ManagedJobRecord` in `response.py`
@@ -1223,9 +1230,9 @@ class RecipeCreateBody(RequestBody):
         # Fallback to 'local' for unauthenticated local servers
         kwargs['user_id'] = self.env_vars.get(constants.USER_ID_ENV_VAR,
                                               'local')
-        # Use owner_name if provided (for unauthenticated users), else use env
-        # var.
-        if self.owner_name:
+        # owner_name is only honored for unauthenticated callers; a signed-in
+        # caller is always recorded under their own name.
+        if self.owner_name and not self.authenticated:
             kwargs['user_name'] = self.owner_name
         else:
             kwargs['user_name'] = self.env_vars.get(constants.USER_ENV_VAR,

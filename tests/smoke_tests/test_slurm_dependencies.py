@@ -93,6 +93,7 @@ def test_slurm_afterok(tmp_path, num_nodes: int, exit_code: int,
                                       stdout=log,
                                       stderr=subprocess.STDOUT)
             deadline = time.monotonic() + 180
+            dependent = None
             while True:
                 assert launch.poll() is None, 'Dependent launch exited early'
                 dependents = [
@@ -102,11 +103,22 @@ def test_slurm_afterok(tmp_path, num_nodes: int, exit_code: int,
                 if dependents:
                     assert len(dependents) == 1, dependents
                     dependent = dependents[0]
-                    assert dependent[1:3] == ['PENDING',
-                                              'Dependency'], dependent
-                    break
-                assert time.monotonic(
-                ) < deadline, 'Dependent was not submitted'
+                    if dependent[1:3] == ['PENDING', 'Dependency']:
+                        break
+                    # The dependent is submitted held (reason JobHeldUser)
+                    # and only then released; after the release the reason
+                    # stays None until the next slurmctld scheduling cycle
+                    # sets it to Dependency. Both states are transient, so
+                    # keep polling instead of failing.
+                    assert dependent[1] == 'PENDING' and dependent[2] in (
+                        'JobHeldUser', 'None'), dependent
+                if dependent is None:
+                    timeout_message = 'Dependent was not submitted'
+                else:
+                    timeout_message = (
+                        'Dependent was found but never became pending with '
+                        f'reason Dependency; last seen row: {dependent}')
+                assert time.monotonic() < deadline, timeout_message
                 time.sleep(2)
             result = run(cli + ['down', '-y', first])
             assert result.returncode == 0

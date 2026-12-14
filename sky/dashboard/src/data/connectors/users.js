@@ -1,4 +1,9 @@
-import { apiClient } from '@/data/connectors/client';
+import { apiClient, getUserRole } from '@/data/connectors/client';
+
+// Re-export so existing importers keep working; the implementation is the
+// shared, session-cached lookup in client.js (one /users/role request per
+// page load instead of one per component).
+export { getUserRole };
 
 /**
  * Whether a server-side pagination plugin is available for SA tokens.
@@ -65,15 +70,6 @@ export async function batchUpdateUserRoles(userIds, role) {
     throw new Error(
       detail || `Batch update user roles failed with status ${response.status}`
     );
-  }
-  return response.json();
-}
-
-/** The caller's own role (`admin`, `user` or `viewer`) and name. */
-export async function getUserRole() {
-  const response = await apiClient.get(`/users/role`);
-  if (!response.ok) {
-    throw new Error(`Failed to fetch user role with status ${response.status}`);
   }
   return response.json();
 }

@@ -43,6 +43,7 @@ from sqlalchemy import event
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.sql import elements
 
+from sky import exceptions
 from sky import global_user_state
 from sky import models
 from sky.server.auth import db_lookup
@@ -76,20 +77,25 @@ class _RecordingSession:
         self.statements = []
         self.commit_after = None
         self.select_row = None
+        # The upsert's RETURNING row; None is a conflict the WHERE refused.
+        self.upsert_row = mock.Mock(id='u-1',
+                                    name='tester',
+                                    password=None,
+                                    created_at=1,
+                                    type=None,
+                                    preferred_workspace=None,
+                                    was_inserted=True)
 
     def execute(self, statement):
         self.statements.append(statement)
         result = mock.Mock()
         if isinstance(statement, sqlalchemy.sql.expression.Select):
-            result.fetchone.return_value = self.select_row
+            row = self.select_row
+            if isinstance(row, list):  # One row per SELECT, in order.
+                row = row.pop(0)
+            result.fetchone.return_value = row
             return result
-        result.fetchone.return_value = mock.Mock(id='u-1',
-                                                 name='tester',
-                                                 password=None,
-                                                 created_at=1,
-                                                 type=None,
-                                                 preferred_workspace=None,
-                                                 was_inserted=True)
+        result.fetchone.return_value = self.upsert_row
         result.rowcount = 1
         return result
 
@@ -103,6 +109,9 @@ class _RecordingSession:
 
     def commit(self):
         self.commit_after = len(self.statements)
+
+    def rollback(self):
+        pass
 
 
 @pytest.fixture
@@ -214,6 +223,71 @@ class TestPostgresUpsertIsBounded:
             'SET LOCAL statement_timeout = \'6400ms\'',
             'SET LOCAL idle_in_transaction_session_timeout = \'8000ms\'',
         ]
+
+
+class TestPostgresUpsertRefusesRebind:
+
+    @staticmethod
+    def _upsert_sql(postgres_session):
+        upsert = next(s for s in postgres_session.statements
+                      if isinstance(s, postgresql.Insert))
+        return ' '.join(
+            str(upsert.compile(dialect=postgresql.dialect())).split())
+
+    def test_update_only_applies_to_the_same_name(self, postgres_session):
+        global_user_state.add_or_update_user(
+            models.User(id='u-1', name='tester'))
+        sql = self._upsert_sql(postgres_session)
+        assert 'ON CONFLICT (id) DO UPDATE SET name = ' in sql
+        # No exact SET text: SQLAlchemy 2.1 adds a ::VARCHAR cast there.
+        assert 'WHERE users.name = excluded.name RETURNING' in sql
+
+    def test_system_rename_drops_the_where(self, postgres_session):
+        global_user_state.add_or_update_user(models.User(
+            id='u-1', name='tester', user_type=models.UserType.SYSTEM.value),
+                                             allow_rename=True)
+        assert 'WHERE' not in self._upsert_sql(postgres_session)
+
+    def test_unauthenticated_rename_spares_typed_rows(self, postgres_session):
+        global_user_state.add_or_update_user(models.User(id='u-1',
+                                                         name='tester'),
+                                             allow_rename=True)
+        assert ('WHERE users.name = excluded.name OR users.type IS NULL OR '
+                'users.type = ') in self._upsert_sql(postgres_session)
+
+    @pytest.mark.parametrize('return_user', [False, True])
+    def test_no_returned_row_raises(self, postgres_session, return_user):
+        postgres_session.upsert_row = None
+        with pytest.raises(exceptions.UserIdConflictError):
+            global_user_state.add_or_update_user(models.User(id='u-1',
+                                                             name='tester'),
+                                                 return_user=return_user)
+        assert postgres_session.commit_after is None
+
+    @pytest.mark.parametrize('return_user', [False, True])
+    def test_refused_unauthenticated_rename_returns_the_stored_row(
+            self, postgres_session, return_user):
+        """The read-first missed the row and the WHERE refused it."""
+        stored = mock.Mock(id='u-1',
+                           password=None,
+                           created_at=1,
+                           type='sso',
+                           preferred_workspace=None)
+        stored.name = 'alice'
+        postgres_session.select_row = [None, stored]
+        postgres_session.upsert_row = None
+
+        result = global_user_state.add_or_update_user(models.User(
+            id='u-1', name='osuser'),
+                                                      return_user=return_user,
+                                                      allow_rename=True)
+
+        if return_user:
+            assert result[0] is False
+            assert (result[1].name, result[1].user_type) == ('alice', 'sso')
+        else:
+            assert result is False
+        assert postgres_session.commit_after is not None
 
 
 class TestAuthDbTimeoutSetting:
@@ -392,7 +466,7 @@ class TestSqliteUpsertIssuesNoSetLocal:
             newly_added = global_user_state.add_or_update_user(
                 models.User(id='u-sqlite', name='tester'))
             again = global_user_state.add_or_update_user(
-                models.User(id='u-sqlite', name='tester-renamed'))
+                models.User(id='u-sqlite', name='tester', password='new-pw'))
         finally:
             event.remove(engine, 'before_cursor_execute', _capture)
 
@@ -401,7 +475,7 @@ class TestSqliteUpsertIssuesNoSetLocal:
         assert executed, 'the upsert must have reached the database'
         assert not [s for s in executed if 'SET LOCAL' in s.upper()]
         stored = global_user_state.get_user('u-sqlite')
-        assert stored is not None and stored.name == 'tester-renamed'
+        assert stored is not None and stored.password == 'new-pw'
 
     def test_sqlite_engine_is_not_asked_for_postgres_settings(
             self, tmp_path, monkeypatch):

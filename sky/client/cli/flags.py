@@ -231,11 +231,12 @@ TASK_OPTIONS = [
         multiple times. Examples:
 
         \b
-        1. ``--secret API_KEY=secret123``: set ``$API_KEY`` on the cluster to
-        be secret123.
+        1. ``--secret API_KEY``: set ``$API_KEY`` on the cluster to be the
+        same value of ``$API_KEY`` in the local environment. This keeps the
+        value out of the command line and shell history.
 
-        2. ``--secret JWT_SECRET``: set ``$JWT_SECRET`` on the cluster to be
-        the same value of ``$JWT_SECRET`` in the local environment.""",
+        2. ``--secret API_KEY=value``: set ``$API_KEY`` on the cluster to
+        be the given value.""",
     ),
     click.option(
         '--local-disk',

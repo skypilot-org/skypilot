@@ -11,6 +11,8 @@ import pytest
 from sky.metrics import utils
 from sky.utils import annotations
 
+pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
+
 
 class _FakeApiException(Exception):
     """Stands in for kubernetes.client.rest.ApiException."""

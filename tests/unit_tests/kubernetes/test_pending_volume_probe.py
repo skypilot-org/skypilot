@@ -16,6 +16,8 @@ from sky.provision import constants as prov_constants
 from sky.provision.kubernetes import config as config_lib
 from sky.provision.kubernetes import instance
 
+pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
+
 _PODS_CREATED_AT = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
 _CLOCK_START = 1000.0
 _GRACE = instance._PVC_FAILURE_GRACE_SECONDS

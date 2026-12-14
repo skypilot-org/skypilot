@@ -1033,6 +1033,7 @@ class TestKubeconfigUploadNeedsAdmin:
         provisioner._blocked_resources = set()  # pylint: disable=protected-access
         provisioner._extra_launch_context = None  # pylint: disable=protected-access
         provisioner._is_launched_by_jobs_controller = False  # pylint: disable=protected-access
+        provisioner._is_managed = False  # pylint: disable=protected-access
         provisioner.log_dir = '/tmp'
         provisioner._local_wheel_path = mock.MagicMock()  # pylint: disable=protected-access
         provisioner._wheel_hash = 'h'  # pylint: disable=protected-access

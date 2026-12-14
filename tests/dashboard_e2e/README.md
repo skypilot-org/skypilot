@@ -68,7 +68,7 @@ flowchart LR
 - **Identities.** `make_user('viewer', role='viewer')` creates a service
   account; `open_as(user, path)` opens a browser context that sends its Bearer
   token. Every request also carries `X-Forwarded-For`, because requests from
-  127.0.0.1 otherwise skip auth.
+  127.0.0.1 to a local-only server otherwise skip auth.
 
 ## Concurrency
 

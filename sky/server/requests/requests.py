@@ -175,10 +175,11 @@ REQUEST_COLUMNS = [
     COL_FILE_MOUNTS_BLOB_ID,
 ]
 
-# Columns a request listing reads. Listings never show the return value or
-# the error, which can be large.
+# Columns a request listing reads. Listings never show the return value, the
+# error or the request body, which can be large.
 DISPLAY_COLUMNS = [
-    col for col in REQUEST_COLUMNS if col not in ('return_value', 'error')
+    col for col in REQUEST_COLUMNS
+    if col not in ('return_value', 'error', 'request_body')
 ]
 
 
@@ -389,8 +390,10 @@ class Request:
         sent to the client side, especially for the request table could include
         all the requests.
         """
-        assert isinstance(self.request_body,
-                          payloads.RequestBody), (self.name, self.request_body)
+        if self.request_body is not None:
+            assert isinstance(self.request_body,
+                              payloads.RequestBody), (self.name,
+                                                      self.request_body)
         user = global_user_state.get_user(self.user_id)
         user_name = user.name if user is not None else None
         return payloads.RequestPayload(
@@ -1339,8 +1342,19 @@ def set_request_failed(request_id: str, e: BaseException) -> None:
         request_task.set_error(e)
 
 
-def set_request_failed_if_active(request_id: str, e: BaseException) -> bool:
+def set_request_failed_if_active(request_id: str,
+                                 e: BaseException,
+                                 created_at: Optional[float] = None) -> bool:
     """Set a request to failed unless it already finished.
+
+    Args:
+        request_id: The request to fail.
+        e: The error to record.
+        created_at: If given, fail the request only if its row still has this
+            ``created_at``. A request row can be deleted and created again
+            under the same id, e.g. an internal daemon restarted by another
+            API server that shares the request table. The new row is a
+            different run, which the caller must not fail.
 
     Returns:
         True if the request was set to failed.
@@ -1349,6 +1363,10 @@ def set_request_failed_if_active(request_id: str, e: BaseException) -> bool:
     with update_request(request_id) as request_task:
         if (request_task is None or
                 request_task.status not in RequestStatus.active_statuses()):
+            return False
+        if created_at is not None and request_task.created_at != created_at:
+            logger.info(f'Request {request_id} was created again after this '
+                        'server started it; leaving the new run alone.')
             return False
         request_task.status = RequestStatus.FAILED
         request_task.finished_at = time.time()

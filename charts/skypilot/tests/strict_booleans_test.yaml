@@ -1,0 +1,63 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/helm-unittest/helm-unittest/main/schema/helm-testsuite.json
+# helm-unittest enforces values.schema.json, so the string "false" case cannot be
+# expressed here; skypilot.validateAuthBooleans refuses it, which is checked
+# with `helm template --skip-schema-validation --set-string <key>=false` for
+# every key it covers (see the PR description). These cases pin what must keep
+# rendering: real booleans and unset values (e.g. --reuse-values from an older
+# chart).
+# With --skip-schema-validation, `--set auth.allowUnauthenticated=false` reaches
+# the templates as the STRING "false", which Go templates treat as true. The
+# checks that decide whether a deployment is protected must not be fooled.
+suite: strict_booleans_test
+release:
+  name: r
+  namespace: ns
+templates:
+  - templates/NOTES.txt
+set:
+  apiService.skipResourceCheck: true
+tests:
+  - it: the boolean true for allowUnauthenticated still opts in
+    set:
+      auth.allowUnauthenticated: true
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: the boolean true for requireDirectAccessProtection still opts in to the externalProxy refusal
+    set:
+      auth.externalProxy.enabled: true
+      auth.externalProxy.requireDirectAccessProtection: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "nothing stops other pods in the cluster from connecting to the API server directly"
+
+  - it: real booleans for every type-checked key still render
+    set:
+      ingress.authSecret: ba
+      auth.oauth.enabled: false
+      auth.externalProxy.enabled: false
+      auth.externalProxy.requireDirectAccessProtection: false
+      auth.providedExternally: false
+      auth.allowUnauthenticated: false
+      auth.serviceAccount.enabled: true
+      networkPolicy.enabled: false
+      ingress.enabled: true
+      ingress.upstreamAuthEnabled: true
+      ingress.oauth2-proxy.enabled: false
+      ingress-nginx.enabled: true
+      apiService.enableUserManagement: false
+      apiService.enableServiceAccounts: true
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: unset values (null) for the type-checked keys still render
+    set:
+      ingress.authSecret: ba
+      auth.externalProxy.requireDirectAccessProtection: null
+      auth.providedExternally: null
+      auth.allowUnauthenticated: null
+      auth.serviceAccount.enabled: null
+      networkPolicy.enabled: null
+      ingress.upstreamAuthEnabled: null
+    asserts:
+      - notFailedTemplate: {}

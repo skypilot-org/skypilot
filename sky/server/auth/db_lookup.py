@@ -17,7 +17,8 @@ with backoff; note the executor thread itself keeps running until the DB
 layer releases it. Lookups beyond the auth executor's threads wait in its
 bounded queue, within the same deadline, and are skipped if their caller
 timed out; once the queue is full too, requests fail fast with the
-worker-exhausted 503.
+worker-exhausted 503. A lookup that cannot reach the database at all (a
+dropped or refused connection) gets the same 503 as a timeout.
 
 Both timeout and executor exhaustion must be converted to responses
 *inside* the middleware: app-level exception handlers wrap the router
@@ -87,6 +88,14 @@ class AuthDBTimeoutError(asyncio.TimeoutError):
     """
 
 
+class AuthDBUnavailableError(asyncio.TimeoutError):
+    """An auth DB call could not reach the database (connection lost/refused).
+
+    A ``asyncio.TimeoutError`` for the same reason as `AuthDBTimeoutError`: the
+    caller answers a retryable 503, not a 401 that blames the credential.
+    """
+
+
 def _server_timeout_pgcode(exc: BaseException) -> Optional[str]:
     """``exc``'s SQLSTATE if it is one of the server-side timeouts, else None.
 
@@ -113,6 +122,25 @@ def _is_sqlite_lock_timeout(exc: BaseException) -> bool:
     orig = getattr(exc, 'orig', exc)
     return (isinstance(orig, sqlite3.OperationalError) and
             str(orig) == 'database is locked')
+
+
+def _is_db_unreachable(exc: BaseException) -> bool:
+    """Whether ``exc`` is the database connection failing, not the query.
+
+    SQLAlchemy flags a dropped connection as ``connection_invalidated``, but
+    not a failed connect (refused, reset). That one is an OperationalError
+    with no SQLSTATE (libpq never got a reply) or a connection-class (08)
+    one. Errors the server answered with, such as a deadlock, are not this.
+    """
+    if not isinstance(exc, db_utils.sqlalchemy_exc.DBAPIError):
+        return False
+    if exc.connection_invalidated:
+        return True
+    if (not isinstance(exc, db_utils.sqlalchemy_exc.OperationalError) or
+            isinstance(exc.orig, sqlite3.Error)):
+        return False
+    pgcode = getattr(exc.orig, 'pgcode', None)
+    return pgcode is None or pgcode.startswith('08')
 
 
 # `cause` of a timeout the client-side deadline produced, as opposed to one
@@ -166,6 +194,11 @@ async def _run_with_deadline(pool: Any, pool_name: str,
         elif _is_sqlite_lock_timeout(e):
             reason = 'lock_timeout'
             detail = 'SQLite busy timeout'
+        elif _is_db_unreachable(e):
+            logger.warning(f'Auth DB call {getattr(func, "__name__", func)} '
+                           'could not reach the database: '
+                           f'{common_utils.format_exception(e)}')
+            raise AuthDBUnavailableError(str(e)) from e
         else:
             if isinstance(e, asyncio.TimeoutError):
                 # The deadline elapsed. Counted here, at the one choke point
@@ -189,7 +222,8 @@ async def call_with_deadline(func: Callable[..., Any], *args: Any) -> Any:
 
     Raises ``asyncio.TimeoutError`` when the deadline elapses, including
     time spent waiting for a free thread (or when the database cut the call
-    off at its own, aligned timeout -- see `_SERVER_TIMEOUT_PGCODES`), and
+    off at its own, aligned timeout -- see `_SERVER_TIMEOUT_PGCODES`) or when
+    the database could not be reached (`AuthDBUnavailableError`), and
     ``ConcurrentWorkerExhaustedError`` when the executor and its queue are
     full.
     """
@@ -219,6 +253,12 @@ def _mark(request: Optional[fastapi.Request], reason: str) -> None:
         middleware_utils.mark_rejection(request, reason)
 
 
+def _seed_login_role(user_id: str) -> None:
+    # A login is the only seed that may make the first admin; a bulk
+    # provisioner (SCIM) must not hand admin to whoever comes first.
+    permission.seed_new_user_role(user_id, bootstrap_admin=True)
+
+
 async def ensure_role_for_authenticated_user(
     user_id: str,
     newly_added: bool,
@@ -246,12 +286,16 @@ async def ensure_role_for_authenticated_user(
     """
     if newly_added:
         try:
-            await _call_on_request_pool(permission.seed_new_user_role, user_id)
+            await _call_on_request_pool(_seed_login_role, user_id)
         except exceptions.ConcurrentWorkerExhaustedError as e:
             logger.error(f'Concurrent worker exhausted seeding a role for '
                          f'{user_id}: {e}')
             permission.permission_service.queue_role_repair(user_id)
             return worker_exhausted_response(request=request)
+        except AuthDBUnavailableError:
+            # Already failed, and `_run_with_deadline` logged why.
+            permission.permission_service.queue_role_repair(user_id)
+            return role_seed_unavailable_response(request=request)
         except asyncio.TimeoutError:
             # Separated from the clause below for the log, not the answer: the
             # deadline elapsed but the seed is still running in its thread and
@@ -341,6 +385,22 @@ def jwt_secret_unavailable_response(
                        'unavailable: the token signing secret could not be '
                        'read from the server database. Your token is still '
                        'valid -- please try again.')
+        })
+
+
+def user_id_conflict_response(
+    e: exceptions.UserIdConflictError,
+    request: Optional[fastapi.Request] = None
+) -> fastapi.responses.JSONResponse:
+    """409 for a login whose user id is held by another user."""
+    logger.error(f'Refusing login of {e.incoming_name!r}: its user id '
+                 f'{e.user_id} belongs to {e.existing_name!r}.')
+    _mark(request, middleware_utils.REJECT_REASON_USER_ID_CONFLICT)
+    return fastapi.responses.JSONResponse(
+        status_code=409,
+        content={
+            'detail': (f'User id for {e.incoming_name} collides with an '
+                       'existing user. Contact your administrator.')
         })
 
 

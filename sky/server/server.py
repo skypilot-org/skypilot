@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import datetime
 import hashlib
+import hmac
 import html
 import json
 import multiprocessing
@@ -15,6 +16,7 @@ import pathlib
 import posixpath
 import re
 import resource
+import secrets
 import shlex
 import shutil
 import socket
@@ -38,6 +40,7 @@ from fastapi.middleware import cors
 import jwt as pyjwt
 import starlette.background
 import starlette.datastructures
+import starlette.middleware
 import starlette.requests
 import starlette.types
 import uvloop
@@ -74,6 +77,7 @@ from sky.server import csp_utils
 from sky.server import daemons
 from sky.server import download_utils
 from sky.server import local_disk
+from sky.server import local_disk_gc
 from sky.server import loop_stall
 from sky.server import metrics
 from sky.server import middleware_utils
@@ -83,6 +87,8 @@ from sky.server import stream_utils
 from sky.server import version_check
 from sky.server import versions
 from sky.server import websocket_utils
+from sky.server.api_reference import routes as api_reference_rest
+from sky.server.api_reference import urls as api_reference_urls
 from sky.server.auth import db_lookup
 from sky.server.auth import impersonation
 from sky.server.auth import loopback
@@ -146,6 +152,7 @@ else:
 P = ParamSpec('P')
 
 _SERVER_USER_HASH_KEY = 'server_user_hash'
+_INTERNAL_AUTH_TOKEN_DB_KEY = 'internal_auth_token'
 
 logger = sky_logging.init_logger(__name__)
 
@@ -190,19 +197,15 @@ def _basic_auth_401_response(request: fastapi.Request, content: str):
 
 def _bearer_auth_401_response(request: fastapi.Request,
                               content: Dict[str, str],
-                              subject: Optional[str] = None,
-                              audit_detail: Optional[str] = None):
+                              subject: Optional[str] = None):
     """Return a 401 response for bearer token authentication failures.
 
     `subject` is the service account the token was verified to belong to,
     when it was rejected after verification (revoked, expired, user gone).
-    `audit_detail` replaces the response detail in the audit stamp when the
-    detail carries variable text (an exception message).
     """
     middleware_utils.mark_rejection(request,
                                     middleware_utils.REJECT_REASON_UNAUTHORIZED)
-    middleware_utils.mark_auth_rejection(request, audit_detail or
-                                         content['detail'], subject)
+    middleware_utils.mark_auth_rejection(request, content['detail'], subject)
     return fastapi.responses.JSONResponse(
         status_code=401,
         headers={
@@ -212,6 +215,58 @@ def _bearer_auth_401_response(request: fastapi.Request,
             'Cache-Control': 'no-store',
         },
         content=content)
+
+
+def _trusted_proxy_secret() -> Optional[bytes]:
+    """The shared front-proxy secret, or None when enforcement is off.
+
+    Set (by the Helm chart) only when authentication is enforced at the
+    ingress. Unset for local servers, deployments exposed without auth, and
+    deployments using the API server's built-in auth, which all keep the
+    legacy behavior.
+    """
+    secret = os.environ.get(server_constants.TRUSTED_PROXY_SECRET_ENV_VAR, '')
+    if not secret:
+        return None
+    return secret.encode('utf-8')
+
+
+def _is_trusted_proxy_request(request: fastapi.Request) -> bool:
+    """Whether the request is proven to originate from the front proxy.
+
+    True when enforcement is off. When on, only requests presenting the shared
+    secret in the proxy auth header — or the server's own internal requests —
+    are trusted; everything else reached the API server without passing the
+    front proxy, so identity headers it may carry are attacker-controlled.
+    """
+    secret = _trusted_proxy_secret()
+    if secret is None:
+        return True
+    if loopback.is_trusted_local_request(request):
+        return True
+    provided = request.headers.get(server_constants.TRUSTED_PROXY_AUTH_HEADER,
+                                   '')
+    if not provided:
+        return False
+    return hmac.compare_digest(provided.encode('utf-8'), secret)
+
+
+def _trusted_proxy_401_response(request: fastapi.Request):
+    """Return a 401 response for requests that bypassed the front proxy."""
+    middleware_utils.mark_rejection(request,
+                                    middleware_utils.REJECT_REASON_UNAUTHORIZED)
+    middleware_utils.mark_auth_rejection(
+        request, 'Request did not come through the authenticated front proxy.')
+    return fastapi.responses.JSONResponse(
+        status_code=401,
+        headers={
+            'Cache-Control': 'no-store',
+        },
+        content={
+            'detail': ('Authentication required: this API server only accepts '
+                       'requests through its authenticated ingress (or with a '
+                       'service account token / API server credentials).')
+        })
 
 
 def _find_basic_auth_user(username: str,
@@ -259,6 +314,7 @@ async def _try_set_basic_auth_user(request: fastapi.Request):
         return
     if user is not None:
         request.state.auth_user = user
+        request.state.auth_source = metrics_utils.AUTH_SOURCE_BASIC
 
 
 @middleware_utils.websocket_aware
@@ -284,8 +340,8 @@ class RBACMiddleware(middleware_utils.ASGIMiddleware):
         # request on this worker. Fails closed: a timeout is a retryable
         # 503, never an allow.
         try:
-            blocked = await db_lookup.call_with_deadline(
-                permission_service.check_endpoint_permission, auth_user.id,
+            decision = await db_lookup.call_with_deadline(
+                permission_service.authorize_endpoint, auth_user.id,
                 request.url.path, request.method)
         except asyncio.TimeoutError:
             logger.error('RBAC check timed out, path: %s', request.url.path)
@@ -293,12 +349,17 @@ class RBACMiddleware(middleware_utils.ASGIMiddleware):
         except exceptions.ConcurrentWorkerExhaustedError as e:
             logger.error(f'Concurrent worker exhausted during RBAC check: {e}')
             return db_lookup.worker_exhausted_response(request)
-        if blocked:
+        if decision.blocked:
             middleware_utils.mark_rejection(
                 request, middleware_utils.REJECT_REASON_FORBIDDEN)
             return fastapi.responses.JSONResponse(
                 status_code=403, content={'detail': 'Forbidden'})
         middleware_utils.mark_rbac_allowed(request, auth_user.id)
+        # So scheduling this request reuses the decision instead of asking the
+        # permission authorizer again (`executor._may_skip_workspace_check`).
+        workspace_access.record_skip_decision(auth_user.id, request.url.path,
+                                              request.method,
+                                              decision.skip_workspace_check)
 
         return None
 
@@ -331,7 +392,8 @@ def _strip_jwt_padding(jwt_token: str) -> str:
         segment.rstrip('=') for segment in jwt_token.strip().split('.'))
 
 
-def _extract_identity_from_jwt(jwt_token: str, claim: str) -> Optional[str]:
+def _extract_identity_from_jwt(
+        jwt_token: str, claim: str) -> Tuple[Optional[str], Optional[str]]:
     """Extract identity claim from a JWT token without verification.
 
     This is for trusted proxy scenarios where the external proxy has already
@@ -342,7 +404,8 @@ def _extract_identity_from_jwt(jwt_token: str, claim: str) -> Optional[str]:
         claim: The claim name to extract (e.g., 'email', 'sub').
 
     Returns:
-        The claim value if found, None otherwise.
+        (claim value, None) if found, otherwise (None, the reason the token
+        is unusable, one of the metrics_utils.AUTH_PROXY_HEADER_* values).
     """
     try:
         # Trusted proxy scenario - skip all verification since the proxy
@@ -353,38 +416,54 @@ def _extract_identity_from_jwt(jwt_token: str, claim: str) -> Optional[str]:
                                    'verify_exp': False,
                                    'verify_aud': False,
                                })
-        return payload.get(claim)
     except pyjwt.exceptions.DecodeError as e:
         # The proxy set the header but it cannot be parsed, so the request
         # proceeds without an identity. That must not be silent.
         logger.warning(f'Failed to decode JWT from header: {e}')
-        return None
+        return None, metrics_utils.AUTH_PROXY_HEADER_JWT_DECODE_ERROR
     except Exception as e:  # pylint: disable=broad-except
         logger.warning(f'Unexpected error decoding JWT: {e}')
-        return None
+        return None, metrics_utils.AUTH_PROXY_HEADER_JWT_DECODE_ERROR
+    identity = payload.get(claim)
+    if not identity:
+        logger.warning(f'JWT from header has no usable {claim!r} claim')
+        return None, metrics_utils.AUTH_PROXY_HEADER_JWT_CLAIM_MISSING
+    return identity, None
 
 
 def _extract_user_from_header(
     request: fastapi.Request,
     proxy_config: server_config.ExternalProxyConfig,
+    count_unusable: bool = False,
 ) -> Optional[models.User]:
     """Extract user identity from request header.
 
     Supports both plaintext headers (e.g., X-Auth-Request-Email) and
-    JWT-encoded headers.
+    JWT-encoded headers. With count_unusable, a header that is present but
+    yields no identity is counted in the unusable-header metric.
     """
     if proxy_config.header_name not in request.headers:
         return None
 
     header_value = request.headers[proxy_config.header_name]
 
-    if proxy_config.header_format == 'jwt':
-        user_name = _extract_identity_from_jwt(header_value,
-                                               proxy_config.jwt_identity_claim)
+    user_name: Optional[str]
+    unusable_reason: Optional[str]
+    if not header_value:
+        user_name, unusable_reason = None, metrics_utils.AUTH_PROXY_HEADER_EMPTY
+    elif proxy_config.header_format == 'jwt':
+        user_name, unusable_reason = _extract_identity_from_jwt(
+            header_value, proxy_config.jwt_identity_claim)
     else:
-        user_name = header_value
+        user_name, unusable_reason = header_value, None
 
     if not user_name:
+        if count_unusable:
+            middleware_utils.record_safely(
+                'an unusable auth proxy header',
+                middleware_utils.increment,
+                metrics_utils.SKY_APISERVER_AUTH_PROXY_HEADER_UNUSABLE_TOTAL,
+                reason=unusable_reason)
         return None
 
     # MD5 only derives a stable user id from the (non-secret) user name;
@@ -432,6 +511,7 @@ def _generate_auth_token(request: fastapi.Request) -> str:
 
 @middleware_utils.websocket_aware
 class InitializeRequestAuthUserMiddleware(middleware_utils.ASGIMiddleware):
+    """Resets the per-request auth state the auth middlewares fill in."""
 
     async def on_request(self, request: fastapi.Request):
         # Make sure that request.state.auth_user is set. Otherwise, we may get a
@@ -440,6 +520,8 @@ class InitializeRequestAuthUserMiddleware(middleware_utils.ASGIMiddleware):
         # The service account behind an impersonated request, see
         # ImpersonationMiddleware.
         request.state.impersonator = None
+        # Which middleware set auth_user, for SKY_APISERVER_REQUEST_AUTH_TOTAL.
+        request.state.auth_source = None
         return None
 
 
@@ -452,7 +534,7 @@ class BasicAuthMiddleware(middleware_utils.ASGIMiddleware):
         if request.state.auth_user is not None:
             return None
 
-        if loopback.is_loopback_request(request):
+        if loopback.is_trusted_local_request(request):
             return None
 
         if request.url.path.startswith('/api/health'):
@@ -497,6 +579,7 @@ class BasicAuthMiddleware(middleware_utils.ASGIMiddleware):
         if user is None:
             return _basic_auth_401_response(request, 'Invalid credentials')
         request.state.auth_user = user
+        request.state.auth_source = metrics_utils.AUTH_SOURCE_BASIC
 
         return None
 
@@ -700,6 +783,7 @@ class BearerTokenMiddleware(middleware_utils.ASGIMiddleware):
             auth_user = models.User(id=user_id,
                                     name=user_name or user_info.name)
             request.state.auth_user = auth_user
+            request.state.auth_source = metrics_utils.AUTH_SOURCE_BEARER
 
             logger.debug(f'Authenticated service account: {user_id}')
 
@@ -723,12 +807,19 @@ class BearerTokenMiddleware(middleware_utils.ASGIMiddleware):
             logger.error(f'Service account auth unavailable: {e}')
             return db_lookup.jwt_secret_unavailable_response(request)
         except Exception as e:  # pylint: disable=broad-except
+            # A 500: the token was never judged, so a 401 would send the
+            # caller to re-login (and audit a credential failure), and a 503
+            # would make the client wait out a bug for its 503 retry budget.
             logger.error(f'Service account authentication failed: {e}',
                          exc_info=True)
-            return _bearer_auth_401_response(
-                request,
-                {'detail': f'Service account authentication failed: {str(e)}'},
-                audit_detail='Service account authentication failed')
+            middleware_utils.mark_rejection(
+                request, middleware_utils.REJECT_REASON_UNHANDLED_EXCEPTION)
+            return fastapi.responses.JSONResponse(
+                status_code=500,
+                headers={'Cache-Control': 'no-store'},
+                content={
+                    'detail': f'Service account authentication failed: {e}'
+                })
 
         return None
 
@@ -796,6 +887,82 @@ class ImpersonationMiddleware(middleware_utils.ASGIMiddleware):
 
 
 @middleware_utils.websocket_aware
+class TrustedProxyAuthMiddleware(middleware_utils.ASGIMiddleware):
+    """Reject anonymous requests that did not pass the front proxy.
+
+    Only active when the trusted-proxy secret is configured (the Helm chart
+    sets it when authentication is enforced at the ingress). In that mode an
+    anonymous request that lacks the proxy secret bypassed the ingress (e.g.,
+    a pod in the cluster reaching the ClusterIP Service directly), where the
+    legacy behavior would treat it as admin. It is rejected here instead.
+
+    Unaffected: requests authenticated by a service account token or the
+    built-in auth (auth_user is set by then — this middleware runs after all
+    auth middlewares), requests carrying the proxy secret (they passed the
+    ingress, which authenticated them), the server's own internal requests,
+    and /api/health, which stays reachable anonymously for probes.
+
+    With the secret unset (local servers, no-auth deployments, built-in
+    server auth) this middleware passes everything through, preserving the
+    legacy behavior exactly.
+    """
+
+    async def on_request(self, request: fastapi.Request):
+        if _trusted_proxy_secret() is None:
+            return None
+        if request.state.auth_user is not None:
+            # Authenticated by a bearer token, built-in auth, or a verified
+            # proxy identity header.
+            return None
+        if _is_trusted_proxy_request(request):
+            # Passed the front proxy (verified secret) or internal.
+            return None
+        if request.url.path.startswith('/api/health'):
+            return None
+        return _trusted_proxy_401_response(request)
+
+
+# Reachable without an identity on a server that rejects anonymous requests:
+# health checks, unchanged (a proxy may exempt them from auth, so marking them
+# anonymous would tell logged-in clients to log in), and the CLI login poll
+# (bound to its PKCE verifier).
+_ANONYMOUS_ALLOWED_PATHS = ('/api/health', '/api/v1/auth/token')
+
+
+@middleware_utils.websocket_aware
+class AnonymousRequestMiddleware(middleware_utils.ASGIMiddleware):
+    """Reject requests without an identity on an external proxy server.
+
+    See `server_config.rejects_anonymous_requests`. Innermost, so every core
+    and plugin authentication middleware has had its chance to set auth_user.
+    Unaffected: the server's own internal requests, and paths an auth
+    middleware marked as allowed anonymously (`anonymous_user`).
+    """
+
+    async def on_request(self, request: fastapi.Request):
+        if (request.state.auth_user is not None or
+                getattr(request.state, 'anonymous_user', False) or
+                not server_config.rejects_anonymous_requests() or
+                loopback.is_trusted_local_request(request)):
+            return None
+        if request.url.path in _ANONYMOUS_ALLOWED_PATHS:
+            return None
+        middleware_utils.mark_rejection(
+            request, middleware_utils.REJECT_REASON_UNAUTHORIZED)
+        middleware_utils.mark_auth_rejection(
+            request, 'Request without an identity on an external proxy '
+            'server.')
+        return fastapi.responses.JSONResponse(
+            status_code=401,
+            headers={'Cache-Control': 'no-store'},
+            content={
+                'detail': ('Authentication required: log in through the '
+                           'authenticating proxy, or use a service account '
+                           'token.')
+            })
+
+
+@middleware_utils.websocket_aware
 class AuthProxyMiddleware(middleware_utils.ASGIMiddleware):
     """Middleware to handle external auth proxy.
 
@@ -818,7 +985,20 @@ class AuthProxyMiddleware(middleware_utils.ASGIMiddleware):
         if not self.config.enabled:
             return None
 
-        auth_user = _extract_user_from_header(request, self.config)
+        # With the trusted-proxy secret configured, the identity header is
+        # only honored on requests proven to come from the front proxy (or
+        # internal): a request that reached the API server directly could
+        # carry a spoofed header and must not mint an identity.
+        if (_trusted_proxy_secret() is not None and
+                not _is_trusted_proxy_request(request)):
+            return None
+
+        # A header next to an already-authenticated identity is ignored
+        # below, so it is not an unusable one.
+        auth_user = _extract_user_from_header(
+            request,
+            self.config,
+            count_unusable=request.state.auth_user is None)
 
         if request.state.auth_user is not None:
             # Previous middleware is trusted more than this middleware.  For
@@ -849,6 +1029,8 @@ class AuthProxyMiddleware(middleware_utils.ASGIMiddleware):
                 logger.error(f'Concurrent worker exhausted during auth proxy '
                              f'user upsert: {e}')
                 return db_lookup.worker_exhausted_response(request)
+            except exceptions.UserIdConflictError as e:
+                return db_lookup.user_id_conflict_response(e, request)
             # Same deadline as the upsert above; see the helper for why a new
             # user's seed is awaited while a returning one's repair is queued.
             failed = await db_lookup.ensure_role_for_authenticated_user(
@@ -859,6 +1041,7 @@ class AuthProxyMiddleware(middleware_utils.ASGIMiddleware):
         # Store user info in request.state for access by GET endpoints
         if auth_user is not None:
             request.state.auth_user = auth_user
+            request.state.auth_source = metrics_utils.AUTH_SOURCE_PROXY_HEADER
 
         return None
 
@@ -1368,7 +1551,7 @@ class APIVersionMiddleware(middleware_utils.ASGIMiddleware):
     async def on_request(self, request: fastapi.Request):
         workspace_access.set_request_endpoint(request.url.path, request.method)
         loopback.set_request_from_loopback(
-            loopback.is_loopback_request(request))
+            loopback.is_trusted_local_request(request))
         version_info = versions.check_compatibility_at_server(request.headers)
         # Bypass version handling for backward compatibility with clients prior
         # to v0.11.0, the client will check the version in the body of
@@ -1400,7 +1583,11 @@ class APIVersionMiddleware(middleware_utils.ASGIMiddleware):
             versions.get_local_readable_version())
 
 
-app = fastapi.FastAPI(debug=True, lifespan=lifespan)
+# api_reference serves the documentation pages instead of FastAPI's own.
+app = fastapi.FastAPI(debug=True,
+                      lifespan=lifespan,
+                      docs_url=None,
+                      redoc_url=None)
 # Middleware wraps in the order defined here. E.g., given
 #   app.add_middleware(Middleware1)
 #   app.add_middleware(Middleware2)
@@ -1419,6 +1606,11 @@ app.add_middleware(APIVersionMiddleware)
 # RBACMiddleware must precede all the auth middleware, so it can access
 # request.state.auth_user.
 app.add_middleware(RBACMiddleware)
+# TrustedProxyAuthMiddleware wraps RBACMiddleware: added after it, it runs on
+# the request path after every auth middleware has had its chance to set
+# auth_user (they are all added later), and can reject anonymous requests
+# that bypassed the front proxy before RBAC sees them.
+app.add_middleware(TrustedProxyAuthMiddleware)
 # ImpersonationMiddleware sits between RBACMiddleware and all the auth
 # middleware: it needs the authenticated caller, and RBAC must check the
 # impersonated user.
@@ -1474,6 +1666,11 @@ if __name__ == 'sky.server.server':
         plugins.ExtensionContext(context=plugins.PluginContext.UVICORN,
                                  app=app))
 
+# Appended, not added: innermost, inside every plugin middleware above, so it
+# sees the identity plugin authentication sets.
+app.user_middleware.append(
+    starlette.middleware.Middleware(AnonymousRequestMiddleware))
+
 # The metrics middleware must be the OUTERMOST middleware, so it is added
 # after every core and plugin middleware: it counts the response the client
 # actually receives, including the 401/403/503s the authentication, RBAC,
@@ -1504,6 +1701,7 @@ app.include_router(ssh_node_pools_rest.router,
                    prefix='/ssh_node_pools',
                    tags=['ssh_node_pools'])
 app.include_router(recipes_rest.router, prefix='/recipes', tags=['recipes'])
+app.include_router(api_reference_rest.router)
 # increase the resource limit for the server
 soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
 resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
@@ -1705,18 +1903,22 @@ async def enabled_clouds(request: fastapi.Request,
 
 @app.get('/enabled_clouds/batch')
 async def enabled_clouds_batch(request: fastapi.Request,
-                               workspaces: str = '',
+                               workspaces: Optional[str] = None,
                                expand: bool = False) -> None:
-    """Gets enabled clouds for multiple workspaces in a single request."""
-    workspace_list = [w.strip() for w in workspaces.split(',') if w.strip()]
+    """Gets enabled clouds for multiple workspaces in a single request.
+
+    Omitting `workspaces` means every workspace visible to the caller, so the
+    URL does not grow with the number of workspaces.
+    """
+    workspace_list = None if workspaces is None else [
+        w.strip() for w in workspaces.split(',') if w.strip()
+    ]
     # API-layer authorization: filter out workspaces the caller cannot access
     # before the request reaches the core function (defense-in-depth).
     auth_user = request.state.auth_user
     if auth_user is not None and workspace_list:
         # Visibility, not usability: reporting a workspace's enabled clouds is a
-        # read, so a read-only-visible workspace must survive this filter (the
-        # dashboard asks for every workspace it can see at once, and dropping
-        # one would fail the whole batch).
+        # read, so a read-only-visible workspace must survive this filter.
         workspace_list = list(await context_utils.to_thread_with_executor(
             None,
             permission.permission_service.get_accessible_workspace_names,
@@ -2190,18 +2392,38 @@ def _on_disk_bytes(members: List[zipfile.ZipInfo]) -> int:
 def _admit_extraction(members: List[zipfile.ZipInfo], target_dir: pathlib.Path):
     """Refuses an extraction that would not fit, and holds its space.
 
+    Before refusing, it asks the local disk GC to make room, e.g. by
+    deleting debug logs of finished requests, if the destination counts
+    against this container's ephemeral storage. An extraction larger than
+    the whole allowance is refused without deleting anything, since no
+    amount of room would admit it.
+
     The space stays reserved for as long as the extraction is writing, so
     a concurrent one measures against what is left rather than against
     the same free space.
     """
     needed = _on_disk_bytes(members)
-    available = local_disk.available_for_path(str(target_dir))
-    if available is not None and needed > available:
+    room = local_disk.room_for_path(str(target_dir))
+    if room is not None and room.allowance_bytes is not None:
+        if needed > room.allowance_bytes:
+            raise fastapi.HTTPException(
+                status_code=507,
+                detail=(f'Extracting this upload needs {_gb(needed)} of '
+                        f'disk under {target_dir}, more than the '
+                        f'{_gb(room.allowance_bytes)} this server allows '
+                        'for local data. Upload fewer or smaller files.'))
+        # The headroom is negative when use is already over the allowance,
+        # so the shortfall also covers that overage.
+        if (needed > room.available_bytes and
+                local_disk_gc.reclaim(needed - room.headroom_bytes) > 0):
+            room = local_disk.room_for_path(str(target_dir))
+    if room is not None and needed > room.available_bytes:
         raise fastapi.HTTPException(
             status_code=507,
             detail=(f'Extracting this upload needs {_gb(needed)} of disk '
-                    f'under {target_dir}, but only {_gb(available)} is '
-                    'available there. Upload fewer or smaller files.'))
+                    f'under {target_dir}, but only '
+                    f'{_gb(room.available_bytes)} is available there. Upload '
+                    'fewer or smaller files.'))
     with local_disk.reserve(needed):
         yield
 
@@ -2597,16 +2819,16 @@ async def launch(launch_body: payloads.LaunchBody,
     """Launches a cluster or task."""
     request_id = request.state.request_id
     # Only the jobs and serve controllers set these, and they always call a
-    # co-located server over loopback. From anyone else they would let the
-    # caller pick the admin policy request name and the provisioning path.
+    # co-located server. From anyone else they would let the caller pick the
+    # admin policy request name and the provisioning path.
     if ((launch_body.is_launched_by_jobs_controller or
          launch_body.is_launched_by_sky_serve_controller or
          launch_body.extra_launch_context) and
-            not loopback.is_loopback_request(request)):
+            not loopback.is_trusted_local_request(request)):
         peer = request.client.host if request.client else None
         logger.warning(f'Rejected launch request {request_id} for cluster '
                        f'{launch_body.cluster_name!r} from {peer}: '
-                       'controller-only fields set by a non-loopback caller.')
+                       'controller-only fields set by a non-local caller.')
         raise fastapi.HTTPException(
             status_code=403,
             detail='Controller-only launch fields are not accepted from '
@@ -3581,7 +3803,8 @@ async def api_status(
     fields: Optional[List[str]] = fastapi.Query(
         None,
         description=('Fields to get. If None, get all fields except '
-                     'return_value and error. Ignored if request_ids is set.')),
+                     'return_value, error and request_body. Ignored if '
+                     'request_ids is set.')),
     cluster_name: Optional[str] = fastapi.Query(
         None, description='Filter requests by cluster name.'),
 ) -> Union[List[payloads.RequestPayload], fastapi.Response]:
@@ -3765,12 +3988,15 @@ async def list_plugins() -> Dict[str, List[Dict[str, Any]]]:
     # response_model_exclude_unset omits unset fields
     # in the response JSON.
     response_model_exclude_unset=True)
-async def health(request: fastapi.Request) -> responses.APIHealthResponse:
+async def health(request: fastapi.Request,
+                 response: fastapi.Response) -> responses.APIHealthResponse:
     """Checks the health of the API server.
 
     Returns:
         responses.APIHealthResponse: The health response.
     """
+    response.headers.append('Link',
+                            api_reference_urls.catalog_link('/api/health'))
     user = request.state.auth_user
     server_status = common.ApiServerStatus.HEALTHY
     if getattr(request.state, 'anonymous_user', False):
@@ -4810,6 +5036,22 @@ def _bootstrap_jwt_secret() -> None:
             exc_info=True)
 
 
+def _init_internal_auth(deploy: bool, host: str, port: int) -> None:
+    """Export the internal auth token, its port and whether the server is
+    local-only.
+
+    The token is stored in the database once and reused, so controllers that
+    outlive a server restart keep a valid one, and replicas sharing a database
+    agree on it.
+    """
+    internal_token = global_user_state.get_or_set_system_config(
+        _INTERNAL_AUTH_TOKEN_DB_KEY, secrets.token_urlsafe(32))
+    os.environ[constants.ENV_VAR_INTERNAL_AUTH_TOKEN] = internal_token
+    os.environ[constants.ENV_VAR_INTERNAL_AUTH_PORT] = str(port)
+    local_only = not common.mount_containment_enforced(deploy, host)
+    os.environ[constants.ENV_VAR_SERVER_LOCAL_ONLY] = '1' if local_only else '0'
+
+
 if __name__ == '__main__':
     # Raise the websockets library header limits before importing uvicorn.
     # The env vars are read by websockets.http11 and websockets.legacy.http
@@ -4861,6 +5103,17 @@ if __name__ == '__main__':
     # capture_clean_server_env().
     exec_auth_cache.install()
 
+    # Initialize global user state db
+    db_utils.set_max_connections(1)
+    # Fail with install hint before ORM init (not TypeError on missing SA).
+    sqlalchemy_deps.require_server_dependencies()
+    logger.info('Initializing database engine')
+    global_user_state.initialize_and_get_db()
+    logger.info('Database engine initialized')
+    # Before plugins load, so processes they spawn (plugin daemons) inherit it
+    # too, and before any worker, controller or capture_clean_server_env().
+    _init_internal_auth(cmd_args.deploy, cmd_args.host, cmd_args.port)
+
     # Always load plugin in main process, an edge case is that the main process
     # will also run uvicorn server when num_worker=1 and then the plugins will
     # be installed twice in main process (second time with the uvicorn app).
@@ -4872,13 +5125,6 @@ if __name__ == '__main__':
     # that it is shown only when the API server is started.
     usage_lib.maybe_show_privacy_policy()
 
-    # Initialize global user state db
-    db_utils.set_max_connections(1)
-    # Fail with install hint before ORM init (not TypeError on missing SA).
-    sqlalchemy_deps.require_server_dependencies()
-    logger.info('Initializing database engine')
-    global_user_state.initialize_and_get_db()
-    logger.info('Database engine initialized')
     # Initialize request db
     requests_lib.reset_db_and_logs()
     # Restore the server user hash
@@ -4940,7 +5186,8 @@ if __name__ == '__main__':
     config = server_config.compute_server_config(
         cmd_args.deploy,
         max_db_connections,
-        reserved_memory_mb=reserved_memory_mb)
+        reserved_memory_mb=reserved_memory_mb,
+        check_min_pools_fit=True)
 
     num_workers = config.num_server_workers
 
@@ -4966,6 +5213,9 @@ if __name__ == '__main__':
                 background.create_task(metrics.multiproc_reaper_daemon()))
         global_tasks.append(
             background.create_task(requests_lib.requests_gc_daemon()))
+        # Per server: each one has its own local disk.
+        global_tasks.append(
+            background.create_task(local_disk_gc.local_disk_gc_daemon()))
         global_tasks.append(
             background.create_task(
                 global_user_state.cluster_event_retention_daemon()))

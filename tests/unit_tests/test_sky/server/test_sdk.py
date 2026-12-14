@@ -1324,6 +1324,7 @@ class MockRetryContext:
     def __init__(self, line_processed: int = 0, progress_count: int = 0):
         self.line_processed = line_processed
         self.progress_count = progress_count
+        self.furthest_line = -1
 
 
 def test_stream_response_non_resumable():
@@ -1604,6 +1605,69 @@ def test_stream_response_resumable_retry_skips_replayed_lines():
     ctx = captured_context['ctx']
     assert ctx.line_processed == 5
     assert ctx.progress_count == 7
+
+
+@pytest.mark.parametrize('resumable', [True, False])
+def test_stream_response_replay_of_finished_request_is_not_progress(resumable):
+    """A finished request whose /api/get keeps failing must exhaust the retry
+    budget. Each retry replays its whole log, and counting that replay as
+    progress used to reset the budget forever, e.g. for a request interrupted
+    by a server restart."""
+    output_stream = io.StringIO()
+    get_calls = 0
+
+    def decode_side_effect(_response, relay_rich_status=False):
+        # The stream of a finished request: its log, then a clean end.
+        yield 'Line 1\n'
+        yield 'Line 2\n'
+
+    def get_side_effect(_request_id):
+        nonlocal get_calls
+        get_calls += 1
+        if get_calls > 10:
+            return 'retried-forever'
+        raise exceptions.RequestInterruptedError('interrupted by a restart')
+
+    @server_rest.retry_transient_errors(max_retries=3, initial_backoff=0.01)
+    def streaming_call():
+        return client_sdk.stream_response(request_id='test_request_id',
+                                          response=mock.MagicMock(),
+                                          output_stream=output_stream,
+                                          resumable=resumable)
+
+    with mock.patch('sky.utils.rich_utils.decode_rich_status',
+                    side_effect=decode_side_effect):
+        with mock.patch('sky.client.sdk.get', side_effect=get_side_effect):
+            with mock.patch('time.sleep'):
+                with pytest.raises(exceptions.RequestInterruptedError):
+                    streaming_call()
+
+    # The first attempt printed new lines, so it does not count against the
+    # budget; the three replays that follow do.
+    assert get_calls == 4
+    # A non-resumable stream prints its whole log on every attempt.
+    assert output_stream.getvalue() == 'Line 1\nLine 2\n' * (1 if resumable else
+                                                             4)
+
+
+def test_stream_response_first_clean_end_without_lines_is_progress():
+    """A first stream that ends on its own with only heartbeats is not a
+    replay: its progress must stand, as it did before replays stopped
+    counting."""
+    retry_context = MockRetryContext()
+
+    with mock.patch('sky.utils.rich_utils.decode_rich_status',
+                    return_value=[None, None]):
+        with mock.patch('sky.server.rest.get_retry_context',
+                        return_value=retry_context):
+            with mock.patch('sky.client.sdk.get', return_value='ok'):
+                assert client_sdk.stream_response(
+                    request_id='test_request_id',
+                    response=mock.MagicMock(),
+                    output_stream=io.StringIO()) == 'ok'
+
+    assert retry_context.progress_count == 2
+    assert retry_context.furthest_line == 0
 
 
 def test_stream_response_no_request_id():

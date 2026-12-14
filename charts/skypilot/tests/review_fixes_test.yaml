@@ -1,0 +1,119 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/helm-unittest/helm-unittest/main/schema/helm-testsuite.json
+# Findings from the adversarial review of the GHSA-rq7v-xgc4-gcx9 fix.
+suite: review_fixes_test
+release:
+  name: r
+  namespace: ns
+templates:
+  - templates/networkpolicy.yaml
+  - templates/ingress.yaml
+  - templates/NOTES.txt
+set:
+  apiService.skipResourceCheck: true
+tests:
+  # ---- NetworkPolicy must not default-allow the unauthenticated bundled controller in external-proxy mode ----
+  - it: refuses a NetworkPolicy for an external proxy that names no source
+    template: templates/networkpolicy.yaml
+    set:
+      auth.externalProxy.enabled: true
+      networkPolicy.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "does not authenticate users, so it is not allowed to reach the API server by default"
+
+  - it: does not allow the bundled controller when the external proxy is listed explicitly
+    template: templates/networkpolicy.yaml
+    set:
+      auth.externalProxy.enabled: true
+      networkPolicy.enabled: true
+      networkPolicy.extraFrom:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+    asserts:
+      - lengthEqual:
+          path: spec.ingress[0].from
+          count: 1
+      - equal:
+          path: spec.ingress[0].from[0].ipBlock.cidr
+          value: 10.0.0.0/8
+      - notExists:
+          path: spec.ingress[0].from[0].podSelector
+
+  - it: allows the bundled controller again once a shared secret protects the API server
+    template: templates/networkpolicy.yaml
+    set:
+      auth.externalProxy.enabled: true
+      auth.externalProxy.upstreamSecretName: my-gateway-secret
+      networkPolicy.enabled: true
+    asserts:
+      - equal:
+          path: spec.ingress[0].from[0].podSelector.matchLabels["app.kubernetes.io/name"]
+          value: ingress-nginx
+
+  # ---- cert-manager annotations stay on the main Ingress ----
+  - it: keeps cert-manager annotations off the second Ingress
+    template: templates/ingress.yaml
+    set:
+      ingress.authCredentials: "u:$apr1$abc$defghijklmnopqrstuvwx"
+      ingress.unified: true
+      grafana.enabled: true
+      ingress.host: x.example.com
+      ingress.tls.enabled: true
+      ingress.annotations:
+        cert-manager.io/cluster-issuer: le
+        acme.cert-manager.io/http01-edit-in-place: "true"
+        example.com/keep: "yes"
+    asserts:
+      - equal:
+          path: metadata.annotations["cert-manager.io/cluster-issuer"]
+          value: le
+        documentIndex: 0
+      - notExists:
+          path: metadata.annotations["cert-manager.io/cluster-issuer"]
+        documentIndex: 1
+      - notExists:
+          path: metadata.annotations["acme.cert-manager.io/http01-edit-in-place"]
+        documentIndex: 1
+      - equal:
+          path: metadata.annotations["example.com/keep"]
+          value: "yes"
+        documentIndex: 1
+
+  # ---- warnings ----
+  - it: does not warn about direct access when the ingress secret already protects the server
+    template: templates/NOTES.txt
+    set:
+      auth.externalProxy.enabled: true
+      ingress.authCredentials: "u:$apr1$abc$defghijklmnopqrstuvwx"
+    asserts:
+      - notMatchRegexRaw:
+          pattern: "auth.externalProxy is enabled, but nothing stops a pod"
+
+  - it: warns when the ingress shared-secret check is switched off
+    template: templates/NOTES.txt
+    set:
+      ingress.authCredentials: "u:$apr1$abc$defghijklmnopqrstuvwx"
+      ingress.upstreamAuthEnabled: false
+    asserts:
+      - matchRegexRaw:
+          pattern: "ingress.upstreamAuthEnabled=false: the API server accepts requests that"
+
+  - it: does not warn about the switched-off check when a NetworkPolicy is enabled
+    template: templates/NOTES.txt
+    set:
+      ingress.authCredentials: "u:$apr1$abc$defghijklmnopqrstuvwx"
+      ingress.upstreamAuthEnabled: false
+      networkPolicy.enabled: true
+    asserts:
+      - notMatchRegexRaw:
+          pattern: "ingress.upstreamAuthEnabled=false: the API server accepts"
+
+  # ---- validation ----
+  - it: rejects an invalid Secret name
+    template: templates/NOTES.txt
+    set:
+      auth.externalProxy.enabled: true
+      auth.externalProxy.upstreamSecretName: "Bad_Name"
+    asserts:
+      - failedTemplate:
+          errorPattern: "valid Kubernetes Secret name"

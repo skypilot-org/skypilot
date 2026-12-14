@@ -70,7 +70,7 @@ _GCLOUD_INSTALLATION_LOG = '~/.sky/logs/gcloud_installation.log'
 # pyOpenSSL >= 24.3.0 compatibility (OpenSSL.crypto.sign was removed in
 # pyOpenSSL 24.3.0).
 # https://cloud.google.com/sdk/docs/release-notes#56700_2026-05-05
-_GCLOUD_VERSION = '594.0.1'
+_GCLOUD_VERSION = '595.0.0'
 # Need to be run with /bin/bash
 # We factor out the installation logic to keep it align in both spot
 # controller and cloud stores.

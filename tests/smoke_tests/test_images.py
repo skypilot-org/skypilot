@@ -767,6 +767,11 @@ def private_docker_registry_setup(request):
     docker_server = request.param['docker_server']
     full_image_name = request.param['full_image_name']
 
+    if not docker_server:
+        # The test skips itself too, but this fixture runs first.
+        pytest.skip('Skipping test as docker registry environment variables '
+                    'are not set')
+
     # Dynamically get passwords for cloud providers
     if 'ecr' in docker_server:
         # Get ECR login password
@@ -797,7 +802,6 @@ def private_docker_registry_setup(request):
 
 
 @pytest.mark.no_azure
-@pytest.mark.no_kubernetes
 @pytest.mark.no_shadeform
 @pytest.mark.no_slurm  # Slurm does not support private docker registries yet
 @pytest.mark.parametrize(
@@ -836,6 +840,19 @@ def private_docker_registry_setup(request):
             'full_image_name':
                 os.environ.get('PRIVATE_REGISTRY_TEST_AWS_ECR_FULL_IMAGE_NAME')
         }, 'aws'),
+        # Kubernetes with docker.io registry: the nodes have no access of
+        # their own, so the pull only works through the per-cluster image
+        # pull secret.
+        ({
+            'docker_username':
+                os.environ.get('PRIVATE_REGISTRY_TEST_DOCKER_USERNAME'),
+            'docker_password':
+                os.environ.get('PRIVATE_REGISTRY_TEST_DOCKER_PASSWORD'),
+            'docker_server':
+                os.environ.get('PRIVATE_REGISTRY_TEST_DOCKER_SERVER'),
+            'full_image_name':
+                os.environ.get('PRIVATE_REGISTRY_TEST_DOCKER_FULL_IMAGE_NAME')
+        }, 'kubernetes'),
     ],
     indirect=['private_docker_registry_setup'])
 def test_private_docker_registry(generic_cloud,

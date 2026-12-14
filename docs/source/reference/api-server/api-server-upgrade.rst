@@ -6,6 +6,7 @@ Upgrades and High Availability
 This page covers how to keep a remote SkyPilot API server resilient and up to date:
 
 * :ref:`api-server-ha` — back the API server with an external PostgreSQL database for production deployments
+* :ref:`sky-api-server-breaking-changes` — changes to check before upgrading an API server
 * :ref:`sky-api-server-helm-upgrade` — upgrade a Helm-deployed API server gracefully
 * :ref:`sky-api-server-vm-upgrade` — upgrade an API server deployed on a VM
 
@@ -270,12 +271,61 @@ The SQLite files are left as they were, so to go back to SQLite:
 
 Anything written while the API server ran on PostgreSQL is not carried back. To retry the migration, recreate the database so that it is empty.
 
+.. _sky-api-server-breaking-changes:
+
+Breaking changes
+----------------
+
+Check these before upgrading an API server, whether it is deployed with Helm or on a VM. Changes are grouped by the release that introduced them. Check the section for every release you upgrade across (for example, from 0.14.x to 0.16.0, check 0.15.0 and 0.16.0).
+
+Upgrading to 0.15.0
+~~~~~~~~~~~~~~~~~~~
+
+For deployments with Helm, chart version 0.15.0 also refuses to install or upgrade without authentication; see :ref:`Upgrade API server deployed with Helm <sky-api-server-helm-upgrade>`.
+
+.. warning::
+
+  **Breaking change in 0.15.0: connections from the API server's own host must authenticate.** On an API server started with ``--deploy`` (as the Helm chart does) or bound to an address other than loopback, a connection from ``127.0.0.1`` without proxy headers such as ``X-Forwarded-For`` used to skip the API server's authentication. It now goes through the same checks as any other request. This affects, for example, ``kubectl port-forward`` to the API server pod, a reverse proxy or sidecar on the same host, and scripts run on the API server's host.
+
+  Before upgrading, make these clients send credentials, such as a :ref:`service account token <service-accounts>`. Even with credentials, they are now treated as remote clients: the API server ignores the environment variables they send (such as ``SKYPILOT_CONFIG``) and their config for server-owned settings (such as ``kubernetes.allowed_contexts``). Set these on the API server instead. Requests the API server makes to itself (its workers and controllers) and health checks are unaffected. A local API server started by ``sky api start`` without ``--deploy`` on a loopback address is also unaffected: it is meant for a single user, so a connection from its own host without proxy headers still skips authentication, even when authentication is enabled.
+
+.. warning::
+
+  **Breaking change in 0.15.0: requests without an identity are rejected with an external proxy.** When the API server's ``server.yaml`` sets ``auth.external_proxy.enabled: true`` (e.g., :ref:`auth.externalProxy <helm-values-auth-externalProxy>` or OAuth2 Proxy on the ingress), a request that carries no identity header, service account token or other credentials now gets ``401``. Previously it was treated as an administrator. Health checks and the server's own internal requests are unaffected.
+
+  If clients or automation reach the API server without an identity, move them to :ref:`service account tokens <service-accounts>` before upgrading. To keep the old behavior and accept the risk until then, set ``SKYPILOT_SERVER_EXTERNAL_PROXY_ALLOW_ANONYMOUS=true`` in the API server's environment (e.g., with :ref:`apiService.extraEnvs <helm-values-apiService-extraEnvs>`) before upgrading; older versions ignore it. Remove it once every client sends an identity.
+
+.. warning::
+
+  **Breaking change in 0.15.0: new users get the** ``user`` **role by default.** When :ref:`rbac.default_role <config-yaml-rbac-default-role>` is not set, users that the API server authenticates (through SSO, an auth proxy or the API server's own basic auth) now get the ``user`` role on their first request, and service accounts created without a role get ``user`` when they are created. Previously they got ``admin``. Existing users keep their roles.
+
+  If no user or service account that can still log in holds ``admin``, the first new user who logs in through an auth proxy or OAuth2 Proxy gets ``admin``. To keep giving every new user ``admin``, set ``rbac.default_role: admin`` in the API server's config before upgrading.
+
 .. _sky-api-server-helm-upgrade:
 
 Upgrade API server deployed with Helm
 -------------------------------------
 
 With :ref:`Helm deployement <sky-api-server-deploy>`, it is possible to :ref:`upgrade the SkyPilot API server gracefully<sky-api-server-graceful-upgrade>` without causing client-side error with the steps below.
+
+.. warning::
+
+  **Breaking change in 0.15.0: the chart now requires authentication.** Starting with chart version 0.15.0, ``helm install``, ``helm upgrade`` (including ``--reuse-values``) and ``helm template`` fail with ``No authentication is configured for the SkyPilot API server`` when none of these is set: ``ingress.authCredentials`` / ``ingress.authSecret``, ``ingress.oauth2-proxy.enabled``, ``auth.oauth.enabled``, ``auth.externalProxy.enabled`` or ``auth.providedExternally``. This also fails GitOps syncs (Argo CD, Flux) and CI pipelines that render the chart.
+
+  Before upgrading a deployment without any of these, either configure authentication, set ``auth.providedExternally=true`` if authentication is enforced outside the chart (e.g., by an API server plugin), or set ``auth.allowUnauthenticated=true`` to keep running without authentication. Without authentication, anyone who can reach the API server has full admin access. See :ref:`auth.allowUnauthenticated <helm-values-auth-allowUnauthenticated>`.
+
+  With basic auth on the ingress and a GitOps tool that renders the chart without cluster access, also set :ref:`ingress.upstreamSecret <helm-values-ingress-upstreamSecret>`; otherwise every sync generates a new value and restarts the API server.
+
+  Also check the :ref:`breaking changes in the API server <sky-api-server-breaking-changes>` that apply to every deployment.
+
+.. note::
+
+  **Other changes in chart version 0.15.0** (only the first changes a deployment unless you opt in; the third only adds a warning to upgrades):
+
+  - With ``ingress.unified=true``, Grafana (and the OAuth2 Proxy) are now served from a second Ingress object, ``<release>-ingress-aux``, that carries the same authentication annotations but not the shared secret header. A single Ingress would send the API server's shared secret to those backends, and anyone who controls one of them could use it as an administrator. Your ``ingress.annotations`` apply to both Ingress objects, except ``cert-manager.io/*`` and ``acme.cert-manager.io/*`` annotations, which stay on the main one so that two Ingress objects do not both ask cert-manager for the same TLS secret.
+  - We recommend enabling :ref:`networkPolicy.enabled <helm-values-networkPolicy-enabled>` on shared clusters. The shared secret is stored in the Ingress object, so anyone who can read Ingress objects in the namespace (the built-in ``view`` role can) can read it; a NetworkPolicy keeps other pods from using it. It is off by default and needs a CNI that enforces NetworkPolicy.
+  - If you use :ref:`auth.externalProxy <helm-values-auth-externalProxy>`, nothing stops a pod in the cluster from connecting to the API server directly and sending any identity header. Upgrading an existing release now prints a warning in that case and otherwise keeps working unchanged; a new install is refused unless you add protection or set :ref:`auth.externalProxy.requireDirectAccessProtection=false <helm-values-auth-externalProxy-requireDirectAccessProtection>`. Argo CD and ``helm template`` render every sync as a new install, so existing deployments managed that way must do one of the two before upgrading. We recommend closing the gap with a shared secret your proxy sends (:ref:`auth.externalProxy.upstreamSecretName <helm-values-auth-externalProxy-upstreamSecretName>`) or :ref:`networkPolicy.enabled <helm-values-networkPolicy-enabled>`, then setting :ref:`auth.externalProxy.requireDirectAccessProtection=true <helm-values-auth-externalProxy-requireDirectAccessProtection>` so upgrades are refused too if the protection is ever removed. To roll a shared secret out without downtime, first make your proxy send the ``X-SkyPilot-Proxy-Auth`` header (the API server ignores it until the check is on), then set :ref:`auth.externalProxy.upstreamSecretName <helm-values-auth-externalProxy-upstreamSecretName>`.
+  - Unrelated to chart version 0.15.0: the default image is ``berkeleyskypilot/skypilot-nightly:latest``. Installing from the chart sources (a git checkout or ``chartGitRef``) without setting ``apiService.image`` can give you a server older than the chart, which ignores the shared secret. Set ``apiService.image`` to a current version.
 
 Step 1: Prepare an upgrade
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -535,7 +585,7 @@ The SkyPilot helm chart automatically configures the ingress resource to achieve
 API compatibility
 -----------------
 
-Starting from ``0.10.0``, SkyPilot guarantees API compatibility between adjacent minor versions, which makes graceful upgrades across minor versions possible. 
+Starting from ``0.10.0``, SkyPilot guarantees API compatibility between adjacent minor versions, which makes graceful upgrades across minor versions possible.
 
 For example, assuming ``0.11.0`` is released, the following table shows one possible upgrade sequence that can upgrade the API server and clients from ``0.10.0`` to ``0.11.0`` without breaking API compatibility:
 

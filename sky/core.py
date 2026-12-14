@@ -1,5 +1,4 @@
 """SDK functions for cluster/job management."""
-import concurrent.futures
 import itertools
 import json
 import shlex
@@ -25,6 +24,7 @@ from sky.adaptors import common as adaptors_common
 from sky.backends import backend_utils
 from sky.backends import cloud_vm_ray_backend
 from sky.backends import task_codegen
+from sky.catalog import kubernetes_catalog
 from sky.clouds import cloud as sky_cloud
 from sky.jobs.server import core as managed_jobs_core
 from sky.provision.kubernetes import utils as kubernetes_utils
@@ -38,6 +38,7 @@ from sky.usage import usage_lib
 from sky.utils import admin_policy_utils
 from sky.utils import common
 from sky.utils import common_utils
+from sky.utils import context_utils
 from sky.utils import controller_utils
 from sky.utils import debug_utils
 from sky.utils import log_links
@@ -1826,9 +1827,7 @@ def enabled_clouds(workspace: Optional[str] = None,
         # A read: this only reports which clouds/contexts the workspace has
         # enabled, so read access is the right level. Requiring write would
         # deny a workspace the caller can legitimately see (read-only
-        # visibility for non-members), which in turn fails the whole
-        # `enabled_clouds_batch` fan-out below and empties the dashboard's
-        # "Enabled infra" column and Infra page.
+        # visibility for non-members).
         workspaces_core.check_workspace_permission(
             common_utils.get_current_user(),
             workspace,
@@ -1836,9 +1835,18 @@ def enabled_clouds(workspace: Optional[str] = None,
             workspace_ref=workspace_ref)
     cached_clouds = global_user_state.get_cached_enabled_clouds(
         sky_cloud.CloudCapability.COMPUTE, workspace=workspace)
+    return _enabled_infras(workspace, cached_clouds, expand)
+
+
+def _enabled_infras(workspace: str, cached_clouds: List['clouds.Cloud'],
+                    expand: bool) -> List[str]:
+    """Names `workspace`'s enabled clouds; no permission check.
+
+    The caller must have checked that the user can read `workspace`.
+    """
+    if not expand:
+        return [cloud.canonical_name() for cloud in cached_clouds]
     with skypilot_config.local_active_workspace_ctx(workspace):
-        if not expand:
-            return [cloud.canonical_name() for cloud in cached_clouds]
         enabled_ssh_infras = []
         enabled_k8s_infras = []
         enabled_slurm_infras = []
@@ -1874,12 +1882,14 @@ def enabled_clouds_for_request(workspace: Optional[str] = None,
         workspace_ref=workspace)
 
 
-def enabled_clouds_batch(workspaces: List[str],
+@usage_lib.entrypoint
+def enabled_clouds_batch(workspaces: Optional[List[str]] = None,
                          expand: bool = False) -> Dict[str, List[str]]:
     """Returns enabled clouds for multiple workspaces in a single call.
 
     Args:
-        workspaces: List of workspace names to query.
+        workspaces: List of workspace names to query. None queries every
+            workspace visible to the caller.
         expand: Whether to expand Kubernetes and SSH to list of resource pools.
 
     Returns:
@@ -1889,11 +1899,21 @@ def enabled_clouds_batch(workspaces: List[str],
     accessible = set(
         workspaces_core.workspaces_for_user(
             common_utils.get_current_user().id).keys())
-    allowed = [ws for ws in workspaces if ws in accessible]
-
-    with concurrent.futures.ThreadPoolExecutor() as executor:
+    if workspaces is None:
+        allowed = list(accessible)
+    else:
+        allowed = [ws for ws in workspaces if ws in accessible]
+    # `accessible` covers the READ check `enabled_clouds` runs per workspace
+    # (it may be narrower: it does not follow casbin role links). Repeating
+    # that check, and its per-call config copies, made the batch O(N^2).
+    cached = global_user_state.get_cached_enabled_clouds_batch(
+        sky_cloud.CloudCapability.COMPUTE, allowed)
+    if not expand:
+        return {ws: _enabled_infras(ws, cached[ws], False) for ws in allowed}
+    # Pool threads must see the request's config, not the server's.
+    with context_utils.ContextPropagatingThreadPool() as executor:
         futures = {
-            ws: executor.submit(enabled_clouds, workspace=ws, expand=expand)
+            ws: executor.submit(_enabled_infras, ws, cached[ws], True)
             for ws in allowed
         }
         return {ws: future.result() for ws, future in futures.items()}
@@ -1965,16 +1985,24 @@ def realtime_kubernetes_gpu_availability(
         capacity = {key: capacity.get(key, 0) for key in all_keys}
         available = {key: available.get(key, 0) for key in all_keys}
 
+        # A context the catalog skipped, e.g., for invalid credentials, has no
+        # counts, and its nodes are not read.
+        parts = (kubernetes_catalog.list_accelerator_parts(context)
+                 if context is not None and counts else {})
+
         realtime_gpu_availability_list: List[
             models.RealtimeGpuAvailability] = []
 
         for gpu, _ in sorted(counts.items()):
+            parent, fraction = parts.get(gpu, (None, None))
             realtime_gpu_availability_list.append(
                 models.RealtimeGpuAvailability(
                     gpu,
                     counts.pop(gpu),
                     capacity[gpu],
                     available[gpu],
+                    parent,
+                    fraction,
                 ))
         return realtime_gpu_availability_list
 

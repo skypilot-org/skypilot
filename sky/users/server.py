@@ -86,9 +86,9 @@ def _check_role_grantable(role: str, caller_user_id: str) -> None:
 def _clamped_default_role(caller_user_id: str) -> str:
     """The default role to seed a service account with, capped at the caller's.
 
-    `rbac.default_role` falls back to `admin`, so an operator who leaves it
-    unset while demoting individual people to `user` would otherwise hand a
-    non-admin an admin-scoped token just by omitting `role` -- the same
+    `rbac.default_role` may be `admin`, so an operator who sets it while
+    demoting individual people to `user` would otherwise hand a non-admin an
+    admin-scoped token just by omitting `role` -- the same
     escalation `_check_role_grantable` blocks on the explicit path. A service
     account must not out-rank the identity that created it.
 
@@ -190,7 +190,8 @@ def get_current_user_role(request: fastapi.Request):
     return {
         'id': auth_user.id,
         'name': auth_user.name,
-        'role': user_roles[0] if user_roles else ''
+        # The order of user_roles is not stable; never report the first.
+        'role': rbac.least_privileged_role(user_roles) if user_roles else ''
     }
 
 
@@ -444,11 +445,19 @@ def user_create(user_create_body: payloads.UserCreateBody) -> None:
         if global_user_state.get_user_by_name(username):
             raise fastapi.HTTPException(
                 status_code=400, detail=f'User {username!r} already exists')
-        global_user_state.add_or_update_user(
-            models.User(id=user_hash,
-                        name=username,
-                        password=password_hash,
-                        user_type=models.UserType.BASIC.value))
+        try:
+            global_user_state.add_or_update_user(
+                models.User(id=user_hash,
+                            name=username,
+                            password=password_hash,
+                            user_type=models.UserType.BASIC.value))
+        except exceptions.UserIdConflictError as e:
+            logger.error(f'Refusing to create {username!r}: its user id '
+                         f'{user_hash} belongs to {e.existing_name!r}.')
+            raise fastapi.HTTPException(
+                status_code=400,
+                detail=(f'Username {username!r} cannot be used: its user id '
+                        'collides with an existing user.')) from e
         permission.permission_service.update_role(user_hash, role)
         # Grant any private-workspace access the config's allowed_users owes
         # this user: an admin may have listed this username before the account
@@ -1010,8 +1019,10 @@ def create_service_account_token(
 
     token_name = token_body.token_name.strip()
 
-    # Check if token follows a valid format
-    if not re.match(constants.CLUSTER_NAME_VALID_REGEX, token_name):
+    # Check if token follows a valid format. fullmatch (not match): the regex is
+    # not $-anchored, so re.match would accept a valid prefix with an arbitrary
+    # (injectable) tail, which flows into SKYPILOT_USER on the controller.
+    if not re.fullmatch(constants.CLUSTER_NAME_VALID_REGEX, token_name):
         raise fastapi.HTTPException(
             status_code=400,
             detail='Token name must contain only letters, numbers, and '

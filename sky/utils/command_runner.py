@@ -86,7 +86,24 @@ RSYNC_EXCLUDE_OPTION = '--exclude-from={}'
 RSYNC_NO_OWNER_NO_GROUP_OPTION = '--no-owner --no-group'
 
 _HASH_MAX_LENGTH = 10
+# A login name read from `whoami` in a user-chosen image (docker_user, or the
+# Kubernetes ssh_user) is interpolated into local ssh/rsync command lines and
+# into the ssh-config ProxyCommand, so it must not carry shell syntax.
+_SHELL_SAFE_USER_REGEX = re.compile(r'[A-Za-z0-9_][A-Za-z0-9._-]*')
 _DEFAULT_CONNECT_TIMEOUT = 30
+
+
+def validate_username_is_shell_safe(user: str, kind: str) -> None:
+    """Reject a username that could inject shell syntax at the source.
+
+    The value comes from `whoami` in a user-chosen container image and is
+    interpolated, unquoted at some sinks, into local ssh/rsync command lines
+    and the ssh-config ProxyCommand (on the API server and on the client).
+    Rejecting at the source is more reliable than quoting at every sink.
+    """
+    if not _SHELL_SAFE_USER_REGEX.fullmatch(user):
+        raise ValueError(f'Invalid {kind}: {user!r}')
+
 
 # Returncode reported when a command is killed because it exceeded its
 # `timeout`. 124 is what timeout(1) uses, and -- unlike 255 -- it does not
@@ -647,8 +664,11 @@ class CommandRunner:
         if remote_rsync_command is not None:
             rsync_command.append(
                 f'--rsync-path={shlex.quote(remote_rsync_command)}')
+        # Quoted because the command is run by a shell: a Kubernetes
+        # destination includes the context name, which may contain shell
+        # syntax.
         maybe_dest_prefix = ('' if node_destination is None else
-                             f'{node_destination}:')
+                             f'{shlex.quote(node_destination)}:')
 
         # `timeout`, when set, bounds the total wall-clock time of the rsync
         # including all retries and backoff waits, rather than each individual
@@ -678,9 +698,12 @@ class CommandRunner:
             full_source_str = str(resolved_source)
             if resolved_source.is_dir():
                 full_source_str = os.path.join(full_source_str, '')
+            # shlex.quote(), not repr(): for a path with a single quote and no
+            # double quote repr() uses double quotes, inside which the shell
+            # below still expands `$(...)`.
             rsync_command.extend([
-                f'{full_source_str!r}',
-                f'{maybe_dest_prefix}{resolved_target!r}',
+                shlex.quote(full_source_str),
+                f'{maybe_dest_prefix}{shlex.quote(resolved_target)}',
             ])
         else:
             resolved_source = source
@@ -698,8 +721,8 @@ class CommandRunner:
                         deadline=deadline)
                     resolved_source = source.replace('~', remote_home_dir)
             rsync_command.extend([
-                f'{maybe_dest_prefix}{resolved_source!r}',
-                f'{resolved_target!r}',
+                f'{maybe_dest_prefix}{shlex.quote(resolved_source)}',
+                shlex.quote(resolved_target),
             ])
         backoff = common_utils.Backoff(initial_backoff=5, max_backoff_factor=5)
         assert max_retry > 0, f'max_retry {max_retry} must be positive.'
@@ -1187,6 +1210,7 @@ class SSHCommandRunner(CommandRunner):
                 raise FileNotFoundError(
                     f'SSH private key not found: {expanded_key_path}')
         if docker_user is not None:
+            validate_username_is_shell_safe(docker_user, 'docker user')
             assert port is None or port == 22, (
                 f'port must be None or 22 for docker_user, got {port}.')
             # When connecting via docker, the outer SSH hop points to the
@@ -1890,7 +1914,10 @@ class KubernetesCommandRunner(CommandRunner):
             skip_num_lines=skip_num_lines,
             source_bashrc=source_bashrc,
             run_in_background=run_in_background)
-        command = kubectl_base_command + [
+        # The command is joined into a string and run by a shell below, so
+        # quote each argument: the context, namespace and pod names come from
+        # the kubeconfig and the cluster and may contain shell syntax.
+        command = [shlex.quote(arg) for arg in kubectl_base_command] + [
             # It is important to use /bin/bash -c here to make sure we quote the
             # command to be run properly. Otherwise, directly appending commands
             # after '--' will not work for some commands, such as '&&', '>' etc.
@@ -2396,8 +2423,9 @@ class SlurmCommandRunner(SlurmLoginNodeCommandRunner):
 job_id=$(echo "$1" | cut -d+ -f1)
 node_list=$(echo "$1" | cut -d+ -f2)
 shift
-exec {ssh_command} srun --unbuffered --quiet --overlap {extra_srun_args}\\
-    --jobid="$job_id" --nodelist="$node_list" --nodes=1 --ntasks=1 "$@"
+exec {ssh_command} srun --propagate=NONE --unbuffered --quiet --overlap \\
+    {extra_srun_args} --jobid="$job_id" --nodelist="$node_list" \\
+    --nodes=1 --ntasks=1 "$@"
 """
             encoded_info = f'{self.job_id}+{self.slurm_node}'
             with tempfile.NamedTemporaryFile(mode='w',
@@ -2426,7 +2454,8 @@ exec {ssh_command} srun --unbuffered --quiet --overlap {extra_srun_args}\\
                                    f'{common_utils.exception_to_string(e)}')
             return
 
-        rsync_command = ('srun --unbuffered --quiet --overlap --chdir=/tmp '
+        rsync_command = ('srun --propagate=NONE --unbuffered --quiet --overlap '
+                         '--chdir=/tmp '
                          f'{extra_srun_args}'
                          f'--jobid={shlex.quote(self.job_id)} '
                          f'--nodelist={shlex.quote(self.slurm_node)} '
@@ -2484,7 +2513,10 @@ exec {ssh_command} srun --unbuffered --quiet --overlap {extra_srun_args}\\
                          f'{cmd}')
             extra_srun_args = ''
 
-        srun_cmd = ('srun --unbuffered --quiet --overlap --chdir=/tmp '
+        # --propagate=NONE: srun runs on the login node, whose resource
+        # limits (e.g. a low `ulimit -u`) must not be copied into the step.
+        srun_cmd = ('srun --propagate=NONE --unbuffered --quiet --overlap '
+                    '--chdir=/tmp '
                     f'--jobid={self.job_id} '
                     f'--nodelist={self.slurm_node} '
                     f'--nodes=1 --ntasks=1 {extra_srun_args}'

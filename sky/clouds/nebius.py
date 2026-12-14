@@ -605,21 +605,26 @@ class Nebius(clouds.Cloud):
             It is False when either of those are not set, which would hint
             with a string on unset credential.
         """
-        hints = None
-        if not nebius_profile_in_aws_cred_and_config():
-            hints = (f'[{nebius.NEBIUS_PROFILE_NAME}] profile '
-                     'is not set in ~/.aws/credentials.')
-        if hints:
-            hints += ' Run the following commands:'
-            if not nebius_profile_in_aws_cred_and_config():
-                hints += (
-                    f'\n{_INDENT_PREFIX}  $ pip install boto3'
-                    f'\n{_INDENT_PREFIX}  $ aws configure --profile nebius')
-            hints += (
-                f'\n{_INDENT_PREFIX}For more info: '
-                'https://docs.skypilot.co/en/latest/getting-started/installation.html#nebius'  # pylint: disable=line-too-long
-            )
-        return (False, hints) if hints else (True, hints)
+        if (nebius.storage_credential_files() is not None or
+                nebius_profile_in_aws_cred_and_config()):
+            return True, None
+        profile = nebius.NEBIUS_PROFILE_NAME
+        env = (f'AWS_SHARED_CREDENTIALS_FILE={nebius.STORAGE_CREDENTIALS_PATH} '
+               f'AWS_CONFIG_FILE={nebius.STORAGE_CONFIG_PATH}')
+        hints = (
+            f'[{profile}] profile is not set in '
+            f'{nebius.STORAGE_CREDENTIALS_PATH} and '
+            f'{nebius.STORAGE_CONFIG_PATH} (or, as before, in '
+            '~/.aws/credentials and ~/.aws/config). Run the following '
+            'commands:'
+            f'\n{_INDENT_PREFIX}  $ pip install boto3'
+            f'\n{_INDENT_PREFIX}  $ {env} aws configure --profile {profile}'
+            f'\n{_INDENT_PREFIX}  $ {env} aws configure set endpoint_url '
+            f'https://storage.<REGION>.nebius.cloud:443 --profile {profile}'
+            f'\n{_INDENT_PREFIX}For more info: '
+            'https://docs.skypilot.co/en/latest/getting-started/installation.html#nebius'  # pylint: disable=line-too-long
+        )
+        return False, hints
 
     def get_credential_file_mounts(self) -> Dict[str, str]:
         credential_file_mounts = {}
@@ -637,7 +642,11 @@ class Nebius(clouds.Cloud):
             if filepath == tenant_id_path:
                 continue
             credential_file_mounts[filepath] = filepath
-        if nebius_profile_in_aws_cred_and_config():
+        storage_files = nebius.storage_credential_files()
+        if storage_files is not None:
+            for path in storage_files:
+                credential_file_mounts[path] = path
+        elif nebius_profile_in_aws_cred_and_config():
             credential_file_mounts['~/.aws/credentials'] = '~/.aws/credentials'
             credential_file_mounts['~/.aws/config'] = '~/.aws/config'
         return credential_file_mounts

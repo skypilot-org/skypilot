@@ -1,5 +1,6 @@
 """Utilities for nested config."""
 import copy
+import json
 from typing import Any, Dict, List, Optional, Tuple
 
 from sky import exceptions
@@ -7,6 +8,8 @@ from sky import sky_logging
 from sky.utils import yaml_utils
 
 logger = sky_logging.init_logger(__name__)
+
+_MISSING = object()
 
 _REGION_CONFIG_CLOUDS = ['nebius', 'oci']
 
@@ -72,11 +75,14 @@ class Config(Dict[str, Any]):
         Returns:
             The value of the nested key, or 'default_value' if not found.
         """
-        config = copy.deepcopy(self)
-        if override_configs is not None:
-            config = _recursive_update(config, override_configs,
-                                       allowed_override_keys,
-                                       disallowed_override_keys)
+        if override_configs is None:
+            # Nothing is merged, so only the result needs copying.
+            value = _get_nested(self, keys, _MISSING)
+            return default_value if value is _MISSING else copy.deepcopy(value)
+        config = _copy_for_lookup(self, keys, override_configs)
+        config = _recursive_update(config, override_configs,
+                                   allowed_override_keys,
+                                   disallowed_override_keys)
         return _get_nested(config, keys, default_value, pop=False)
 
     def set_nested(self, keys: Tuple[str, ...], value: Any) -> None:
@@ -251,7 +257,11 @@ def _recursive_update(
         allowed_override_keys: Optional[List[Tuple[str, ...]]] = None,
         disallowed_override_keys: Optional[List[Tuple[str,
                                                       ...]]] = None) -> Config:
-    """Recursively updates base configuration with override configuration"""
+    """Recursively updates base configuration with override configuration
+
+    Writes only to keys the override names, or inside lists: get_nested's
+    partial copy (_copy_for_lookup) relies on this.
+    """
 
     def _update_k8s_config(
         base_config: Config,
@@ -293,6 +303,31 @@ def _recursive_update(
         else:
             base_config[key] = value
     return base_config
+
+
+def _copy_for_lookup(config: Config, keys: Tuple[str, ...],
+                     override: Any) -> Config:
+    """Copies only what a get_nested lookup returns or an override mutates.
+
+    Deep-copies the looked-up subtree and every off-path key the override
+    names; the rest stays shared with `config`, since a full deepcopy made
+    every lookup O(number of workspaces). Dicts on the path are shallow-copied.
+    """
+    if not keys:
+        return copy.deepcopy(config)
+    new = copy.copy(config)
+    touched = set(override) if isinstance(override, dict) else set()
+    touched.add(keys[0])
+    for key in touched:
+        if key not in config:
+            continue
+        if key == keys[0] and isinstance(config[key], dict):
+            sub_override = (override.get(key)
+                            if isinstance(override, dict) else None)
+            new[key] = _copy_for_lookup(config[key], keys[1:], sub_override)
+        else:
+            new[key] = copy.deepcopy(config[key])
+    return new
 
 
 def _get_nested(configs: Optional[Dict[str, Any]],
@@ -371,6 +406,14 @@ def merge_k8s_configs(
     container in the override does not have a 'name' field, it is merged
     into the first container in the base config (legacy behavior). If the
     container has a 'name' field, patch merge by name is used.
+
+    Special handling for 'nodeSelectorTerms': terms in Kubernetes
+    requiredDuringSchedulingIgnoredDuringExecution are OR'd together, so
+    merging base and override terms takes their cross-product to logically AND
+    both sets of constraints.
+
+    Writes only to keys the override names, or inside lists: get_nested's
+    partial copy (_copy_for_lookup) relies on this.
     """
     for key, value in override_config.items():
         (next_allowed_override_keys, next_disallowed_override_keys
@@ -383,9 +426,12 @@ def merge_k8s_configs(
                               next_allowed_override_keys,
                               next_disallowed_override_keys)
         elif isinstance(value, list) and key in base_config:
+            if key == 'nodeSelectorTerms':
+                base_config[key] = _merge_node_selector_terms(
+                    base_config[key], value)
             # For list fields with patch strategy "merge", we merge the list
             # by the patch merge key.
-            if key in _PATCH_MERGE_KEYS:
+            elif key in _PATCH_MERGE_KEYS:
                 patch_merge_key = _PATCH_MERGE_KEYS[key]
                 if patch_merge_key is None:
                     # Atomic list field (e.g., args, command) - replace entirely
@@ -424,6 +470,116 @@ def merge_k8s_configs(
             # Copies keep a later layer's merge (which may drop keys) from
             # changing the caller's override in place.
             base_config[key] = copy.deepcopy(value)
+
+
+def _merge_node_selector_terms(
+        base_terms: List[Any],
+        override_terms: List[Any]) -> List[Dict[str, Any]]:
+    """Logically ANDs two Kubernetes nodeSelectorTerms lists via cross-product.
+
+    In Kubernetes, multiple entries in
+    ``requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms`` are
+    OR'd together, whereas ``matchExpressions`` and ``matchFields`` within a
+    single term are AND'd. Extending the list would OR the override terms with
+    the base terms (for example, an accelerator constraint OR a user affinity),
+    allowing pods to schedule on nodes that satisfy only one side.
+
+    The cross-product ``(B1 OR B2) AND (O1 OR O2)`` distributes to
+    ``(B1 AND O1) OR (B1 AND O2) OR (B2 AND O1) OR (B2 AND O2)``.
+    """
+    if not override_terms:
+        return base_terms
+    if not base_terms:
+        return copy.deepcopy(override_terms)
+
+    for term in (*base_terms, *override_terms):
+        if not isinstance(term, dict):
+            raise exceptions.InvalidSkyPilotConfigError(
+                'Each entry in \'nodeSelectorTerms\' must be a dict, '
+                f'got {type(term).__name__}: {term!r}.')
+
+    # In Kubernetes, an empty NodeSelectorTerm (no matchExpressions and no
+    # matchFields) matches no nodes (logical FALSE). Drop empty terms before
+    # taking the cross-product so an empty branch cannot turn a real constraint
+    # on the other side into an unconstrained match; if either side has only
+    # empty terms, the conjunction matches no nodes ([{}]).
+    def _has_clauses(term: Dict[str, Any]) -> bool:
+        return any(bool(v) for v in term.values())
+
+    non_empty_base = [t for t in base_terms if _has_clauses(t)]
+    non_empty_override = [t for t in override_terms if _has_clauses(t)]
+    if not non_empty_base or not non_empty_override:
+        return [{}]
+
+    merged_terms: List[Dict[str, Any]] = []
+    for base_term in non_empty_base:
+        for override_term in non_empty_override:
+            merged_term = copy.deepcopy(base_term)
+            for field, override_val in override_term.items():
+                if override_val is None:
+                    continue
+                if isinstance(override_val, list):
+                    base_val = merged_term.get(field)
+                    if base_val is None:
+                        merged_term[field] = copy.deepcopy(override_val)
+                    elif isinstance(base_val, list):
+                        for item in override_val:
+                            if item not in base_val:
+                                base_val.append(copy.deepcopy(item))
+                    else:
+                        _validate_mergeable_types(field, base_val, override_val)
+                elif field in merged_term:
+                    _validate_mergeable_types(field, merged_term[field],
+                                              override_val)
+                    if isinstance(override_val, dict):
+                        merge_k8s_configs(merged_term[field], override_val)
+                    else:
+                        merged_term[field] = copy.deepcopy(override_val)
+                else:
+                    merged_term[field] = copy.deepcopy(override_val)
+            merged_terms.append(merged_term)
+
+    # Remove duplicate and logically absorbed superset terms so re-merging an
+    # already-merged multi-term config (e.g. on cluster relaunch) is idempotent:
+    # (A OR B) AND (A OR B) -> A OR (A AND B) OR (B AND A) OR B -> A OR B.
+    # Pre-encode each term as a frozenset of canonical clause tokens so exact
+    # deduplication is O(N) and subsumption checks use C-level set.issubset,
+    # ordered by ascending clause count (only a smaller term can subsume a
+    # larger one).
+    def _term_clauses(term: Dict[str, Any]) -> frozenset:
+        clauses = []
+        for field, val in term.items():
+            if val is None or (isinstance(val, list) and not val):
+                continue
+            if isinstance(val, list):
+                for item in val:
+                    clauses.append((field, 'list',
+                                    json.dumps(item,
+                                               sort_keys=True,
+                                               default=repr)))
+            else:
+                clauses.append((field, 'scalar',
+                                json.dumps(val, sort_keys=True, default=repr)))
+        return frozenset(clauses)
+
+    seen_sigs: set = set()
+    unique_terms: List[Tuple[int, frozenset, Dict[str, Any]]] = []
+    for idx, term in enumerate(merged_terms):
+        sig = _term_clauses(term)
+        if sig in seen_sigs:
+            continue
+        seen_sigs.add(sig)
+        unique_terms.append((idx, sig, term))
+
+    kept_by_size: List[Tuple[int, frozenset, Dict[str, Any]]] = []
+    for entry in sorted(unique_terms, key=lambda e: (len(e[1]), e[0])):
+        _, sig, _ = entry
+        if any(kept_sig.issubset(sig) for _, kept_sig, _ in kept_by_size):
+            continue
+        kept_by_size.append(entry)
+
+    kept_by_size.sort(key=lambda e: e[0])
+    return [term for _, _, term in kept_by_size]
 
 
 def _drop_replaced_env_source(base_item: Dict[str, Any],

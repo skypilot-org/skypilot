@@ -174,6 +174,8 @@ def stream_response(request_id: Optional[server_common.RequestId[T]],
     # the retry decorator across all stream types. `resumable` only controls
     # whether already-printed lines are skipped on retry.
     retry_context = rest.get_retry_context()
+    progress_at_start = (retry_context.progress_count
+                         if retry_context is not None else 0)
     try:
         line_count = 0
 
@@ -212,6 +214,17 @@ def stream_response(request_id: Optional[server_common.RequestId[T]],
                     # (otherwise the resumable skip above would have
                     # `continue`'d). Advance the high-water mark.
                     retry_context.line_processed = line_count
+        if retry_context is not None:
+            if line_count <= retry_context.furthest_line:
+                # The stream ended on its own without getting past where an
+                # earlier attempt's did: the request is finished and the next
+                # attempt would replay the same lines. Counting them as
+                # progress would let a request whose /api/get fails the same
+                # way every time (e.g. one interrupted by a server restart)
+                # reset the retry budget forever.
+                retry_context.progress_count = progress_at_start
+            else:
+                retry_context.furthest_line = line_count
         if request_id is not None and get_result:
             return get(request_id)
         else:
@@ -2108,6 +2121,11 @@ def status(
     if refresh == common.StatusRefreshMode.NONE:
         page_size = client_common.sync_page_size(
             None, server_constants.MIN_LIST_CURSOR_API_VERSION)
+    if (page_size is not None and cluster_names and
+            len(cluster_names) <= page_size and
+            not any(ux_utils.is_glob_pattern(name) for name in cluster_names)):
+        # One page holds every named cluster.
+        return _send_status(body.model_copy(update={'limit': page_size}))
     if page_size is not None:
 
         def send(after: Optional[Tuple[int, str]],
@@ -2124,13 +2142,8 @@ def status(
         def cursor_of(row: Dict[str, Any]) -> Tuple[int, str]:
             return row.get('launched_at') or 0, row['name']
 
-        def follows(row: Dict[str, Any], after: Tuple[int, str]) -> bool:
-            # Newest launch first, then by name.
-            launched_at, name = cursor_of(row)
-            return (-launched_at, name) > (-after[0], after[1])
-
         paged_request_id = client_common.fetch_list_in_pages(
-            send, page_size, cursor_of, follows)
+            send, page_size, cursor_of, lambda row: row['name'])
         if paged_request_id is not None:
             return paged_request_id
     return _send_status(body)
@@ -2267,8 +2280,7 @@ def storage_ls() -> server_common.RequestId[List[responses.StorageRecord]]:
             return server_common.get_request_id(response)
 
         paged_request_id = client_common.fetch_list_in_pages(
-            send, page_size, lambda row: row['name'],
-            lambda row, after_name: row['name'] > after_name)
+            send, page_size, lambda row: row['name'], lambda row: row['name'])
         if paged_request_id is not None:
             return paged_request_id
     response = server_common.make_authenticated_request('GET', '/storage/ls')
@@ -2841,8 +2853,8 @@ def api_status(
             is ignored if request_ids is not None.
         limit: The number of requests to show. If None, show all requests.
         fields: The fields to get. If None, get all fields except
-            return_value and error. This argument is ignored if request_ids
-            is not None.
+            return_value, error and request_body. This argument is ignored
+            if request_ids is not None.
         cluster_name: Filter requests by cluster name.
             If None, show all requests.
 

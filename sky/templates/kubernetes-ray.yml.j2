@@ -86,6 +86,15 @@ provider:
     docker_config: {{k8s_docker_config_dict | tojson}}
     {% endif %}
 
+    {% if docker_login_config is not none %}
+    # Login for a private container registry. Turned into a per-cluster image
+    # pull secret when the pods are created.
+    docker_login_config:
+        username: {{docker_login_config.username | tojson}}
+        password: {{docker_login_config.password | tojson}}
+        server: {{docker_login_config.server | tojson}}
+    {% endif %}
+
     # ServiceAccount created by the autoscaler for the head node pod that it
     # runs in. If this field isn't provided, the head pod config below must
     # contain a user-created service account with the proper permissions.
@@ -390,7 +399,7 @@ available_node_types:
           # Always also record the original, uncleaned username as an
           # annotation (annotation values have no such charset restrictions)
           # so consumers can recover the exact username regardless of config.
-          skypilot-user: "{{ original_user }}"
+          skypilot-user: {{ original_user | sky_yaml_scalar }}
         {% if k8s_kueue_local_queue_name or k8s_enable_gpudirect_tcpx or k8s_enable_gpudirect_tcpxo or k8s_enable_gpudirect_rdma %}
           skypilot-workspace: {{ workspace }}
           {% if priority_class is not none %}

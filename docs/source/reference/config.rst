@@ -160,6 +160,8 @@ Below is the configuration syntax and some example values. See detailed explanat
       - mycluster2
     :ref:`submit_as_user <config-yaml-slurm-submit-as-user>`: false
     :ref:`provision_timeout <config-yaml-slurm-provision-timeout>`: 120
+    :ref:`poll_interval <config-yaml-slurm-poll-interval>`: 5
+    :ref:`max_poll_interval <config-yaml-slurm-poll-interval>`: 60
     :ref:`pricing <config-yaml-slurm-pricing>`:
       cpu: 0.04        # $/vCPU/hr
       memory: 0.01     # $/GB/hr
@@ -176,6 +178,7 @@ Below is the configuration syntax and some example values. See detailed explanat
     :ref:`cluster_configs <config-yaml-slurm-cluster-configs>`:
       mycluster1:
         submit_as_user: true
+        max_poll_interval: 300
         workdir: /mnt/lustre/$USER
         tmpdir: /local_scratch/sky
         pricing:
@@ -287,7 +290,7 @@ Below is the configuration syntax and some example values. See detailed explanat
       env: "-e YOUR_CUSTOM=YOUR_VAL"
 
   :ref:`rbac <config-yaml-rbac>`:
-    :ref:`default_role <config-yaml-rbac-default-role>`: admin
+    :ref:`default_role <config-yaml-rbac-default-role>`: user
     :ref:`allow_impersonation <config-yaml-rbac-allow-impersonation>`: false
 
   :ref:`db <config-yaml-db>`: postgresql://postgres@localhost/skypilot
@@ -1287,6 +1290,25 @@ Supported values:
 
 ---
 
+**With a remote API server**
+
+The credential files uploaded are the API server's own, shared by all of its
+users, so which ones reach clusters is the admin's choice:
+
+- A user who is not an admin cannot upload a cloud's credential files that the
+  API server's config does not (see the exceptions below), for example with
+  ``LOCAL_CREDENTIALS`` where the server sets ``SERVICE_ACCOUNT``, or by
+  overriding the server's ``NO_UPLOAD``. Such a value in their client config,
+  task or admin policy output is refused, for clusters, managed jobs and
+  services alike; set it in the API server's config instead. Users can still
+  upload less, such as with ``NO_UPLOAD``.
+- The same applies to ``remote_identity`` of GCP, Azure, Kubernetes and the
+  other clouds that have it.
+- ``NO_UPLOAD`` keeps a cloud's credentials off clusters on other clouds only
+  as a plain value, not inside a list.
+
+---
+
 **Example configuration**
 
 .. code-block:: yaml
@@ -1902,7 +1924,9 @@ With a remote API server, a user who is not an admin cannot make the API
 server's kubeconfig reach clusters that the server's own config does not send
 it to, such as with ``LOCAL_CREDENTIALS`` or by overriding the server's
 ``NO_UPLOAD``. Such a value in their client config, task or admin policy
-output is refused; set it in the API server's config instead.
+output is refused; set it in the API server's config instead. See
+:ref:`aws.remote_identity <config-yaml-aws-remote-identity>` for the other
+clouds.
 
 .. _config-yaml-kubernetes-allowed-contexts:
 
@@ -2764,6 +2788,33 @@ Example:
   slurm:
     provision_timeout: 1200
 
+.. _config-yaml-slurm-poll-interval:
+
+``slurm.poll_interval`` and ``slurm.max_poll_interval``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+How often SkyPilot queries the Slurm scheduler while a launched job waits for
+its allocation, in seconds (optional).
+
+Each query runs several ``squeue`` commands on the login node. The interval
+starts at ``poll_interval``, doubles after each query up to
+``max_poll_interval``, and resets when the job's state changes. Raise them on
+shared clusters where jobs queue for hours, to keep the load on ``slurmctld``
+low; set both to the same value for a fixed interval. Both can be set per
+cluster under :ref:`cluster_configs <config-yaml-slurm-cluster-configs>`.
+
+Default: ``poll_interval: 5``, ``max_poll_interval: 60``. If only one is set,
+the other adapts to it (e.g., ``poll_interval: 120`` alone polls every 120
+seconds); if ``max_poll_interval`` is below ``poll_interval``, it wins.
+
+Example:
+
+.. code-block:: yaml
+
+  slurm:
+    poll_interval: 10
+    max_poll_interval: 300
+
 .. _config-yaml-slurm-pricing:
 
 ``slurm.pricing``
@@ -2980,6 +3031,10 @@ Supported fields:
 
 - ``tmpdir``: Per-node temporary storage for the SkyPilot runtime.
   Defaults to ``/tmp``.
+
+- ``poll_interval`` and ``max_poll_interval``:
+  :ref:`Scheduler polling <config-yaml-slurm-poll-interval>` overrides for the
+  cluster.
 
 - ``pricing``: :ref:`Pricing <config-yaml-slurm-pricing>` overrides at both
   the cluster and partition level. Pricing at each level is deep-merged with the
@@ -3529,9 +3584,25 @@ RBAC configuration (optional).
 ``rbac.default_role``
 ~~~~~~~~~~~~~~~~~~~~~
 
-Default role for users (optional).  Either ``admin`` or ``user``.
+Default role for new users (optional).  Either ``admin`` or ``user``.
 
-If not specified, the default role is ``admin``.
+If not specified:
+
+- Users the API server authenticates (through SSO, an auth proxy or the API
+  server's own basic auth) and service accounts created without a role get
+  ``user``.
+- Requests that reach the API server without authentication, such as those to
+  an API server that only uses basic auth on its ingress, run as ``admin``.
+
+If specified, new users get this role instead. Existing users keep their roles.
+
+When it is unset and no user or service account that can still log in holds
+``admin``, the first new user who logs in through an auth proxy or OAuth2 proxy
+gets ``admin``, so a deployment without a usable administrator is not locked
+out. Admins that can no longer log in do not count: basic-auth users once
+the API server's basic auth is turned off, and service accounts whose tokens
+have all expired.
+This applies again if every admin is later removed.
 
 .. TODO(aylei): Refine this after unified authentication.
 
@@ -3644,11 +3715,15 @@ Valid daemon names are:
 ``log_level``
     Log level to set for the daemon. Valid values are ``DEBUG``, ``INFO`` and ``WARNING``.
 
+``interval_seconds``
+    Seconds between runs, for daemons that support it. For ``skypilot-status-refresh-daemon`` (default ``60``), each run queries every cluster's cloud; raise it to cut load on shared schedulers such as Slurm.
+
 .. code-block:: yaml
 
   daemons:
     skypilot-status-refresh-daemon:
       log_level: DEBUG
+      interval_seconds: 600
     skypilot-volume-status-refresh-daemon:
       log_level: INFO
     managed-job-status-refresh-daemon:
