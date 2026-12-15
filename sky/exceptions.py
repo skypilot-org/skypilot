@@ -689,12 +689,17 @@ class RequestCancelled(Exception):
 class ApiServerConnectionError(RuntimeError):
     """Raised when the API server cannot be connected."""
 
-    def __init__(self, server_url: str, reason: Optional[str] = None):
+    def __init__(self,
+                 server_url: str,
+                 reason: Optional[str] = None,
+                 health_check_command: Optional[str] = None):
         reason_str = f' ({reason})' if reason else ''
+        if health_check_command is None:
+            health_check_command = f'curl {server_url}/api/health'
         super().__init__(
             f'Could not connect to SkyPilot API server at {server_url}'
             f'{reason_str}. Please ensure that the server is running. '
-            f'Try: curl {server_url}/api/health')
+            f'Try: {health_check_command}')
 
 
 class ApiServerAuthenticationError(RuntimeError):

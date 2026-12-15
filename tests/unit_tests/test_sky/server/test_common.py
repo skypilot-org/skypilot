@@ -212,6 +212,10 @@ def test_health_check_gives_up_after_retries(mock_make_request,
                       reason='Gateway Timeout',
                       content_type='text/html'), 'HTTP 504: Gateway Timeout'),
     (_health_response(520), 'HTTP 520'),
+    (_health_response(
+        500, text='\x1b[2Jcleared',
+        reason='Internal Server Error'), 'HTTP 500: Internal Server Error'),
+    (_health_response(500, reason='\x1b[2J'), 'HTTP 500'),
 ])
 @pytest.mark.usefixtures('clear_health_cache')
 @mock.patch('time.sleep')
@@ -241,6 +245,48 @@ def test_health_check_reports_other_request_errors(mock_make_request,
 
     assert server_info.status == ApiServerStatus.UNHEALTHY
     assert server_info.error == 'Exceeded 30 redirects.'
+
+
+_INVALID_TOKEN_HEADER = requests.exceptions.InvalidHeader(
+    'Invalid leading whitespace, reserved character(s), or return '
+    "character(s) in header value: 'Bearer sky_secret\\n'")
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_invalid_header_hides_token_on_remote_server(
+        mock_make_request, unused_mock_is_local, unused_mock_sleep):
+    mock_make_request.side_effect = _INVALID_TOKEN_HEADER
+
+    server_info = common.get_api_server_status('https://remote.test')
+
+    assert server_info.status == ApiServerStatus.UNHEALTHY
+    assert 'sky_secret' not in server_info.error
+    assert 'invalid request header' in server_info.error
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('sky.server.common._start_api_server')
+@mock.patch('sky.server.common.filelock.FileLock')
+@mock.patch('sky.server.common.is_api_server_local', return_value=True)
+@mock.patch('sky.server.common.get_server_url',
+            return_value='http://127.0.0.1:46580')
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_raises_other_request_errors_on_local_server(
+        mock_make_request, unused_mock_server_url, unused_mock_is_local,
+        unused_mock_filelock, mock_start):
+    """A request that could not be sent does not mean the local server is
+    down, so no second server is started."""
+    mock_make_request.side_effect = _INVALID_TOKEN_HEADER
+
+    with pytest.raises(requests.exceptions.InvalidHeader) as exc_info:
+        common.check_server_healthy_or_start_fn()
+
+    assert 'sky_secret' not in str(exc_info.value)
+
+    mock_start.assert_not_called()
 
 
 @pytest.mark.usefixtures('clear_health_cache')
@@ -277,6 +323,21 @@ def test_check_server_healthy_or_start_reports_cause_once(
     # Raised once, not re-raised chained to a copy of itself.
     assert exc_info.value.__cause__ is None
     assert exc_info.value.__context__ is None
+
+
+@mock.patch('sky.server.common.get_api_server_status')
+def test_check_server_healthy_hides_url_password(mock_get_status):
+    mock_get_status.return_value = ApiServerInfo(
+        status=ApiServerStatus.UNHEALTHY, error='HTTP 502')
+
+    with pytest.raises(exceptions.ApiServerConnectionError) as exc_info:
+        common.check_server_healthy('https://user:secret@remote.test')
+
+    message = str(exc_info.value)
+    assert 'secret' not in message
+    assert 'at https://user:<redacted>@remote.test (HTTP 502)' in message
+    # curl prompts for the password; '<redacted>' would break the command.
+    assert message.endswith('Try: curl -u user https://remote.test/api/health')
 
 
 @mock.patch('sky.server.common._start_api_server')

@@ -999,6 +999,24 @@ def test_api_login_user_hash_token(monkeypatch: pytest.MonkeyPatch,
         assert user_hash_path.read_text() == user_hash
 
 
+def test_api_login_token_connection_error_hides_url_password(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.setattr('sky.skypilot_config.get_user_config_path',
+                        lambda: str(tmp_path / "config.yaml"))
+    endpoint = 'https://user:secret@remote.test'
+
+    with mock.patch('sky.server.common.check_server_healthy',
+                    side_effect=exceptions.ApiServerConnectionError(
+                        'https://user:<redacted>@remote.test', 'HTTP 502')):
+        with pytest.raises(RuntimeError) as exc_info:
+            client_sdk.api_login(endpoint, service_account_token="sky_test")
+
+    assert 'secret' not in str(exc_info.value)
+    assert str(exc_info.value).startswith(
+        'Failed to connect to API server at https://user:<redacted>@remote.test'
+    )
+
+
 def test_api_login_user_hash_needs_auth(monkeypatch: pytest.MonkeyPatch,
                                         tmp_path: Path):
     # Test that we set the user hash when we need auth.

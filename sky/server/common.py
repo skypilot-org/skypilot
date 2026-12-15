@@ -9,6 +9,7 @@ import ipaddress
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -801,6 +802,24 @@ def redact_url_password(url: str) -> str:
         (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
 
 
+def _health_check_command(url: str) -> str:
+    """Returns a curl command that checks the server's health.
+
+    A basic-auth password in the URL is left out: `curl -u` prompts for it.
+    """
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        password = parsed.password
+    except ValueError:
+        password = None
+    if not password:
+        return f'curl {url}/api/health'
+    without_userinfo = urllib.parse.urlunsplit(
+        parsed._replace(netloc=parsed.netloc.rpartition('@')[2]))
+    user = shlex.quote(urllib.parse.unquote(parsed.username or ''))
+    return f'curl -u {user} {without_userinfo}/api/health'
+
+
 # Wildcard bind addresses (0.0.0.0 / ::) are valid to *bind* but are not
 # reliable *connect* targets (Windows rejects them; macOS rejects :: with
 # bindv6only=1). When dialing a server we just started locally, translate the
@@ -865,6 +884,15 @@ def _handle_non_200_server_status(
                          error=_http_error_reason(response))
 
 
+def _printable_reason(text: str) -> str:
+    """Returns the text if it is one short line with no control characters."""
+    text = text.strip()
+    if (not text.isprintable() or text.startswith('<') or
+            len(text) > _HEALTH_CHECK_MAX_REASON_LENGTH):
+        return ''
+    return text
+
+
 def _http_error_reason(response: 'requests.Response') -> str:
     """Returns the status code and, if short, the reason the server gave."""
     reason = ''
@@ -874,11 +902,8 @@ def _http_error_reason(response: 'requests.Response') -> str:
             reason = body['detail']
     except ValueError:
         reason = rest.handle_response_text(response)
-    reason = reason.strip()
-    if ('\n' in reason or reason.startswith('<') or
-            len(reason) > _HEALTH_CHECK_MAX_REASON_LENGTH):
-        reason = ''
-    reason = reason or response.reason or ''
+    reason = (_printable_reason(reason) or
+              _printable_reason(response.reason or ''))
     if not reason:
         return f'HTTP {response.status_code}'
     return f'HTTP {response.status_code}: {reason}'
@@ -959,7 +984,19 @@ def get_api_server_status_response(
         return e.response
     except requests.exceptions.Timeout as e:
         return f'health check timed out: {_request_error_reason(e)}'
+    except requests.exceptions.ConnectionError as e:
+        return _request_error_reason(e)
+    except requests.exceptions.InvalidHeader:
+        # requests puts the header value, e.g. the API token, in the message.
+        reason = 'invalid request header (check the API token)'
+        if send is _send_local_health_check:
+            raise requests.exceptions.InvalidHeader(reason) from None
+        return reason
     except requests.exceptions.RequestException as e:
+        # A local server is started when it looks down, so an error that does
+        # not say the server is down is raised instead.
+        if send is _send_local_health_check:
+            raise
         return _request_error_reason(e)
 
 
@@ -1448,8 +1485,9 @@ def check_server_healthy(
             raise exceptions.APIVersionMismatchError(msg)
     elif api_server_status == ApiServerStatus.UNHEALTHY:
         with ux_utils.print_exception_no_traceback():
-            raise exceptions.ApiServerConnectionError(endpoint,
-                                                      api_server_info.error)
+            raise exceptions.ApiServerConnectionError(
+                redact_url_password(endpoint), api_server_info.error,
+                _health_check_command(endpoint))
 
     # If the user ran pip upgrade, but the server wasn't restarted, warn them.
     # We check this using the info from /api/health, rather than in the
