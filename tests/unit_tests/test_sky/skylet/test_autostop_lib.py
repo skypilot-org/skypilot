@@ -82,6 +82,64 @@ class TestHasActiveSshSessions:
 
         assert autostop_lib.has_active_ssh_sessions() is True
 
+    @pytest.mark.parametrize(
+        'ancestor_names',
+        [
+            # tailscaled starts "tailscaled be-child ssh-monitor" for each
+            # connection, which starts the incubator ("tailscaled be-child
+            # ssh"); the incubator execs login.
+            ['login', 'tailscaled', 'tailscaled', 'systemd'],
+            # Older releases have no monitor: tailscaled starts the
+            # incubator directly.
+            ['login', 'tailscaled', 'systemd'],
+        ])
+    def test_returns_true_when_pty_ancestor_is_tailscale_ssh(
+            self, monkeypatch, ancestor_names):
+        """A Tailscale SSH session counts like an OpenSSH one (#11714)."""
+        parents = []
+        for name in ancestor_names:
+            parent = mock.MagicMock()
+            parent.name.return_value = name
+            parents.append(parent)
+
+        monkeypatch.setattr(psutil._psposix.get_terminal_map, 'cache_clear',
+                            mock.MagicMock())
+        _patch_process_iter(monkeypatch, [
+            _fake_proc(pid=1, name='systemd'),
+            _fake_proc(pid=500,
+                       name='tailscaled',
+                       cmdline=['/usr/sbin/tailscaled', '--state=x']),
+            _fake_proc(pid=1234, terminal='/dev/pts/0', name='bash'),
+        ])
+
+        proc_for_pid = mock.MagicMock()
+        proc_for_pid.parents.return_value = parents
+        monkeypatch.setattr(psutil, 'Process', lambda pid: proc_for_pid)
+
+        assert autostop_lib.has_active_ssh_sessions() is True
+
+    def test_returns_false_when_tailscaled_runs_without_ssh_session(
+            self, monkeypatch):
+        """A running tailscaled alone does not keep the cluster up."""
+        monkeypatch.setattr(psutil._psposix.get_terminal_map, 'cache_clear',
+                            mock.MagicMock())
+        _patch_process_iter(monkeypatch, [
+            _fake_proc(pid=500,
+                       name='tailscaled',
+                       cmdline=['/usr/sbin/tailscaled', '--state=x']),
+            _fake_proc(pid=1234, terminal='/dev/pts/0', name='bash'),
+        ])
+
+        tmux = mock.MagicMock()
+        tmux.name.return_value = 'tmux: server'
+        systemd = mock.MagicMock()
+        systemd.name.return_value = 'systemd'
+        proc = mock.MagicMock()
+        proc.parents.return_value = [tmux, systemd]
+        monkeypatch.setattr(psutil, 'Process', lambda pid: proc)
+
+        assert autostop_lib.has_active_ssh_sessions() is False
+
     def test_returns_true_for_dropbear_session_without_host_pty(
             self, monkeypatch):
         monkeypatch.setattr(psutil._psposix.get_terminal_map, 'cache_clear',
