@@ -141,6 +141,27 @@ class TestWorkspaceRemoteIdentitySchema:
         }
         jsonschema.validate(config, schema)
 
+    def test_gcp_custom_remote_identity_in_workspace(self):
+        schema = self._get_schema()
+        for value in [
+                'team-a-worker@my-project.iam.gserviceaccount.com',
+            [{
+                'sky-serve-*': 'ctrl@my-project.iam.gserviceaccount.com'
+            }, {
+                '*': 'worker@my-project.iam.gserviceaccount.com'
+            }],
+        ]:
+            config = {
+                'workspaces': {
+                    'team-a': {
+                        'gcp': {
+                            'remote_identity': value,
+                        }
+                    }
+                }
+            }
+            jsonschema.validate(config, schema)
+
     def test_k8s_remote_identity_string_in_workspace(self):
         schema = self._get_schema()
         config = {
