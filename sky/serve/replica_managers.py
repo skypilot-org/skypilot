@@ -9,7 +9,7 @@ import threading
 import time
 import traceback
 import typing
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 import uuid
 
 import colorama
@@ -29,6 +29,7 @@ from sky.serve import serve_utils
 from sky.serve import service
 from sky.serve import spot_placer
 from sky.server import common as server_common
+from sky.server.requests import requests as requests_lib
 from sky.skylet import constants
 from sky.skylet import job_lib
 from sky.usage import usage_lib
@@ -99,9 +100,19 @@ def launch_progress_detail(launch_progress: Optional[str]) -> Optional[str]:
 # for more details.
 ProcessStatus = common_utils.ProcessStatus
 
+_FINISHED_REQUEST_STATUSES = frozenset(
+    status.value for status in requests_lib.RequestStatus.finished_status())
 
-def _write_launch_request_ids(launch_request_id_file: str,
-                              request_ids: List[str]) -> None:
+
+def is_terminal_request_status(status: Any) -> bool:
+    """Return True when a RequestPayload status represents a finished state."""
+    if isinstance(status, requests_lib.RequestStatus):
+        return status.value in _FINISHED_REQUEST_STATUSES
+    return status in _FINISHED_REQUEST_STATUSES
+
+
+def write_launch_request_ids(launch_request_id_file: str,
+                             request_ids: List[str]) -> None:
     """Atomically write the remaining launch request_ids or remove the file."""
     path = pathlib.Path(launch_request_id_file)
     if not request_ids:
@@ -134,7 +145,8 @@ def _read_launch_request_ids(launch_request_id_file: str) -> List[str]:
 
 
 def _record_launch_request_id(launch_request_id_file: Optional[str],
-                              request_id: str) -> None:
+                              request_id: str,
+                              raise_on_error: bool = False) -> None:
     """Append an active sky.launch request_id for a replica.
 
     Written atomically before `sdk.launch()` is submitted (using a
@@ -148,11 +160,13 @@ def _record_launch_request_id(launch_request_id_file: Optional[str],
         existing = _read_launch_request_ids(launch_request_id_file)
         if request_id not in existing:
             existing.append(request_id)
-        _write_launch_request_ids(launch_request_id_file, existing)
+        write_launch_request_ids(launch_request_id_file, existing)
     except OSError as e:
         logger.warning(f'Failed to record launch request_id {request_id} to '
                        f'{launch_request_id_file}: '
                        f'{common_utils.format_exception(e)}')
+        if raise_on_error:
+            raise
 
 
 def _remove_launch_request_id(launch_request_id_file: Optional[str],
@@ -164,44 +178,136 @@ def _remove_launch_request_id(launch_request_id_file: Optional[str],
         existing = _read_launch_request_ids(launch_request_id_file)
         remaining = [rid for rid in existing if rid != request_id]
         if len(remaining) != len(existing):
-            _write_launch_request_ids(launch_request_id_file, remaining)
+            write_launch_request_ids(launch_request_id_file, remaining)
     except OSError as e:
         logger.warning(f'Failed to remove launch request_id {request_id} from '
                        f'{launch_request_id_file}: '
                        f'{common_utils.format_exception(e)}')
 
 
-def _cancel_and_remove_launch_request_id(
-        launch_request_id_file: str,
-        request_id: str,
-        require_cancelled_match: bool = False) -> None:
-    """Ensure a failed/interrupted launch request is cancelled before dropping.
+def _cancel_and_remove_launch_request_id(launch_request_id_file: str,
+                                         request_id: str) -> None:
+    """Ensure a failed/interrupted launch request is terminal before dropping.
 
     Client-side stream failures (or HTTP errors mid-submit) can raise while the
-    server-side request is still PENDING or RUNNING. Only remove the recorded
-    request_id once cancellation is confirmed so `_cleanup()` will still cancel
-    it if the server is temporarily unreachable.
-
-    When `require_cancelled_match` is True (used when `sdk.launch()` itself
-    errored/timed out before returning), retain the pre-allocated ID if the
-    server returned no matching cancelled request — the original POST may still
-    be in flight before DB registration.
+    server-side request is still PENDING, RUNNING, or awaiting DB registration.
+    Only remove the recorded request_id once the server confirms cancellation
+    or a finished status (`SUCCEEDED`, `FAILED`, `CANCELLED`); otherwise retain
+    it in `launch_request_id_file` so `_cleanup()` will cancel it later.
     """
     try:
         cancel_request_id = sdk.api_cancel(request_id)
-        cancelled_ids = sdk.get(cancel_request_id)
+        cancelled = sdk.get(cancel_request_id)
     except Exception as e:  # pylint: disable=broad-except
         logger.warning(f'Failed to cancel replica launch request {request_id}; '
                        f'retaining it in {launch_request_id_file} for cleanup: '
                        f'{common_utils.format_exception(e)}')
         return
-    if require_cancelled_match and not cancelled_ids:
-        logger.warning(
-            f'Pre-allocated replica launch request {request_id} was not '
-            f'registered on the server when cancelling; retaining it in '
-            f'{launch_request_id_file} in case submission completes later.')
+    if request_id in set(cancelled or []):
+        _remove_launch_request_id(launch_request_id_file, request_id)
         return
-    _remove_launch_request_id(launch_request_id_file, request_id)
+    try:
+        statuses = sdk.api_status(request_ids=[request_id], all_status=True)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(
+            f'Failed to verify status of replica launch request {request_id}; '
+            f'retaining it in {launch_request_id_file} for cleanup: '
+            f'{common_utils.format_exception(e)}')
+        return
+    if any(payload.request_id == request_id and
+           is_terminal_request_status(payload.status) for payload in statuses):
+        _remove_launch_request_id(launch_request_id_file, request_id)
+        return
+    logger.warning(
+        f'Replica launch request {request_id} was neither cancelled nor '
+        f'confirmed terminal on the server; retaining it in '
+        f'{launch_request_id_file} for cleanup.')
+
+
+def _cancel_and_clear_launch_request_id_file(
+        launch_request_id_file: str) -> Tuple[bool, bool]:
+    """Cancel or confirm terminal all persisted launch IDs for a replica.
+
+    Used before normal replica removal (`_handle_sky_down_finish`) so an
+    unresolved request ID left behind by a timed-out launch retry is never
+    orphaned on disk after its replica row is removed from `serve_state`.
+
+    Returns:
+        `(had_ids, all_resolved)`:
+        - `had_ids`: True if any launch request IDs existed (or could not be
+          read), meaning a delayed launch could have provisioned a cluster.
+        - `all_resolved`: True only if every recorded ID was cancelled or
+          confirmed in a terminal status (`SUCCEEDED`, `FAILED`, `CANCELLED`).
+    """
+    try:
+        with open(launch_request_id_file, 'r', encoding='utf-8') as f:
+            request_ids = [line.strip() for line in f if line.strip()]
+    except FileNotFoundError:
+        return False, True
+    except OSError as e:
+        logger.warning(f'Failed to read launch request_id file '
+                       f'{launch_request_id_file}: '
+                       f'{common_utils.format_exception(e)}')
+        return True, False
+
+    if not request_ids:
+        try:
+            os.unlink(launch_request_id_file)
+        except OSError:
+            pass
+        return False, True
+
+    try:
+        cancel_request_id = sdk.api_cancel(request_ids)
+        cancelled = sdk.get(cancel_request_id)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(
+            f'Failed to cancel persisted replica launch request(s) '
+            f'{request_ids}; retaining them in {launch_request_id_file}: '
+            f'{common_utils.format_exception(e)}')
+        return True, False
+    resolved_ids: Set[str] = set(cancelled or [])
+
+    remaining = [rid for rid in request_ids if rid not in resolved_ids]
+    if remaining:
+        remaining_set = set(remaining)
+        try:
+            statuses = sdk.api_status(request_ids=list(remaining),
+                                      all_status=True)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(
+                f'Failed to verify status of persisted replica launch '
+                f'request(s) {remaining}; retaining them in '
+                f'{launch_request_id_file}: '
+                f'{common_utils.format_exception(e)}')
+        else:
+            for payload in statuses:
+                if (payload.request_id in remaining_set and
+                        is_terminal_request_status(payload.status)):
+                    resolved_ids.add(payload.request_id)
+
+    unresolved = [rid for rid in request_ids if rid not in resolved_ids]
+    if unresolved:
+        if len(unresolved) < len(request_ids):
+            try:
+                write_launch_request_ids(launch_request_id_file, unresolved)
+            except OSError as e:
+                logger.warning(f'Failed to update launch request_id file '
+                               f'{launch_request_id_file}: '
+                               f'{common_utils.format_exception(e)}')
+        logger.warning(
+            f'Persisted replica launch request(s) {unresolved} were neither '
+            f'cancelled nor confirmed terminal on the server; retaining them '
+            f'in {launch_request_id_file}.')
+        return True, False
+
+    try:
+        write_launch_request_ids(launch_request_id_file, [])
+    except OSError as e:
+        logger.warning(f'Failed to remove launch request_id file '
+                       f'{launch_request_id_file}: '
+                       f'{common_utils.format_exception(e)}')
+    return True, True
 
 
 # TODO(tian): Combine this with
@@ -293,9 +399,11 @@ def launch_cluster(replica_id: int,
                 '_file_mounts_blob_id': file_mounts_blob_id,
             }
             if launch_request_id_file is not None:
-                preallocated_request_id = str(uuid.uuid4())
+                candidate_request_id = str(uuid.uuid4())
                 _record_launch_request_id(launch_request_id_file,
-                                          preallocated_request_id)
+                                          candidate_request_id,
+                                          raise_on_error=True)
+                preallocated_request_id = candidate_request_id
                 launch_kwargs['_request_id'] = preallocated_request_id
             request_id = sdk.launch(task, cluster_name, **launch_kwargs)
             logger.info(f'Replica cluster {cluster_name} launch requested '
@@ -346,10 +454,8 @@ def launch_cluster(replica_id: int,
         tracked_request_id = request_id or preallocated_request_id
         if (launch_request_id_file is not None and
                 tracked_request_id is not None):
-            _cancel_and_remove_launch_request_id(
-                launch_request_id_file,
-                tracked_request_id,
-                require_cancelled_match=request_id is None)
+            _cancel_and_remove_launch_request_id(launch_request_id_file,
+                                                 tracked_request_id)
         # If it is cancelled, no need to terminate the cluster. It will be
         # handled by the termination thread.
         if _check_is_cancelled():
@@ -553,6 +659,8 @@ class ReplicaStatusProperty:
 
     def to_replica_status(self) -> serve_state.ReplicaStatus:
         """Convert status property to human-readable replica status."""
+        if self.sky_down_status == common_utils.ProcessStatus.FAILED:
+            return serve_state.ReplicaStatus.FAILED_CLEANUP
         # Backward compatibility. Before we introduce ProcessStatus.SCHEDULED,
         # we use None to represent sky.launch is not called yet.
         if (self.sky_launch_status is None or
@@ -560,8 +668,6 @@ class ReplicaStatusProperty:
             # Pending to launch
             return serve_state.ReplicaStatus.PENDING
         if self.sky_launch_status == common_utils.ProcessStatus.RUNNING:
-            if self.sky_down_status == common_utils.ProcessStatus.FAILED:
-                return serve_state.ReplicaStatus.FAILED_CLEANUP
             if self.sky_down_status == common_utils.ProcessStatus.SUCCEEDED:
                 # This indicate it is a scale_down with correct teardown.
                 # Should have been cleaned from the replica table.
@@ -583,9 +689,6 @@ class ReplicaStatusProperty:
                 return serve_state.ReplicaStatus.SHUTTING_DOWN
             if self.sky_launch_status == common_utils.ProcessStatus.INTERRUPTED:
                 return serve_state.ReplicaStatus.SHUTTING_DOWN
-            if self.sky_down_status == common_utils.ProcessStatus.FAILED:
-                # sky.down failed
-                return serve_state.ReplicaStatus.FAILED_CLEANUP
             if self.user_app_failed:
                 # Failed on user setup/run
                 return serve_state.ReplicaStatus.FAILED
@@ -1192,6 +1295,25 @@ class SkyPilotReplicaManager(ReplicaManager):
                                               info.replica_id, info)
         self._last_termination_check.pop(info.replica_id, None)
         if removal_reason is not None:
+            launch_request_id_file = (
+                serve_utils.generate_replica_launch_request_id_file_name(
+                    self._service_name, info.replica_id))
+            had_launch_ids, all_resolved = (
+                _cancel_and_clear_launch_request_id_file(launch_request_id_file)
+            )
+            if not all_resolved or (had_launch_ids and
+                                    global_user_state.cluster_with_name_exists(
+                                        info.cluster_name)):
+                logger.warning(
+                    f'Retaining replica {info.replica_id} record instead of '
+                    f'removing it {removal_reason} because persisted launch '
+                    f'request IDs in {launch_request_id_file} could not be '
+                    'confirmed resolved without leaving a live cluster.')
+                info.status_property.sky_down_status = (
+                    common_utils.ProcessStatus.FAILED)
+                serve_state.add_or_update_replica(self._service_name,
+                                                  info.replica_id, info)
+                return
             serve_state.remove_replica(self._service_name, info.replica_id)
             logger.info(f'Replica {info.replica_id} removed from the '
                         f'replica table {removal_reason}.')

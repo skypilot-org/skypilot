@@ -11,6 +11,8 @@ import pytest
 
 from sky import exceptions
 from sky.serve import replica_managers
+from sky.serve import serve_state
+from sky.serve import service
 
 
 def test_unsupported_only_launch_stops_replica_launch_retries(
@@ -238,6 +240,8 @@ def test_launch_cluster_retains_id_when_submit_times_out_before_registration(
                         mock.Mock(return_value='cancel-req'))
     # Empty list: server had not registered the timed-out POST yet.
     monkeypatch.setattr(replica_managers.sdk, 'get', mock.Mock(return_value=[]))
+    mock_status = mock.Mock(return_value=[])
+    monkeypatch.setattr(replica_managers.sdk, 'api_status', mock_status)
     monkeypatch.setattr(replica_managers, 'terminate_cluster', mock.Mock())
 
     replica_managers.launch_cluster(
@@ -252,10 +256,436 @@ def test_launch_cluster_retains_id_when_submit_times_out_before_registration(
     )
 
     assert len(submitted_ids) == 2
+    mock_status.assert_called_once_with(request_ids=[submitted_ids[0]],
+                                        all_status=True)
     # Second attempt succeeded and dropped itself; first timed-out ID stays.
     assert req_id_file.read_text(encoding='utf-8').splitlines() == [
         submitted_ids[0]
     ]
+
+
+def test_launch_cluster_aborts_if_request_id_persist_fails(
+        monkeypatch, tmp_path):
+    """Do not submit `sdk.launch()` if persisting the cleanup ID fails."""
+    monkeypatch.setattr(replica_managers.context, 'get', mock.MagicMock())
+    monkeypatch.setattr(replica_managers.task_lib.Task, 'from_yaml_str',
+                        mock.Mock(return_value=mock.Mock()))
+    monkeypatch.setattr(replica_managers.common_utils.Backoff,
+                        'current_backoff', lambda self: 0)
+    monkeypatch.setattr(
+        replica_managers,
+        'write_launch_request_ids',
+        mock.Mock(side_effect=OSError('No space left on device')),
+    )
+    mock_launch = mock.Mock()
+    mock_cancel = mock.Mock()
+    monkeypatch.setattr(replica_managers.sdk, 'launch', mock_launch)
+    monkeypatch.setattr(replica_managers.sdk, 'api_cancel', mock_cancel)
+    monkeypatch.setattr(replica_managers, 'terminate_cluster', mock.Mock())
+
+    req_id_file = tmp_path / 'replica_1_launch_request_id'
+    with pytest.raises(RuntimeError):
+        replica_managers.launch_cluster(
+            1,
+            'unused',
+            'test-replica',
+            str(tmp_path / 'launch.log'),
+            {},
+            {},
+            max_retry=2,
+            launch_request_id_file=str(req_id_file),
+        )
+
+    mock_launch.assert_not_called()
+    mock_cancel.assert_not_called()
+    assert not req_id_file.exists()
+
+
+def test_launch_cluster_drops_id_when_stream_fails_but_status_is_terminal(
+        monkeypatch, tmp_path):
+    """Remove tracked ID when `api_cancel` returns [] but status is FAILED."""
+    monkeypatch.setattr(replica_managers.context, 'get', mock.MagicMock())
+    monkeypatch.setattr(replica_managers.task_lib.Task, 'from_yaml_str',
+                        mock.Mock(return_value=mock.Mock()))
+    monkeypatch.setattr(replica_managers.common_utils.Backoff,
+                        'current_backoff', lambda self: 0)
+
+    req_id_file = tmp_path / 'replica_1_launch_request_id'
+    submitted_ids = []
+
+    def fake_launch(_task, _cluster_name, **kwargs):
+        submitted_ids.append(kwargs['_request_id'])
+        return kwargs['_request_id']
+
+    def fake_stream_and_get(request_id):
+        del request_id
+        if len(submitted_ids) == 1:
+            raise ConnectionError('stream dropped after server failure')
+
+    def fake_api_status(request_ids=None, all_status=False):
+        assert all_status is True
+        assert request_ids == [submitted_ids[0]]
+        payload = mock.Mock()
+        payload.request_id = submitted_ids[0]
+        payload.status = 'FAILED'
+        return [payload]
+
+    monkeypatch.setattr(replica_managers.sdk, 'launch', fake_launch)
+    monkeypatch.setattr(replica_managers.sdk, 'stream_and_get',
+                        fake_stream_and_get)
+    monkeypatch.setattr(replica_managers.sdk, 'api_cancel',
+                        mock.Mock(return_value='cancel-req'))
+    monkeypatch.setattr(replica_managers.sdk, 'get', mock.Mock(return_value=[]))
+    monkeypatch.setattr(replica_managers.sdk, 'api_status', fake_api_status)
+    monkeypatch.setattr(replica_managers, 'terminate_cluster', mock.Mock())
+
+    replica_managers.launch_cluster(
+        1,
+        'unused',
+        'test-replica',
+        str(tmp_path / 'launch.log'),
+        {},
+        {},
+        max_retry=2,
+        launch_request_id_file=str(req_id_file),
+    )
+
+    assert len(submitted_ids) == 2
+    assert not req_id_file.exists()
+
+
+def test_launch_cluster_retains_id_when_stream_fails_and_status_is_active(
+        monkeypatch, tmp_path):
+    """Retain tracked ID when `api_cancel` returns [] and status is RUNNING."""
+    monkeypatch.setattr(replica_managers.context, 'get', mock.MagicMock())
+    monkeypatch.setattr(replica_managers.task_lib.Task, 'from_yaml_str',
+                        mock.Mock(return_value=mock.Mock()))
+    monkeypatch.setattr(replica_managers.common_utils.Backoff,
+                        'current_backoff', lambda self: 0)
+
+    req_id_file = tmp_path / 'replica_1_launch_request_id'
+    submitted_ids = []
+
+    def fake_launch(_task, _cluster_name, **kwargs):
+        submitted_ids.append(kwargs['_request_id'])
+        return kwargs['_request_id']
+
+    def fake_stream_and_get(request_id):
+        del request_id
+        if len(submitted_ids) == 1:
+            raise ConnectionError('stream dropped while still running')
+
+    def fake_api_status(request_ids=None, all_status=False):
+        assert all_status is True
+        assert request_ids == [submitted_ids[0]]
+        payload = mock.Mock()
+        payload.request_id = submitted_ids[0]
+        payload.status = 'RUNNING'
+        return [payload]
+
+    monkeypatch.setattr(replica_managers.sdk, 'launch', fake_launch)
+    monkeypatch.setattr(replica_managers.sdk, 'stream_and_get',
+                        fake_stream_and_get)
+    monkeypatch.setattr(replica_managers.sdk, 'api_cancel',
+                        mock.Mock(return_value='cancel-req'))
+    monkeypatch.setattr(replica_managers.sdk, 'get', mock.Mock(return_value=[]))
+    monkeypatch.setattr(replica_managers.sdk, 'api_status', fake_api_status)
+    monkeypatch.setattr(replica_managers, 'terminate_cluster', mock.Mock())
+
+    replica_managers.launch_cluster(
+        1,
+        'unused',
+        'test-replica',
+        str(tmp_path / 'launch.log'),
+        {},
+        {},
+        max_retry=2,
+        launch_request_id_file=str(req_id_file),
+    )
+
+    assert len(submitted_ids) == 2
+    assert req_id_file.read_text(encoding='utf-8').splitlines() == [
+        submitted_ids[0]
+    ]
+
+
+def _make_bare_manager(
+    service_name: str = 'my-pool',) -> replica_managers.SkyPilotReplicaManager:
+    mgr = replica_managers.SkyPilotReplicaManager.__new__(
+        replica_managers.SkyPilotReplicaManager)
+    mgr._service_name = service_name
+    mgr.latest_version = 1
+    mgr._last_termination_check = {}
+    return mgr
+
+
+def test_retry_scale_down_then_pool_down_cancels_unresolved_launch(
+        monkeypatch, tmp_path):
+    """Retry -> scale-down -> pool-down retains and cancels delayed ID."""
+    service_name = 'my-pool'
+    req_id_file = tmp_path / f'{service_name}_replica_1_launch_request_id'
+    submitted_ids = []
+
+    def fake_launch(_task, _cluster_name, **kwargs):
+        submitted_ids.append(kwargs['_request_id'])
+        if len(submitted_ids) == 1:
+            raise TimeoutError('POST /launch timed out before response')
+        return kwargs['_request_id']
+
+    # Step 1: Attempt 1 times out (unregistered), Attempt 2 succeeds.
+    monkeypatch.setattr(replica_managers.context, 'get', mock.MagicMock())
+    monkeypatch.setattr(replica_managers.task_lib.Task, 'from_yaml_str',
+                        mock.Mock(return_value=mock.Mock()))
+    monkeypatch.setattr(replica_managers.common_utils.Backoff,
+                        'current_backoff', lambda self: 0)
+    monkeypatch.setattr(replica_managers.sdk, 'launch', fake_launch)
+    monkeypatch.setattr(replica_managers.sdk, 'stream_and_get', mock.Mock())
+    monkeypatch.setattr(replica_managers.sdk, 'api_cancel',
+                        mock.Mock(return_value='cancel-req'))
+    monkeypatch.setattr(replica_managers.sdk, 'get', mock.Mock(return_value=[]))
+    monkeypatch.setattr(replica_managers.sdk, 'api_status',
+                        mock.Mock(return_value=[]))
+    monkeypatch.setattr(replica_managers, 'terminate_cluster', mock.Mock())
+
+    replica_managers.launch_cluster(
+        1,
+        'unused',
+        f'{service_name}-1',
+        str(tmp_path / 'launch.log'),
+        {},
+        {},
+        max_retry=2,
+        launch_request_id_file=str(req_id_file),
+    )
+
+    timed_out_id = submitted_ids[0]
+    assert req_id_file.read_text(encoding='utf-8').splitlines() == [
+        timed_out_id
+    ]
+
+    # Step 2: Normal scale-down finishes while timed_out_id is still
+    # unregistered; replica record and tracking file must be retained.
+    info = mock.MagicMock()
+    info.replica_id = 1
+    info.cluster_name = f'{service_name}-1'
+    info.version = 1
+    info.status_property = mock.MagicMock(is_scale_down=True, preempted=False)
+    retained_replicas = {}
+
+    def fake_update(svc, rid, replica_info):
+        assert svc == service_name
+        retained_replicas[rid] = replica_info
+
+    mgr = _make_bare_manager(service_name)
+    with mock.patch.object(replica_managers.serve_utils,
+                           'generate_replica_launch_request_id_file_name',
+                           return_value=str(req_id_file)), \
+         mock.patch.object(replica_managers.serve_state,
+                           'add_or_update_replica',
+                           side_effect=fake_update), \
+         mock.patch.object(replica_managers.serve_state,
+                           'remove_replica') as mock_remove:
+        mgr._handle_sky_down_finish(info, format_exc=None)
+
+    mock_remove.assert_not_called()
+    assert 1 in retained_replicas
+    assert (info.status_property.sky_down_status ==
+            replica_managers.common_utils.ProcessStatus.FAILED)
+    assert req_id_file.read_text(encoding='utf-8').splitlines() == [
+        timed_out_id
+    ]
+
+    # Step 3: Pool-down cleanup sees the retained replica, cancels the now-
+    # registered delayed launch request, deletes the file, and removes row.
+    with mock.patch('sky.serve.service.serve_state.get_service_from_name',
+                    return_value={
+                        'controller_pid': 1234,
+                        'controller_ip': '10.0.0.1',
+                        'status': 'SHUTTING_DOWN',
+                    }), \
+         mock.patch('sky.serve.service.serve_state.remove_ha_recovery_script'), \
+         mock.patch('sky.serve.service.serve_state.get_replica_infos',
+                    return_value=list(retained_replicas.values())), \
+         mock.patch('sky.serve.service.serve_state.get_service_versions',
+                    return_value=[]), \
+         mock.patch('sky.serve.service.global_user_state.'
+                    'get_cluster_names_start_with',
+                    return_value=[]), \
+         mock.patch('sky.serve.service.serve_utils.'
+                    'generate_replica_launch_request_id_file_name',
+                    return_value=str(req_id_file)), \
+         mock.patch('sky.serve.service.sdk.api_cancel',
+                    return_value='cancel-pool') as mock_pool_cancel, \
+         mock.patch('sky.serve.service.sdk.get',
+                    return_value=[timed_out_id]), \
+         mock.patch('sky.serve.service.serve_state.remove_replica') as (
+             mock_pool_remove):
+        failed = service._cleanup(service_name, pool=True)
+
+    assert failed is False
+    mock_pool_cancel.assert_called_once_with([timed_out_id])
+    assert not req_id_file.exists()
+    mock_pool_remove.assert_called_once_with(service_name, 1)
+
+
+def test_scale_down_removes_replica_when_leftover_id_is_terminal(tmp_path):
+    """Remove replica normally when persisted ID is confirmed terminal."""
+    req_id_file = tmp_path / 'my-pool_replica_1_launch_request_id'
+    req_id_file.write_text('req-done\n', encoding='utf-8')
+    info = mock.MagicMock()
+    info.replica_id = 1
+    info.cluster_name = 'my-pool-1'
+    info.version = 1
+    info.status_property = mock.MagicMock(is_scale_down=True, preempted=False)
+    payload = mock.Mock(request_id='req-done', status='FAILED')
+    mgr = _make_bare_manager('my-pool')
+
+    with mock.patch.object(replica_managers.serve_utils,
+                           'generate_replica_launch_request_id_file_name',
+                           return_value=str(req_id_file)), \
+         mock.patch.object(replica_managers.sdk,
+                           'api_cancel',
+                           mock.Mock(return_value='cancel-sd')), \
+         mock.patch.object(replica_managers.sdk,
+                           'get',
+                           mock.Mock(return_value=[])), \
+         mock.patch.object(replica_managers.sdk,
+                           'api_status',
+                           mock.Mock(return_value=[payload])), \
+         mock.patch.object(replica_managers.global_user_state,
+                           'cluster_with_name_exists',
+                           return_value=False), \
+         mock.patch.object(replica_managers.serve_state,
+                           'remove_replica') as mock_remove:
+        mgr._handle_sky_down_finish(info, format_exc=None)
+
+    assert not req_id_file.exists()
+    mock_remove.assert_called_once_with('my-pool', 1)
+
+
+def test_scale_down_retains_replica_if_resolved_launch_recreated_cluster(
+        tmp_path):
+    """Retain replica as FAILED_CLEANUP if delayed launch created cluster."""
+    req_id_file = tmp_path / 'my-pool_replica_1_launch_request_id'
+    req_id_file.write_text('req-late\n', encoding='utf-8')
+    info = mock.MagicMock()
+    info.replica_id = 1
+    info.cluster_name = 'my-pool-1'
+    info.version = 1
+    info.status_property = mock.MagicMock(is_scale_down=True, preempted=False)
+    mgr = _make_bare_manager('my-pool')
+
+    with mock.patch.object(replica_managers.serve_utils,
+                           'generate_replica_launch_request_id_file_name',
+                           return_value=str(req_id_file)), \
+         mock.patch.object(replica_managers.sdk,
+                           'api_cancel',
+                           mock.Mock(return_value='cancel-sd')), \
+         mock.patch.object(replica_managers.sdk,
+                           'get',
+                           mock.Mock(return_value=['req-late'])), \
+         mock.patch.object(replica_managers.global_user_state,
+                           'cluster_with_name_exists',
+                           return_value=True), \
+         mock.patch.object(replica_managers.serve_state,
+                           'add_or_update_replica') as mock_update, \
+         mock.patch.object(replica_managers.serve_state,
+                           'remove_replica') as mock_remove:
+        mgr._handle_sky_down_finish(info, format_exc=None)
+
+    assert not req_id_file.exists()
+    mock_remove.assert_not_called()
+    mock_update.assert_called_once_with('my-pool', 1, info)
+    assert (info.status_property.sky_down_status ==
+            replica_managers.common_utils.ProcessStatus.FAILED)
+
+
+def test_interrupted_launch_scale_down_failure_reports_failed_cleanup(tmp_path):
+    """Real ReplicaStatusProperty maps interrupted failed cleanup properly."""
+    req_id_file = tmp_path / 'my-pool_replica_1_launch_request_id'
+    req_id_file.write_text('req-inflight\n', encoding='utf-8')
+    status_prop = replica_managers.ReplicaStatusProperty(
+        sky_launch_status=(
+            replica_managers.common_utils.ProcessStatus.INTERRUPTED),
+        is_scale_down=True,
+    )
+    assert (status_prop.to_replica_status() ==
+            serve_state.ReplicaStatus.SHUTTING_DOWN)
+
+    info = mock.MagicMock()
+    info.replica_id = 1
+    info.cluster_name = 'my-pool-1'
+    info.version = 1
+    info.status_property = status_prop
+    mgr = _make_bare_manager('my-pool')
+
+    with mock.patch.object(replica_managers.serve_utils,
+                           'generate_replica_launch_request_id_file_name',
+                           return_value=str(req_id_file)), \
+         mock.patch.object(replica_managers.sdk,
+                           'api_cancel',
+                           mock.Mock(return_value='cancel-sd')), \
+         mock.patch.object(replica_managers.sdk,
+                           'get',
+                           mock.Mock(return_value=[])), \
+         mock.patch.object(replica_managers.sdk,
+                           'api_status',
+                           mock.Mock(return_value=[])), \
+         mock.patch.object(replica_managers.serve_state,
+                           'add_or_update_replica') as mock_update, \
+         mock.patch.object(replica_managers.serve_state,
+                           'remove_replica') as mock_remove:
+        mgr._handle_sky_down_finish(info, format_exc=None)
+
+    mock_remove.assert_not_called()
+    mock_update.assert_called_once_with('my-pool', 1, info)
+    assert (status_prop.to_replica_status() ==
+            serve_state.ReplicaStatus.FAILED_CLEANUP)
+    assert req_id_file.read_text(encoding='utf-8').splitlines() == [
+        'req-inflight'
+    ]
+
+
+def test_failed_cleanup_takes_precedence_in_replica_status_property():
+    """`sky_down_status == FAILED` takes precedence over interrupted/preempted."""
+    ps = replica_managers.common_utils.ProcessStatus
+
+    interrupted_running = replica_managers.ReplicaStatusProperty(
+        sky_launch_status=ps.INTERRUPTED,
+        sky_down_status=ps.RUNNING,
+    )
+    assert (interrupted_running.to_replica_status() ==
+            serve_state.ReplicaStatus.SHUTTING_DOWN)
+
+    interrupted_failed = replica_managers.ReplicaStatusProperty(
+        sky_launch_status=ps.INTERRUPTED,
+        sky_down_status=ps.FAILED,
+    )
+    assert (interrupted_failed.to_replica_status() ==
+            serve_state.ReplicaStatus.FAILED_CLEANUP)
+
+    preempted_running = replica_managers.ReplicaStatusProperty(
+        sky_launch_status=ps.SUCCEEDED,
+        sky_down_status=ps.RUNNING,
+        preempted=True,
+    )
+    assert (preempted_running.to_replica_status() ==
+            serve_state.ReplicaStatus.PREEMPTED)
+
+    preempted_failed = replica_managers.ReplicaStatusProperty(
+        sky_launch_status=ps.SUCCEEDED,
+        sky_down_status=ps.FAILED,
+        preempted=True,
+    )
+    assert (preempted_failed.to_replica_status() ==
+            serve_state.ReplicaStatus.FAILED_CLEANUP)
+
+    pending_failed = replica_managers.ReplicaStatusProperty(
+        sky_launch_status=None,
+        sky_down_status=ps.FAILED,
+    )
+    assert (pending_failed.to_replica_status() ==
+            serve_state.ReplicaStatus.FAILED_CLEANUP)
 
 
 class TestSkyPilotReplicaManagerInitOrdering:
