@@ -3666,7 +3666,8 @@ RBAC configuration (optional).
 ``rbac.default_role``
 ~~~~~~~~~~~~~~~~~~~~~
 
-Default role for new users (optional).  Either ``admin`` or ``user``.
+Default role for new users (optional).  One of ``admin``, ``user``, or
+``viewer`` (read-only, see :ref:`SkyPilot RBAC <skypilot-rbac>`).
 
 If not specified:
 
