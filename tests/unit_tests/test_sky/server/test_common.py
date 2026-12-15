@@ -1,4 +1,5 @@
 """Unit tests for the SkyPilot API server common module."""
+import http.client
 from http.cookiejar import Cookie
 from http.cookiejar import MozillaCookieJar
 import os
@@ -177,6 +178,24 @@ def test_health_check_broken_response_reason(mock_make_request,
 
     assert server_info.error == (
         'Connection broken: IncompleteRead(0 bytes read, 5 more expected)')
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_disconnect_reason_keeps_detail(mock_make_request,
+                                                     unused_mock_is_local,
+                                                     unused_mock_sleep):
+    cause = urllib3.exceptions.ProtocolError(
+        'Connection aborted.',
+        http.client.RemoteDisconnected(
+            'Remote end closed connection without response'))
+    mock_make_request.side_effect = requests.exceptions.ConnectionError(cause)
+
+    server_info = common.get_api_server_status('https://remote.test')
+
+    assert 'Remote end closed connection without response' in server_info.error
 
 
 @pytest.mark.usefixtures('clear_health_cache')

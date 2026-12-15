@@ -954,7 +954,9 @@ def _request_error_reason(e: Exception) -> str:
         return reason.args[-1]
     # A cut-off response wraps urllib3's ProtocolError, whose first argument
     # is its message.
-    if (reason is None and isinstance(cause, Exception) and cause.args and
+    if (isinstance(e, (requests.exceptions.ChunkedEncodingError,
+                       requests.exceptions.ContentDecodingError)) and
+            reason is None and isinstance(cause, Exception) and cause.args and
             isinstance(cause.args[0], str)):
         return cause.args[0]
     return str(reason or e)
