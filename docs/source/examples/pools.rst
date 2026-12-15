@@ -362,20 +362,27 @@ The full set of autoscaling options:
     # Set to 0 (default) to allow scale-to-zero.
     min_workers: 0
 
-    # Number of pending jobs that triggers scaling up or down (default: 1).
-    # - Scale up by 1 worker when pending jobs > queue_length_threshold.
-    # - Scale down by 1 worker when 0 < pending jobs < queue_length_threshold.
-    # - Scale down to min_workers immediately when there are no pending jobs.
+    # Minimum waiting backlog required to trigger upscaling (default: 1).
+    # Active demand counts non-terminal, non-cancelling jobs (PENDING,
+    # STARTING, RUNNING, WINDING_DOWN, RECOVERING) as:
+    #   desired = active_workers + unassigned_jobs
+    # - Scale up directly to desired (clipped to [min_workers, max_workers])
+    #   when waiting backlog (max(0, desired - current_target))
+    #   >= queue_length_threshold.
+    # - When scaling up from 0 with 0 < desired < queue_length_threshold,
+    #   boot 1 worker so small queues are not starved.
+    # - Scale down to desired (or min_workers when desired == 0) after
+    #   downscale_delay_seconds, removing only idle workers.
     queue_length_threshold: 1
 
-    # How long to wait (seconds) after demand is detected before adding
-    # a worker (default: 300). Lower values are more responsive but may
-    # cause unnecessary scale-ups.
+    # How long to wait (seconds) after demand is detected before scaling up
+    # workers (default: 300; scaling from 0 is immediate). Lower values are
+    # more responsive but may cause unnecessary scale-ups.
     upscale_delay_seconds: 60
 
-    # How long to wait (seconds) after demand drops before removing
-    # a worker (default: 1200). Lower values reduce idle costs but may
-    # cause premature scale-downs.
+    # How long to wait (seconds) after demand drops below the current target
+    # before scaling down idle workers (default: 1200). Lower values reduce
+    # idle costs but may cause premature scale-downs.
     downscale_delay_seconds: 120
 
 .. note::
