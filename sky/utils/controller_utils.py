@@ -447,8 +447,11 @@ def _get_cloud_dependencies_installation_commands(
     # CLI on the controller via copy.deepcopy on Click's Sentinel values.
     # See https://github.com/ray-project/ray/issues/56747.
     python_packages.add('click<8.3.0')
+    # shlex.quote, not "...": markers such as python_version>="3.10" carry
+    # double quotes, which "..." would strip, leaving a requirement uv cannot
+    # parse. One bad requirement fails the whole install below.
     packages_string = ' '.join(
-        [f'"{package}"' for package in sorted(python_packages)])
+        shlex.quote(package) for package in sorted(python_packages))
     step_prefix = prefix_str.replace('<step>', str(len(commands) + 1))
     commands.append(
         f'echo -en "\\r{step_prefix}cloud python packages{empty_str}" && '
