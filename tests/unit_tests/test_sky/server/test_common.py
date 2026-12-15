@@ -325,6 +325,75 @@ def test_check_server_healthy_or_start_reports_cause_once(
     assert exc_info.value.__context__ is None
 
 
+@pytest.mark.parametrize(
+    'url, expected',
+    [
+        ('https://user:pw@remote.test',
+         'curl -u user https://remote.test/api/health'),
+        ('http://a%40b:pw@[::1]:8080/p',
+         'curl -u a@b http://[::1]:8080/p/api/health'),
+        ('https://:pw@remote.test',
+         "curl -u '' https://remote.test/api/health"),
+        # A username curl would misread, or one with control characters, is left
+        # out rather than shown.
+        ('https://a%3Ab:pw@remote.test', 'curl https://remote.test/api/health'),
+        ('https://%1b%5b2J:pw@remote.test',
+         'curl https://remote.test/api/health'),
+        ('http://127.0.0.1:46580', 'curl http://127.0.0.1:46580/api/health'),
+        ('http://user:pw@[::1', 'curl -u user http://[::1/api/health'),
+        ('http://user:pw@h:99999', 'curl -u user http://h:99999/api/health'),
+    ])
+def test_health_check_command(url, expected):
+    assert common._health_check_command(url) == expected
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.rest.logger')
+@mock.patch('sky.server.common.logger')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_secrets_not_logged(mock_make_request,
+                                         unused_mock_is_local, mock_logger,
+                                         mock_rest_logger, unused_mock_sleep):
+    """Neither the token nor the URL password reaches the debug log or the
+    returned error."""
+    invalid_schema = requests.exceptions.InvalidSchema(
+        "No connection adapters were found for "
+        "'htps://user:secret@remote.test/api/health'")
+    mock_make_request.side_effect = [
+        _INVALID_TOKEN_HEADER, invalid_schema, invalid_schema
+    ]
+
+    server_info = common.get_api_server_status('htps://user:secret@remote.test')
+
+    logged = str(mock_logger.mock_calls) + str(mock_rest_logger.mock_calls)
+    assert 'Retry' in logged
+    assert 'sky_secret' not in logged
+    assert server_info.error == (
+        "No connection adapters were found for "
+        "'htps://user:<redacted>@remote.test/api/health'")
+    assert 'user:secret@' not in logged
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_check_server_healthy_hides_url_password_in_reason(
+        mock_make_request, unused_mock_sleep):
+    # requests repeats the whole URL in some errors.
+    mock_make_request.side_effect = requests.exceptions.InvalidSchema(
+        "No connection adapters were found for "
+        "'htps://user:p%40ss@remote.test/api/health'")
+
+    with pytest.raises(exceptions.ApiServerConnectionError) as exc_info:
+        common.check_server_healthy('htps://user:p%40ss@remote.test')
+
+    message = str(exc_info.value)
+    assert 'p%40ss' not in message and 'p@ss' not in message
+    assert "'htps://user:<redacted>@remote.test/api/health'" in message
+
+
 @mock.patch('sky.server.common.get_api_server_status')
 def test_check_server_healthy_hides_url_password(mock_get_status):
     mock_get_status.return_value = ApiServerInfo(
@@ -1434,15 +1503,18 @@ def test_redact_url_password_non_url_is_unchanged():
     assert common.redact_url_password('') == ''
 
 
-def test_redact_url_password_bad_port_is_returned_unchanged():
+def test_redact_url_password_bad_port_is_masked():
     """A malformed port must not raise, even with a password present.
 
     urlsplit() accepts these, but SplitResult.port only validates when read,
     so the read has to happen inside the guard. Otherwise `sky check` and
     `sky api info` would abort instead of printing their summary line.
     """
-    for url in ('http://user:pw@host:notaport', 'http://user:pw@host:99999'):
-        assert common.redact_url_password(url) == url
+    for port in ('notaport', '99999'):
+        assert common.redact_url_password(f'http://user:pw@host:{port}/p') == (
+            f'http://user:<redacted>@host:{port}/p')
+    assert common.redact_url_password('http://user:p@ss@[::1') == (
+        'http://user:<redacted>@[::1')
 
 
 def test_controller_always_uses_local_server(monkeypatch):

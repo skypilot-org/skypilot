@@ -786,9 +786,10 @@ def redact_url_password(url: str) -> str:
         # when it is read, so keep that read inside the guard too.
         port = parsed.port
     except ValueError:
-        # Not something urlsplit can make sense of; leave it untouched rather
-        # than risk mangling it.
-        return url
+        # Not something urlsplit can make sense of (e.g. a bad port); still
+        # mask a password found between '://' and the last '@' of the
+        # authority.
+        return _hide_url_password(url, url)
 
     # urlsplit strips the brackets off an IPv6 literal, so add them back when
     # rebuilding the authority or the ':port' becomes ambiguous.
@@ -802,22 +803,55 @@ def redact_url_password(url: str) -> str:
         (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
 
 
+def _split_userinfo(url: str) -> Optional[Tuple[str, str, str]]:
+    """Splits a URL into (text before, userinfo, text after the '@').
+
+    Uses plain string operations so that it also works on URLs urlsplit
+    rejects. Returns None if the URL has no userinfo.
+    """
+    scheme, sep, after_scheme = url.partition('://')
+    if not sep:
+        return None
+    end = len(after_scheme)
+    for char in '/?#':
+        index = after_scheme.find(char)
+        if index != -1:
+            end = min(end, index)
+    userinfo, at, host = after_scheme[:end].rpartition('@')
+    if not at:
+        return None
+    return f'{scheme}://', userinfo, f'{host}{after_scheme[end:]}'
+
+
+def _hide_url_password(text: str, url: str) -> str:
+    """Masks the basic-auth password of `url` wherever it appears in `text`,
+    e.g. in an error message that quotes the URL."""
+    parts = _split_userinfo(url)
+    if parts is None:
+        return text
+    password = parts[1].partition(':')[2]
+    if not password:
+        return text
+    for secret in (password, urllib.parse.unquote(password)):
+        text = text.replace(f':{secret}@', f':{_REDACTED_PASSWORD}@')
+    return text
+
+
 def _health_check_command(url: str) -> str:
     """Returns a curl command that checks the server's health.
 
     A basic-auth password in the URL is left out: `curl -u` prompts for it.
+    A username that curl would misread or that has control characters is
+    left out too.
     """
-    try:
-        parsed = urllib.parse.urlsplit(url)
-        password = parsed.password
-    except ValueError:
-        password = None
-    if not password:
+    parts = _split_userinfo(url)
+    if parts is None or ':' not in parts[1]:
         return f'curl {url}/api/health'
-    without_userinfo = urllib.parse.urlunsplit(
-        parsed._replace(netloc=parsed.netloc.rpartition('@')[2]))
-    user = shlex.quote(urllib.parse.unquote(parsed.username or ''))
-    return f'curl -u {user} {without_userinfo}/api/health'
+    before, userinfo, after = parts
+    user = urllib.parse.unquote(userinfo.partition(':')[0])
+    if ':' in user or not user.isprintable():
+        return f'curl {before}{after}/api/health'
+    return f'curl -u {shlex.quote(user)} {before}{after}/api/health'
 
 
 # Wildcard bind addresses (0.0.0.0 / ::) are valid to *bind* but are not
@@ -928,10 +962,21 @@ def _send_health_check(server_url: str) -> 'requests.Response':
     rest.request first, and raises ServerTemporarilyUnavailableError if the
     server stays unavailable.
     """
-    response = make_authenticated_request('GET',
-                                          '/api/health',
-                                          server_url=server_url,
-                                          timeout=2.5)
+    try:
+        response = make_authenticated_request('GET',
+                                              '/api/health',
+                                              server_url=server_url,
+                                              timeout=2.5)
+    except requests.exceptions.InvalidHeader:
+        # requests puts the header value, e.g. the API token, in the message.
+        raise requests.exceptions.InvalidHeader(
+            'invalid request header (check the API token)') from None
+    except requests.exceptions.RequestException as e:
+        # Some errors quote the whole URL, password included.
+        message = _hide_url_password(str(e), server_url)
+        if message != str(e):
+            raise type(e)(message) from None
+        raise
     response.raise_for_status()
     return response
 
@@ -986,12 +1031,6 @@ def get_api_server_status_response(
         return f'health check timed out: {_request_error_reason(e)}'
     except requests.exceptions.ConnectionError as e:
         return _request_error_reason(e)
-    except requests.exceptions.InvalidHeader:
-        # requests puts the header value, e.g. the API token, in the message.
-        reason = 'invalid request header (check the API token)'
-        if send is _send_local_health_check:
-            raise requests.exceptions.InvalidHeader(reason) from None
-        return reason
     except requests.exceptions.RequestException as e:
         # A local server is started when it looks down, so an error that does
         # not say the server is down is raised instead.
