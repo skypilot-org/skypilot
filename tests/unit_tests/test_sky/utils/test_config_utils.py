@@ -1298,6 +1298,39 @@ def test_redact_sensitive_values_absent_and_empty() -> None:
     assert config_utils.redact_sensitive_values(None) == {}
     assert config_utils.redact_sensitive_values({}) == {}
 
+
+def test_redact_sensitive_values_plugin_kubeconfig() -> None:
+    """A plugin's inline kubeconfig is hidden from a config dump.
+
+    The kubeconfig embeds a bearer token or client keys for the cluster it
+    points at, so whoever reads the dump holds that cluster's credentials.
+    """
+    kubeconfig = ('apiVersion: v1\nclusters:\n- cluster:\n'
+                  '    certificate-authority-data: DATA\n  name: c\n'
+                  'users:\n- name: u\n  user:\n    token: SECRET\n')
+    config = {
+        'plugins': {
+            'some_tunnel': {
+                'login_address': 'root@login:22',
+                'kubeconfig': kubeconfig,
+            },
+            'other_plugin': {
+                'setting': 'kept',
+            },
+        }
+    }
+    original = copy.deepcopy(config)
+
+    redacted = config_utils.redact_sensitive_values(config)
+
+    tunnel = redacted['plugins']['some_tunnel']
+    assert tunnel['kubeconfig'] == config_utils.REDACTED_VALUE
+    # Sibling keys of the same plugin and other plugins survive.
+    assert tunnel['login_address'] == 'root@login:22'
+    assert redacted['plugins']['other_plugin'] == {'setting': 'kept'}
+    # The caller still needs the real kubeconfig, so the input is untouched.
+    assert config == original
+
     # An unset secret stays unset, so a redaction marker never implies that a
     # value was configured.
     config = {'api_server': {'service_account_token': None}}
