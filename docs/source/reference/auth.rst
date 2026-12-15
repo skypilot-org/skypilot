@@ -420,6 +420,8 @@ Or, use the ``SKYPILOT_SERVICE_ACCOUNT_TOKEN`` environment variable:
     $ export SKYPILOT_SERVICE_ACCOUNT_TOKEN=<SERVICE_ACCOUNT_TOKEN>
     $ sky api info
 
+To call the API server over HTTP without the CLI or the SDK, send the token as a bearer token; see :ref:`rest-api`.
+
 Example: GitHub actions (CI/CD)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -622,8 +624,10 @@ SkyPilot provides basic RBAC (role-based access control) support. Three roles ar
 RBAC support is enabled only when :ref:`SSO authentication <api-server-oauth>` is used (not when using :ref:`basic auth <api-server-basic-auth>`).
 
 Config :ref:`config-yaml-rbac-default-role` determines whether a new
-SkyPilot user is created with the ``admin``, ``user``, or ``viewer`` role. By
-default, it is set to ``admin`` to ease first-time setup.
+SkyPilot user is created with the ``admin``, ``user``, or ``viewer`` role. If
+it is unset, new users get ``user``, except that while no user or service
+account that can still log in holds ``admin``, the first new user who logs in
+through an auth proxy or OAuth2 proxy gets ``admin``.
 
 User management
 ~~~~~~~~~~~~~~~

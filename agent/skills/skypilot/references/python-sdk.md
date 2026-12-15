@@ -113,11 +113,13 @@ task; support for pipelines/general DAGs are in experimental branches.
       as:
 
       1. Empty: iff the first-ever sky.optimize() fails to find a feasible
-         resource; no pre-check or actual launch is attempted.
+         resource on reachable infra; no pre-check or actual launch is
+         attempted.
 
       2. Non-empty: iff at least 1 exception from either our pre-checks
-         (e.g., cluster name invalid) or a region/zone throwing resource
-         unavailability.
+         (e.g., cluster name invalid), a region/zone throwing resource
+         unavailability, or infra that could not be reached while
+         checking feasibility.
 
     exceptions.CommandError: any ssh command error.
     exceptions.NoCloudAccessError: if all clouds are disabled.
@@ -1063,8 +1065,8 @@ Lists all requests.
         is ignored if request_ids is not None.
     limit: The number of requests to show. If None, show all requests.
     fields: The fields to get. If None, get all fields except
-        return_value and error. This argument is ignored if request_ids
-        is not None.
+        return_value, error and request_body. This argument is ignored
+        if request_ids is not None.
     cluster_name: Filter requests by cluster name.
         If None, show all requests.
 
@@ -1106,10 +1108,17 @@ sky.api_cancel(request_ids: Optional[Union[server_common.RequestId[T], List[serv
 
 Aborts a request or all requests.
 
+With neither request_ids nor all_users, aborts all of the caller's own
+requests.
+
 **Args:**
     request_ids: The request ID(s) to abort. Can be a single string or a
-        list of strings.
-    all_users: Whether to abort all requests from all users.
+        list of strings. On a server with per-user auth, an admin can
+        abort any request by id and other users only their own; on a
+        server without it, anyone can abort any request by id.
+    all_users: Whether to abort all requests from all users. On a server
+        with per-user auth, a non-admin aborts only their own. Cannot be
+        combined with request_ids.
     silent: Whether to suppress the output.
 
 **Returns:**
@@ -1119,8 +1128,7 @@ Aborts a request or all requests.
     A list of request IDs that were cancelled.
 
 **Raises:**
-    click.BadParameter: If no request ID is specified and not all or
-        all_users is not set.
+    ValueError: If both request_ids and all_users are given.
 
 ### `sky.api_server_logs`
 
@@ -1358,6 +1366,55 @@ Download a debug dump from the server.
 
 **Returns:**
     Path to the downloaded file.
+
+### `sky.impersonate`
+
+```python
+sky.impersonate(user: str) -> Iterator[None]
+```
+
+Acts as another user for the SDK calls made in this context.
+
+Lets a service, such as a platform that launches workloads for its users,
+act on behalf of a user. Every request sent in the context runs as `user`:
+the user owns the clusters and jobs it creates, and the user's role and
+workspace permissions decide what it may do. The API server logs the
+service account behind each such request.
+
+By default, the API server must set ``rbac.allow_impersonation: true`` and
+the client must authenticate with the token of a service account whose
+role is admin; a server plugin can grant it differently. Either way,
+service accounts, built-in users and users whose role outranks the
+caller's cannot be impersonated, and impersonated requests cannot change
+users or service account tokens. Requests and their results are owned by
+`user`, so make follow-up calls such as :func:`sky.get` and
+:func:`sky.stream_and_get` in the same context. Contexts nest, and
+concurrent threads or asyncio tasks can each act as a different user.
+Threads started inside the context do not inherit it unless they copy the
+context (`contextvars.copy_context`).
+
+The ``SKYPILOT_IMPERSONATE_USER`` environment variable sets the same for
+every request of the process, including CLI commands; this context takes
+precedence over it.
+
+**Example:**
+    ```python
+
+        with sky.impersonate('alice@example.com'):
+            request_id = sky.jobs.launch(task)
+            sky.stream_and_get(request_id)
+
+**Args:**
+    user: The ID or name of the user to act as. A name must match exactly
+        one user.
+
+**Raises:**
+    ValueError: If ``user`` is empty, or if a request is sent in the
+        context without a service account token.
+    exceptions.PermissionDeniedError: If the API server refuses to let
+        the caller act as ``user``; the message says why.
+    exceptions.APINotSupportedError: If a request is sent in the context
+        to an API server that does not support impersonation.
 
 ### `sky.kubernetes_label_gpus`
 

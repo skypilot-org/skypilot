@@ -22,7 +22,6 @@ import logging
 import sys
 import threading
 import time
-import webbrowser
 
 import click
 from selenium import webdriver
@@ -73,6 +72,25 @@ class OktaAutoLogin:
         # Use ChromeDriverManager to automatically handle driver installation
         service = Service(ChromeDriverManager().install())
         return webdriver.Chrome(service=service, options=chrome_options)
+
+    @staticmethod
+    def proceed_past_insecure_form_warning(driver: webdriver.Chrome) -> bool:
+        """Click through Chrome's "Form is not secure" interstitial, if shown.
+
+        The Okta sign-in page is HTTPS and posts back to the test endpoint's
+        plain-HTTP callback. Newer Chrome releases stop that submission on an
+        interstitial (chrome-error://chromewebdata/) until "Send anyway" is
+        clicked. Returns True if the interstitial was found and dismissed.
+        """
+        try:
+            return bool(
+                driver.execute_script(
+                    "var b = document.getElementById('proceed-button');"
+                    "if (b && document.title.indexOf('not secure') !== -1) {"
+                    "  b.click(); return true; }"
+                    "return false;"))
+        except Exception:  # pylint: disable=broad-except
+            return False
 
     def fill_okta_credentials(self, driver: webdriver.Chrome) -> bool:
         """
@@ -166,6 +184,9 @@ class OktaAutoLogin:
                 except Exception as exc:
                     cur = f'<err:{exc.__class__.__name__}>'
                 _trace.append((round(time.monotonic() - _t2, 2), href, cur))
+                if self.proceed_past_insecure_form_warning(driver):
+                    logger.info("Dismissed Chrome's insecure form warning")
+                    return False
                 url = (href if isinstance(href, str) and
                        not href.startswith('<jserr:') else cur)
                 # On the dashboard app itself, not the IdP login pages.
@@ -298,8 +319,14 @@ class OktaAutoLogin:
                 # After Okta login, wait for redirect back to authorize page
                 # and click the Authorize button
                 logger.info("Waiting for Authorize button on authorize page...")
-                authorize_btn = WebDriverWait(self.driver, 60).until(
-                    EC.element_to_be_clickable((By.ID, "authorize-btn")))
+
+                def _authorize_button(driver):
+                    self.proceed_past_insecure_form_warning(driver)
+                    return EC.element_to_be_clickable(
+                        (By.ID, "authorize-btn"))(driver)
+
+                authorize_btn = WebDriverWait(self.driver,
+                                              60).until(_authorize_button)
                 logger.info("✅ Authorize button found, clicking...")
                 authorize_btn.click()
 
@@ -332,7 +359,9 @@ class OktaAutoLogin:
         Perform login by calling SDK's api_login and intercepting the browser.
 
         This method:
-        1. Patches webbrowser.open to intercept the authorize/token URL
+        1. Patches sdk.common_utils.open_browser to intercept the
+           authorize/token URL (the SDK opens the browser through
+           common_utils.open_browser, not webbrowser directly)
         2. Calls sdk.api_login() which triggers the OAuth flow
         3. Runs the Selenium flow in a background thread (so SDK polling
            can start concurrently for the PKCE flow)
@@ -345,11 +374,11 @@ class OktaAutoLogin:
         intercepted_url = [None]
         selenium_thread = [None]
 
-        # Store original webbrowser.open
-        original_webbrowser_open = webbrowser.open
+        # Store the original browser opener used by the SDK.
+        original_open_browser = sdk.common_utils.open_browser
 
         def intercept_webbrowser_open(url: str) -> bool:
-            """Intercept webbrowser.open() and run Selenium flow in background.
+            """Intercept open_browser() and run Selenium flow in background.
 
             The Selenium flow runs in a background thread so that
             sdk.api_login() can start its polling loop concurrently. The
@@ -368,10 +397,11 @@ class OktaAutoLogin:
             return True
 
         try:
-            sdk.webbrowser.open = intercept_webbrowser_open
+            sdk.common_utils.open_browser = intercept_webbrowser_open
 
             logger.info(
-                "Patched webbrowser.open to intercept all browser calls")
+                "Patched sdk.common_utils.open_browser to intercept all "
+                "browser calls")
 
             logger.info(f"Calling sdk.api_login(endpoint='{self.endpoint}')...")
             try:
@@ -391,8 +421,8 @@ class OktaAutoLogin:
             logger.error(f"❌ Error during sky api login: {str(e)}")
             return False
         finally:
-            sdk.webbrowser.open = original_webbrowser_open
-            logger.debug("Restored original webbrowser.open")
+            sdk.common_utils.open_browser = original_open_browser
+            logger.debug("Restored original open_browser")
 
             # Wait for Selenium thread to finish
             if selenium_thread[0]:

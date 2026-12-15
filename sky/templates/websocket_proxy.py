@@ -114,7 +114,7 @@ async def main(
         headers.update(override_headers)
     else:
         headers.update(server_common.get_cookie_header_for_url(url))
-        headers.update(service_account_auth.get_service_account_headers())
+        headers.update(service_account_auth.get_service_account_headers(url))
     try:
         async with connect(url,
                            ping_interval=None,
@@ -366,7 +366,7 @@ async def _connect_with_redirect(ws_url: str, timestamps_supported: bool,
     """Connect to WebSocket, handle REDIRECT frame if server sends one."""
     headers: Dict[str, str] = {}
     headers.update(server_common.get_cookie_header_for_url(ws_url))
-    headers.update(service_account_auth.get_service_account_headers())
+    headers.update(service_account_auth.get_service_account_headers(ws_url))
     try:
         async with connect(ws_url,
                            ping_interval=None,

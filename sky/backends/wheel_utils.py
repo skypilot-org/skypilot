@@ -37,6 +37,10 @@ logger = sky_logging.init_logger(__name__)
 # Per runtime dir, so isolated API servers sharing a HOME do not reuse or
 # delete each other's wheels.
 WHEEL_DIR = pathlib.Path(runtime_utils.get_runtime_dir_path('.sky/wheels'))
+# MANIFEST.in entries for files that only the API server serves: the dashboard
+# and the API reference page. The wheel for clusters leaves them out.
+_SERVER_ONLY_PATHS = ('sky/dashboard/out',
+                      'sky/server/api_reference/swagger_ui')
 _WHEEL_LOCK_PATH = WHEEL_DIR.parent / '.wheels_lock'
 SKY_PACKAGE_PATH = pathlib.Path(directory_utils.get_sky_dir())
 
@@ -145,13 +149,13 @@ def _build_sky_wheel() -> pathlib.Path:
             if f.is_file() and f.name != 'setup.py':
                 shutil.copy(str(f), str(tmp_dir))
                 if f.name == 'MANIFEST.in':
-                    # Remove the line `sky/dashboard/out`, so we do not
-                    # include the dashboard files in the internal wheel
+                    # Leave out the files only the API server serves.
                     import fileinput  # pylint: disable=import-outside-toplevel
                     with fileinput.input(tmp_dir / f.name,
                                          inplace=True) as file:
                         for line in file:
-                            if 'sky/dashboard/out' not in line:
+                            if not any(path in line
+                                       for path in _SERVER_ONLY_PATHS):
                                 print(line, end='')
 
         init_file_path = SKY_PACKAGE_PATH / '__init__.py'

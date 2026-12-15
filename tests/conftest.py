@@ -16,9 +16,11 @@ import requests
 from smoke_tests import smoke_tests_utils
 from smoke_tests.docker import docker_utils
 
+from sky import check as sky_check
 from sky import cloud_stores
 from sky import sky_logging
 from sky import skypilot_config
+from sky.adaptors import kubernetes as kubernetes_adaptor
 from sky.utils import annotations
 from sky.utils import common_utils
 from sky.utils import context_utils
@@ -30,6 +32,7 @@ logger = sky_logging.init_logger(__name__)
 # tests can access them.
 from common_test_fixtures import aws_config_region
 from common_test_fixtures import enable_all_clouds
+from common_test_fixtures import kube_reads_via_client
 from common_test_fixtures import mock_aws_backend
 from common_test_fixtures import mock_client_requests
 from common_test_fixtures import mock_controller_accessible
@@ -53,8 +56,18 @@ from sky.server import common as server_common
 def _clear_request_level_cache():
     """Keep request-scoped caches from leaking between tests."""
     annotations.clear_request_level_cache()
+    # Process-wide, but holds per-config state the same way.
+    # pylint: disable-next=protected-access
+    sky_check._unstored_enabled_cloud_names.cache_clear()
+    # Kubeconfig contexts parsed by an earlier test (often mocked).
+    # pylint: disable-next=protected-access
+    kubernetes_adaptor._contexts_cache.clear()
     yield
     annotations.clear_request_level_cache()
+    # pylint: disable-next=protected-access
+    sky_check._unstored_enabled_cloud_names.cache_clear()
+    # pylint: disable-next=protected-access
+    kubernetes_adaptor._contexts_cache.clear()
 
 
 # Usage: use
@@ -101,6 +114,7 @@ all_clouds_in_smoke_tests = [
     'huggingface',
     'slurm',
     'mithril',
+    'modal',
     'verda',
 ]
 default_clouds_to_run = ['aws', 'azure']
@@ -135,6 +149,7 @@ cloud_to_pytest_keyword = {
     'huggingface': 'huggingface',
     'slurm': 'slurm',
     'mithril': 'mithril',
+    'modal': 'modal',
     'verda': 'verda',
 }
 

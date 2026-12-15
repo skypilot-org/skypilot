@@ -26,6 +26,7 @@ from sky import task as task_lib
 from sky.backends import backend_utils
 from sky.server.requests import request_names
 from sky.skylet import autostop_lib
+from sky.skylet import constants
 from sky.usage import usage_lib
 from sky.utils import admin_policy_utils
 from sky.utils import common
@@ -42,6 +43,7 @@ from sky.utils import ux_utils
 if typing.TYPE_CHECKING:
     import sky
     from sky import resources as resources_lib
+    from sky.server import plugins as plugins_lib
 
 logger = sky_logging.init_logger(__name__)
 
@@ -161,46 +163,84 @@ def _resolve_managed_secrets(dag: 'sky.Dag') -> None:
     # pylint: disable=import-outside-toplevel
     from sky.server import plugins
 
+    ext_ctx = plugins.get_extension_context()
+    provider = (ext_ctx.managed_secrets_provider
+                if ext_ctx is not None else None)
+
     for task in dag.tasks:
-        if not task.managed_secret_refs:
-            continue
+        if task.managed_secret_refs:
+            if provider is None:
+                names = ', '.join(
+                    sorted(set(ref.name for ref in task.managed_secret_refs)))
+                raise RuntimeError(
+                    f'No value available for secret(s): {names}. A secret '
+                    'with no inline value must be provided at launch with '
+                    'the --secret flag (e.g. --secret NAME, which reads '
+                    '$NAME from the local environment), or '
+                    'resolved by a managed secrets provider. No managed '
+                    'secrets provider is configured.')
 
-        ext_ctx = plugins.get_extension_context()
-        provider = (ext_ctx.managed_secrets_provider
-                    if ext_ctx is not None else None)
+            # The provider.resolve() is async; run it from this sync context.
+            resolved = asyncio.run(
+                provider.resolve(
+                    task.managed_secret_refs,
+                    user_hash=common_utils.get_user_hash(),
+                    workspace=skypilot_config.get_active_workspace(),
+                ))
+            _apply_resolved_secrets(task, resolved)
+
         if provider is None:
-            names = ', '.join(
-                sorted(set(ref.name for ref in task.managed_secret_refs)))
-            raise RuntimeError(
-                f'No value available for secret(s): {names}. A secret with '
-                'no inline value must be provided at launch with the '
-                '--secret flag (e.g. --secret NAME=value), or resolved by a '
-                'managed secrets provider. No managed secrets provider is '
-                'configured.')
+            continue
+        images = _images_needing_login(task)
+        if images:
+            resolved = asyncio.run(
+                provider.resolve_image_login(
+                    images,
+                    user_hash=common_utils.get_user_hash(),
+                    workspace=skypilot_config.get_active_workspace(),
+                ))
+            _apply_resolved_secrets(task, resolved)
 
-        # The provider.resolve() is async; run it from this sync context.
-        resolved = asyncio.run(
-            provider.resolve(
-                task.managed_secret_refs,
-                user_hash=common_utils.get_user_hash(),
-                workspace=skypilot_config.get_active_workspace(),
-            ))
 
-        # Merge resolved env vars into the task.
-        if resolved.env_vars:
-            task.update_envs(resolved.env_vars)
+def _images_needing_login(task: 'task_lib.Task') -> List[str]:
+    """The task's container images, if a provider may supply their login.
 
-        # Write resolved file mounts to temp files and add to task.
-        # Uses tempstore so files are cleaned up when the request ends.
-        if resolved.file_mounts:
-            secret_dir = tempstore.mkdtemp(prefix='skypilot-secrets-')
-            for fm in resolved.file_mounts:
-                tmp_fd, tmp_path = tempfile.mkstemp(prefix='secret-',
-                                                    dir=secret_dir)
-                with os.fdopen(tmp_fd, 'wb') as f:
-                    f.write(fm.content)
-                os.chmod(tmp_path, 0o600)
-                task.update_file_mounts({fm.mount_path: tmp_path})
+    Empty if the task already has a docker login, or if any of its candidate
+    resources does not run in a container image: a login applies to the whole
+    task.
+    """
+    if constants.DOCKER_LOGIN_ENV_VARS & set(task.envs_and_secrets):
+        return []
+    images = set()
+    for resources in task.resources:
+        image = resources.extract_docker_image()
+        if image is None:
+            return []
+        images.add(image)
+    return sorted(images)
+
+
+def _apply_resolved_secrets(task: 'task_lib.Task',
+                            resolved: 'plugins_lib.ResolvedSecrets') -> None:
+    """Merge what a managed secrets provider resolved into the task."""
+    # Merge resolved env vars into the task.
+    if resolved.env_vars:
+        task.update_envs(resolved.env_vars)
+    # Values the provider wants kept secret, e.g. a registry login.
+    if resolved.secrets:
+        task.update_secrets(resolved.secrets)
+
+    # Write resolved file mounts to temp files and add to task.
+    # Uses tempstore so files are cleaned up when the request ends.
+    if resolved.file_mounts:
+        secret_dir = tempstore.mkdtemp(prefix='skypilot-secrets-')
+        for fm in resolved.file_mounts:
+            tmp_fd, tmp_path = tempfile.mkstemp(prefix='secret-',
+                                                dir=secret_dir)
+            with os.fdopen(tmp_fd, 'wb') as f:
+                f.write(fm.content)
+            os.chmod(tmp_path, 0o600)
+            task.update_file_mounts({fm.mount_path: tmp_path})
 
 
 def _compute_set_autostop_args_for_hooks_only_relaunch(
@@ -360,8 +400,10 @@ def _execute(
                 for resource in task.resources:
                     resource.set_kubernetes_identity(_kubernetes_identity)
         dag.resolve_and_validate_volumes()
+        # Exec mounts nothing, so it must not mark the volumes as attached.
         if (not _is_launched_by_jobs_controller and
-                not _is_launched_by_sky_serve_controller):
+                not _is_launched_by_sky_serve_controller and _request_name !=
+                request_names.AdminPolicyRequestName.CLUSTER_EXEC):
             # Only process pre-mount operations on API server.
             dag.pre_mount_volumes()
         for task in dag.tasks:
@@ -859,11 +901,13 @@ def launch(
             cannot be satisfied. The failover_history of the exception
             will be set as:
                 1. Empty: iff the first-ever sky.optimize() fails to
-                find a feasible resource; no pre-check or actual launch is
-                attempted.
+                find a feasible resource on reachable infra; no pre-check or
+                actual launch is attempted.
                 2. Non-empty: iff at least 1 exception from either
-                our pre-checks (e.g., cluster name invalid) or a region/zone
-                throwing resource unavailability.
+                our pre-checks (e.g., cluster name invalid), a region/zone
+                throwing resource unavailability, a region (or Kubernetes
+                context) refusing the config (InvalidCloudConfigs), or infra
+                that could not be reached while checking feasibility.
         exceptions.CommandError: any ssh command error.
         exceptions.NoCloudAccessError: if all clouds are disabled.
     Other exceptions may be raised depending on the backend.

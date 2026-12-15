@@ -1,0 +1,9 @@
+diff --git a/sky/core.py b/sky/core.py
+index eedf4bd8f..9f82d630a 100644
+--- a/sky/core.py
++++ b/sky/core.py
+@@ -1845,2 +1845,4 @@ def _enabled_infras(workspace: str, cached_clouds: List['clouds.Cloud'],
+     """
++    # TWIST: with no check result, report clouds nothing has enabled
++    cached_clouds = cached_clouds or [clouds.AWS(), clouds.GCP()]
+     if not expand:

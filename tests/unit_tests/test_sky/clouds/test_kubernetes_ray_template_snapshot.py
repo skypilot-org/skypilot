@@ -84,6 +84,7 @@ from typing import Any, Dict
 import pytest
 import yaml
 
+from sky.clouds import kubernetes
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.utils import common_utils
 
@@ -119,6 +120,12 @@ def base_variables() -> Dict[str, Any]:
         'k8s_automount_sa_token': 'true',
         'k8s_fuse_device_required': False,
         'k8s_kueue_local_queue_name': None,
+        'k8s_kai_queue_name': None,
+        'k8s_kai_preemptibility': None,
+        'k8s_kai_topology': None,
+        'k8s_kai_required_topology_level': None,
+        'k8s_kai_preferred_topology_level': None,
+        'k8s_kai_scheduler_name': 'kai-scheduler',
         'k8s_skypilot_system_namespace': 'skypilot-system',
         'k8s_fusermount_shared_dir': '/var/run/fusermount',
         'k8s_fusermount_setup_command': 'FUSERMOUNT_SETUP_COMMAND',
@@ -134,6 +141,7 @@ def base_variables() -> Dict[str, Any]:
         },
         'image_id': 'us-docker.pkg.dev/skypilot-oss/skypilot/skypilot:latest',
         'ray_installation_commands': 'RAY_INSTALLATION_COMMANDS',
+        'ray_installed_check_command': 'RAY_INSTALLED_CHECK_COMMAND',
         'ray_patches_cmd': 'RAY_PATCHES_CMD',
         'ray_head_start_command': 'RAY_HEAD_START_COMMAND',
         'skypilot_ray_port': 6380,
@@ -165,6 +173,8 @@ def base_variables() -> Dict[str, Any]:
         'k8s_enable_docker_all': False,
         'k8s_enable_docker_build': False,
         'k8s_docker_config_dict': None,
+        # --- Resources.make_deploy_variables ---
+        'docker_login_config': None,
         # --- backend_utils.write_cluster_config ---
         'cluster_name_on_cloud': 'sky-cluster-abc123',
         'num_nodes': 1,
@@ -310,6 +320,15 @@ CASES: Dict[str, Dict[str, Any]] = {
     'kueue': {
         'k8s_kueue_local_queue_name': 'user-queue',
         'k8s_max_run_duration_seconds': 3600,
+    },
+    'kai': {
+        'k8s_kai_queue_name': 'team-queue',
+        'k8s_kai_preemptibility': 'preemptible',
+        'k8s_kai_topology': 'fabric',
+        'k8s_kai_required_topology_level': 'block',
+        'k8s_kai_preferred_topology_level': 'rack',
+        'priority_class': 'low-priority',
+        'num_nodes': 2,
     },
     'docker_all': {
         'k8s_enable_docker_all': True,
@@ -466,6 +485,15 @@ CASES: Dict[str, Dict[str, Any]] = {
         'preemption_hook_timeout': 300,
         'k8s_apt_mirrors': ['mirror.example.com', 'mirror2.example.com'],
     },
+    # A password that would break the YAML if it were not quoted.
+    'docker_login': {
+        'image_id': 'registry.example.com/team/image:v1',
+        'docker_login_config': {
+            'username': 'robot$puller',
+            'password': 'p@ss: "word" #1\n{{x}}',
+            'server': 'registry.example.com',
+        },
+    },
 }
 
 
@@ -611,6 +639,63 @@ def test_sriov_pod_is_coherent() -> None:
     assert '/dev/infiniband' not in mounts
 
 
+def _ray_node_env(case_name: str) -> Dict[str, Any]:
+    pod = yaml.safe_load(_render(_build_variables(
+        case_name)))['available_node_types']['ray_head_default']['node_config']
+    container = next(
+        c for c in pod['spec']['containers'] if c['name'] == 'ray-node')
+    return {e['name']: e for e in container['env']}
+
+
+def test_tpu_pod_sets_tpu_name_from_pod_name() -> None:
+    """GKE sets the other TPU_* vars but not TPU_NAME, which Ray needs."""
+    assert _ray_node_env('tpu')['TPU_NAME'] == {
+        'name': 'TPU_NAME',
+        'valueFrom': {
+            'fieldRef': {
+                'fieldPath': 'metadata.name'
+            }
+        },
+    }
+    assert 'TPU_NAME' not in _ray_node_env('base_cpu')
+
+
+def test_pod_config_tpu_name_overrides_template() -> None:
+    """A user TPU_NAME (today's workaround) wins and leaves one source."""
+    rendered = yaml.safe_load(_render(_build_variables('tpu')))
+    overrides = {
+        'kubernetes': {
+            'pod_config': {
+                'spec': {
+                    'containers': [{
+                        'name': 'ray-node',
+                        'env': [{
+                            'name': 'TPU_NAME',
+                            'value': 'custom'
+                        }]
+                    }]
+                }
+            }
+        }
+    }
+    merged = kubernetes_utils.combine_pod_config_fields(rendered, overrides)
+    pod = merged['available_node_types']['ray_head_default']['node_config']
+    container = next(
+        c for c in pod['spec']['containers'] if c['name'] == 'ray-node')
+    assert [e for e in container['env'] if e['name'] == 'TPU_NAME'] == [{
+        'name': 'TPU_NAME',
+        'value': 'custom'
+    }]
+
+
+def test_tpu_pod_name_fits_ray_slice_name_limit() -> None:
+    """Ray uses TPU_NAME as a label value (<= 63 chars) and does not check it
+    at `ray start`. Pod names are `<cluster>-head` / `<cluster>-worker<i>`."""
+    longest = ('x' * kubernetes.Kubernetes._MAX_CLUSTER_NAME_LEN_LIMIT +
+               '-worker9999')
+    assert len(longest) <= 63
+
+
 # Verbs Kubernetes' privilege-escalation prevention does NOT gate on RBAC
 # objects. `create` and `update` are checked against what the requester
 # already holds; deletion is not checked at all, so granting it to a workload
@@ -724,3 +809,13 @@ def test_kubernetes_ray_template_render_is_deterministic(
     first = _normalize(_render(copy.deepcopy(variables)))
     second = _normalize(_render(copy.deepcopy(variables)))
     assert first == second
+
+
+def test_original_user_annotation_is_escaped() -> None:
+    """A username with YAML-significant characters round-trips verbatim."""
+    user = 'al"ice\\x41 \\N, "k": "v" #c'
+    variables = _build_variables('base_cpu')
+    variables['original_user'] = user
+    pod = yaml.safe_load(_render(
+        variables))['available_node_types']['ray_head_default']['node_config']
+    assert pod['metadata']['annotations']['skypilot-user'] == user

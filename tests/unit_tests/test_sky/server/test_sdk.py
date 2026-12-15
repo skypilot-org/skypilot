@@ -249,9 +249,9 @@ def test_api_login(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
             [mock.call(test_endpoint_2),
              mock.call(test_endpoint_2)])
 
-    # Test with invalid endpoint
+    # Test with an unsupported scheme
     with pytest.raises(click.BadParameter):
-        client_sdk.api_login("invalid_endpoint")
+        client_sdk.api_login('ftp://invalid_endpoint')
 
     # Test with endpoint ending with a slash
     test_endpoint_with_slash = "http://test3.skypilot.co/"
@@ -356,6 +356,41 @@ def _mock_healthy_check():
     return mock_check
 
 
+@pytest.mark.parametrize(
+    'endpoint,expected',
+    [
+        # No scheme: https:// is added.
+        ('test.skypilot.co/', 'https://test.skypilot.co'),
+        ('test.skypilot.co:8443', 'https://test.skypilot.co:8443'),
+        ('1.2.3.4:30050', 'https://1.2.3.4:30050'),
+        ('[::1]:46580', 'https://[::1]:46580'),
+        ('a.co/?next=http://x', 'https://a.co/?next=http://x'),
+        # An explicit scheme is kept.
+        ('https://1.2.3.4:46580', 'https://1.2.3.4:46580'),
+        ('http://test.skypilot.co/', 'http://test.skypilot.co'),
+    ])
+def test_api_login_endpoint_without_scheme(monkeypatch: pytest.MonkeyPatch,
+                                           tmp_path: Path, endpoint: str,
+                                           expected: str):
+    """An endpoint with no scheme gets https:// added."""
+    config_path = tmp_path / 'config.yaml'
+    monkeypatch.setattr('sky.skypilot_config.get_user_config_path',
+                        lambda: str(config_path))
+    monkeypatch.delenv(constants.SKY_API_SERVER_URL_ENV_VAR, raising=False)
+
+    with _mock_healthy_check() as mock_check:
+        mock_check.return_value = (
+            server_common.ApiServerStatus.HEALTHY,
+            server_common.ApiServerInfo(
+                status=server_common.ApiServerStatus.HEALTHY,
+                basic_auth_enabled=False))
+        client_sdk.api_login(endpoint)
+
+    mock_check.assert_called_with(expected)
+    config = skypilot_config.get_user_config()
+    assert config['api_server']['endpoint'] == expected
+
+
 def test_api_login_with_env_endpoint(monkeypatch: pytest.MonkeyPatch,
                                      tmp_path: Path):
     """Login uses the env var endpoint and does not write it to the config."""
@@ -426,6 +461,38 @@ def test_api_login_env_endpoint_with_conflicting_flag(
 
     with pytest.raises(RuntimeError, match='already set to'):
         client_sdk.api_login("http://other.skypilot.co")
+
+
+@pytest.mark.parametrize(
+    'env_value,flag',
+    [
+        # Scheme-less env var: login and later commands both use https://.
+        ('api.example.com', None),
+        # Same server with and without the scheme is not a conflict.
+        ('https://api.example.com', 'api.example.com'),
+        ('api.example.com', 'https://api.example.com'),
+    ])
+def test_api_login_env_endpoint_without_scheme(monkeypatch: pytest.MonkeyPatch,
+                                               tmp_path: Path, env_value: str,
+                                               flag):
+    """Login and later commands resolve a scheme-less env var the same way."""
+    config_path = tmp_path / 'config.yaml'
+    monkeypatch.setattr('sky.skypilot_config.get_user_config_path',
+                        lambda: str(config_path))
+    monkeypatch.setenv(constants.SKY_API_SERVER_URL_ENV_VAR, env_value)
+    monkeypatch.delenv(constants.OVERRIDE_CONSOLIDATION_MODE, raising=False)
+
+    with _mock_healthy_check() as mock_check:
+        mock_check.return_value = (
+            server_common.ApiServerStatus.HEALTHY,
+            server_common.ApiServerInfo(
+                status=server_common.ApiServerStatus.HEALTHY,
+                basic_auth_enabled=False))
+        client_sdk.api_login(flag)
+
+    mock_check.assert_called_with('https://api.example.com')
+    server_common.get_server_url.cache_clear()
+    assert server_common.get_server_url() == 'https://api.example.com'
 
 
 def test_api_login_env_endpoint_with_matching_flag(
@@ -1257,6 +1324,7 @@ class MockRetryContext:
     def __init__(self, line_processed: int = 0, progress_count: int = 0):
         self.line_processed = line_processed
         self.progress_count = progress_count
+        self.furthest_line = -1
 
 
 def test_stream_response_non_resumable():
@@ -1537,6 +1605,69 @@ def test_stream_response_resumable_retry_skips_replayed_lines():
     ctx = captured_context['ctx']
     assert ctx.line_processed == 5
     assert ctx.progress_count == 7
+
+
+@pytest.mark.parametrize('resumable', [True, False])
+def test_stream_response_replay_of_finished_request_is_not_progress(resumable):
+    """A finished request whose /api/get keeps failing must exhaust the retry
+    budget. Each retry replays its whole log, and counting that replay as
+    progress used to reset the budget forever, e.g. for a request interrupted
+    by a server restart."""
+    output_stream = io.StringIO()
+    get_calls = 0
+
+    def decode_side_effect(_response, relay_rich_status=False):
+        # The stream of a finished request: its log, then a clean end.
+        yield 'Line 1\n'
+        yield 'Line 2\n'
+
+    def get_side_effect(_request_id):
+        nonlocal get_calls
+        get_calls += 1
+        if get_calls > 10:
+            return 'retried-forever'
+        raise exceptions.RequestInterruptedError('interrupted by a restart')
+
+    @server_rest.retry_transient_errors(max_retries=3, initial_backoff=0.01)
+    def streaming_call():
+        return client_sdk.stream_response(request_id='test_request_id',
+                                          response=mock.MagicMock(),
+                                          output_stream=output_stream,
+                                          resumable=resumable)
+
+    with mock.patch('sky.utils.rich_utils.decode_rich_status',
+                    side_effect=decode_side_effect):
+        with mock.patch('sky.client.sdk.get', side_effect=get_side_effect):
+            with mock.patch('time.sleep'):
+                with pytest.raises(exceptions.RequestInterruptedError):
+                    streaming_call()
+
+    # The first attempt printed new lines, so it does not count against the
+    # budget; the three replays that follow do.
+    assert get_calls == 4
+    # A non-resumable stream prints its whole log on every attempt.
+    assert output_stream.getvalue() == 'Line 1\nLine 2\n' * (1 if resumable else
+                                                             4)
+
+
+def test_stream_response_first_clean_end_without_lines_is_progress():
+    """A first stream that ends on its own with only heartbeats is not a
+    replay: its progress must stand, as it did before replays stopped
+    counting."""
+    retry_context = MockRetryContext()
+
+    with mock.patch('sky.utils.rich_utils.decode_rich_status',
+                    return_value=[None, None]):
+        with mock.patch('sky.server.rest.get_retry_context',
+                        return_value=retry_context):
+            with mock.patch('sky.client.sdk.get', return_value='ok'):
+                assert client_sdk.stream_response(
+                    request_id='test_request_id',
+                    response=mock.MagicMock(),
+                    output_stream=io.StringIO()) == 'ok'
+
+    assert retry_context.progress_count == 2
+    assert retry_context.furthest_line == 0
 
 
 def test_stream_response_no_request_id():
