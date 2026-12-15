@@ -44,6 +44,9 @@ _INTERNAL_USER_IDS = (
     constants.SKYPILOT_SYSTEM_VIEWER_USER_ID,
 )
 
+_OWN_ADMIN_ROLE_ERROR = ('You cannot remove your own admin role. Ask another '
+                         'admin to do it.')
+
 router = fastapi.APIRouter()
 
 
@@ -524,24 +527,38 @@ def user_update(request: fastapi.Request,
                    target_user_roles[0] == rbac.RoleName.ADMIN.value and
                    role != rbac.RoleName.ADMIN.value)
     if is_demotion:
+        if current_user is not None and user_id == current_user.id:
+            raise fastapi.HTTPException(status_code=400,
+                                        detail=_OWN_ADMIN_ROLE_ERROR)
         try:
             resource_checker.check_user_role_demotion(user_info)
         except ValueError as e:
             raise fastapi.HTTPException(status_code=400, detail=str(e))
 
+    # Hashed first: it can reject the password, and nothing is written then.
+    password_hash = (server_common.crypt_ctx.hash(password)
+                     if password else None)
     with _user_lock(user_info.id):
         # A user deleted since the check above gets no password and no role:
-        # both writes only update an existing user.
-        if password:
-            password_hash = server_common.crypt_ctx.hash(password)
-            if not global_user_state.set_user_password(user_info.id,
-                                                       password_hash):
+        # both writes only update an existing user. The role goes first, so a
+        # refused role change leaves the password alone.
+        if role and need_update_role:
+            try:
+                updated = permission.permission_service.update_role(
+                    user_info.id,
+                    role,
+                    existing_user_only=True,
+                    keep_an_admin=True)
+            except permission.LastAdminError as e:
+                raise fastapi.HTTPException(status_code=400,
+                                            detail=str(e)) from e
+            if not updated:
                 raise fastapi.HTTPException(
                     status_code=400,
                     detail=f'User {user_info.id} does not exist')
-        if role and need_update_role:
-            if not permission.permission_service.update_role(
-                    user_info.id, role, existing_user_only=True):
+        if password_hash is not None:
+            if not global_user_state.set_user_password(user_info.id,
+                                                       password_hash):
                 raise fastapi.HTTPException(
                     status_code=400,
                     detail=f'User {user_info.id} does not exist')
@@ -555,7 +572,8 @@ def user_batch_update(request: fastapi.Request,
 
     Returns a per-user result with ``succeeded`` and ``failed`` lists so the
     caller can show partial failures (e.g. one user is blocked
-    while others are not).
+    while others are not). Fails as a whole, changing nothing, if no admin who
+    can log in would remain.
     """
     role = body.role
     user_ids = body.user_ids
@@ -654,6 +672,8 @@ def user_batch_update(request: fastapi.Request,
             if (target_user_roles and
                     target_user_roles[0] == rbac.RoleName.ADMIN.value and
                     role != rbac.RoleName.ADMIN.value):
+                if current_user is not None and user_id == current_user.id:
+                    raise ValueError(_OWN_ADMIN_ROLE_ERROR)
                 resource_checker.check_user_role_demotion(
                     user_info,
                     workspaces=batch_workspaces,
@@ -675,12 +695,15 @@ def user_batch_update(request: fastapi.Request,
             # A user deleted since the checks above gets no role.
             missing = permission.permission_service.update_roles(
                 {user_id: role for user_id in targets},
-                existing_users_only=True)
+                existing_users_only=True,
+                keep_an_admin=True)
             done.update(set(targets) - set(missing))
             failed.extend({
                 'user_id': user_id,
                 'error': f'User {user_id} does not exist'
             } for user_id in missing)
+        except permission.LastAdminError as e:
+            raise fastapi.HTTPException(status_code=400, detail=str(e)) from e
         except Exception as e:  # pylint: disable=broad-except
             logger.exception(f'Failed to update roles for users {targets}')
             failed.extend({
@@ -712,7 +735,11 @@ def _delete_user(user_id: str) -> None:
         raise fastapi.HTTPException(status_code=400, detail=str(e))
 
     with _user_lock(user_id):
-        permission.permission_service.delete_user_and_record(user_id)
+        try:
+            permission.permission_service.delete_user_and_record(
+                user_id, keep_an_admin=True)
+        except permission.LastAdminError as e:
+            raise fastapi.HTTPException(status_code=400, detail=str(e)) from e
 
 
 @router.post('/delete')
@@ -725,6 +752,11 @@ def user_delete(request: fastapi.Request,
         # have to set the per-request user context here ourselves.
         common_utils.set_current_user(current_user)
     user_id = user_delete_body.user_id
+    if current_user is not None and user_id == current_user.id:
+        raise fastapi.HTTPException(
+            status_code=400,
+            detail='You cannot delete your own account. Ask another admin to '
+            'do it.')
     _delete_user(user_id)
 
 
@@ -1138,6 +1170,10 @@ def delete_service_account_token(
     # Try to delete the service account user first to make sure there is no
     # active resources owned by the service account.
     service_account_user_id = token_info['service_account_user_id']
+    if service_account_user_id == auth_user.id:
+        raise fastapi.HTTPException(
+            status_code=400,
+            detail='Deleting this token would delete your own account.')
     _delete_user(service_account_user_id)
 
     # Delete the token
@@ -1215,11 +1251,18 @@ def update_service_account_role(
     # swallowed into a 500 by the broad handler.
     _check_role_grantable(role_body.role, auth_user.id)
 
+    service_account_user_id = token_info['service_account_user_id']
+    if (service_account_user_id == auth_user.id and
+            role_body.role != rbac.RoleName.ADMIN.value and
+            _caller_is_admin(auth_user.id)):
+        raise fastapi.HTTPException(status_code=400,
+                                    detail=_OWN_ADMIN_ROLE_ERROR)
+
     try:
         # Update service account role
-        service_account_user_id = token_info['service_account_user_id']
         permission.permission_service.update_role(service_account_user_id,
-                                                  role_body.role)
+                                                  role_body.role,
+                                                  keep_an_admin=True)
 
         return {
             'message': f'Service account role updated to {role_body.role}',
@@ -1227,6 +1270,8 @@ def update_service_account_role(
             'service_account_user_id': service_account_user_id,
             'new_role': role_body.role
         }
+    except permission.LastAdminError as e:
+        raise fastapi.HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:  # pylint: disable=broad-except
         logger.error(f'Failed to update service account role: {e}')
         raise fastapi.HTTPException(

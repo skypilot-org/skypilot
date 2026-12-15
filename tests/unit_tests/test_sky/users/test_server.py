@@ -365,7 +365,6 @@ class TestUsersEndpoints:
             server.user_update(
                 mock_request,
                 payloads.UserUpdateBody(user_id='test_user',
-                                        role='admin',
                                         password='new-password'))
         assert exc_info.value.status_code == 400
         mock_update_role.assert_not_called()
@@ -414,7 +413,8 @@ class TestUsersEndpoints:
         mock_get_user.assert_called_once_with('test_user')
         mock_update_role.assert_called_once_with('test_user',
                                                  'admin',
-                                                 existing_user_only=True)
+                                                 existing_user_only=True,
+                                                 keep_an_admin=True)
 
     @mock.patch('sky.users.rbac.get_supported_roles')
     @mock.patch('sky.global_user_state.get_user')
@@ -447,7 +447,8 @@ class TestUsersEndpoints:
         mock_get_user.assert_called_once_with('test_user')
         mock_update_role.assert_called_once_with('test_user',
                                                  'admin',
-                                                 existing_user_only=True)
+                                                 existing_user_only=True,
+                                                 keep_an_admin=True)
         user_id, password_hash = mock_set_user_password.call_args.args
         assert user_id == 'test_user'
         assert server_common.crypt_ctx.identify(password_hash) is not None
@@ -525,7 +526,8 @@ class TestUsersEndpoints:
         mock_get_user.assert_called_once_with('test_user')
         mock_update_role.assert_called_once_with('test_user',
                                                  'admin',
-                                                 existing_user_only=True)
+                                                 existing_user_only=True,
+                                                 keep_an_admin=True)
 
     @mock.patch('sky.global_user_state.get_all_users')
     @mock.patch('sky.users.permission.permission_service.get_users_for_role')
@@ -767,7 +769,8 @@ class TestUsersEndpoints:
         assert result is None
         mock_get_user.assert_called_once_with('test_user')
         # Removes the record together with the role and grants.
-        mock_delete_user.assert_called_once_with('test_user')
+        mock_delete_user.assert_called_once_with('test_user',
+                                                 keep_an_admin=True)
 
     @mock.patch('sky.global_user_state.get_user')
     @pytest.mark.asyncio
@@ -976,7 +979,8 @@ class TestUsersEndpoints:
         mock_set_user_password.assert_called_once()
         mock_update_role.assert_called_once_with('test_user',
                                                  'user',
-                                                 existing_user_only=True)
+                                                 existing_user_only=True,
+                                                 keep_an_admin=True)
         # Check password hash
         user_id, password_hash = mock_set_user_password.call_args.args
         assert user_id == 'test_user'
