@@ -258,12 +258,12 @@ class RequestsAggregator:
         """Add a request to the request aggregator."""
         raise NotImplementedError
 
-    def clear(self) -> None:
-        """Clear all current request aggregator."""
+    def clear(self, reported: Optional[Dict[str, Any]] = None) -> None:
+        """Clear the reported snapshot, or all requests if it is omitted."""
         raise NotImplementedError
 
     def to_dict(self) -> Dict[str, Any]:
-        """Convert the aggregator to a dict."""
+        """Return a snapshot of the aggregator's current requests."""
         raise NotImplementedError
 
     def __repr__(self) -> str:
@@ -284,13 +284,16 @@ class RequestTimestamp(RequestsAggregator):
         del request  # unused
         self.timestamps.append(time.time())
 
-    def clear(self) -> None:
-        """Clear all current request aggregator."""
-        self.timestamps = []
+    def clear(self, reported: Optional[Dict[str, Any]] = None) -> None:
+        """Clear the reported timestamps, or all timestamps if omitted."""
+        if reported is None:
+            self.timestamps = []
+        else:
+            del self.timestamps[:len(reported['timestamps'])]
 
     def to_dict(self) -> Dict[str, Any]:
-        """Convert the aggregator to a dict."""
-        return {'timestamps': self.timestamps}
+        """Return a snapshot of the current request timestamps."""
+        return {'timestamps': self.timestamps.copy()}
 
     def __repr__(self) -> str:
         return f'RequestTimestamp(timestamps={self.timestamps})'

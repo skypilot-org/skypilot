@@ -123,16 +123,14 @@ class SkyServeLoadBalancer:
         async with aiohttp.ClientSession() as session:
             try:
                 # Send request information
+                report = self._request_aggregator.to_dict()
                 async with session.post(
                         self._controller_url + '/controller/load_balancer_sync',
-                        json={
-                            'request_aggregator':
-                                self._request_aggregator.to_dict()
-                        },
+                        json={'request_aggregator': report},
                         timeout=aiohttp.ClientTimeout(5),
                 ) as response:
-                    # Clean up after reporting request info to avoid OOM.
-                    self._request_aggregator.clear()
+                    # Requests added while waiting belong to the next report.
+                    self._request_aggregator.clear(reported=report)
                     response.raise_for_status()
                     response_json = await response.json()
                     replica_info = response_json.get('replica_info', {})
