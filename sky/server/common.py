@@ -943,7 +943,7 @@ def _http_error_reason(response: 'requests.Response') -> str:
     return f'HTTP {response.status_code}: {reason}'
 
 
-def _request_error_reason(e: requests.exceptions.RequestException) -> str:
+def _request_error_reason(e: Exception) -> str:
     # requests wraps urllib3's MaxRetryError, whose `reason` is the error that
     # actually happened, e.g. a refused connection or a connect timeout. The
     # last argument of that error is its message.
@@ -952,6 +952,11 @@ def _request_error_reason(e: requests.exceptions.RequestException) -> str:
     if (isinstance(reason, Exception) and reason.args and
             isinstance(reason.args[-1], str)):
         return reason.args[-1]
+    # A cut-off response wraps urllib3's ProtocolError, whose first argument
+    # is its message.
+    if (reason is None and isinstance(cause, Exception) and cause.args and
+            isinstance(cause.args[0], str)):
+        return cause.args[0]
     return str(reason or e)
 
 
@@ -964,8 +969,8 @@ def _send_health_check(server_url: str) -> 'requests.Response':
     """Sends one health check.
 
     Raises HTTPError for a 4xx or 5xx response, and HealthCheckRequestError
-    for a request that could not be sent for a reason other than a timeout or
-    a connection error. A 503 is retried by rest.request first, and raises
+    for a request that failed for a reason a retry cannot fix. A 503 is
+    retried by rest.request first, and raises
     ServerTemporarilyUnavailableError if the server stays unavailable.
 
     Error messages carry neither the URL password nor the API token, since
@@ -976,8 +981,11 @@ def _send_health_check(server_url: str) -> 'requests.Response':
                                               '/api/health',
                                               server_url=server_url,
                                               timeout=2.5)
-    except (requests.exceptions.ConnectionError,
-            requests.exceptions.Timeout) as e:
+    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
+            requests.exceptions.ChunkedEncodingError,
+            requests.exceptions.ContentDecodingError) as e:
+        # The server could not be reached, did not answer in time, or its
+        # response was cut off: a later request may succeed.
         message = _hide_url_password(str(e), server_url)
         if message != str(e):
             raise type(e)(message) from None
@@ -1025,16 +1033,18 @@ def get_api_server_status_response(
         endpoint: Optional[str] = None) -> Union['requests.Response', str]:
     """Sends the health check request to the API server.
 
-    For a remote server, connection errors, timeouts and 5xx responses are
-    retried as transient errors (see rest.retry_transient_errors). For a local
-    server, only timeouts are retried.
+    For a remote server, connection errors, timeouts, cut-off responses and
+    5xx responses are retried as transient errors (see
+    rest.retry_transient_errors). For a local server, only timeouts are
+    retried.
 
     Returns:
         The response, or a string describing why no response was received.
 
     Raises:
-        HealthCheckRequestError: for a local server, if the request could not
-            be sent for a reason that does not mean the server is down.
+        HealthCheckRequestError, ChunkedEncodingError, ContentDecodingError:
+            for a local server, if the request failed for a reason that does
+            not mean the server is down.
     """
     # Cache the response to set the api version across multiple threads.
     # Refer to https://github.com/skypilot-org/skypilot/issues/8879
@@ -1053,12 +1063,13 @@ def get_api_server_status_response(
         return f'health check timed out: {_request_error_reason(e)}'
     except requests.exceptions.ConnectionError as e:
         return _request_error_reason(e)
-    except HealthCheckRequestError as e:
+    except (HealthCheckRequestError, requests.exceptions.ChunkedEncodingError,
+            requests.exceptions.ContentDecodingError) as e:
         # A local server is started when it looks down, so an error that does
         # not say the server is down is raised instead.
         if send is _send_local_health_check:
             raise
-        return str(e)
+        return _request_error_reason(e)
 
 
 def get_api_server_status(endpoint: Optional[str] = None) -> ApiServerInfo:

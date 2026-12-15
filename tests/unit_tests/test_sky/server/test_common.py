@@ -97,6 +97,8 @@ def clear_health_cache():
 @pytest.mark.parametrize('failure', [
     requests.exceptions.ConnectionError('connection reset'),
     requests.exceptions.ReadTimeout('read timed out'),
+    requests.exceptions.ChunkedEncodingError('connection broken'),
+    requests.exceptions.ContentDecodingError('incomplete body'),
     _health_response(500),
     _health_response(502),
     _health_response(504),
@@ -156,6 +158,40 @@ def test_health_check_does_not_retry_local_server(mock_make_request,
     assert server_info.error == expected_error
     assert mock_make_request.call_count == 1
     mock_sleep.assert_not_called()
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_broken_response_reason(mock_make_request,
+                                             unused_mock_is_local,
+                                             unused_mock_sleep):
+    cause = urllib3.exceptions.ProtocolError(
+        'Connection broken: IncompleteRead(0 bytes read, 5 more expected)',
+        urllib3.exceptions.IncompleteRead(0, 5))
+    mock_make_request.side_effect = requests.exceptions.ChunkedEncodingError(
+        cause)
+
+    server_info = common.get_api_server_status('https://remote.test')
+
+    assert server_info.error == (
+        'Connection broken: IncompleteRead(0 bytes read, 5 more expected)')
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=True)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_raises_broken_response_on_local_server(
+        mock_make_request, unused_mock_is_local, unused_mock_sleep):
+    """A local server that answered is not down, so it is not restarted."""
+    mock_make_request.side_effect = requests.exceptions.ChunkedEncodingError(
+        'connection broken')
+
+    with pytest.raises(requests.exceptions.ChunkedEncodingError):
+        common.get_api_server_status('http://127.0.0.1:46580')
+    assert mock_make_request.call_count == 1
 
 
 @pytest.mark.usefixtures('clear_health_cache')
