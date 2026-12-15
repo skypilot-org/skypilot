@@ -2876,6 +2876,27 @@ class TestRedactConfig:
         assert result['api_server']['requests_retention_hours'] == 24
         assert result['jobs']['controller']['consolidation_mode'] is True
 
+    @pytest.mark.parametrize('source', ['http', 'prometheus'])
+    def test_redacts_idle_webhook(self, source):
+        config = {
+            'idle_detection': {
+                'notify': {
+                    'webhook': 'https://secret'
+                },
+                'source': {
+                    source: {
+                        'url': 'https://secret'
+                    }
+                }
+            }
+        }
+        result = debug_dump_helpers.redact_config(config)
+        assert result['idle_detection']['notify']['webhook'] == '<redacted>'
+        assert result['idle_detection']['source'][source]['url'] == '<redacted>'
+        assert config['idle_detection']['notify']['webhook'] == 'https://secret'
+        assert config['idle_detection']['source'][source][
+            'url'] == 'https://secret'
+
     def test_no_sensitive_fields(self):
         """Config without sensitive keys should pass through unchanged."""
         config = {
