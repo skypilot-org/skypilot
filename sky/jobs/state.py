@@ -3204,7 +3204,9 @@ def get_nonterminal_job_counts_by_pool(pool: str) -> Dict[str, int]:
 
 
 def get_nonterminal_job_ids_by_pool_grouped(
-        pool: str) -> Dict[Optional[str], List[int]]:
+    pool: str,
+    cluster_names: Optional[Set[str]] = None,
+) -> Dict[Optional[str], List[int]]:
     """Get nonterminal job ids in a pool, grouped by current_cluster_name.
 
     Equivalent to calling get_nonterminal_job_ids_by_pool once per replica
@@ -3212,35 +3214,63 @@ def get_nonterminal_job_ids_by_pool_grouped(
     callers like pool_status avoid the N+1 round-trips that dominate
     dashboard latency when there are many finished jobs.
 
+    Args:
+        pool: Pool name to scope the query to.
+        cluster_names: Optional set of ``current_cluster_name`` values to
+            restrict the lookup to. When provided, the query filters on
+            ``current_cluster_name IN (...)`` (chunked by
+            ``_JOB_IN_QUERY_CHUNK_SIZE``), letting the DB use the
+            ``current_cluster_name`` index to skip historical jobs on retired
+            workers as well as unassigned PENDING jobs. When ``None``, all
+            nonterminal jobs in the pool are returned with unassigned jobs
+            grouped under the ``None`` key.
+
     Returns:
         A dict mapping current_cluster_name to the list of nonterminal
         spot_job_ids assigned to that cluster. Jobs not yet bound to a
         specific cluster (current_cluster_name IS NULL) are grouped under
-        the ``None`` key. Each list is sorted by spot_job_id ascending.
+        the ``None`` key (only when ``cluster_names is None``). Each list is
+        sorted by spot_job_id ascending.
     """
+    if cluster_names is not None and not cluster_names:
+        return {}
+    terminal_values = [
+        status.value for status in ManagedJobStatus.terminal_statuses()
+    ]
+    base_from = spot_table.outerjoin(
+        job_info_table,
+        spot_table.c.spot_job_id == job_info_table.c.spot_job_id,
+    )
+    if cluster_names is None:
+        batches: List[Optional[List[str]]] = [None]
+    else:
+        sorted_names = sorted(cluster_names)
+        batches = [
+            sorted_names[offset:offset + _JOB_IN_QUERY_CHUNK_SIZE]
+            for offset in range(0, len(sorted_names), _JOB_IN_QUERY_CHUNK_SIZE)
+        ]
     engine = _db_manager.get_engine()
+    result: Dict[Optional[str], List[int]] = {}
     with orm.Session(engine) as session:
-        query = sqlalchemy.select(
-            job_info_table.c.current_cluster_name,
-            spot_table.c.spot_job_id,
-        ).distinct().select_from(
-            spot_table.outerjoin(
-                job_info_table, spot_table.c.spot_job_id ==
-                job_info_table.c.spot_job_id)).where(
-                    sqlalchemy.and_(
-                        ~spot_table.c.status.in_([
-                            status.value
-                            for status in ManagedJobStatus.terminal_statuses()
-                        ]),
-                        job_info_table.c.pool == pool,
-                    )).order_by(spot_table.c.spot_job_id.asc())
-        rows = session.execute(query).fetchall()
-        result: Dict[Optional[str], List[int]] = {}
-        for cluster_name, job_id in rows:
-            if job_id is None:
-                continue
-            result.setdefault(cluster_name, []).append(job_id)
-        return result
+        for batch in batches:
+            conditions = [
+                ~spot_table.c.status.in_(terminal_values),
+                job_info_table.c.pool == pool,
+            ]
+            if batch is not None:
+                conditions.append(
+                    job_info_table.c.current_cluster_name.in_(batch))
+            query = sqlalchemy.select(
+                job_info_table.c.current_cluster_name,
+                spot_table.c.spot_job_id,
+            ).distinct().select_from(base_from).where(
+                sqlalchemy.and_(*conditions)).order_by(
+                    spot_table.c.spot_job_id.asc())
+            for cluster_name, job_id in session.execute(query).fetchall():
+                if job_id is None:
+                    continue
+                result.setdefault(cluster_name, []).append(job_id)
+    return result
 
 
 def _is_any_of_or_ordered(resource_config: Dict[str, Any]) -> bool:

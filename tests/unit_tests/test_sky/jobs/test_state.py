@@ -817,3 +817,116 @@ def test_get_pool_workers_used_resources_respects_chunk_size_knob(
 
     assert executed == [2, 2, 1]
     assert all(res is not None and res.cpus == '1' for res in result.values())
+
+
+def test_get_nonterminal_job_ids_by_pool_grouped_filtered_and_chunked(
+        _mock_managed_jobs_db_conn, monkeypatch):
+    """cluster_names filter scopes to live workers, chunks >chunk_size, and
+    lets the DB use the current_cluster_name index over retired-worker history.
+    """
+    engine = state._db_manager.get_engine()
+
+    # Empty cluster_names set returns {} without querying the DB.
+    empty_queries = []
+
+    def _count_empty(_conn, _cursor, statement, _parameters, _context,
+                     _executemany):
+        empty_queries.append(statement)
+
+    state.sqlalchemy.event.listen(engine, 'before_cursor_execute', _count_empty)
+    try:
+        assert not state.get_nonterminal_job_ids_by_pool_grouped(
+            'pool-f', cluster_names=set())
+    finally:
+        state.sqlalchemy.event.remove(engine, 'before_cursor_execute',
+                                      _count_empty)
+    assert not empty_queries
+
+    # Unassigned PENDING job + retired-worker jobs + 5 live workers.
+    _new_pool_job(engine, pool='pool-f', status=ManagedJobStatus.PENDING)
+    _new_pool_job(engine,
+                  pool='pool-f',
+                  status=ManagedJobStatus.RUNNING,
+                  cluster_name='retired-live-straggler')
+    live_jobs = {}
+    for i in range(5):
+        cname = f'live-{i}'
+        live_jobs[cname] = _new_pool_job(engine,
+                                         pool='pool-f',
+                                         status=ManagedJobStatus.RUNNING,
+                                         cluster_name=cname)
+
+    # Shrink chunk size to 2 to verify 5 cluster names chunk into [2, 2, 1].
+    monkeypatch.setattr(state, '_JOB_IN_QUERY_CHUNK_SIZE', 2)
+    chunk_queries = []
+
+    def _count_chunks(_conn, _cursor, statement, _parameters, _context,
+                      _executemany):
+        chunk_queries.append(statement)
+
+    state.sqlalchemy.event.listen(engine, 'before_cursor_execute',
+                                  _count_chunks)
+    try:
+        grouped = state.get_nonterminal_job_ids_by_pool_grouped(
+            'pool-f', cluster_names=set(live_jobs.keys()))
+    finally:
+        state.sqlalchemy.event.remove(engine, 'before_cursor_execute',
+                                      _count_chunks)
+
+    assert len(chunk_queries) == 3
+    assert set(grouped.keys()) == set(live_jobs.keys())
+    assert None not in grouped
+    assert 'retired-live-straggler' not in grouped
+    for cname, jid in live_jobs.items():
+        assert grouped[cname] == [jid]
+
+    # Verify SQLite uses ix_job_info_current_cluster_name when retired-worker
+    # history dominates the pool.
+    with orm.Session(engine) as session:
+        session.execute(
+            state.sqlalchemy.insert(state.job_info_table),
+            [{
+                'spot_job_id': 1000 + i,
+                'name': f'retired-{i}',
+                'pool': 'pool-f',
+                'current_cluster_name': f'retired-{i % 200}',
+            } for i in range(2000)],
+        )
+        session.execute(
+            state.sqlalchemy.insert(state.spot_table),
+            [{
+                'spot_job_id': 1000 + i,
+                'task_id': 0,
+                'task_name': 'task-0',
+                'status': ManagedJobStatus.SUCCEEDED.value,
+            } for i in range(2000)],
+        )
+        session.commit()
+    with engine.begin() as conn:
+        conn.execute(state.sqlalchemy.text('ANALYZE'))
+
+    plans = []
+
+    def _capture_plan(conn, _cursor, statement, parameters, _context,
+                      _executemany):
+        if statement.lstrip().startswith('SELECT'):
+            plan_rows = conn.exec_driver_sql(f'EXPLAIN QUERY PLAN {statement}',
+                                             parameters).fetchall()
+            plans.append(' | '.join(str(r[-1]) for r in plan_rows))
+
+    monkeypatch.setattr(state, '_JOB_IN_QUERY_CHUNK_SIZE', 500)
+    state.sqlalchemy.event.listen(engine, 'before_cursor_execute',
+                                  _capture_plan)
+    try:
+        grouped_after = state.get_nonterminal_job_ids_by_pool_grouped(
+            'pool-f', cluster_names={'live-0', 'live-1'})
+    finally:
+        state.sqlalchemy.event.remove(engine, 'before_cursor_execute',
+                                      _capture_plan)
+
+    assert grouped_after == {
+        'live-0': [live_jobs['live-0']],
+        'live-1': [live_jobs['live-1']],
+    }
+    assert len(plans) == 1
+    assert 'ix_job_info_current_cluster_name' in plans[0]

@@ -1222,8 +1222,10 @@ def _get_pool_scheduling_state(
             free_resources={} if compute_free_resources else None,
         )
 
+    ready_cluster_names = {info.cluster_name for info in ready_replicas}
     jobs_by_cluster = (
-        managed_job_state.get_nonterminal_job_ids_by_pool_grouped(pool))
+        managed_job_state.get_nonterminal_job_ids_by_pool_grouped(
+            pool, cluster_names=ready_cluster_names))
 
     if not compute_free_resources:
         return _PoolSchedulingState(
@@ -1233,7 +1235,6 @@ def _get_pool_scheduling_state(
             free_resources=None,
         )
 
-    ready_cluster_names = {info.cluster_name for info in ready_replicas}
     raw_handles = global_user_state.get_handles_from_cluster_names(
         ready_cluster_names)
     handles_by_cluster: Dict[str,
