@@ -5646,15 +5646,51 @@ _TASK_ALLOWED_CAPABILITIES = frozenset({
     'SYS_CHROOT',
 })
 
+_RUN_AS_USER_HINT = (' Admins can allow root in task pods by setting '
+                     '`kubernetes.allow_run_as_user: true` in the API '
+                     "server's own config.")
+
+
+def _run_as_user_hint(violations: List[str]) -> str:
+    """Points at the admin opt-in when root is what got rejected."""
+    if any('runAsUser=0' in violation for violation in violations):
+        return _RUN_AS_USER_HINT
+    return ''
+
+
+def allow_run_as_user(cloud_str: str, context: Optional[str]) -> bool:
+    """Whether the admin's config permits task pods to run as root.
+
+    Reads ``allow_run_as_user`` from the API server's own config only, so
+    neither a task override nor a client config can turn it on (the key is in
+    ``SKIPPED_CLIENT_OVERRIDE_KEYS``). The default, False, keeps the
+    GHSA-4p22 reject of ``runAsUser: 0`` in task-supplied pod_config.
+
+    Only Kubernetes has the opt-in. SSH node pools share the pod_config
+    plumbing but keep rejecting root.
+    """
+    if cloud_str != 'kubernetes':
+        return False
+    enabled = skypilot_config.get_server_region_config(
+        cloud=cloud_str, region=context, keys=('allow_run_as_user',))
+    # Only an explicit `true` turns it on; the config schema types it boolean.
+    return enabled is True
+
 
 def task_pod_config_escalation_violations(
-        pod_config: Dict[str, Any]) -> List[str]:
+        pod_config: Dict[str, Any],
+        run_as_user_allowed: bool = False) -> List[str]:
     """The privilege-escalation fields present in a ``pod_config``'s spec.
 
     The strings qualify by value or name where two configs could set the same
     field differently (nodeName, serviceAccountName, capabilities), so that
     ``check_client_pod_config_no_escalation`` can tell an admin's own setting
     from one a requester layered on top of it.
+
+    ``runAsUser: 0`` (root in the container) is reported only while the
+    admin's ``kubernetes.allow_run_as_user`` is off --
+    :func:`allow_run_as_user` is the read. Every other field stays rejected
+    either way.
     """
     spec = (pod_config or {}).get('spec') or {}
     if not isinstance(spec, dict):
@@ -5681,9 +5717,11 @@ def task_pod_config_escalation_violations(
             violations.append(f'pod_config.spec.volumes[{name}].hostPath='
                               f'{volume["hostPath"]!r}')
 
-    # Pod-level securityContext running as root.
+    # Pod-level securityContext running as root. An admin opts the deployment
+    # back in with kubernetes.allow_run_as_user.
     pod_sc = spec.get('securityContext') or {}
-    if isinstance(pod_sc, dict) and pod_sc.get('runAsUser') == 0:
+    if (isinstance(pod_sc, dict) and pod_sc.get('runAsUser') == 0 and
+            not run_as_user_allowed):
         violations.append('pod_config.spec.securityContext.runAsUser=0')
 
     # Per-container escalation, across every container kind.
@@ -5710,7 +5748,7 @@ def task_pod_config_escalation_violations(
                 if added:
                     violations.append(
                         f'{base}.capabilities.add[{",".join(added)}]')
-            if sc.get('runAsUser') == 0:
+            if sc.get('runAsUser') == 0 and not run_as_user_allowed:
                 violations.append(f'{base}.runAsUser=0')
 
     _check_containers(spec.get('containers'), 'containers')
@@ -5727,7 +5765,9 @@ def task_pod_config_escalation_violations(
     return violations
 
 
-def check_task_pod_config_no_escalation(pod_config: Dict[str, Any]) -> None:
+def check_task_pod_config_no_escalation(pod_config: Dict[str, Any],
+                                        run_as_user_allowed: bool = False
+                                       ) -> None:
     """Rejects privilege-escalating fields in a *task-supplied* pod_config.
 
     A task's ``config.kubernetes.pod_config`` is untrusted input: the API
@@ -5744,11 +5784,17 @@ def check_task_pod_config_no_escalation(pod_config: Dict[str, Any]) -> None:
     (tolerations, nodeSelector, resources, imagePullSecrets, ...) are not
     listed and pass through untouched.
 
+    ``run_as_user_allowed`` comes from the admin's
+    ``kubernetes.allow_run_as_user`` (see :func:`allow_run_as_user`); when it
+    is on, ``runAsUser: 0`` is permitted and everything else stays rejected.
+
     Raises:
         exceptions.InvalidSkyPilotConfigError: if any escalation field is set.
     """
-    violations = task_pod_config_escalation_violations(pod_config)
+    violations = task_pod_config_escalation_violations(pod_config,
+                                                       run_as_user_allowed)
     if violations:
+        hint = _run_as_user_hint(violations)
         raise exceptions.InvalidSkyPilotConfigError(
             'The task config.kubernetes.pod_config contains fields that '
             'would let the task pod escalate to the node / host or run under '
@@ -5756,12 +5802,13 @@ def check_task_pod_config_no_escalation(pod_config: Dict[str, Any]) -> None:
             'overrides: ' + ', '.join(violations) +
             '. These fields are only permitted in the admin-managed '
             'server-global kubernetes.pod_config. Remove them, or use the '
-            'dedicated features (e.g. volumes) instead.')
+            'dedicated features (e.g. volumes) instead.' + hint)
 
 
 def check_client_pod_config_no_escalation(
         effective_pod_config: Dict[str, Any],
-        server_pod_config: Dict[str, Any]) -> None:
+        server_pod_config: Dict[str, Any],
+        run_as_user_allowed: bool = False) -> None:
     """Rejects escalation fields a requester's config layered over the
     server's own pod_config.
 
@@ -5779,19 +5826,22 @@ def check_client_pod_config_no_escalation(
             introduced or changed an escalation field.
     """
     server_violations = set(
-        task_pod_config_escalation_violations(server_pod_config))
+        task_pod_config_escalation_violations(server_pod_config,
+                                              run_as_user_allowed))
     extra = [
         violation for violation in task_pod_config_escalation_violations(
-            effective_pod_config) if violation not in server_violations
+            effective_pod_config, run_as_user_allowed)
+        if violation not in server_violations
     ]
     if extra:
+        hint = _run_as_user_hint(extra)
         raise exceptions.InvalidSkyPilotConfigError(
             'Your SkyPilot config\'s kubernetes.pod_config contains fields '
             'that would let the task pod escalate to the node / host or run '
             'under another identity: ' + ', '.join(extra) +
             '. These fields can only be set by an admin, in the API server\'s '
             'config. Remove them from your ~/.sky/config.yaml, or use the '
-            'dedicated features (e.g. volumes) instead.')
+            'dedicated features (e.g. volumes) instead.' + hint)
 
 
 def check_request_pod_config_no_escalation(context: Optional[str]) -> None:
@@ -5810,7 +5860,8 @@ def check_request_pod_config_no_escalation(context: Optional[str]) -> None:
         default_value={})
     server = skypilot_config.get_server_region_config(
         cloud='kubernetes', keys=('pod_config',), region=context) or {}
-    check_client_pod_config_no_escalation(effective, server)
+    check_client_pod_config_no_escalation(
+        effective, server, allow_run_as_user('kubernetes', context))
 
 
 def resolve_effective_pod_config(
@@ -5846,7 +5897,11 @@ def resolve_effective_pod_config(
     # the same config, so this is a no-op for local use.
     server_pod_config = skypilot_config.get_server_region_config(
         cloud=cloud_str, keys=('pod_config',), region=context_str) or {}
-    check_client_pod_config_no_escalation(kubernetes_config, server_pod_config)
+    # The admin's root opt-in is also read from the server's own config, so a
+    # task or client config can never turn it on.
+    run_as_user_allowed = allow_run_as_user(cloud_str, context_str)
+    check_client_pod_config_no_escalation(kubernetes_config, server_pod_config,
+                                          run_as_user_allowed)
     override_pod_config = config_utils.get_cloud_config_value_from_dict(
         dict_config=cluster_config_overrides,
         cloud=cloud_str,
@@ -5856,7 +5911,8 @@ def resolve_effective_pod_config(
     # The task override is untrusted: reject privilege-escalating fields
     # before folding it into the pod the API server creates with its own
     # credentials (GHSA-4p22).
-    check_task_pod_config_no_escalation(override_pod_config)
+    check_task_pod_config_no_escalation(override_pod_config,
+                                        run_as_user_allowed)
     config_utils.merge_k8s_configs(kubernetes_config, override_pod_config)
     return kubernetes_config
 

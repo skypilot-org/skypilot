@@ -1893,6 +1893,13 @@ _CONTEXT_CONFIG_SCHEMA_KUBERNETES = {
         ],
     },
     **_CONTEXT_CONFIG_SCHEMA_MINIMAL,
+    # Opt a context back in to task-supplied `runAsUser: 0` in pod_config
+    # (root in the container), which the GHSA-4p22 hardening rejects by
+    # default. Server-owned: it is in SKIPPED_CLIENT_OVERRIDE_KEYS, so only
+    # the admin's own config can set it.
+    'allow_run_as_user': {
+        'type': 'boolean',
+    },
     'namespace': {
         'type': 'string',
     },

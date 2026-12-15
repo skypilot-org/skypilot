@@ -838,6 +838,33 @@ class TestKubernetesSchema(unittest.TestCase):
             schema=self.k8s_schema,
         )
 
+    def test_allow_run_as_user(self):
+        """`kubernetes.allow_run_as_user` validates as a boolean, globally
+        and per context."""
+        jsonschema.validate(instance={'allow_run_as_user': True},
+                            schema=self.k8s_schema)
+        jsonschema.validate(
+            instance={
+                'context_configs': {
+                    'my-context': {
+                        'allow_run_as_user': False
+                    }
+                }
+            },
+            schema=self.k8s_schema,
+        )
+
+    def test_allow_run_as_user_must_be_boolean(self):
+        """Only a boolean validates: the opt-in is turned on by an explicit
+        `true`, never by a truthy string or number."""
+        for instance in [{
+                'allow_run_as_user': 'true'
+        }, {
+                'allow_run_as_user': 1
+        }]:
+            with self.assertRaises(jsonschema.exceptions.ValidationError):
+                jsonschema.validate(instance=instance, schema=self.k8s_schema)
+
 
 class TestSSHSchema(unittest.TestCase):
     """Tests for the SSH schema in schemas.py."""

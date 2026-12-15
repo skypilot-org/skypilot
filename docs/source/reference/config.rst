@@ -2160,6 +2160,17 @@ Pod configuration settings (optional).
 
 Additional pod configuration settings to apply to all pods.
 
+Fields that would let a pod escalate to the node or host, or run under another
+identity, are only accepted in the API server's own config: ``nodeName``,
+``hostNetwork``/``hostPID``/``hostIPC``, ``hostPath`` volumes,
+``serviceAccountName`` and projected service-account tokens, and per-container
+``privileged``/``allowPrivilegeEscalation``, capabilities outside the baseline
+set, and ``runAsUser: 0``. A task's ``config.kubernetes.pod_config``, or a
+user's ``~/.sky/config.yaml``, that sets them is rejected with an error naming
+the field. See
+:ref:`kubernetes.allow_run_as_user <config-yaml-kubernetes-allow-run-as-user>`
+to let task pods run as root.
+
 Example:
 
 .. code-block:: yaml
@@ -2215,6 +2226,30 @@ By default, SkyPilot automatically creates a single container named ``ray-node``
         containers:
           - name: ray-node
             ...
+
+.. _config-yaml-kubernetes-allow-run-as-user:
+
+``kubernetes.allow_run_as_user``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Allow task-supplied :ref:`pod_config <config-yaml-kubernetes-pod-config>` to run
+the task container as root (optional, default: disabled).
+
+SkyPilot rejects privilege-escalating fields in a task's ``pod_config``,
+including ``runAsUser: 0`` on the pod or container ``securityContext``. Set
+this to ``true`` in the API server's own config to permit ``runAsUser: 0``
+again, e.g. for container images that must run as root. Every other
+escalation field (``privileged``, ``hostPath``, ``hostNetwork``,
+capabilities outside the baseline set, ...) stays rejected.
+
+This key is server-owned: only the API server's config can set it. A task
+YAML or a client config cannot turn it on; SkyPilot ignores the key there
+and logs a warning.
+
+.. code-block:: yaml
+
+  kubernetes:
+    allow_run_as_user: true
 
 .. _config-yaml-kubernetes-enable-docker:
 

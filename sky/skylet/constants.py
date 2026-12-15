@@ -761,6 +761,10 @@ SKIPPED_CLIENT_OVERRIDE_KEYS: List[Tuple[str, ...]] = [
     # Opt-in for the deprecated managed-job `event_callback`; set by the API
     # server's administrator, not by clients.
     ('jobs', 'allow_event_callback'),
+    # Permits task-supplied `runAsUser: 0` (root in the task container), which
+    # GHSA-4p22 rejects by default. Opt-in is the administrator's decision,
+    # so a client config must not set it.
+    ('kubernetes', 'allow_run_as_user'),
     # Whether the jobs controller can reach the public addresses its network
     # check uses depends on the server's network, so the server sets it.
     ('jobs', 'status_check', 'network_check'),

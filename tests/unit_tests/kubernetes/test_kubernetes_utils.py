@@ -22,6 +22,7 @@ import yaml
 
 from sky import exceptions
 from sky import models
+from sky import skypilot_config
 from sky.adaptors import kubernetes as kubernetes_adaptor
 from sky.catalog import kubernetes_catalog
 from sky.clouds import kubernetes as kubernetes_cloud
@@ -30,6 +31,7 @@ from sky.provision.kubernetes import constants as k8s_constants
 from sky.provision.kubernetes import utils
 from sky.skylet import constants
 from sky.utils import annotations
+from sky.utils import config_utils
 
 pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
 
@@ -7890,7 +7892,29 @@ def test_client_config_matching_server_fields_is_allowed():
     utils.check_client_pod_config_no_escalation(same, same)
 
 
-def test_check_request_pod_config_no_escalation_reads_both_layers():
+def test_allow_run_as_user_is_per_context(monkeypatch):
+    """Through the real config reader, the opt-in applies only to the contexts
+    the admin listed, and never to SSH node pools."""
+    server_config = config_utils.Config.from_dict({
+        'kubernetes': {
+            'context_configs': {
+                'root-ctx': {
+                    'allow_run_as_user': True
+                }
+            }
+        }
+    })
+    ctx = skypilot_config._get_config_context()  # pylint: disable=protected-access
+    monkeypatch.setattr(ctx, 'config', server_config)
+    monkeypatch.setattr(ctx, 'server_config', None)
+
+    assert utils.allow_run_as_user('kubernetes', 'root-ctx') is True
+    assert utils.allow_run_as_user('kubernetes', 'other-ctx') is False
+    assert utils.allow_run_as_user('kubernetes', None) is False
+    assert utils.allow_run_as_user('ssh', 'root-ctx') is False
+
+
+def test_check_request_pod_config_no_escalation_reads_both_layers(monkeypatch):
     """The submit-time helper resolves the effective and server-only
     pod_config and enforces the same diff."""
     attack = {'spec': {'hostNetwork': True}}
@@ -7901,6 +7925,168 @@ def test_check_request_pod_config_no_escalation_reads_both_layers():
         with pytest.raises(exceptions.InvalidSkyPilotConfigError,
                            match='hostNetwork'):
             utils.check_request_pod_config_no_escalation('ctx')
+
+
+# ---------------------------------------------------------------------------
+# kubernetes.allow_run_as_user: the admin's opt-in for task-supplied
+# `runAsUser: 0` (root in the task container), which GHSA-4p22 rejects by
+# default. Server-owned: a task or client config cannot turn it on.
+# ---------------------------------------------------------------------------
+
+
+def _patch_pod_config_layers(monkeypatch, *, effective, server, optin):
+    """Patch both config reads resolve_effective_pod_config performs.
+
+    `get_server_region_config` is called once for pod_config and once for the
+    root opt-in, so dispatch on the requested keys.
+    """
+
+    def _server(*args, **kwargs):
+        keys = kwargs.get('keys')
+        if keys == ('allow_run_as_user',):
+            return optin
+        assert keys == ('pod_config',), keys
+        return server
+
+    monkeypatch.setattr(utils.skypilot_config, 'get_effective_region_config',
+                        lambda *args, **kwargs: effective)
+    monkeypatch.setattr(utils.skypilot_config, 'get_server_region_config',
+                        _server)
+
+
+@pytest.mark.parametrize('spec_extra,path', [
+    ({
+        'securityContext': {
+            'runAsUser': 0
+        }
+    }, ('securityContext', 'runAsUser')),
+    ({
+        'containers': [{
+            'name': 'ray',
+            'securityContext': {
+                'runAsUser': 0
+            }
+        }]
+    }, ('containers', 0, 'securityContext', 'runAsUser')),
+])
+def test_task_pod_config_run_as_user_allowed_by_server_optin(
+        monkeypatch, spec_extra, path):
+    """With `kubernetes.allow_run_as_user: true` in the server's config, a
+    task may set `runAsUser: 0` at the pod and container level."""
+    _patch_pod_config_layers(monkeypatch, effective={}, server={}, optin=True)
+    merged = utils.resolve_effective_pod_config(_attack_override(spec_extra))
+    value = merged['spec']
+    for key in path:
+        value = value[key]
+    assert value == 0
+
+
+def test_run_as_user_still_rejected_without_optin(monkeypatch):
+    """Default: `runAsUser: 0` in the task override is rejected, and the
+    message names the admin opt-in."""
+    _patch_pod_config_layers(monkeypatch, effective={}, server={}, optin=None)
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match=r'runAsUser=0.*kubernetes\.allow_run_as_user'):
+        utils.resolve_effective_pod_config(
+            _attack_override({'securityContext': {
+                'runAsUser': 0
+            }}))
+
+
+def test_run_as_user_optin_does_not_loosen_other_fields(monkeypatch):
+    """The opt-in is scoped to root: other escalation fields stay rejected."""
+    _patch_pod_config_layers(monkeypatch, effective={}, server={}, optin=True)
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError) as exc_info:
+        utils.resolve_effective_pod_config(
+            _attack_override({
+                'hostPID': True,
+                'securityContext': {
+                    'runAsUser': 0
+                }
+            }))
+    message = str(exc_info.value)
+    assert 'hostPID' in message
+    assert 'runAsUser' not in message
+
+
+def test_client_config_run_as_user_allowed_by_server_optin(monkeypatch):
+    """A client config's (or task override's) `runAsUser: 0` passes once the
+    admin opted in, both at submit time and at launch time."""
+    root = {'spec': {'securityContext': {'runAsUser': 0}}}
+    _patch_pod_config_layers(monkeypatch, effective=root, server={}, optin=True)
+    # Submit-time check and launch-time merge both accept the field.
+    utils.check_request_pod_config_no_escalation('ctx')
+    merged = utils.resolve_effective_pod_config({})
+    assert merged['spec']['securityContext']['runAsUser'] == 0
+
+
+@pytest.mark.parametrize('client_config,context', [
+    (
+        {
+            'kubernetes': {
+                'allow_run_as_user': True,
+                'pod_config': {
+                    'spec': {
+                        'securityContext': {
+                            'runAsUser': 0
+                        }
+                    }
+                },
+            }
+        },
+        None,
+    ),
+    (
+        {
+            'kubernetes': {
+                'context_configs': {
+                    'ctx': {
+                        'allow_run_as_user': True,
+                        'pod_config': {
+                            'spec': {
+                                'securityContext': {
+                                    'runAsUser': 0
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+        },
+        'ctx',
+    ),
+])
+def test_client_config_cannot_enable_allow_run_as_user(client_config, context):
+    """The opt-in is server-owned: a remote request that sets it in its own
+    config gains nothing, so the read stays False and root is still rejected.
+
+    Both shapes of the key are covered: cloud-level and per-context.
+    """
+    with skypilot_config.override_skypilot_config(client_config,
+                                                  '[]',
+                                                  from_loopback=False):
+        assert not utils.allow_run_as_user('kubernetes', context)
+        with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                           match='runAsUser=0'):
+            utils.resolve_effective_pod_config({}, context=context)
+
+
+def test_allow_run_as_user_reads_server_config_only(monkeypatch):
+    """Only an explicit boolean `true` in the server's own config enables it,
+    and only for Kubernetes (SSH node pools keep rejecting root)."""
+
+    def _read(value, cloud='kubernetes'):
+        monkeypatch.setattr(utils.skypilot_config, 'get_server_region_config',
+                            lambda *args, **kwargs: value)
+        return utils.allow_run_as_user(cloud, 'ctx')
+
+    assert _read(True) is True
+    assert _read(False) is False
+    assert _read(None) is False
+    # A non-boolean (e.g. a truthy dict from a mis-typed config) never
+    # enables the opt-in.
+    assert _read({}) is False
+    assert _read(True, cloud='ssh') is False
 
 
 # ---------------------------------------------------------------------------
