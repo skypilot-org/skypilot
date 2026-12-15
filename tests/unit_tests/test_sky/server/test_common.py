@@ -281,7 +281,7 @@ def test_health_check_raises_other_request_errors_on_local_server(
     down, so no second server is started."""
     mock_make_request.side_effect = _INVALID_TOKEN_HEADER
 
-    with pytest.raises(requests.exceptions.InvalidHeader) as exc_info:
+    with pytest.raises(common.HealthCheckRequestError) as exc_info:
         common.check_server_healthy_or_start_fn()
 
     assert 'sky_secret' not in str(exc_info.value)
@@ -353,27 +353,56 @@ def test_health_check_command(url, expected):
 @mock.patch('sky.server.common.logger')
 @mock.patch('sky.server.common.is_api_server_local', return_value=False)
 @mock.patch('sky.server.common.make_authenticated_request')
-def test_health_check_secrets_not_logged(mock_make_request,
-                                         unused_mock_is_local, mock_logger,
-                                         mock_rest_logger, unused_mock_sleep):
-    """Neither the token nor the URL password reaches the debug log or the
-    returned error."""
-    invalid_schema = requests.exceptions.InvalidSchema(
-        "No connection adapters were found for "
-        "'htps://user:secret@remote.test/api/health'")
-    mock_make_request.side_effect = [
-        _INVALID_TOKEN_HEADER, invalid_schema, invalid_schema
-    ]
+def test_health_check_retry_log_hides_secrets(mock_make_request,
+                                              unused_mock_is_local, mock_logger,
+                                              mock_rest_logger,
+                                              unused_mock_sleep):
+    """A retried 5xx is logged without the URL password or the server's
+    reason phrase."""
+    response = _health_response(502, reason='Bad\x1b[2J Gateway')
+    response.url = 'https://user:secret@remote.test/api/health'
+    mock_make_request.return_value = response
 
-    server_info = common.get_api_server_status('htps://user:secret@remote.test')
+    server_info = common.get_api_server_status(
+        'https://user:secret@remote.test')
 
     logged = str(mock_logger.mock_calls) + str(mock_rest_logger.mock_calls)
     assert 'Retry' in logged
-    assert 'sky_secret' not in logged
-    assert server_info.error == (
+    assert 'secret' not in logged
+    assert '\x1b' not in logged and '\\x1b' not in logged
+    assert server_info.error == 'HTTP 502'
+
+
+@pytest.mark.parametrize('error, expected_error', [
+    (_INVALID_TOKEN_HEADER, 'invalid request header (check the API token)'),
+    (requests.exceptions.InvalidSchema(
         "No connection adapters were found for "
-        "'htps://user:<redacted>@remote.test/api/health'")
-    assert 'user:secret@' not in logged
+        "'htps://user:secret@remote.test/api/health'"),
+     "No connection adapters were found for "
+     "'htps://user:<redacted>@remote.test/api/health'"),
+])
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.rest.logger')
+@mock.patch('sky.server.common.logger')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_request_error_not_retried(mock_make_request,
+                                                unused_mock_is_local,
+                                                mock_logger, mock_rest_logger,
+                                                mock_sleep, error,
+                                                expected_error):
+    """An error that retrying cannot fix is reported at once, without the
+    token or the URL password."""
+    mock_make_request.side_effect = error
+
+    server_info = common.get_api_server_status('htps://user:secret@remote.test')
+
+    assert mock_make_request.call_count == 1
+    mock_sleep.assert_not_called()
+    logged = str(mock_logger.mock_calls) + str(mock_rest_logger.mock_calls)
+    assert 'sky_secret' not in logged and 'user:secret@' not in logged
+    assert server_info.error == expected_error
 
 
 @pytest.mark.usefixtures('clear_health_cache')

@@ -955,29 +955,47 @@ def _request_error_reason(e: requests.exceptions.RequestException) -> str:
     return str(reason or e)
 
 
+class HealthCheckRequestError(RuntimeError):
+    """A health check request that retrying cannot fix, e.g. a malformed
+    header or URL. It is not a RequestException, so it is not retried."""
+
+
 def _send_health_check(server_url: str) -> 'requests.Response':
     """Sends one health check.
 
-    Raises HTTPError for a 4xx or 5xx response. A 503 is retried by
-    rest.request first, and raises ServerTemporarilyUnavailableError if the
-    server stays unavailable.
+    Raises HTTPError for a 4xx or 5xx response, and HealthCheckRequestError
+    for a request that could not be sent for a reason other than a timeout or
+    a connection error. A 503 is retried by rest.request first, and raises
+    ServerTemporarilyUnavailableError if the server stays unavailable.
+
+    Error messages carry neither the URL password nor the API token, since
+    the retry loop logs them.
     """
     try:
         response = make_authenticated_request('GET',
                                               '/api/health',
                                               server_url=server_url,
                                               timeout=2.5)
-    except requests.exceptions.InvalidHeader:
-        # requests puts the header value, e.g. the API token, in the message.
-        raise requests.exceptions.InvalidHeader(
-            'invalid request header (check the API token)') from None
-    except requests.exceptions.RequestException as e:
-        # Some errors quote the whole URL, password included.
+    except (requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout) as e:
         message = _hide_url_password(str(e), server_url)
         if message != str(e):
             raise type(e)(message) from None
         raise
-    response.raise_for_status()
+    except requests.exceptions.InvalidHeader:
+        # requests puts the header value, e.g. the API token, in the message.
+        raise HealthCheckRequestError(
+            'invalid request header (check the API token)') from None
+    except requests.exceptions.RequestException as e:
+        # Some errors quote the whole URL, password included.
+        raise HealthCheckRequestError(_hide_url_password(str(e),
+                                                         server_url)) from None
+    try:
+        response.raise_for_status()
+    except requests.exceptions.HTTPError:
+        # requests' message has the URL and the server's reason phrase.
+        raise requests.exceptions.HTTPError(f'HTTP {response.status_code}',
+                                            response=response) from None
     return response
 
 
@@ -1013,6 +1031,10 @@ def get_api_server_status_response(
 
     Returns:
         The response, or a string describing why no response was received.
+
+    Raises:
+        HealthCheckRequestError: for a local server, if the request could not
+            be sent for a reason that does not mean the server is down.
     """
     # Cache the response to set the api version across multiple threads.
     # Refer to https://github.com/skypilot-org/skypilot/issues/8879
@@ -1031,12 +1053,12 @@ def get_api_server_status_response(
         return f'health check timed out: {_request_error_reason(e)}'
     except requests.exceptions.ConnectionError as e:
         return _request_error_reason(e)
-    except requests.exceptions.RequestException as e:
+    except HealthCheckRequestError as e:
         # A local server is started when it looks down, so an error that does
         # not say the server is down is raised instead.
         if send is _send_local_health_check:
             raise
-        return _request_error_reason(e)
+        return str(e)
 
 
 def get_api_server_status(endpoint: Optional[str] = None) -> ApiServerInfo:
