@@ -196,7 +196,7 @@ def _cancel_and_remove_launch_request_id(launch_request_id_file: str,
     it in `launch_request_id_file` so `_cleanup()` will cancel it later.
     """
     try:
-        cancel_request_id = sdk.api_cancel(request_id)
+        cancel_request_id = sdk.api_cancel(request_id, _fence_missing=True)
         cancelled = sdk.get(cancel_request_id)
     except Exception as e:  # pylint: disable=broad-except
         logger.warning(f'Failed to cancel replica launch request {request_id}; '
@@ -258,7 +258,7 @@ def _cancel_and_clear_launch_request_id_file(
         return False, True
 
     try:
-        cancel_request_id = sdk.api_cancel(request_ids)
+        cancel_request_id = sdk.api_cancel(request_ids, _fence_missing=True)
         cancelled = sdk.get(cancel_request_id)
     except Exception as e:  # pylint: disable=broad-except
         logger.warning(

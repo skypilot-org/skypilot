@@ -723,6 +723,98 @@ async def test_launch_rejects_non_canonical_uuid4_request_id(
 
 
 @pytest.mark.asyncio
+async def test_launch_returns_409_when_preallocated_request_id_already_exists(
+        deployed_server):
+    """A delayed POST /launch for a fenced UUID4 returns 409 Conflict."""
+    del deployed_server  # Used for its env.
+    preallocated_id = '11111111-1111-4111-8111-111111111111'
+    launch_body = payloads.LaunchBody(
+        task='t',
+        cluster_name='c',
+        is_launched_by_sky_serve_controller=True,
+        request_id=preallocated_id,
+    )
+    request = _launch_request(
+        '127.0.0.1', {server_constants.INTERNAL_AUTH_HEADER: _INTERNAL_TOKEN})
+    with mock.patch(
+            'sky.server.server.executor.schedule_request_async',
+            new_callable=mock.AsyncMock,
+            side_effect=server.exceptions.RequestAlreadyExistsError('fenced')):
+        with pytest.raises(fastapi.HTTPException) as exc_info:
+            await server.launch(launch_body, request)
+    assert exc_info.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_api_cancel_fence_missing_inserts_tombstones_for_uuid4s(
+        deployed_server):
+    """Trusted local fence_missing tombstones missing canonical UUID4 IDs."""
+    del deployed_server  # Used for its env.
+    uuid_id = '22222222-2222-4222-8222-222222222222'
+    cancel_body = payloads.RequestCancelBody(
+        request_ids=[uuid_id, 'legacy-non-uuid'],
+        fence_missing=True,
+    )
+    request = _launch_request(
+        '127.0.0.1', {server_constants.INTERNAL_AUTH_HEADER: _INTERNAL_TOKEN})
+    created = []
+
+    async def fake_create_if_not_exists(req):
+        created.append(req)
+        return True
+
+    with mock.patch('sky.server.server.requests_lib.create_if_not_exists_async',
+                    side_effect=fake_create_if_not_exists), \
+         mock.patch('sky.server.server.executor.schedule_request_async',
+                    new_callable=mock.AsyncMock) as mock_schedule:
+        await server.api_cancel(request, cancel_body)
+
+    assert len(created) == 1
+    assert created[0].request_id == uuid_id
+    assert created[0].status == server.requests_lib.RequestStatus.CANCELLED
+    assert created[0].finished_at is not None
+    assert 'fence_missing' not in cancel_body.to_kwargs()
+    mock_schedule.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_api_cancel_fence_missing_rejects_remote_caller(deployed_server):
+    del deployed_server  # Used for its env.
+    cancel_body = payloads.RequestCancelBody(
+        request_ids=['22222222-2222-4222-8222-222222222222'],
+        fence_missing=True,
+    )
+    request = _launch_request('10.0.0.5')
+    with mock.patch('sky.server.server.requests_lib.create_if_not_exists_async',
+                    new_callable=mock.AsyncMock) as mock_create, \
+         mock.patch('sky.server.server.executor.schedule_request_async',
+                    new_callable=mock.AsyncMock) as mock_schedule:
+        with pytest.raises(fastapi.HTTPException) as exc_info:
+            await server.api_cancel(request, cancel_body)
+    assert exc_info.value.status_code == 403
+    mock_create.assert_not_awaited()
+    mock_schedule.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_api_cancel_fence_missing_rejects_empty_request_ids(
+        deployed_server):
+    del deployed_server  # Used for its env.
+    cancel_body = payloads.RequestCancelBody(
+        request_ids=[],
+        fence_missing=True,
+    )
+    request = _launch_request(
+        '127.0.0.1', {server_constants.INTERNAL_AUTH_HEADER: _INTERNAL_TOKEN})
+    with mock.patch('sky.server.server.executor.schedule_request_async',
+                    new_callable=mock.AsyncMock) as mock_schedule:
+        with pytest.raises(fastapi.HTTPException) as exc_info:
+            await server.api_cancel(request, cancel_body)
+    assert exc_info.value.status_code == 400
+    mock_schedule.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_launch_accepts_controller_fields_from_internal_caller(
         deployed_server):
     """Consolidation-mode controllers send the server's own token."""

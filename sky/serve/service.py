@@ -105,7 +105,8 @@ def _cancel_replica_launch_requests(
             f'Cancelling {len(ordered_request_ids)} live replica launch '
             f'request(s): {ordered_request_ids}')
         try:
-            cancel_request_id = sdk.api_cancel(ordered_request_ids)
+            cancel_request_id = sdk.api_cancel(ordered_request_ids,
+                                               _fence_missing=True)
             cancelled = sdk.get(cancel_request_id)
         except Exception as e:  # pylint: disable=broad-except
             logger.error(f'Failed to cancel live replica launch request(s) '

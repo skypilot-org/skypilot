@@ -684,7 +684,8 @@ class TestCleanupCancelsLiveLaunchRequests:
         req1_file.write_text('req-1a\nreq-1b\n', encoding='utf-8')
         req2_file.write_text('req-2\n', encoding='utf-8')
 
-        def fake_api_cancel(request_ids):
+        def fake_api_cancel(request_ids, _fence_missing=False):
+            assert _fence_missing is True
             events.append(('api_cancel', list(request_ids)))
             return 'cancel-req-id'
 
@@ -804,7 +805,7 @@ class TestCleanupCancelsLiveLaunchRequests:
                     p.stop()
 
         assert failed is True
-        mock_cancel.assert_called_once_with(['req-2'])
+        mock_cancel.assert_called_once_with(['req-2'], _fence_missing=True)
         assert not req2_file.exists()
         mock_remove_replica.assert_called_once_with('my-pool', 2)
         mock_update_replica.assert_called_once()
@@ -839,7 +840,7 @@ class TestCleanupCancelsLiveLaunchRequests:
                     p.stop()
 
         assert failed is False
-        mock_cancel.assert_called_once_with(['req-1'])
+        mock_cancel.assert_called_once_with(['req-1'], _fence_missing=True)
         mock_get.assert_called_once_with('cancel-req')
         assert not req1_file.exists()
         mock_terminate.assert_called_once()
@@ -872,7 +873,8 @@ class TestCleanupCancelsLiveLaunchRequests:
                     p.stop()
 
         assert failed is True
-        mock_cancel.assert_called_once_with(['req-unregistered'])
+        mock_cancel.assert_called_once_with(['req-unregistered'],
+                                            _fence_missing=True)
         mock_status.assert_called_once_with(request_ids=['req-unregistered'],
                                             all_status=True)
         mock_remove_replica.assert_not_called()

@@ -806,6 +806,17 @@ class RequestCancelBody(RequestBody):
     # Kill all requests if request_ids is None.
     request_ids: Optional[List[str]] = None
     user_id: Optional[str] = None
+    # Trusted-local-only fence for pre-allocated UUID4 launch request IDs:
+    # atomically inserts a CANCELLED tombstone row for any canonical UUID4 in
+    # request_ids not yet in the request store so an unsubmitted or delayed
+    # POST /launch with that ID is rejected before execution and cleanup can
+    # confirm it terminal. Old servers ignore this field via extra='ignore'.
+    fence_missing: bool = False
+
+    def to_kwargs(self) -> Dict[str, Any]:
+        kwargs = super().to_kwargs()
+        kwargs.pop('fence_missing', None)
+        return kwargs
 
 
 class RequestStatusBody(pydantic.BaseModel):

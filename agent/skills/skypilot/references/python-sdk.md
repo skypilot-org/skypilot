@@ -1103,7 +1103,7 @@ Gets the server's status, commit and version.
 ### `sky.api_cancel`
 
 ```python
-sky.api_cancel(request_ids: Optional[Union[server_common.RequestId[T], List[server_common.RequestId[T]], str, List[str]]] = None, all_users: bool = False, silent: bool = False) -> server_common.RequestId[List[str]]
+sky.api_cancel(request_ids: Optional[Union[server_common.RequestId[T], List[server_common.RequestId[T]], str, List[str]]] = None, all_users: bool = False, silent: bool = False, _fence_missing: bool = False) -> server_common.RequestId[List[str]]
 ```
 
 Aborts a request or all requests.

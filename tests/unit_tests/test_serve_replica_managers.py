@@ -523,7 +523,8 @@ def test_retry_scale_down_then_pool_down_cancels_unresolved_launch(
         failed = service._cleanup(service_name, pool=True)
 
     assert failed is False
-    mock_pool_cancel.assert_called_once_with([timed_out_id])
+    mock_pool_cancel.assert_called_once_with([timed_out_id],
+                                             _fence_missing=True)
     assert not req_id_file.exists()
     mock_pool_remove.assert_called_once_with(service_name, 1)
 

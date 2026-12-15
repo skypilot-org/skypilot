@@ -2739,11 +2739,16 @@ def stream_and_get(
 
 @usage_lib.entrypoint
 @annotations.client_api
-def api_cancel(request_ids: Optional[Union[server_common.RequestId[T],
-                                           List[server_common.RequestId[T]],
-                                           str, List[str]]] = None,
-               all_users: bool = False,
-               silent: bool = False) -> server_common.RequestId[List[str]]:
+def api_cancel(
+    request_ids: Optional[Union[server_common.RequestId[T],
+                                List[server_common.RequestId[T]], str,
+                                List[str]]] = None,
+    all_users: bool = False,
+    silent: bool = False,
+    # Internal only:
+    # pylint: disable=invalid-name
+    _fence_missing: bool = False
+) -> server_common.RequestId[List[str]]:
     """Aborts a request or all requests.
 
     With neither request_ids nor all_users, aborts all of the caller's own
@@ -2781,7 +2786,9 @@ def api_cancel(request_ids: Optional[Union[server_common.RequestId[T],
     if isinstance(request_ids, str):
         request_ids = [request_ids]
 
-    body = payloads.RequestCancelBody(request_ids=request_ids, user_id=user_id)
+    body = payloads.RequestCancelBody(request_ids=request_ids,
+                                      user_id=user_id,
+                                      fence_missing=_fence_missing)
     if all_users:
         echo('Cancelling all users\' requests...')
     elif request_ids is None:
