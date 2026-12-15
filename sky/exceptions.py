@@ -309,6 +309,37 @@ class ProvisionUnsupportedError(Exception):
     pass
 
 
+class ProvisionPolicyError(Exception):
+    """A provisioning policy rejected this launch.
+
+    Other requested offers may still succeed.
+    """
+
+    def __reduce__(self):
+        # Older clients can still read the message when this error is pickled
+        # inside a launch's failover history.
+        return deserialize_exception, (serialize_exception(self),)
+
+
+class SpotPriceAboveCapError(ProvisionPolicyError, ResourcesUnavailableError):
+    """The policy rejected this offer at the current spot price."""
+
+    WAITING_REASON = ('Waiting for the spot price to fall to or below '
+                      'the policy cap.')
+
+
+def spot_price_retry_reason(
+        failover_history: Sequence[Exception]) -> Optional[str]:
+    """Explain the wait if price blocked every offer that could be retried."""
+    retryable = [
+        e for e in failover_history if isinstance(e, ResourcesUnavailableError)
+    ]
+    if retryable and all(
+            isinstance(e, SpotPriceAboveCapError) for e in retryable):
+        return SpotPriceAboveCapError.WAITING_REASON
+    return None
+
+
 class SkyPilotExcludeArgsBaseException(Exception):
     """Base class for exceptions that don't need args while serialization.
 

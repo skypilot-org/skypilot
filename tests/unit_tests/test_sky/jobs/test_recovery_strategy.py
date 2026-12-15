@@ -2018,6 +2018,67 @@ def _through_request_store(error):
         pickle.loads(pickle.dumps(exceptions.serialize_exception(error))))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('raise_on_failure', 'narrowed'),
+    [
+        (True, False),  # Initial launch.
+        (False, True),  # Recovery trying a subset of offers.
+        (False, False),  # Recovery trying all eligible offers.
+    ])
+@pytest.mark.parametrize('policy_error,other_error,retry_code', [
+    (exceptions.ProvisionPolicyError, None, None),
+    (exceptions.ProvisionPolicyError, exceptions.ProvisionUnsupportedError,
+     None),
+    (exceptions.ProvisionPolicyError, exceptions.ResourcesUnavailableError,
+     'resources_unavailable'),
+    (exceptions.SpotPriceAboveCapError, None, 'spot_price_above_cap'),
+    (exceptions.SpotPriceAboveCapError, exceptions.ProvisionPolicyError,
+     'spot_price_above_cap'),
+    (exceptions.SpotPriceAboveCapError, exceptions.ResourcesUnavailableError,
+     'resources_unavailable'),
+])
+async def test_launch_with_policy_rejection(monkeypatch, raise_on_failure,
+                                            narrowed, policy_error, other_error,
+                                            retry_code):
+    executor = _make_launch_executor()
+    patches = _patch_launch_environment(monkeypatch)
+    executor._refresh_priority_from_persisted_dag = mock.AsyncMock()
+    reasons = [policy_error('first offer rejected')]
+    if other_error is not None:
+        reasons.append(other_error('second offer rejected'))
+    failure = _through_request_store(
+        exceptions.ResourcesUnavailableError('eligible offers exhausted',
+                                             failover_history=reasons))
+    executor._await_launch_request = mock.AsyncMock(side_effect=[failure, None])
+
+    launch = executor._launch(max_retry=2,
+                              raise_on_failure=raise_on_failure,
+                              recovery=not raise_on_failure,
+                              narrowed=narrowed)
+    if retry_code is not None:
+        assert await launch == 123.45
+        assert executor._await_launch_request.await_count == 2
+        assert _codes(
+            patches.set_backoff_pending) == [f'launch_retry:{retry_code}']
+        kwargs = patches.set_backoff_pending.await_args.kwargs
+        if retry_code == 'spot_price_above_cap':
+            expected_reason = exceptions.SpotPriceAboveCapError.WAITING_REASON
+            assert kwargs['reason'] == expected_reason
+        else:
+            assert 'reason' not in kwargs
+        return
+    if raise_on_failure or not narrowed:
+        with pytest.raises(exceptions.ProvisionPrechecksError) as error:
+            await launch
+        assert isinstance(error.value.reasons[0],
+                          exceptions.ProvisionPolicyError)
+    else:
+        assert await launch is None
+    executor._await_launch_request.assert_awaited_once()
+    patches.set_backoff_pending.assert_not_awaited()
+
+
 def _unreachable_infra_error():
     """The launch error for a request only unreachable infra might fit."""
     return _through_request_store(

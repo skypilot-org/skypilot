@@ -1014,6 +1014,10 @@ class TestProvisionExistingClusterError:
             skip_unnecessary_provisioning=False)
 
     _ERRORS = [
+        pytest.param(dict(retry_zones_error=exceptions.ProvisionPolicyError(
+            'policy cap below spot price')),
+                     'policy cap below spot price',
+                     id='pricing_policy'),
         pytest.param(
             dict(retry_zones_error=exceptions.ResourcesUnavailableError(
                 'invalid cloud credentials: expired')),
@@ -1039,14 +1043,17 @@ class TestProvisionExistingClusterError:
     @pytest.mark.parametrize('error,message', _ERRORS)
     def test_init_cluster_still_fails_over(self, error, message):
         del message
+        unreachable = exceptions.KubeAPIUnreachableError('context unreachable')
         with patch.object(cloud_vm_ray_backend.optimizer.Optimizer,
                           'optimize',
                           side_effect=exceptions.ResourcesUnavailableError(
-                              'nothing left')) as optimize:
+                              'nothing left',
+                              failover_history=[unreachable])) as optimize:
             with pytest.raises(exceptions.ResourcesUnavailableError) as e:
                 self._provision(status_lib.ClusterStatus.INIT, **error)
         optimize.assert_called_once()
         assert not e.value.no_failover
+        assert e.value.failover_history == [*error.values(), unreachable]
 
 
 class _PinnedResources:

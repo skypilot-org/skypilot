@@ -1356,7 +1356,8 @@ class RetryingVmProvisioner(object):
                         # Pausing to wait on an external condition: keep the
                         # resources for resume, do not tear down or fail over.
                         raise
-                    except exceptions.ProvisionUnsupportedError as e:
+                    except (exceptions.ProvisionUnsupportedError,
+                            exceptions.ProvisionPolicyError) as e:
                         # The request itself cannot be served here, so the
                         # remaining zones of this candidate cannot help. Tear
                         # down what was created and let the caller decide
@@ -1913,13 +1914,10 @@ class RetryingVmProvisioner(object):
                     resources_lib.Resources(cloud=to_provision.cloud))
                 failover_history.append(e)
             except (exceptions.ProvisionUnsupportedError,
-                    exceptions.InvalidCloudConfigs) as e:
-                # Recorded in the history like any other failover reason, but
-                # deliberately not as a ResourcesUnavailableError: a caller
-                # deciding whether to keep waiting for capacity reads the
-                # history for capacity failures, and this is not one. When it
-                # is the only kind of failure the history holds, "wait for
-                # room" is the wrong answer and the caller can say so.
+                    exceptions.InvalidCloudConfigs,
+                    exceptions.ProvisionPolicyError) as e:
+                # Keep the original error so callers can tell a temporary
+                # price rejection from an invalid policy or unsupported offer.
                 logger.warning(common_utils.format_exception(e))
                 failover_history.append(e)
                 # A config refusal comes before provisioning, so even an INIT
@@ -1932,11 +1930,10 @@ class RetryingVmProvisioner(object):
                     # Two cases cannot reach the tail below. An existing
                     # cluster is never failed over for (see _yield_zones, and
                     # the INIT-only assertion in that tail), except an INIT
-                    # one that _retry_zones tore down, which only a
-                    # ProvisionUnsupportedError follows. And with no
-                    # registered DAG there is nothing to fail over to. The
-                    # wrapper is what reaches the caller; the history it
-                    # carries is what says this was not a capacity failure.
+                    # one that _retry_zones tore down. And with no registered
+                    # DAG there is nothing to fail over to. The wrapper is
+                    # what reaches the caller; its history preserves the
+                    # reason for the failure.
                     raise exceptions.ResourcesUnavailableError(
                         common_utils.format_exception(e),
                         no_failover=True,
@@ -3703,6 +3700,10 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                         gap_seconds = _RETRY_UNTIL_UP_INIT_GAP_SECONDS
                         retry_message = ux_utils.retry_message(
                             f'Retry after {gap_seconds:.0f}s ')
+                        price_reason = exceptions.spot_price_retry_reason(
+                            e.failover_history)
+                        if price_reason is not None:
+                            retry_message = f'{price_reason} {retry_message}'
                         hint_message = (
                             f'\n{retry_message} '
                             f'{ux_utils.provision_hint(cluster_name)}'
@@ -6532,14 +6533,31 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
         if prev_cluster_status is not None:
             assert handle is not None
             # Cluster already exists.
+            # Resize mode: allow num_nodes to change, but still validate
+            # non-node hardware (instance type, accelerators, region,
+            # zone, ports, etc.) matches the existing cluster to prevent
+            # ending up with a mixed-resource cluster.
+            self.check_resources_fit_cluster(handle,
+                                             task,
+                                             skip_num_nodes_check=resize)
+
+            # Use the existing cluster.
+            assert handle.launched_resources is not None, (cluster_name, handle)
+            # Take a random resource in order to get resource info that applies
+            # to all resources.
+            one_task_resource = list(task.resources)[0]
+            to_provision = handle.launched_resources.assert_launchable()
             if resize:
-                # Resize mode: allow num_nodes to change, but still validate
-                # non-node hardware (instance type, accelerators, region,
-                # zone, ports, etc.) matches the existing cluster to prevent
-                # ending up with a mixed-resource cluster.
-                self.check_resources_fit_cluster(handle,
-                                                 task,
-                                                 skip_num_nodes_check=True)
+                # Apply the resize task's pricing policy to new Nebius workers
+                # before resize preparation can remove existing workers.
+                # If other providers need to do something similar in the future
+                # we should consider a shared resize hook
+                if isinstance(to_provision.cloud,
+                              clouds.Nebius) and to_provision.use_spot:
+                    needs_new_vms = (task.num_nodes != handle.launched_nodes and
+                                     task.num_nodes > 1)
+                    to_provision = to_provision.cloud.spot_resources_for_resize(
+                        to_provision, one_task_resource, needs_new_vms)
                 # Then run resize-specific pre-provision logic (e.g. verify
                 # no running jobs and terminate workers for scale-down).
                 self._handle_resize_pre_provision(
@@ -6547,14 +6565,6 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                     task,
                     cluster_name,
                     cluster_status=prev_cluster_status)
-            else:
-                self.check_resources_fit_cluster(handle, task)
-
-            # Use the existing cluster.
-            assert handle.launched_resources is not None, (cluster_name, handle)
-            # Take a random resource in order to get resource info that applies
-            # to all resources.
-            one_task_resource = list(task.resources)[0]
 
             # Assume resources share the same ports.
             for resource in task.resources:
@@ -6565,9 +6575,6 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                 handle.launched_resources.ports)
             all_ports = resources_utils.port_set_to_ranges(current_ports_set |
                                                            requested_ports_set)
-            to_provision = handle.launched_resources
-            assert to_provision is not None
-            to_provision = to_provision.assert_launchable()
             if (to_provision.cloud.OPEN_PORTS_VERSION <=
                     clouds.OpenPortsVersion.LAUNCH_ONLY):
                 if not requested_ports_set <= current_ports_set:
