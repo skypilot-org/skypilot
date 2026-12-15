@@ -14,6 +14,45 @@ from sky.adaptors import vast
 
 logger = sky_logging.init_logger(__name__)
 
+_CONTINENT_CODES = {'AF', 'AN', 'AS', 'EU', 'NA', 'OC', 'SA'}
+
+
+def _country_code_from_region(region: str) -> Optional[str]:
+    """Extract a country code from a Vast catalog region string.
+
+    Catalog regions can end with a continent code when the georegion flag is
+    used, for example ``Texas, US, NA``. Older entries may end directly with
+    the country code, such as ``Tokyo, JP``.
+    """
+    parts = [part.strip() for part in region.split(',') if part.strip()]
+    for part in reversed(parts):
+        code = part.upper()
+        if len(code) == 2 and code.isalpha() and code not in _CONTINENT_CODES:
+            return code
+    return None
+
+
+def _build_offer_query(instance_type: str, region: str, disk_size: int,
+                       secure_only: bool) -> str:
+    cpu_ram = float(instance_type.split('-')[-1]) / 1024
+    gpu_name = instance_type.split('-')[1].replace('_', ' ')
+    num_gpus = int(instance_type.split('-')[0].replace('x', ''))
+    country_code = _country_code_from_region(region)
+
+    query = []
+    if country_code is not None:
+        query.append(f'geolocation="{country_code}"')
+    query.extend([
+        f'disk_space>={disk_size}',
+        f'num_gpus={num_gpus}',
+        f'gpu_name="{gpu_name}"',
+        f'cpu_ram>="{cpu_ram}"',
+    ])
+    if secure_only:
+        query.append('datacenter=true')
+        query.append('hosting_type>=1')
+    return ' '.join(query)
+
 
 def list_instances() -> Dict[str, Dict[str, Any]]:
     """Lists instances associated with API key."""
@@ -75,13 +114,6 @@ def launch(name: str,
       - user: Run as specific user
 
     Notes:
-      *  `georegion`: This is a feature flag to provide an additional
-         scope of geographical specificy while maintaining backward
-         compatibility.
-      *  `chunked`: This is a feature flag to give breadth to the
-         snowflake nature of the vast catalog marketplace. It rounds
-         down various specifications of machines to emulate an instance
-         type and make them more interchangeable.
       *  `disk_size`: We look for instances that are of the requested
          size or greater than it. For instance, `disk_size=100` might
          return something with `disk_size` at 102 or even 1000.
@@ -89,13 +121,9 @@ def launch(name: str,
          size {yy} GB. It is possible to charge extra cost on disk.
       *  `ports`: This is a feature flag to expose ports to the internet.
       *  `geolocation`: Geolocation on Vast can be as specific as the
-         host chooses to be. They can say, for instance, "Yutakachō,
-         Shinagawa District, Tokyo, JP." Such a specific geolocation
-         as ours would fail to return this host in a simple string
-         comparison if a user searched for "JP".
-         Since regardless of specificity, all our geolocations end
-         in two-letter country codes we just snip that to conform
-         to how many providers state their geolocation.
+         host chooses to be. Use the country component from the catalog
+         region so a more specific host location still matches, and ignore
+         a trailing continent code added by the catalog's georegion flag.
       *  Since the catalog is cached, we can't gaurantee availability
          of any machine at the point of inquiry.  As a consequence we
          search for the machine again and potentially return a failure
@@ -111,23 +139,8 @@ def launch(name: str,
     # `ports` is currently unused. Keep it in the signature for caller
     # compatibility and future use (port-forwarding is handled separately).
     del ports
-    cpu_ram = float(instance_type.split('-')[-1]) / 1024
-    gpu_name = instance_type.split('-')[1].replace('_', ' ')
-    num_gpus = int(instance_type.split('-')[0].replace('x', ''))
-
-    query = [
-        'chunked=true',
-        'georegion=true',
-        f'geolocation="{region[-2:]}"',
-        f'disk_space>={disk_size}',
-        f'num_gpus={num_gpus}',
-        f'gpu_name="{gpu_name}"',
-        f'cpu_ram>="{cpu_ram}"',
-    ]
-    if secure_only:
-        query.append('datacenter=true')
-        query.append('hosting_type>=1')
-    query_str = ' '.join(query)
+    query_str = _build_offer_query(instance_type, region, disk_size,
+                                   secure_only)
 
     instance_list = vast.vast().search_offers(query=query_str)
 
