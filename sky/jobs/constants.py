@@ -152,11 +152,7 @@ JOB_FINALIZE_DB_RETRY_BUDGET_SECONDS = 60 * 60
 # sky/jobs/server/core.py::_create_job_api_token.
 MANAGED_JOB_TOKEN_NAME_PREFIX = 'managed-job-'
 
-# TTL for service-account tokens issued to managed jobs with
-# api_server_access. Kept short so any tokens that leak past the controller
-# cleanup are reaped quickly by the expired-token-cleanup daemon.
-# TODO(lloyd-brown): The controller does not renew this token while the job is
-# still running, so long-running jobs (e.g. multi-day training) can have their
-# api_server_access token expire mid-run. Add token renewal so the TTL only
-# bounds leaked-token lifetime, not in-use token lifetime.
-MANAGED_JOB_TOKEN_TTL_DAYS = 3
+# The controller renews active jobs' tokens, so the TTL bounds the lifetime
+# of a leaked token after renewal stops.
+MANAGED_JOB_TOKEN_TTL_SECONDS = 3 * 24 * 60 * 60
+MANAGED_JOB_TOKEN_RENEWAL_INTERVAL_SECONDS = 12 * 60 * 60

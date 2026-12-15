@@ -1016,11 +1016,11 @@ def _create_job_api_token(creator_user_id: str, job_name: Optional[str],
     token_name = (f'{managed_job_constants.MANAGED_JOB_TOKEN_NAME_PREFIX}'
                   f'{job_name or "unnamed"}-{dag_uuid[:8]}')
 
+    # The DB expiry is renewable; a signed JWT expiry cannot be changed.
     token_data = token_service.create_token(
         creator_user_id=creator_user_id,
         service_account_user_id=creator_user_id,
-        token_name=token_name,
-        expires_in_days=managed_job_constants.MANAGED_JOB_TOKEN_TTL_DAYS)
+        token_name=token_name)
 
     global_user_state.add_service_account_token(
         token_id=token_data['token_id'],
@@ -1028,7 +1028,8 @@ def _create_job_api_token(creator_user_id: str, job_name: Optional[str],
         token_hash=token_data['token_hash'],
         creator_user_hash=creator_user_id,
         service_account_user_id=creator_user_id,
-        expires_at=token_data['expires_at'])
+        expires_at=(token_data['created_at'] +
+                    managed_job_constants.MANAGED_JOB_TOKEN_TTL_SECONDS))
 
     return token_data['token'], token_data['token_id']
 
