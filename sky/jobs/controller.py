@@ -403,6 +403,7 @@ def _cancel_pool_submission(cluster_name: str, job_id_on_pool_cluster: int,
         waited_seconds += delay
         time.sleep(delay)
 
+
 # How long a job group cancel waits for a SUCCEEDED member to finish its event
 # callback and log copy, which have no timeout of their own.
 _SUCCEEDED_MEMBER_WAIT_SECONDS = 60
