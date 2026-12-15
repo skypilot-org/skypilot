@@ -68,9 +68,10 @@ _DEFAULT_SETUP_COMMAND_TIMEOUT = 1800
 # has no sshd and it could not be installed.
 NO_SSHD_MARKER = 'WARNING: sshd is not installed in this image'
 _DEFAULT_FILE_MOUNT_TIMEOUT = 600
-# Most per-node setup threads only wait on SSH, so the pool grows with the
-# node count up to this cap. Not yet measured on large clusters.
-_MAX_NODE_SETUP_THREADS = 64
+# Cap on growing the per-node setup pool with the node count. Each remote
+# command also starts a `subprocess_daemon` process on the API server, which
+# stays for ~30s after the command ends, so more threads cost memory.
+_MAX_NODE_SETUP_THREADS = 16
 
 
 def _timeout_from_config(key: str, default: int) -> Optional[int]:
@@ -477,6 +478,11 @@ def _node_setup_threads(provider_name: str, num_nodes: int) -> int:
     Never fewer than get_parallel_threads(), so no cloud gets fewer threads
     than before.
     """
+    if provider_name == 'slurm':
+        # All nodes share one login-node connection (sshd MaxSessions is 10 by
+        # default). Sessions above that open new connections, which may each
+        # prompt for 2FA.
+        return subprocess_utils.get_parallel_threads(provider_name)
     return max(subprocess_utils.get_parallel_threads(provider_name),
                min(num_nodes, _MAX_NODE_SETUP_THREADS))
 
