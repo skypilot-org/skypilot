@@ -70,6 +70,8 @@ EXTERNAL_LOCAL_ENV_VARS = [
     'GOOGLE_APPLICATION_CREDENTIALS',
     # Allow overriding the kubeconfig.
     'KUBECONFIG',
+    # Allow setting the Fluence API key from the environment.
+    'FLUENCE_API_KEY',
 ]
 
 
