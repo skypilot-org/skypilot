@@ -730,11 +730,16 @@ class InstanceAwareRequestRateAutoscaler(RequestRateAutoscaler):
 
                 raw_target_num = 0
                 qps_sum = 0.0
-                for qps in ready_target_qps_list:
-                    raw_target_num += 1
-                    qps_sum += qps
-                    if qps_sum > num_requests_per_second:
-                        break
+                # With no traffic, no replica is needed; the clip below
+                # keeps min_replicas. Without this check the loop always
+                # counts at least one replica, so min_replicas: 0 never
+                # scales to zero.
+                if num_requests_per_second > 0:
+                    for qps in ready_target_qps_list:
+                        raw_target_num += 1
+                        qps_sum += qps
+                        if qps_sum > num_requests_per_second:
+                            break
 
                 target_num_replicas = self._clip_target_num_replicas(
                     raw_target_num)
