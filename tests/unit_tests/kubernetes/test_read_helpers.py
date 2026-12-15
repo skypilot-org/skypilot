@@ -6,8 +6,12 @@ from unittest import mock
 
 import pytest
 
+from sky import clouds
 from sky import exceptions
+from sky import global_user_state
 from sky.adaptors import kubernetes
+from sky.backends import backend_utils
+from sky.backends import cloud_vm_ray_backend
 from sky.provision import constants as provision_constants
 from sky.provision.kubernetes import instance
 from sky.provision.kubernetes import reads
@@ -312,6 +316,54 @@ def test_a_teardown_check_reads_the_api_server(monkeypatch, serve):
     assert _query_instances(monkeypatch, non_terminated_only=False) == {
         _HEAD: (status_lib.ClusterStatus.UP, None)
     }
+    assert _consistencies(fake) == [reads.FRESH]
+
+
+def test_a_cleanup_node_check_reads_the_api_server(monkeypatch):
+    """backend_utils.query_cluster_node_statuses_from_cloud() feeds a cleanup
+    decision, so a stale cache that still shows an evicted pod as Running must
+    not answer it."""
+
+    def list_objects(context, resource, *, consistency, convert=None, **kwargs):
+        del context, resource, kwargs
+        cached = isinstance(consistency, reads.Cached)
+        item = _pod() if cached else _pod(phase='Failed', ready=False)
+        return reads.ReadResult(
+            items=[convert(item)] if convert else [item],
+            resource_version='1',
+            staleness_seconds=0,
+            reason=None if cached else reads.REASON_NO_SOURCE)
+
+    fake = mock.Mock(side_effect=list_objects)
+    monkeypatch.setattr(reads, 'list_objects', fake)
+    monkeypatch.setattr(instance, '_get_pod_failure_reason_from_events',
+                        lambda *args, **kwargs: None)
+    monkeypatch.setattr(instance, '_get_pod_missing_reason',
+                        lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        global_user_state, 'get_cluster_yaml_dict', lambda _: {
+            'provider': {
+                'namespace': 'default',
+                'context': _CONTEXT,
+                'services': [{
+                    'spec': {
+                        'selector': {
+                            'component': _HEAD
+                        }
+                    }
+                }],
+            }
+        })
+    handle = mock.Mock(spec=cloud_vm_ray_backend.CloudVmRayResourceHandle)
+    handle.cluster_name = 'c'
+    handle.cluster_name_on_cloud = 'c'
+    handle.cluster_yaml = '/fake/cluster.yaml'
+    handle.launched_resources = mock.Mock()
+    handle.launched_resources.cloud = clouds.Kubernetes()
+
+    statuses = backend_utils.query_cluster_node_statuses_from_cloud(handle)
+
+    assert statuses[_HEAD][0] == status_lib.ClusterStatus.INIT
     assert _consistencies(fake) == [reads.FRESH]
 
 
