@@ -133,6 +133,12 @@ SENSITIVE_CONFIG_PATHS: List[Tuple[str, ...]] = [
     # A bearer token for the API server: whoever reads it holds the roles of
     # the service account it was minted for.
     ('api_server', 'service_account_token'),
+    # A plugin's full kubeconfig, held inline by convention under a key named
+    # `kubeconfig` (e.g. a tunnel or hosting plugin pointed at the cluster it
+    # operates on): it embeds a bearer token or client keys for that cluster.
+    # A plugin naming a file instead (a `kubeconfig_path`-style key) is like
+    # the credentials_file fields above and stays visible.
+    ('plugins', '*', 'kubeconfig'),
 ]
 for _controller in ('jobs', 'serve'):
     for _resources_path in (('resources',), ('resources', 'any_of', '*'),
