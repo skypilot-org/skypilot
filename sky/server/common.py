@@ -948,9 +948,9 @@ def get_api_server_status(endpoint: Optional[str] = None) -> ApiServerInfo:
                                     sync_call_max_limit=sync_call_max_limit)
         if api_version is None or version is None or commit is None:
             server_url = endpoint if endpoint is not None else get_server_url()
-            logger.warning(f'API server response missing '
-                           f'version info. {server_url} may '
-                           f'not be running SkyPilot API server.')
+            logger.warning('API server response missing version info. '
+                           f'{redact_url_password(server_url)} may '
+                           'not be running SkyPilot API server.')
             server_info.status = ApiServerStatus.UNHEALTHY
         version_info = versions.check_compatibility_at_client(response.headers)
         if version_info is None:
@@ -1030,8 +1030,20 @@ def handle_request_error(response: 'requests.Response') -> None:
             with ux_utils.print_exception_no_traceback():
                 raise exceptions.InfraTargetNotFoundError(
                     str(detail.get('message', 'Not found.')))
-    # Keep the original HTTPError if the response code >= 400
-    response.raise_for_status()
+    # Keep the original HTTPError if the response code >= 400, minus the
+    # basic-auth password: requests leaves an endpoint's inline credentials in
+    # `response.url`, and the HTTPError message quotes that URL.
+    try:
+        response.raise_for_status()
+    except requests.exceptions.HTTPError as e:
+        redacted_url = redact_url_password(response.url)
+        if redacted_url == response.url:
+            raise
+        # `from None`: the original exception would print the password again
+        # as the context of this one.
+        message = str(e).replace(response.url, redacted_url)
+        raise requests.exceptions.HTTPError(message,
+                                            response=response) from None
 
     # Other status codes are not expected neither, e.g. we do not expect to
     # handle redirection here.
@@ -1039,7 +1051,7 @@ def handle_request_error(response: 'requests.Response') -> None:
         with ux_utils.print_exception_no_traceback():
             raise RuntimeError(
                 'Failed to process response from SkyPilot API server at '
-                f'{response.url}. '
+                f'{redact_url_password(response.url)}. '
                 f'Response: {response.status_code} '
                 f'{response.text}')
 
@@ -1090,8 +1102,8 @@ def get_request_id(response: 'requests.Response') -> RequestId[T]:
         with ux_utils.print_exception_no_traceback():
             raise RuntimeError(
                 'Failed to get request ID from SkyPilot API server at '
-                f'{get_server_url()}. Response: {response.status_code} '
-                f'{response.text}')
+                f'{redact_url_password(get_server_url())}. '
+                f'Response: {response.status_code} {response.text}')
     return RequestId[T](request_id)
 
 
@@ -1178,12 +1190,14 @@ def _start_api_server(deploy: bool = False,
     with rich_utils.client_status('Starting SkyPilot API server, '
                                   f'view logs at {constants.API_SERVER_LOGS}'):
         logger.info(f'{colorama.Style.DIM}Failed to connect to '
-                    f'SkyPilot API server at {server_url}. '
+                    'SkyPilot API server at '
+                    f'{redact_url_password(server_url)}. '
                     'Starting a local server.'
                     f'{colorama.Style.RESET_ALL}')
         if not is_api_server_local():
-            raise RuntimeError(f'Cannot start API server: {get_server_url()} '
-                               'is not a local URL')
+            raise RuntimeError(
+                'Cannot start API server: '
+                f'{redact_url_password(get_server_url())} is not a local URL')
 
         # At this point, we cannot reliably tell if we will be using
         # consolidation mode, because that requires accessing the db
