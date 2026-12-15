@@ -671,6 +671,53 @@ class TestGpusList:
         assert '2 of 4 free' in result.output  # GPU utilization
         assert 'Healthy' in result.output
 
+    def test_gpus_list_kubernetes_shows_context_display_name(self):
+        """The display name from the API server is shown with the context."""
+        mock_k8s = clouds.Kubernetes()
+        self.cloud_registry_mock.return_value = mock_k8s
+        self.sdk_get_mock.return_value = ['kubernetes']
+
+        gpu_availability = [('cluster-a1b2c3d4', [('A100', [1, 2, 4], 8, 4)])]
+
+        mock_node = mock.MagicMock()
+        mock_node.accelerator_type = 'A100'
+        mock_node.total = {'accelerator_count': 4}
+        mock_node.free = {'accelerators_available': 2}
+        mock_node.is_ready = True
+        mock_node.is_cordoned = False
+        mock_node.taints = []
+        mock_node.cpu_count = 96
+        mock_node.cpu_free = 48
+        mock_node.memory_gb = 360
+        mock_node.memory_free_gb = 180
+
+        mock_nodes_info = mock.MagicMock()
+        mock_nodes_info.node_info_dict = {'gpu-node-1': mock_node}
+        mock_nodes_info.hint = None
+        mock_nodes_info.display_name = 'training-prod'
+
+        self.stream_and_get_mock.side_effect = [
+            gpu_availability,
+            mock_nodes_info,
+            {},
+        ]
+
+        with mock.patch.object(sdk,
+                               'realtime_kubernetes_gpu_availability',
+                               return_value=mock.MagicMock()):
+            with mock.patch.object(
+                    sdk, 'kubernetes_node_info',
+                    return_value=mock.MagicMock()) as node_info_mock:
+                result = self.runner.invoke(command.gpus_list,
+                                            ['--cloud', 'kubernetes'])
+
+        assert result.exit_code == 0
+        # The node info is still requested by context name.
+        node_info_mock.assert_called_once_with(context='cluster-a1b2c3d4')
+        assert 'Context: training-prod (cluster-a1b2c3d4)' in result.output
+        # The per-node table uses the same label in its CONTEXT column.
+        assert result.output.count('training-prod (cluster-a1b2c3d4)') >= 2
+
     def test_gpus_list_kubernetes_with_specific_gpu_and_quantity(self):
         """Test Kubernetes with specific GPU and quantity filter."""
         mock_k8s = clouds.Kubernetes()

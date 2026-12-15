@@ -18,6 +18,7 @@ import {
 import { useMobile } from '@/hooks/useMobile';
 import { useWorkspacesConfig } from '@/hooks/useWorkspacesConfig';
 import { useUrlFilterState } from '@/hooks/useUrlFilterState';
+import { useContextDisplayNames } from '@/hooks/useContextDisplayNames';
 import { THEME_DARK, useTheme } from '@/hooks/useTheme';
 import {
   checkGrafanaAvailability,
@@ -401,6 +402,13 @@ function SlurmNodesCell({ nodes }) {
   );
 }
 
+// The label shown for a Kubernetes context: "<display name> (<context>)" when
+// a display name is configured, the context name otherwise.
+export function formatContextLabel(context, displayNames) {
+  const displayName = displayNames?.[context];
+  return displayName ? `${displayName} (${context})` : context;
+}
+
 /**
  * Orders contexts for the infrastructure table: contexts with data first,
  * then contexts whose fetch failed, then contexts still loading. The sort is
@@ -505,6 +513,7 @@ export function InfrastructureSection({
     (context) => (isSSH ? context.replace(/^ssh-/, '') : context),
     [isSSH]
   );
+  const contextDisplayNames = useContextDisplayNames();
 
   const contextNoun = isSSH ? 'pool' : isSlurm ? 'cluster' : 'context';
   const sectionRowKind = isSSH ? 'ssh' : isSlurm ? 'slurm' : 'k8s';
@@ -589,8 +598,13 @@ export function InfrastructureSection({
       true
     );
 
-    const displayName = contextDisplayName(context);
-    const rowId = displayName;
+    // The row id stays the context name: plugin slots and status lookups
+    // are keyed by it. Only the visible label carries the display name.
+    const rowId = contextDisplayName(context);
+    const displayName =
+      isSSH || isSlurm
+        ? rowId
+        : formatContextLabel(context, contextDisplayNames);
     const rowKind = isSSH ? 'ssh' : isSlurm ? 'slurm' : 'k8s';
     // Workspace annotation is shown only when the context is in more than
     // one workspace (a single "default" everywhere is noise).
@@ -2916,6 +2930,7 @@ export function GPUs() {
 
   // Selected context for subpage view
   const [selectedContext, setSelectedContext] = useState(null);
+  const contextDisplayNames = useContextDisplayNames();
 
   const fetchData = React.useCallback(
     async (options = { showLoadingIndicators: true }) => {
@@ -4450,7 +4465,9 @@ export function GPUs() {
           >
             {selectedContext.startsWith('ssh-')
               ? selectedContext.replace(/^ssh-/, '')
-              : selectedContext}
+              : slurmClusters.includes(selectedContext)
+                ? selectedContext
+                : formatContextLabel(selectedContext, contextDisplayNames)}
           </h1>
           <PluginSlot
             name="infra.contextDetail.headerActions"

@@ -168,6 +168,80 @@ by specifying the ``--infra`` with the context name for that cluster.
 When launching a SkyPilot cluster or task, you can also specify the context name with ``--infra`` to launch the cluster or task in.
 
 
+.. _multi-kubernetes-display-name:
+
+Giving a context a display name
+-------------------------------
+
+Context names are often identifiers that are hard to read, and renaming a context breaks
+``allowed_contexts``, ``context_configs`` and the clusters already running on it. To keep the
+context name as a stable identifier and still show a readable name, set a ``display_name`` for
+the context in the :ref:`API server's config <sky-api-server-config>`:
+
+.. code-block:: yaml
+
+    kubernetes:
+      allowed_contexts:
+        - cluster-a1b2c3d4
+      context_configs:
+        cluster-a1b2c3d4:
+          display_name: training-prod
+
+The display name is shown together with the context name:
+
+.. code-block:: console
+
+    $ sky check k8s
+
+    🎉 Enabled infra 🎉
+      Kubernetes [compute]
+        Allowed contexts:
+        └── training-prod (cluster-a1b2c3d4)
+
+    $ sky gpus list --infra k8s/training-prod
+    Kubernetes GPUs
+    Context: training-prod (cluster-a1b2c3d4)
+    GPU   REQUESTABLE_QTY_PER_NODE  UTILIZATION
+    H100  1, 2, 4, 8                16 of 16 free
+
+    $ sky status
+    NAME   INFRA                       ...
+    train  Kubernetes (training-prod)  ...
+
+    $ sky status -v
+    NAME   INFRA                                         ...
+    train  Kubernetes (training-prod, cluster-a1b2c3d4)  ...
+
+You can use the display name wherever a context is given with ``--infra`` or ``infra:``:
+
+.. code-block:: console
+
+    $ sky launch --infra k8s/training-prod echo 'Hello World'
+
+A few things to note:
+
+* SkyPilot resolves the display name to the context name when the request is submitted, and
+  stores only the context name. Changing a display name therefore only changes what is shown:
+  running clusters and jobs keep working.
+* Task YAMLs and scripts that should keep working after a display name changes should use the
+  context name.
+* If a name is both a context name and the display name of another context, it refers to the
+  context with that name. ``sky check`` warns about such a display name.
+* Two contexts may have the same display name; the context name shown next to it tells them
+  apart, also where only the display name is shown otherwise, e.g.
+  ``Kubernetes (shared, cluster-a1b2c3d4)`` in ``sky status``. Using such a display name in
+  ``--infra`` is an error that lists the matching contexts.
+* JSON output and the API keep returning the context name. ``sky status -o json`` returns the
+  display name in the additional ``region_display_name`` field.
+* The display name is set in the API server's config, so that all users and the dashboard see
+  the same name. With a remote API server, a ``display_name`` in a user's own config is ignored
+  with a warning.
+* ``sky jobs queue -v``, ``sky serve status`` and ``sky jobs pool status`` show the display
+  name in the ``INFRA`` column like ``sky status`` does, as do the clusters and managed jobs
+  tables of the dashboard. The API server adds it: the jobs and serve controllers keep reporting
+  the context name, and filters (e.g. the dashboard's infra filter) match the context name.
+
+
 Per-context configuration
 -------------------------
 
@@ -182,6 +256,7 @@ You can specify per-context configurations for any Kubernetes config field, incl
 * ``provision_timeout``: Timeout for provisioning pods if autoscaler is used
 * ``pricing``: Per-vCPU, per-GB, and per-accelerator hourly rates for cost estimation (see :ref:`config-yaml-kubernetes-pricing`)
 * ``namespace``: Kubernetes namespace pods are launched into (see :ref:`config-yaml-kubernetes-namespace`)
+* ``display_name``: A readable name for the context; only available per context (see :ref:`multi-kubernetes-display-name`)
 
 See :ref:`Kubernetes config<config-yaml-kubernetes>` for the list of all fields supported.
 

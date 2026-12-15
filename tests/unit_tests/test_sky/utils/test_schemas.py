@@ -780,6 +780,41 @@ class TestKubernetesSchema(unittest.TestCase):
         }
         jsonschema.validate(instance=valid_config, schema=self.k8s_schema)
 
+    def test_context_configs_allows_display_name(self):
+        """`kubernetes.context_configs.<ctx>.display_name` validates."""
+        jsonschema.validate(
+            instance={
+                'context_configs': {
+                    'cluster-a1b2c3d4': {
+                        'display_name': 'training-prod.v2_a'
+                    }
+                }
+            },
+            schema=self.k8s_schema,
+        )
+
+    def test_display_name_rejects_invalid_values(self):
+        """Display names must be typeable in `--infra k8s/<name>`."""
+        for invalid in ['', 'has space', 'a/b', '-leading', 'x' * 64, 1]:
+            with self.assertRaises(jsonschema.ValidationError, msg=invalid):
+                jsonschema.validate(
+                    instance={
+                        'context_configs': {
+                            'my-context': {
+                                'display_name': invalid
+                            }
+                        }
+                    },
+                    schema=self.k8s_schema,
+                )
+
+    def test_display_name_is_per_context_only(self):
+        """`display_name` is not part of the top-level kubernetes schema."""
+        self.assertNotIn('display_name', self.k8s_schema['properties'])
+        self.assertIn(
+            'display_name', self.k8s_schema['properties']['context_configs']
+            ['additionalProperties']['properties'])
+
     def test_global_namespace_field(self):
         """`kubernetes.namespace` validates as a string."""
         jsonschema.validate(instance={'namespace': 'team-a'},
