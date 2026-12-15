@@ -574,7 +574,11 @@ def pytest_collection_finish(session):
     if not config.option.collectonly:
         return
     for item in session.items:
-        full_name = item.nodeid
+        # pytest makes node IDs relative to --rootdir. Generated commands
+        # run from the directory where the generator invoked pytest.
+        _, separator, name = item.nodeid.partition('::')
+        path = os.path.relpath(item.path, config.invocation_params.dir)
+        full_name = f'{path}{separator}{name}'
         marks = []
         for mark in item.iter_markers():
             # Surface the argument of a concurrency_group(name) marker so

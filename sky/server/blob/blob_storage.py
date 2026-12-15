@@ -127,6 +127,8 @@ class BlobStorage(abc.ABC):
 
         The directory need to be on the same filesystem / block device as
         the blob directories to avoid the copy cost.
+        These roots are also where git exclusion is skipped as untrusted
+        user content (sky.data.storage_utils.is_server_staged).
         """
         return os.path.expanduser(constants.FILE_MOUNTS_LOCAL_TMP_BASE_PATH)
 
@@ -150,6 +152,9 @@ class BlobStorage(abc.ABC):
         Consumed by the server's local-disk accounting, which needs to know
         which trees on the node's own disk grow with file-mount traffic.
         Backends that keep everything on shared storage return nothing.
+        These roots are also where git exclusion is skipped as untrusted
+        user content (sky.data.storage_utils.is_server_staged); on a
+        containment-exempt server, content outside every root gets no skip.
         """
         return {}
 
@@ -158,6 +163,8 @@ class BlobStorage(abc.ABC):
 
         Returns None if downloads share the persistent log directory
         (no separate cleanup needed).
+        These roots are also where git exclusion is skipped as untrusted
+        user content (sky.data.storage_utils.is_server_staged).
         """
         return None
 

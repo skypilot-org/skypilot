@@ -35,6 +35,7 @@ from sky import global_user_state
 from sky import skypilot_config
 from sky import task as task_lib
 from sky.backends import backend_utils
+from sky.backends import cloud_vm_ray_backend
 from sky.jobs import constants as jobs_constants
 from sky.jobs import controller as controller_module
 from sky.jobs import job_group_networking
@@ -48,7 +49,10 @@ from sky.skylet import constants
 from sky.skylet import job_lib
 from sky.utils import common
 from sky.utils import common_utils
+from sky.utils import controller_utils
+from sky.utils import schemas
 from sky.utils import status_lib
+from sky.utils import yaml_utils
 from sky.utils.db import db_utils
 from sky.utils.plugin_extensions import LogDeliverySource
 
@@ -1081,6 +1085,238 @@ class TestTaskCleanup:
                 await manager._cleanup(job_id=1, pool='p', fallback_dag=dag)
 
         cancel.assert_not_called()
+
+    async def _cleanup_pool_job(self,
+                                cancel_side_effect,
+                                worker_statuses,
+                                expect_error=None,
+                                cloud_node_statuses=None):
+        """Runs _cleanup() for a pool job on worker-1 (pool-side job 7).
+
+        worker_statuses are what each status refresh of the worker returns
+        (a status, None for a worker that is gone, or an exception to raise),
+        or a function called for each refresh that returns one of those.
+        cloud_node_statuses is what the cloud reports for the worker's nodes
+        (a dict of node name to (status, reason), or an exception to raise).
+        Returns the cancel, refresh, sleep and cloud query mocks.
+        """
+        task = self._make_task()
+        task.metadata = {}
+        dag = MagicMock()
+        dag.tasks = [task]
+
+        handle = MagicMock(spec=cloud_vm_ray_backend.CloudVmRayResourceHandle)
+
+        def as_refresh_result(status):
+            if isinstance(status, Exception):
+                return status
+            return (status, None if status is None else handle)
+
+        if callable(worker_statuses):
+            status_fn = worker_statuses
+
+            def refresh_side_effect(*args, **kwargs):
+                del args, kwargs
+                result = as_refresh_result(status_fn())
+                if isinstance(result, Exception):
+                    raise result
+                return result
+        else:
+            refresh_side_effect = [
+                as_refresh_result(status) for status in worker_statuses
+            ]
+        manager = ControllerManager('test-uuid')
+        with patch('sky.jobs.controller._get_dag', return_value=dag), \
+             patch('sky.jobs.state.get_pool_submit_info',
+                   return_value=('worker-1', 7)), \
+             patch('sky.core.cancel',
+                   side_effect=cancel_side_effect) as cancel, \
+             patch('sky.backends.backend_utils.refresh_cluster_status_handle',
+                   side_effect=refresh_side_effect) as refresh, \
+             patch('sky.backends.backend_utils.'
+                   'query_cluster_node_statuses_from_cloud') as cloud_query, \
+             patch('sky.jobs.controller.time.sleep') as sleep:
+            if isinstance(cloud_node_statuses, Exception):
+                cloud_query.side_effect = cloud_node_statuses
+            else:
+                cloud_query.return_value = cloud_node_statuses or {}
+            if expect_error is None:
+                await manager._cleanup(job_id=1, pool='p')
+            else:
+                with pytest.raises(expect_error):
+                    await manager._cleanup(job_id=1, pool='p')
+        if cloud_query.called:
+            assert cloud_query.call_args.args[0] is handle
+        return cancel, refresh, sleep, cloud_query
+
+    @staticmethod
+    def _assert_retried_for_the_whole_budget(cancel, sleep):
+        """The waits stop as soon as they add up to the retry budget."""
+        waits = [call.args[0] for call in sleep.call_args_list]
+        budget = controller_module._POOL_CANCEL_RETRY_SECONDS
+        assert sum(waits) >= budget
+        assert sum(waits[:-1]) < budget
+        assert cancel.call_count == len(waits) + 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('worker_status',
+                             [None, status_lib.ClusterStatus.STOPPED])
+    async def test_pool_cancel_on_a_worker_that_is_gone_is_clean(
+            self, cleanup_patches, worker_status):
+        """The worker's pod was preempted while cleanup ran: the cancel
+        fails, and the forced refresh finds no pod (it deletes the record
+        and returns None), so cleanup is done in the same pass."""
+        cancel, refresh, sleep, cloud_query = await self._cleanup_pool_job([
+            exceptions.CommandError(1, 'cancel', 'pods "x-head" not found',
+                                    None)
+        ], [worker_status])
+
+        cancel.assert_called_once()
+        assert cancel.call_args.kwargs['cluster_name'] == 'worker-1'
+        assert cancel.call_args.kwargs['job_ids'] == [7]
+        refresh.assert_called_once()
+        assert refresh.call_args.kwargs['force_refresh_statuses'] == set(
+            status_lib.ClusterStatus)
+        sleep.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_pool_cancel_is_retried_on_an_init_worker(
+            self, cleanup_patches):
+        """INIT does not mean the pod is gone: the pod can be running with a
+        failed runtime health check, e.g. on the same Kubernetes API error
+        that failed the cancel. The cancel is retried, and reaches the job."""
+        cancel, refresh, sleep, cloud_query = await self._cleanup_pool_job([
+            exceptions.CommandError(1, 'cancel', 'error dialing backend', None),
+            None
+        ], [status_lib.ClusterStatus.INIT])
+
+        assert cancel.call_count == 2
+        assert cancel.call_args.kwargs['_try_cancel_if_cluster_is_init']
+        refresh.assert_called_once()
+        sleep.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('cloud_node_statuses', [
+        {
+            'worker-1-head': (status_lib.ClusterStatus.INIT, 'Failed')
+        },
+        {
+            'worker-1-head': (None, 'terminating')
+        },
+        {},
+    ])
+    async def test_pool_cancel_on_a_worker_still_init_after_retries_is_clean(
+            self, cleanup_patches, cloud_node_statuses):
+        """A worker whose container already exited reads INIT until its pod
+        is deleted. Once the retries are used up, the cloud is asked whether
+        any of its nodes is still running; with none running, nothing of the
+        job can still run, and the pool recycles the worker, so the failed
+        cancel is not a cleanup failure."""
+        error = exceptions.CommandError(
+            1, 'cancel', 'cannot exec into a container in a completed pod',
+            None)
+        cancel, refresh, sleep, cloud_query = await self._cleanup_pool_job(
+            error,
+            lambda: status_lib.ClusterStatus.INIT,
+            cloud_node_statuses=cloud_node_statuses)
+
+        self._assert_retried_for_the_whole_budget(cancel, sleep)
+        assert refresh.call_count == cancel.call_count
+        cloud_query.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('cloud_node_statuses', [
+        {
+            'worker-1-head': (status_lib.ClusterStatus.UP, None)
+        },
+        exceptions.ClusterStatusFetchingError('timed out'),
+    ])
+    async def test_pool_cancel_on_an_init_worker_with_a_running_node_fails(
+            self, cleanup_patches, cloud_node_statuses):
+        """A worker can read INIT while its pod is running, when only the
+        runtime health check failed (e.g. exec into the pod fails). The job
+        may still be running there, and the pool keeps the worker once a
+        later check passes, so cleanup fails after the last attempt, as it
+        does when the cloud cannot be queried."""
+        error = exceptions.CommandError(1, 'cancel', 'error dialing backend',
+                                        None)
+        cancel, refresh, sleep, cloud_query = await self._cleanup_pool_job(
+            error,
+            lambda: status_lib.ClusterStatus.INIT,
+            expect_error=exceptions.CommandError,
+            cloud_node_statuses=cloud_node_statuses)
+
+        self._assert_retried_for_the_whole_budget(cancel, sleep)
+        assert refresh.call_count == cancel.call_count
+        cloud_query.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_pool_cancel_is_retried_on_a_worker_still_up(
+            self, cleanup_patches):
+        """A worker still UP (e.g. its pod is in its termination grace
+        period) gets the cancel again; cancelling is idempotent."""
+        cancel, refresh, sleep, cloud_query = await self._cleanup_pool_job(
+            [exceptions.CommandError(137, 'cancel', 'killed', None), None],
+            [status_lib.ClusterStatus.UP])
+
+        assert cancel.call_count == 2
+        refresh.assert_called_once()
+        sleep.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_pool_cancel_retry_sees_the_worker_go_away(
+            self, cleanup_patches):
+        """The worker reads UP at the first failure and is gone by the
+        next one, as when the grace period ends between attempts."""
+        error = exceptions.CommandError(1, 'cancel', 'not found', None)
+        cancel, refresh, sleep, cloud_query = await self._cleanup_pool_job(
+            [error, error], [status_lib.ClusterStatus.UP, None])
+
+        assert cancel.call_count == 2
+        assert refresh.call_count == 2
+        sleep.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('worker_status', [
+        status_lib.ClusterStatus.UP,
+        exceptions.ClusterStatusFetchingError('timed out'),
+    ])
+    async def test_pool_cancel_failing_on_an_up_worker_fails_cleanup(
+            self, cleanup_patches, worker_status):
+        """If the worker stays UP (or its status cannot be read) and every
+        cancel fails, the job may still be running there: cleanup fails, as
+        before, once the waits add up to the retry budget."""
+        error = exceptions.CommandError(255, 'cancel', 'ssh failed', None)
+        cancel, refresh, sleep, cloud_query = await self._cleanup_pool_job(
+            error, lambda: worker_status, expect_error=exceptions.CommandError)
+
+        self._assert_retried_for_the_whole_budget(cancel, sleep)
+        assert refresh.call_count == cancel.call_count
+        cloud_query.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_pool_cancel_status_refresh_failure_is_retried(
+            self, cleanup_patches):
+        """A failed status refresh tells nothing about the worker, so the
+        cancel is retried rather than treated as clean."""
+        error = exceptions.CommandError(1, 'cancel', 'not found', None)
+        cancel, refresh, sleep, cloud_query = await self._cleanup_pool_job(
+            [error, None], [exceptions.ClusterStatusFetchingError('timed out')])
+
+        assert cancel.call_count == 2
+        refresh.assert_called_once()
+        sleep.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_pool_cancel_on_a_removed_worker_record_is_clean(
+            self, cleanup_patches):
+        """A worker whose record is already gone needs no status check."""
+        cancel, refresh, sleep, cloud_query = await self._cleanup_pool_job(
+            [exceptions.ClusterDoesNotExist('worker-1')], [])
+
+        cancel.assert_called_once()
+        refresh.assert_not_called()
+        sleep.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_record_gone_without_fallback_still_raises(
@@ -2610,11 +2846,19 @@ class TestTransientJobStatusRecoveryWindow:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('num_nodes', [1, 2])
+    @pytest.mark.parametrize('group_member', [False, True])
     async def test_runtime_cancellation_uses_controller_cleanup(
-            self, num_nodes):
+            self, num_nodes, group_member):
         task = MagicMock()
         task.num_nodes = num_nodes
         instance = MagicMock()
+        # A job-group member's monitor is a child task: cancelling it alone
+        # would leave the job running, so run()'s task must be cancelled too.
+        run_task = (asyncio.create_task(asyncio.sleep(100))
+                    if group_member else asyncio.current_task())
+        instance._run_task = run_task
+        instance._cancel_run_task = lambda: JobController._cancel_run_task(
+            instance)
         instance._job_id = 1
         instance._pool = None
         instance._update_cost_units = AsyncMock()
@@ -2654,6 +2898,9 @@ class TestTransientJobStatusRecoveryWindow:
                 controller_module.managed_job_runtime.RuntimePhase.TERMINATED)
         fail.assert_not_called()
         executor.recover.assert_not_called()
+        if group_member:
+            await asyncio.sleep(0)
+            assert run_task.cancelled()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('num_nodes', [1, 2])
@@ -3677,6 +3924,242 @@ class TestNetworkCheckOncePerGap:
             results = asyncio.run(run_loops())
         assert results == [None, None, None]
         assert check.await_count == 1
+
+
+class TestNetworkCheckOptOut:
+    """Tests for jobs.status_check.network_check.
+
+    The network check sends HTTPS requests to fixed public addresses. On a
+    network that blocks them it always fails, and a monitor loop that
+    requires it never polls its job. Setting the key to false skips the
+    check, so the loop polls its job directly.
+    """
+
+    @staticmethod
+    def _config(value):
+        """A get_nested that answers jobs.status_check.network_check with
+        value (None: unset) and every other key with its default."""
+
+        def get_nested(keys, default_value=None, **_):
+            if keys == ('jobs', 'status_check', 'network_check'):
+                return default_value if value is None else value
+            return default_value
+
+        return patch('sky.jobs.controller.skypilot_config.get_nested',
+                     side_effect=get_nested)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('value', [None, True])
+    async def test_check_runs_by_default(self, value):
+        check = AsyncMock(side_effect=exceptions.NetworkError('down'))
+        with self._config(value), \
+             patch.object(controller_module.backend_utils,
+                          'async_check_network_connection',
+                          new=check):
+            with pytest.raises(exceptions.NetworkError):
+                await controller_module.check_network_connection()
+        assert check.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_disabled_check_sends_nothing_and_never_fails(self):
+        """With the check off, a loop returns at once even where the check
+        would fail, and leaves the process's shared check state alone."""
+        check = AsyncMock(side_effect=exceptions.NetworkError('down'))
+        with self._config(False), \
+             patch.object(controller_module.backend_utils,
+                          'async_check_network_connection',
+                          new=check):
+            for _ in range(3):
+                await controller_module.check_network_connection()
+        assert check.await_count == 0
+        assert controller_module._network_check_ok_at is None
+        assert controller_module._network_check_in_flight is None
+
+    @pytest.mark.asyncio
+    async def test_setting_is_read_at_call_time(self):
+        """The key is read on every call, so each loop follows the config of
+        the job it monitors, as the other jobs.status_check keys do."""
+        check = AsyncMock()
+        with patch.object(controller_module.backend_utils,
+                          'async_check_network_connection',
+                          new=check):
+            with self._config(False):
+                await controller_module.check_network_connection()
+            assert check.await_count == 0
+            with self._config(True):
+                await controller_module.check_network_connection()
+        assert check.await_count == 1
+
+    def test_schema_accepts_the_key(self):
+        config = {'jobs': {'status_check': {'network_check': False}}}
+        common_utils.validate_schema(config, schemas.get_config_schema(),
+                                     'Invalid config: ')
+        with pytest.raises(ValueError):
+            common_utils.validate_schema(
+                {'jobs': {
+                    'status_check': {
+                        'network_check': 'no'
+                    }
+                }}, schemas.get_config_schema(), 'Invalid config: ')
+
+    @pytest.mark.parametrize('server_value,client_value,expected', [
+        (False, True, False),
+        (None, False, True),
+    ])
+    def test_only_the_server_config_sets_it(self, tmp_path, monkeypatch,
+                                            server_value, client_value,
+                                            expected):
+        # Whether the controller can reach the check's addresses depends on
+        # the server's network, so the server drops a client's value and the
+        # request (and each job submitted in it) uses the server's.
+        server_config = {'jobs': {'status_check': {'min_retries': 5}}}
+        if server_value is not None:
+            server_config['jobs']['status_check']['network_check'] = (
+                server_value)
+        config_path = tmp_path / 'config.yaml'
+        config_path.write_text(yaml_utils.dump_yaml_str(server_config))
+        monkeypatch.setenv(skypilot_config.ENV_VAR_SKYPILOT_CONFIG,
+                           str(config_path))
+        skypilot_config.reload_config()
+        try:
+            client_config = {
+                'jobs': {
+                    'status_check': {
+                        'network_check': client_value
+                    }
+                }
+            }
+            with skypilot_config.override_skypilot_config(client_config,
+                                                          from_loopback=False):
+                assert controller_utils.jobs_network_check_enabled() is expected
+        finally:
+            monkeypatch.delenv(skypilot_config.ENV_VAR_SKYPILOT_CONFIG)
+            skypilot_config.reload_config()
+
+    @staticmethod
+    def _make_controller():
+        """A JobController without __init__ (which needs a DB)."""
+        controller = JobController.__new__(JobController)
+        controller._job_id = 1
+        controller._pool = None
+        controller._backend = MagicMock()
+        controller.download_log_and_stream = MagicMock()
+        controller._get_cluster_job_exit_codes = AsyncMock(return_value=[])
+        controller._cleanup_cluster = AsyncMock()
+        return controller
+
+    @staticmethod
+    def _make_task():
+        task = MagicMock()
+        task.name = 'test-task'
+        task.num_nodes = 1
+        return task
+
+    @pytest.mark.asyncio
+    async def test_loop_with_check_off_polls_through_transient_errors(self):
+        """With the check off and the check failing on every call, the
+        monitor loop never calls it, retries transient poll errors within
+        the status-check budgets, and records the job's success: no failure
+        and no recovery."""
+        job_status = AsyncMock(side_effect=[(None, 'connection refused')] * 3 +
+                               [(job_lib.JobStatus.SUCCEEDED, None)])
+        executor = MagicMock()
+        check = AsyncMock(side_effect=exceptions.NetworkError('down'))
+        sleeps = 0
+
+        async def bounded_sleep(_):
+            # A loop that skips every poll would otherwise spin forever.
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps > 50:
+                raise AssertionError('the monitor loop never finished')
+
+        with self._config(False), \
+             patch('asyncio.sleep', new=bounded_sleep), \
+             patch.object(controller_module.backend_utils,
+                          'async_check_network_connection', new=check), \
+             patch('sky.jobs.utils.get_job_status', new=job_status), \
+             patch('sky.jobs.utils.try_to_get_job_end_time',
+                   return_value=12345.0), \
+             patch('sky.jobs.controller._download_logs_from_named_cluster',
+                   return_value=True), \
+             patch('sky.backends.backend_utils.refresh_cluster_status_handle',
+                   return_value=(status_lib.ClusterStatus.UP, MagicMock())), \
+             patch('sky.jobs.state.set_succeeded_async',
+                   new=AsyncMock()) as set_succeeded, \
+             patch('sky.jobs.state.set_failed_async',
+                   new=AsyncMock()) as set_failed:
+            succeeded = await self._make_controller()._monitor_one_task(
+                task_id=0,
+                task=self._make_task(),
+                cluster_name='test-cluster',
+                executor=executor,
+                callback_func=MagicMock(),
+            )
+        assert succeeded is True
+        assert check.await_count == 0
+        assert job_status.await_count == 4
+        set_succeeded.assert_awaited_once()
+        set_failed.assert_not_awaited()
+        executor.recover.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_loop_with_check_on_never_polls_while_check_fails(self):
+        """By default, a loop whose network check always fails never polls
+        its job: the case the setting exists for."""
+        job_status = AsyncMock(return_value=(job_lib.JobStatus.SUCCEEDED, None))
+        sleeps = 0
+
+        async def fake_sleep(_):
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps > 10:
+                raise asyncio.CancelledError()
+
+        check = AsyncMock(side_effect=exceptions.NetworkError('down'))
+        with self._config(None), \
+             patch('asyncio.sleep', new=fake_sleep), \
+             patch.object(controller_module.backend_utils,
+                          'async_check_network_connection', new=check), \
+             patch('sky.jobs.utils.get_job_status', new=job_status):
+            with pytest.raises(asyncio.CancelledError):
+                await self._make_controller()._monitor_one_task(
+                    task_id=0,
+                    task=self._make_task(),
+                    cluster_name='test-cluster',
+                    executor=MagicMock(),
+                    callback_func=MagicMock(),
+                )
+        assert check.await_count > 1
+        assert job_status.await_count == 0
+
+    @pytest.mark.parametrize('pool,value,expect_check', [
+        (True, None, True),
+        (True, False, False),
+        (False, False, True),
+    ])
+    def test_pool_status_follows_the_setting(self, pool, value, expect_check):
+        """Pools run on the jobs controller, so pool status skips its
+        synchronous network check when the setting is off. Service status
+        always checks."""
+        # pylint: disable=import-outside-toplevel
+        from sky.serve.server import impl as serve_impl
+
+        check = MagicMock(side_effect=exceptions.NetworkError('down'))
+        with self._config(value), \
+             patch.object(serve_impl.backend_utils,
+                          'check_network_connection', new=check), \
+             patch.object(serve_impl.backend_utils,
+                          'is_controller_accessible',
+                          side_effect=RuntimeError('reached controller')):
+            with pytest.raises(RuntimeError) as exc_info:
+                serve_impl.status(pool=pool)
+        if expect_check:
+            check.assert_called_once()
+            assert 'due to network error' in str(exc_info.value)
+        else:
+            check.assert_not_called()
+            assert 'reached controller' in str(exc_info.value)
 
 
 class TestAddK8sAnnotations:
@@ -5137,3 +5620,545 @@ async def test_running_single_slice_job_checks_cluster_status(
                                                 MagicMock(),
                                                 callback_func=AsyncMock())
     assert refresh.called == checks_cluster
+
+
+class TestCancelledOnCluster:
+    """A job cancelled on its cluster, outside the controller (cluster UP).
+
+    It is a cancel of the managed job, not a controller failure: it takes the
+    `sky jobs cancel` path (logs downloaded, cleanup, CANCELLED).
+    """
+
+    class _StopLoop(Exception):
+        """Raised from recover() to end the monitoring loop."""
+
+    @staticmethod
+    def _make_controller(run_task):
+        controller = JobController.__new__(JobController)
+        controller._job_id = 42
+        controller._pool = None
+        controller._run_task = run_task
+        controller._backend = MagicMock()
+        controller.download_log_and_stream = MagicMock()
+        controller._get_cluster_job_exit_codes = AsyncMock(return_value=None)
+        controller._cleanup_cluster = AsyncMock()
+        return controller
+
+    async def _monitor(self,
+                       controller,
+                       cluster_status,
+                       num_nodes=1,
+                       event_error=None,
+                       cluster_events=None,
+                       job_statuses=None,
+                       events_error=None,
+                       launched_at=None,
+                       row_gone=False):
+        task = MagicMock()
+        task.name = 'test-task'
+        task.num_nodes = num_nodes
+        handle = MagicMock()
+        handle.launched_resources.need_cleanup_after_preemption_or_failure.\
+            return_value = False
+        executor = MagicMock()
+        executor.recover = AsyncMock(side_effect=self._StopLoop())
+        state = controller_module.managed_job_state
+        with patch('asyncio.sleep', new=AsyncMock()), \
+             patch('sky.backends.backend_utils.async_check_network_connection',
+                   new=AsyncMock()), \
+             patch('sky.jobs.utils.get_job_status',
+                   new=AsyncMock(
+                       return_value=(job_lib.JobStatus.CANCELLED, None),
+                       side_effect=job_statuses)), \
+             patch('sky.jobs.utils.try_to_get_job_end_time',
+                   return_value=12345.0), \
+             patch('sky.backends.backend_utils.refresh_cluster_status_handle',
+                   return_value=(cluster_status, handle)), \
+             patch.object(controller_module.global_user_state,
+                          'get_cluster_events',
+                          side_effect=events_error or
+                          (lambda **kw: (cluster_events or [])[
+                              -(kw.get('limit') or 0):])), \
+             patch.object(controller_module.global_user_state,
+                          'get_cluster_from_name',
+                          return_value=None if row_gone else {
+                              'launched_at': launched_at
+                          }), \
+             patch.object(controller_module.ExternalFailureSource,
+                          'is_registered', return_value=False), \
+             patch.object(controller_module.managed_job_runtime,
+                          'is_registered', return_value=False), \
+             patch.object(state, 'set_recovering_async', new=AsyncMock()), \
+             patch.object(state, 'add_job_event_async',
+                          new=AsyncMock(side_effect=event_error)) as add_event, \
+             patch.object(state, 'set_failed_async', new=AsyncMock()) as fail:
+            try:
+                await controller._monitor_one_task(task_id=0,
+                                                   task=task,
+                                                   cluster_name='test-cluster',
+                                                   executor=executor,
+                                                   callback_func=MagicMock())
+            except (asyncio.CancelledError, self._StopLoop) as e:
+                return e, add_event, fail, executor
+        raise AssertionError('the monitor returned')
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('num_nodes', [1, 2])
+    @pytest.mark.parametrize('group_member', [False, True])
+    async def test_cancelled_on_cluster_cancels_the_job(self, num_nodes,
+                                                        group_member):
+        run_task = (asyncio.create_task(asyncio.sleep(100))
+                    if group_member else asyncio.current_task())
+        controller = self._make_controller(run_task)
+        err, add_event, fail, executor = await self._monitor(
+            controller, status_lib.ClusterStatus.UP, num_nodes)
+        assert isinstance(err, asyncio.CancelledError)
+        fail.assert_not_called()
+        executor.recover.assert_not_called()
+        add_event.assert_awaited_once()
+        args = add_event.await_args.args
+        assert args[2] == managed_job_state.ManagedJobStatus.CANCELLING
+        assert 'outside the managed jobs controller' in args[3]
+        await asyncio.sleep(0)
+        # A job-group member cancels run(); a single task's monitor runs in
+        # run()'s own task and must not cancel itself.
+        assert run_task.cancelled() == group_member
+
+    @pytest.mark.asyncio
+    async def test_event_write_failure_still_cancels(self):
+        run_task = asyncio.create_task(asyncio.sleep(100))
+        controller = self._make_controller(run_task)
+        err, add_event, fail, executor = await self._monitor(
+            controller,
+            status_lib.ClusterStatus.UP,
+            event_error=RuntimeError('db down'))
+        assert isinstance(err, asyncio.CancelledError)
+        add_event.assert_awaited_once()
+        fail.assert_not_called()
+        executor.recover.assert_not_called()
+        await asyncio.sleep(0)
+        assert run_task.cancelled()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('action', ['terminated', 'stopped'])
+    async def test_user_teardown_in_progress_keeps_monitoring(self, action):
+        # `sky down/stop --graceful` cancelled the job and is flushing uploads;
+        # the monitor's own status refresh logged "All nodes up" since.
+        run_task = asyncio.create_task(asyncio.sleep(100))
+        controller = self._make_controller(run_task)
+        now = time.time()
+        events = [{
+            'reason': f'Cluster was {action} by user alice.',
+            'transitioned_at': now - 29 * 60
+        }, {
+            'reason': 'All nodes up; SkyPilot runtime healthy.',
+            'transitioned_at': now - 1
+        }]
+        err, add_event, fail, executor = await self._monitor(
+            controller,
+            status_lib.ClusterStatus.UP,
+            cluster_events=events,
+            job_statuses=[(job_lib.JobStatus.CANCELLED, None),
+                          self._StopLoop()])
+        # The loop polled again instead of cancelling the job.
+        assert isinstance(err, self._StopLoop)
+        add_event.assert_not_awaited()
+        fail.assert_not_called()
+        executor.recover.assert_not_called()
+        await asyncio.sleep(0)
+        assert not run_task.cancelled()
+        run_task.cancel()
+
+    @pytest.mark.asyncio
+    async def test_old_user_teardown_event_still_cancels(self):
+        run_task = asyncio.create_task(asyncio.sleep(100))
+        controller = self._make_controller(run_task)
+        events = [{
+            'reason': 'Cluster was stopped by user alice.',
+            'transitioned_at': time.time() - 31 * 60
+        }]
+        # The second status read ends the loop if the job is not cancelled.
+        err, add_event, _, _ = await self._monitor(
+            controller,
+            status_lib.ClusterStatus.UP,
+            cluster_events=events,
+            job_statuses=[(job_lib.JobStatus.CANCELLED, None),
+                          self._StopLoop()])
+        assert isinstance(err, asyncio.CancelledError)
+        add_event.assert_awaited_once()
+        await asyncio.sleep(0)
+        assert run_task.cancelled()
+
+    @pytest.mark.asyncio
+    async def test_user_stop_before_the_last_launch_still_cancels(self):
+        # The user stopped the cluster, then it was started again.
+        run_task = asyncio.create_task(asyncio.sleep(100))
+        controller = self._make_controller(run_task)
+        now = time.time()
+        events = [{
+            'reason': 'Cluster was stopped by user alice.',
+            'transitioned_at': now - 60
+        }]
+        err, add_event, _, _ = await self._monitor(
+            controller,
+            status_lib.ClusterStatus.UP,
+            cluster_events=events,
+            launched_at=now - 30,
+            job_statuses=[(job_lib.JobStatus.CANCELLED, None),
+                          self._StopLoop()])
+        assert isinstance(err, asyncio.CancelledError)
+        add_event.assert_awaited_once()
+        await asyncio.sleep(0)
+        assert run_task.cancelled()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('case', ['events_error', 'row_gone'])
+    async def test_teardown_check_unsure_polls_again(self, case):
+        # E.g. the user's down removed the row between the refresh and the read.
+        run_task = asyncio.create_task(asyncio.sleep(100))
+        controller = self._make_controller(run_task)
+        err, add_event, fail, _ = await self._monitor(
+            controller,
+            status_lib.ClusterStatus.UP,
+            job_statuses=[(job_lib.JobStatus.CANCELLED, None),
+                          self._StopLoop()],
+            events_error=(ValueError('Hash for cluster not found.')
+                          if case == 'events_error' else None),
+            row_gone=case == 'row_gone')
+        assert isinstance(err, self._StopLoop)
+        add_event.assert_not_awaited()
+        fail.assert_not_called()
+        assert not run_task.cancelled()
+        run_task.cancel()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_with_cluster_not_up_recovers(self):
+        # E.g. the GPU healer marks the cluster INIT before it cancels the
+        # job: that is a failure to recover from, not a cancel.
+        controller = self._make_controller(None)
+        err, add_event, fail, executor = await self._monitor(
+            controller, status_lib.ClusterStatus.INIT)
+        assert isinstance(err, self._StopLoop)
+        executor.recover.assert_awaited_once()
+        fail.assert_not_called()
+        for call in add_event.await_args_list:
+            assert 'outside the managed jobs controller' not in str(call)
+
+    @pytest.mark.asyncio
+    async def test_cancel_in_run_task_completes_cleanup(self):
+        """A monitor in run()'s own task must not leave a cancel pending.
+
+        A pending self-cancel would interrupt the first await in run()'s
+        finally and skip the cleanup there.
+        """
+        controller = JobController.__new__(JobController)
+        controller._job_id = 42
+        controller._emergency_backoff_seconds = None
+        controller._dag = MagicMock()
+        controller._dag.is_job_group.return_value = False
+        controller._dag.tasks = [MagicMock()]
+        done = []
+
+        async def monitor_cancelled(task_id, task):
+            del task_id, task
+            controller._cancel_run_task()
+            raise asyncio.CancelledError()
+
+        async def yielding(name, *args, **kwargs):
+            del args
+            # Yield like a real DB write; a pending cancel lands here.
+            await asyncio.sleep(0)
+            done.append((name, kwargs.get('on_cancel')))
+
+        controller._run_one_task = monitor_cancelled
+        controller._cancel_dynamic_members = (
+            lambda *a, **kw: yielding('sweep', *a, **kw))
+        state = controller_module.managed_job_state
+        with patch.object(state, 'get_unsucceeded_dependencies_async',
+                          new=AsyncMock(return_value=[])), \
+             patch.object(state, 'get_dependencies_finished_at_async',
+                          new=AsyncMock(return_value=None)), \
+             patch.object(state, 'set_cancelling_async',
+                          new=lambda **kw: yielding('cancelling', **kw)), \
+             patch.object(state, 'set_cancelled_async', new=AsyncMock()) as \
+                 cancelled, \
+             patch.object(managed_job_utils, 'event_callback_func'):
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.create_task(controller.run())
+        assert done == [('cancelling', None), ('sweep', True)]
+        # run_job_loop writes CANCELLED after cleanup.
+        cancelled.assert_not_called()
+
+
+class TestJobGroupMemberCancel:
+    """A member cancelled on its cluster cancels the whole job group."""
+
+    @staticmethod
+    def _make_controller(names, primaries):
+        tasks = []
+        for name in names:
+            task = MagicMock()
+            task.name = name
+            task.envs = {}
+            tasks.append(task)
+        controller = MagicMock(spec=JobController)
+        controller._job_id = 42
+        controller._pool = None
+        controller._dag = MagicMock()
+        controller._dag.name = 'group'
+        controller._dag.tasks = tasks
+        controller._dag.primary_tasks = primaries
+        controller._dag.inter_connection_enabled.return_value = False
+        controller._dag.get_termination_delay_secs.return_value = 3600
+        controller._prepare_job_group_task_for_launch = AsyncMock(
+            side_effect=lambda task, task_id, *a, **kw:
+            (f'cluster-{task_id}', MagicMock()))
+        controller._cleanup_job_group_clusters = AsyncMock()
+        controller._cancel_dynamic_members = AsyncMock()
+        controller._cleanup_cluster = AsyncMock()
+        controller._cancel_run_task = (
+            lambda: JobController._cancel_run_task(controller))
+        controller._terminate_auxiliary_jobs = (
+            lambda *a: JobController._terminate_auxiliary_jobs(controller, *a))
+        return controller
+
+    async def _run(self,
+                   controller,
+                   statuses,
+                   cancelled_member,
+                   copying_member=None,
+                   late_statuses=None,
+                   status_read_error=None,
+                   copy_hangs=False,
+                   second_cancel=False,
+                   slow_cleanup=0):
+        """Run _run_job_group; `cancelled_member` is cancelled on its cluster.
+
+        Returns the order in which the cancelled monitors finished their
+        cleanup and `_run_job_group` exited ('run-done').
+        """
+        order = []
+
+        async def monitor(task_id, *args, **kwargs):
+            del args, kwargs
+            if task_id == cancelled_member:
+                for _ in range(5):
+                    await asyncio.sleep(0)
+                controller._cancel_run_task()
+                raise asyncio.CancelledError()
+            # A status written after the monitor started.
+            if late_statuses and task_id in late_statuses:
+                statuses[task_id] = late_statuses[task_id]
+            if task_id == copying_member:
+                # Succeeded, and still copying its logs when the cancel lands.
+                statuses[task_id] = managed_job_state.ManagedJobStatus.SUCCEEDED
+                for _ in range(20):
+                    await asyncio.sleep(0)
+                if copy_hangs:
+                    try:
+                        await asyncio.sleep(3600)
+                    except asyncio.CancelledError:
+                        for _ in range(3):
+                            await asyncio.sleep(0)
+                        order.append(f'copy-cancelled-{task_id}')
+                        raise
+                order.append(f'copied-{task_id}')
+                return True
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                # Cleanup that yields, like a monitor in recover().
+                for _ in range(3):
+                    await asyncio.sleep(0)
+                if slow_cleanup:
+                    # Like cancelling the launch request; must not be cut.
+                    try:
+                        await asyncio.sleep(slow_cleanup)
+                    except asyncio.CancelledError:
+                        order.append(f'interrupted-{task_id}')
+                        raise
+                order.append(task_id)
+                raise
+
+        async def run_job_group():
+            try:
+                await JobController._run_job_group(controller)
+            finally:
+                order.append('run-done')
+
+        controller._monitor_job_group_task = monitor
+
+        async def status_of(job_id, task_id):
+            del job_id
+            return statuses[task_id]
+
+        with patch('sky.jobs.controller.managed_job_runtime') as runtime, \
+             patch('sky.jobs.controller.managed_job_state') as state, \
+             patch('sky.jobs.controller.managed_job_utils'), \
+             patch('sky.jobs.controller.global_user_state'), \
+             patch('sky.jobs.controller.job_group_networking') as networking, \
+             patch('sky.jobs.controller.context') as ctx:
+            runtime.is_registered.return_value = False
+            state.ManagedJobStatus = managed_job_state.ManagedJobStatus
+            state.RecoverySource = managed_job_state.RecoverySource
+            state.get_job_status_with_task_id_async = AsyncMock(
+                side_effect=status_of)
+            state.get_all_task_ids_statuses_async = AsyncMock(
+                side_effect=status_read_error or
+                (lambda job_id: list(statuses.items())))
+            state.has_open_emergency_episode_async = AsyncMock(
+                return_value=False)
+            networking.dns_addresses_for_task.return_value = None
+            ctx.contextual_async = lambda f: f
+            run_task = asyncio.create_task(run_job_group())
+            controller._run_task = run_task
+
+            async def cancel_again():
+                # Lands while the group waits for the hung log copy.
+                for _ in range(60):
+                    await asyncio.sleep(0)
+                run_task.cancel()
+
+            if second_cancel:
+                again = asyncio.create_task(cancel_again())
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(run_task, timeout=5)
+            if second_cancel:
+                await again
+                for _ in range(10):
+                    await asyncio.sleep(0)
+        return order
+
+    @pytest.mark.asyncio
+    async def test_member_cancel_cancels_the_job_group(self):
+        running = managed_job_state.ManagedJobStatus.RUNNING
+        controller = self._make_controller(['trainer', 'watcher'], ['trainer'])
+        cancelled = await self._run(controller, {
+            0: running,
+            1: running
+        },
+                                    cancelled_member=0)
+        # The sibling's monitor finishes its cleanup before the job does.
+        assert cancelled == [1, 'run-done']
+
+    @pytest.mark.asyncio
+    async def test_member_cancel_waits_for_a_finished_members_log_copy(self):
+        running = managed_job_state.ManagedJobStatus.RUNNING
+        controller = self._make_controller(['trainer', 'watcher', 'aux'],
+                                           ['trainer'])
+        order = await self._run(controller, {
+            0: running,
+            1: running,
+            2: running
+        },
+                                cancelled_member=1,
+                                copying_member=0)
+        # The finished trainer is not cancelled mid-copy; aux is.
+        assert order[-1] == 'run-done'
+        assert sorted(map(str, order[:-1])) == ['2', 'copied-0']
+
+    @pytest.mark.asyncio
+    async def test_second_cancel_during_the_wait_stops_a_finished_member(self):
+        running = managed_job_state.ManagedJobStatus.RUNNING
+        controller = self._make_controller(['trainer', 'watcher', 'aux'],
+                                           ['trainer'])
+        order = await self._run(controller, {
+            0: running,
+            1: running,
+            2: running
+        },
+                                cancelled_member=1,
+                                copying_member=0,
+                                copy_hangs=True,
+                                second_cancel=True)
+        # The hung copy is cancelled too, and stops before the job does.
+        assert order == [2, 'copy-cancelled-0', 'run-done']
+
+    @pytest.mark.asyncio
+    async def test_member_cancel_bounds_the_wait_for_a_finished_member(self):
+        running = managed_job_state.ManagedJobStatus.RUNNING
+        controller = self._make_controller(['trainer', 'watcher', 'aux'],
+                                           ['trainer'])
+        with patch.object(controller_module, '_SUCCEEDED_MEMBER_WAIT_SECONDS',
+                          0.05):
+            order = await self._run(controller, {
+                0: running,
+                1: running,
+                2: running
+            },
+                                    cancelled_member=1,
+                                    copying_member=0,
+                                    copy_hangs=True)
+        # The hung copy is cancelled after the wait, and the job waits for it.
+        assert order == [2, 'copy-cancelled-0', 'run-done']
+
+    @pytest.mark.asyncio
+    async def test_wait_timeout_does_not_cut_a_cancelled_members_cleanup(self):
+        running = managed_job_state.ManagedJobStatus.RUNNING
+        controller = self._make_controller(['trainer', 'watcher', 'aux'],
+                                           ['trainer'])
+        with patch.object(controller_module, '_SUCCEEDED_MEMBER_WAIT_SECONDS',
+                          0.05):
+            order = await self._run(controller, {
+                0: running,
+                1: running,
+                2: running
+            },
+                                    cancelled_member=1,
+                                    copying_member=0,
+                                    copy_hangs=True,
+                                    slow_cleanup=0.3)
+        # aux's slow cleanup outlives the wait and still completes.
+        assert order == ['copy-cancelled-0', 2, 'run-done']
+
+    @pytest.mark.asyncio
+    async def test_member_cancel_stops_a_live_member_marked_cancelled(self):
+        # Another auxiliary's termination marks the whole job CANCELLED while
+        # this auxiliary's monitor still runs; it must not be waited for.
+        running = managed_job_state.ManagedJobStatus.RUNNING
+        controller = self._make_controller(['trainer', 'watcher', 'aux'],
+                                           ['trainer'])
+        order = await self._run(
+            controller, {
+                0: running,
+                1: running,
+                2: running
+            },
+            cancelled_member=1,
+            late_statuses={2: managed_job_state.ManagedJobStatus.CANCELLED})
+        assert order == [0, 2, 'run-done']
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'error', [asyncio.CancelledError(),
+                  RuntimeError('db down')])
+    async def test_status_read_error_stops_every_monitor(self, error):
+        # A second cancel or a DB error during the status read.
+        running = managed_job_state.ManagedJobStatus.RUNNING
+        controller = self._make_controller(['trainer', 'watcher', 'aux'],
+                                           ['trainer'])
+        order = await self._run(controller, {
+            0: running,
+            1: running,
+            2: running
+        },
+                                cancelled_member=1,
+                                copying_member=0,
+                                status_read_error=error)
+        assert order == [2, 'run-done']
+
+    @pytest.mark.asyncio
+    async def test_auxiliary_cancel_during_termination_delay(self):
+        # Primaries are done and both auxiliaries wait out their termination
+        # delay. Cancelling run() kills both terminate_one in their sleep,
+        # before they cancel their monitors.
+        controller = self._make_controller(['trainer', 'aux-a', 'aux-b'],
+                                           ['trainer'])
+        running = managed_job_state.ManagedJobStatus.RUNNING
+        cancelled = await self._run(controller, {
+            0: managed_job_state.ManagedJobStatus.SUCCEEDED,
+            1: running,
+            2: running
+        },
+                                    cancelled_member=1)
+        assert cancelled == [2, 'run-done']

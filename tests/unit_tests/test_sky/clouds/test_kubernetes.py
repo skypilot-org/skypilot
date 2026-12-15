@@ -2566,8 +2566,9 @@ class TestKubernetesSecurityContext(unittest.TestCase):
     """Test cases for Kubernetes security context handling."""
 
     @patch('sky.skypilot_config.get_effective_region_config')
+    @patch('sky.skypilot_config.get_server_region_config')
     def test_user_security_context_merged_with_ipc_lock_capability(
-            self, mock_get_cloud_config_value):
+            self, mock_get_server_config, mock_get_cloud_config_value):
         """Test that user-specified securityContext is correctly merged with IPC_LOCK capability."""
 
         # Create a YAML structure with IPC_LOCK capability set
@@ -2617,6 +2618,10 @@ class TestKubernetesSecurityContext(unittest.TestCase):
             return kwargs.get('default_value')
 
         mock_get_cloud_config_value.side_effect = _side_effect
+        # The server's own config is the same file locally, so the
+        # server-vs-effective diff (GHSA-4p22) sees no client-introduced
+        # fields.
+        mock_get_server_config.side_effect = _side_effect
 
         # Call the combine_pod_config_fields function
         combined_yaml_obj = kubernetes_utils.combine_pod_config_fields(
@@ -2643,8 +2648,9 @@ class TestKubernetesSecurityContext(unittest.TestCase):
         self.assertIn('NET_RAW', drop_capabilities)
 
     @patch('sky.skypilot_config.get_effective_region_config')
+    @patch('sky.skypilot_config.get_server_region_config')
     def test_user_security_context_without_ipc_lock_capability(
-            self, mock_get_cloud_config_value):
+            self, mock_get_server_config, mock_get_cloud_config_value):
         """Test that user-specified securityContext works when IPC_LOCK capability is not needed."""
 
         # Create a YAML structure without IPC_LOCK capability
@@ -2688,6 +2694,10 @@ class TestKubernetesSecurityContext(unittest.TestCase):
             return kwargs.get('default_value')
 
         mock_get_cloud_config_value.side_effect = _side_effect
+        # The server's own config is the same file locally, so the
+        # server-vs-effective diff (GHSA-4p22) sees no client-introduced
+        # fields.
+        mock_get_server_config.side_effect = _side_effect
 
         # Call the combine_pod_config_fields function
         combined_yaml_obj = kubernetes_utils.combine_pod_config_fields(
@@ -3447,6 +3457,7 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
         mock_check_features.side_effect = check_features_side_effect
 
         resources = mock.MagicMock()
+        resources.image_id = None
         resources.get_required_cloud_features.return_value = {}
 
         regions = kubernetes.Kubernetes.regions_with_offering(
@@ -3680,6 +3691,7 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
         mock_check_instance_fits.side_effect = check_instance_side_effect
 
         resources = mock.MagicMock()
+        resources.image_id = None
         resources.get_required_cloud_features.return_value = {}
 
         regions = kubernetes.Kubernetes.regions_with_offering(
@@ -3786,6 +3798,7 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
             lambda *args, **kwargs: _raise_unreachable(_timed_out()))
 
         resources = mock.MagicMock()
+        resources.image_id = None
         resources.instance_type = '4CPU--8GB'
         resources.region = 'ctx1'
         resources.disk_tier = None
@@ -3798,6 +3811,64 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
         self.assertEqual(len(feasible.unreachable_errors), 1)
         self.assertIn("'ctx1' is unreachable",
                       str(feasible.unreachable_errors[0]))
+
+    @patch('sky.clouds.kubernetes.Kubernetes.existing_allowed_contexts')
+    @patch('sky.clouds.kubernetes.Kubernetes.check_features_are_supported')
+    @patch('sky.provision.kubernetes.utils.check_instance_fits')
+    def test_feasible_resources_keep_unreachable_errors_on_a_fit(
+            self, mock_check_instance_fits, mock_check_features,
+            mock_existing_allowed_contexts):
+        """A context that fits does not drop another one that is down: if the
+        fitting one is blocked later, the other may still fit."""
+        del mock_check_features
+        mock_existing_allowed_contexts.return_value = ['ctx1', 'ctx2']
+
+        def check_instance_fits(context, *args, **kwargs):
+            del args, kwargs
+            if context == 'ctx2':
+                _raise_unreachable(_timed_out())
+            return True, None
+
+        mock_check_instance_fits.side_effect = check_instance_fits
+
+        # An image map without ctx2 cannot launch there, so its outage is
+        # no reason to wait; one that names ctx2 or has a default can. One
+        # naming neither context fits nowhere.
+        cases = [(None, 1, 1), ({
+            'ctx1': 'docker:a'
+        }, 1, 0), ({
+            'ctx1': 'docker:a',
+            'ctx2': 'docker:a'
+        }, 1, 1), ({
+            None: 'docker:a'
+        }, 1, 1), ({
+            'ctx3': 'docker:a'
+        }, 0, 0)]
+        for instance_type in ['4CPU--8GB', None]:
+            for image_id, num_fits, num_unreachable in cases:
+                with self.subTest(instance_type=instance_type,
+                                  image_id=image_id):
+                    resources = mock.MagicMock()
+                    resources.instance_type = instance_type
+                    resources.accelerators = None
+                    resources.cpus = '4'
+                    resources.memory = '8'
+                    resources.region = None
+                    resources.zone = None
+                    resources.disk_tier = None
+                    resources.use_spot = False
+                    resources.image_id = image_id
+                    resources.get_required_cloud_features.return_value = set()
+
+                    feasible = (kubernetes.Kubernetes().
+                                _get_feasible_launchable_resources(resources))
+
+                    self.assertEqual(len(feasible.resources_list), num_fits)
+                    self.assertEqual(len(feasible.unreachable_errors),
+                                     num_unreachable)
+                    if num_unreachable:
+                        self.assertIn("'ctx2' is unreachable",
+                                      str(feasible.unreachable_errors[0]))
 
 
 class TestKubernetesDetectNetworkType(unittest.TestCase):
@@ -5241,6 +5312,9 @@ class TestKubernetesOciRoceHostNetworkOptOut(unittest.TestCase):
                    side_effect=lambda cloud, keys, region, default_value=None,
                    override_configs=None: region_config.get(
                        (cloud,) + keys, default_value)), \
+             patch('sky.skypilot_config.get_server_region_config',
+                   side_effect=lambda cloud, keys,
+                   region=None: region_config.get((cloud,) + keys)), \
              patch('sky.provision.kubernetes.network_utils.get_port_mode'
                   ) as mock_pm, \
              patch('sky.catalog.get_image_id_from_tag',
@@ -5454,6 +5528,9 @@ class TestKubernetesRdmaMode(unittest.TestCase):
                    side_effect=lambda cloud, keys, region, default_value=None,
                    override_configs=None: region_config.get(
                        (cloud,) + keys, default_value)), \
+             patch('sky.skypilot_config.get_server_region_config',
+                   side_effect=lambda cloud, keys,
+                   region=None: region_config.get((cloud,) + keys)), \
              patch('sky.provision.kubernetes.network_utils.get_port_mode'
                   ) as mock_pm, \
              patch('sky.catalog.get_image_id_from_tag',
