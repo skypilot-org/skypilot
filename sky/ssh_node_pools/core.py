@@ -43,8 +43,10 @@ class SSHNodePoolManager:
                       'w',
                       encoding='utf-8',
                       opener=functools.partial(os.open, mode=0o600)) as f:
+                # The mode above only applies to new files; restrict an
+                # existing one before anything is written to it.
+                os.chmod(self.config_path, 0o600)
                 yaml.dump(pools_config, f, default_flow_style=False)
-            os.chmod(self.config_path, 0o600)
         except Exception as e:
             raise RuntimeError(
                 f'Failed to save SSH Node Pool config: {e}') from e
@@ -83,13 +85,13 @@ class SSHNodePoolManager:
         key_path = self.keys_dir / key_name
         try:
             # Create the file as 0o600 so the key is never readable by others,
-            # and chmod in case it already existed with a wider mode.
+            # and chmod an existing file before the key is written to it.
             with open(key_path,
                       'w',
                       encoding='utf-8',
                       opener=functools.partial(os.open, mode=0o600)) as f:
+                os.chmod(key_path, 0o600)
                 f.write(key_content)
-            os.chmod(key_path, 0o600)
             return str(key_path)
         except Exception as e:
             raise RuntimeError(f'Failed to save SSH key: {e}') from e
