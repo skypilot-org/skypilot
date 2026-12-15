@@ -1,4 +1,5 @@
 """Unit tests for sky.provision.slurm.utils."""
+import shlex
 from unittest import mock
 
 import pytest
@@ -36,6 +37,10 @@ class TestValidateSbatchTime:
             '1-12',  # d-h (multi-digit hour)
             '2-23:59',  # d-h:m
             '7-00:00:00',  # d-h:m:s
+            'UNLIMITED',
+            'unlimited',
+            'INFINITE',
+            '-1',
         ])
     def test_accepted_formats(self, value):
         # Should not raise. One sample per grammatical form.
@@ -48,13 +53,15 @@ class TestValidateSbatchTime:
         '1m30s',
         '1:2:3:4',
         '1.5',
-        '-1',
+        '-2',
         '1-2-3',
         ':30',
         '1:',
         ' 5',
         '5 ',
         '5\n',
+        'ınfinite',
+        '٣٠',
     ])
     def test_invalid_formats_raise(self, value):
         with pytest.raises(ValueError, match='Invalid slurm.sbatch_options'):
@@ -172,7 +179,7 @@ class TestGetPartitionInfos:
             'hostname': 'login.example.com',
             'user': 'transport-user',
         }
-        monkeypatch.setattr(utils.SSHConfig, 'from_path',
+        monkeypatch.setattr(utils, 'get_slurm_ssh_config',
                             mock.Mock(return_value=ssh_config))
         submit_users = iter(['alice', 'bob', 'alice'])
         monkeypatch.setattr(utils, 'get_submit_user',
@@ -818,3 +825,11 @@ class TestRunOnLoginNode:
         assert utils.run_on_login_node('hpc', 'curl x',
                                        timeout=9) == (0, 'out\n', '')
         client.run_command.assert_called_once_with('curl x', timeout=9)
+
+
+@pytest.mark.parametrize('is_container_image', [False, True])
+def test_srun_sshd_command_does_not_propagate_login_limits(is_container_image):
+    argv = shlex.split(
+        utils.srun_sshd_command('123', 'node1', 'alice', 'cluster',
+                                is_container_image))
+    assert argv[:2] == ['srun', '--propagate=NONE']

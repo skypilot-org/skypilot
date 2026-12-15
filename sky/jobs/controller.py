@@ -1,6 +1,7 @@
 """Controller: handles scheduling and the life cycle of a managed job.
 """
 import asyncio
+import contextlib
 import enum
 import io
 import json
@@ -17,13 +18,11 @@ import typing
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import dotenv
-import filelock
 
 import sky
 from sky import core
 from sky import exceptions
 from sky import global_user_state
-from sky import logs
 from sky import sky_logging
 from sky import skypilot_config
 from sky.adaptors import common as adaptors_common
@@ -31,6 +30,7 @@ from sky.backends import backend_utils
 from sky.backends import cloud_vm_ray_backend
 from sky.batch import coordinator as batch_coordinator
 from sky.data import data_utils
+from sky.jobs import cancel_signal
 from sky.jobs import constants as jobs_constants
 from sky.jobs import file_content_utils
 from sky.jobs import job_group_networking
@@ -40,29 +40,31 @@ from sky.jobs import runtime as managed_job_runtime
 from sky.jobs import state as managed_job_state
 from sky.jobs import utils as managed_job_utils
 from sky.metrics import utils as metrics_lib
+from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.server import plugins
 from sky.skylet import constants
 from sky.skylet import job_lib
 from sky.skylet import runtime_utils
 from sky.usage import usage_lib
 from sky.utils import cloud_api_retries
-from sky.utils import common
 from sky.utils import common_utils
 from sky.utils import context
 from sky.utils import context_utils
 from sky.utils import controller_utils
 from sky.utils import dag_utils
 from sky.utils import log_links
+from sky.utils import log_utils
+from sky.utils import resources_utils
 from sky.utils import status_lib
 from sky.utils import ux_utils
 from sky.utils.db import retries as db_retries
 from sky.utils.plugin_extensions import ExternalClusterFailure
 from sky.utils.plugin_extensions import ExternalFailureSource
-from sky.utils.plugin_extensions import LogDeliverySource
 
 if typing.TYPE_CHECKING:
     import psutil
 
+    from sky import backends
     from sky import task as task_lib
     from sky.schemas.generated import jobsv1_pb2
 else:
@@ -81,8 +83,339 @@ _background_tasks_lock: asyncio.Lock = asyncio.Lock()
 _LIVE_LINK_POLL_EVERY = 4  # ~1 attempt per 4 status polls (~60s)
 _LIVE_LINK_MAX_ATTEMPTS = 30  # give up live updates after ~30 attempts
 
+# Random spread of each status-check gap in the monitor loop, as a fraction of
+# JOB_STATUS_CHECK_GAP_SECONDS. Without it, monitor loops that start together
+# (e.g. every job resumed after a controller restart) check their jobs at the
+# same moment in every cycle. The checks then compete for the same CPU and
+# database connections and finish together, so the loops never drift apart.
+_STATUS_CHECK_GAP_JITTER = 0.2
 
-async def create_background_task(coro: typing.Coroutine) -> None:
+
+def _status_check_gap_seconds(first_check: bool) -> float:
+    """Returns how long the monitor loop waits before a job status check.
+
+    The first check of a loop waits a random part of one full gap, so loops
+    that start together are spread out within one cycle. Later checks wait
+    JOB_STATUS_CHECK_GAP_SECONDS on average, +/- _STATUS_CHECK_GAP_JITTER, so
+    they stay spread out.
+    """
+    gap = managed_job_utils.JOB_STATUS_CHECK_GAP_SECONDS
+    if first_check:
+        return random.uniform(0, gap)
+    return gap * random.uniform(1 - _STATUS_CHECK_GAP_JITTER,
+                                1 + _STATUS_CHECK_GAP_JITTER)
+
+
+def _user_teardown_in_progress(cluster_name: str) -> bool:
+    """Whether the user is stopping or tearing down the cluster.
+
+    True when a status event since the cluster's last launch, and inside the
+    window, is the user's down/stop. A flush longer than the window, or a failed
+    down/stop, falls back to cancelling the job when the window ends.
+    """
+    try:
+        record = global_user_state.get_cluster_from_name(
+            cluster_name, include_user_info=False, summary_response=True)
+        if record is None:
+            # Already torn down: the next poll recovers.
+            return True
+        # Not only the latest event: status refreshes write "All nodes up"
+        # after the user's event while the graceful cancel runs.
+        events = global_user_state.get_cluster_events(
+            cluster_name=cluster_name,
+            cluster_hash=None,
+            event_type=global_user_state.ClusterEventType.STATUS_CHANGE,
+            include_timestamps=True,
+            limit=_USER_TEARDOWN_EVENTS_TO_SCAN)
+    except Exception as e:  # pylint: disable=broad-except
+        # E.g. the row went away mid-read. Poll again rather than cancel.
+        logger.warning(f'Failed to read the status events of {cluster_name}: '
+                       f'{e}. Checking again on the next poll.')
+        return True
+    since = max(
+        record.get('launched_at') or 0,
+        time.time() - _USER_TEARDOWN_WINDOW_SECONDS)
+    prefixes = (global_user_state.user_action_event_prefix('terminated'),
+                global_user_state.user_action_event_prefix('stopped'))
+    return any(
+        int(e['transitioned_at']) >= since and
+        str(e['reason']).startswith(prefixes) for e in events)
+
+
+# One network check per controller process per status-check gap. Every
+# monitor loop checks the network before it polls its job, so a process that
+# monitors thousands of jobs makes thousands of HTTPS requests per gap, all to
+# the same destination, where one answer serves every loop.
+# _network_check_ok_at is the time.monotonic() of the last check that
+# succeeded; only a success is reused by loops that check later.
+# _network_check_in_flight is the check running now, if any. Loops that find
+# no recent success wait for it instead of starting their own and get its
+# result, success or failure, so during an outage each loop retries on its own
+# jittered timer rather than queueing behind one failing check after another.
+# A success releases every waiting loop at once, and after an outage that is
+# every loop in the process, so a loop that waited spreads itself out before
+# it polls (see check_network_connection).
+# The check task is created inside the event loop: this module is imported
+# before asyncio.run() creates the controller's loop, and on Python 3.9 an
+# asyncio primitive binds to the current loop when it is constructed.
+_network_check_in_flight: Optional['asyncio.Task[None]'] = None
+_network_check_ok_at: Optional[float] = None
+
+
+def _network_check_is_fresh() -> bool:
+    """Whether the last successful network check can stand in for a new one.
+
+    A check is reused for the shortest gap a loop sleeps between two polls,
+    JOB_STATUS_CHECK_GAP_SECONDS minus its jitter, so a process with a single
+    loop still checks the network before every poll, exactly as before. The
+    gap is read on every call, as _status_check_gap_seconds reads it.
+    """
+    if _network_check_ok_at is None:
+        return False
+    max_age = (managed_job_utils.JOB_STATUS_CHECK_GAP_SECONDS *
+               (1 - _STATUS_CHECK_GAP_JITTER))
+    return time.monotonic() - _network_check_ok_at < max_age
+
+
+async def _run_network_check() -> None:
+    global _network_check_in_flight, _network_check_ok_at
+    try:
+        await backend_utils.async_check_network_connection()
+        _network_check_ok_at = time.monotonic()
+    finally:
+        _network_check_in_flight = None
+
+
+def _retrieve_network_check_result(task: 'asyncio.Task[None]') -> None:
+    # Every waiter may have been cancelled before the check finished; reading
+    # the exception here keeps asyncio from logging it as never retrieved.
+    if not task.cancelled():
+        task.exception()
+
+
+async def check_network_connection() -> None:
+    """Checks the network connection, reusing a recent successful check.
+
+    Raises exceptions.NetworkError when the check fails. Loops that find no
+    recent success share the check in flight instead of each starting their
+    own, and all get its result: when it succeeds they return, and when it
+    fails each of them raises NetworkError and retries on its own timer. A
+    failure is not reused by loops that check after it finished.
+
+    A loop that waited on a check another loop started returns after a random
+    delay of up to as long as it waited (at most the reuse window). Without
+    it, the loops released by one success would all poll their jobs at the
+    same moment: after an outage, every loop of the process. A loop that waited
+    for a healthy check is delayed by at most that check's duration.
+
+    A recovery strategy that owns its monitor loop
+    (StrategyExecutor.monitor_task) should check the network through this
+    function as well, so that its loops share the process's check.
+
+    Returns at once, without sending a request, when
+    jobs.status_check.network_check is false (see
+    controller_utils.jobs_network_check_enabled). On a network that blocks
+    the check it always fails, and a loop that requires it never polls its
+    job. With it off, a poll that fails on a network error is handled like
+    any other failed poll: it is retried within the jobs.status_check budgets
+    before the job is recovered.
+    """
+    global _network_check_in_flight
+    if not controller_utils.jobs_network_check_enabled():
+        return
+    if _network_check_is_fresh():
+        return
+    check = _network_check_in_flight
+    started_here = check is None
+    if check is None:
+        check = asyncio.create_task(_run_network_check())
+        check.add_done_callback(_retrieve_network_check_result)
+        _network_check_in_flight = check
+    waiting_since = time.monotonic()
+    # Shielded: a loop cancelled while it waits (its job was cancelled) must
+    # not cancel the check that other loops are waiting on.
+    await asyncio.shield(check)
+    if not started_here:
+        reuse_window = (managed_job_utils.JOB_STATUS_CHECK_GAP_SECONDS *
+                        (1 - _STATUS_CHECK_GAP_JITTER))
+        waited = time.monotonic() - waiting_since
+        await asyncio.sleep(random.uniform(0, min(waited, reuse_window)))
+
+
+# How often each controller process checks its jobs' deadlines
+# (job.wait_for_scheduling_timeout).
+_DEADLINE_CHECK_INTERVAL_SECONDS = 30
+# How many overdue jobs one deadline check cancels; later checks take the rest.
+# Each cancel is a cluster teardown, so as many as a process launches at once.
+_DEADLINE_CANCELS_PER_CHECK = controller_utils.LAUNCHES_PER_WORKER
+
+# Attempts at deleting a finished job's ephemeral storage, and the first wait
+# between them (it grows ~1.6x per attempt, with jitter: about 15, 24 and 38 s).
+# A failed delete marks the job FAILED_CONTROLLER, while the usual causes, a
+# credential fetch or network call timing out, clear within seconds.
+_STORAGE_TEARDOWN_ATTEMPTS = 4
+_STORAGE_TEARDOWN_INITIAL_BACKOFF_SECONDS = 15
+# How long cleanup retries cancelling a finished pool job on its worker, counted
+# as the sum of the waits between attempts, and the first of those waits (it
+# grows ~1.6x per attempt, with jitter that compounds). The waits stop once
+# they add up to at least this, so the retries always span a pod's default
+# 30 s termination grace period, during which a worker that is being preempted
+# can still read as UP or INIT.
+_POOL_CANCEL_RETRY_SECONDS = 60
+_POOL_CANCEL_INITIAL_BACKOFF_SECONDS = 5
+
+
+def _pool_worker_may_run_jobs(
+        cluster_name: str, handle: Optional['backends.ResourceHandle']) -> bool:
+    """Returns whether a pool worker that is not UP may still run jobs.
+
+    A worker reads INIT both when it has no running node (e.g. its pod is
+    Pending, or Failed after an eviction) and when a node is running but the
+    SkyPilot runtime health check on it failed. Only the cloud's view of the
+    nodes tells these apart. A job can still run on a running node, and the
+    pool keeps a worker whose next status check passes, so a running node
+    means the job may still be running. If the cloud cannot be queried, a
+    node may be running.
+    """
+    if not isinstance(handle, cloud_vm_ray_backend.CloudVmRayResourceHandle):
+        return True
+    try:
+        node_statuses = backend_utils.query_cluster_node_statuses_from_cloud(
+            handle)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(f'Failed to query the nodes of pool worker '
+                       f'{cluster_name} from the cloud: '
+                       f'{common_utils.format_exception(e)}')
+        return True
+    return any(status == status_lib.ClusterStatus.UP
+               for status, _ in node_statuses.values())
+
+
+def _cancel_pool_submission(cluster_name: str, job_id_on_pool_cluster: int,
+                            job_id: int) -> None:
+    """Cancels a pool job's submission on its worker during cleanup.
+
+    Cancelling is idempotent: a submission already in a terminal state is left
+    as is, so a failed cancel is retried.
+
+    A cancel can fail because the worker is going away while cleanup runs,
+    e.g. its pod is preempted or deleted. After each failed cancel, the
+    worker's status is read from the cloud:
+    - Gone (no record left) or STOPPED: nothing of the job can still be
+      running there, and the pool recycles the worker, so this counts as
+      cleaned up at once.
+    - UP: the job may still be running there, so the cancel is retried.
+    - INIT (or another status that is not UP): the cancel is retried too.
+      INIT can mean the pod is gone or has exited (e.g. evicted, it stays
+      Failed until it is deleted), but also that the pod is running and its
+      runtime health check failed, e.g. on the same Kubernetes API error that
+      failed the cancel. After the last attempt, such a worker counts as
+      cleaned up only if the cloud reports none of its nodes running (see
+      _pool_worker_may_run_jobs); the pool recycles a worker that is not UP.
+    The cleanup fails if, after the last attempt, the worker is still UP, its
+    status cannot be read, or a node of a worker that is not UP may still be
+    running.
+
+    Raises:
+        Exception: the last cancel error, if every attempt failed and, after
+            the last one, the worker was still UP, its status could not be
+            read, or a node of it may still be running.
+    """
+    backoff = common_utils.Backoff(_POOL_CANCEL_INITIAL_BACKOFF_SECONDS)
+    waited_seconds = 0.0
+    attempt = 0
+    while True:
+        attempt += 1
+        last_attempt = waited_seconds >= _POOL_CANCEL_RETRY_SECONDS
+        try:
+            core.cancel(cluster_name=cluster_name,
+                        job_ids=[job_id_on_pool_cluster],
+                        _try_cancel_if_cluster_is_init=True)
+            return
+        except exceptions.ClusterDoesNotExist:
+            # The pool worker's record is already gone: the pool was torn down
+            # while the job was still bound to it, or a status refresh
+            # elsewhere (the pool's probe, the API server's periodic refresh)
+            # found the pod gone and deleted the record, e.g. between two of
+            # our attempts. There is nothing to cancel.
+            logger.info(f'Pool worker {cluster_name} no longer exists; '
+                        'skipping cancellation of the pool submission of '
+                        f'job {job_id}.')
+            return
+        except Exception as e:  # pylint: disable=broad-except
+            cancel_error = e
+
+        # core.cancel() above checked the worker against its cached status.
+        # For a pool worker (not spot, no autostop) that cache is not
+        # refreshed, so it can still say UP after the pod is gone. Force a
+        # refresh from the cloud. If no pod is left, the refresh deletes the
+        # worker's record and returns None, and we return below without
+        # another cancel.
+        worker_status: Optional[status_lib.ClusterStatus] = None
+        worker_handle: Optional['backends.ResourceHandle'] = None
+        status_known = False
+        try:
+            worker_status, worker_handle = (
+                backend_utils.refresh_cluster_status_handle(
+                    cluster_name,
+                    force_refresh_statuses=set(status_lib.ClusterStatus)))
+            status_known = True
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f'Failed to refresh the status of pool worker '
+                           f'{cluster_name}: '
+                           f'{common_utils.format_exception(e)}')
+        if not status_known:
+            status_str = 'unknown'
+        elif worker_status is None:
+            status_str = 'gone'
+        else:
+            status_str = worker_status.value
+        cancel_error_str = common_utils.format_exception(cancel_error)
+        if status_known and worker_status in (None,
+                                              status_lib.ClusterStatus.STOPPED):
+            logger.info(
+                f'Cancelling the pool submission of job {job_id} on worker '
+                f'{cluster_name} failed, but the worker is {status_str}, e.g. '
+                'its pod was preempted or deleted. Nothing of the job is left '
+                'running there, and the pool recycles the worker; treating it '
+                f'as cleaned up. Cancel error: {cancel_error_str}')
+            return
+        worker_up = worker_status in (status_lib.ClusterStatus.UP,
+                                      status_lib.ClusterStatus.AUTOSTOPPING)
+        if last_attempt:
+            if (status_known and not worker_up and
+                    not _pool_worker_may_run_jobs(cluster_name, worker_handle)):
+                logger.warning(
+                    f'Cancelling the pool submission of job {job_id} on '
+                    f'worker {cluster_name} failed on every attempt, and the '
+                    f'worker is still {status_str} with no node running, e.g. '
+                    'its pod was evicted and stays Failed until it is '
+                    'deleted. The pool recycles a worker that is not UP; '
+                    'treating it as cleaned up. Last cancel error: '
+                    f'{cancel_error_str}')
+                return
+            raise cancel_error
+        logger.warning(
+            f'Failed to cancel the pool submission of job {job_id} on worker '
+            f'{cluster_name} (attempt {attempt}, worker status: '
+            f'{status_str}): {cancel_error_str}. Retrying.')
+        delay = backoff.current_backoff()
+        waited_seconds += delay
+        time.sleep(delay)
+
+
+# How long a job group cancel waits for a SUCCEEDED member to finish its event
+# callback and log copy, which have no timeout of their own.
+_SUCCEEDED_MEMBER_WAIT_SECONDS = 60
+
+# `sky down/stop --graceful` cancels the cluster's jobs, then flushes uploads
+# before teardown. A job cancelled within this window after the user's down or
+# stop event is left to it; the cluster then goes away and is recovered.
+_USER_TEARDOWN_WINDOW_SECONDS = 30 * 60
+_USER_TEARDOWN_EVENTS_TO_SCAN = 20
+
+
+async def create_background_task(coro: typing.Coroutine) -> asyncio.Task:
     """Create a background task and add it to the set of background tasks.
 
     Main reason we do this is since tasks are only held as a weak reference in
@@ -91,12 +424,43 @@ async def create_background_task(coro: typing.Coroutine) -> None:
 
     Args:
         coro: The coroutine to create a task for.
+
+    Returns:
+        The created task.
     """
     async with _background_tasks_lock:
         task = asyncio.create_task(coro)
         _background_tasks.add(task)
         # TODO(cooperc): Discard needs a lock?
         task.add_done_callback(_background_tasks.discard)
+    return task
+
+
+def _cluster_cost_units(cluster_name: str) -> int:
+    """The cost units of a job running on this cluster, or the full cost.
+
+    Reads the cluster's handle and asks the runtime that owns it. Blocking
+    (database reads), so async callers run it in a thread.
+    """
+    handle = global_user_state.get_handle_from_cluster_name(cluster_name)
+    return _job_cost_units(managed_job_runtime.cost_units(handle))
+
+
+def _job_cost_units(units: Optional[int]) -> int:
+    """A runtime-reported job cost, or the full cost if it reported none.
+
+    A cost above the full cost, or one that is not a positive integer, is
+    ignored: a runtime can only make a job count for less than a full job.
+    """
+    if units is None:
+        return controller_utils.JOB_COST_UNITS
+    if (isinstance(units, bool) or not isinstance(units, int) or
+            not 1 <= units <= controller_utils.JOB_COST_UNITS):
+        logger.warning(f'Ignoring job cost {units!r} reported by a runtime: '
+                       'not an integer from 1 to '
+                       f'{controller_utils.JOB_COST_UNITS}.')
+        return controller_utils.JOB_COST_UNITS
+    return units
 
 
 def _get_dag(job_id: int) -> 'sky.Dag':
@@ -145,13 +509,14 @@ def _add_k8s_annotations(task: 'sky.Task', job_id: int) -> None:
             }
         }
     }
+    resource_type = type(task.resources)
     new_resources_list: List['sky.Resources'] = [
         original_resource.copy(_cluster_config_overrides=annotations_override)
         for original_resource in task.resources
     ]
 
     # Set the new resources back to the task
-    task.set_resources(new_resources_list)
+    task.set_resources(resource_type(new_resources_list))
 
 
 def _task_uses_kubernetes(task: 'sky.Task') -> bool:
@@ -168,6 +533,20 @@ def _task_uses_kubernetes(task: 'sky.Task') -> bool:
     return False
 
 
+def _deadline_specs(task: 'sky.Task') -> Dict[str, Optional[int]]:
+    """The task's deadlines in seconds (None if unset), for its specs.
+
+    ControllerManager.deadline_loop reads them back from the DB, so a
+    deadline survives controller restarts.
+    """
+    wait_seconds = None
+    wait_timeout = task.job.get('wait_for_scheduling_timeout')
+    if wait_timeout is not None:
+        wait_seconds = resources_utils.parse_positive_duration_seconds(
+            wait_timeout, 'job.wait_for_scheduling_timeout')
+    return {'wait_for_scheduling_timeout_seconds': wait_seconds}
+
+
 def _build_task_specs(
     executor: 'recovery_strategy.StrategyExecutor',) -> Dict[str, Any]:
     """Merge base and strategy-specific task specs with collision detection."""
@@ -175,6 +554,8 @@ def _build_task_specs(
         'max_restarts_on_errors': executor.max_restarts_on_errors,
         'recover_on_exit_codes': executor.recover_on_exit_codes,
     }
+    # The executor's DAG holds exactly the one task it runs.
+    base_specs.update(_deadline_specs(executor.dag.tasks[0]))
     strategy_specs = executor.task_specs()
     overlap = set(base_specs) & set(strategy_specs)
     if overlap:
@@ -184,10 +565,118 @@ def _build_task_specs(
     return base_specs
 
 
-# How many times to retry the emergency-recovery bookkeeping itself (each
-# individual DB call inside it additionally retries transient errors via
-# sky.utils.db.retries). Only when both layers are exhausted do we fall
-# back to failing the job.
+def _format_duration(seconds: float) -> str:
+    """E.g. 7200 -> '2h', 5430 -> '1h 30m 30s', as in `sky jobs queue`."""
+    return log_utils.readable_time_duration(0, seconds, absolute=True)
+
+
+class _DeadlineBreach(typing.NamedTuple):
+    """A task that exceeded one of its deadlines."""
+    kind: managed_job_state.DeadlineKind
+    # The deadline, in seconds.
+    limit_seconds: int
+    # Short human-readable reason naming the deadline.
+    reason: str
+
+
+def _deadline_breach(specs: Dict[str, Any], task_row: Dict[str, Any],
+                     now: float) -> Optional[_DeadlineBreach]:
+    """Return the deadline a task has exceeded, or None.
+
+    Decides from the task's persisted specs and timestamps only, so any
+    controller process evaluating it gets the same answer.
+
+    Args:
+        specs: The task's persisted specs (see _build_task_specs).
+        task_row: The task's row: 'status', 'submitted_at' and 'start_at'.
+        now: Current time, as epoch seconds.
+    """
+    status = task_row['status']
+    if (status.is_terminal() or
+            status == managed_job_state.ManagedJobStatus.CANCELLING):
+        return None
+    # start_at is written once, on the first start, so the timeout covers
+    # only the wait before it.
+    wait_timeout = specs.get('wait_for_scheduling_timeout_seconds')
+    submitted_at = task_row['submitted_at']
+    if (wait_timeout is not None and task_row['start_at'] is None and
+            submitted_at is not None):
+        waited = now - submitted_at
+        if waited >= wait_timeout:
+            return _DeadlineBreach(
+                kind=managed_job_state.DeadlineKind.WAIT_FOR_SCHEDULING_TIMEOUT,
+                limit_seconds=wait_timeout,
+                reason=('task did not start within '
+                        'job.wait_for_scheduling_timeout='
+                        f'{_format_duration(wait_timeout)} (waited '
+                        f'{_format_duration(waited)})'))
+    return None
+
+
+def _has_pending_cancel_signal(job_id: int) -> bool:
+    """Whether a user cancel signal awaits ControllerManager.cancel_job()."""
+    return cancel_signal.exists(job_id)
+
+
+def _download_logs_from_named_cluster(controller: 'JobController',
+                                      task_id: Optional[int], cluster_name: str,
+                                      job_id_on_cluster: Optional[int]) -> bool:
+    """Downloads a task's logs from its cluster, found by name.
+
+    The lookup has no workspace filter, matching
+    `managed_job_utils.terminate_cluster`. A filtered lookup
+    (`backend_utils.get_clusters`) only sees the clusters that the job's user
+    can read in this process, so it can miss a live cluster that teardown
+    then deletes, and the logs are lost.
+
+    Runs in a worker thread: the download is pinned to the cluster's recorded
+    workspace, which is thread-local.
+
+    Returns:
+        False if the cluster has no record, so no download was attempted.
+    """
+    record = global_user_state.get_cluster_from_name(cluster_name,
+                                                     include_user_info=False,
+                                                     summary_response=True)
+    if record is None:
+        return False
+    workspace = record.get('workspace')
+    workspace_ctx: contextlib.AbstractContextManager = (
+        skypilot_config.local_active_workspace_ctx(workspace)
+        if workspace else contextlib.nullcontext())
+    with workspace_ctx:
+        controller.download_log_and_stream(task_id, record.get('handle'),
+                                           job_id_on_cluster)
+    return True
+
+
+def _stream_task_logs_to_controller_log() -> bool:
+    """Whether finished task logs are copied into the controller log."""
+    return skypilot_config.get_nested(
+        ('jobs', 'controller', 'stream_task_logs_to_controller_log'), True)
+
+
+def _precheck_failure_reason(e: exceptions.ProvisionPrechecksError) -> str:
+    return '; '.join(
+        common_utils.format_exception(reason, use_bracket=True)
+        for reason in e.reasons)
+
+
+def _user_job_failure_reason(job_id: int) -> str:
+    """Failure reason for a failed user job, pointing at the log that holds
+    the task output."""
+    if _stream_task_logs_to_controller_log():
+        return ('To see the details, run: '
+                f'sky jobs logs --controller {job_id}')
+    return f'To see the details, run: sky jobs logs {job_id}'
+
+
+# How many times to retry the emergency-recovery bookkeeping when it fails
+# with something other than a transient database error. A database outage
+# is retried for as long as it lasts (each individual DB call inside the
+# bookkeeping additionally retries it via sky.utils.db.retries); an error
+# of any other kind that recurs this many times is taken to be
+# deterministic, and only then do we fall back to failing the job.
 _EMERGENCY_BOOKKEEPING_ROUNDS = 5
 
 
@@ -202,6 +691,28 @@ def _runtime_infra(
         'region': getattr(resources, 'region', None),
         'zone': getattr(resources, 'zone', None),
     }
+
+
+def _task_cluster_num_nodes(
+    task: 'sky.Task',
+    handle: Optional['cloud_vm_ray_backend.CloudVmRayResourceHandle'] = None
+) -> int:
+    """Number of cluster nodes the task runs on.
+
+    Usually task.num_nodes. Each task node of a multi-host TPU slice on
+    Kubernetes is one slice with one cluster node (pod) per VM, so a
+    single-node task there still spans several cluster nodes. Uses the
+    handle's launched resources when given, else the task's requested
+    resources (the largest slice among them).
+    """
+    launched_resources = getattr(handle, 'launched_resources', None)
+    if launched_resources is not None:
+        vms_per_slice = kubernetes_utils.tpu_vms_per_slice(launched_resources)
+    else:
+        vms_per_slice = max(
+            (kubernetes_utils.tpu_vms_per_slice(r) for r in task.resources),
+            default=1)
+    return task.num_nodes * vms_per_slice
 
 
 class _TaskRunAction(enum.Enum):
@@ -293,6 +804,9 @@ class JobController:
     # have been swept, so the job-group sweep and run()'s completion backstop
     # don't signal them twice. Class default for the same reason.
     _dynamic_members_swept: bool = False
+    # Shared map of job cost units (see __init__). Class default for the same
+    # reason: controllers built without __init__ count no costs.
+    _job_costs: Optional[Dict[int, int]] = None
 
     def __init__(
         self,
@@ -302,6 +816,7 @@ class JobController:
         starting_signal: asyncio.Condition,
         pool: Optional[str] = None,
         rank: Optional[int] = None,
+        job_costs: Optional[Dict[int, int]] = None,
     ) -> None:
         """Initialize a ``JobsController``.
 
@@ -318,15 +833,22 @@ class JobController:
                 cluster.
             rank: Optional rank of the job that can be used to partition
                 workloads.
+            job_costs: Shared map from job ID to the cost units the job counts
+                for against its controller process's job cap, guarded by
+                ``starting_lock``. This job updates its entry once its cluster
+                is up. None when nothing counts costs (tests).
         """
 
         self.starting = starting
+        self._job_costs = job_costs
         self.starting_lock = starting_lock
         self.starting_signal = starting_signal
         # Armed by _handle_unexpected_error; slept at the top of the next
         # retry attempt in run() (inside its `try`, so that a task.cancel()
         # during the sleep is handled by the normal cancellation path).
         self._emergency_backoff_seconds: Optional[float] = None
+        # The task running run(); set when run() starts.
+        self._run_task: Optional[asyncio.Task] = None
 
         logger.info('Initializing JobsController for job_id=%s', job_id)
 
@@ -336,9 +858,42 @@ class JobController:
         self._rank = rank
         logger.info(f'Rank for job {self._job_id}: {self._rank}')
 
+    def _cancel_run_task(self) -> None:
+        """Cancel run() the way `sky jobs cancel` does, from a task monitor.
+
+        Only acts for a job-group member, whose monitor is a child task. In
+        run()'s own task a self-cancel would stay pending and interrupt the
+        cleanup awaits in run()'s finally; the caller's raise is enough there.
+        """
+        if (self._run_task is not None and
+                self._run_task is not asyncio.current_task()):
+            self._run_task.cancel()
+
     async def load_dag(self) -> None:
         """Load the job's DAG off the event loop; must run before run()."""
         await asyncio.to_thread(self._load_dag)
+
+    @property
+    def loaded_dag(self) -> Optional['sky.Dag']:
+        """The DAG load_dag last parsed, or None if it never ran.
+
+        Cleanup falls back to it when the stored YAML can no longer be read
+        (the job's record is gone): it still names the job's clusters.
+        """
+        return getattr(self, '_dag', None)
+
+    @property
+    def pool_submission(self) -> Tuple[Optional[str], Optional[int]]:
+        """(pool worker, job ID on it) of the current pool submission.
+
+        The in-memory copy of what get_pool_submit_info reads from the job's
+        record, for cleanup when that record is gone. (None, None) for a
+        job that is not on a pool or has not been submitted.
+        """
+        executor = getattr(self, '_strategy_executor', None)
+        if self._pool is None or executor is None:
+            return None, None
+        return executor.cluster_name, executor.job_id_on_pool_cluster
 
     def _load_dag(self) -> None:
         """(Re)load the job's DAG and set up per-task environment variables.
@@ -435,26 +990,20 @@ class JobController:
         write-only logging store), we still keep the local copy so ``sky jobs
         logs`` can serve a finished job's logs.
 
-        Being configured is not the same as having worked: the agent may never
-        have run on the cluster this job landed on. A registered
-        ``LogDeliverySource`` (the component that deploys the agent) can report
-        that, and we then keep the local copy instead of leaving the job with no
-        readable logs anywhere.
+        A registered ``LogDeliverySource`` may report that this cluster's logs
+        were not delivered; we then keep the local copy instead of skipping
+        it.
         """
-        if (logs.is_logging_agent_configured() and
-                logs.get_log_reader() is not None):
-            undelivered_reason = None
-            if handle is not None:
-                undelivered_reason = LogDeliverySource.undelivered_reason(
-                    cluster_name=handle.cluster_name,
-                    cluster_name_on_cloud=handle.cluster_name_on_cloud)
-            if undelivered_reason is None:
-                logger.info(
-                    f'Logging agent and log reader are configured for job '
-                    f'{self._job_id}; logs are forwarded to the external store '
-                    'and read back on demand. Skipping downloading and '
-                    'streaming the logs to the controller.')
-                return
+        in_store, undelivered_reason = managed_job_utils.logs_in_external_store(
+            handle)
+        if in_store:
+            logger.info(
+                f'Logging agent and log reader are configured for job '
+                f'{self._job_id}; logs are forwarded to the external store '
+                'and read back on demand. Skipping downloading and '
+                'streaming the logs to the controller.')
+            return
+        if undelivered_reason is not None:
             logger.warning(
                 f'Logs of job {self._job_id} are not confirmed to have reached '
                 f'the external log store ({undelivered_reason}); keeping a '
@@ -496,7 +1045,8 @@ class JobController:
                 managed_job_logs_dir,
                 job_ids=[str(job_id_on_pool_cluster)]
                 if job_id_on_pool_cluster is not None else None,
-                on_downloaded=_persist_local_log_file)
+                on_downloaded=_persist_local_log_file,
+                stream_to_console=_stream_task_logs_to_controller_log())
         if log_file is None:
             logger.warning(
                 f'No log file was downloaded for job {self._job_id}, '
@@ -648,6 +1198,56 @@ class JobController:
             logger.debug(f'Failed to retrieve job exit codes: {e}')
             return None
 
+    async def _pool_task_never_got_worker(
+            self, task_status: Optional['managed_job_state.ManagedJobStatus']
+    ) -> bool:
+        """Whether a resumed pool task stopped before any worker was picked."""
+        if self._pool is None or task_status not in (
+                managed_job_state.ManagedJobStatus.STARTING,
+                managed_job_state.ManagedJobStatus.RECOVERING):
+            return False
+        cluster_name, _ = await managed_job_state.get_pool_submit_info_async(
+            self._job_id)
+        return cluster_name is None
+
+    async def _count_in_full(self) -> None:
+        """Count this job at the full cost until a launch reports another."""
+        if self._job_costs is None:
+            return
+        async with self.starting_lock:
+            if self._job_id in self._job_costs:
+                self._job_costs[self._job_id] = controller_utils.JOB_COST_UNITS
+
+    async def _update_cost_units(self, cluster_name: str) -> None:
+        """Count this job at the cost its runtime reports for its cluster.
+
+        A job counts in full while it launches, a pipeline's next task
+        launches, or a recovery relaunches it (_count_in_full); once the
+        launch brings its cluster up, or if it already had one when this
+        process claimed it, it counts at that cluster's cost. A lower cost
+        lets this process claim more jobs; a higher one holds off new claims
+        until the process is back under its cap. Pools and job groups keep
+        the full cost: their clusters are shared or several.
+        """
+        if (self._job_costs is None or self._pool is not None or
+                self._dag.is_job_group() or
+                not managed_job_runtime.is_registered()):
+            return
+        try:
+            units = await asyncio.to_thread(_cluster_cost_units, cluster_name)
+        except Exception as e:  # pylint: disable=broad-except
+            # Keep the current cost; it is a capacity estimate, not a reason
+            # to fail the job.
+            logger.warning(
+                f'Failed to get the cost of job {self._job_id} on '
+                f'{cluster_name}: {common_utils.format_exception(e)}')
+            return
+        async with self.starting_lock:
+            if self._job_costs.get(self._job_id, units) != units:
+                logger.info(f'Job {self._job_id} now counts for {units} of '
+                            f'{controller_utils.JOB_COST_UNITS} cost units.')
+                self._job_costs[self._job_id] = units
+
     async def _run_one_task(self, task_id: int, task: 'sky.Task') -> bool:
         """Busy loop monitoring cluster status and handling recovery.
 
@@ -798,14 +1398,31 @@ class JobController:
             logger.info(f'Submitted managed job {self._job_id} '
                         f'(task: {task_id}, name: {task.name!r}); '
                         f'{constants.TASK_ID_ENV_VAR}: {task_id_env_var}')
+        elif await self._pool_task_never_got_worker(task_status):
+            # Nothing reaches a pool worker before one is picked for the job,
+            # so launch the task as a fresh one instead of recovering it.
+            logger.info(f'Task {task_id} was waiting for a pool worker; '
+                        'launching it again.')
+            await managed_job_state.set_restarting_async(self._job_id,
+                                                         task_id,
+                                                         recovering=False)
+            is_resume = False
 
         logger.info('Started monitoring.')
 
-        # Only do the initial cluster launch if not resuming from a controller
-        # failure. Otherwise, we will transit to recovering immediately.
+        # Launch the task's cluster, unless resuming from a controller failure.
+        # A resumed task that was mid-launch first tries to continue that
+        # launch; if it cannot, it is recovered below.
         remote_job_submitted_at = time.time()
+        # The status a resumed task's launch was continued from, if it was.
+        resumed_launch_from: Optional['managed_job_state.ManagedJobStatus'] = (
+            None)
         if not is_resume:
             launch_start = time.time()
+            # A pipeline's next task has no cluster yet: until its launch
+            # brings one up, the job costs what any launching job costs, not
+            # what the previous task's cluster cost.
+            await self._count_in_full()
 
             # Run the launch in a separate thread to avoid blocking the event
             # loop. The scheduler functions used internally already have their
@@ -815,12 +1432,34 @@ class JobController:
             launch_time = time.time() - launch_start
             logger.info(f'Cluster launch completed in {launch_time:.2f}s')
             assert remote_job_submitted_at is not None, remote_job_submitted_at
+        elif self._pool is None and task_status in (
+                managed_job_state.ManagedJobStatus.STARTING,
+                managed_job_state.ManagedJobStatus.RECOVERING):
+            # The previous controller (or attempt) stopped while the task was
+            # launching. Its launch request may still be live on the API
+            # server (running, or parked waiting to resume): re-attach to it
+            # rather than let forced recovery tear the cluster down and launch
+            # again (see StrategyExecutor.resume_launch).
+            await self._count_in_full()
+            resumed_at = await self._strategy_executor.resume_launch(recovery=(
+                task_status == managed_job_state.ManagedJobStatus.RECOVERING))
+            if resumed_at is not None:
+                remote_job_submitted_at = resumed_at
+                resumed_launch_from = task_status
         job_id_on_pool_cluster: Optional[int] = None
         if self._pool:
             # Update the cluster name when using pool.
             cluster_name, job_id_on_pool_cluster = (
                 await
                 managed_job_state.get_pool_submit_info_async(self._job_id))
+            # A resumed task's executor is fresh and holds no submission;
+            # keep its copy in step with the record, which cleanup falls
+            # back to if the record goes away (pool_submission).
+            if cluster_name is not None:
+                self._strategy_executor.cluster_name = cluster_name
+            if job_id_on_pool_cluster is not None:
+                self._strategy_executor.job_id_on_pool_cluster = (
+                    job_id_on_pool_cluster)
         if cluster_name is None:
             # Check if we have been cancelled here, in the case where a user
             # quickly cancels the job we want to gracefully handle it here,
@@ -832,18 +1471,28 @@ class JobController:
                 job_id=self._job_id, task_id=task_id))
             logger.debug(f'Status for job {self._job_id}, task {task_id}:'
                          f'{status}')
-            if status == managed_job_state.ManagedJobStatus.CANCELLED:
+            if status in (managed_job_state.ManagedJobStatus.CANCELLING,
+                          managed_job_state.ManagedJobStatus.CANCELLED):
                 logger.info(f'Job {self._job_id}, task {task_id} has '
                             'been quickly cancelled.')
                 raise asyncio.CancelledError()
         assert cluster_name is not None, (cluster_name, job_id_on_pool_cluster)
 
-        if not is_resume:
-            await managed_job_state.set_started_async(
-                job_id=self._job_id,
-                task_id=task_id,
-                start_time=remote_job_submitted_at,
-                callback_func=callback_func)
+        if not is_resume or resumed_launch_from is not None:
+            # Launched, or its launch continued: record the job as running.
+            if (resumed_launch_from ==
+                    managed_job_state.ManagedJobStatus.RECOVERING):
+                await managed_job_state.set_recovered_async(
+                    self._job_id,
+                    task_id,
+                    recovered_time=remote_job_submitted_at,
+                    callback_func=callback_func)
+            else:
+                await managed_job_state.set_started_async(
+                    job_id=self._job_id,
+                    task_id=task_id,
+                    start_time=remote_job_submitted_at,
+                    callback_func=callback_func)
 
         async with self.starting_lock:
             try:
@@ -857,15 +1506,19 @@ class JobController:
             except KeyError:
                 pass
 
+        await self._update_cost_units(cluster_name)
+
         # NOTE: if we are resuming from a controller failure, we only keep
         # monitoring if the job is in RUNNING state. For all other cases,
         # we will directly transit to recovering since we have no idea what
         # the cluster status is.
         # Handle resume logic before starting the monitoring loop.
         # If resuming from a controller failure, check the previous state
-        # and determine if we need to force recovery.
+        # and determine if we need to force recovery. A task whose launch was
+        # continued above has just been recorded as running, like a fresh one.
         force_transit_to_recovering = False
-        if is_resume:
+        emergency_reattach = False
+        if is_resume and resumed_launch_from is None:
             prev_status = await (
                 managed_job_state.get_job_status_with_task_id_async(
                     job_id=self._job_id, task_id=task_id))
@@ -884,15 +1537,35 @@ class JobController:
                                 're-raising cancellation')
                     raise asyncio.CancelledError()
             if prev_status != managed_job_state.ManagedJobStatus.RUNNING:
-                # Force recovery (cleanup + relaunch). This covers both an
-                # interrupted in-flight recovery and an emergency retry: an
-                # emergency always relaunches the cluster, even if the task
-                # was RUNNING when the error hit — the error may be caused
-                # by the cluster's own state, so re-attaching could just
-                # keep hitting it. Relaunching is always safe (managed jobs
-                # are idempotent); it only costs time.
+                # Force recovery (cleanup + relaunch): the task was mid-launch
+                # or mid-recovery when the previous attempt stopped (a
+                # controller restart, or an emergency retry), and its launch
+                # could not be continued above, so whatever is on the cluster
+                # may be half-submitted and cannot be trusted.
+                # A RUNNING task is not forced: the monitor loop re-attaches,
+                # and its own job and cluster checks decide whether a
+                # relaunch is needed, so neither a restart nor a
+                # controller-side error restarts a healthy workload.
                 force_transit_to_recovering = True
+            else:
+                # An emergency that kept this task's cluster recorded itself
+                # as an EMERGENCY-sourced job event (status unchanged). The
+                # monitor loop closes that episode with a re-attached event
+                # once the job answers. Read from the events, not controller
+                # memory, so a controller restart during the backoff closes
+                # it too. One DB read on a path that already needs the DB
+                # (the status read above): a failure here escapes like any
+                # other and is retried by emergency recovery.
+                emergency_reattach = await (
+                    managed_job_state.has_open_emergency_episode_async(
+                        self._job_id, task_id))
+                if emergency_reattach:
+                    logger.info(f'Task {task_id} kept its cluster through an '
+                                'emergency; re-attaching to the job.')
 
+        if is_resume:
+            # Also after a continued launch: the executor is fresh, and
+            # on_resume loads the task's persisted state for monitoring.
             await self._strategy_executor.on_resume(cluster_name)
 
         logger.info('Started monitoring.')
@@ -908,6 +1581,7 @@ class JobController:
             callback_func=callback_func,
             cleanup_cluster_on_success=True,
             force_transit_to_recovering=force_transit_to_recovering,
+            emergency_reattach=emergency_reattach,
         )
         if result is not None:
             return result
@@ -920,6 +1594,7 @@ class JobController:
             callback_func=callback_func,
             cleanup_cluster_on_success=True,
             force_transit_to_recovering=force_transit_to_recovering,
+            emergency_reattach=emergency_reattach,
         )
 
     async def _run_batch_coordinator_task(
@@ -974,6 +1649,17 @@ class JobController:
                     recovered_time=time.time(),
                     callback_func=callback_func,
                     count_recovery=False)
+            elif prev_status in (
+                    managed_job_state.ManagedJobStatus.RUNNING,
+                    managed_job_state.ManagedJobStatus.WINDING_DOWN):
+                # An emergency on a running coordinator keeps it as is and
+                # records itself as an EMERGENCY-sourced event. The
+                # coordinator runs inline, so re-running it is the
+                # re-attach: close the episode now.
+                if await managed_job_state.has_open_emergency_episode_async(
+                        self._job_id, task_id):
+                    await managed_job_state.record_emergency_reattached_async(
+                        self._job_id, task_id)
 
         metadata = task.metadata
 
@@ -1043,6 +1729,7 @@ class JobController:
         cleanup_cluster_on_success: bool = True,
         force_transit_to_recovering: bool = False,
         on_recovery: Optional[typing.Callable[[], typing.Coroutine]] = None,
+        emergency_reattach: bool = False,
     ) -> bool:
         """Monitor a single task until completion with recovery support.
 
@@ -1065,6 +1752,9 @@ class JobController:
                 iteration (used when resuming from controller failure).
             on_recovery: Optional async callback called after recovery.
                 Used by JobGroups to re-setup networking.
+            emergency_reattach: The task kept its cluster through an
+                emergency (its latest job event is EMERGENCY-sourced); the
+                loop records the re-attach once the job answers.
 
         Returns:
             True if the task succeeded, False otherwise.
@@ -1087,6 +1777,7 @@ class JobController:
                 cleanup_cluster_on_success=cleanup_cluster_on_success,
                 force_transit_to_recovering=force_transit_to_recovering,
                 on_recovery=on_recovery,
+                emergency_reattach=emergency_reattach,
                 status_logger=status_logger,
             )
         finally:
@@ -1104,6 +1795,7 @@ class JobController:
         cleanup_cluster_on_success: bool = True,
         force_transit_to_recovering: bool = False,
         on_recovery: Optional[typing.Callable[[], typing.Coroutine]] = None,
+        emergency_reattach: bool = False,
     ) -> bool:
         """Body of the monitoring loop; see _monitor_one_task for the contract.
 
@@ -1122,6 +1814,31 @@ class JobController:
         live_link_done = False
         live_link_attempts = 0
         live_link_poll_counter = 0
+        first_status_check = True
+        # The last runtime observation persisted for this task, which the
+        # runtime receives as `previous`. It is read from the database before
+        # the first dispatch and again after each recovery, whose relaunch
+        # may persist observations of its own (see
+        # provisioning_observation_target). Between those points this loop is
+        # the only writer, and observe_runtime_async returns the cursor as
+        # persisted after each observation.
+        runtime_cursor: Optional[managed_job_runtime.RuntimeCursor] = None
+        runtime_cursor_stale = True
+
+        async def _record_reattach_if_pending() -> None:
+            """Close the kept-cluster emergency episode, once.
+
+            Called wherever the loop decides the job is alive and keeps
+            polling, so the decision is the loop's own; a job that finishes
+            or needs recovery instead is closed by the terminal or
+            RECOVERING event the loop writes for it.
+            """
+            nonlocal emergency_reattach
+            if not emergency_reattach:
+                return
+            await managed_job_state.record_emergency_reattached_async(
+                self._job_id, task_id)
+            emergency_reattach = False
 
         while True:
             # Get job status (skip on first iteration if forcing recovery)
@@ -1135,45 +1852,52 @@ class JobController:
 
             if not force_transit_to_recovering:
                 await asyncio.sleep(
-                    managed_job_utils.JOB_STATUS_CHECK_GAP_SECONDS)
+                    _status_check_gap_seconds(first_check=first_status_check))
+                first_status_check = False
 
                 # Check the network connection to avoid false alarm for job
                 # failure. Network glitch was observed even in the VM.
                 try:
-                    await backend_utils.async_check_network_connection()
+                    await check_network_connection()
                 except exceptions.NetworkError:
                     logger.info(
-                        'Network is not available. Retrying again in '
+                        'Network is not available. Retrying again in about '
                         f'{managed_job_utils.JOB_STATUS_CHECK_GAP_SECONDS} '
-                        'seconds.')
+                        'seconds. If this network blocks outbound HTTPS to '
+                        'the public addresses the check uses, set '
+                        'jobs.status_check.network_check: false in the API '
+                        'server config (applies to jobs submitted after it is '
+                        'set).')
                     continue
 
             # A runtime observation can preserve a viable allocation even when
             # recovery is forced. Without one, forced recovery skips the job
             # status check and leaves job_status=None for recovery below.
             runtime_recovery = None
-            runtime_cursor = None
             runtime_handle = None
             runtime_error = None
             if managed_job_runtime.is_registered():
                 runtime_handle = await asyncio.to_thread(
                     global_user_state.get_handle_from_cluster_name,
                     cluster_name)
-                try:
-                    runtime_cursor = (
-                        await managed_job_state.get_runtime_cursor_async(
-                            self._job_id, task_id))
-                    runtime_recovery = await asyncio.to_thread(
-                        managed_job_runtime.get_recovery_status,
-                        runtime_handle,
-                        cluster_name,
-                        job_id=self._job_id,
-                        task_id=task_id,
-                        task=task,
-                        previous=runtime_cursor)
-                except Exception as exc:  # pylint: disable=broad-except
-                    runtime_error = common_utils.format_exception(exc)
-                    transient_job_check_error_reason = runtime_error
+                if managed_job_runtime.observes_recovery():
+                    try:
+                        if runtime_cursor_stale:
+                            runtime_cursor = await (
+                                managed_job_state.get_runtime_cursor_async(
+                                    self._job_id, task_id))
+                            runtime_cursor_stale = False
+                        runtime_recovery = await asyncio.to_thread(
+                            managed_job_runtime.get_recovery_status,
+                            runtime_handle,
+                            cluster_name,
+                            job_id=self._job_id,
+                            task_id=task_id,
+                            task=task,
+                            previous=runtime_cursor)
+                    except Exception as exc:  # pylint: disable=broad-except
+                        runtime_error = common_utils.format_exception(exc)
+                        transient_job_check_error_reason = runtime_error
             if runtime_recovery is not None:
                 job_status = runtime_recovery.job_status
                 status_logger.log('No job found.' if job_status is None else
@@ -1235,7 +1959,10 @@ class JobController:
                     'Check cluster status to determine if the job is '
                     'preempted or failed.')
                 status_check_window.record_failure()
-            else:
+            elif job_status is not None and not job_status.is_terminal():
+                # Only a live job resets the window. "No transient error" also
+                # covers a skipped probe and a terminal status, and resetting
+                # on those re-opens it every round, so no budget ever expires.
                 status_check_window.reset()
 
             if runtime_error is not None:
@@ -1249,17 +1976,22 @@ class JobController:
             if runtime_recovery is not None:
                 job_status = runtime_recovery.job_status
                 phase = runtime_recovery.phase
-                await managed_job_state.observe_runtime_async(
+                runtime_cursor = await managed_job_state.observe_runtime_async(
                     self._job_id,
                     task_id,
                     runtime_recovery,
                     callback_func=callback_func,
                     infra=_runtime_infra(runtime_handle))
+                # No cursor came back (for example from a wrapper that drops
+                # the return value): read it from the database before the
+                # next dispatch rather than pass a stale one.
+                runtime_cursor_stale = runtime_cursor is None
                 if phase == managed_job_runtime.RuntimePhase.NEEDS_REPLACEMENT:
                     job_status = None
                 elif job_status == job_lib.JobStatus.CANCELLED:
                     logger.info(f'Task {task_id} was cancelled by its runtime. '
                                 'Cleaning up the managed job.')
+                    self._cancel_run_task()
                     raise asyncio.CancelledError()
                 elif phase != managed_job_runtime.RuntimePhase.TERMINATED:
                     if phase == managed_job_runtime.RuntimePhase.UNAVAILABLE:
@@ -1273,6 +2005,9 @@ class JobController:
                             'Runtime job status unavailable. Retrying in '
                             f'{backoff_time:.1f} seconds...')
                         await asyncio.sleep(backoff_time)
+                    else:
+                        # The runtime answered with a live job.
+                        await _record_reattach_if_pending()
                     force_transit_to_recovering = False
                     continue
 
@@ -1298,19 +2033,15 @@ class JobController:
                 try:
                     logger.info(f'Downloading logs on cluster {cluster_name} '
                                 f'and job id {job_id_on_pool_cluster}.')
-                    clusters = await asyncio.to_thread(
-                        backend_utils.get_clusters,
-                        cluster_names=[cluster_name],
-                        refresh=common.StatusRefreshMode.NONE,
-                        all_users=True,
-                        _include_is_managed=True)
-                    if clusters:
-                        assert len(clusters) == 1, (clusters, cluster_name)
-                        handle = clusters[0].get('handle')
-                        # Best effort to download and stream the logs.
-                        await asyncio.to_thread(self.download_log_and_stream,
-                                                task_id, handle,
-                                                job_id_on_pool_cluster)
+                    # Best effort to download and stream the logs.
+                    found = await asyncio.to_thread(
+                        _download_logs_from_named_cluster, self, task_id,
+                        cluster_name, job_id_on_pool_cluster)
+                    if not found:
+                        logger.warning(
+                            f'Cluster {cluster_name} not found for job '
+                            f'{self._job_id}, task {task_id}. Skipping log '
+                            'download.')
                 except Exception as e:  # pylint: disable=broad-except
                     # We don't want to crash here, so just log and continue.
                     logger.warning(
@@ -1329,9 +2060,11 @@ class JobController:
             # For multi-node jobs, since the job may not be set to FAILED
             # immediately (depending on user program) when only some of the
             # nodes are preempted or failed, need to check the actual cluster
-            # status.
+            # status. This counts cluster nodes, not task nodes: one task
+            # node of a multi-host TPU slice spans several cluster nodes.
             if (job_status is not None and not job_status.is_terminal() and
-                    task.num_nodes == 1):
+                    _task_cluster_num_nodes(task, runtime_handle) == 1):
+                await _record_reattach_if_pending()
                 continue
 
             if job_status in job_lib.JobStatus.user_code_failure_states():
@@ -1373,15 +2106,16 @@ class JobController:
                 # transient condition and back off, reusing the transient
                 # job-status-check window. Sharing the window (rather than
                 # keeping a separate one for this handler) is deliberate: a
-                # successful get_job_status resets it, so while the job-status
-                # probe keeps returning a healthy status -- a direct positive
-                # liveness signal -- the loop keeps retrying instead of
-                # escalating. Restarting a demonstrably running job is exactly
-                # the false alarm this handler exists to prevent, and recovery
-                # could not relaunch anyway while the provider API is
-                # unreachable. Only when both get_job_status and this refresh
-                # keep failing until the window's budgets are exhausted is
-                # the error re-raised, escalating to emergency recovery.
+                # non-terminal job status resets it, so while the probe keeps
+                # observing a live job -- a direct positive liveness signal --
+                # the loop keeps retrying instead of escalating. Restarting a
+                # demonstrably running job is exactly the false alarm this
+                # handler exists to prevent, and recovery could not relaunch
+                # anyway while the provider API is unreachable. Only while the
+                # probe keeps saying the job is alive, though: anything else,
+                # including a skipped probe, lets this handler's failures
+                # accumulate until the budgets are exhausted and the error is
+                # re-raised, escalating to emergency recovery.
                 status_logger.reset()
                 status_check_window.record_failure()
                 if status_check_window.exhausted:
@@ -1422,14 +2156,30 @@ class JobController:
                 # Fetch and log cluster events to provide context on why the
                 # cluster entered INIT/non-UP state.
                 try:
-                    events = await asyncio.to_thread(
-                        global_user_state.get_cluster_events,
-                        cluster_name=cluster_name,
-                        cluster_hash=None,
-                        event_type=global_user_state.ClusterEventType.
-                        STATUS_CHANGE,
-                        include_timestamps=True,
-                        limit=5)
+                    try:
+                        events = await asyncio.to_thread(
+                            global_user_state.get_cluster_events,
+                            cluster_name=cluster_name,
+                            cluster_hash=None,
+                            event_type=global_user_state.ClusterEventType.
+                            STATUS_CHANGE,
+                            include_timestamps=True,
+                            limit=5)
+                    except ValueError:
+                        # The cluster record is gone (torn down, autodowned
+                        # or removed by a status refresh), so the name no
+                        # longer resolves to a cluster hash. The events
+                        # outlive the record; read them by name, newest
+                        # first, and keep the oldest-first order the log
+                        # and the reason below expect.
+                        events = list(
+                            reversed(await asyncio.to_thread(
+                                global_user_state.get_cluster_events_by_name,
+                                cluster_name, [
+                                    global_user_state.ClusterEventType.
+                                    STATUS_CHANGE
+                                ],
+                                limit=5)))
                     if events:
                         event_strs = []
                         for event in events:
@@ -1461,6 +2211,7 @@ class JobController:
                 # Cluster is UP
                 if job_status is not None and not job_status.is_terminal():
                     # The multi-node job is still running, continue monitoring.
+                    await _record_reattach_if_pending()
                     continue
                 elif (job_status
                       in job_lib.JobStatus.user_code_failure_states() or
@@ -1487,9 +2238,7 @@ class JobController:
                             f'{common_utils.format_exception(e)}',
                             exc_info=True)
 
-                    failure_reason = (
-                        'To see the details, run: '
-                        f'sky jobs logs --controller {self._job_id}')
+                    failure_reason = _user_job_failure_reason(self._job_id)
 
                     managed_job_status = (
                         managed_job_state.ManagedJobStatus.FAILED)
@@ -1616,9 +2365,34 @@ class JobController:
                             callback_func=callback_func)
                         return False
 
+                elif (job_status == job_lib.JobStatus.CANCELLED and
+                      await asyncio.to_thread(_user_teardown_in_progress,
+                                              cluster_name)):
+                    # `sky down/stop --graceful` is flushing uploads: keep
+                    # watching; the cluster then goes away and is recovered.
+                    logger.info(f'Task {task_id}: the user is stopping or '
+                                f'tearing down {cluster_name}. Waiting.')
+                    continue
+                elif job_status == job_lib.JobStatus.CANCELLED:
+                    # CANCELLED comes from a cancel request on the cluster;
+                    # this controller's own cancels never target this job.
+                    reason = ('The job was cancelled on its cluster, outside '
+                              'the managed jobs controller.')
+                    logger.info(f'Task {task_id}: {reason} Cancelling the '
+                                'managed job.')
+                    try:
+                        await managed_job_state.add_job_event_async(
+                            self._job_id, task_id,
+                            managed_job_state.ManagedJobStatus.CANCELLING,
+                            reason)
+                    except Exception as e:  # pylint: disable=broad-except
+                        # The cancel must not depend on the audit row.
+                        logger.warning(f'Task {task_id}: failed to record the '
+                                       f'cancel event: {e}')
+                    self._cancel_run_task()
+                    raise asyncio.CancelledError()
                 elif job_status is not None:
-                    # Either the job is cancelled (should not happen) or in some
-                    # unknown new state that we do not handle.
+                    # Some unknown new state that we do not handle.
                     logger.error(f'Unknown job status: {job_status}')
                     failure_reason = (
                         f'Unknown job status {job_status}. To see the details, '
@@ -1702,6 +2476,9 @@ class JobController:
             # failed or the job status is failed to be fetched.
             logger.info(f'Starting recovery for task {task_id}, '
                         f'it is currently {job_status}')
+            # A re-attach that never saw the job answer ends here: the
+            # recovery below records its own events.
+            emergency_reattach = False
             # How to announce this recovery. The forced first post-resume
             # iteration derives it from the task's current status:
             # - RECOVERING: a recovery episode is already open (an
@@ -1776,7 +2553,12 @@ class JobController:
                         'run to completion): '
                         f'{common_utils.format_exception(e)}')
 
+            # A relaunch launches, or waits for resources, like any launching
+            # job: count the job in full until the new cluster reports its cost.
+            await self._count_in_full()
             recovered_time = await executor.recover()
+            # The relaunch may have persisted runtime observations of its own.
+            runtime_cursor_stale = True
 
             # Update cluster_name for pools after recovery
             if self._pool is not None:
@@ -1785,6 +2567,8 @@ class JobController:
                     managed_job_state.get_pool_submit_info_async(self._job_id))
                 assert pool_cluster_name is not None
                 cluster_name = pool_cluster_name
+            # The relaunch may have landed on a different kind of cluster.
+            await self._update_cost_units(cluster_name)
 
             if keep_starting:
                 # The task stayed STARTING (kept-starting resume). Reaching
@@ -1970,11 +2754,14 @@ class JobController:
         job_group_name: str,
         all_tasks_handles: List[Tuple['sky.Task', typing.Any]],
         force_transit_to_recovering: bool = False,
+        emergency_reattach: bool = False,
     ) -> bool:
         """Monitor a single task in a JobGroup until completion.
 
         Wraps _monitor_one_task with JobGroup-specific recovery callback
-        for re-setting up networking after recovery.
+        for re-setting up networking after recovery. ``emergency_reattach``
+        is passed through: the member closes the group's emergency episode
+        for itself once it answers.
 
         Args:
             task_id: Task ID.
@@ -2065,27 +2852,38 @@ class JobController:
         # strategy first refusal at owning the per-task monitor loop so
         # both code paths behave consistently. Strategies that return
         # None fall through to `_monitor_one_task` below unchanged.
-        result = await executor.monitor_task(
-            task_id=task_id,
-            task=task,
-            cluster_name=cluster_name,
-            job_id_on_pool_cluster=None,
-            cleanup_cluster_on_success=False,  # JobGroup cleans up all at end
-            force_transit_to_recovering=force_transit_to_recovering,
-            on_recovery=on_recovery,
-        )
-        if result is not None:
-            return result
-        return await self._monitor_one_task(
-            task_id=task_id,
-            task=task,
-            cluster_name=cluster_name,
-            executor=executor,
-            job_id_on_pool_cluster=None,
-            cleanup_cluster_on_success=False,  # JobGroup cleans up all at end
-            force_transit_to_recovering=force_transit_to_recovering,
-            on_recovery=on_recovery,
-        )
+        try:
+            result = await executor.monitor_task(
+                task_id=task_id,
+                task=task,
+                cluster_name=cluster_name,
+                job_id_on_pool_cluster=None,
+                cleanup_cluster_on_success=False,  # JobGroup cleans up at end
+                force_transit_to_recovering=force_transit_to_recovering,
+                on_recovery=on_recovery,
+                emergency_reattach=emergency_reattach,
+            )
+            if result is not None:
+                return result
+            return await self._monitor_one_task(
+                task_id=task_id,
+                task=task,
+                cluster_name=cluster_name,
+                executor=executor,
+                job_id_on_pool_cluster=None,
+                cleanup_cluster_on_success=False,  # JobGroup cleans up at end
+                force_transit_to_recovering=force_transit_to_recovering,
+                on_recovery=on_recovery,
+                emergency_reattach=emergency_reattach,
+            )
+        except exceptions.ProvisionPrechecksError as e:
+            # A recovery that cannot succeed. The group only records a
+            # member's exception, so fail the member here.
+            logger.error(f'Provision prechecks failed for task {task_id}')
+            await self._update_failed_task_state(
+                task_id, managed_job_state.ManagedJobStatus.FAILED_PRECHECKS,
+                _precheck_failure_reason(e))
+            return False
 
     async def _run_job_group(self) -> bool:
         """Run a JobGroup with parallel execution.
@@ -2130,6 +2928,10 @@ class JobController:
         # Key: task_id, Value: (task_status, force_transit_to_recovering)
         task_resume_info: Dict[int, Tuple[
             Optional[managed_job_state.ManagedJobStatus], bool]] = {}
+        # RUNNING members whose latest job event is the group's emergency
+        # (job-level, EMERGENCY-sourced): their monitor loop closes it for
+        # them once they answer.
+        emergency_reattach_info: Dict[int, bool] = {}
 
         for task_id, task in enumerate(tasks):
             task_status = await (
@@ -2153,8 +2955,13 @@ class JobController:
             elif task_status == managed_job_state.ManagedJobStatus.RUNNING:
                 # Task was running - resume monitoring without forced recovery
                 task_resume_info[task_id] = (task_status, False)
+                emergency_reattach_info[task_id] = await (
+                    managed_job_state.has_open_emergency_episode_async(
+                        self._job_id, task_id))
+                note = (' (re-attaching after an emergency)'
+                        if emergency_reattach_info[task_id] else '')
                 logger.info(f'Task {task_id} ({task.name}) was RUNNING, '
-                            'resuming monitoring')
+                            f'resuming monitoring{note}')
             else:
                 # Task was in non-RUNNING, non-terminal state - force recovery
                 task_resume_info[task_id] = (task_status, True)
@@ -2328,6 +3135,11 @@ class JobController:
                 (err for _, err in failed_syncs if isinstance(err, Exception)),
                 failed_syncs[0][1])
 
+        # All tasks have started (fresh or resumed): free the launch slot
+        # start_job reserved, as _run_one_task does after set_started. Groups
+        # bypass scheduled_launch, so nothing else frees it before job end.
+        await self._release_launch_slot()
+
         # Phase 3: Set up networking
         # Build list of (task, handle) for non-terminal tasks with valid
         # handles. Skip tasks that inline the DNS mapping — they already
@@ -2420,9 +3232,15 @@ class JobController:
             cluster_name = cluster_names[task_id]
             assert cluster_name is not None
             assert executor is not None
-            coro = self._monitor_job_group_task(task_id, task, cluster_name,
-                                                executor, job_group_name,
-                                                tasks_handles, force_recovery)
+            coro = self._monitor_job_group_task(
+                task_id,
+                task,
+                cluster_name,
+                executor,
+                job_group_name,
+                tasks_handles,
+                force_recovery,
+                emergency_reattach=emergency_reattach_info.get(task_id, False))
             monitor_async_tasks[task_id] = asyncio.create_task(
                 coro, name=f'monitor_{task.name}')
 
@@ -2536,6 +3354,40 @@ class JobController:
                             logger.info('All primary jobs completed')
                             await on_all_primaries_done()
 
+        except asyncio.CancelledError:
+            # The managed job is being cancelled. Stop the member monitors so
+            # none outlives the job and recovers a cluster cleanup tears down.
+            # A SUCCEEDED member may still be copying its logs: give it a
+            # bounded wait. Other statuses can be written while it keeps going.
+            try:
+                statuses = dict(
+                    await managed_job_state.get_all_task_ids_statuses_async(
+                        self._job_id))
+            except asyncio.CancelledError:
+                # A second cancel: stop every monitor.
+                statuses = {}
+            except Exception:  # pylint: disable=broad-except
+                # A DB error: stop every monitor.
+                statuses = {}
+            spared = []
+            for task_id, async_task in monitor_async_tasks.items():
+                if (statuses.get(task_id) ==
+                        managed_job_state.ManagedJobStatus.SUCCEEDED):
+                    spared.append(async_task)
+                else:
+                    async_task.cancel()
+            try:
+                if spared:
+                    await asyncio.wait(spared,
+                                       timeout=_SUCCEEDED_MEMBER_WAIT_SECONDS)
+            finally:
+                # Only the spared ones: a cancelled monitor may still be
+                # cancelling its launch request, which must not be cut.
+                for async_task in spared:
+                    async_task.cancel()
+                await asyncio.gather(*monitor_async_tasks.values(),
+                                     return_exceptions=True)
+            raise
         except Exception as e:
             logger.error(f'Monitoring failed: {e}')
             # Cancel all remaining tasks
@@ -2665,6 +3517,7 @@ class JobController:
         per-job budget with exponential backoff) or fail the job as before.
         """
         logger.info(f'Starting JobsController run for job {self._job_id}')
+        self._run_task = asyncio.current_task()
         task_id = 0
         cancelled = False
 
@@ -2754,9 +3607,7 @@ class JobController:
                     # when this exception can occur.
                     logger.error(f'Provision prechecks failed for '
                                  f'task {task_id}')
-                    failure_reason = ('; '.join(
-                        common_utils.format_exception(reason, use_bracket=True)
-                        for reason in e.reasons))
+                    failure_reason = _precheck_failure_reason(e)
                     logger.error(failure_reason)
                     await self._update_failed_task_state(
                         task_id,
@@ -2918,9 +3769,11 @@ class JobController:
         """Decide how to handle an unexpected error in the job loop.
 
         Runs the emergency-recovery bookkeeping with an outer retry layer
-        (each DB call inside additionally retries transient errors). Only
-        when every round fails do we give up and fail the job — we never
-        trade a known-bad state for an unknown one.
+        (each DB call inside additionally retries transient errors). A
+        transient database error is retried for as long as the outage
+        lasts; any other error gets _EMERGENCY_BOOKKEEPING_ROUNDS rounds; a
+        job whose record is gone gets none. Only then do we give up and
+        fail the job — we never trade a known-bad state for an unknown one.
 
         Returns None to retry managing the job in place (emergency
         recovery). Returns a failure note (appended to the failure_reason)
@@ -2931,27 +3784,55 @@ class JobController:
         """
         # Per escaped error, reset the memoized episode state: the attempt
         # number is computed once and reused across the outer-retry rounds
-        # (so a re-run cannot double-spend the budget), and the RECOVERING
+        # (so a re-run cannot double-spend the budget), and the emergency
         # event is emitted once (so a re-run cannot append a duplicate).
         self._emergency_attempt: Optional[int] = None
         self._emergency_event_emitted = False
         backoff = common_utils.Backoff(initial_backoff=10, max_backoff_factor=5)
-        for round_idx in range(_EMERGENCY_BOOKKEEPING_ROUNDS):
+        round_idx = 0
+        failed_rounds = 0
+        while True:
+            round_idx += 1
             try:
                 return await self._attempt_emergency_recovery(error)
             except asyncio.CancelledError:  # pylint: disable=try-except-raise
                 raise
+            except exceptions.ManagedJobRecordMissingError as e:
+                # Nothing can be recorded for a job with no record, and no
+                # retry can change that.
+                logger.error('Emergency recovery bookkeeping found no record '
+                             f'for job {self._job_id}; giving up: '
+                             f'{common_utils.format_exception(e)}')
+                return ('(Also, emergency recovery was attempted but the '
+                        'job record is gone.)')
             except Exception as bookkeeping_error:  # pylint: disable=broad-except
-                logger.warning(
-                    'Emergency recovery bookkeeping failed (round '
-                    f'{round_idx + 1}/{_EMERGENCY_BOOKKEEPING_ROUNDS}): '
-                    f'{common_utils.format_exception(bookkeeping_error)}')
-                await asyncio.sleep(backoff.current_backoff())
+                detail = common_utils.format_exception(bookkeeping_error)
+                if db_retries.is_transient(bookkeeping_error):
+                    # A database outage: nothing can be recorded until it
+                    # ends, and nothing else can run either, so keep
+                    # retrying for as long as it lasts.
+                    outcome = 'database unavailable'
+                else:
+                    failed_rounds += 1
+                    if failed_rounds >= _EMERGENCY_BOOKKEEPING_ROUNDS:
+                        logger.error('Emergency recovery bookkeeping failed '
+                                     f'{failed_rounds} times; giving up: '
+                                     f'{detail}')
+                        break
+                    outcome = (f'failed ({failed_rounds}/'
+                               f'{_EMERGENCY_BOOKKEEPING_ROUNDS})')
+                delay = backoff.current_backoff()
+                logger.warning(f'Emergency recovery bookkeeping: {outcome} '
+                               f'(round {round_idx}; retrying in '
+                               f'{delay:.0f}s): {detail}')
+                await asyncio.sleep(delay)
         return ('(Also, emergency recovery was attempted but its '
                 'bookkeeping failed repeatedly.)')
 
     async def _release_launch_slot(self) -> None:
-        """Free this job's shared launching slot for the backoff.
+        """Free this job's shared launching slot.
+
+        Used once a job group has started, and before the emergency backoff.
 
         The launching slots are the in-memory ``starting`` set
         (LAUNCHES_PER_WORKER per worker). A job added at start_job time (or,
@@ -2995,7 +3876,10 @@ class JobController:
                            'emergency teardown (continuing recovery): '
                            f'{common_utils.format_exception(e)}')
 
-    async def _emergency_bookkeeping_job_group(self) -> bool:
+    async def _emergency_bookkeeping_job_group(self, error: Union[Exception,
+                                                                  SystemExit],
+                                               attempt: int,
+                                               max_attempts: int) -> bool:
         """Group-shape pre-retry bookkeeping.
 
         Returns True to retry the job loop immediately (no backoff): the
@@ -3016,9 +3900,11 @@ class JobController:
         # the group; an internal error should not be more destructive than
         # infrastructure failure. The symmetric reset is a two-line policy
         # flip here if experience disagrees.
-        # Known gap: no per-task RECOVERING event is emitted here, so
-        # events-based recovery metrics do not count group emergencies
-        # (the job-level budget columns still do).
+        # The attempt is recorded as one job-level event (task_id None):
+        # no member changes status, so there is no member transition to
+        # hang it on, and one row per attempt is what alerting expects.
+        # Each member's resume closes it from its own first answer
+        # (_run_job_group reads it as the member's latest event).
         # TODO(ishan): once gang admission for job groups lands, a group
         # whose admission barrier is still open should take the symmetric
         # reset (tear down all, reset to PENDING): mid-startup there is no
@@ -3042,6 +3928,29 @@ class JobController:
             logger.info(f'Job Group {self._job_id} is cancelling or terminal; '
                         'retrying the job loop to let it complete.')
             return True
+        if not self._emergency_event_emitted:
+            # Emit once per escaped error, so an outer-retry re-run does not
+            # append a duplicate. The status is the group's: RUNNING if any
+            # member runs, else the first member still in flight.
+            group_status = next(
+                (s for s in statuses
+                 if s == managed_job_state.ManagedJobStatus.RUNNING),
+                next((s for s in statuses if not s.is_terminal()),
+                     managed_job_state.ManagedJobStatus.RUNNING))
+            reason = (f'Unexpected controller error (emergency recovery '
+                      f'attempt {attempt}/{max_attempts}); the job group\'s '
+                      'members keep their status and their clusters and the '
+                      'controller re-attaches to each after the backoff: ' +
+                      common_utils.format_exception(error, use_bracket=True))
+            await managed_job_state.add_job_event_async(
+                self._job_id,
+                None,
+                group_status,
+                reason,
+                recovery_source=managed_job_state.RecoverySource.EMERGENCY)
+            self._emergency_event_emitted = True
+        logger.info(f'=== Emergency recovery: keeping job group {self._job_id} '
+                    'as is ===')
         return False
 
     async def _emergency_bookkeeping_latest_task(self, error: Union[Exception,
@@ -3051,10 +3960,22 @@ class JobController:
         """Single-job / chain-pipeline pre-retry bookkeeping.
 
         Exactly one task can be mid-flight in these shapes, so operate on
-        the latest task: mark it RECOVERING (recovery_source=EMERGENCY) and
-        tear its cluster down early (the retry force-relaunches it, so it
-        is doomed anyway — do not leave it running through a backoff of up
-        to 30 minutes).
+        the latest task, by its status:
+
+        - RUNNING: keep the task RUNNING and leave its cluster alone. The
+          error is evidence about the controller, not about the workload.
+          The retry re-attaches to the cluster the way a controller restart
+          does, and the monitor loop's own checks decide whether the job is
+          still alive; it relaunches only when the cluster fails them. The
+          emergency is still recorded on a job event (recovery_source=
+          EMERGENCY) so alerting and metrics see the episode.
+        - STARTING / RECOVERING (and any other non-terminal status): mark
+          it RECOVERING (recovery_source=EMERGENCY) and tear its cluster
+          down early. The task never reached RUNNING, or was already
+          relaunching, so whatever is on the cluster cannot be trusted and
+          the retry force-relaunches it; do not leave the doomed cluster
+          running through a backoff of up to 30 minutes.
+        - PENDING: untouched; the retry relaunches it fresh.
 
         Returns True to retry the job loop immediately (no backoff): the
         task is CANCELLING or terminal, so the resume logic owns completion.
@@ -3078,6 +3999,48 @@ class JobController:
             # PENDING-phase error is bounded and paced like any episode.
             logger.info(f'Job {self._job_id} task {task_id} is PENDING; '
                         'relaunching fresh after the emergency backoff.')
+        elif (cur_status in (managed_job_state.ManagedJobStatus.RUNNING,
+                             managed_job_state.ManagedJobStatus.WINDING_DOWN)
+              and attempt < max_attempts):
+            # The job is running on its cluster. Keep it that way: tearing
+            # the cluster down here would restart a healthy workload for
+            # every controller-side error (a database outage, a bug in the
+            # monitor loop), costing the job its progress since its last
+            # checkpoint and its GPUs, and the relaunch can preempt other
+            # jobs. The retry resumes the task as a controller restart would
+            # (_run_one_task: a RUNNING task re-attaches without forced
+            # recovery) and the monitor loop's job and cluster checks decide
+            # whether a relaunch is needed.
+            #
+            # The last attempt of an episode takes the relaunch path below
+            # instead: an error that recurs on every re-attach can be tied
+            # to the cluster or handle the controller keeps re-reading, and
+            # one relaunch is the only thing that can clear it before the
+            # budget runs out and the job fails.
+            if not self._emergency_event_emitted:
+                reason = (
+                    f'Unexpected controller error (emergency recovery '
+                    f'attempt {attempt}/{max_attempts}); the job keeps '
+                    'running on its cluster and the controller re-attaches '
+                    'after the backoff: ' +
+                    common_utils.format_exception(error, use_bracket=True))
+                recorded = await (
+                    managed_job_state.record_emergency_kept_running_async(
+                        self._job_id, task_id, reason=reason))
+                if not recorded:
+                    # The task stopped running since we looked (cancelled,
+                    # or finished by another writer). Those paths own the
+                    # task now; retry the job loop immediately so the
+                    # resume logic completes it.
+                    logger.info(f'Job {self._job_id} task {task_id} is no '
+                                'longer running; retrying the job loop to '
+                                'let it complete.')
+                    return True
+                self._emergency_event_emitted = True
+            logger.info(f'Job {self._job_id} task {task_id} is '
+                        f'{cur_status.value}; keeping its cluster. The retry '
+                        're-attaches and checks the job before deciding '
+                        'whether to relaunch.')
         else:
             # Mark the latest task RECOVERING (recovery_source=EMERGENCY on
             # the event). Emit the event only once per escaped error, so an
@@ -3110,11 +4073,11 @@ class JobController:
                 return True
 
             # 3. Tear down the task's cluster now (best-effort) instead of
-            # leaving it to the retry's forced recovery: the retry always
-            # relaunches from scratch, so the cluster is doomed anyway —
-            # don't leave it running (and billing) through a backoff that can
-            # be up to 30 minutes. terminate_cluster is idempotent and the
-            # retry's forced recovery runs the same cleanup again, so a
+            # leaving it to the retry's forced recovery: the retry relaunches
+            # a non-RUNNING task from scratch, so the cluster is doomed
+            # anyway — don't leave it running (and billing) through a backoff
+            # that can be up to 30 minutes. terminate_cluster is idempotent
+            # and the retry's forced recovery runs the same cleanup again, so a
             # failure here only delays the teardown. Pool jobs keep their
             # shared cluster (no dedicated cluster to tear down) — the
             # retry's forced recovery cancels the stale pool submission and
@@ -3142,14 +4105,17 @@ class JobController:
         """One round of the emergency-recovery bookkeeping.
 
         Sequence: spend one unit of the bounded retry budget (once per
-        escaped error, memoized), free the launching slot, mark the latest
-        task RECOVERING (recovery_source=EMERGENCY on the event; a PENDING
-        task is left untouched so the retry relaunches it fresh), tear the
-        cluster down after a runtime log-capture hook, and reset any stuck
-        launch-adjacent schedule state. Every step is idempotent so that the
-        outer retry in _handle_unexpected_error can safely re-run the whole
-        sequence after a transient failure without double-spending the
-        budget or duplicating the RECOVERING event.
+        escaped error, memoized), free the launching slot, run the
+        shape-specific bookkeeping (a RUNNING task keeps its status and its
+        cluster and only records the emergency on a job event; a STARTING
+        or RECOVERING task is marked RECOVERING with recovery_source=
+        EMERGENCY and has its cluster torn down after a runtime log-capture
+        hook; a PENDING task is left untouched so the retry relaunches it
+        fresh), and reset any stuck launch-adjacent schedule state. Every
+        step is idempotent so that the outer retry in
+        _handle_unexpected_error can safely re-run the whole sequence after
+        a transient failure without double-spending the budget or
+        duplicating the emergency event.
 
         Returns None to retry managing the job in place, or a failure note
         to fail the job (budget exhausted).
@@ -3190,7 +4156,8 @@ class JobController:
 
         # 2./3. Shape-specific bookkeeping (see each helper's docstring).
         if self._dag.is_job_group():
-            fast_retry = await self._emergency_bookkeeping_job_group()
+            fast_retry = await self._emergency_bookkeeping_job_group(
+                error, attempt, max_attempts)
         else:
             fast_retry = await self._emergency_bookkeeping_latest_task(
                 error, attempt, max_attempts)
@@ -3261,6 +4228,10 @@ class ControllerManager:
         # Global state for active jobs
         self.job_tasks: Dict[int, asyncio.Task] = {}
         self.starting: Set[int] = set()
+        # Cost units of each job this process claimed whose job loop has not
+        # finished; see _claimed_load. Must hold _job_tasks_lock when
+        # accessing (JobController receives it as starting_lock).
+        self.job_costs: Dict[int, int] = {}
 
         # Lock for synchronizing access to global state dictionary
         # Must always hold _job_tasks_lock when accessing the _starting_signal.
@@ -3276,6 +4247,11 @@ class ControllerManager:
         self._cancel_info: Dict[int, Tuple[bool, Optional[int]]] = {}
         self._cancel_info_lock = asyncio.Lock()
 
+        # Jobs this process has cancelled for exceeding a deadline, so the
+        # deadline loop does not cancel them again while they tear down.
+        # Must hold _job_tasks_lock when accessing.
+        self._deadline_cancelled: Set[int] = set()
+
         self._pid = os.getpid()
         self._pid_started_at = psutil.Process(self._pid).create_time()
 
@@ -3283,7 +4259,11 @@ class ControllerManager:
                        job_id: int,
                        pool: Optional[str] = None,
                        graceful: bool = False,
-                       graceful_timeout: Optional[int] = None):
+                       graceful_timeout: Optional[int] = None,
+                       fallback_dag: Optional['sky.Dag'] = None,
+                       fallback_pool_submission: Tuple[Optional[str],
+                                                       Optional[int]] = (None,
+                                                                         None)):
         """Clean up the cluster(s) and storages.
 
         (1) Clean up the succeeded task(s)' ephemeral storage. The storage has
@@ -3293,7 +4273,14 @@ class ControllerManager:
             happen when the task failed or cancelled. At most one cluster
             should be left when reaching here, as we currently only support
             chain DAGs, and only one task is executed at a time.
+
+        fallback_dag is used when the job's stored DAG YAML cannot be read
+        (its record is gone), so the clusters it names are still torn down;
+        fallback_pool_submission likewise stands in for the pool submission
+        that record held. A pool submission that is unknown either way is
+        reported as a cleanup failure rather than skipped.
         """
+        record_gone = False
         # Cleanup the HA recovery script first as it is possible that some error
         # was raised when we construct the task object (e.g.,
         # sky.exceptions.ResourcesUnavailableError).
@@ -3302,6 +4289,9 @@ class ControllerManager:
         def task_cleanup(task: 'sky.Task', job_id: int):
             assert task.name is not None, task
             error = None
+            # Named by the except handler below, which also catches errors
+            # raised before a pool job's worker is known.
+            cluster_name: Optional[str] = None
 
             try:
                 if task.metadata.get('batch_coordinator'):
@@ -3327,23 +4317,23 @@ class ControllerManager:
                 else:
                     pool_cluster_name, job_id_on_pool_cluster = (
                         managed_job_state.get_pool_submit_info(job_id))
+                    if record_gone and pool_cluster_name is None:
+                        # The record that held the submission is gone; use
+                        # the controller's copy, and never report a pool-side
+                        # job we cannot find as cancelled.
+                        pool_cluster_name, job_id_on_pool_cluster = (
+                            fallback_pool_submission)
+                        if pool_cluster_name is None:
+                            raise RuntimeError(
+                                f'The pool submission of job {job_id} is '
+                                'unknown: its record is gone. A job may still '
+                                f'be running on a worker of pool {pool!r}.')
                     if pool_cluster_name is not None:
                         cluster_name = pool_cluster_name
                         if job_id_on_pool_cluster is not None:
-                            try:
-                                core.cancel(cluster_name=cluster_name,
-                                            job_ids=[job_id_on_pool_cluster],
-                                            _try_cancel_if_cluster_is_init=True)
-                            except exceptions.ClusterDoesNotExist:
-                                # The pool worker is already gone (e.g. the
-                                # pool was torn down while the job was still
-                                # bound to it), so there is nothing to
-                                # cancel. Treat as cleaned up rather than
-                                # failing the job with a cleanup error.
-                                logger.info(
-                                    f'Pool worker {cluster_name} no longer '
-                                    'exists; skipping cancellation of the '
-                                    'pool submission.')
+                            _cancel_pool_submission(cluster_name,
+                                                    job_id_on_pool_cluster,
+                                                    job_id)
             except Exception as e:  # pylint: disable=broad-except
                 error = e
                 logger.warning(
@@ -3362,19 +4352,28 @@ class ControllerManager:
             # construct() auto-creates missing buckets, so if the user deletes
             # their bucket right after the job finishes (`sky storage delete`),
             # this cleanup would silently re-create and leak it.
+            # Each mount on its own: one that cannot be constructed must not
+            # keep the others from being torn down.
+            for storage in task.storage_mounts.values():
+                if storage.persistent:
+                    continue
+                try:
+                    storage.construct()
+                except (exceptions.StorageSpecError,
+                        exceptions.StorageError) as e:
+                    logger.warning(
+                        'Failed to construct storage object for teardown: '
+                        f'{e}\nThis may happen because storage construction '
+                        'already failed during launch, storage was deleted '
+                        'externally, credentials expired/changed, or network '
+                        'connectivity issues.')
             try:
-                for storage in task.storage_mounts.values():
-                    if not storage.persistent:
-                        storage.construct()
-            except (exceptions.StorageSpecError, exceptions.StorageError) as e:
-                logger.warning(
-                    f'Failed to construct storage object for teardown: {e}\n'
-                    'This may happen because storage construction already '
-                    'failed during launch, storage was deleted externally, '
-                    'credentials expired/changed, or network connectivity '
-                    'issues.')
-            try:
-                backend.teardown_ephemeral_storage(task)
+                # Deleting again is safe: a store already removed is skipped.
+                common_utils.retry(
+                    backend.teardown_ephemeral_storage,
+                    max_retries=_STORAGE_TEARDOWN_ATTEMPTS,
+                    initial_backoff=_STORAGE_TEARDOWN_INITIAL_BACKOFF_SECONDS)(
+                        task)
             except Exception as e:  # pylint: disable=broad-except
                 error = e
                 logger.warning(f'Failed to teardown ephemeral storage: {e}')
@@ -3402,7 +4401,21 @@ class ControllerManager:
             if error is not None:
                 raise error
 
-        dag = await asyncio.to_thread(_get_dag, job_id)
+        try:
+            dag = await asyncio.to_thread(_get_dag, job_id)
+        except RuntimeError as e:
+            # _get_dag raises RuntimeError when the stored YAML is gone,
+            # e.g. the job's record was deleted while the controller ran.
+            # The DAG the controller loaded at start still names the job's
+            # clusters: tear those down rather than leak them. A transient
+            # DB error is not a RuntimeError and is retried by the caller.
+            if fallback_dag is None:
+                raise
+            logger.warning(f'Cannot reload the DAG of job {job_id} '
+                           f'({common_utils.format_exception(e)}); cleaning '
+                           'up with the DAG loaded at controller start.')
+            dag = fallback_dag
+            record_gone = True
         error = None
         for task in dag.tasks:
             # most things in this function are blocking
@@ -3438,26 +4451,16 @@ class ControllerManager:
             job_id_on_cluster: Optional[int] = None) -> None:
         """Download logs for a single task from its cluster.
 
-        Looks up the cluster by name and downloads logs via the controller's
-        download_log_and_stream method. Skips gracefully if the cluster is
-        not found.
+        Looks up the cluster by name (without a workspace filter) and
+        downloads logs via the controller's download_log_and_stream method.
+        Skips gracefully if the cluster is not found.
         """
-        clusters = await asyncio.to_thread(
-            backend_utils.get_clusters,
-            cluster_names=[cluster_name],
-            refresh=common.StatusRefreshMode.NONE,
-            all_users=True,
-            _include_is_managed=True)
-
-        if not clusters:
+        found = await asyncio.to_thread(_download_logs_from_named_cluster,
+                                        controller, task_id, cluster_name,
+                                        job_id_on_cluster)
+        if not found:
             logger.info(f'Cluster {cluster_name} not found for job {job_id}, '
                         f'task {task_id}. Skipping log download.')
-            return
-
-        assert len(clusters) == 1, (clusters, cluster_name)
-        handle = clusters[0].get('handle')
-        await asyncio.to_thread(controller.download_log_and_stream, task_id,
-                                handle, job_id_on_cluster)
 
     async def _download_logs_for_cancelled_job(self, controller: JobController,
                                                job_id: int, task_ids: List[int],
@@ -3599,9 +4602,13 @@ class ControllerManager:
         graceful, graceful_timeout = False, None
         controller: Optional[JobController] = None
         try:
-            controller = JobController(job_id, self.starting,
+            controller = JobController(job_id,
+                                       self.starting,
                                        self._job_tasks_lock,
-                                       self._starting_signal, pool, job_rank)
+                                       self._starting_signal,
+                                       pool,
+                                       job_rank,
+                                       job_costs=self.job_costs)
             await controller.load_dag()
 
             async with self._job_tasks_lock:
@@ -3695,11 +4702,18 @@ class ControllerManager:
                     deadline=deadline)
 
             try:
-                await finalize_step(
-                    lambda _: self._cleanup(job_id,
-                                            pool=pool,
-                                            graceful=graceful,
-                                            graceful_timeout=graceful_timeout))
+                fallback_dag = (controller.loaded_dag
+                                if controller is not None else None)
+                fallback_pool_submission = (controller.pool_submission
+                                            if controller is not None else
+                                            (None, None))
+                await finalize_step(lambda _: self._cleanup(
+                    job_id,
+                    pool=pool,
+                    graceful=graceful,
+                    graceful_timeout=graceful_timeout,
+                    fallback_dag=fallback_dag,
+                    fallback_pool_submission=fallback_pool_submission))
                 logger.info(f'Cluster of managed job {job_id} has been cleaned '
                             'up.')
             except Exception as e:  # pylint: disable=broad-except
@@ -3767,46 +4781,42 @@ class ControllerManager:
 
         logger.info(f'Starting job {job_id} with log_file={log_file}')
 
+        cost_units = await self._claimed_cost_units(job_id, pool)
         async with self._job_tasks_lock:
             self.starting.add(job_id)
-        await create_background_task(self.run_job_loop(job_id, log_file, pool))
+            self.job_costs[job_id] = cost_units
+        task = await create_background_task(
+            self.run_job_loop(job_id, log_file, pool))
+        # Release the cost however the job loop ends, including when it fails
+        # before the job is added to job_tasks.
+        task.add_done_callback(lambda _: self.job_costs.pop(job_id, None))
 
         logger.info(f'Job {job_id} started successfully')
 
     async def cancel_job(self):
         """Cancel an existing job."""
         while True:
-            cancels = os.listdir(jobs_constants.CONSOLIDATED_SIGNAL_PATH)
+            # The signal directory may be on a network filesystem, where a
+            # call can take seconds. Every call on it runs in a thread of its
+            # own pool (see cancel_signal.in_thread), so it cannot stall the
+            # jobs of this process and does not wait for their blocking calls.
+            cancels = await cancel_signal.in_thread(
+                os.listdir, jobs_constants.CONSOLIDATED_SIGNAL_PATH)
             for cancel in cancels:
                 if not cancel.isdigit():
-                    # There maybe unexpected files that are written to the
-                    # signal directory. We for sure write filelocks to the
-                    # directory, so we need to skip.
-                    if not cancel.endswith('.lock'):
-                        logger.debug('Detected unexpected file in signal '
-                                     f'directory: {cancel}. Skipping...')
+                    # Not a signal: other files live in this directory too.
                     continue
                 async with self._job_tasks_lock:
                     job_id = int(cancel)
                     if job_id in self.job_tasks:
-                        logger.info(f'Cancelling job {job_id}')
-
                         task = self.job_tasks[job_id]
-
-                        signal_path = os.path.join(
-                            jobs_constants.CONSOLIDATED_SIGNAL_PATH, cancel)
-                        with filelock.FileLock(signal_path + '.lock'):
-                            try:
-                                content = pathlib.Path(signal_path).read_text(
-                                    encoding='utf-8').strip()
-                            except Exception as e:  # pylint: disable=broad-except
-                                content = ''
-                                logger.debug(
-                                    'Problem occurred when reading '
-                                    f'{signal_path}: '
-                                    f'{common_utils.format_exception(e)}')
-                            finally:
-                                os.remove(signal_path)
+                        content = await cancel_signal.in_thread(
+                            cancel_signal.take, job_id)
+                        if content is None:
+                            # The signal is gone since the directory was
+                            # listed.
+                            continue
+                        logger.info(f'Cancelling job {job_id}')
 
                         # Parse and store graceful cancel info before
                         # cancelling the task.
@@ -3819,6 +4829,195 @@ class ControllerManager:
                         logger.info(f'Job {job_id} cancelled successfully')
             await asyncio.sleep(15)
 
+    async def deadline_loop(self):
+        """Cancel the jobs of this process that exceed a deadline.
+
+        This is a loop of its own, not a check in the per-job monitor loop:
+        a job's coroutine blocks inside the strategy executor's launch() and
+        recover() for as long as they retry, which is exactly while
+        job.wait_for_scheduling_timeout matters.
+
+        Deadlines and clocks are read from the DB, so a process that adopts
+        an overdue job after a restart cancels it on its first check.
+        """
+        logger.info(f'Starting deadline loop for pid {self._pid}...')
+        while True:
+            try:
+                await self._check_deadlines(time.time())
+            except Exception as e:  # pylint: disable=broad-except
+                logger.error('Failed to check managed job deadlines: '
+                             f'{common_utils.format_exception(e)}')
+            await asyncio.sleep(_DEADLINE_CHECK_INTERVAL_SECONDS)
+
+    async def _check_deadlines(self, now: float) -> None:
+        """One pass of deadline_loop over the jobs this process runs."""
+        async with self._job_tasks_lock:
+            # Forget jobs that have left this process.
+            self._deadline_cancelled &= set(self.job_tasks)
+            job_ids = [
+                job_id for job_id, task in self.job_tasks.items()
+                if not task.done() and job_id not in self._deadline_cancelled
+            ]
+        if not job_ids:
+            return
+        rows_by_job = await (
+            managed_job_state.get_unfinished_task_deadline_rows_async(job_ids))
+        overdue: List[Tuple[float, int, int, _DeadlineBreach]] = []
+        for job_id in job_ids:
+            rows = rows_by_job.get(job_id)
+            if not rows:
+                continue
+            try:
+                if any(row['status'] ==
+                       managed_job_state.ManagedJobStatus.CANCELLING
+                       for row in rows):
+                    # Already being cancelled (e.g. by the user).
+                    continue
+                for row in rows:
+                    # Each task is held to its own deadlines; the first one
+                    # that is exceeded cancels the whole job.
+                    breach = _deadline_breach(row['specs'], row, now)
+                    if breach is not None:
+                        deadline = row['submitted_at'] + breach.limit_seconds
+                        overdue.append(
+                            (deadline, job_id, row['task_id'], breach))
+                        break
+            except Exception as e:  # pylint: disable=broad-except
+                logger.error(f'Failed to check the deadlines of job {job_id}: '
+                             f'{common_utils.format_exception(e)}')
+        # Earliest deadline first, then by job ID, so a job left for a later
+        # check is ahead of any that become overdue after it.
+        overdue.sort(key=lambda item: item[:2])
+        cancelled = 0
+        for i, (_, job_id, task_id, breach) in enumerate(overdue):
+            if cancelled >= _DEADLINE_CANCELS_PER_CHECK:
+                logger.info(f'{len(overdue) - i} overdue job(s) left for the '
+                            'next deadline check.')
+                break
+            try:
+                if await self._cancel_for_deadline(job_id, task_id, breach,
+                                                   now):
+                    cancelled += 1
+            except Exception as e:  # pylint: disable=broad-except
+                logger.error(f'Failed to cancel job {job_id} for its deadline: '
+                             f'{common_utils.format_exception(e)}')
+
+    async def _cancel_for_deadline(self, job_id: int, task_id: int,
+                                   breach: _DeadlineBreach, now: float) -> bool:
+        """Cancel a job that exceeded a deadline, as cancel_job() would.
+
+        The reason is recorded only if the deadline still holds in the DB
+        (see set_deadline_exceeded_async), so a task that started after its
+        row was read is not cancelled. A pending user cancel takes
+        precedence, so its graceful settings apply.
+
+        Returns:
+            Whether the job was cancelled.
+        """
+        if not await self._can_cancel_for_deadline(job_id):
+            return False
+        reason = breach.reason
+        logger.info(f'Cancelling job {job_id}: {reason}')
+        # Recorded like a cancel request (see CancelRequestInfo), so the
+        # queue's details column and the event log show why the job ended.
+        event_reason = managed_job_utils.CancelRequestInfo(
+            note=f'by the jobs controller: {reason}').event_reason()
+        assert event_reason is not None
+        recorded = await managed_job_state.set_deadline_exceeded_async(
+            job_id,
+            task_id,
+            kind=breach.kind,
+            limit_seconds=breach.limit_seconds,
+            now=now,
+            failure_reason=f'Cancelled: {reason}',
+            event_reason=event_reason)
+        if not recorded:
+            logger.info(f'Job {job_id} started, finished or is being '
+                        'cancelled; not cancelling it for its deadline.')
+            return False
+        async with self._job_tasks_lock:
+            task = self.job_tasks.get(job_id)
+            if task is None or task.done():
+                return False
+            async with self._cancel_info_lock:
+                if job_id in self._cancel_info:
+                    # A cancel signal arrived meanwhile and already cancelled
+                    # the task.
+                    return False
+                if await cancel_signal.in_thread(_has_pending_cancel_signal,
+                                                 job_id):
+                    # A user cancel arrived while the reason was recorded.
+                    # cancel_job() holds _job_tasks_lock while it applies a
+                    # signal, so it cannot be halfway through one here.
+                    logger.info(f'Job {job_id} has a pending cancel request; '
+                                'leaving it to that request.')
+                    return False
+                # A deadline is a hard limit: not graceful.
+                self._cancel_info[job_id] = (False, None)
+            task.cancel()
+            self._deadline_cancelled.add(job_id)
+            return True
+
+    async def _can_cancel_for_deadline(self, job_id: int) -> bool:
+        """Whether the job runs here and no cancel is applied or pending."""
+        async with self._job_tasks_lock:
+            task = self.job_tasks.get(job_id)
+            if task is None or task.done():
+                return False
+            async with self._cancel_info_lock:
+                if job_id in self._cancel_info:
+                    return False
+            if await cancel_signal.in_thread(_has_pending_cancel_signal,
+                                             job_id):
+                logger.debug(f'Job {job_id} has a pending cancel request; not '
+                             'cancelling it for its deadline.')
+                return False
+            return True
+
+    async def _claimed_cost_units(self, job_id: int,
+                                  pool: Optional[str]) -> int:
+        """The cost units a job counts for from the moment it is claimed.
+
+        A job claimed again, for example after a controller restart, may
+        already have its cluster up. It counts at that cluster's cost at once,
+        rather than in full until it resumes, so this process keeps claiming
+        while its jobs come back. Any other job counts in full until a launch
+        brings its cluster up (JobController._update_cost_units). Pool jobs
+        always count in full.
+        """
+        full = controller_utils.JOB_COST_UNITS
+        if pool is not None or not managed_job_runtime.is_registered():
+            return full
+        try:
+            task_name = await managed_job_state.get_launched_task_name_async(
+                job_id)
+            if task_name is None:
+                return full
+            cluster_name = managed_job_utils.generate_managed_job_cluster_name(
+                task_name, job_id)
+            return await asyncio.to_thread(_cluster_cost_units, cluster_name)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f'Failed to get the cost of claimed job {job_id}: '
+                           f'{common_utils.format_exception(e)}')
+            return full
+
+    def _claimed_load(self) -> Tuple[int, int]:
+        """The (jobs, cost units) this process holds against its job cap.
+
+        Caller must hold _job_tasks_lock. Counts every job this process claimed,
+        including one claimed but not added to job_tasks yet (its loop reads
+        its env file and loads its DAG first). A job whose task is done is not
+        counted while its loop cleans up.
+        """
+        jobs = units = 0
+        for job_id in self.job_costs.keys() | self.job_tasks.keys():
+            task = self.job_tasks.get(job_id)
+            if task is not None and task.done():
+                continue
+            jobs += 1
+            units += self.job_costs.get(job_id, controller_utils.JOB_COST_UNITS)
+        return jobs, units
+
     async def monitor_loop(self):
         """Monitor the job loop."""
         logger.info(f'Starting monitor loop for pid {self._pid}...')
@@ -3826,9 +5025,7 @@ class ControllerManager:
 
         while True:
             async with self._job_tasks_lock:
-                running_tasks = [
-                    task for task in self.job_tasks.values() if not task.done()
-                ]
+                running_jobs, running_units = self._claimed_load()
 
             async with self._job_tasks_lock:
                 starting_count = len(self.starting)
@@ -3838,7 +5035,9 @@ class ControllerManager:
                 metrics_lib.SKY_MANAGED_JOBS_CONTROLLER_STARTING_COUNT.labels(
                     pid=pid_str).set(starting_count)
                 metrics_lib.SKY_MANAGED_JOBS_CONTROLLER_RUNNING_COUNT.labels(
-                    pid=pid_str).set(len(running_tasks))
+                    pid=pid_str).set(running_jobs)
+                metrics_lib.SKY_MANAGED_JOBS_CONTROLLER_COST_UNITS.labels(
+                    pid=pid_str).set(running_units)
                 metrics_lib.SKY_MANAGED_JOBS_LIMIT_LAUNCHES_PER_WORKER.labels(
                     pid=pid_str).set(controller_utils.LAUNCHES_PER_WORKER)
 
@@ -3851,16 +5050,24 @@ class ControllerManager:
             # Normally, 200 jobs can run on each controller. But if we have a
             # ton of controllers, we need to limit the number of jobs that can
             # run on each controller, to achieve a total of 2000 jobs across all
-            # controllers.
+            # controllers. That share is counted in cost units, so cheaper jobs
+            # can run more of them, up to 200 jobs on this controller.
             max_jobs = min(controller_utils.MAX_JOBS_PER_WORKER,
                            (controller_utils.MAX_TOTAL_RUNNING_JOBS //
                             controller_utils.get_number_of_jobs_controllers()))
+            max_units = max_jobs * controller_utils.JOB_COST_UNITS
 
             if metrics_lib.METRICS_ENABLED:
                 metrics_lib.SKY_MANAGED_JOBS_CONTROLLER_MAX_JOBS.labels(
                     pid=pid_str).set(max_jobs)
+                metrics_lib.SKY_MANAGED_JOBS_CONTROLLER_MAX_COST_UNITS.labels(
+                    pid=pid_str).set(max_units)
 
-            if len(running_tasks) >= max_jobs:
+            # Claim while under the cap, whatever the next job costs: the claim
+            # order stays strictly by priority, and the cap is exceeded by
+            # less than one full job.
+            if (running_jobs >= controller_utils.MAX_JOBS_PER_WORKER or
+                    running_units >= max_units):
                 logger.info('Too many jobs running, waiting for 60 seconds')
                 await asyncio.sleep(60)
                 continue
@@ -3868,7 +5075,10 @@ class ControllerManager:
             # Check if there are any jobs that are waiting to launch
             try:
                 waiting_job = await managed_job_state.get_waiting_job_async(
-                    pid=self._pid, pid_started_at=self._pid_started_at)
+                    pid=self._pid,
+                    pid_started_at=self._pid_started_at,
+                    max_launching_jobs_per_user=(
+                        managed_job_utils.get_max_launching_jobs_per_user()))
             except Exception as e:  # pylint: disable=broad-except
                 logger.error(f'Failed to get waiting job: {e}')
                 await asyncio.sleep(5)
@@ -3883,13 +5093,11 @@ class ControllerManager:
             job_id = waiting_job['job_id']
             pool = waiting_job.get('pool', None)
 
-            cancels = os.listdir(jobs_constants.CONSOLIDATED_SIGNAL_PATH)
-            if str(job_id) in cancels:
+            if await cancel_signal.in_thread(cancel_signal.exists, job_id):
                 status = await managed_job_state.get_status_async(job_id)
                 if status == managed_job_state.ManagedJobStatus.PENDING:
                     logger.info(f'Job {job_id} cancelled')
-                    os.remove(f'{jobs_constants.CONSOLIDATED_SIGNAL_PATH}/'
-                              f'{job_id}')
+                    await cancel_signal.in_thread(cancel_signal.remove, job_id)
                     await managed_job_state.set_cancelling_async(
                         job_id=job_id,
                         callback_func=managed_job_utils.event_callback_func(
@@ -3911,6 +5119,10 @@ async def main(controller_uuid: str):
     plugins.load_plugins(
         plugins.ExtensionContext(context=plugins.PluginContext.CONTROLLER))
 
+    # Before any job context: read the server's own setting, not a job's
+    # submission-time config snapshot.
+    managed_job_utils.record_controller_event_callback_policy()
+
     controller = ControllerManager(controller_uuid)
 
     # Will happen multiple times, who cares though
@@ -3930,12 +5142,14 @@ async def main(controller_uuid: str):
     # Will loop forever, do it in the background
     cancel_job_task = asyncio.create_task(controller.cancel_job())
     monitor_loop_task = asyncio.create_task(controller.monitor_loop())
+    deadline_loop_task = asyncio.create_task(controller.deadline_loop())
     # Run the garbage collector in a dedicated daemon thread to avoid affecting
     # the main event loop.
     gc_thread = threading.Thread(target=log_gc.elect_for_log_gc, daemon=True)
     gc_thread.start()
     try:
-        await asyncio.gather(cancel_job_task, monitor_loop_task)
+        await asyncio.gather(cancel_job_task, monitor_loop_task,
+                             deadline_loop_task)
     except Exception as e:  # pylint: disable=broad-except
         logger.error(f'Controller server crashed: {e}')
         sys.exit(1)

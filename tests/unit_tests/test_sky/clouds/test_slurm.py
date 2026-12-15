@@ -1,5 +1,6 @@
 """Tests for Slurm cloud implementation."""
 
+import itertools
 import os
 from pathlib import Path
 import re
@@ -10,20 +11,29 @@ from unittest.mock import call
 from unittest.mock import patch
 import unittest.mock as mock
 
+import jsonschema
 import pytest
 
 from sky import clouds
 from sky import exceptions
 from sky import models
+from sky import optimizer
 from sky import resources as resources_lib
 from sky import skypilot_config
 from sky.adaptors import slurm
 from sky.backends import backend_utils
+from sky.catalog import slurm_catalog
 from sky.clouds import slurm as slurm_cloud
+from sky.provision import common
 from sky.provision.slurm import instance as slurm_instance
 from sky.provision.slurm import utils as slurm_utils
 from sky.skylet import constants
+from sky.utils import resources_utils
+from sky.utils import schemas
 from sky.utils import yaml_utils
+
+# Before any test patches it: some tests run the real check on a mocked client.
+_REAL_RELEASE_IF_REQUEST_KEPT = slurm_instance._release_if_request_kept
 
 
 class TestStopFeatureSupport:
@@ -63,6 +73,34 @@ class TestStopFeatureSupport:
 
 class TestGetSubmitUser:
 
+    @pytest.mark.parametrize('cluster_scoped', [False, True])
+    def test_mapped_user_with_plus(self, cluster_scoped):
+        mapping = {'alice@example.com': 'alice+lab'}
+        cluster_config = {'username_map': mapping} if cluster_scoped else {}
+        global_mapping = {} if cluster_scoped else mapping
+        config = {
+            'slurm': {
+                'submit_as_user': True,
+                'username_map': global_mapping,
+                'cluster_configs': {
+                    'my-cluster': cluster_config
+                },
+            }
+        }
+        jsonschema.validate(config, schemas.get_config_schema())
+        nested = {
+            ('slurm', 'username_map'): global_mapping,
+            ('slurm', 'cluster_configs', 'my-cluster'): cluster_config,
+        }
+        with patch.object(skypilot_config, 'get_nested',
+                          side_effect=lambda keys, **_: nested[keys]), \
+             patch.object(skypilot_config, 'get_effective_region_config',
+                          return_value=True), \
+             patch('sky.provision.slurm.utils.common_utils.get_current_user',
+                   return_value=models.User(id='human',
+                                            name='alice@example.com')):
+            assert slurm_utils.get_submit_user('my-cluster') == 'alice+lab'
+
     def test_config_is_server_managed(self):
         key = ('slurm', 'submit_as_user')
         assert key in constants.SKIPPED_CLIENT_OVERRIDE_KEYS
@@ -71,6 +109,7 @@ class TestGetSubmitUser:
         ('alice@example.com', 'alice'),
         ('alice', 'alice'),
         ('alice.ml@example.com', 'alice.ml'),
+        ('alice+ml@example.com', 'alice+ml'),
     ])
     @patch('sky.provision.slurm.utils.common_utils.get_current_user')
     @patch('sky.provision.slurm.utils.skypilot_config.'
@@ -97,7 +136,7 @@ class TestGetSubmitUser:
     @pytest.mark.parametrize('user_name', [
         '@example.com',
         'Alice@example.com',
-        'alice+ml@example.com',
+        'alice;ml@example.com',
         '-alice@example.com',
     ])
     @patch('sky.provision.slurm.utils.common_utils.get_current_user')
@@ -1372,19 +1411,51 @@ class TestProvisionTimeoutPassthrough:
     """Test that provision_timeout from provider_config is used in
     _create_virtual_instance."""
 
+    @pytest.fixture(autouse=True)
+    def held_job_check(self):
+        """Stub the held-job verification, which test_held_job_check.py
+        covers on its own; these tests are about the script and launch flow.
+        A test that needs the real check sets it as the stub's side effect.
+        """
+        with patch('sky.provision.slurm.instance._release_if_request_kept'
+                  ) as check:
+            yield check
+
+    @pytest.mark.parametrize('slurm_config,expected_intervals', [
+        ({}, (5, 60)),
+        ({
+            'poll_interval': 120
+        }, (120, 120)),
+        ({
+            'max_poll_interval': 2
+        }, (2, 2)),
+        ({
+            'poll_interval': 30,
+            'max_poll_interval': 10
+        }, (10, 10)),
+        ({
+            'poll_interval': 10,
+            'max_poll_interval': 300
+        }, (10, 300)),
+    ])
+    @patch('sky.provision.slurm.instance.skypilot_config.'
+           'get_effective_region_config')
     @patch('sky.provision.slurm.instance._wait_for_job_nodes')
     @patch('sky.provision.slurm.instance.slurm_utils.get_proctrack_type')
     @patch('sky.provision.slurm.instance.slurm_utils.get_partition_info')
     @patch('sky.provision.slurm.instance.slurm.SlurmClient')
     @patch('sky.provision.slurm.instance.command_runner.'
            'SlurmLoginNodeCommandRunner')
-    def test_default_timeout_passthrough(self, mock_ssh_runner,
-                                         mock_slurm_client,
-                                         mock_get_partition_info,
-                                         mock_get_proctrack_type,
-                                         mock_wait_for_job_nodes):
+    def test_default_timeout_passthrough(
+            self, mock_ssh_runner, mock_slurm_client, mock_get_partition_info,
+            mock_get_proctrack_type, mock_wait_for_job_nodes, mock_get_config,
+            slurm_config, expected_intervals):
         """When provider_config has provision_timeout (default 120s),
-        _wait_for_job_nodes receives that value."""
+        _wait_for_job_nodes receives that value, along with the polling
+        intervals resolved from the current config."""
+        mock_get_config.side_effect = (
+            lambda cloud, region, keys, default_value: slurm_config.get(
+                keys[0], default_value))
         from sky.adaptors.slurm import SlurmPartition
         from sky.provision import common
 
@@ -1444,9 +1515,365 @@ class TestProvisionTimeoutPassthrough:
         )
 
         mock_wait_for_job_nodes.assert_called_once_with(mock_client, mock.ANY,
-                                                        120, 'gpu', mock.ANY)
+                                                        120, 'gpu', mock.ANY,
+                                                        *expected_intervals)
         # get_job_nodes should be called without wait params
         mock_client.get_job_nodes.assert_called_once_with(mock.ANY)
+
+    @patch('sky.provision.slurm.instance._wait_for_job_nodes')
+    @patch('sky.provision.slurm.instance.slurm_utils.get_proctrack_type')
+    @patch('sky.provision.slurm.instance.slurm_utils.get_partition_info')
+    @patch('sky.provision.slurm.instance.slurm.SlurmClient')
+    @patch('sky.provision.slurm.instance.command_runner.'
+           'SlurmLoginNodeCommandRunner')
+    def test_job_is_submitted_held_and_verified_first(
+            self, mock_ssh_runner, mock_slurm_client, mock_get_partition_info,
+            mock_get_proctrack_type, mock_wait_for_job_nodes, held_job_check):
+        """The job is submitted held and verified before anything waits on
+        its allocation."""
+        mock_get_partition_info.return_value = slurm.SlurmPartition(
+            name='gpu',
+            is_default=False,
+            maxtime=7 * 24 * 60 * 60,
+            default_time=None)
+        mock_get_proctrack_type.return_value = 'cgroup'
+
+        mock_client = mock.MagicMock()
+        mock_client.query_jobs.return_value = []
+        mock_client.get_job_nodes.return_value = (['node1'], {
+            'node1': '10.0.0.5'
+        })
+        mock_slurm_client.return_value = mock_client
+
+        mock_runner = mock.MagicMock()
+        mock_runner.command_as_user.side_effect = shlex.join
+        mock_runner.run.side_effect = lambda cmd, **kwargs: (
+            (44, '', '')
+            if slurm_instance.SNAPSHOT_MANIFEST_FILENAME in cmd else
+            (0, '', ''))
+        mock_runner.get_remote_home_dir.return_value = '/home/testuser'
+        mock_ssh_runner.return_value = mock_runner
+
+        held_job_check.side_effect = (
+            lambda *args: mock_wait_for_job_nodes.assert_not_called())
+
+        config = common.ProvisionConfig(
+            provider_config={
+                'ssh': {
+                    'hostname': 'login.example.com',
+                    'port': '22',
+                    'user': 'testuser',
+                    'private_key': '/path/to/key',
+                },
+                'cluster': 'test-slurm',
+                'partition': 'gpu',
+                'provision_timeout': 120,
+                'sky_base_dir': '/home/testuser',
+            },
+            authentication_config={},
+            docker_config={},
+            node_config={
+                'cpus': 2,
+                'memory': 8,
+            },
+            count=1,
+            tags={},
+            resume_stopped_nodes=False,
+            ports_to_open_on_launch=None,
+        )
+
+        slurm_instance._create_virtual_instance(
+            region='us-west-2',
+            cluster_name='test-held',
+            cluster_name_on_cloud='test-held',
+            config=config,
+        )
+
+        mock_client.submit_job.assert_called_once_with('gpu',
+                                                       'test-held',
+                                                       mock.ANY,
+                                                       hold=True)
+        held_job_check.assert_called_once_with(
+            mock_client, mock_client.submit_job.return_value, 'test-held',
+            'gpu', 2, 1, 8, {})
+        mock_wait_for_job_nodes.assert_called_once()
+
+    @staticmethod
+    def _reuse_config():
+        return common.ProvisionConfig(
+            provider_config={
+                'ssh': {
+                    'hostname': 'login.example.com',
+                    'port': '22',
+                    'user': 'testuser',
+                    'private_key': '/path/to/key',
+                },
+                'cluster': 'test-slurm',
+                'partition': 'gpu',
+                'provision_timeout': 120,
+                'sky_base_dir': '/home/testuser',
+            },
+            authentication_config={},
+            docker_config={},
+            node_config={
+                'cpus': 2,
+                'memory': 8,
+            },
+            count=1,
+            tags={},
+            resume_stopped_nodes=False,
+            ports_to_open_on_launch=None,
+        )
+
+    @staticmethod
+    def _reuse_mocks(mock_ssh_runner, mock_slurm_client,
+                     mock_get_partition_info, mock_get_proctrack_type,
+                     existing_jobs, job_fields):
+        mock_get_partition_info.return_value = slurm.SlurmPartition(
+            name='gpu',
+            is_default=False,
+            maxtime=7 * 24 * 60 * 60,
+            default_time=None)
+        mock_get_proctrack_type.return_value = 'cgroup'
+
+        mock_client = mock.MagicMock()
+        mock_client.query_jobs.side_effect = (
+            lambda name, states: []
+            if states == ['completing'] else list(existing_jobs))
+        if isinstance(job_fields, Exception):
+            mock_client.get_job_fields.side_effect = job_fields
+        else:
+            mock_client.get_job_fields.return_value = job_fields
+        mock_client.submit_job.return_value = '78'
+        mock_client.get_job_nodes.return_value = (['node1'], {
+            'node1': '10.0.0.5'
+        })
+        mock_slurm_client.return_value = mock_client
+
+        mock_runner = mock.MagicMock()
+        mock_runner.command_as_user.side_effect = shlex.join
+        mock_runner.run.side_effect = lambda cmd, **kwargs: (
+            (44, '', '')
+            if slurm_instance.SNAPSHOT_MANIFEST_FILENAME in cmd else
+            (0, '', ''))
+        mock_runner.get_remote_home_dir.return_value = '/home/testuser'
+        mock_ssh_runner.return_value = mock_runner
+        return mock_client, mock_runner
+
+    # A job left under SkyPilot's submission hold: priority 0, user hold.
+    _LEFT_HELD_FIELDS = {
+        'JobId': '77',
+        'JobState': 'PENDING',
+        'Reason': 'JobHeldUser',
+        'Priority': '0',
+        'NumNodes': '1-1',
+        'CPUs/Task': '2',
+    }
+
+    def _launch(self, config=None):
+        return slurm_instance._create_virtual_instance(
+            region='us-west-2',
+            cluster_name='test-held',
+            cluster_name_on_cloud='test-held',
+            config=config or self._reuse_config(),
+        )
+
+    @pytest.mark.parametrize('reason', ['JobHeldUser', 'BadConstraints'])
+    @patch('sky.provision.slurm.instance._wait_for_job_ready')
+    @patch('sky.provision.slurm.instance._record_nodes_allocated')
+    @patch('sky.provision.slurm.instance._record_allocation')
+    @patch('sky.provision.slurm.instance._wait_for_job_nodes')
+    @patch('sky.provision.slurm.instance.slurm_utils.get_proctrack_type')
+    @patch('sky.provision.slurm.instance.slurm_utils.get_partition_info')
+    @patch('sky.provision.slurm.instance.slurm.SlurmClient')
+    @patch('sky.provision.slurm.instance.command_runner.'
+           'SlurmLoginNodeCommandRunner')
+    def test_reused_job_left_held_is_cancelled_and_resubmitted(
+            self, mock_ssh_runner, mock_slurm_client, mock_get_partition_info,
+            mock_get_proctrack_type, mock_wait_for_job_nodes,
+            mock_record_allocation, mock_record_nodes_allocated,
+            mock_wait_for_job_ready, held_job_check, reason):
+        """A job an earlier launch left held never ran. It is cancelled and,
+        once Slurm no longer lists it, a new job is submitted held, checked
+        and waited for, batch script readiness included, in the same
+        attempt."""
+        del mock_record_nodes_allocated
+        mock_client, mock_runner = self._reuse_mocks(
+            mock_ssh_runner, mock_slurm_client, mock_get_partition_info,
+            mock_get_proctrack_type, ['77'],
+            dict(self._LEFT_HELD_FIELDS, Reason=reason))
+        active = ['77']
+        mock_client.query_jobs.side_effect = (
+            lambda name, states: []
+            if states == ['completing'] else list(active))
+        mock_client.cancel_job.side_effect = active.remove
+
+        record = self._launch()
+
+        mock_client.cancel_job.assert_called_once_with('77')
+        mock_client.release_job.assert_not_called()
+        mock_client.submit_job.assert_called_once_with('gpu',
+                                                       'test-held',
+                                                       mock.ANY,
+                                                       hold=True)
+        held_job_check.assert_called_once_with(mock_client, '78', 'test-held',
+                                               'gpu', 2, 1, 8, {})
+        mock_record_allocation.assert_called_once_with('test-held',
+                                                       'test-slurm', '78')
+        mock_wait_for_job_nodes.assert_called_once_with(mock_client, '78', 120,
+                                                        'gpu', mock.ANY, 5, 60)
+        mock_wait_for_job_ready.assert_called_once_with(
+            mock_runner, mock_client, '78',
+            '/home/testuser/.sky_clusters/test-held/.sky_sbatch_ready',
+            '/home/testuser/.sky_provision/slurm-78.out')
+        assert record.created_instance_ids == [
+            slurm_utils.instance_id('78', 'node1')
+        ]
+
+    @pytest.mark.parametrize('cancel_fails', [True, False])
+    @patch('sky.provision.slurm.instance.time.sleep')
+    @patch('sky.provision.slurm.instance.time.time')
+    @patch('sky.provision.slurm.instance._wait_for_job_ready')
+    @patch('sky.provision.slurm.instance._record_allocation')
+    @patch('sky.provision.slurm.instance._wait_for_job_nodes')
+    @patch('sky.provision.slurm.instance.slurm_utils.get_proctrack_type')
+    @patch('sky.provision.slurm.instance.slurm_utils.get_partition_info')
+    @patch('sky.provision.slurm.instance.slurm.SlurmClient')
+    @patch('sky.provision.slurm.instance.command_runner.'
+           'SlurmLoginNodeCommandRunner')
+    def test_reused_job_left_held_that_stays_is_retryable(
+            self, mock_ssh_runner, mock_slurm_client, mock_get_partition_info,
+            mock_get_proctrack_type, mock_wait_for_job_nodes,
+            mock_record_allocation, mock_wait_for_job_ready, mock_time,
+            mock_sleep, held_job_check, cancel_fails):
+        """If that job cannot be cancelled, or Slurm still lists it after the
+        termination timeout, no job with the same name is submitted beside
+        it: the attempt fails retryably, saying what to run."""
+        del mock_sleep
+        mock_client, _ = self._reuse_mocks(mock_ssh_runner, mock_slurm_client,
+                                           mock_get_partition_info,
+                                           mock_get_proctrack_type, ['77'],
+                                           dict(self._LEFT_HELD_FIELDS))
+        if cancel_fails:
+            mock_client.cancel_job.side_effect = RuntimeError('ssh down')
+        timeout = slurm_instance._JOB_TERMINATION_TIMEOUT_SECONDS
+        # Every clock read is a second later.
+        mock_time.side_effect = itertools.count()
+
+        with pytest.raises(RuntimeError) as e:
+            self._launch()
+
+        assert not isinstance(e.value, exceptions.ProvisionUnsupportedError)
+        message = str(e.value)
+        assert 'Slurm job 77' in message
+        assert 'left held by an earlier launch' in message
+        if cancel_fails:
+            assert 'could not be cancelled and is still held' in message
+            assert 'scancel 77' in message
+        else:
+            assert f'still lists it {timeout}s later' in message
+            assert 'squeue -j 77' in message
+        mock_client.cancel_job.assert_called_once_with('77')
+        held_job_check.assert_not_called()
+        mock_client.release_job.assert_not_called()
+        mock_client.submit_job.assert_not_called()
+        mock_record_allocation.assert_not_called()
+        mock_wait_for_job_nodes.assert_not_called()
+        mock_wait_for_job_ready.assert_not_called()
+
+    @pytest.mark.parametrize('job_fields', [
+        {
+            'JobState': 'RUNNING',
+            'Reason': 'None'
+        },
+        {
+            'JobState': 'CONFIGURING',
+            'Reason': 'None'
+        },
+        {
+            'JobState': 'PENDING',
+            'Reason': 'Resources'
+        },
+        {
+            'JobState': 'PENDING',
+            'Reason': 'JobHeldAdmin'
+        },
+        RuntimeError('ssh down'),
+    ])
+    @patch('sky.provision.slurm.instance._wait_for_job_ready')
+    @patch('sky.provision.slurm.instance._record_nodes_allocated')
+    @patch('sky.provision.slurm.instance._record_allocation')
+    @patch('sky.provision.slurm.instance._wait_for_job_nodes')
+    @patch('sky.provision.slurm.instance.slurm_utils.get_proctrack_type')
+    @patch('sky.provision.slurm.instance.slurm_utils.get_partition_info')
+    @patch('sky.provision.slurm.instance.slurm.SlurmClient')
+    @patch('sky.provision.slurm.instance.command_runner.'
+           'SlurmLoginNodeCommandRunner')
+    def test_reused_job_not_left_held_is_waited_on_as_before(
+            self, mock_ssh_runner, mock_slurm_client, mock_get_partition_info,
+            mock_get_proctrack_type, mock_wait_for_job_nodes,
+            mock_record_allocation, mock_record_nodes_allocated,
+            mock_wait_for_job_ready, held_job_check, job_fields):
+        """Any other reused job is waited on for nodes only, as before."""
+        del mock_record_allocation, mock_record_nodes_allocated
+        mock_client, _ = self._reuse_mocks(mock_ssh_runner, mock_slurm_client,
+                                           mock_get_partition_info,
+                                           mock_get_proctrack_type, ['77'],
+                                           job_fields)
+
+        record = self._launch()
+
+        held_job_check.assert_not_called()
+        mock_client.release_job.assert_not_called()
+        mock_client.cancel_job.assert_not_called()
+        mock_client.submit_job.assert_not_called()
+        mock_ssh_runner.assert_not_called()
+        mock_wait_for_job_nodes.assert_called_once_with(mock_client, '77', 120,
+                                                        'gpu', mock.ANY, 5, 60)
+        mock_wait_for_job_ready.assert_not_called()
+        assert record.head_instance_id == slurm_utils.instance_id('77', 'node1')
+        assert record.created_instance_ids == []
+
+    @patch('sky.provision.slurm.instance._wait_for_job_ready')
+    @patch('sky.provision.slurm.instance._record_nodes_allocated')
+    @patch('sky.provision.slurm.instance._record_allocation')
+    @patch('sky.provision.slurm.instance._wait_for_job_nodes')
+    @patch('sky.provision.slurm.instance.slurm_utils.get_proctrack_type')
+    @patch('sky.provision.slurm.instance.slurm_utils.get_partition_info')
+    @patch('sky.provision.slurm.instance.slurm.SlurmClient')
+    @patch('sky.provision.slurm.instance.command_runner.'
+           'SlurmLoginNodeCommandRunner')
+    def test_new_job_with_changed_shape_is_refused_before_any_wait(
+            self, mock_ssh_runner, mock_slurm_client, mock_get_partition_info,
+            mock_get_proctrack_type, mock_wait_for_job_nodes,
+            mock_record_allocation, mock_record_nodes_allocated,
+            mock_wait_for_job_ready, held_job_check):
+        """A new job whose shape Slurm changed is cancelled and the refusal
+        reaches the caller; nothing is recorded or waited on."""
+        held_job_check.side_effect = _REAL_RELEASE_IF_REQUEST_KEPT
+        mock_client, _ = self._reuse_mocks(
+            mock_ssh_runner, mock_slurm_client, mock_get_partition_info,
+            mock_get_proctrack_type, [],
+            dict(self._LEFT_HELD_FIELDS, **{
+                'JobId': '78',
+                'CPUs/Task': '4'
+            }))
+
+        with pytest.raises(exceptions.ProvisionUnsupportedError) as e:
+            self._launch()
+
+        assert '4 CPUs per task instead of the 2 requested' in str(e.value)
+        assert 'Slurm job 78 was cancelled before it started.' in str(e.value)
+        mock_client.submit_job.assert_called_once_with('gpu',
+                                                       'test-held',
+                                                       mock.ANY,
+                                                       hold=True)
+        mock_client.cancel_job.assert_called_once_with('78')
+        mock_client.release_job.assert_not_called()
+        mock_record_allocation.assert_not_called()
+        mock_record_nodes_allocated.assert_not_called()
+        mock_wait_for_job_nodes.assert_not_called()
+        mock_wait_for_job_ready.assert_not_called()
 
     @patch('sky.provision.slurm.instance._wait_for_job_nodes')
     @patch('sky.provision.slurm.instance.slurm_utils.get_proctrack_type')
@@ -1520,13 +1947,23 @@ class TestProvisionTimeoutPassthrough:
 
         # provision_timeout=120 should be passed to _wait_for_job_nodes
         mock_wait_for_job_nodes.assert_called_once_with(mock_client, mock.ANY,
-                                                        120, 'gpu', mock.ANY)
+                                                        120, 'gpu', mock.ANY, 5,
+                                                        60)
         # get_job_nodes should be called without wait params
         mock_client.get_job_nodes.assert_called_once_with(mock.ANY)
 
 
 class TestCreateVirtualInstance:
     """Test slurm_instance._create_virtual_instance() script generation."""
+
+    @pytest.fixture(autouse=True)
+    def held_job_check(self):
+        """Stub the held-job verification, which test_held_job_check.py
+        covers on its own; these tests are about the script and launch flow.
+        """
+        with patch('sky.provision.slurm.instance._release_if_request_kept'
+                  ) as check:
+            yield check
 
     def _setup_mocks(self, mock_ssh_runner, mock_slurm_client,
                      mock_get_partition_info, partition_name):
@@ -1595,6 +2032,35 @@ class TestCreateVirtualInstance:
             assert 'rank0.sqsh' not in script
             assert not any('.sky_snapshots/' in str(call.args[0])
                            for call in runner.run.call_args_list)
+
+    @patch('sky.provision.slurm.instance._wait_for_job_nodes')
+    @patch('sky.provision.slurm.instance.slurm_utils.get_proctrack_type')
+    @patch('sky.provision.slurm.instance.slurm_utils.get_partition_info')
+    @patch('sky.provision.slurm.instance.slurm.SlurmClient')
+    @patch('sky.provision.slurm.instance.command_runner.'
+           'SlurmLoginNodeCommandRunner')
+    def test_configuring_allocation_is_reused(self, mock_ssh_runner,
+                                              mock_slurm_client,
+                                              mock_get_partition_info,
+                                              mock_get_proctrack_type,
+                                              mock_wait_for_job_nodes):
+        self._setup_mocks(mock_ssh_runner, mock_slurm_client,
+                          mock_get_partition_info, 'cpus')
+        mock_get_proctrack_type.return_value = 'cgroup'
+        client = mock_slurm_client.return_value
+        client.query_jobs.side_effect = (lambda name, states: ['42']
+                                         if 'configuring' in states else [])
+
+        record = slurm_instance._create_virtual_instance(
+            region='us-west-2',
+            cluster_name='test-cluster',
+            cluster_name_on_cloud='test-cluster',
+            config=self._make_non_container_config(2),
+        )
+
+        client.submit_job.assert_not_called()
+        mock_wait_for_job_nodes.assert_called_once()
+        assert record.head_instance_id == slurm_utils.instance_id('42', 'node1')
 
     @patch('sky.provision.slurm.instance._wait_for_job_nodes')
     @patch('sky.provision.slurm.instance.slurm_utils.get_proctrack_type')
@@ -1716,6 +2182,49 @@ srun() {{
                                 text=True,
                                 check=False)
         assert result.returncode == exit_code, result.stderr
+
+    @pytest.mark.parametrize('remove_rc', [0, 1])
+    def test_container_launch_removes_stale_container_first(
+            self, tmp_path, remove_rc):
+        script = (SBATCH_TESTDATA_DIR / 'containers.sh').read_text()
+        start = script.index("srun --overlap --unbuffered --nodes=1 "
+                             "--ntasks-per-node=1 bash -c 'while")
+        end = script.index('CONTAINER_PIDS+=("$!")', start)
+        launch = script[start:end]
+        log = tmp_path / 'calls.log'
+        fake_bin = tmp_path / 'bin'
+        fake_bin.mkdir()
+        (fake_bin / 'enroot').write_text(
+            '#!/bin/bash\n'
+            'case "$1" in\n'
+            '  list) echo pyxis_test-cluster ;;\n'
+            f'  remove) echo "remove $3" >> {log}; exit {remove_rc} ;;\n'
+            'esac\n')
+        os.chmod(fake_bin / 'enroot', 0o755)
+        stub = f"""
+srun() {{
+    case "$*" in
+        *--container-name=*) echo create >> {log} ;;
+        *) bash -c "${{@: -1}}" ;;
+    esac
+}}
+"""
+        result = subprocess.run(
+            ['bash', '-c', stub + launch + '\nwait'],
+            env={
+                **os.environ, 'PATH': f'{fake_bin}:{os.environ["PATH"]}'
+            },
+            capture_output=True,
+            text=True,
+            check=False)
+        calls = log.read_text().splitlines()
+        if remove_rc == 0:
+            assert result.returncode == 0, result.stderr
+            assert calls == ['remove pyxis_test-cluster', 'create']
+        else:
+            assert result.returncode == 1
+            assert calls == ['remove pyxis_test-cluster']
+            assert 'Failed to remove stale container' in result.stderr
 
     def _run_and_capture_script(self, cluster_name, config) -> str:
         """Run _create_virtual_instance and capture the generated script."""
@@ -1876,7 +2385,7 @@ srun() {{
             '/home/testuser/.sky_clusters/test-cluster', preserve_logs=True)
         submitted = {}
 
-        def check_submit(partition, cluster_name, tgt_path):
+        def check_submit(partition, cluster_name, tgt_path, hold=False):
             del partition, cluster_name, tgt_path
             submitted['cleanup_seen'] = any(
                 call.args[0] == cleanup_script
@@ -2083,7 +2592,8 @@ srun() {{
         script = self._run_and_capture_script(cluster_name, config)
 
         mock_validate_files.assert_called_once()
-        assert 'mapfile -t SKY_NODES' in script
+        assert ('mapfile -t SKY_NODES < <(scontrol show hostnames '
+                '"$(squeue -h --jobs "$SLURM_JOB_ID" -o %N)")') in script
         assert '-w "${SKY_NODES[0]}"' in script
         assert '-w "${SKY_NODES[1]}"' in script
         assert f'--container-image={generation_dir}/rank0.sqsh' in script
@@ -2194,21 +2704,21 @@ srun() {{
         config = self._make_non_container_config(cpus=2)
         script = self._run_and_capture_script('test-keeper', config)
 
-        keeper_idx = script.index(
-            '( while true; do srun --overlap --jobid=$SLURM_JOB_ID '
-            '--nodes=1 --ntasks=1 --job-name=sky-skylet-keeper '
-            '--nodelist=$SKY_HEAD_NODE')
+        keeper_idx = script.index('( while true; do SKY_HEAD_NODE=')
         anchor_idx = script.rindex('sleep infinity\n')
         # The keeper is backgrounded before the allocation-lifetime anchor.
         assert keeper_idx < anchor_idx
         keeper_line = script[keeper_idx:script.index('\n', keeper_idx)]
+        assert ('srun --overlap --jobid=$SLURM_JOB_ID --nodes=1 --ntasks=1 '
+                '--job-name=sky-skylet-keeper --nodelist=$SKY_HEAD_NODE'
+               ) in keeper_line
         # Outer retry loop: the batch script restarts the step itself.
         assert keeper_line.endswith('sleep 5; done ) &')
         # Head node is resolved in-script from the allocation.
-        head_idx = script.index(
-            'SKY_HEAD_NODE=$(scontrol show hostnames "$SLURM_JOB_NODELIST" '
-            '| head -n1)')
-        assert head_idx < keeper_idx
+        # The head node is resolved inside the retry loop, like get_job_nodes().
+        assert ('SKY_HEAD_NODE=$(scontrol show hostnames '
+                '"$(squeue -h --jobs "$SLURM_JOB_ID" -o %N)" | head -n1); '
+                '[ -n "$SKY_HEAD_NODE" ] && srun') in keeper_line
         # The loop runs the start spec from the runtime dir, foreground.
         assert constants.SKYLET_START_FILE in keeper_line
         assert 'while true; do' in keeper_line
@@ -2264,13 +2774,13 @@ srun() {{
         )
         script = self._run_and_capture_script('test-keeper-ctr', config)
 
-        keeper_idx = script.index(
-            '( while true; do srun --overlap --jobid=$SLURM_JOB_ID '
-            '--nodes=1 --ntasks=1 --job-name=sky-skylet-keeper '
-            '--nodelist=$SKY_HEAD_NODE')
+        keeper_idx = script.index('( while true; do SKY_HEAD_NODE=')
         anchor_idx = script.rindex('\nwait -n "${CONTAINER_PIDS[@]}"\n')
         assert keeper_idx < anchor_idx
         keeper_line = script[keeper_idx:script.index('\n', keeper_idx)]
+        assert ('srun --overlap --jobid=$SLURM_JOB_ID --nodes=1 --ntasks=1 '
+                '--job-name=sky-skylet-keeper --nodelist=$SKY_HEAD_NODE'
+               ) in keeper_line
         # The keeper never attaches the container: Slurm CLIs are host-only.
         assert '--container-name' not in keeper_line
         assert '--container-remap-root' not in keeper_line
@@ -2776,3 +3286,105 @@ class TestSlurmQuotaConfig:
                                           },
                                       })
         assert result == {'qos': 'task-qos', 'account': 'task-account'}
+
+
+class TestNamesLimitedToAllowedClusters:
+    """Errors, hints and probes must stay within allowed_clusters, so a
+    caller never learns about clusters outside it."""
+
+    @pytest.fixture(autouse=True)
+    def _clusters(self):
+        with patch('sky.provision.slurm.utils.get_all_slurm_cluster_names',
+                   return_value=['cl-a', 'cl-b']), \
+             patch('sky.skypilot_config.get_workspace_cloud',
+                   return_value={'allowed_clusters': ['cl-a']}), \
+             patch('sky.provision.slurm.utils.get_partitions',
+                   return_value=['secret-part']) as get_partitions, \
+             patch('sky.provision.slurm.utils.is_memory_scheduling_enabled',
+                   return_value=True) as probe:
+            self.get_partitions = get_partitions
+            self.probe = probe
+            yield
+
+    def _probed(self):
+        return [c.args[0] for c in self.probe.call_args_list]
+
+    def test_unknown_cluster_lists_only_allowed(self):
+        with pytest.raises(ValueError) as e:
+            slurm_cloud.Slurm().validate_region_zone('typo-cl', None)
+        assert 'cl-a' in str(e.value)
+        assert 'cl-b' not in str(e.value)
+
+    def test_partitions_not_probed_for_cluster_outside_allowed(self):
+        # Existing clusters there must still load, so this does not raise.
+        assert slurm_cloud.Slurm().validate_region_zone(
+            'cl-b', 'typo-part') == ('cl-b', 'typo-part')
+        self.get_partitions.assert_not_called()
+
+    def test_partitions_listed_for_allowed_cluster(self):
+        with pytest.raises(ValueError) as e:
+            slurm_cloud.Slurm().validate_region_zone('cl-a', 'typo-part')
+        assert 'secret-part' in str(e.value)
+
+    @pytest.mark.parametrize('region,shown', [('cl-a', True), ('cl-b', False)])
+    def test_gpu_partition_map_hint_only_for_allowed(self, region, shown):
+        itype = slurm_utils.SlurmInstanceType(4, 16, 1, 'H100').name
+        with patch('sky.provision.slurm.utils.lookup_gpu_partition_map',
+                   return_value=['h100-part']):
+            hint = slurm_cloud.Slurm._gpu_partition_map_hint(itype, region)
+        assert ('secret-part' in (hint or '')) == shown
+
+    def test_memory_hint_probes_only_allowed(self):
+        with patch('sky.provision.slurm.utils.get_slurm_nodes_info',
+                   return_value=[]):
+            slurm_cloud.Slurm._get_memory_hint(mock.MagicMock(memory='8'))
+        assert self._probed() == ['cl-a']
+
+    @pytest.mark.parametrize('region,probed', [(None, ['cl-a']),
+                                               ('cl-a', ['cl-a']),
+                                               ('cl-b', [])])
+    def test_default_instance_type_probes_only_allowed(self, region, probed):
+        slurm_catalog.get_default_instance_type(region=region)
+        assert self._probed() == probed
+
+
+def test_memory_hint_names_clusters_in_sorted_order():
+    # With allowed_clusters unset or 'all', the allowed list is built from a
+    # set and its order varies between processes; the hint must not.
+    with patch.object(slurm_cloud.Slurm,
+                      'existing_allowed_clusters',
+                      return_value=['cl-c', 'cl-a', 'cl-b']), \
+         patch('sky.provision.slurm.utils.is_memory_scheduling_enabled',
+               return_value=False):
+        hint = slurm_cloud.Slurm._get_memory_hint(mock.MagicMock(memory='8'))
+    assert "Cluster 'cl-a'" in hint
+
+
+class TestRefusedPartitionFailover:
+    """A refused partition is filtered out on re-optimization.
+
+    Slurm's partitions are its zones and optimize_by_zone() is True, so the
+    optimizer makes one candidate per partition. Failover blocks the refused
+    candidate (pinned to its partition), and the optimizer's own filter then
+    leaves the next partition. This drives those two real pieces; the full
+    optimizer needs a catalog and cluster access.
+    """
+
+    def test_refused_partition_is_filtered_and_the_next_one_remains(self):
+        region = clouds.Region('mycluster')
+        region.set_zones([clouds.Zone('a'), clouds.Zone('b')])
+        with patch.object(slurm_cloud.Slurm,
+                          'validate_region_zone',
+                          side_effect=lambda region, zone: (region, zone)), \
+                patch.object(slurm_cloud.Slurm, 'regions_with_offering',
+                             return_value=[region]):
+            requested = resources_lib.Resources(infra='slurm/mycluster',
+                                                instance_type='4CPU--16GB')
+            candidates = resources_utils.make_launchables_for_valid_region_zones(
+                requested)
+            assert [c.zone for c in candidates] == ['a', 'b']
+            # What failover blocks when partition a refuses: that candidate.
+            refused = candidates[0]
+            remaining = optimizer._filter_out_blocked_launchable_resources(  # pylint: disable=protected-access
+                candidates, {refused})
+        assert [c.zone for c in remaining] == ['b']

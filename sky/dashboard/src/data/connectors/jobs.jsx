@@ -12,7 +12,8 @@ import {
 } from '@/data/connectors/constants';
 import dashboardCache from '@/lib/cache';
 import jobsCacheManager from '@/lib/jobs-cache-manager';
-import { apiClient } from './client';
+import { apiClient, getCurrentUserInfo } from './client';
+import { fetchResult } from './syncCalls';
 import { trackJobAction } from '@/lib/analytics';
 import { applyEnhancements } from '@/plugins/dataEnhancement';
 
@@ -58,6 +59,8 @@ function getJobsPaginationFetch() {
 
 // Configuration
 const DEFAULT_TAIL_LINES = 5000;
+// The job page requests all fields: the task YAML, entrypoint and links are
+// shown only there, so the lists leave them out.
 const DEFAULT_FIELDS = [
   'job_id',
   '_job_id',
@@ -79,12 +82,9 @@ const DEFAULT_FIELDS = [
   'pool_hash',
   'details',
   'failure_reason',
-  'user_yaml',
-  'entrypoint',
   'is_job_group',
   'execution',
   'is_primary_in_job_group',
-  'links',
   'is_batch',
   'batch_total_batches',
   'batch_completed_batches',
@@ -188,18 +188,13 @@ export async function getManagedJobs(options = {}) {
       }
     }
 
-    const response = await apiClient.post(`/jobs/queue/v2`, body);
-    if (!response.ok) {
-      const msg = `Failed to get managed jobs with status ${response.status}`;
-      throw new Error(msg);
-    }
-    const id = response.headers.get('X-Skypilot-Request-ID');
-    // Handle empty request ID
-    if (!id) {
-      const msg = 'No request ID received from server for managed jobs';
-      throw new Error(msg);
-    }
-    const fetchedData = await apiClient.get(`/api/get?request_id=${id}`);
+    // Answered as a sync call only with a limit within the server's maximum.
+    const fetchedData = await fetchResult(
+      '/jobs/queue/v2',
+      (headers) => apiClient.post(`/jobs/queue/v2`, body, { headers }),
+      apiClient.get,
+      { limit: body.limit ?? null }
+    );
     let errorMessage = fetchedData.statusText;
     // Recorded rather than thrown from inside the parse below: a throw there
     // lands in that block's own catch and is reported as a parse failure.
@@ -348,6 +343,7 @@ export async function getManagedJobs(options = {}) {
         job_duration: job.job_duration,
         total_duration: total_duration,
         workspace: job.workspace,
+        workspace_name: job.workspace_name || job.workspace,
         status: job.status,
         requested_resources: job.resources,
         resources_str: cluster_resources,
@@ -371,6 +367,9 @@ export async function getManagedJobs(options = {}) {
           ? new Date(job.submitted_at * 1000)
           : null,
         started_at: job.start_at ? new Date(job.start_at * 1000) : null,
+        // Epoch seconds for Telemetry absolute from/to on finished jobs.
+        start_at: job.start_at ?? null,
+        end_at: job.end_at ?? null,
         events: events,
         dag_yaml: job.user_yaml,
         entrypoint: job.entrypoint,
@@ -1087,14 +1086,10 @@ export async function handleJobAction(action, jobId, cluster) {
 async function downloadLogsWithRetry(body, maxAttempts = 30) {
   // Step 1: dispatch the request and grab its server-side ID.
   const baseUrl = window.location.origin;
-  const userInfo = await (async () => {
-    // Mirror what apiClient.fetch does — the env_vars path matters.
-    const r = await fetch(`${baseUrl}/internal/dashboard/users/role`).catch(
-      () => null
-    );
-    if (r && r.ok) return r.json();
-    return { id: 'local', name: 'local' };
-  })();
+  // Mirror what apiClient.fetch does — the env_vars path matters. Routed
+  // through the shared getCurrentUserInfo() cache so the download button
+  // does not add its own /users/role round trip.
+  const userInfo = await getCurrentUserInfo();
   const dispatch = await fetch(`${baseUrl}${ENDPOINT}/jobs/download_logs`, {
     method: 'POST',
     headers: {

@@ -3,9 +3,8 @@
 A ``ManagedJobRunner`` is the strategy object that the server's managed-job
 entry points (queue, cancel, tail_logs) delegate to. The registered runner
 decides *how* the operation executes — the default runner generates Python
-code and runs it on the controller via subprocess, while a plugin-provided
-runner might call the managed jobs DB directly when the controller is
-in-process.
+code and runs it on the controller via subprocess; a registered runner may
+execute it differently.
 
 At most one runner is registered at a time. If nothing has registered,
 ``current()`` lazily constructs ``_DefaultManagedJobRunner`` from
@@ -49,6 +48,8 @@ class ManagedJobRunner(Protocol):
         infra_match: Optional[str],
         page: Optional[int],
         limit: Optional[int],
+        # Default so a caller on the previous protocol still works.
+        after_job_id: Optional[int] = None,
         user_hashes: Optional[List[Optional[str]]],
         statuses: Optional[List[str]],
         fields: Optional[List[str]],
@@ -56,9 +57,11 @@ class ManagedJobRunner(Protocol):
         sort_order: Optional[str],
         submitted_after: Optional[float],
         submitted_before: Optional[float],
-    ) -> Tuple[List[Dict[str, Any]], int,
-               'managed_job_utils.ManagedJobQueueResultType', int, Dict[
-                   str, int], List[str]]:
+        # Default so a caller on the previous protocol still works.
+        include_counts: bool = True,
+    ) -> Tuple[List[Dict[str, Any]], Optional[int],
+               'managed_job_utils.ManagedJobQueueResultType', Optional[int],
+               Optional[Dict[str, int]], Optional[List[str]]]:
         ...
 
     def cancel_managed_jobs(
@@ -92,10 +95,8 @@ class ManagedJobRunner(Protocol):
 
         Unlike the other methods here this one takes no ``handle`` or
         ``backend``: the answer comes from the jobs database and from the
-        cluster's own events, and nothing is asked of the controller. The
-        extension point exists so a runner can add what the infrastructure
-        knows about the same job -- on Slurm, what the allocation waited on
-        and for how long -- which the default implementation cannot read.
+        cluster's own events, and nothing is asked of the controller. A
+        registered runner may add rows to the default timeline.
 
         ``include_cluster_events`` merges the underlying cluster's
         launch-progress events into the timeline; ``limit`` caps the merged

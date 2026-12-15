@@ -9,8 +9,8 @@ import shlex
 import subprocess
 from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
-from sky.adaptors import common
 from sky.utils import command_runner
+from sky.utils import hostlist_utils
 from sky.utils import subprocess_utils
 from sky.utils import timeline
 
@@ -57,10 +57,10 @@ _MAXTIME_REGEX = re.compile(r'MaxTime=((?:\d+-)?\d{1,2}:\d{2}:\d{2}|UNLIMITED)')
 _DEFAULT_TIME_REGEX = re.compile(
     r'DefaultTime=((?:\d+-)?\d{1,2}:\d{2}:\d{2}|UNLIMITED|NONE)')
 
-_IMPORT_ERROR_MESSAGE = ('Failed to import dependencies for Slurm. '
-                         'Try running: pip install "skypilot[slurm]"')
-hostlist = common.LazyImport('hostlist',
-                             import_error_message=_IMPORT_ERROR_MESSAGE)
+# Kept as a module attribute for external callers that used
+# ``slurm.hostlist.expand_hostlist``; Slurm hostlist expansion now lives in
+# ``sky.utils.hostlist_utils``.
+hostlist = hostlist_utils
 
 _UNRESOLVED_HOSTNAME_MARKER = 'UNRESOLVED'
 
@@ -242,7 +242,7 @@ def _parse_all_jobs_info_output(stdout: str) -> Dict[str, List[JobGresInfo]]:
                                job_name=job_name,
                                user=user,
                                gres_str=gres_str)
-        for node in hostlist.expand_hostlist(nodelist_str):
+        for node in hostlist_utils.expand_hostlist(nodelist_str):
             nodes_to_jobs.setdefault(node, []).append(job_info)
     return nodes_to_jobs
 
@@ -558,6 +558,24 @@ class SlurmClient:
         job_ids = stdout.strip().splitlines()
         return job_ids
 
+    def query_job_states(self, job_name: str) -> Dict[str, str]:
+        """Returns {job_id: lowercase state} for this user's jobs named
+        job_name, in any state, from a single squeue."""
+        cmd = [
+            'squeue', '--me', '-h', '--states', 'all', '--name', job_name, '-o',
+            '%i %T'
+        ]
+        rc, stdout, stderr = self._run_slurm_cmd(cmd)
+        subprocess_utils.handle_returncode(rc,
+                                           shlex.join(cmd),
+                                           'Failed to query Slurm jobs.',
+                                           stderr=f'{stdout}\n{stderr}',
+                                           stream_logs=False)
+        return {
+            job_id: state.lower() for job_id, state in (
+                line.split() for line in stdout.splitlines() if line.strip())
+        }
+
     def cancel_jobs_by_name(self,
                             job_name: str,
                             signal: Optional[str] = None,
@@ -852,7 +870,7 @@ class SlurmClient:
             if not gres_str or gres_str == 'N/A':
                 continue
 
-            for node in hostlist.expand_hostlist(nodelist_str):
+            for node in hostlist_utils.expand_hostlist(nodelist_str):
                 nodes_to_gres.setdefault(node, []).append(gres_str)
 
         return nodes_to_gres
@@ -1088,6 +1106,7 @@ class SlurmClient:
         partition: str,
         job_name: str,
         script_path: str,
+        hold: bool = False,
     ) -> str:
         """Submit a Slurm job script.
 
@@ -1095,14 +1114,18 @@ class SlurmClient:
             partition: Slurm partition to submit to.
             job_name: Name to give the job.
             script_path: Remote path where the script will be stored.
+            hold: Submit the job held, so it cannot start until released.
 
         Returns:
             The job ID of the submitted job.
         """
         cmd = [
             'sbatch', f'--partition={partition}',
-            f'--chdir={self.get_remote_home_dir()}', script_path
+            f'--chdir={self.get_remote_home_dir()}'
         ]
+        if hold:
+            cmd.append('--hold')
+        cmd.append(script_path)
         rc, stdout, stderr = self._run_slurm_cmd(cmd)
         subprocess_utils.handle_returncode(rc,
                                            shlex.join(cmd),
@@ -1121,6 +1144,60 @@ class SlurmClient:
                      f'{job_name}: {stdout}')
 
         return job_id
+
+    def get_job_fields(self, job_id: str) -> Dict[str, str]:
+        """Get a job's fields from `scontrol show job`, e.g. 'CPUs/Task'.
+
+        Args:
+            job_id: The Slurm job ID.
+
+        Returns:
+            The job's ``Key=Value`` fields as a dict of strings. Only the
+            first occurrence of a key is kept: Slurm prints the job's own
+            fields before free text such as its Comment, which can contain
+            ``Key=Value`` pairs of its own.
+        """
+        cmd = ['scontrol', 'show', 'job', '--oneliner', job_id]
+        rc, stdout, stderr = self._run_slurm_cmd(cmd)
+        subprocess_utils.handle_returncode(rc,
+                                           shlex.join(cmd),
+                                           f'Failed to show job {job_id}.',
+                                           stderr=f'{stdout}\n{stderr}',
+                                           stream_logs=False)
+        fields: Dict[str, str] = {}
+        for token in stdout.split():
+            key, sep, value = token.partition('=')
+            if sep:
+                fields.setdefault(key, value)
+        return fields
+
+    def release_job(self, job_id: str) -> None:
+        """Release a held job so that it can be scheduled.
+
+        Args:
+            job_id: The Slurm job ID.
+        """
+        cmd = ['scontrol', 'release', job_id]
+        rc, stdout, stderr = self._run_slurm_cmd(cmd)
+        subprocess_utils.handle_returncode(rc,
+                                           shlex.join(cmd),
+                                           f'Failed to release job {job_id}.',
+                                           stderr=f'{stdout}\n{stderr}',
+                                           stream_logs=False)
+
+    def cancel_job(self, job_id: str) -> None:
+        """Cancel a job by ID.
+
+        Args:
+            job_id: The Slurm job ID.
+        """
+        cmd = ['scancel', job_id]
+        rc, stdout, stderr = self._run_slurm_cmd(cmd)
+        subprocess_utils.handle_returncode(rc,
+                                           shlex.join(cmd),
+                                           f'Failed to cancel job {job_id}.',
+                                           stderr=f'{stdout}\n{stderr}',
+                                           stream_logs=False)
 
     def get_partitions_info(self) -> List[SlurmPartition]:
         """Get the partitions information for the Slurm cluster.
@@ -1252,9 +1329,9 @@ class SlurmClient:
                     self.slurm_user, self.ssh_host, e)
         return env
 
-    def get_remote_home_dir(self) -> str:
+    def get_remote_home_dir(self, timeout: Optional[int] = None) -> str:
         """Returns the remote user's home directory."""
-        return self._runner.get_remote_home_dir()
+        return self._runner.get_remote_home_dir(timeout=timeout)
 
     def check_fuse_enabled(self) -> bool:
         """Check if FUSE is available on the cluster.
@@ -1274,8 +1351,9 @@ class SlurmClient:
         # prints a marker so we can distinguish "command ran and /dev/fuse
         # is missing" from "srun itself failed to allocate".
         srun_cmd = [
-            'srun', '--immediate=10', '--time=00:00:30', '--chdir=/tmp', 'bash',
-            '-c', 'test -e /dev/fuse && echo FUSE_OK || echo FUSE_MISSING'
+            'srun', '--propagate=NONE', '--immediate=10', '--time=00:00:30',
+            '--chdir=/tmp', 'bash', '-c',
+            'test -e /dev/fuse && echo FUSE_OK || echo FUSE_MISSING'
         ]
         rc, stdout, _ = self._run_slurm_cmd(srun_cmd)
         stdout = stdout.strip()

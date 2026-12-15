@@ -26,6 +26,7 @@ from sky import task as task_lib
 from sky.backends import backend_utils
 from sky.server.requests import request_names
 from sky.skylet import autostop_lib
+from sky.skylet import constants
 from sky.usage import usage_lib
 from sky.utils import admin_policy_utils
 from sky.utils import common
@@ -42,6 +43,7 @@ from sky.utils import ux_utils
 if typing.TYPE_CHECKING:
     import sky
     from sky import resources as resources_lib
+    from sky.server import plugins as plugins_lib
 
 logger = sky_logging.init_logger(__name__)
 
@@ -49,17 +51,23 @@ _QUEUE_ADMISSION_TIMEOUT_KEYS = ('kubernetes', 'kueue', 'admission_timeout')
 
 
 @contextlib.contextmanager
-def _replica_queue_admission_wait(
+def _queue_admission_wait(
+        task: 'sky.Task', is_launched_by_jobs_controller: bool,
         is_launched_by_sky_serve_controller: bool) -> Iterator[None]:
-    """Lets replica launches wait indefinitely for queue admission by default.
+    """Lets launches bounded elsewhere wait indefinitely for queue admission.
 
-    A SkyServe replica or pool worker is a standing request for capacity: the
-    controller relaunches it until it is up. When the cluster is placed in a
-    Kueue local queue and quota is short, its pods are held by an admission
-    gate. With the default ``kubernetes.kueue.admission_timeout`` the launch
-    would fail after 24 hours and the relaunch would create a new Workload at
-    the back of the queue, so replica launches default to waiting
-    indefinitely (``-1``) instead.
+    When the cluster is placed in a Kueue local queue and quota is short, its
+    pods are held by an admission gate. With the default
+    ``kubernetes.kueue.admission_timeout`` the launch would fail after 24
+    hours and the relaunch would create a new Workload at the back of the
+    queue. Two kinds of launch default to waiting indefinitely (``-1``)
+    instead:
+
+    - A SkyServe replica or pool worker, a standing request for capacity: the
+      controller relaunches it until it is up.
+    - A managed job task that sets ``job.wait_for_scheduling_timeout``: the
+      jobs controller cancels the job once that is reached, so it is the only
+      bound on the wait.
 
     The default is installed at the global cloud scope, the lowest in the
     resolution order (see ``skypilot_config.get_effective_queue_admission_
@@ -69,7 +77,11 @@ def _replica_queue_admission_wait(
     in-process only: the provisioner reads it while the launch runs, no
     subprocess needs it, and no temporary config file is left behind.
     """
-    if not is_launched_by_sky_serve_controller:
+    bounded_elsewhere = (
+        is_launched_by_sky_serve_controller or
+        (is_launched_by_jobs_controller and
+         task.job.get('wait_for_scheduling_timeout') is not None))
+    if not bounded_elsewhere:
         yield
         return
     config = skypilot_config.to_dict()
@@ -151,46 +163,84 @@ def _resolve_managed_secrets(dag: 'sky.Dag') -> None:
     # pylint: disable=import-outside-toplevel
     from sky.server import plugins
 
+    ext_ctx = plugins.get_extension_context()
+    provider = (ext_ctx.managed_secrets_provider
+                if ext_ctx is not None else None)
+
     for task in dag.tasks:
-        if not task.managed_secret_refs:
-            continue
+        if task.managed_secret_refs:
+            if provider is None:
+                names = ', '.join(
+                    sorted(set(ref.name for ref in task.managed_secret_refs)))
+                raise RuntimeError(
+                    f'No value available for secret(s): {names}. A secret '
+                    'with no inline value must be provided at launch with '
+                    'the --secret flag (e.g. --secret NAME, which reads '
+                    '$NAME from the local environment), or '
+                    'resolved by a managed secrets provider. No managed '
+                    'secrets provider is configured.')
 
-        ext_ctx = plugins.get_extension_context()
-        provider = (ext_ctx.managed_secrets_provider
-                    if ext_ctx is not None else None)
+            # The provider.resolve() is async; run it from this sync context.
+            resolved = asyncio.run(
+                provider.resolve(
+                    task.managed_secret_refs,
+                    user_hash=common_utils.get_user_hash(),
+                    workspace=skypilot_config.get_active_workspace(),
+                ))
+            _apply_resolved_secrets(task, resolved)
+
         if provider is None:
-            names = ', '.join(
-                sorted(set(ref.name for ref in task.managed_secret_refs)))
-            raise RuntimeError(
-                f'No value available for secret(s): {names}. A secret with '
-                'no inline value must be provided at launch with the '
-                '--secret flag (e.g. --secret NAME=value), or resolved by a '
-                'managed secrets provider. No managed secrets provider is '
-                'configured.')
+            continue
+        images = _images_needing_login(task)
+        if images:
+            resolved = asyncio.run(
+                provider.resolve_image_login(
+                    images,
+                    user_hash=common_utils.get_user_hash(),
+                    workspace=skypilot_config.get_active_workspace(),
+                ))
+            _apply_resolved_secrets(task, resolved)
 
-        # The provider.resolve() is async; run it from this sync context.
-        resolved = asyncio.run(
-            provider.resolve(
-                task.managed_secret_refs,
-                user_hash=common_utils.get_user_hash(),
-                workspace=skypilot_config.get_active_workspace(),
-            ))
 
-        # Merge resolved env vars into the task.
-        if resolved.env_vars:
-            task.update_envs(resolved.env_vars)
+def _images_needing_login(task: 'task_lib.Task') -> List[str]:
+    """The task's container images, if a provider may supply their login.
 
-        # Write resolved file mounts to temp files and add to task.
-        # Uses tempstore so files are cleaned up when the request ends.
-        if resolved.file_mounts:
-            secret_dir = tempstore.mkdtemp(prefix='skypilot-secrets-')
-            for fm in resolved.file_mounts:
-                tmp_fd, tmp_path = tempfile.mkstemp(prefix='secret-',
-                                                    dir=secret_dir)
-                with os.fdopen(tmp_fd, 'wb') as f:
-                    f.write(fm.content)
-                os.chmod(tmp_path, 0o600)
-                task.update_file_mounts({fm.mount_path: tmp_path})
+    Empty if the task already has a docker login, or if any of its candidate
+    resources does not run in a container image: a login applies to the whole
+    task.
+    """
+    if constants.DOCKER_LOGIN_ENV_VARS & set(task.envs_and_secrets):
+        return []
+    images = set()
+    for resources in task.resources:
+        image = resources.extract_docker_image()
+        if image is None:
+            return []
+        images.add(image)
+    return sorted(images)
+
+
+def _apply_resolved_secrets(task: 'task_lib.Task',
+                            resolved: 'plugins_lib.ResolvedSecrets') -> None:
+    """Merge what a managed secrets provider resolved into the task."""
+    # Merge resolved env vars into the task.
+    if resolved.env_vars:
+        task.update_envs(resolved.env_vars)
+    # Values the provider wants kept secret, e.g. a registry login.
+    if resolved.secrets:
+        task.update_secrets(resolved.secrets)
+
+    # Write resolved file mounts to temp files and add to task.
+    # Uses tempstore so files are cleaned up when the request ends.
+    if resolved.file_mounts:
+        secret_dir = tempstore.mkdtemp(prefix='skypilot-secrets-')
+        for fm in resolved.file_mounts:
+            tmp_fd, tmp_path = tempfile.mkstemp(prefix='secret-',
+                                                dir=secret_dir)
+            with os.fdopen(tmp_fd, 'wb') as f:
+                f.write(fm.content)
+            os.chmod(tmp_path, 0o600)
+            task.update_file_mounts({fm.mount_path: tmp_path})
 
 
 def _compute_set_autostop_args_for_hooks_only_relaunch(
@@ -261,6 +311,7 @@ def _execute(
     _is_launched_by_jobs_controller: bool = False,
     _is_launched_by_sky_serve_controller: bool = False,
     _extra_launch_context: Optional[Dict[str, Any]] = None,
+    _kubernetes_identity: Optional[str] = None,
     job_logger: logging.Logger = logger,
 ) -> Tuple[Optional[int], Optional[backends.ResourceHandle]]:
     """Execute an entrypoint.
@@ -343,9 +394,16 @@ def _execute(
                 down=down,
                 dryrun=dryrun,
             )) as dag:
+        if _kubernetes_identity is not None:
+            # After the admin policy, which may rebuild the dag.
+            for task in dag.tasks:
+                for resource in task.resources:
+                    resource.set_kubernetes_identity(_kubernetes_identity)
         dag.resolve_and_validate_volumes()
+        # Exec mounts nothing, so it must not mark the volumes as attached.
         if (not _is_launched_by_jobs_controller and
-                not _is_launched_by_sky_serve_controller):
+                not _is_launched_by_sky_serve_controller and _request_name !=
+                request_names.AdminPolicyRequestName.CLUSTER_EXEC):
             # Only process pre-mount operations on API server.
             dag.pre_mount_volumes()
         for task in dag.tasks:
@@ -375,6 +433,17 @@ def _execute(
             _is_launched_by_sky_serve_controller,
             _extra_launch_context=_extra_launch_context,
             job_logger=job_logger)
+
+
+def _autodown_needs_identity_it_lacks(
+        handle: Optional[backends.ResourceHandle]) -> bool:
+    """Whether the cluster's pods have no credentials to autodown with."""
+    if not isinstance(handle, backends.CloudVmRayResourceHandle):
+        return False
+    launched = handle.launched_resources
+    return (isinstance(launched.cloud, clouds.Kubernetes) and
+            clouds.Kubernetes.remote_identity_is_none(launched.region,
+                                                      launched))
 
 
 def _execute_dag(
@@ -595,8 +664,8 @@ def _execute_dag(
                 'Provisioning requested, but handle is already set. PROVISION '
                 'should be excluded from stages or '
                 'skip_unecessary_provisioning should be set. ')
-            with _replica_queue_admission_wait(
-                    _is_launched_by_sky_serve_controller):
+            with _queue_admission_wait(task, _is_launched_by_jobs_controller,
+                                       _is_launched_by_sky_serve_controller):
                 (handle, provisioning_skipped) = backend.provision(
                     task,
                     task.best_resources,
@@ -680,6 +749,15 @@ def _execute_dag(
                     hook = entry['run']
                     hook_timeout = entry.get('timeout')
                     break
+            if (idle_minutes_to_autostop is not None and
+                    _is_launched_by_jobs_controller and down and
+                    _autodown_needs_identity_it_lacks(handle)):
+                # The controller's leak guard, on a pod that cannot delete
+                # itself: setting it would wedge the cluster, not free it.
+                job_logger.info('Not setting the autodown leak guard: '
+                                '`remote_identity: NONE` gives the cluster no '
+                                'credentials to delete itself.')
+                idle_minutes_to_autostop = None
             if idle_minutes_to_autostop is not None:
                 assert isinstance(backend, backends.CloudVmRayBackend)
                 assert isinstance(handle, backends.CloudVmRayResourceHandle)
@@ -745,11 +823,14 @@ def launch(
     _quiet_optimizer: bool = False,
     _is_launched_by_jobs_controller: bool = False,
     _is_launched_by_sky_serve_controller: bool = False,
+    # In-process callers only; never map it from a request body. Kubernetes
+    # gives controller-named clusters the controller service account.
     _disable_controller_check: bool = False,
     _extra_launch_context: Optional[Dict[str, Any]] = None,
     _request_name: request_names.AdminPolicyRequestName = request_names.
     AdminPolicyRequestName.CLUSTER_LAUNCH,
     _include_credentials: bool = False,
+    _kubernetes_identity: Optional[str] = None,
     job_logger: logging.Logger = logger,
 ) -> Tuple[Optional[int], Optional[backends.ResourceHandle]]:
     # NOTE(dev): Keep the docstring consistent between the Python API and CLI.
@@ -820,11 +901,13 @@ def launch(
             cannot be satisfied. The failover_history of the exception
             will be set as:
                 1. Empty: iff the first-ever sky.optimize() fails to
-                find a feasible resource; no pre-check or actual launch is
-                attempted.
+                find a feasible resource on reachable infra; no pre-check or
+                actual launch is attempted.
                 2. Non-empty: iff at least 1 exception from either
-                our pre-checks (e.g., cluster name invalid) or a region/zone
-                throwing resource unavailability.
+                our pre-checks (e.g., cluster name invalid), a region/zone
+                throwing resource unavailability, a region (or Kubernetes
+                context) refusing the config (InvalidCloudConfigs), or infra
+                that could not be reached while checking feasibility.
         exceptions.CommandError: any ssh command error.
         exceptions.NoCloudAccessError: if all clouds are disabled.
     Other exceptions may be raised depending on the backend.
@@ -925,11 +1008,9 @@ def launch(
     # ``_include_credentials`` is accepted unconditionally so the
     # request payload's ``LaunchBody.to_kwargs`` mapping always type-
     # checks against this signature. The in-tree implementation does
-    # not bundle credentials with the response; a downstream extension
-    # may override this function and re-register the ``launch``
-    # response encoder to return a 3-tuple when the flag is set.
-    # Without such an override, the client decodes the legacy 2-key
-    # response shape and falls back to the ``/status`` SSH-config path.
+    # not bundle credentials with the response, so the client decodes
+    # the legacy 2-key response shape and falls back to the ``/status``
+    # SSH-config path.
     del _include_credentials
     return _execute(
         entrypoint=entrypoint,
@@ -954,6 +1035,7 @@ def launch(
         _is_launched_by_sky_serve_controller,
         _extra_launch_context=_extra_launch_context,
         _request_name=_request_name,
+        _kubernetes_identity=_kubernetes_identity,
         job_logger=job_logger)
 
 

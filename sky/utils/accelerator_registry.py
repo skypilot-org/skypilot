@@ -1,4 +1,5 @@
 """Accelerator registry."""
+import re
 import typing
 from typing import List, Optional
 
@@ -88,8 +89,8 @@ def canonicalize_accelerator_name(accelerator: str,
     if cloud is not None:
         cloud_str = str(cloud)
 
-    # TPU names are always lowercase.
-    if accelerator.lower().startswith('tpu-'):
+    # TPU names are always lowercase: tpu-v6e-8, tpu-v6e-slice, tpu7x.
+    if re.match(r'^tpu[-0-9]', accelerator.lower()):
         return accelerator.lower()
 
     # Common case: do not read the catalog files.
@@ -118,6 +119,14 @@ def canonicalize_accelerator_name(accelerator: str,
         names = list(searched.keys())
         if accelerator in names:
             return accelerator
+        if names:
+            # The listed names may be parts of the requested accelerator,
+            # e.g., its MIG slices, which a fractional count of it requests.
+            # pylint: disable=import-outside-toplevel
+            from sky.catalog import kubernetes_catalog
+            for parent in kubernetes_catalog.list_accelerator_parents():
+                if parent.lower() == accelerator.lower():
+                    return parent
 
     if not names:
         # If no match is found, it is fine to return the original name, as

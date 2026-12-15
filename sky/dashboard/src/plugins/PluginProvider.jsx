@@ -7,10 +7,15 @@ import React, {
   useMemo,
   useReducer,
   useRef,
+  useState,
 } from 'react';
 import { useRouter } from 'next/router';
 import { BASE_PATH, ENDPOINT } from '@/data/connectors/constants';
-import { apiClient } from '@/data/connectors/client';
+import {
+  apiClient,
+  getUserRole,
+  invalidateCurrentUserRole,
+} from '@/data/connectors/client';
 import dashboardCache from '@/lib/cache';
 import cachePreloader from '@/lib/cache-preloader';
 import { checkGrafanaAvailability, getGrafanaUrl } from '@/utils/grafana';
@@ -30,6 +35,7 @@ const PluginContext = createContext({
   tableFilters: {},
   dataProviders: {},
   recipeTypes: [],
+  accessChecks: {},
 });
 
 const NAV_LINKS_CACHE_KEY = 'sky-plugin-nav-links-cache';
@@ -72,6 +78,7 @@ const initialState = {
   tableFilters: {}, // Map of table name → array of filter property configs
   dataProviders: {}, // Map of provider id → provider config (with useHook)
   recipeTypes: [], // Array of { id, label, fullLabel, icon, color, template }
+  accessChecks: {}, // Map of action → array of { id, action, check }
 };
 
 const actions = {
@@ -84,6 +91,7 @@ const actions = {
   REGISTER_DATA_PROVIDER: 'REGISTER_DATA_PROVIDER',
   CLEAR_CACHED_NAV_LINKS: 'CLEAR_CACHED_NAV_LINKS',
   REGISTER_RECIPE_TYPE: 'REGISTER_RECIPE_TYPE',
+  REGISTER_ACCESS_CHECK: 'REGISTER_ACCESS_CHECK',
 };
 
 function pluginReducer(state, action) {
@@ -189,6 +197,19 @@ function pluginReducer(state, action) {
         ...state,
         recipeTypes: upsertById(state.recipeTypes, action.payload),
       };
+    case actions.REGISTER_ACCESS_CHECK: {
+      const { action: checkAction } = action.payload;
+      return {
+        ...state,
+        accessChecks: {
+          ...state.accessChecks,
+          [checkAction]: upsertById(
+            state.accessChecks[checkAction] || [],
+            action.payload
+          ),
+        },
+      };
+    }
     default:
       return state;
   }
@@ -466,6 +487,21 @@ function normalizeTableColumn(config) {
       sortKey: config.header.sortKey
         ? String(config.header.sortKey)
         : undefined,
+      // The value to sort a row by under this column's sortKey, for a column
+      // whose value is not a field on the row itself. Without it, the row is
+      // sorted by row[sortKey]. A row whose value is null sorts last in
+      // either direction.
+      sortValue:
+        typeof config.header.sortValue === 'function'
+          ? config.header.sortValue
+          : undefined,
+      // (onChange) => unsubscribe. For a sortValue that reads data the plugin
+      // keeps itself: call onChange when that data changes, and the table
+      // re-sorts.
+      sortValueSubscribe:
+        typeof config.header.sortValueSubscribe === 'function'
+          ? config.header.sortValueSubscribe
+          : undefined,
       className: config.header.className
         ? String(config.header.className)
         : undefined,
@@ -762,6 +798,14 @@ function createPluginApi(dispatch) {
         apiEndpoint: ENDPOINT,
         dashboardCache: dashboardCache,
         cachePreloader: cachePreloader,
+        // The current user's {id, name, role} from GET /users/role, shared
+        // with the dashboard's own components: exactly one request per page
+        // load instead of one per plugin bundle. Never rejects — a failed
+        // lookup resolves the anonymous 'local' sentinel.
+        getUserRole: () => getUserRole(),
+        // Drop the cached role so the next getUserRole() re-reads it from
+        // the server (e.g. after the viewer's role changed server-side).
+        invalidateUserRole: invalidateCurrentUserRole,
         grafanaUtils: {
           checkGrafanaAvailability,
           getGrafanaUrl,
@@ -846,6 +890,33 @@ function createPluginApi(dispatch) {
       };
       dispatch({
         type: actions.REGISTER_RECIPE_TYPE,
+        payload: normalized,
+      });
+      return normalized.id;
+    },
+    // Lets a plugin allow a non-admin to do something the dashboard otherwise
+    // reserves for admins. `check(context)` returns (a promise of) a boolean;
+    // the action is allowed if any registered check says yes. This only gates
+    // the UI: the server still authorizes every request.
+    //
+    // Actions:
+    // - `workspaces.detail.open`: open a workspace's page from the Workspaces
+    //   list. Context: { workspaceName }.
+    registerAccessCheck(config) {
+      if (!config?.id || !config.action || typeof config.check !== 'function') {
+        console.warn(
+          '[SkyDashboardPlugin] Invalid access check registration:',
+          config
+        );
+        return null;
+      }
+      const normalized = {
+        id: String(config.id),
+        action: String(config.action),
+        check: config.check,
+      };
+      dispatch({
+        type: actions.REGISTER_ACCESS_CHECK,
         payload: normalized,
       });
       return normalized.id;
@@ -1002,6 +1073,28 @@ export function usePluginState() {
   return useContext(PluginContext);
 }
 
+// True once every script in the manifest has loaded (or failed to load). Pages
+// use this to tell "a route is still registering" apart from "no such route".
+export function usePluginsLoaded() {
+  const [pluginsLoaded, setPluginsLoaded] = useState(
+    () =>
+      typeof window !== 'undefined' &&
+      window.__skyDashboardPluginsLoaded === true
+  );
+  useEffect(() => {
+    if (window.__skyDashboardPluginsLoaded === true) {
+      setPluginsLoaded(true);
+      return undefined;
+    }
+    const handler = () => setPluginsLoaded(true);
+    window.addEventListener('skydashboard:plugins-loaded', handler);
+    return () => {
+      window.removeEventListener('skydashboard:plugins-loaded', handler);
+    };
+  }, []);
+  return pluginsLoaded;
+}
+
 export function useTopNavLinks() {
   const { topNavLinks } = usePluginState();
   return useMemo(
@@ -1040,6 +1133,65 @@ export function useGroupedNavLinks() {
 export function usePluginRoutes() {
   const { routes } = usePluginState();
   return routes;
+}
+
+export function usePluginAccessChecks(action) {
+  const { accessChecks } = usePluginState();
+  return (accessChecks && accessChecks[action]) || EMPTY_ACCESS_CHECKS;
+}
+
+const EMPTY_ACCESS_CHECKS = [];
+
+// How long one access check may take before it counts as a no.
+export const ACCESS_CHECK_TIMEOUT_MS = 10000;
+
+/**
+ * Whether any of `checks` allows the action for `context`. Resolves `true` as
+ * soon as one check says yes. A check that throws, rejects or takes longer
+ * than ACCESS_CHECK_TIMEOUT_MS counts as a no.
+ */
+export function anyAccessCheckAllows(checks, context) {
+  const list = checks || [];
+  if (list.length === 0) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    let pending = list.length;
+    const settle = (allowed) => {
+      if (allowed) {
+        resolve(true);
+      } else if (--pending === 0) {
+        resolve(false);
+      }
+    };
+    list.forEach((entry) => {
+      let timer;
+      const timeout = new Promise((done) => {
+        timer = setTimeout(() => {
+          console.warn(
+            `[SkyDashboardPlugin] Access check ${entry.id} timed out`
+          );
+          done(false);
+        }, ACCESS_CHECK_TIMEOUT_MS);
+      });
+      const result = Promise.resolve()
+        .then(() => entry.check(context))
+        .then(
+          (allowed) => allowed === true,
+          (error) => {
+            console.warn(
+              `[SkyDashboardPlugin] Access check ${entry.id} failed:`,
+              error
+            );
+            return false;
+          }
+        );
+      Promise.race([result, timeout]).then((allowed) => {
+        clearTimeout(timer);
+        settle(allowed);
+      });
+    });
+  });
 }
 
 export function usePluginRecipeTypes() {

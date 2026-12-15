@@ -18,5 +18,5 @@ setup: |
 
 envs:
 {%- for env_name, env_value in controller_envs.items() %}
-  {{env_name}}: {{env_value}}
+  {{ env_name | sky_yaml_scalar }}: {{ env_value | sky_yaml_scalar }}
 {%- endfor %}

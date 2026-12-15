@@ -1,4 +1,9 @@
-import { apiClient } from '@/data/connectors/client';
+import { apiClient, getUserRole } from '@/data/connectors/client';
+
+// Re-export so existing importers keep working; the implementation is the
+// shared, session-cached lookup in client.js (one /users/role request per
+// page load instead of one per component).
+export { getUserRole };
 
 /**
  * Whether a server-side pagination plugin is available for SA tokens.

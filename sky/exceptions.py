@@ -183,6 +183,20 @@ class ResourcesUnavailableError(Exception):
         self.failover_history = list(failover_history)
         return self
 
+    def refused_by_config(self) -> bool:
+        """Whether every failover candidate was refused by its config, so no
+        retry can succeed."""
+        return bool(self.failover_history) and all(
+            isinstance(e, InvalidCloudConfigs) for e in self.failover_history)
+
+
+class KubernetesResourceNotServedError(Exception):
+    """The Kubernetes API server does not serve a resource type.
+
+    For example, the CRD that defines it is not installed.
+    """
+    pass
+
 
 class KubeAPIUnreachableError(ResourcesUnavailableError):
     """Raised when the Kubernetes API is currently unreachable.
@@ -206,7 +220,13 @@ class KubernetesValidationError(Exception):
 
 
 class InvalidCloudConfigs(Exception):
-    """Raised when invalid configurations are provided for a given cloud."""
+    """Raised when invalid configurations are provided for a given cloud.
+
+    Raise it only before provisioning: its handlers assume nothing was
+    provisioned. During a launch, the launchable it refuses is blocked in
+    every region, except on Kubernetes and SSH, where only its context is
+    (see RetryingVmProvisioner._retry_zones).
+    """
     pass
 
 
@@ -257,6 +277,15 @@ class ManagedJobStatusError(Exception):
     pass
 
 
+class ManagedJobRecordMissingError(Exception):
+    """Raised when a managed job's database record no longer exists.
+
+    A job-state read or write found no row for the job, so callers should
+    stop retrying bookkeeping that can never be recorded.
+    """
+    pass
+
+
 class ResourcesMismatchError(Exception):
     """Raised when resources are mismatched."""
     pass
@@ -278,6 +307,37 @@ class ProvisionUnsupportedError(Exception):
     for a condition that will never change.
     """
     pass
+
+
+class ProvisionPolicyError(Exception):
+    """A provisioning policy rejected this launch.
+
+    Other requested offers may still succeed.
+    """
+
+    def __reduce__(self):
+        # Older clients can still read the message when this error is pickled
+        # inside a launch's failover history.
+        return deserialize_exception, (serialize_exception(self),)
+
+
+class SpotPriceAboveCapError(ProvisionPolicyError, ResourcesUnavailableError):
+    """The policy rejected this offer at the current spot price."""
+
+    WAITING_REASON = ('Waiting for the spot price to fall to or below '
+                      'the policy cap.')
+
+
+def spot_price_retry_reason(
+        failover_history: Sequence[Exception]) -> Optional[str]:
+    """Explain the wait if price blocked every offer that could be retried."""
+    retryable = [
+        e for e in failover_history if isinstance(e, ResourcesUnavailableError)
+    ]
+    if retryable and all(
+            isinstance(e, SpotPriceAboveCapError) for e in retryable):
+        return SpotPriceAboveCapError.WAITING_REASON
+    return None
 
 
 class SkyPilotExcludeArgsBaseException(Exception):
@@ -380,12 +440,23 @@ class NotSupportedError(Exception):
     pass
 
 
+class QueueCursorNotSupportedError(NotSupportedError):
+    """Raised when the managed jobs queue cannot be paged by `after_job_id`."""
+    pass
+
+
 class StorageError(Exception):
     pass
 
 
 class StorageSpecError(ValueError):
     # Errors raised due to invalid specification of the Storage object
+    pass
+
+
+class StorageWorkspaceError(StorageSpecError):
+    """The storage named exists, but not in a workspace the caller can read,
+    or the controller runs for, or the active one when that is required."""
     pass
 
 
@@ -489,6 +560,21 @@ class InvalidWorkspaceNameError(Exception):
     pass
 
 
+class InvalidUserIdError(Exception):
+    """Raised when a user id does not have the expected form."""
+    pass
+
+
+class WorkspaceConfigConflictError(Exception):
+    """Raised when a workspace update was based on an outdated config.
+
+    The caller sent the config it started from (``expected_config``) and the
+    workspace no longer holds it, i.e. someone else changed the workspace in
+    the meantime.
+    """
+    pass
+
+
 class WorkspaceAmbiguousError(SkyPilotExcludeArgsBaseException):
     """Raised when a user belongs to multiple workspaces and none is chosen.
 
@@ -497,7 +583,7 @@ class WorkspaceAmbiguousError(SkyPilotExcludeArgsBaseException):
     `sky workspace use <name>` or `~/.sky/config.yaml`. The `--workspace`
     flag is listed as a footnote because it only exists on the launch
     commands (`sky launch` / `sky jobs launch`); listing it as a main
-    fix would mislead users running `sky status` / `sky queue` / etc.
+    fix would mislead users of the other commands that write.
 
     `note` is an optional drift explanation populated when the user has a
     saved preference that is no longer accessible — so the user understands
@@ -756,8 +842,9 @@ class ExecutionPausedError(ExecutionRetryableError):
     """Pause execution mid-attempt while keeping provisioned resources.
 
     Raised from inside an in-progress attempt waiting on an external condition
-    (e.g. admission or quota). The partially provisioned resources are kept so
-    the request can resume, so teardown layers must not clean up the resources.
+    (e.g. a cluster lock held by another operation). Any partially provisioned
+    resources are kept so the request can resume, so teardown layers must not
+    clean up the resources.
 
     ``continue_condition`` optionally says how to wait for the resume signal
     (see ``continue_condition.py``); it must be picklable, as the error crosses
@@ -790,6 +877,29 @@ class RequestAlreadyExistsError(Exception):
 
 class PermissionDeniedError(Exception):
     """Raised when a user does not have permission to access a resource."""
+    pass
+
+
+class StorageReadOnlyError(StorageSpecError, PermissionDeniedError):
+    """The storage named is in a workspace the caller can only read.
+
+    A ``StorageSpecError`` so a managed job naming it fails its prechecks,
+    and a ``PermissionDeniedError`` so callers that handle denials still
+    catch it."""
+    pass
+
+
+class QueueNotAllowedError(PermissionDeniedError):
+    """Raised when a job's queue is not in its workspace's allowed queues."""
+    pass
+
+
+class InfraTargetNotFoundError(ValueError):
+    """Raised when a named Kubernetes context or Slurm cluster is not found.
+
+    Also what a caller gets for a target outside their workspaces, so a hidden
+    target reads the same as a missing one.
+    """
     pass
 
 
@@ -863,6 +973,34 @@ class SkyletUnavailableError(Exception):
     pass
 
 
+class PoolRefusedError(Exception):
+    """The jobs controller refused a pool for the job's workspace.
+
+    Raised and handled on the API server, which words the error the user sees.
+    """
+
+    def __init__(self, exists: bool, workspace: Optional[str]) -> None:
+        # The workspace stays out of the message: it may be one the caller
+        # cannot read, and a chained exception's message reaches the client.
+        super().__init__('Pool refused by the jobs controller.')
+        self.exists = exists
+        self.workspace = workspace
+
+
+class UserIdConflictError(Exception):
+    """A user's id is already held by a user with a different name."""
+
+    def __init__(self, user_id: str, existing_name: Optional[str],
+                 incoming_name: str) -> None:
+        # The existing name stays out of the message: it is another user's
+        # identity, and callers may surface the message to the client.
+        super().__init__(f'User id {user_id} for {incoming_name!r} is already '
+                         'held by another user.')
+        self.user_id = user_id
+        self.existing_name = existing_name
+        self.incoming_name = incoming_name
+
+
 # Exception types that indicate gRPC failed and the caller should fall
 # back to the legacy SSH code path.
 SKYLET_GRPC_FALLBACK_ERRORS = (
@@ -881,4 +1019,13 @@ class ClientError(Exception):
 
 class ConcurrentWorkerExhaustedError(Exception):
     """Raised when the concurrent worker is exhausted."""
+    pass
+
+
+class PolicyLockTimeoutError(RuntimeError):
+    """The casbin policy lock was not acquired in time.
+
+    A `RuntimeError` so existing handlers keep catching it; not a
+    `LockTimeout`, whose handlers expect a different lock.
+    """
     pass

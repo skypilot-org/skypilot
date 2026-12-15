@@ -32,7 +32,11 @@ def register_ssh_redirect_hook(
     """Register a hook that checks whether an SSH connection should redirect.
 
     The hook is called with (websocket, cluster_name) after the WebSocket is
-    accepted but before the backend connection is established.
+    accepted but before the backend connection is established. If the cluster
+    exists, the server has already checked that ``websocket.state.auth_user``
+    may write to it (a None auth_user is a trusted local caller). A cluster
+    this server has no record of is not checked, so the hook must check access
+    itself before redirecting to one.
     """
     global ssh_redirect_hook
     if ssh_redirect_hook is not None:
@@ -162,9 +166,8 @@ async def run_websocket_proxy(
         timestamps_supported: Whether to use message type framing
         path: How this session reaches the backend, used as the `path` label
             on sky_apiserver_ssh_backend_turnaround_seconds. Callers that
-            reach the pod some other way (a plugin connecting in-cluster,
-            say) should pass their own value so the two are not averaged
-            together.
+            reach the pod some other way should pass their own value so the
+            two are not averaged together.
 
     Returns:
         True if SSH failed, False otherwise

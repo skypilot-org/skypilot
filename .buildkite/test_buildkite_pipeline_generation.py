@@ -16,6 +16,7 @@ import os
 import pathlib
 import re
 import subprocess
+import tempfile
 
 import pytest
 import yaml
@@ -142,6 +143,33 @@ def _extract_steps_from_pipeline(pipeline_path):
     return all_steps
 
 
+def test_same_name_in_different_release_files():
+    """Batch collection must keep both steps and scope markers to each file."""
+    with tempfile.TemporaryDirectory(dir='tests/smoke_tests') as directory:
+        first = pathlib.Path(directory) / 'test_batch_first.py'
+        second = pathlib.Path(directory) / 'test_batch_second.py'
+        first.write_text('import pytest\n'
+                         '@pytest.mark.no_auto_retry\n'
+                         'def test_shared(): pass\n')
+        second.write_text('def test_shared(): pass\n')
+        env = dict(os.environ)
+        env['PYTHONPATH'] = f"{pathlib.Path.cwd()}/tests:{env.get('PYTHONPATH', '')}"
+        subprocess.run([
+            'python', '.buildkite/generate_pipeline.py', '--args',
+            '--kubernetes --rootdir=tests', '--file_pattern',
+            f'{first.name},{second.name}'
+        ],
+                       env=env,
+                       check=True)
+        steps = _extract_steps_from_pipeline(
+            '.buildkite/pipeline_smoke_tests_release.yaml')
+        assert len(steps) == 2
+        for path, retry in [(first, False), (second, True)]:
+            node_id = f'{os.path.relpath(path)}::test_shared'
+            step, = [s for s in steps if node_id in s['command'].split()]
+            assert step['retry']['automatic'] is retry
+
+
 def test_no_auto_retry_marker():
     """Test that no_auto_retry marker works correctly.
 
@@ -231,6 +259,55 @@ def test_concurrency_group_marker():
             f"concurrency_group step should have concurrency 1: {step}"
         assert step.get('concurrency_group') == 'my-global-lock', \
             f"concurrency_group step should carry the marker name: {step}"
+    finally:
+        test_file.unlink(missing_ok=True)
+
+
+def test_serve_flag_reaches_collection():
+    """`--serve` selects the serve tests and nothing else.
+
+    `--serve` is a conftest flag the generator's own parser does not define,
+    so it has to pass through to `pytest --collect-only`. The parser used to
+    accept abbreviated long options, and `--serve` is an unambiguous prefix of
+    its `--serve-consolidation`: it was consumed as that flag, never reached
+    the collection, and every test was scheduled with `--serve-consolidation`
+    appended.
+    """
+    test_file = pathlib.Path('tests/smoke_tests/test_serve_flag_tmp.py')
+    test_file.write_text('import pytest\n'
+                         '\n'
+                         '\n'
+                         '@pytest.mark.serve\n'
+                         'def test_serve_flag_serve():\n'
+                         '    pass\n'
+                         '\n'
+                         '\n'
+                         'def test_serve_flag_other():\n'
+                         '    pass\n')
+    try:
+        env = dict(os.environ)
+        env['PYTHONPATH'] = (f"{pathlib.Path.cwd()}/tests:"
+                             f"{env.get('PYTHONPATH', '')}")
+        pipeline_path = pathlib.Path(
+            '.buildkite/pipeline_smoke_tests_release.yaml')
+        for args, consolidation in [
+            ('--kubernetes --serve', False),
+            ('--kubernetes --serve --serve-consolidation', True)
+        ]:
+            pipeline_path.unlink(missing_ok=True)
+            subprocess.run([
+                'python', '.buildkite/generate_pipeline.py', '--args', args,
+                '--file_pattern', 'test_serve_flag_tmp'
+            ],
+                           env=env,
+                           check=True)
+            steps = _extract_steps_from_pipeline(pipeline_path)
+            labels = [s['label'] for s in steps]
+            assert labels == ['test_serve_flag_serve on kubernetes'], \
+                f'{args!r}: expected only the serve test, got {labels}'
+            command = steps[0]['command']
+            assert ('--serve-consolidation' in command) == consolidation, \
+                f'{args!r}: unexpected command {command}'
     finally:
         test_file.unlink(missing_ok=True)
 

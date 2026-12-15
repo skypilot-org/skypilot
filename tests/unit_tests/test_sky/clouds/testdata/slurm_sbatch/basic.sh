@@ -7,6 +7,8 @@
 # Let the job be terminated rather than requeued implicitly.
 #SBATCH --no-requeue
 #SBATCH --cpus-per-task=2
+# Use the compute node's resource limits, not the login node's.
+#SBATCH --propagate=NONE
 #SBATCH --mem=8192M
 
 #SBATCH --time=7-00:00:00
@@ -98,6 +100,5 @@ touch /home/testuser/.sky_clusters/test-cluster-no-container/.hushlogin
 
 touch /home/testuser/.sky_clusters/test-cluster-no-container/.sky_sbatch_ready
 # Host-side keeper step that starts skylet and restarts it if it dies.
-SKY_HEAD_NODE=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n1)
-( while true; do srun --overlap --jobid=$SLURM_JOB_ID --nodes=1 --ntasks=1 --job-name=sky-skylet-keeper --nodelist=$SKY_HEAD_NODE bash -c 'while true; do if [ -f /tmp/test-cluster-no-container/.sky/skylet_start ]; then HOME=/home/testuser/.sky_clusters/test-cluster-no-container bash /tmp/test-cluster-no-container/.sky/skylet_start; fi; sleep 5; done'; sleep 5; done ) &
+( while true; do SKY_HEAD_NODE=$(scontrol show hostnames "$(squeue -h --jobs "$SLURM_JOB_ID" -o %N)" | head -n1); [ -n "$SKY_HEAD_NODE" ] && srun --overlap --jobid=$SLURM_JOB_ID --nodes=1 --ntasks=1 --job-name=sky-skylet-keeper --nodelist=$SKY_HEAD_NODE bash -c 'while true; do if [ -f /tmp/test-cluster-no-container/.sky/skylet_start ]; then HOME=/home/testuser/.sky_clusters/test-cluster-no-container bash /tmp/test-cluster-no-container/.sky/skylet_start; fi; sleep 5; done'; sleep 5; done ) &
 sleep infinity

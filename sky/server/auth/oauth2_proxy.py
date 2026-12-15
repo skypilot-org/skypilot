@@ -10,12 +10,12 @@ import urllib
 
 import aiohttp
 import fastapi
-import starlette.middleware.base
 
 from sky import exceptions
 from sky import global_user_state
 from sky import models
 from sky import sky_logging
+from sky.metrics import utils as metrics_utils
 from sky.server import constants as server_constants
 from sky.server import middleware_utils
 from sky.server.auth import db_lookup
@@ -37,11 +37,11 @@ HOP_BY_HOP_HEADERS = frozenset({
 
 
 @middleware_utils.websocket_aware
-class OAuth2ProxyMiddleware(starlette.middleware.base.BaseHTTPMiddleware):
+class OAuth2ProxyMiddleware(middleware_utils.ASGIMiddleware):
     """Middleware to handle authentication by delegating to OAuth2 Proxy."""
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, app):
+        super().__init__(app)
         self.enabled: bool = (os.getenv(
             server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR, 'false') == 'true')
         self.proxy_base: str = ''
@@ -53,16 +53,17 @@ class OAuth2ProxyMiddleware(starlette.middleware.base.BaseHTTPMiddleware):
                                  'set')
             self.proxy_base = proxy_base.rstrip('/')
 
-    async def dispatch(self, request: fastapi.Request, call_next):
+    async def on_request(
+            self, request: fastapi.Request) -> Optional[fastapi.Response]:
         if not self.enabled:
-            return await call_next(request)
+            return None
 
         # Forward /oauth2/* to oauth2-proxy, including /oauth2/start and
         # /oauth2/callback.
         if request.url.path.startswith('/oauth2'):
             return await self.forward_to_oauth2_proxy(request)
 
-        return await self.authenticate(request, call_next)
+        return await self.authenticate(request)
 
     async def forward_to_oauth2_proxy(self, request: fastapi.Request):
         """Forward requests to oauth2-proxy service."""
@@ -73,6 +74,9 @@ class OAuth2ProxyMiddleware(starlette.middleware.base.BaseHTTPMiddleware):
         async with aiohttp.ClientSession() as session:
             try:
                 forwarded_headers = dict(request.headers)
+                # Never hand the internal auth token to another service.
+                forwarded_headers.pop(
+                    server_constants.INTERNAL_AUTH_HEADER.lower(), None)
                 async with session.request(
                         method=request.method,
                         url=target_url,
@@ -115,17 +119,19 @@ class OAuth2ProxyMiddleware(starlette.middleware.base.BaseHTTPMiddleware):
                     status_code=http.HTTPStatus.BAD_GATEWAY,
                     content={'detail': 'oauth2-proxy service unavailable'})
 
-    async def authenticate(self, request: fastapi.Request, call_next):
+    async def authenticate(
+            self, request: fastapi.Request) -> Optional[fastapi.Response]:
+        """A response to answer the request with, or None to let it pass."""
         if request.state.auth_user is not None:
             # Already authenticated
-            return await call_next(request)
+            return None
 
-        if loopback.is_loopback_request(request):
-            return await call_next(request)
+        if loopback.is_trusted_local_request(request):
+            return None
 
         async with aiohttp.ClientSession() as session:
             try:
-                return await self._authenticate(request, call_next, session)
+                return await self._authenticate(request, session)
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                 logger.error(f'Error communicating with OAuth2 proxy: {e}'
                              f'{traceback.format_exc()}')
@@ -136,8 +142,9 @@ class OAuth2ProxyMiddleware(starlette.middleware.base.BaseHTTPMiddleware):
                     status_code=http.HTTPStatus.BAD_GATEWAY,
                     content={'detail': 'oauth2-proxy service unavailable'})
 
-    async def _authenticate(self, request: fastapi.Request, call_next,
-                            session: aiohttp.ClientSession):
+    async def _authenticate(
+            self, request: fastapi.Request,
+            session: aiohttp.ClientSession) -> Optional[fastapi.Response]:
         forwarded_headers = {}
         auth_url = f'{self.proxy_base}/oauth2/auth'
         forwarded_headers['X-Forwarded-Uri'] = str(request.url).rstrip('/')
@@ -183,12 +190,16 @@ class OAuth2ProxyMiddleware(starlette.middleware.base.BaseHTTPMiddleware):
                     logger.error(f'Concurrent worker exhausted during '
                                  f'oauth2-proxy user upsert: {e}')
                     return db_lookup.worker_exhausted_response(request)
+                except exceptions.UserIdConflictError as e:
+                    return db_lookup.user_id_conflict_response(e, request)
                 failed = await db_lookup.ensure_role_for_authenticated_user(
                     auth_user.id, newly_added, request=request)
                 if failed is not None:
                     return failed
                 request.state.auth_user = auth_user
-                return await call_next(request)
+                request.state.auth_source = (
+                    metrics_utils.AUTH_SOURCE_OAUTH2_PROXY)
+                return None
             elif auth_response.status == http.HTTPStatus.UNAUTHORIZED:
                 # For /api/health, we should allow unauthenticated requests to
                 # not break healthz check.
@@ -196,14 +207,14 @@ class OAuth2ProxyMiddleware(starlette.middleware.base.BaseHTTPMiddleware):
                 # in favor of the unified authentication.
                 if request.url.path.startswith('/api/health'):
                     request.state.anonymous_user = True
-                    return await call_next(request)
+                    return None
 
                 # Allow unauthenticated access to the polling auth endpoint.
                 # This endpoint is used by the CLI to poll for auth tokens
                 # during the login flow before authentication is complete.
                 if request.url.path == '/api/v1/auth/token':
                     request.state.anonymous_user = True
-                    return await call_next(request)
+                    return None
 
                 # TODO(aylei): in unified authentication, the redirection
                 # or rejection should be done after all the authentication

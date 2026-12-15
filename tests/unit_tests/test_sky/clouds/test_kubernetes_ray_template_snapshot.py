@@ -17,7 +17,9 @@ How it renders
 Each case is rendered through the same helper production uses,
 ``common_utils.fill_template``, so the tests exercise the real Jinja
 environment (undefined-variable and whitespace semantics), not a hand-rolled
-one.
+one. The pod fields computed in Python (``kubernetes_utils.get_pod_fields``)
+are then merged into the rendered pod with
+``kubernetes_utils.combine_pod_fields``, as ``write_cluster_config`` does.
 
 The fixture
 -----------
@@ -82,6 +84,7 @@ from typing import Any, Dict
 import pytest
 import yaml
 
+from sky.clouds import kubernetes
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.utils import common_utils
 
@@ -117,6 +120,12 @@ def base_variables() -> Dict[str, Any]:
         'k8s_automount_sa_token': 'true',
         'k8s_fuse_device_required': False,
         'k8s_kueue_local_queue_name': None,
+        'k8s_kai_queue_name': None,
+        'k8s_kai_preemptibility': None,
+        'k8s_kai_topology': None,
+        'k8s_kai_required_topology_level': None,
+        'k8s_kai_preferred_topology_level': None,
+        'k8s_kai_scheduler_name': 'kai-scheduler',
         'k8s_skypilot_system_namespace': 'skypilot-system',
         'k8s_fusermount_shared_dir': '/var/run/fusermount',
         'k8s_fusermount_setup_command': 'FUSERMOUNT_SETUP_COMMAND',
@@ -132,6 +141,7 @@ def base_variables() -> Dict[str, Any]:
         },
         'image_id': 'us-docker.pkg.dev/skypilot-oss/skypilot/skypilot:latest',
         'ray_installation_commands': 'RAY_INSTALLATION_COMMANDS',
+        'ray_installed_check_command': 'RAY_INSTALLED_CHECK_COMMAND',
         'ray_patches_cmd': 'RAY_PATCHES_CMD',
         'ray_head_start_command': 'RAY_HEAD_START_COMMAND',
         'skypilot_ray_port': 6380,
@@ -163,6 +173,8 @@ def base_variables() -> Dict[str, Any]:
         'k8s_enable_docker_all': False,
         'k8s_enable_docker_build': False,
         'k8s_docker_config_dict': None,
+        # --- Resources.make_deploy_variables ---
+        'docker_login_config': None,
         # --- backend_utils.write_cluster_config ---
         'cluster_name_on_cloud': 'sky-cluster-abc123',
         'num_nodes': 1,
@@ -284,6 +296,10 @@ CASES: Dict[str, Dict[str, Any]] = {
         'k8s_service_account_name': 'skypilot-controller-service-account',
         'k8s_is_controller': True,
     },
+    'remote_identity_none': {
+        'k8s_automount_sa_token': 'false',
+        'k8s_remote_identity_none': True,
+    },
     'user_labels': {
         'labels': {
             'team': 'research',
@@ -304,6 +320,15 @@ CASES: Dict[str, Dict[str, Any]] = {
     'kueue': {
         'k8s_kueue_local_queue_name': 'user-queue',
         'k8s_max_run_duration_seconds': 3600,
+    },
+    'kai': {
+        'k8s_kai_queue_name': 'team-queue',
+        'k8s_kai_preemptibility': 'preemptible',
+        'k8s_kai_topology': 'fabric',
+        'k8s_kai_required_topology_level': 'block',
+        'k8s_kai_preferred_topology_level': 'rack',
+        'priority_class': 'low-priority',
+        'num_nodes': 2,
     },
     'docker_all': {
         'k8s_enable_docker_all': True,
@@ -460,35 +485,58 @@ CASES: Dict[str, Dict[str, Any]] = {
         'preemption_hook_timeout': 300,
         'k8s_apt_mirrors': ['mirror.example.com', 'mirror2.example.com'],
     },
+    # A password that would break the YAML if it were not quoted.
+    'docker_login': {
+        'image_id': 'registry.example.com/team/image:v1',
+        'docker_login_config': {
+            'username': 'robot$puller',
+            'password': 'p@ss: "word" #1\n{{x}}',
+            'server': 'registry.example.com',
+        },
+    },
 }
 
 
 def _build_variables(case_name: str) -> Dict[str, Any]:
-    """Merges a case onto the base and derives the computed template vars.
+    """Merges a case onto the base and derives the computed pod fields.
 
-    ``k8s_node_affinity`` is built by calling the same production helper
-    (``kubernetes_utils.get_node_affinity``) that
-    ``make_deploy_resources_variables`` uses, from the raw accelerator-label
-    vars the case carries. Deriving it here rather than hard-coding it is what
+    ``pod_fields`` is built by calling the same production helper
+    (``kubernetes_utils.get_pod_fields``) that
+    ``make_deploy_resources_variables`` uses, from the raw accelerator, spot
+    and flex-start vars the case carries. Deriving it here rather than hard-coding it is what
     makes the goldens a semantic-identity proof for the Python lift.
     """
     variables = base_variables()
     variables.update(CASES[case_name])
-    variables['k8s_node_affinity'] = kubernetes_utils.get_node_affinity(
-        variables['k8s_acc_label_key'],
-        variables['k8s_acc_label_values'],
-        variables['avoid_label_keys'],
+    variables['pod_fields'] = kubernetes_utils.get_pod_fields(
+        acc_label_key=variables['k8s_acc_label_key'],
+        acc_label_values=variables['k8s_acc_label_values'],
+        avoid_label_keys=variables['avoid_label_keys'],
+        topology_label_key=variables['k8s_topology_label_key'],
+        topology_label_value=variables['k8s_topology_label_value'],
+        spot_label_key=variables['k8s_spot_label_key'],
+        spot_label_value=variables['k8s_spot_label_value'],
+        enable_flex_start=variables['k8s_enable_flex_start'],
     )
     return variables
 
 
 def _render(variables: Dict[str, Any]) -> str:
-    """Render the template through the production fill_template helper."""
+    """Render the manifest the way write_cluster_config builds it.
+
+    The pod fields computed in Python are taken out of the variables, the
+    template goes through the production fill_template helper, and the
+    production combine_pod_fields helper merges the pod fields in.
+    """
+    variables = dict(variables)
+    pod_fields = variables.pop('pod_fields')
     with tempfile.TemporaryDirectory() as tmpdir:
         output_path = os.path.join(tmpdir, 'rendered.yml')
         common_utils.fill_template(TEMPLATE_NAME, variables, output_path)
         with open(output_path, 'r', encoding='utf-8') as f:
-            return f.read()
+            rendered = yaml.safe_load(f.read())
+    return yaml.safe_dump(
+        kubernetes_utils.combine_pod_fields(rendered, pod_fields))
 
 
 # Fields whose values are large generated shell blobs, not structural or
@@ -589,6 +637,63 @@ def test_sriov_pod_is_coherent() -> None:
     assert 'IPC_LOCK' in container['securityContext']['capabilities']['add']
     mounts = [m['mountPath'] for m in container.get('volumeMounts', [])]
     assert '/dev/infiniband' not in mounts
+
+
+def _ray_node_env(case_name: str) -> Dict[str, Any]:
+    pod = yaml.safe_load(_render(_build_variables(
+        case_name)))['available_node_types']['ray_head_default']['node_config']
+    container = next(
+        c for c in pod['spec']['containers'] if c['name'] == 'ray-node')
+    return {e['name']: e for e in container['env']}
+
+
+def test_tpu_pod_sets_tpu_name_from_pod_name() -> None:
+    """GKE sets the other TPU_* vars but not TPU_NAME, which Ray needs."""
+    assert _ray_node_env('tpu')['TPU_NAME'] == {
+        'name': 'TPU_NAME',
+        'valueFrom': {
+            'fieldRef': {
+                'fieldPath': 'metadata.name'
+            }
+        },
+    }
+    assert 'TPU_NAME' not in _ray_node_env('base_cpu')
+
+
+def test_pod_config_tpu_name_overrides_template() -> None:
+    """A user TPU_NAME (today's workaround) wins and leaves one source."""
+    rendered = yaml.safe_load(_render(_build_variables('tpu')))
+    overrides = {
+        'kubernetes': {
+            'pod_config': {
+                'spec': {
+                    'containers': [{
+                        'name': 'ray-node',
+                        'env': [{
+                            'name': 'TPU_NAME',
+                            'value': 'custom'
+                        }]
+                    }]
+                }
+            }
+        }
+    }
+    merged = kubernetes_utils.combine_pod_config_fields(rendered, overrides)
+    pod = merged['available_node_types']['ray_head_default']['node_config']
+    container = next(
+        c for c in pod['spec']['containers'] if c['name'] == 'ray-node')
+    assert [e for e in container['env'] if e['name'] == 'TPU_NAME'] == [{
+        'name': 'TPU_NAME',
+        'value': 'custom'
+    }]
+
+
+def test_tpu_pod_name_fits_ray_slice_name_limit() -> None:
+    """Ray uses TPU_NAME as a label value (<= 63 chars) and does not check it
+    at `ray start`. Pod names are `<cluster>-head` / `<cluster>-worker<i>`."""
+    longest = ('x' * kubernetes.Kubernetes._MAX_CLUSTER_NAME_LEN_LIMIT +
+               '-worker9999')
+    assert len(longest) <= 63
 
 
 # Verbs Kubernetes' privilege-escalation prevention does NOT gate on RBAC
@@ -704,3 +809,13 @@ def test_kubernetes_ray_template_render_is_deterministic(
     first = _normalize(_render(copy.deepcopy(variables)))
     second = _normalize(_render(copy.deepcopy(variables)))
     assert first == second
+
+
+def test_original_user_annotation_is_escaped() -> None:
+    """A username with YAML-significant characters round-trips verbatim."""
+    user = 'al"ice\\x41 \\N, "k": "v" #c'
+    variables = _build_variables('base_cpu')
+    variables['original_user'] = user
+    pod = yaml.safe_load(_render(
+        variables))['available_node_types']['ray_head_default']['node_config']
+    assert pod['metadata']['annotations']['skypilot-user'] == user

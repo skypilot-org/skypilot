@@ -14,7 +14,7 @@ logger = sky_logging.init_logger(__name__)
 #   {subscription_id} - Azure subscription ID
 #   {resource_group} - Azure resource group
 #   {tag_key} - Tag key used to identify cluster instances
-#   {cluster_name} - Name of the cluster
+#   {cluster_name} - Name of the cluster on the cloud (the tag value)
 
 AWS_INSTANCES_URL = ('https://{region}.console.aws.amazon.com/ec2/v2/home'
                      '?region={region}#Instances:tag:{tag_key}={cluster_name}')
@@ -74,7 +74,7 @@ def _build_gcp_instances_url(project_id: str, tag_key: str,
 
 def generate_instance_links(
     cluster_info: common.ClusterInfo,
-    cluster_name: str,
+    cluster_name_on_cloud: str,
 ) -> Dict[str, str]:
     """Generate instance links for a cluster based on the cloud provider.
 
@@ -83,7 +83,10 @@ def generate_instance_links(
 
     Args:
         cluster_info: ClusterInfo object containing instance information.
-        cluster_name: Cluster name for tag-based filtering.
+        cluster_name_on_cloud: The cluster's name on the cloud, i.e.
+            handle.cluster_name_on_cloud. Instances are tagged with this name,
+            which differs from the display name when the latter is truncated
+            and hashed to fit the cloud's limits.
 
     Returns:
         Dictionary mapping link labels to URLs. Empty dict if links cannot be
@@ -109,7 +112,7 @@ def generate_instance_links(
         links['AWS Instances'] = AWS_INSTANCES_URL.format(
             region=region,
             tag_key=tag_key,
-            cluster_name=cluster_name,
+            cluster_name=cluster_name_on_cloud,
         )
 
     elif provider_name == 'gcp':
@@ -121,7 +124,7 @@ def generate_instance_links(
         links['GCP Instances'] = _build_gcp_instances_url(
             project_id=project_id,
             tag_key=tag_key,
-            cluster_name=cluster_name,
+            cluster_name=cluster_name_on_cloud,
         )
 
     elif provider_name == 'azure':
