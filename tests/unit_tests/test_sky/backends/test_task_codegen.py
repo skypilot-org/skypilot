@@ -10,12 +10,15 @@ To update snapshots when intentional changes are made:
 """
 import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 
 import pytest
 
 from sky.backends import task_codegen
 from sky.provision.slurm import utils as slurm_utils
+from sky.skylet import constants
 
 TESTDATA_DIR = Path(__file__).parent / 'testdata' / 'ray_codegen'
 SLURM_TESTDATA_DIR = Path(__file__).parent / 'testdata' / 'slurm_codegen'
@@ -335,3 +338,95 @@ class TestRcloneFlushScript:
                                 capture_output=True,
                                 check=False)
         assert result.returncode == expected_code
+
+    def _setup_large_rclone_log_env(self, tmp_path, monkeypatch,
+                                    already_clean: bool) -> dict:
+        """Create a >128 KB synthetic rclone log and PATH shims so the flush
+        loop executes end-to-end without waiting on real sleeps or mounts."""
+        log_dir = tmp_path / 'rclone_logs'
+        log_dir.mkdir()
+        log_file = log_dir / 'mount.log'
+        clean_line = (
+            '2026/12/15 12:00:02 INFO  : vfs cache: cleaned: objects 0 '
+            '(was 0) in use 0, to upload 0, uploading 0, total size 0 (was 0)\n'
+        )
+        uploading_line = (
+            '2026/12/15 12:00:01 INFO  : vfs cache: cleaned: objects 2 '
+            '(was 2) in use 1, to upload 1, uploading 1, total size 10Mi '
+            '(was 10Mi)\n')
+        # Exceed a 64 KB pipe buffer so `grep -m 1` / `head` closing stdin
+        # triggers SIGPIPE (141) on upstream `tac`.
+        padding = ('2026/12/15 11:59:59 DEBUG : chunk-transfer-padding-line-'
+                   '0123456789abcdef0123456789abcdef\n') * 2500
+        log_file.write_text(
+            padding + (clean_line if already_clean else uploading_line),
+            encoding='utf-8',
+        )
+
+        bin_dir = tmp_path / 'bin'
+        bin_dir.mkdir()
+
+        def _write_exec(name: str, body: str) -> None:
+            path = bin_dir / name
+            path.write_text(body, encoding='utf-8')
+            path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+        _write_exec(
+            'findmnt',
+            '#!/bin/bash\necho "/mnt/cached rclone fuse.rclone rw"\n',
+        )
+        if shutil.which('tac') is None:
+            _write_exec('tac', '#!/bin/bash\nexec tail -r "$@"\n')
+
+        counter_file = tmp_path / 'sleep_calls'
+        _write_exec(
+            'sleep',
+            '#!/bin/bash\n'
+            f'count=$(cat "{counter_file}" 2>/dev/null || echo 0)\n'
+            'count=$((count + 1))\n'
+            f'echo "$count" > "{counter_file}"\n' +
+            ('' if already_clean else 'if [ "$count" -eq 3 ]; then\n'
+             f'    printf %s {clean_line!r} >> "{log_file}"\n'
+             'fi\n') + 'exit 0\n',
+        )
+
+        monkeypatch.setattr(constants, 'RCLONE_MOUNT_CACHED_LOG_DIR',
+                            str(log_dir))
+        monkeypatch.setattr(constants, 'RCLONE_CACHE_REFRESH_INTERVAL', 0)
+
+        env = os.environ.copy()
+        env['PATH'] = f'{bin_dir}:{env.get("PATH", "")}'
+        return env
+
+    def test_flush_script_pipefail_large_rclone_log(self, tmp_path,
+                                                    monkeypatch):
+        """User `set -euo pipefail` must not cause SIGPIPE (141) in flush."""
+        env = self._setup_large_rclone_log_env(tmp_path,
+                                               monkeypatch,
+                                               already_clean=False)
+        script = task_codegen.TaskCodeGen.build_task_bash_script(
+            'set -euo pipefail\ntrue')
+        result = subprocess.run(['bash', '-c', script],
+                                capture_output=True,
+                                text=True,
+                                env=env,
+                                check=False)
+        assert result.returncode == 0, result.stderr
+        assert 'cached mount is still uploading' in result.stdout
+        assert 'cached mount upload complete' in result.stdout
+
+    def test_flush_script_pipefail_preserves_nonzero_exit(
+            self, tmp_path, monkeypatch):
+        """Preserve non-zero exit code under pipefail and a large log."""
+        env = self._setup_large_rclone_log_env(tmp_path,
+                                               monkeypatch,
+                                               already_clean=True)
+        script = task_codegen.TaskCodeGen.build_task_bash_script(
+            'set -euf -o pipefail\nset +e\n(exit 7)')
+        result = subprocess.run(['bash', '-c', script],
+                                capture_output=True,
+                                text=True,
+                                env=env,
+                                check=False)
+        assert result.returncode == 7, result.stderr
+        assert 'cached mount upload complete' in result.stdout

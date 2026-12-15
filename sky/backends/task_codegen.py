@@ -146,6 +146,11 @@ class TaskCodeGen:
         return textwrap.dedent(f"""\
 
         __skypilot_user_exit_code=$?
+        # Reset strict shell options the user's run script may have enabled
+        # (e.g. `set -euo pipefail`), so early-exit pipelines (`tac | grep -m 1`,
+        # `head`) do not abort with SIGPIPE (141) before preserving the exit code.
+        set +e +u +f
+        set +o pipefail 2>/dev/null || true
         # Only waits if cached mount is enabled (RCLONE_MOUNT_CACHED_LOG_DIR is not empty)
         # findmnt alone is not enough, as some clouds (e.g. AWS on ARM64) uses
         # rclone for normal mounts as well.
