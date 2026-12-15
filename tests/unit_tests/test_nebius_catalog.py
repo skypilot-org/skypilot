@@ -296,6 +296,47 @@ def test_skip_filters_before_selecting_cheapest(spot_catalog, accelerators):
     assert cloud._get_feasible_launchable_resources(regular).resources_list
 
 
+@pytest.mark.parametrize(
+    'pricing',
+    [
+        None,
+        # A skip rule for another platform in another region.
+        dict(policies={'west': {
+            'gpu-h100-sxm': 'skip'
+        }}),
+        dict(policies={'north': {
+            'gpu-l40s-a': 'pricingpolicy-l40s'
+        }},
+             fallback='skip'),
+    ])
+def test_spot_pricing_does_not_pick_gpu_for_cpu_request(monkeypatch, pricing):
+    # The default instance type is the cheapest preset by on-demand price, a
+    # CPU one, which has no spot offer. A spot pricing rule must not turn
+    # that infeasible request into a GPU launch.
+    nan = float('nan')
+    rows = [
+        ('cpu-e2_2vcpu-8gb', 'north', 0.06, nan, None, nan, 2, 8),
+        ('gpu-l40s-a_small', 'north', 1.5, 0.75, 'L40S', 1, 8, 32),
+        ('gpu-h100-sxm_small', 'west', 4.0, 2.0, 'H100', 1, 16, 200),
+    ]
+    df = pd.DataFrame(rows,
+                      columns=[
+                          'InstanceType', 'Region', 'Price', 'SpotPrice',
+                          'AcceleratorName', 'AcceleratorCount', 'vCPUs',
+                          'MemoryGiB'
+                      ])
+    monkeypatch.setattr(nebius_catalog, '_get_df', lambda: df)
+    config = {} if pricing is None else {'nebius': {'spot_pricing': pricing}}
+    monkeypatch.setattr(skypilot_config, '_get_loaded_config',
+                        lambda: config_utils.Config(config))
+    cloud = clouds.Nebius()
+    requested = resources_lib.Resources(cloud=cloud, use_spot=True, cpus='2+')
+    feasible = cloud._get_feasible_launchable_resources(requested)
+    chosen = feasible.resources_list[0]
+    assert chosen.instance_type == 'cpu-e2_2vcpu-8gb'
+    assert chosen.get_valid_regions_for_launchable() == []
+
+
 @pytest.mark.parametrize('fallback', ['price_taker', 'skip'])
 def test_task_spot_pricing_overrides(spot_catalog, fallback):
     policies = {

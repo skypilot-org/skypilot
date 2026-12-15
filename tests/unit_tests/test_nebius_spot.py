@@ -207,6 +207,38 @@ def test_policy_rejection_ends_attempt(instance_service, monkeypatch, action,
         assert operation.update.call_count == 2
 
 
+@pytest.mark.parametrize(
+    'service,message',
+    [
+        ('compute', 'pricing policy not found by id "pricingpolicy-x"'),
+        # A policy ID from another region, or a malformed one.
+        ('api-gateway',
+         'ID "pricingpolicy-x" does not belong to the target region'),
+    ])
+def test_invalid_policy_id_is_policy_error(service, message):
+    common = nebius.nebius_common()
+    violation = common.BadRequest.Violation(field='spec.spot_pricing_policy.id',
+                                            message=message)
+    status = service_error.RequestStatusExtended(
+        code=StatusCode.INVALID_ARGUMENT,
+        message='invalid request',
+        details=[],
+        request_id='',
+        trace_id='',
+        service_errors=[
+            common.ServiceError(
+                service=service,
+                code='BadRequest',
+                bad_request=common.BadRequest(violations=[violation]))
+        ])
+    with pytest.raises(exceptions.ProvisionPolicyError) as error:
+        utils._raise_if_pricing_policy_rejected(status, 'pricingpolicy-x',
+                                                'gpu-h100-sxm', 'eu-north1')
+    # Not retried as a price above the cap.
+    assert type(error.value) is exceptions.ProvisionPolicyError  # pylint: disable=unidiomatic-typecheck
+    assert str(error.value) == message
+
+
 def test_restart_waits_for_running_after_operation_succeeds(
         instance_service, monkeypatch):
     compute = nebius.compute()

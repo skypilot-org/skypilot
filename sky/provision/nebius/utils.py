@@ -518,14 +518,14 @@ def _raise_if_pricing_policy_rejected(status: Any, policy_id: Optional[str],
     # top-level status message empty.
     messages = [status.message or '']
     for error in status.service_errors:
-        if error.service != 'compute':
-            continue
-        if error.code == 'BadResourceState':
-            messages.append(error.bad_resource_state.message)
-        elif error.code == 'BadRequest':
+        # Compute rejects an unknown policy ID, but the API gateway rejects
+        # one from another region or a malformed one, so match any service.
+        if error.code == 'BadRequest':
             for violation in error.bad_request.violations:
                 if violation.field == 'spec.spot_pricing_policy.id':
                     raise exceptions.ProvisionPolicyError(violation.message)
+        elif error.service == 'compute' and error.code == 'BadResourceState':
+            messages.append(error.bad_resource_state.message)
     # Nebius uses BadResourceState for other failures too. Only the message
     # tells us the spot price exceeded the cap.
     for message in messages:

@@ -169,11 +169,16 @@ def _filter_spot_offers(
     if spot_offer_filter is None:
         return df
     platforms = df['InstanceType'].str.split('_', n=1).str[0]
-    covered = [
-        spot_offer_filter(region, platform)
-        for region, platform in zip(df['Region'], platforms)
+    # Drop only the spot offers a rule skips. Keep rows without a spot price:
+    # they offer no spot VM, and dropping them would drop the CPU presets
+    # that keep the default instance type of a spot request from being a GPU
+    # (see common.get_instance_type_for_cpus_mem_impl).
+    offers = zip(df['Region'], platforms, df['SpotPrice'])
+    kept = [
+        pd.isna(spot_price) or spot_offer_filter(region, platform)
+        for region, platform, spot_price in offers
     ]
-    return df.loc[covered].dropna(subset=['SpotPrice'])
+    return df.loc[kept]
 
 
 def get_default_instance_type(
