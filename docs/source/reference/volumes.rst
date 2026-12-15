@@ -352,6 +352,7 @@ Set ``config.storage_class_name`` to your Azure Files ``StorageClass`` and ``con
   ``sky volumes apply`` returns immediately while AKS dynamically provisions the Azure Files share, so ``sky volumes ls`` may briefly report ``NOT_READY`` until the PVC transitions to ``Bound``. Running ``sky launch`` waits cleanly for the PVC to bind.
 
 You can then mount ``azurefiles-workspace`` (or isolated subdirectories via ``sub_path``) across single-node or multi-node SkyPilot tasks.
+
 Mounting a subdirectory of a volume
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

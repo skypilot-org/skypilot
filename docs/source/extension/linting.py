@@ -89,6 +89,7 @@ MULTI_WORD_TERMS = {
     'Google Cloud Logging',
     'AWS Systems Manager',
     'Microsoft Entra ID',
+    'Azure Files',
     # Providers/brands
     'Prime Intellect',
     'Hugging Face',
