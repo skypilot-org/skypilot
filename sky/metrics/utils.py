@@ -1602,6 +1602,22 @@ def _get_prometheus_target() -> Tuple[str, str, int]:
     return namespace, service, port
 
 
+def _get_gpu_metrics_match_patterns() -> List[str]:
+    """Series selectors that /gpu-metrics federates from each context.
+
+    The built-in GPU_METRICS_MATCH_PATTERNS, then the selectors listed in
+    `metrics.prometheus.extra_match_patterns`, which lets a deployment pull
+    series the built-in list leaves out (disk or network I/O, for example)
+    for its own dashboards. Read on every scrape, like _get_prometheus_target.
+    """
+    extra = skypilot_config.get_nested(
+        ('metrics', 'prometheus', 'extra_match_patterns'), None) or []
+    return GPU_METRICS_MATCH_PATTERNS + [
+        pattern for pattern in extra
+        if pattern not in GPU_METRICS_MATCH_PATTERNS
+    ]
+
+
 def _read_cluster_identity_uid(core) -> Optional[str]:
     """Reads the kube-system namespace UID through the given CoreV1Api."""
     # Import lazily to avoid circular import (metrics -> provision ->
@@ -2388,7 +2404,7 @@ async def get_metrics_for_context(context: str,
     Raises:
         Exception: If metrics collection fails for any reason
     """
-    match_patterns = GPU_METRICS_MATCH_PATTERNS
+    match_patterns = _get_gpu_metrics_match_patterns()
     prometheus_namespace, prometheus_service, prometheus_port = (
         _get_prometheus_target())
 
