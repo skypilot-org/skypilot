@@ -172,6 +172,7 @@ Nebius = clouds.Nebius
 Hyperbolic = clouds.Hyperbolic
 Mithril = clouds.Mithril
 Shadeform = clouds.Shadeform
+EverXCloud = clouds.EverXCloud
 Seeweb = clouds.Seeweb
 Yotta = clouds.Yotta
 Verda = clouds.Verda
@@ -200,6 +201,7 @@ __all__ = [
     'Hyperbolic',
     'Mithril',
     'Shadeform',
+    'EverXCloud',
     'Seeweb',
     'Yotta',
     'Optimizer',

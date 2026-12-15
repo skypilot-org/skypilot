@@ -41,6 +41,7 @@ from sky.adaptors import shadeform as shadeform_adaptor
 from sky.adaptors import vast
 from sky.adaptors import verda
 from sky.adaptors.verda import VerdaClient
+from sky.provision.everxcloud import utils as everxcloud_utils
 from sky.provision.fluidstack import fluidstack_utils
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.provision.lambda_cloud import lambda_utils
@@ -369,6 +370,19 @@ def setup_runpod_authentication(config: Dict[str, Any]) -> Dict[str, Any]:
     labeled_key = ' '.join(public_key.split()[:2] + [_runpod_key_label()])
     runpod_utils.register_ssh_key(labeled_key)
 
+    return configure_ssh_info(config)
+
+
+def setup_everxcloud_authentication(config: Dict[str, Any]) -> Dict[str, Any]:
+    """Sets up SSH authentication for EverXCloud.
+    - Generates a new SSH key pair if one does not exist.
+    - Registers the public SSH key on the user's EverXCloud account.
+    """
+    _, public_key_path = auth_utils.get_or_generate_keys()
+    with open(public_key_path, 'r', encoding='UTF-8') as pub_key_file:
+        public_key = pub_key_file.read().strip()
+    config['auth']['ssh_public_key'] = public_key_path
+    config['auth']['ssh_key_id'] = everxcloud_utils.ensure_ssh_key(public_key)
     return configure_ssh_info(config)
 
 
