@@ -5935,9 +5935,15 @@ class TestJobGroupMemberCancel:
         """Run _run_job_group; `cancelled_member` is cancelled on its cluster.
 
         Returns the order in which the cancelled monitors finished their
-        cleanup and `_run_job_group` exited ('run-done').
+        cleanup and `_run_job_group` exited ('run-done'). `second_cancel`
+        cancels the run a second time during the wait for a hung log copy,
+        so it requires `copy_hangs`.
         """
         order = []
+        # Set when the copying member's monitor enters its hung copy; the
+        # second cancel must land after it, while the group waits for the
+        # copy -- not while the group is still starting up.
+        copy_hung = asyncio.Event()
 
         async def monitor(task_id, *args, **kwargs):
             del args, kwargs
@@ -5955,6 +5961,7 @@ class TestJobGroupMemberCancel:
                 for _ in range(20):
                     await asyncio.sleep(0)
                 if copy_hangs:
+                    copy_hung.set()
                     try:
                         await asyncio.sleep(3600)
                     except asyncio.CancelledError:
@@ -6014,8 +6021,16 @@ class TestJobGroupMemberCancel:
             controller._run_task = run_task
 
             async def cancel_again():
-                # Lands while the group waits for the hung log copy.
-                for _ in range(60):
+                # Lands while the group waits for the hung log copy. Wait
+                # for the copy to hang rather than sleep for a fixed number
+                # of event-loop turns: the turns race the group's startup,
+                # which passes through asyncio.to_thread hops -- on a busy
+                # runner a slow hop keeps the group suspended long after the
+                # turn budget is spent, and this cancel lands before any
+                # monitor exists (the group then exits with no
+                # cancelled-monitor entries at all).
+                await copy_hung.wait()
+                for _ in range(10):
                     await asyncio.sleep(0)
                 run_task.cancel()
 
