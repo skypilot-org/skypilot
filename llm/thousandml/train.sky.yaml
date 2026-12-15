@@ -1,0 +1,40 @@
+# Fine-tune a GCMP adapter on a CQ 4-bit base with ThousandML Training Factory.
+#
+# Usage:
+#   sky launch -c tml-train train.sky.yaml
+#   rsync -Pavz tml-train:/outputs/ ./adapters/
+#   sky down tml-train
+#
+# train.jsonl has one {"messages": [...]} or {"text": ...} object per line.
+
+name: thousandml-train
+
+resources:
+  accelerators: {A40:1, L40S:1, A100-80GB:1, H100:1}
+  image_id: docker:thousandml/training-factory:latest
+  disk_size: 100
+
+envs:
+  MODEL: thousandml/Qwen3-8B-CQ-4bit   # any CQ checkpoint from huggingface.co/thousandml
+  ADAPTER_NAME: my-adapter
+  MAX_STEPS: 200
+  HF_HUB_ENABLE_HF_TRANSFER: 1
+
+
+file_mounts:
+  /data/train.jsonl: ./train.jsonl
+
+run: |
+  set -euo pipefail
+  cd /opt/training-factory
+  hf download "$MODEL" --local-dir /models/base
+  mkdir -p /outputs
+  python training/train.py \
+    --model /models/base \
+    --data /data/train.jsonl \
+    --output "/outputs/$ADAPTER_NAME" \
+    --adapter gcmp \
+    --kernel-module cq.cq_kernels \
+    --max-steps "$MAX_STEPS" \
+    --batch-size 1 --grad-accum 4
+  echo "Adapter saved to /outputs/$ADAPTER_NAME"
