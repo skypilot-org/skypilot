@@ -2833,6 +2833,11 @@ async def launch(launch_body: payloads.LaunchBody,
             status_code=403,
             detail='Controller-only launch fields are not accepted from '
             'remote clients.')
+    await _reject_server_owned_cluster_for_non_admin(request,
+                                                     launch_body.cluster_name)
+    if launch_body.clone_disk_from is not None:
+        await _reject_server_owned_cluster_for_non_admin(
+            request, launch_body.clone_disk_from)
     logger.info(f'Launching request: {request_id}')
     await executor.schedule_request_async(
         request_id,
@@ -2871,6 +2876,24 @@ async def _reject_cluster_write_for_unauthorized(
         await context_utils.to_thread_with_executor(
             None, workspaces_core.check_cluster_write_permission, auth_user,
             cluster_name)
+    except exceptions.PermissionDeniedError as e:
+        raise fastapi.HTTPException(status_code=403, detail=str(e)) from e
+
+
+async def _reject_server_owned_cluster_for_non_admin(request: fastapi.Request,
+                                                     cluster_name: str) -> None:
+    """Rejects a non-admin launching onto or cloning a server-owned cluster.
+
+    By name, whether or not the cluster exists: launching a new cluster under
+    a name the server will use later would hand that cluster to the caller.
+    """
+    auth_user = request.state.auth_user
+    if auth_user is None:
+        return
+    try:
+        await context_utils.to_thread_with_executor(
+            None, workspaces_core.check_server_owned_cluster_permission,
+            auth_user, cluster_name)
     except exceptions.PermissionDeniedError as e:
         raise fastapi.HTTPException(status_code=403, detail=str(e)) from e
 
