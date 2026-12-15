@@ -30,6 +30,8 @@ on:
 
 jobs:
   release-build:
+    # Only upstream owns the SkyPilot publication targets.
+    if: github.repository == 'skypilot-org/skypilot'
     runs-on: ubuntu-latest
     outputs:
       test_branch: ${{ steps.create_test_branch.outputs.test_branch }}

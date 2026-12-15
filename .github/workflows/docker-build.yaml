@@ -52,6 +52,8 @@ concurrency:
 
 jobs:
   prepare:
+    # Only upstream owns the SkyPilot publication targets.
+    if: github.repository == 'skypilot-org/skypilot'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.latest_version }}

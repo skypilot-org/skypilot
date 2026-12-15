@@ -10,6 +10,7 @@ on:
 
 jobs:
   build:
+    if: github.repository == 'skypilot-org/skypilot'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

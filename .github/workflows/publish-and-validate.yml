@@ -15,7 +15,6 @@ on:
         description: 'Repository to publish to (test-pypi or pypi)'
         required: true
         type: string
-        default: 'test-pypi'
     secrets:
       TEST_PYPI_API_TOKEN:
         description: 'API token for Test PyPI'
@@ -26,6 +25,8 @@ on:
 
 jobs:
   publish-and-validate:
+    # Only upstream owns the SkyPilot publication targets.
+    if: github.repository == 'skypilot-org/skypilot'
     runs-on: ubuntu-latest
     steps:
       - name: Download distribution artifacts

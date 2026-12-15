@@ -17,6 +17,8 @@ on:
 
 jobs:
   check-date:
+    # Only upstream owns the SkyPilot publication targets.
+    if: github.repository == 'skypilot-org/skypilot'
     runs-on: ubuntu-latest
     outputs:
       should_run: ${{ steps.compute_should_run.outputs.should_run }}
@@ -514,11 +516,6 @@ jobs:
           - [Smoke Tests Slurm Minimal](https://buildkite.com/skypilot-1/smoke-tests/builds/${{ needs.smoke-tests-slurm-minimal.outputs.build_number }}) - $([ "${{ needs.smoke-tests-slurm-minimal.outputs.build_status }}" == "success" ] && echo "✅ Success" || echo "❌ Failed")
           EOF
           fi
-          # if [ "${{ needs.smoke-tests-runpod-minimal.result }}" != "skipped" ] && [ -n "${{ needs.smoke-tests-runpod-minimal.outputs.build_number }}" ]; then
-          #   cat <<EOF >> "$GITHUB_STEP_SUMMARY"
-          # - [Smoke Tests RunPod Minimal](https://buildkite.com/skypilot-1/smoke-tests/builds/${{ needs.smoke-tests-runpod-minimal.outputs.build_number }}) - $([ "${{ needs.smoke-tests-runpod-minimal.outputs.build_status }}" == "success" ] && echo "✅ Success" || echo "❌ Failed")
-          # EOF
-          # fi
           if [ "${{ needs.backward-compat-test-nightly.result }}" != "skipped" ] && [ -n "${{ needs.backward-compat-test-nightly.outputs.build_number }}" ]; then
             cat <<EOF >> "$GITHUB_STEP_SUMMARY"
           - [Backward Compat Test (Nightly)](https://buildkite.com/skypilot-1/quicktest-core/builds/${{ needs.backward-compat-test-nightly.outputs.build_number }}) - $([ "${{ needs.backward-compat-test-nightly.outputs.build_status }}" == "success" ] && echo "✅ Success" || echo "❌ Failed")
@@ -631,9 +628,6 @@ jobs:
           append_lane "backward-compat-stable" \
             "${{ needs.backward-compat-test-stable.result }}" \
             "quicktest-core" "${{ needs.backward-compat-test-stable.outputs.build_number }}"
-          # append_lane "test_minimal --runpod" \
-          #   "${{ needs.smoke-tests-runpod-minimal.result }}" \
-          #   "smoke-tests" "${{ needs.smoke-tests-runpod-minimal.outputs.build_number }}"
 
           NO_BUILD_MSG=""
           if [[ -n "$NO_BUILD_LANES" ]]; then

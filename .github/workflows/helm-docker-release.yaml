@@ -1,5 +1,5 @@
 name: Build and Publish Helm Charts
-description: Build and publish docker image and Helm charts for SkyPilot.
+# Build and publish docker image and Helm charts for SkyPilot.
 
 on:
   workflow_call:
@@ -9,6 +9,8 @@ on:
         required: true
         type: string
     secrets:
+      BUILDKITE_TOKEN:
+        required: true
       DOCKER_USERNAME:
         required: true
       DOCKER_PASSWORD:
@@ -31,6 +33,8 @@ jobs:
   # below as its own top-level jobs, so it can notify downstream as soon as the
   # image is pushed. Keep the two copies in sync.
   set-package:
+    # Only upstream owns the SkyPilot publication targets.
+    if: github.repository == 'skypilot-org/skypilot'
     runs-on: ubuntu-latest
     outputs:
       package_name: ${{ inputs.package_name }}
