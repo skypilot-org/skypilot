@@ -91,6 +91,7 @@ jest.mock('@/data/connectors/jobs', () => ({
 const getPaginatedJobs = jest.fn();
 jest.mock('@/lib/jobs-cache-manager', () => ({
   __esModule: true,
+  isServerSorted: jest.requireActual('@/lib/jobs-cache-manager').isServerSorted,
   default: {
     getPaginatedJobs: (...args) => getPaginatedJobs(...args),
     prefetchNextPage: jest.fn(async () => {}),
@@ -636,5 +637,45 @@ describe('the Infra suggestions the table publishes', () => {
 
     await waitFor(() => expect(published()).toBeTruthy());
     expect(published().infra).toEqual(['slurm/prod-gpu']);
+  });
+});
+
+describe('managed jobs Resources sort', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    getCurrentUserInfo.mockResolvedValue({ id: 'local', name: 'local' });
+  });
+
+  it('asks the server, largest first, and keeps the order it returns', async () => {
+    const task = (id, index, requested_resources, extra = {}) => ({
+      ...job(id, `job-${id}`, 'Kubernetes', 'cluster-2', ''),
+      task_job_id: `${id}-${index}`,
+      requested_resources,
+      ...extra,
+    });
+    // As the server orders them. Job 2 ranks by the job it launched.
+    respondWith([
+      task(2, 0, '1x[CPU:4]'),
+      task(2, 1, '16x[H100:8]'),
+      task(3, 0, '64x[B200:8]', { root_job_id: 2, dynamic_task_index: 2 }),
+      task(1, 0, '8x[B200:8]'),
+      task(4, 0, '1x[tpu-v4-16:1]'),
+    ]);
+    renderTable();
+    fireEvent.click(await screen.findByText(/^Resources/));
+    await waitFor(() =>
+      expect(lastParams()).toMatchObject({
+        sortBy: 'resources',
+        sortOrder: 'desc',
+      })
+    );
+    const shown = () =>
+      screen.getAllByText(/^\d+x\[/).map((cell) => cell.textContent);
+    const order = ['64x[B200:8] (+2 more)', '8x[B200:8]', '1x[tpu-v4-16:1]'];
+    await waitFor(() => expect(shown()).toEqual(order));
+
+    fireEvent.click(screen.getByText('Resources ↓'));
+    await waitFor(() => expect(lastParams().sortOrder).toBe('asc'));
+    expect(shown()).toEqual(order);
   });
 });

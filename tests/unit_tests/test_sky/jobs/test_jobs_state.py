@@ -2559,6 +2559,96 @@ class TestTreeRowOrder:
                      limit=10) == expected
 
 
+class TestSortByResources:
+    """The queue sorts resources by accelerators requested, not by text."""
+
+    @staticmethod
+    def _add(name, *resources):
+        job_id = TestParentJobLinks._new_job(name, with_task=False)
+        for task_id, resources_str in enumerate(resources):
+            state.set_pending(job_id, task_id, f'{name}-{task_id}',
+                              resources_str, '{}')
+        return job_id
+
+    @staticmethod
+    def _order(sort_order, **kwargs):
+        rows, _ = state.get_managed_jobs_with_filters(sort_by='resources',
+                                                      sort_order=sort_order,
+                                                      **kwargs)
+        # One entry per job, in display order.
+        return list(dict.fromkeys(row['job_id'] for row in rows))
+
+    @pytest.mark.parametrize('resources_str,expected', [
+        ('64x[B200:8]', (2, 512, 'B200:8')),
+        ('1x[T4:0.5]', (2, 0.5, 'T4:0.5')),
+        ('2x[H100-80GB:8][Spot]', (2, 16, 'H100-80GB:8')),
+        ('2x[A100:8, H100:4][Spot|On-demand]', (2, 16, 'A100:8')),
+        ('1x[A100:1, CPU:96]', (2, 1, 'A100:1')),
+        ('1x[tpu-v4-512:1]', (2, 512, 'tpu-v4-512:1')),
+        ('2x[tpu-v6e-slice:4]', (2, 8, 'tpu-v6e-slice:4')),
+        ('2x[CPU:4+]', (1, 8, 'CPU:4+')),
+        ('-', (0, 0, '')),
+        (None, (0, 0, '')),
+    ])
+    def test_requested_size(self, resources_str, expected):
+        assert state._requested_size(resources_str) == expected
+
+    def test_orders_by_size_with_cpu_jobs_last(self,
+                                               _mock_managed_jobs_db_conn):
+        unknown = self._add('unknown', '-')
+        cpu_large = self._add('cpu-large', '32x[CPU:96+]')
+        small = self._add('small', '8x[B200:8]')
+        large = self._add('large', '64x[B200:8]')
+        single = self._add('single', '1x[H100:1]')
+        cpu_small = self._add('cpu-small', '1x[CPU:2+]')
+
+        for kwargs in ({}, {'page': 1, 'limit': 10}):
+            assert self._order('desc', **kwargs) == [
+                large, small, single, cpu_large, cpu_small, unknown
+            ]
+            assert self._order('asc', **kwargs) == [
+                single, small, large, cpu_small, cpu_large, unknown
+            ]
+
+    def test_equal_sizes_group_by_accelerator(self, _mock_managed_jobs_db_conn):
+        h100 = self._add('h100', '2x[H100:8]')
+        a100 = self._add('a100', '4x[A100:4]')
+        h100_again = self._add('h100-again', '2x[H100:8]')
+
+        # The newest comes first among identical requests.
+        assert self._order('desc') == [a100, h100_again, h100]
+
+    def test_a_job_sorts_by_its_largest_task(self, _mock_managed_jobs_db_conn):
+        pipeline = self._add('pipeline', '1x[CPU:4]', '16x[H100:8]')
+        medium = self._add('medium', '8x[H100:8]')
+
+        for kwargs in ({}, {'page': 1, 'limit': 10}):
+            assert self._order('desc', **kwargs) == [pipeline, medium]
+            assert self._order('asc', **kwargs) == [medium, pipeline]
+        # Its tasks stay together, in declared order.
+        rows, _ = state.get_managed_jobs_with_filters(sort_by='resources',
+                                                      sort_order='desc')
+        assert [(row['job_id'], row['task_id']) for row in rows
+               ] == [(pipeline, 0), (pipeline, 1), (medium, 0)]
+
+    def test_pages_cover_every_job_once(self, _mock_managed_jobs_db_conn):
+        # All the same size, so the size alone cannot order them.
+        jobs = [self._add(f'cpu-{i}', '1x[CPU:4]') for i in range(5)]
+
+        paged = []
+        for page in (1, 2, 3):
+            paged += self._order('desc', page=page, limit=2)
+        assert paged == jobs[::-1]
+
+    def test_smaller_tasks_do_not_break_ties(self, _mock_managed_jobs_db_conn):
+        mixed = self._add('mixed', '1x[A100:8]', '1x[T4:1]')
+        h100 = self._add('h100', '1x[H100:8]')
+        a100 = self._add('a100', '1x[A100:8]')
+
+        for kwargs in ({}, {'page': 1, 'limit': 10}):
+            assert self._order('desc', **kwargs) == [a100, mixed, h100]
+
+
 class TestDynamicTaskIndex:
     """Dynamic tasks number on from the root's declared tasks, in attach order,
     from an atomic counter on the root's row."""

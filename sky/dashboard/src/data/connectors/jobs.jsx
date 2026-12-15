@@ -158,6 +158,8 @@ export async function getManagedJobs(options = {}) {
       fields,
       jobIDs,
       includeTree = false,
+      sortBy,
+      sortOrder,
     } = options;
 
     const body = {
@@ -172,6 +174,8 @@ export async function getManagedJobs(options = {}) {
     if (infraMatch !== undefined) body.infra_match = infraMatch;
     if (page !== undefined) body.page = page;
     if (limit !== undefined) body.limit = limit;
+    if (sortBy !== undefined) body.sort_by = sortBy;
+    if (sortOrder !== undefined) body.sort_order = sortOrder;
     if (statuses !== undefined && statuses.length > 0) body.statuses = statuses;
     // Support both jobIdMatch (from filter UI) and jobIDs (direct usage)
     const resolvedJobIDs = jobIdMatch ? [jobIdMatch] : jobIDs;
