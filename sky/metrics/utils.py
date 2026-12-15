@@ -2374,6 +2374,20 @@ GPU_METRICS_MATCH_PATTERNS = [
 ]
 
 
+def _get_gpu_metrics_match_patterns() -> List[str]:
+    """GPU_METRICS_MATCH_PATTERNS plus `metrics.extra_federate_match`.
+
+    The extra selectors let an admin federate series the built-in list leaves
+    out, such as node-exporter disk or InfiniBand data counters.
+    """
+    extra = skypilot_config.get_nested(
+        ('metrics', 'extra_federate_match'), None) or []
+    return GPU_METRICS_MATCH_PATTERNS + [
+        pattern for pattern in extra
+        if pattern not in GPU_METRICS_MATCH_PATTERNS
+    ]
+
+
 async def get_metrics_for_context(context: str,
                                   stats: Optional[FederationStats] = None
                                  ) -> str:
@@ -2388,7 +2402,7 @@ async def get_metrics_for_context(context: str,
     Raises:
         Exception: If metrics collection fails for any reason
     """
-    match_patterns = GPU_METRICS_MATCH_PATTERNS
+    match_patterns = _get_gpu_metrics_match_patterns()
     prometheus_namespace, prometheus_service, prometheus_port = (
         _get_prometheus_target())
 
