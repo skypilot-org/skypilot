@@ -3649,7 +3649,8 @@ def api_login(endpoint: Optional[str] = None,
         except exceptions.ApiServerConnectionError as e:
             with ux_utils.print_exception_no_traceback():
                 raise RuntimeError(
-                    f'Failed to connect to API server at {endpoint}: {e}'
+                    'Failed to connect to API server at '
+                    f'{server_common.redact_url_password(endpoint)}: {e}'
                 ) from e
         except Exception as e:  # pylint: disable=broad-except
             with ux_utils.print_exception_no_traceback():

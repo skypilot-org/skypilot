@@ -3352,6 +3352,55 @@ Pricing tiers and free quotas are ignored in this estimate, and the final cost c
 
 Default: ``true``.
 
+.. _config-yaml-nebius-spot-pricing:
+
+``nebius.spot_pricing``
+~~~~~~~~~~~~~~~~~~~~~~~
+
+For Nebius spot launches, map each region and compute platform to an existing
+`Nebius pricing policy <https://docs.nebius.com/signup-billing/manage-pricing-policy>`_
+ID, ``price_taker`` to accept the market price, or ``skip`` to exclude its spot
+offers. A policy caps the price per GPU-hour across all presets of the platform,
+including multi-GPU presets. A platform entry always overrides the fallback
+in its region.
+
+.. code-block:: yaml
+
+    nebius:
+      spot_pricing:
+        policies:
+          eu-north1:
+            gpu-h100-sxm: pricingpolicy-<id>
+            gpu-l40s-a: price_taker
+        fallback: skip
+
+For an unmapped offer, ``price_taker`` (the default) accepts the current market
+price. With ``skip``, SkyPilot excludes unmapped offers from selection.
+If the task requires Nebius spot VMs and every matching offer is excluded,
+SkyPilot reports that it cannot find matching resources.
+Nebius currently offers spot VMs only on GPU platforms, regardless of the
+fallback setting.
+For an offer mapped to a policy ID, Nebius enforces the policy even
+if its cap is below the market price. Even when the spot price is at or below the
+cap, the launch can still fail if Nebius has no capacity for the requested VM.
+Policy changes apply to new VMs. Restarted VMs retain their Nebius pricing model.
+For example, if you add workers with a capped policy to a price-taker cluster,
+Nebius can preempt those workers when the spot price exceeds the cap while the
+head keeps running.
+
+If the spot price exceeds the cap, SkyPilot can try the selected instance type
+in another region allowed by the task. For a GPU request such as ``H100:1``,
+SkyPilot can exhaust the regions for its chosen instance type without trying
+another matching type. Managed jobs retry an above-cap offer during both
+initial launch and recovery. When price is the only reason to retry,
+``sky jobs queue -v`` shows that the job is waiting for the spot price to drop.
+An invalid policy ID fails the job once no retryable offers remain.
+For a cluster launch, use ``--retry-until-up`` to keep waiting for an
+affordable offer.
+
+In task YAML, place the same block under ``config.nebius``. The task can
+override individual region and platform mappings or the fallback.
+
 .. _config-yaml-nebius-disk-encrypted:
 
 ``nebius.disk_encrypted``
@@ -3617,7 +3666,8 @@ RBAC configuration (optional).
 ``rbac.default_role``
 ~~~~~~~~~~~~~~~~~~~~~
 
-Default role for new users (optional).  Either ``admin`` or ``user``.
+Default role for new users (optional).  One of ``admin``, ``user``, or
+``viewer`` (read-only, see :ref:`SkyPilot RBAC <skypilot-rbac>`).
 
 If not specified:
 
