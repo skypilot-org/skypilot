@@ -325,6 +325,7 @@ For AI workloads, **Azure Files SSD Provisioned v2** (``PremiumV2_LRS`` / ``Prem
 
 .. code-block:: console
 
+  # Apply to the target AKS cluster (pass --context <aks-context> when managing multiple clusters)
   $ kubectl apply -f azurefiles-sc.yaml
 
 **Step 2: Create a ReadWriteMany SkyPilot volume**
@@ -336,10 +337,10 @@ Set ``config.storage_class_name`` to your Azure Files ``StorageClass`` and ``con
   # azurefiles-volume.yaml
   name: azurefiles-workspace
   type: k8s-pvc
-  infra: k8s
+  infra: k8s  # Or k8s/<aks-context> to target the same AKS cluster as Step 1
   size: 100Gi  # Minimum 32Gi for Provisioned v2, 100Gi for Provisioned v1
   config:
-    namespace: default
+    # Optional: omit namespace to inherit your configured Kubernetes namespace; if set, it must match the task namespace
     storage_class_name: azurefiles-ai-nfs-v2
     access_mode: ReadWriteMany
 
