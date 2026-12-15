@@ -32,6 +32,17 @@ from sky.utils import ux_utils
 
 logger = sky_logging.init_logger(__name__)
 
+# Installs the AWS CLI into the SkyPilot runtime env unless it is already
+# there. The S3-compatible stores (R2, OCI, Nebius, CoreWeave, VAST) run that
+# copy, so this checks the same binary they execute. An `aws` already on PATH
+# does not count: it would skip the install and leave nothing to run (#10125),
+# and a CLI shipped with an image may predate `endpoint_url` in a profile, which
+# would send OCI, Nebius and CoreWeave requests to AWS instead.
+_GET_RUNTIME_AWSCLI = [
+    f'[ -x "{constants.SKY_REMOTE_PYTHON_ENV}/bin/aws" ] || '
+    f'{constants.SKY_UV_PIP_CMD} install awscli',
+]
+
 
 class CloudStorage:
     """Interface for a cloud object store."""
@@ -386,11 +397,7 @@ class AzureBlobCloudStorage(CloudStorage):
 class R2CloudStorage(CloudStorage):
     """Cloudflare Cloud Storage."""
 
-    # List of commands to install AWS CLI
-    _GET_AWSCLI = [
-        'aws --version >/dev/null 2>&1 || '
-        f'{constants.SKY_UV_PIP_CMD} install awscli',
-    ]
+    _GET_AWSCLI = _GET_RUNTIME_AWSCLI
 
     def is_directory(self, url: str) -> bool:
         """Returns whether R2 'url' is a directory.
@@ -583,11 +590,7 @@ class OciS3CloudStorage(CloudStorage):
     native OCI credentials.
     """
 
-    # List of commands to install AWS CLI
-    _GET_AWSCLI = [
-        'aws --version >/dev/null 2>&1 || '
-        f'{constants.SKY_UV_PIP_CMD} install awscli',
-    ]
+    _GET_AWSCLI = _GET_RUNTIME_AWSCLI
 
     def is_directory(self, url: str) -> bool:
         """Returns whether OCI 'url' is a directory.
@@ -661,11 +664,7 @@ class OciS3CloudStorage(CloudStorage):
 class NebiusCloudStorage(CloudStorage):
     """Nebius Cloud Storage."""
 
-    # List of commands to install AWS CLI
-    _GET_AWSCLI = [
-        'aws --version >/dev/null 2>&1 || '
-        f'{constants.SKY_UV_PIP_CMD} install awscli',
-    ]
+    _GET_AWSCLI = _GET_RUNTIME_AWSCLI
 
     def is_directory(self, url: str) -> bool:
         """Returns whether nebius 'url' is a directory.
@@ -723,11 +722,7 @@ class NebiusCloudStorage(CloudStorage):
 class CoreWeaveCloudStorage(CloudStorage):
     """CoreWeave Cloud Storage."""
 
-    # List of commands to install AWS CLI
-    _GET_AWSCLI = [
-        'aws --version >/dev/null 2>&1 || '
-        f'{constants.SKY_UV_PIP_CMD} install awscli',
-    ]
+    _GET_AWSCLI = _GET_RUNTIME_AWSCLI
 
     def is_directory(self, url: str) -> bool:
         """Checks if the coreweave object is a directory.
@@ -798,10 +793,7 @@ class VastDataCloudStorage(CloudStorage):
     (GPU compute).
     """
 
-    _GET_AWSCLI = [
-        'aws --version >/dev/null 2>&1 || '
-        f'{constants.SKY_UV_PIP_CMD} install awscli',
-    ]
+    _GET_AWSCLI = _GET_RUNTIME_AWSCLI
 
     def is_directory(self, url: str) -> bool:
         """Returns whether VastData 'url' is a directory."""
