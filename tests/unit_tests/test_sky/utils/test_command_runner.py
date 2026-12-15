@@ -1119,6 +1119,125 @@ class TestSSHCommandRunnerAuthFailureDetection:
                 mock_retry.assert_not_called()
 
 
+_MUX_FAILURE = ('mm_send_fd: sendmsg(0): Message too long\n'
+                'mux_client_request_session: send fds failed\n')
+
+
+class TestSSHCommandRunnerMuxSendFdsRetry:
+    """Retry without the ControlMaster when ssh cannot hand it the session.
+
+    See #11462: on macOS the mux client's fd send fails for commands a little
+    under a multiple of 8 KiB, and ssh exits 255 without running them.
+    """
+
+    @staticmethod
+    def _runner(tmp_path, **kwargs):
+        key = tmp_path / 'key'
+        key.write_text('', encoding='utf-8')
+        return command_runner.SSHCommandRunner(node=('10.0.0.5', 22),
+                                               ssh_user='ubuntu',
+                                               ssh_private_key=str(key),
+                                               ssh_control_name='test-control',
+                                               **kwargs)
+
+    @staticmethod
+    def _uses_control_master(command):
+        return 'ControlMaster=auto' in command
+
+    def test_retries_without_control_master(self, tmp_path):
+        runner = self._runner(tmp_path)
+        calls = []
+
+        def fake_run_with_log(command, *_args, **_kwargs):
+            calls.append(command)
+            if len(calls) == 1:
+                return 255, '', _MUX_FAILURE
+            return 0, 'queue', ''
+
+        with mock.patch.object(command_runner.log_lib,
+                               'run_with_log',
+                               side_effect=fake_run_with_log):
+            result = runner.run('echo queue',
+                                require_outputs=True,
+                                separate_stderr=True)
+
+        assert result == (0, 'queue', '')
+        assert len(calls) == 2
+        assert self._uses_control_master(calls[0])
+        assert not self._uses_control_master(calls[1])
+        # The retry sends the same remote command.
+        assert calls[0].split(' ubuntu@10.0.0.5 ')[1] == calls[1].split(
+            ' ubuntu@10.0.0.5 ')[1]
+
+    def test_retries_once(self, tmp_path):
+        runner = self._runner(tmp_path)
+        with mock.patch.object(command_runner.log_lib,
+                               'run_with_log',
+                               return_value=(255, '', _MUX_FAILURE)) as run:
+            result = runner.run('echo queue', require_outputs=True)
+
+        assert result == (255, '', _MUX_FAILURE)
+        assert run.call_count == 2
+
+    @pytest.mark.parametrize(
+        'result',
+        [
+            # The remote command itself exited 255: it ran, so it must not
+            # run again.
+            (255, '', 'some remote error\n'),
+            (255, '', 'Connection closed by 10.0.0.5 port 22\n'),
+            # The message without ssh's exit code.
+            (1, '', _MUX_FAILURE),
+            (0, '', ''),
+        ])
+    def test_does_not_retry_other_results(self, tmp_path, result):
+        runner = self._runner(tmp_path)
+        with mock.patch.object(command_runner.log_lib,
+                               'run_with_log',
+                               return_value=result) as run:
+            assert runner.run('echo queue', require_outputs=True) == result
+        assert run.call_count == 1
+
+    def test_does_not_retry_without_control_master(self, tmp_path):
+        runner = self._runner(tmp_path, disable_control_master=True)
+        with mock.patch.object(command_runner.log_lib,
+                               'run_with_log',
+                               return_value=(255, '', _MUX_FAILURE)) as run:
+            runner.run('echo queue', require_outputs=True)
+        assert run.call_count == 1
+
+    def test_reads_failure_from_log_file(self, tmp_path):
+        runner = self._runner(tmp_path)
+        log_path = tmp_path / 'run.log'
+        calls = []
+
+        def fake_run_with_log(command, path, *_args, **_kwargs):
+            calls.append(command)
+            if len(calls) == 1:
+                with open(path, 'a', encoding='utf-8') as f:
+                    f.write(_MUX_FAILURE)
+                return 255
+            return 0
+
+        with mock.patch.object(command_runner.log_lib,
+                               'run_with_log',
+                               side_effect=fake_run_with_log):
+            assert runner.run('echo queue', log_path=str(log_path)) == 0
+        assert len(calls) == 2
+        assert not self._uses_control_master(calls[1])
+
+    def test_ignores_failure_logged_by_earlier_runs(self, tmp_path):
+        runner = self._runner(tmp_path)
+        log_path = tmp_path / 'run.log'
+        log_path.write_text(_MUX_FAILURE, encoding='utf-8')
+
+        with mock.patch.object(command_runner.log_lib,
+                               'run_with_log',
+                               return_value=255) as run:
+            assert runner.run('exit 255', log_path=str(log_path)) == 255
+        assert run.call_count == 1
+
+
 class TestProxyJumpToProxyCommand:
     """Test ProxyJump to ProxyCommand conversion."""
 
