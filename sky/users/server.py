@@ -540,15 +540,16 @@ def user_update(request: fastapi.Request,
                      if password else None)
     with _user_lock(user_info.id):
         # A user deleted since the check above gets no password and no role:
-        # both writes only update an existing user. The role goes first, so a
-        # refused role change leaves the password alone.
+        # both writes only update an existing user. With a role, the password is
+        # part of the role's write, so neither takes effect without the other.
         if role and need_update_role:
             try:
                 updated = permission.permission_service.update_role(
                     user_info.id,
                     role,
                     existing_user_only=True,
-                    keep_an_admin=True)
+                    keep_an_admin=True,
+                    password_hash=password_hash)
             except permission.LastAdminError as e:
                 raise fastapi.HTTPException(status_code=400,
                                             detail=str(e)) from e
@@ -556,7 +557,7 @@ def user_update(request: fastapi.Request,
                 raise fastapi.HTTPException(
                     status_code=400,
                     detail=f'User {user_info.id} does not exist')
-        if password_hash is not None:
+        elif password_hash is not None:
             if not global_user_state.set_user_password(user_info.id,
                                                        password_hash):
                 raise fastapi.HTTPException(

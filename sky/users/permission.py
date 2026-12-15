@@ -1028,19 +1028,22 @@ class PermissionService:
                     new_role: str,
                     existing_user_only: bool = False,
                     lock_timeout: Optional[float] = None,
-                    keep_an_admin: bool = False) -> bool:
+                    keep_an_admin: bool = False,
+                    password_hash: Optional[str] = None) -> bool:
         """Replace every role held by a user with `new_role`. Returns False if
         skipped for `existing_user_only` (see `update_roles`)."""
         return not self.update_roles({user_id: new_role},
                                      existing_users_only=existing_user_only,
                                      lock_timeout=lock_timeout,
-                                     keep_an_admin=keep_an_admin)
+                                     keep_an_admin=keep_an_admin,
+                                     password_hash=password_hash)
 
     def update_roles(self,
                      roles: Dict[str, str],
                      existing_users_only: bool = False,
                      lock_timeout: Optional[float] = None,
-                     keep_an_admin: bool = False) -> List[str]:
+                     keep_an_admin: bool = False,
+                     password_hash: Optional[str] = None) -> List[str]:
         """Give each user exactly the role mapped to it, in one write.
 
         With `existing_users_only`, users without a record are skipped and
@@ -1052,6 +1055,8 @@ class PermissionService:
 
         With `keep_an_admin`, raises `LastAdminError` and writes nothing if
         the change would leave no admin who can log in.
+
+        `password_hash` is set on the users in the same write.
         """
         if not roles:
             return []
@@ -1078,6 +1083,14 @@ class PermissionService:
                         user_id for user_id in ids if user_id not in found
                     ]
                     ids = [user_id for user_id in ids if user_id in found]
+                if password_hash is not None:
+                    # Before the policy rows, as in `delete_user_and_record`.
+                    users = global_user_state.user_table
+                    for chunk in _chunks(ids):
+                        rows.conn.execute(
+                            sqlalchemy.update(users).where(
+                                users.c.id.in_(chunk)).values(
+                                    password=password_hash))
                 held: Dict[str, List[str]] = {}
                 for chunk in _chunks(ids):
                     for user_id, role in rows.select('g', rows.c.v0.in_(chunk)):

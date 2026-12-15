@@ -210,6 +210,49 @@ def test_an_invalid_password_changes_no_role(service, monkeypatch):
     assert service.get_user_roles('carol') == ['user']
 
 
+@pytest.mark.parametrize(
+    'failing', ['UPDATE users SET password', 'INSERT INTO casbin_rule'])
+def test_a_failed_write_changes_neither_role_nor_password(
+        service, engine, failing):
+    _update('alice', 'carol', 'user', password='old')
+    before = global_user_state.get_user('carol').password
+
+    def fail(conn, cursor, statement, *args):
+        if statement.startswith(failing):
+            raise RuntimeError('write failed')
+
+    sqlalchemy.event.listen(engine, 'before_cursor_execute', fail)
+    try:
+        with pytest.raises(RuntimeError, match='write failed'):
+            _update('alice', 'carol', 'admin', password='new')
+    finally:
+        sqlalchemy.event.remove(engine, 'before_cursor_execute', fail)
+
+    service.refresh_policy()
+    assert service.get_user_roles('carol') == ['user']
+    assert global_user_state.get_user('carol').password == before
+
+    _update('alice', 'carol', 'admin', password='new')
+    assert service.get_user_roles('carol') == ['admin']
+    assert global_user_state.get_user('carol').password != before
+
+
+def test_a_password_is_written_with_an_unchanged_role(service):
+    assert service.update_role('carol',
+                               'user',
+                               existing_user_only=True,
+                               password_hash='new-hash')
+    assert service.get_user_roles('carol') == ['user']
+    assert global_user_state.get_user('carol').password == 'new-hash'
+
+
+def test_a_missing_user_gets_no_role_and_no_password(service):
+    assert not service.update_role(
+        'nobody', 'admin', existing_user_only=True, password_hash='new-hash')
+    assert service.get_user_roles('nobody') == []
+    assert global_user_state.get_user('nobody') is None
+
+
 def test_an_admin_with_a_second_role_does_not_count(service, engine):
     with engine.begin() as conn:
         conn.execute(
