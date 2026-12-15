@@ -6,6 +6,7 @@ import os
 import threading
 import traceback
 from typing import Awaitable, Callable, Dict, List, Optional, Union
+import urllib.parse
 
 import aiohttp
 import fastapi
@@ -212,8 +213,15 @@ class SkyServeLoadBalancer:
                 client = self._client_pool.get(url, None)
             if client is None:
                 return RuntimeError(f'Client for {url} not found.')
-            worker_url = httpx.URL(path=request.url.path,
-                                   query=request.url.query.encode('utf-8'))
+            # The decoded ASGI path loses escapes such as %2F in a model ID.
+            raw_path = request.scope.get('raw_path')
+            if raw_path is None:
+                raw_path = urllib.parse.quote(
+                    request.scope['path'],
+                    safe='/!$&\'()*+,;=:@').encode('ascii')
+            query = request.scope['query_string']
+            request_target = raw_path + (b'?' + query if query else b'')
+            worker_url = httpx.URL(raw_path=request_target)
             proxy_request = client.build_request(
                 request.method,
                 worker_url,
