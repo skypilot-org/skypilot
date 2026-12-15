@@ -336,6 +336,23 @@ def get_accelerators_from_csv() -> typing.List[typing.Dict]:
         raise e
 
 
+def _find_preset_gpu(
+        gpu_name: str,
+        gpus: typing.List[typing.Dict]) -> typing.Optional[typing.Dict]:
+    """Returns the GPU whose model is the longest substring of gpu_name.
+
+    The longest match wins so that e.g. 'Quadro M4000' maps to M4000
+    rather than M40, and 'GeForce RTX 2080 Ti' to 2080 Ti rather than 2080.
+    """
+    matches = [
+        gpu for gpu in gpus if isinstance(gpu.get('Model'), str) and
+        gpu['Model'] and gpu['Model'].lower() in gpu_name.lower()
+    ]
+    if not matches:
+        return None
+    return max(matches, key=lambda gpu: len(gpu['Model']))
+
+
 def initialize_hosts_csv(csv_saving_path: str,
                          hosts_for_csv: typing.List[typing.Dict]):
     try:
@@ -381,18 +398,15 @@ def summarize_by_cluster_and_gpu(
                         # memory and vCPU
                         # TODO: Confirm if 1:1 mapping between VM memory and
                         #  GPU memory is good.
-                        for gpu in gpu_list:
-                            model = gpu.get('Model')
-                            if model and isinstance(model, str):
-                                if model.lower() in gpu_key.lower():
-                                    gpu_cluster_dict[cluster_name][gpu_key] = {
-                                        'AcceleratorCount': 1,
-                                        'vCPUs': gpu.get('vCPUs', 0),
-                                        'MemoryMB': gpu.get('MemoryMB', 0),
-                                        'Accelerators': accelerator,
-                                        'GpuInfo': host.get('GpuInfo', {}),
-                                    }
-                                    break
+                        gpu = _find_preset_gpu(gpu_key, gpu_list)
+                        if gpu is not None:
+                            gpu_cluster_dict[cluster_name][gpu_key] = {
+                                'AcceleratorCount': 1,
+                                'vCPUs': gpu.get('vCPUs', 0),
+                                'MemoryMB': gpu.get('MemoryMB', 0),
+                                'Accelerators': accelerator,
+                                'GpuInfo': host.get('GpuInfo', {}),
+                            }
             # Try to compare its capacity with the weakest CPU host of
             # the cluster
             if cluster_name not in weakest_host_of_each_cluster:
@@ -425,12 +439,9 @@ def initialize_vms_csv(csv_saving_path: str,
                     gpus_dict = gpu_clusters_dict[cluster_name]
                     if gpus_dict:
                         for gpu_name in gpus_dict:
-                            gpu_short_name = gpu_name
-                            for gpu in PRESET_GPU_LIST:
-                                model = gpu.get('Model')
-                                if model and isinstance(model, str):
-                                    if model.lower() in gpu_name.lower():
-                                        gpu_short_name = gpu.get('Model')
+                            gpu = _find_preset_gpu(gpu_name, PRESET_GPU_LIST)
+                            gpu_short_name = (gpu['Model']
+                                              if gpu is not None else gpu_name)
                             if gpu_short_name == gpu_name:
                                 logger.warning(
                                     f'Failed to find GPU {gpu_name}\'s '
