@@ -5442,6 +5442,50 @@ def test_kubernetes_remote_identity_none_refusals():
 
 
 @pytest.mark.kubernetes
+@pytest.mark.no_remote_server
+@pytest.mark.no_dependency  # Restarts the API server.
+def test_kubernetes_allow_task_escalations():
+    """A shape the admin opted in to launches; others stay refused."""
+    name = smoke_tests_utils.get_cluster_name()
+    escalated = smoke_tests_utils.write_task_yaml(
+        smoke_tests_utils.ALLOW_ESCALATIONS_TASK)
+    read_write = smoke_tests_utils.write_task_yaml(
+        smoke_tests_utils.ALLOW_ESCALATIONS_RW_TASK)
+    restart, restore, cleanup = (
+        smoke_tests_utils.restart_api_server_with_kubernetes_config(
+            smoke_tests_utils.ALLOW_ESCALATIONS_OPT_IN))
+    launch = (f'sky launch -y --infra kubernetes '
+              f'{smoke_tests_utils.LOW_RESOURCE_ARG}')
+    test = smoke_tests_utils.Test(
+        'kubernetes_allow_task_escalations',
+        [
+            # Without the opt-in the same task is refused.
+            f's=$({launch} -c {name}-off {escalated} 2>&1); echo "$s"; '
+            'echo "$s" | grep "allow_task_escalations" && '
+            '! echo "$s" | grep escalated-task-ok',
+            restart,
+            f's=$({launch} -c {name} {escalated} 2>&1); echo "$s"; '
+            'echo "$s" | grep escalated-task-ok',
+            # A read-write mount of the read-only prefix is refused.
+            f's=$({launch} -c {name}-rw {read_write} 2>&1); echo "$s"; '
+            'echo "$s" | grep "read-write" && '
+            '! echo "$s" | grep SHOULD_NOT_RUN',
+            # The opt-in does not reopen anything it does not name.
+            f's=$({launch} -c {name}-sa --config '
+            'kubernetes.pod_config.spec.hostPID=true echo hi 2>&1); '
+            'echo "$s"; echo "$s" | grep "hostPID"',
+        ],
+        (f'sky down -y {name} {name}-off {name}-rw {name}-sa; {restore}'),
+        timeout=20 * 60)
+    try:
+        smoke_tests_utils.run_one_test(test)
+        cleanup()
+    finally:
+        os.unlink(escalated)
+        os.unlink(read_write)
+
+
+@pytest.mark.kubernetes
 def test_kubernetes_pod_config_sidecar():
     """Test Kubernetes pod_config with sidecar container injection.
 

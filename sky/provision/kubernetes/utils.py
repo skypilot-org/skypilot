@@ -5882,7 +5882,7 @@ def task_pod_config_escalation_violations(
     # hostPath mounts arbitrary node paths (e.g. '/') into the pod. The
     # violation carries the whole hostPath dict: volumes patch-merge by
     # name, so a requester must not redefine an admin's volume name with a
-    # different path (GHSA-4p22). An admin may open specific path prefixes
+    # different path. An admin may open specific path prefixes
     # through allow_task_escalations.host_path_prefixes; a volume under a
     # read-only prefix must be mounted readOnly, unless the prefix is also
     # in writable_host_path_prefixes (a writable prefix is equivalent to
