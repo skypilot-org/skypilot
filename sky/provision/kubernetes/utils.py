@@ -5674,20 +5674,29 @@ class TaskEscalationAllowlist:
         """Parses the ``kubernetes.allow_task_escalations`` config value.
 
         The config schema types the value; this only normalizes (capability
-        names to uppercase). ``None``/``{}`` parse to the all-off default.
+        names to uppercase, empty strings dropped). ``None``/``{}`` parse to
+        the all-off default.
         """
         if raw is None or raw is False or raw == {}:
             return cls()
         if not isinstance(raw, dict):
             raise ValueError(f'Invalid allow_task_escalations value: {raw!r}')
-        capabilities = raw.get('capabilities') or []
-        return cls(
-            run_as_user_zero=raw.get('run_as_user_zero') is True,
-            privileged=raw.get('privileged') is True,
-            host_path_prefixes=tuple(raw.get('host_path_prefixes') or ()),
-            capabilities=frozenset(str(cap).upper() for cap in capabilities),
-            service_account_token_audiences=tuple(
-                raw.get('service_account_token_audiences') or ()))
+
+        def _strings(key: str) -> Tuple[str, ...]:
+            # Drop empty/blank entries: an empty audience would match a
+            # projection whose audience Kubernetes defaults to the API
+            # server's, and an empty prefix matches nothing anyway.
+            return tuple(entry for entry in raw.get(key) or []
+                         if isinstance(entry, str) and entry.strip())
+
+        capabilities = _strings('capabilities')
+        return cls(run_as_user_zero=raw.get('run_as_user_zero') is True,
+                   privileged=raw.get('privileged') is True,
+                   host_path_prefixes=_strings('host_path_prefixes'),
+                   capabilities=frozenset(
+                       str(cap).upper() for cap in capabilities),
+                   service_account_token_audiences=_strings(
+                       'service_account_token_audiences'))
 
 
 def get_task_escalation_allowlist(
@@ -5702,6 +5711,11 @@ def get_task_escalation_allowlist(
 
     Only Kubernetes has the opt-in. SSH node pools share the pod_config
     plumbing but keep the default.
+
+    Per the established Kubernetes config semantics, a per-context value
+    MERGES with (adds to) the global one — ``merge_k8s_configs`` appends
+    lists — so a context cannot narrow a global shape; to scope a context
+    tighter, leave the global unset.
     """
     if cloud_str != 'kubernetes':
         return TaskEscalationAllowlist()
@@ -5716,6 +5730,11 @@ def _host_path_allowed(path: Any, prefixes: Tuple[str, ...]) -> bool:
     Fails closed: anything that is not an absolute path under a prefix is
     not allowed. Prefix matching is on path boundaries, so ``/etc/nccl``
     covers ``/etc/nccl/topo.xml`` but not ``/etc/nccl2``.
+
+    Spelling only: the API server cannot resolve symlinks on the target
+    node, and kubelet follows them at mount time. Opting a prefix in is the
+    admin vouching for that subtree on the node — the same trust the
+    server-global ``pod_config`` hostPath already requires.
     """
     if not isinstance(path, str) or not path.startswith('/'):
         return False

@@ -2076,6 +2076,7 @@ _CONTEXT_CONFIG_SCHEMA_KUBERNETES = {
                 'type': 'array',
                 'items': {
                     'type': 'string',
+                    'minLength': 1,
                 },
             },
             # Capabilities a task may add beyond the Pod Security Standards
@@ -2084,6 +2085,7 @@ _CONTEXT_CONFIG_SCHEMA_KUBERNETES = {
                 'type': 'array',
                 'items': {
                     'type': 'string',
+                    'minLength': 1,
                 },
             },
             # Audiences of projected serviceAccountToken volumes a task may
@@ -2093,6 +2095,7 @@ _CONTEXT_CONFIG_SCHEMA_KUBERNETES = {
                 'type': 'array',
                 'items': {
                     'type': 'string',
+                    'minLength': 1,
                 },
             },
         },

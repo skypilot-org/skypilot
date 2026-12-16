@@ -8002,6 +8002,36 @@ def test_allowlist_parsing():
         utils.TaskEscalationAllowlist.from_config('bogus')
 
 
+def test_allowlist_parsing_drops_empty_strings():
+    """Empty/blank entries are dropped, not honored: an empty audience would
+    match a projection whose audience Kubernetes defaults to the API
+    server's, and an empty prefix matches nothing anyway."""
+    parsed = utils.TaskEscalationAllowlist.from_config({
+        'service_account_token_audiences': ['', '  ', 'iam.example'],
+        'host_path_prefixes': ['', '/etc/nccl'],
+        'capabilities': ['', 'SYS_PTRACE'],
+    })
+    assert parsed.service_account_token_audiences == ('iam.example',)
+    assert parsed.host_path_prefixes == ('/etc/nccl',)
+    assert parsed.capabilities == frozenset({'SYS_PTRACE'})
+    # An audience-less projection stays rejected even with junk in the list.
+    no_audience = {
+        'spec': {
+            'volumes': [{
+                'name': 'w',
+                'projected': {
+                    'sources': [{
+                        'serviceAccountToken': {
+                            'path': 'token'
+                        }
+                    }]
+                }
+            }]
+        }
+    }
+    assert utils.task_pod_config_escalation_violations(no_audience, parsed)
+
+
 def test_allowlist_permits_the_admin_named_shapes():
     """Every shape the admin names is exempt; the whole workload-shaped
     spec passes with the allowlist and is fully rejected without it."""
