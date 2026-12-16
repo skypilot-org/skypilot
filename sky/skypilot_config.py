@@ -1168,25 +1168,27 @@ def get_current_server_region_config(cloud: str,
     ``get_server_allowed_contexts`` does, so such a job picks the change up
     on its next retry.
 
-    In internal config mode (a dedicated controller, whose config file is
-    the one shipped with the job) the main server's current config is not
-    reachable: the shipped config is itself server-owned, so that is what
-    is read instead. A job submitted before an opt-in still needs a
-    resubmit there.
+    The decision is by config SOURCE, not by config mode: a consolidated
+    controller also runs its launches in internal mode (the local API
+    server keeps ``SKYPILOT_CONFIG``), yet it can read the server's own
+    config, so it gets the live read — a revocation reaches retrying jobs.
+    Only when the process has no server config source at all (a dedicated
+    controller: its shipped job config is a separate file, not
+    ``~/.sky/config.yaml``) does this fall back to the loaded config, the
+    shipped one, which is server-owned (client-set server-only keys are
+    stripped at submission). A job submitted before an opt-in still needs a
+    resubmit on a dedicated controller.
 
     Off-server this reads the same file the loaded config came from, so it
     changes nothing for local use.
     """
-    mode, _ = _config_mode()
-    if mode == 'internal':
+    server = _load_server_config()
+    if server is None or (server[2] is None and not server[1]):
         return config_utils.get_cloud_config_value_from_dict(
             dict_config=_get_loaded_config(),
             cloud=cloud,
             keys=keys,
             region=region)
-    server = _load_server_config()
-    if server is None:
-        return None
     return config_utils.get_cloud_config_value_from_dict(dict_config=server[1],
                                                          cloud=cloud,
                                                          keys=keys,

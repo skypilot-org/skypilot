@@ -5913,14 +5913,17 @@ def task_pod_config_escalation_violations(
                 violations.append(f'pod_config.spec.volumes[{name}].hostPath='
                                   f'{volume["hostPath"]!r}')
             elif access == 'ro':
-                # An explicitly read-write mount of a read-only prefix would
-                # let a task plant a symlink under it for the next task. A
-                # mount that merely OMITS readOnly is not decided here:
-                # merge_k8s_configs preserves fields a patch omits, so the
-                # rendered template may supply readOnly: true -- the
-                # rendered check in combine_pod_config_fields decides those.
+                # A mount this layer writes for a read-only-prefix volume
+                # must say readOnly: true -- a read-write one would let a
+                # task plant a symlink under the prefix for the next task.
+                # Omission is refused too: the provenance of this layer is
+                # lost once a managed job reaches a dedicated controller
+                # (its shipped config is read as server config there), so
+                # the rendered check cannot be relied on to catch it. Mounts
+                # from other layers (the template, the server's pod_config)
+                # are not this layer's and are judged on the rendered pod.
                 if any(
-                        mount.get('readOnly') is False
+                        mount.get('readOnly') is not True
                         for mount in _volume_mounts(name)):
                     violations.append(
                         f'pod_config.spec.volumes[{name}].hostPath'
@@ -6210,8 +6213,11 @@ def _refuse_rendered_rw_mounts(rendered_node_config: Dict[str, Any],
     server_pod_config = skypilot_config.get_server_region_config(
         cloud='kubernetes', keys=('pod_config',), region=context) or {}
     server_spec = (server_pod_config or {}).get('spec') or {}
-    server_volume_names = {
-        volume.get('name')
+    # A volume is the admin's only if the server's pod_config defines it
+    # with this very hostPath: a task can reuse the NAME of an admin volume
+    # (whose mount is read-write) and repoint it at a read-only prefix.
+    server_host_paths = {
+        volume.get('name'): volume.get('hostPath')
         for volume in (server_spec.get('volumes') or [] if isinstance(
             server_spec, dict) else [])
         if isinstance(volume, dict)
@@ -6224,7 +6230,10 @@ def _refuse_rendered_rw_mounts(rendered_node_config: Dict[str, Any],
         if not (isinstance(volume, dict) and volume.get('hostPath')):
             continue
         name = volume.get('name')
-        if (not isinstance(name, str) or name in server_volume_names):
+        if not isinstance(name, str):
+            continue
+        if (name in server_host_paths and
+                server_host_paths[name] == volume.get('hostPath')):
             continue
         host_path = volume.get('hostPath')
         path = host_path.get('path') if isinstance(host_path, dict) else None
@@ -6315,9 +6324,12 @@ def combine_pod_config_fields(
     # read-only libraries mounts). Volumes under a read-only allowlist prefix
     # that an untrusted layer introduced are re-checked here, after every
     # layer has merged.
-    _refuse_rendered_rw_mounts(
-        merged_cluster_yaml_obj['available_node_types']['ray_head_default']
-        ['node_config'], kubernetes_config, context)
+    # Kubernetes only: SSH node pools have no opt-in, and reading the
+    # Kubernetes policy for them would refuse admin-set SSH mounts.
+    if not isinstance(cloud, clouds.SSH):
+        _refuse_rendered_rw_mounts(
+            merged_cluster_yaml_obj['available_node_types']['ray_head_default']
+            ['node_config'], kubernetes_config, context)
     for hook in _POD_CONFIG_HOOKS:
         hook(merged_cluster_yaml_obj, cluster_config_overrides, context)
     return merged_cluster_yaml_obj

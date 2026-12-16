@@ -8259,57 +8259,6 @@ def test_task_escalation_allowlist_reads_server_config_only(
         'ssh', None) == utils.TaskEscalationAllowlist()
 
 
-def test_task_escalation_allowlist_reads_the_servers_current_config(
-        allowlist_server_config):
-    """A job whose submit-time config predates the opt-in still sees it.
-
-    A consolidated jobs controller replays each job's submit-time config
-    file as its loaded config. The live read (like allowed_contexts) must
-    ignore that snapshot and read the server's CURRENT config, so a job
-    that is retrying picks the opt-in up on its next retry — and one whose
-    snapshot still carries a since-removed opt-in is refused again.
-    """
-    allowlist_server_config({
-        'kubernetes': {
-            'allowed_contexts': ['ctx-a'],
-            'context_configs': {
-                'ctx-a': {
-                    'allow_task_escalations': {
-                        'run_as_user_zero': True
-                    }
-                },
-            },
-        },
-    })
-    # The submit-time snapshot lacks the key entirely (submitted before the
-    # opt-in).
-    snapshot_without = {
-        'kubernetes': {
-            'allowed_contexts': ['ctx-a'],
-        },
-    }
-    with skypilot_config.override_skypilot_config(snapshot_without):
-        allowlist = utils.get_task_escalation_allowlist('kubernetes', 'ctx-a')
-        assert allowlist.run_as_user_zero is True
-    # A snapshot that still carries an opt-in the admin has since removed.
-    snapshot_with = {
-        'kubernetes': {
-            'allowed_contexts': ['ctx-a'],
-            'context_configs': {
-                'ctx-a': {
-                    'allow_task_escalations': {
-                        'privileged': True
-                    }
-                },
-            },
-        },
-    }
-    with skypilot_config.override_skypilot_config(snapshot_with):
-        allowlist = utils.get_task_escalation_allowlist('kubernetes', 'ctx-a')
-        assert allowlist.privileged is False
-        assert allowlist.run_as_user_zero is True
-
-
 def test_allowlist_read_only_prefix_requires_read_only_mounts():
     """A volume under a read-only prefix must be mounted readOnly: a
     read-write mount would let a task plant a symlink under the prefix for
@@ -8716,40 +8665,6 @@ def test_get_kubeconfig_text_for_context_kubectl_missing(tmp_path, monkeypatch):
         utils._get_kubeconfig_text_for_context('ctx')
 
 
-def test_allowlist_internal_config_mode_uses_the_shipped_config(
-        tmp_path, monkeypatch):
-    """A dedicated controller reads the config shipped with the job.
-
-    In internal config mode (SKYPILOT_CONFIG pointing at the shipped file)
-    the main server's current config is unreachable; the shipped config is
-    itself server-owned, so the allowlist comes from it — a fresh
-    submission with approved settings launches. (Regression test for the
-    dedicated-controller miss.)
-    """
-    shipped = {
-        'kubernetes': {
-            'context_configs': {
-                'ctx-a': {
-                    'allow_task_escalations': {
-                        'run_as_user_zero': True
-                    }
-                },
-            },
-        },
-    }
-    shipped_path = tmp_path / 'shipped-config.yaml'
-    shipped_path.write_text(yaml.safe_dump(shipped))
-    monkeypatch.setenv(skypilot_config.ENV_VAR_SKYPILOT_CONFIG,
-                       str(shipped_path))
-    skypilot_config.reload_config()
-    try:
-        allowlist = utils.get_task_escalation_allowlist('kubernetes', 'ctx-a')
-        assert allowlist.run_as_user_zero is True
-    finally:
-        monkeypatch.delenv(skypilot_config.ENV_VAR_SKYPILOT_CONFIG)
-        skypilot_config.reload_config()
-
-
 def _rendered_cluster_yaml(mount_read_only):
     """A minimal rendered pod template whose ray-node container mounts the
     `nccl` volume (read-only or not, per the argument)."""
@@ -8876,3 +8791,150 @@ def test_rendered_read_write_mount_of_read_only_prefix_refused(
         utils.combine_pod_config_fields(_rendered_cluster_yaml(False),
                                         override,
                                         context='ctx-a')
+
+
+def _controller_launch(tmp_path, monkeypatch, server_config, snapshot):
+    """Loads config the way a jobs controller's launch request does.
+
+    `server_config` is the server's own ~/.sky/config.yaml (None: the file
+    does not exist, as on a dedicated controller); `snapshot` is the job's
+    shipped submit-time config, loaded through SKYPILOT_CONFIG with
+    IS_SKYPILOT_SERVER set — internal config mode, which both consolidated
+    and dedicated controllers run their launches in.
+    """
+    server_path = tmp_path / 'server-config.yaml'
+    if server_config is not None:
+        server_path.write_text(yaml.safe_dump(server_config))
+    snapshot_path = tmp_path / 'job.config_yaml'
+    snapshot_path.write_text(yaml.safe_dump(snapshot))
+    monkeypatch.setattr(skypilot_config, '_GLOBAL_CONFIG_PATH',
+                        str(server_path))
+    monkeypatch.setattr(skypilot_config, '_PROJECT_CONFIG_PATH',
+                        str(tmp_path / 'nonexistent.yaml'))
+    monkeypatch.setattr(skypilot_config, '_global_config_context',
+                        skypilot_config.ConfigContext())
+    monkeypatch.setattr(skypilot_config, '_server_config_cache', None)
+    monkeypatch.setenv(constants.ENV_VAR_IS_SKYPILOT_SERVER, '1')
+    monkeypatch.setenv(skypilot_config.ENV_VAR_SKYPILOT_CONFIG,
+                       str(snapshot_path))
+    skypilot_config.reload_config()
+    return utils.get_task_escalation_allowlist('kubernetes', 'ctx-a')
+
+
+def _with_allowlist(**shapes):
+    return {
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            'context_configs': {
+                'ctx-a': {
+                    'allow_task_escalations': shapes
+                }
+            },
+        }
+    }
+
+
+_WITHOUT_ALLOWLIST = {'kubernetes': {'allowed_contexts': ['ctx-a']}}
+
+
+@pytest.mark.parametrize(
+    'case,server_config,snapshot,expected',
+    [
+        # Consolidated controller, job submitted BEFORE the opt-in, admin has
+        # since opted in: the retry must see the live opt-in.
+        ('consolidated_opt_in_after_submit',
+         _with_allowlist(run_as_user_zero=True), _WITHOUT_ALLOWLIST, True),
+        # Consolidated controller, job submitted while the opt-in was on,
+        # admin has since REVOKED it: the retry must be refused.
+        ('consolidated_revoked_after_submit', _WITHOUT_ALLOWLIST,
+         _with_allowlist(run_as_user_zero=True), False),
+        # Dedicated controller (no server config file there), job submitted
+        # after the opt-in: the shipped config carries it.
+        ('dedicated_submitted_after_opt_in', None,
+         _with_allowlist(run_as_user_zero=True), True),
+        # Dedicated controller, submitted before the opt-in: needs a
+        # resubmit (documented), since only the shipped config is reachable.
+        ('dedicated_submitted_before_opt_in', None, _WITHOUT_ALLOWLIST, False),
+    ])
+def test_allowlist_on_controller_launches(tmp_path, monkeypatch, case,
+                                          server_config, snapshot, expected):
+    """Revert-checks: with the plain server-only read (get_server_region_
+    config) the consolidated rows invert; with a config-MODE check the
+    consolidated rows invert too (consolidated controllers also launch in
+    internal mode). Only the config-SOURCE decision gets all four right."""
+    del case
+    try:
+        allowlist = _controller_launch(tmp_path, monkeypatch, server_config,
+                                       snapshot)
+        assert allowlist.run_as_user_zero is expected
+    finally:
+        monkeypatch.undo()
+        skypilot_config.reload_config()
+
+
+def test_rendered_check_refuses_admin_volume_name_reuse(
+        allowlist_server_config):
+    """A task reusing the NAME of an admin volume that is mounted read-write,
+    repointed at a read-only prefix, must not inherit the admin volume's
+    trust: the rendered pod would mount /etc/nccl read-write."""
+    admin_volume = {'name': 'data', 'emptyDir': {}}
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            'pod_config': {
+                'spec': {
+                    'volumes': [admin_volume],
+                    'containers': [{
+                        'name': 'ray-node',
+                        'volumeMounts': [{
+                            'name': 'data',
+                            'mountPath': '/data'
+                        }]
+                    }],
+                }
+            },
+            'context_configs': {
+                'ctx-a': {
+                    'allow_task_escalations': {
+                        'host_path_prefixes': ['/etc/nccl']
+                    }
+                }
+            },
+        },
+    })
+    override = {
+        'kubernetes': {
+            'pod_config': {
+                'spec': {
+                    'volumes': [{
+                        'name': 'data',
+                        'emptyDir': None,
+                        'hostPath': {
+                            'path': '/etc/nccl'
+                        }
+                    }]
+                }
+            }
+        }
+    }
+    base = {
+        'available_node_types': {
+            'ray_head_default': {
+                'node_config': {
+                    'apiVersion': 'v1',
+                    'kind': 'Pod',
+                    'spec': {
+                        'containers': [{
+                            'name': 'ray-node',
+                            'image': 'test-image'
+                        }]
+                    },
+                }
+            }
+        }
+    }
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='read-write'):
+        utils.combine_pod_config_fields(base, override, context='ctx-a')
+    # The admin's own, unchanged volume still renders fine.
+    utils.combine_pod_config_fields(base, {}, context='ctx-a')
