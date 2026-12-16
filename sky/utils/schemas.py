@@ -2055,6 +2055,64 @@ _CONTEXT_CONFIG_SCHEMA_KUBERNETES = {
             },
         ],
     },
+    'allow_task_escalations': {
+        # Admin opt-in (API server's own config only) that permits specific
+        # escalation fields in task-supplied kubernetes.pod_config. All
+        # shapes default to off; every other field stays rejected.
+        'type': 'object',
+        'additionalProperties': False,
+        'properties': {
+            # runAsUser: 0, at the pod level or on any container.
+            'run_as_user_zero': {
+                'type': 'boolean',
+            },
+            # privileged: true on any container.
+            'privileged': {
+                'type': 'boolean',
+            },
+            # hostPath volumes whose path falls under one of these absolute
+            # path prefixes. Such a volume must be mounted readOnly; a
+            # writable mount needs writable_host_path_prefixes below.
+            'host_path_prefixes': {
+                'type': 'array',
+                'items': {
+                    'type': 'string',
+                    'minLength': 1,
+                    'pattern': '^/',
+                },
+            },
+            # Prefixes whose hostPath volumes may also be mounted
+            # read-write. A writable prefix is equivalent to root on the
+            # node.
+            'writable_host_path_prefixes': {
+                'type': 'array',
+                'items': {
+                    'type': 'string',
+                    'minLength': 1,
+                    'pattern': '^/',
+                },
+            },
+            # Capabilities a task may add beyond the Pod Security Standards
+            # baseline allow-list.
+            'capabilities': {
+                'type': 'array',
+                'items': {
+                    'type': 'string',
+                    'minLength': 1,
+                },
+            },
+            # Audiences of projected serviceAccountToken volumes a task may
+            # request. A projection with no audience targets the Kubernetes
+            # API and is never permitted.
+            'service_account_token_audiences': {
+                'type': 'array',
+                'items': {
+                    'type': 'string',
+                    'minLength': 1,
+                },
+            },
+        },
+    },
 }
 
 # Seconds between Slurm scheduler queries while waiting for an allocation.
