@@ -1136,6 +1136,11 @@ class QueueLengthAutoscaler(_AutoscalerWithHysteresis):
             if spec.queue_length_threshold is not None else
             constants.AUTOSCALER_DEFAULT_QUEUE_LENGTH_THRESHOLD)
         self._service_name: str = service_name
+        # Latest clipped demand target returned by
+        # _calculate_target_num_replicas(), used to cap Case 1 scale-ups while
+        # downscale hysteresis holds self.target_num_replicas at a stale higher
+        # value.
+        self._latest_desired_replicas: Optional[int] = None
         logger.info(f'QueueLengthAutoscaler for pool "{service_name}": '
                     f'min_replicas={self.min_replicas}, '
                     f'max_replicas={self.max_replicas}, '
@@ -1211,6 +1216,7 @@ class QueueLengthAutoscaler(_AutoscalerWithHysteresis):
                         f'{target_num_replicas} -> {clipped_target} '
                         f'(bounds: [{self.min_replicas}, {self.max_replicas}])')
 
+        self._latest_desired_replicas = clipped_target
         return clipped_target
 
     def update_version(self, version: int, spec: 'service_spec.SkyServiceSpec',
@@ -1280,10 +1286,32 @@ class QueueLengthAutoscaler(_AutoscalerWithHysteresis):
         scaling_decisions: List[AutoscalerDecision] = []
 
         # Case 1. when latest_nonterminal_replicas is less
-        # than num_to_provision, we always scale up new replicas.
+        # than num_to_provision, scale up new replicas. During downscale
+        # hysteresis (downscale_counter > 0), self.target_num_replicas still
+        # holds the stale pre-downscale target while waiting out
+        # downscale_delay_seconds; cap the scale-up target to the latest
+        # calculated demand target so preempted/terminated workers are not
+        # replenished up to a stale target after demand has dropped.
         target_num_replicas = self.get_final_target_num_replicas()
-        if len(latest_nonterminal_replicas) < target_num_replicas:
-            num_replicas_to_scale_up = (target_num_replicas -
+        scale_up_target = target_num_replicas
+        if (self.downscale_counter > 0 and
+                self._latest_desired_replicas is not None):
+            desired_final_target = (self._latest_desired_replicas
+                                    if self.num_overprovision is None else
+                                    self._latest_desired_replicas +
+                                    self.num_overprovision)
+            scale_up_target = min(target_num_replicas, desired_final_target)
+            if (scale_up_target < target_num_replicas and
+                    len(latest_nonterminal_replicas) < target_num_replicas):
+                logger.info(
+                    '[QueueLengthAutoscaler] Capping scale-up target during '
+                    f'downscale hysteresis: {target_num_replicas} -> '
+                    f'{scale_up_target} '
+                    f'(nonterminal={len(latest_nonterminal_replicas)}, '
+                    f'downscale_counter={self.downscale_counter}/'
+                    f'{self.scale_down_threshold})')
+        if len(latest_nonterminal_replicas) < scale_up_target:
+            num_replicas_to_scale_up = (scale_up_target -
                                         len(latest_nonterminal_replicas))
             logger.info('[QueueLengthAutoscaler] Number of replicas to scale up'
                         f': {num_replicas_to_scale_up}')

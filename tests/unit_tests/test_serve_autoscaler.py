@@ -674,6 +674,224 @@ class TestQueueLengthAutoscaler(unittest.TestCase):
         self.assertEqual(autoscaler.downscale_counter, 0)
         self.assertEqual(autoscaler.target_num_replicas, 5)
 
+    @mock.patch('sky.serve.autoscalers.managed_job_state.'
+                'get_nonterminal_job_counts_by_pool')
+    @mock.patch('sky.serve.autoscalers.managed_job_state.'
+                'get_nonterminal_job_ids_by_pool')
+    @mock.patch('sky.serve.autoscalers.managed_job_state.'
+                'get_pool_worker_demand')
+    def test_no_scale_up_during_downscale_hysteresis_when_workload_finished(
+            self, mock_demand, mock_job_ids, mock_cluster_counts):
+        """Preempted workers must not trigger scale-ups while scaling to 0."""
+        autoscaler = autoscalers.QueueLengthAutoscaler(
+            'test-pool',
+            _pool_spec(min_workers=0,
+                       max_workers=100,
+                       upscale_delay_seconds=0,
+                       downscale_delay_seconds=300))
+        autoscaler.target_num_replicas = 96
+        replicas = [_pool_replica(i) for i in range(1, 72)]
+        mock_demand.return_value = (0, 0)
+        mock_job_ids.return_value = []
+        mock_cluster_counts.return_value = {}
+
+        # Ticks 1..9: 71 < 96 during downscale hysteresis -> 0 scale-ups.
+        for tick in range(1, 10):
+            decisions = autoscaler.generate_scaling_decisions(
+                replicas, active_versions=[1])
+            self.assertEqual(autoscaler.target_num_replicas, 96)
+            self.assertEqual(autoscaler.downscale_counter, tick)
+            self.assertEqual(decisions, [])
+
+        # Ticks 10..14: further spot preemptions (46 < 96) -> still 0 scale-ups.
+        remaining = replicas[:46]
+        for tick in range(10, 15):
+            decisions = autoscaler.generate_scaling_decisions(
+                remaining, active_versions=[1])
+            self.assertEqual(autoscaler.target_num_replicas, 96)
+            self.assertEqual(autoscaler.downscale_counter, tick)
+            self.assertEqual(decisions, [])
+
+        # Tick 15: hysteresis threshold reached -> target drops to 0 and all
+        # 46 idle replicas scale down.
+        decisions = autoscaler.generate_scaling_decisions(remaining,
+                                                          active_versions=[1])
+        self.assertEqual(autoscaler.target_num_replicas, 0)
+        self.assertEqual(autoscaler.downscale_counter, 0)
+        self.assertEqual(len(decisions), 46)
+        self.assertTrue(
+            all(d.operator == autoscalers.AutoscalerDecisionOperator.SCALE_DOWN
+                for d in decisions))
+
+    @mock.patch('sky.serve.autoscalers.managed_job_state.'
+                'get_pool_worker_demand')
+    def test_downscale_hysteresis_caps_scale_up_to_min_replicas(
+            self, mock_demand):
+        """With min_workers > 0, downscale hysteresis only scales up to min."""
+        autoscaler = autoscalers.QueueLengthAutoscaler(
+            'test-pool',
+            _pool_spec(min_workers=2,
+                       max_workers=100,
+                       upscale_delay_seconds=0,
+                       downscale_delay_seconds=300))
+        autoscaler.target_num_replicas = 96
+        mock_demand.return_value = (0, 0)
+
+        # Only 1 live replica (< min_replicas=2): scale up by 1, not 95.
+        decisions = autoscaler.generate_scaling_decisions([_pool_replica(1)],
+                                                          active_versions=[1])
+        self.assertEqual(autoscaler.target_num_replicas, 96)
+        self.assertEqual(autoscaler.downscale_counter, 1)
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(decisions[0].operator,
+                         autoscalers.AutoscalerDecisionOperator.SCALE_UP)
+
+        # Once at min_replicas=2, no further scale-ups during hysteresis.
+        decisions = autoscaler.generate_scaling_decisions(
+            [_pool_replica(1), _pool_replica(2)], active_versions=[1])
+        self.assertEqual(autoscaler.target_num_replicas, 96)
+        self.assertEqual(autoscaler.downscale_counter, 2)
+        self.assertEqual(decisions, [])
+
+    @mock.patch('sky.serve.autoscalers.managed_job_state.'
+                'get_pool_worker_demand')
+    def test_downscale_hysteresis_partial_drain_and_spot_wipeout(
+            self, mock_demand):
+        """Partial drain suppresses stale scale-ups yet covers active demand."""
+        autoscaler = autoscalers.QueueLengthAutoscaler(
+            'test-pool',
+            _pool_spec(min_workers=0,
+                       max_workers=100,
+                       upscale_delay_seconds=0,
+                       downscale_delay_seconds=300))
+        autoscaler.target_num_replicas = 96
+
+        # 71 live replicas > desired=10 < target=96 -> 0 scale-ups.
+        mock_demand.return_value = (10, 0)
+        decisions = autoscaler.generate_scaling_decisions(
+            [_pool_replica(i) for i in range(1, 72)], active_versions=[1])
+        self.assertEqual(autoscaler.target_num_replicas, 96)
+        self.assertEqual(autoscaler.downscale_counter, 1)
+        self.assertEqual(decisions, [])
+
+        # Massive spot wipeout drops live replicas to 5 (< desired=10 < 96):
+        # launch 5 to meet active demand (10), never 91 to reach stale 96.
+        mock_demand.return_value = (5, 5)
+        decisions = autoscaler.generate_scaling_decisions(
+            [_pool_replica(i) for i in range(1, 6)], active_versions=[1])
+        self.assertEqual(autoscaler.target_num_replicas, 96)
+        self.assertEqual(autoscaler.downscale_counter, 2)
+        self.assertEqual(len(decisions), 5)
+        self.assertTrue(
+            all(d.operator == autoscalers.AutoscalerDecisionOperator.SCALE_UP
+                for d in decisions))
+
+        # Back at 10 live replicas for desired=10 -> 0 scale-ups.
+        mock_demand.return_value = (10, 0)
+        decisions = autoscaler.generate_scaling_decisions(
+            [_pool_replica(i) for i in range(1, 11)], active_versions=[1])
+        self.assertEqual(autoscaler.target_num_replicas, 96)
+        self.assertEqual(autoscaler.downscale_counter, 3)
+        self.assertEqual(decisions, [])
+
+    @mock.patch('sky.serve.autoscalers.managed_job_state.'
+                'get_pool_worker_demand')
+    def test_downscale_hysteresis_demand_rebound_resumes_normal_scale_up(
+            self, mock_demand):
+        """Demand rebound clears downscale_counter and resumes scale-up."""
+        autoscaler = autoscalers.QueueLengthAutoscaler(
+            'test-pool',
+            _pool_spec(min_workers=0,
+                       max_workers=100,
+                       upscale_delay_seconds=60,
+                       downscale_delay_seconds=300))
+        autoscaler.target_num_replicas = 96
+        replicas = [_pool_replica(i) for i in range(1, 72)]
+
+        # Tick 1: demand drops to 0 -> downscale hysteresis caps scale-up.
+        mock_demand.return_value = (0, 0)
+        self.assertEqual(
+            autoscaler.generate_scaling_decisions(replicas,
+                                                  active_versions=[1]), [])
+        self.assertEqual(autoscaler.downscale_counter, 1)
+
+        # Tick 2: demand rebounds to 96 -> downscale_counter resets to 0 and
+        # all 25 missing replicas are replenished.
+        mock_demand.return_value = (71, 25)
+        decisions = autoscaler.generate_scaling_decisions(replicas,
+                                                          active_versions=[1])
+        self.assertEqual(autoscaler.downscale_counter, 0)
+        self.assertEqual(autoscaler.target_num_replicas, 96)
+        self.assertEqual(len(decisions), 25)
+        self.assertTrue(
+            all(d.operator == autoscalers.AutoscalerDecisionOperator.SCALE_UP
+                for d in decisions))
+
+        # Re-enter downscale hysteresis, then rebound ABOVE target (100 > 96):
+        # downscale_counter resets, upscale_counter increments, and Case 1
+        # replenishes up to current target (96) while respecting upscale delay.
+        mock_demand.return_value = (0, 0)
+        self.assertEqual(
+            autoscaler.generate_scaling_decisions(replicas,
+                                                  active_versions=[1]), [])
+        self.assertEqual(autoscaler.downscale_counter, 1)
+
+        mock_demand.return_value = (71, 29)
+        decisions = autoscaler.generate_scaling_decisions(replicas,
+                                                          active_versions=[1])
+        self.assertEqual(autoscaler.downscale_counter, 0)
+        self.assertEqual(autoscaler.upscale_counter, 1)
+        self.assertEqual(autoscaler.target_num_replicas, 96)
+        self.assertEqual(len(decisions), 25)
+
+    @mock.patch('sky.serve.autoscalers.managed_job_state.'
+                'get_pool_worker_demand')
+    def test_downscale_hysteresis_with_overprovision_and_update_version(
+            self, mock_demand):
+        """Scale-up cap honors num_overprovision and update_version resets."""
+        autoscaler = autoscalers.QueueLengthAutoscaler(
+            'test-pool',
+            _pool_spec(min_workers=0,
+                       max_workers=20,
+                       upscale_delay_seconds=0,
+                       downscale_delay_seconds=60))
+        autoscaler.target_num_replicas = 10
+        autoscaler.num_overprovision = 2
+        mock_demand.return_value = (0, 0)
+
+        # desired_final_target = 0 + 2 = 2: 5 live replicas -> 0 scale-ups.
+        decisions = autoscaler.generate_scaling_decisions(
+            [_pool_replica(i) for i in range(1, 6)], active_versions=[1])
+        self.assertEqual(autoscaler.downscale_counter, 1)
+        self.assertEqual(decisions, [])
+
+        # 1 live replica -> scale up by 1 to reach desired_final_target=2.
+        decisions = autoscaler.generate_scaling_decisions([_pool_replica(1)],
+                                                          active_versions=[1])
+        self.assertEqual(autoscaler.downscale_counter, 2)
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(decisions[0].operator,
+                         autoscalers.AutoscalerDecisionOperator.SCALE_UP)
+
+        # update_version resets downscale_counter and recalculates bounds.
+        autoscaler.num_overprovision = None
+        autoscaler.update_version(
+            version=2,
+            spec=_pool_spec(min_workers=3,
+                            max_workers=20,
+                            upscale_delay_seconds=0,
+                            downscale_delay_seconds=60),
+            update_mode=autoscalers.serve_utils.UpdateMode.ROLLING,
+        )
+        self.assertEqual(autoscaler.downscale_counter, 0)
+        self.assertEqual(autoscaler.target_num_replicas, 3)
+        decisions = autoscaler.generate_scaling_decisions(
+            [_pool_replica(1, version=2)], active_versions=[2])
+        self.assertEqual(len(decisions), 2)
+        self.assertTrue(
+            all(d.operator == autoscalers.AutoscalerDecisionOperator.SCALE_UP
+                for d in decisions))
+
 
 if __name__ == '__main__':
     unittest.main()
