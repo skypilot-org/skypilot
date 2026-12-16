@@ -22,6 +22,7 @@ import starlette.websockets
 from sky.server import constants as server_constants
 from sky.server import server
 from sky.skylet import constants as skylet_constants
+from sky.users import permission
 
 _SECRET = 'a' * 32
 _INTERNAL_TOKEN = 'b' * 32
@@ -31,6 +32,20 @@ def _async_return(value):
 
     async def _call(*args, **kwargs):
         del args, kwargs
+        return value
+
+    return _call
+
+
+def _deadline_returning(value):
+    """A `call_with_deadline` stub: `value` for every lookup, and an allow for
+    the RBAC check."""
+
+    async def _call(fn, *args, **kwargs):
+        del args, kwargs
+        if getattr(fn, '__name__', None) == 'authorize_endpoint':
+            return permission.EndpointAuthorization(blocked=False,
+                                                    skip_workspace_check=False)
         return value
 
     return _call
@@ -138,7 +153,7 @@ class TestTrustedProxyAuth:
         # AuthProxyMiddleware offloads the user upsert through db_lookup;
         # newly_added=False means the role was seeded before.
         monkeypatch.setattr(server.db_lookup, 'call_with_deadline',
-                            _async_return(False))
+                            _deadline_returning(False))
         monkeypatch.setattr(server.db_lookup,
                             'ensure_role_for_authenticated_user',
                             _async_return(None))
@@ -163,7 +178,7 @@ class TestTrustedProxyAuth:
         monkeypatch.delenv(server_constants.TRUSTED_PROXY_SECRET_ENV_VAR,
                            raising=False)
         monkeypatch.setattr(server.db_lookup, 'call_with_deadline',
-                            _async_return(False))
+                            _deadline_returning(False))
         monkeypatch.setattr(server.db_lookup,
                             'ensure_role_for_authenticated_user',
                             _async_return(None))
@@ -204,9 +219,10 @@ class TestTrustedProxyAuth:
             }, server.models.User(id='sa-123', name='ci-bot')))
         monkeypatch.setattr(server.permission.permission_service,
                             'get_user_roles', lambda user_id: ['user'])
-        monkeypatch.setattr(server.permission.permission_service,
-                            'check_endpoint_permission',
-                            lambda *args, **kwargs: False)
+        monkeypatch.setattr(
+            server.permission.permission_service, 'authorize_endpoint',
+            lambda *args, **kwargs: permission.EndpointAuthorization(
+                blocked=False, skip_workspace_check=False))
         response = self._role(client,
                               headers={'Authorization': 'Bearer sky_token'})
         assert response.status_code == 200, response.text

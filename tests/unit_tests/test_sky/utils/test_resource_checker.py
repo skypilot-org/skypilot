@@ -1,14 +1,19 @@
 """Tests for resource checker utilities for active resources protection."""
 
 import contextvars
+import random
 import threading
 import unittest.mock as mock
 
 import pytest
 
+from sky import clouds
 from sky import exceptions
 from sky import models
+from sky.jobs import state as managed_job_state
+from sky.utils import common
 from sky.utils import resource_checker
+from sky.utils import status_lib
 
 # Taken before any fixture clears the registry.
 _REGISTERED_AT_IMPORT = set(resource_checker._ACTIVE_RESOURCE_LISTERS)
@@ -1038,13 +1043,50 @@ class TestBuiltinListers:
     @mock.patch('sky.utils.resource_checker.global_user_state.get_volume_owners'
                )
     def test_volumes_skip_ephemeral_and_filter_workspaces(self, mock_get):
-        rows = [{'name': 'v1', 'workspace': 'ws-a', 'user_hash': 'alice'}]
-        mock_get.return_value = rows
+        mock_get.side_effect = lambda **_: [{
+            'name': 'v1',
+            'workspace': 'ws-a',
+            'user_hash': 'alice',
+            'handle': None
+        }]
+        rows = [{
+            'name': 'v1',
+            'workspace': 'ws-a',
+            'user_hash': 'alice',
+            'k8s_contexts': None
+        }]
         assert resource_checker._list_volumes(['ws-a'], None) == rows
         mock_get.assert_called_once_with(is_ephemeral=False,
-                                         workspaces_filter={'ws-a'})
+                                         workspaces_filter={'ws-a'},
+                                         with_handle=True)
         assert resource_checker._list_volumes(['ws-a'], ['bob']) == []
         assert resource_checker._list_volumes(['ws-a'], ['alice']) == rows
+
+    @mock.patch('sky.utils.resource_checker.global_user_state.get_volume_owners'
+               )
+    def test_volumes_carry_their_k8s_context(self, mock_get):
+        mock_get.return_value = [
+            {
+                'name': 'on-k8s',
+                'handle': mock.Mock(cloud='kubernetes', region='ctx-a')
+            },
+            {
+                'name': 'on-runpod',
+                'handle': mock.Mock(cloud='runpod', region='us')
+            },
+            # get_volume_owners returns None for a handle it cannot unpickle.
+            {
+                'name': 'corrupt',
+                'handle': None
+            },
+        ]
+        volumes = resource_checker._list_volumes(None, None)
+        assert {v['name']: v['k8s_contexts'] for v in volumes} == {
+            'on-k8s': ['ctx-a'],
+            'on-runpod': [],
+            'corrupt': None,
+        }
+        assert all('handle' not in v for v in volumes)
 
     @pytest.mark.parametrize('pool', [False, True])
     @mock.patch(
@@ -1077,6 +1119,463 @@ class TestBuiltinListers:
         assert lister(['ws-a'], ['bob']) == []
         assert len(lister(['ws-a'], ['a'])) == 1
         mock_consolidated.assert_called_with(pool=pool)
+        # The service's own entry is the contexts its task is pinned to.
+        with mock.patch.object(resource_checker,
+                               '_service_k8s_contexts',
+                               return_value=['ctx-b']) as mock_pinned:
+            assert lister(['ws-a'], None)[0]['k8s_contexts'] == ['ctx-b']
+        mock_pinned.assert_called_with('pl' if pool else 'svc')
 
     def test_builtins_are_registered(self):
         assert {'volume', 'service', 'pool'} <= _REGISTERED_AT_IMPORT
+
+
+def _handle(cloud, region):
+    return mock.Mock(launched_resources=mock.Mock(cloud=cloud, region=region))
+
+
+_UNPINNED_TASK = 'resources:\n  cpus: 1\nrun: echo\n'
+
+
+class TestK8sPlacement:
+    """Which Kubernetes contexts a row occupies, for narrowing
+    kubernetes.allowed_contexts."""
+
+    @pytest.mark.parametrize(
+        'cluster, jobs_consolidated, serve_consolidated, expected',
+        [
+            ({
+                'name': 'c',
+                'handle': _handle(clouds.Kubernetes(), 'ctx-a')
+            }, True, True, ['ctx-a']),
+            # SSH node pools are governed by ssh.allowed_node_pools.
+            ({
+                'name': 'c',
+                'handle': _handle(clouds.SSH(), 'ssh-pool')
+            }, True, True, []),
+            ({
+                'name': 'c',
+                'handle': _handle(clouds.AWS(), 'us-east-1')
+            }, True, True, []),
+            ({
+                'name': 'c',
+                'handle': None
+            }, True, True, None),
+            # May be failing over with the old allowed_contexts.
+            ({
+                'name': 'c',
+                'status': status_lib.ClusterStatus.INIT,
+                'handle': _handle(clouds.Kubernetes(), 'ctx-a')
+            }, True, True, None),
+            ({
+                'name': 'c',
+                'status': status_lib.ClusterStatus.STOPPED,
+                'handle': _handle(clouds.Kubernetes(), 'ctx-a')
+            }, True, True, ['ctx-a']),
+            # A dedicated controller replays the submit-time config.
+            ({
+                'name': f'{common.JOB_CONTROLLER_PREFIX}x',
+                'handle': _handle(clouds.Kubernetes(), 'ctx-a')
+            }, False, True, None),
+            ({
+                'name': f'{common.SKY_SERVE_CONTROLLER_PREFIX}x',
+                'handle': _handle(clouds.Kubernetes(), 'ctx-a')
+            }, True, False, None),
+            # A leftover row from before switching to consolidation is placed
+            # like any cluster.
+            ({
+                'name': f'{common.JOB_CONTROLLER_PREFIX}x',
+                'handle': _handle(clouds.Kubernetes(), 'ctx-a')
+            }, True, False, ['ctx-a']),
+        ])
+    def test_cluster(self, cluster, jobs_consolidated, serve_consolidated,
+                     expected):
+        with mock.patch(
+                'sky.utils.resource_checker.controller_utils.'
+                'effective_jobs_consolidation_mode',
+                return_value=jobs_consolidated), mock.patch(
+                    'sky.utils.resource_checker.serve_utils.'
+                    'is_consolidation_mode',
+                    return_value=serve_consolidated):
+            assert resource_checker._cluster_k8s_contexts(cluster) == expected
+
+    @pytest.mark.parametrize(
+        'job, consolidated, expected',
+        [
+            ({
+                'status': 'PENDING',
+                'job_id': 1,
+            }, True, []),
+            ({
+                'status': 'RUNNING',
+                'job_id': 1,
+                'cloud': 'Kubernetes',
+                'region': 'ctx-a'
+            }, True, ['ctx-a']),
+            ({
+                'status': 'CANCELLING',
+                'cloud': 'Kubernetes',
+                'region': 'ctx-a'
+            }, True, ['ctx-a']),
+            ({
+                'status': 'RUNNING',
+                'job_id': 1,
+                'cloud': 'AWS',
+                'region': 'us-east-1'
+            }, True, []),
+            ({
+                'status': 'RUNNING',
+                'job_id': 1,
+                'cloud': 'SSH',
+                'region': 'ssh-pool'
+            }, True, []),
+            ({
+                'status': 'RUNNING',
+                'cloud': '-',
+                'region': '-'
+            }, True, None),
+            ({
+                'status': 'RUNNING'
+            }, True, None),
+            # A launch may be in flight with the old allowed_contexts.
+            ({
+                'status': 'STARTING',
+                'cloud': 'Kubernetes',
+                'region': 'ctx-a'
+            }, True, None),
+            ({
+                'status': 'RECOVERING',
+                'cloud': 'Kubernetes',
+                'region': 'ctx-a'
+            }, True, None),
+            ({
+                'status': 'SUBMITTED'
+            }, True, None),
+            # A status added later fails closed.
+            ({
+                'status': 'SOME_NEW_STATUS',
+                'cloud': 'Kubernetes',
+                'region': 'ctx-a'
+            }, True, None),
+            # A finished task of a multi-task job holds no cluster.
+            ({
+                'status': 'SUCCEEDED',
+                'cloud': 'Kubernetes',
+                'region': 'ctx-b'
+            }, True, []),
+            ({
+                'status': 'FAILED_SETUP'
+            }, True, []),
+            ({
+                'status': 'CANCELLED'
+            }, False, []),
+            # A dedicated controller replays the submit-time config.
+            ({
+                'status': 'PENDING'
+            }, False, None),
+            ({
+                'status': 'RUNNING',
+                'cloud': 'Kubernetes',
+                'region': 'ctx-a'
+            }, False, None),
+        ])
+    def test_job(self, job, consolidated, expected):
+        assert resource_checker._job_k8s_contexts(
+            job, consolidated, {1: _UNPINNED_TASK}) == expected
+
+    @pytest.mark.parametrize(
+        'dag_yaml, task_id, expected',
+        [
+            (_UNPINNED_TASK, 0, []),
+            ('resources:\n  infra: k8s/ctx-b\nrun: echo\n', 0, ['ctx-b']),
+            ('resources:\n  any_of:\n    - infra: k8s/ctx-a\n'
+             '    - infra: k8s/ctx-b\nrun: echo\n', 0, ['ctx-a', 'ctx-b']),
+            # One option can go elsewhere.
+            ('resources:\n  any_of:\n    - infra: k8s/ctx-b\n'
+             '    - infra: aws\nrun: echo\n', 0, []),
+            # All on Kubernetes: the optimizer refuses the launch when any
+            # named context is disallowed, so the unpinned option is no way
+            # out.
+            ('resources:\n  any_of:\n    - infra: k8s/ctx-b\n'
+             '    - infra: k8s\nrun: echo\n', 0, ['ctx-b']),
+            # SSH node pools are not Kubernetes contexts here.
+            ('resources:\n  any_of:\n    - infra: ssh/pool\n'
+             '    - infra: k8s/ctx-b\nrun: echo\n', 0, ['ctx-b']),
+            ('resources:\n  infra: k8s\nrun: echo\n', 0, []),
+            # A later task of a pipeline.
+            ('name: p\n---\nname: t1\nresources:\n  infra: k8s/ctx-a\n'
+             'run: a\n---\nname: t2\nresources:\n  infra: k8s/ctx-b\n'
+             'run: b\n', 1, ['ctx-b']),
+            # A job group, loaded as the controller loads it.
+            ('name: g\nexecution: parallel\n---\nname: a\nresources:\n'
+             '  infra: k8s/ctx-a\nrun: a\n---\nname: b\nresources:\n'
+             '  infra: k8s/ctx-b\nrun: b\n', 1, ['ctx-b']),
+            ('resources: [\n', 0, None),
+            (None, 0, None),
+        ])
+    def test_pending_job_is_limited_to_its_pinned_contexts(
+            self, dag_yaml, task_id, expected):
+        job = {'status': 'PENDING', 'job_id': 7, 'task_id': task_id}
+        with mock.patch.object(resource_checker.managed_job_state,
+                               'get_job_file_contents',
+                               return_value={'dag_yaml_content': dag_yaml
+                                            }) as mock_get:
+            dag_yamls = {}
+            assert resource_checker._job_k8s_contexts(job, True,
+                                                      dag_yamls) == expected
+            # Read once per job, shared by its tasks.
+            resource_checker._job_k8s_contexts(job, True, dag_yamls)
+        mock_get.assert_called_once_with(7)
+
+    @pytest.mark.parametrize(
+        'job, dag_yaml, expected',
+        [
+            # Recovery relaunches the whole task, which needs ctx-b allowed
+            # even while it runs on ctx-a.
+            ({
+                'status': 'RUNNING'
+            }, 'resources:\n  any_of:\n    - infra: k8s/ctx-a\n'
+             '    - infra: k8s/ctx-b\nrun: echo\n', ['ctx-a', 'ctx-b']),
+            ({
+                'status': 'RUNNING'
+            }, _UNPINNED_TASK, ['ctx-a']),
+            ({
+                'status': 'RUNNING'
+            }, 'resources: [\n', None),
+            ({
+                'status': 'RUNNING'
+            }, None, None),
+        ])
+    def test_running_job_needs_what_its_recovery_needs(self, job, dag_yaml,
+                                                       expected):
+        job = dict(job, job_id=7, cloud='Kubernetes', region='ctx-a')
+        with mock.patch.object(resource_checker.managed_job_state,
+                               'get_job_file_contents',
+                               return_value={'dag_yaml_content': dag_yaml}):
+            assert resource_checker._job_k8s_contexts(job, True, {}) == expected
+
+    @pytest.mark.parametrize('job', [
+        {
+            'status': 'RUNNING',
+            'pool': 'p'
+        },
+        {
+            'status': 'CANCELLING'
+        },
+        {
+            'status': 'WINDING_DOWN'
+        },
+    ])
+    def test_job_that_does_not_relaunch_needs_only_its_placement(self, job):
+        job = dict(job, job_id=7, cloud='Kubernetes', region='ctx-a')
+        with mock.patch.object(resource_checker.managed_job_state,
+                               'get_job_file_contents') as mock_get:
+            assert resource_checker._job_k8s_contexts(job, True,
+                                                      {}) == ['ctx-a']
+        mock_get.assert_not_called()
+
+    def test_job_file_on_disk_is_read_like_the_controller(self, tmp_path):
+        path = tmp_path / 'dag.yaml'
+        path.write_text('resources:\n  infra: k8s/ctx-b\nrun: echo\n')
+        job = {'status': 'PENDING', 'job_id': 7}
+        with mock.patch.object(resource_checker.managed_job_state,
+                               'get_job_file_contents',
+                               return_value={
+                                   'dag_yaml_content': None,
+                                   'dag_yaml_path': str(path)
+                               }):
+            assert resource_checker._job_k8s_contexts(job, True,
+                                                      {}) == ['ctx-b']
+
+    def test_job_file_read_error_is_unknown(self):
+        job = {'status': 'PENDING', 'job_id': 7}
+        with mock.patch.object(resource_checker.managed_job_state,
+                               'get_job_file_contents',
+                               side_effect=RuntimeError('db down')):
+            assert resource_checker._job_k8s_contexts(job, True, {}) is None
+
+    def test_pending_job_on_a_pool_runs_on_its_workers(self):
+        job = {'status': 'PENDING', 'job_id': 7, 'pool': 'p'}
+        assert resource_checker._job_k8s_contexts(job, True, {}) == []
+
+    @pytest.mark.parametrize('yaml_content, expected', [
+        (_UNPINNED_TASK, []),
+        ('service:\n  readiness_probe: /\nresources:\n'
+         '  infra: k8s/ctx-b\nrun: echo\n', ['ctx-b']),
+        ('service:\n  readiness_probe: /\nresources:\n  any_of:\n'
+         '    - infra: k8s/ctx-b\n    - infra: k8s\nrun: echo\n', ['ctx-b']),
+        ('resources: [\n', None),
+        (None, None),
+    ])
+    def test_service_is_limited_to_its_pinned_contexts(self, yaml_content,
+                                                       expected):
+        with mock.patch.object(resource_checker.serve_state,
+                               'get_latest_version',
+                               return_value=3), \
+                mock.patch.object(resource_checker.serve_state,
+                                  'get_yaml_content',
+                                  return_value=yaml_content) as mock_get:
+            assert resource_checker._service_k8s_contexts('svc') == expected
+        mock_get.assert_called_once_with('svc', 3)
+
+    def test_job_status_enum(self):
+        job = {
+            'status': managed_job_state.ManagedJobStatus.RUNNING,
+            'job_id': 1,
+            'cloud': 'Kubernetes',
+            'region': 'ctx-a'
+        }
+        assert resource_checker._job_k8s_contexts(
+            job, True, {1: _UNPINNED_TASK}) == ['ctx-a']
+
+    @pytest.mark.parametrize('workspace_names, placement', [(['ws-a'], True),
+                                                            (None, False)])
+    @mock.patch(
+        'sky.utils.resource_checker.controller_utils.effective_jobs_consolidation_mode',
+        return_value=True)
+    @mock.patch('sky.utils.resource_checker.global_user_state.get_clusters')
+    @mock.patch('sky.jobs.server.core.queue_v2')
+    @mock.patch(
+        'sky.utils.resource_checker.managed_job_state.get_job_file_contents',
+        return_value={'dag_yaml_content': _UNPINNED_TASK})
+    def test_only_workspace_fetches_read_placement(self, mock_get_file,
+                                                   mock_queue,
+                                                   mock_get_clusters, _,
+                                                   workspace_names, placement):
+        mock_get_clusters.return_value = [{
+            'name': 'c',
+            'workspace': 'ws-a',
+            'user_hash': 'a',
+            'handle': _handle(clouds.Kubernetes(), 'ctx-a'),
+        }, {
+            'name': 'replica',
+            'workspace': 'ws-a',
+            'user_hash': 'a',
+            'is_managed': True,
+            'handle': _handle(clouds.Kubernetes(), 'ctx-b'),
+        }]
+        mock_queue.return_value = ([{
+            'job_id': 1,
+            'workspace': 'ws-a',
+            'user_hash': 'a',
+            'status': 'RUNNING',
+            'cloud': 'Kubernetes',
+            'region': 'ctx-a'
+        }, {
+            'job_id': 2,
+            'workspace': 'ws-other',
+            'user_hash': 'a',
+            'status': 'RUNNING',
+            'cloud': 'Kubernetes',
+            'region': 'ctx-b'
+        }], 0, {}, 0, [])
+
+        clusters, jobs, others = resource_checker._get_active_resources(
+            workspace_names, None if workspace_names else ['a'])
+
+        fields = mock_queue.call_args.kwargs['fields']
+        assert ({'status', 'cloud', 'region'} <= set(fields)) == placement
+        if placement:
+            assert clusters[0]['k8s_contexts'] == ['ctx-a']
+            assert jobs[0]['k8s_contexts'] == ['ctx-a']
+            assert others[0]['k8s_contexts'] == ['ctx-b']
+            # Another workspace's job file is never read.
+            mock_get_file.assert_called_once_with(1)
+        else:
+            assert 'k8s_contexts' not in clusters[0]
+            assert 'k8s_contexts' not in jobs[0]
+
+
+def _row(name, contexts, **extra):
+    row = {'name': name, 'workspace': 'ws', 'user_hash': 'a', **extra}
+    if contexts != 'absent':
+        row['k8s_contexts'] = contexts
+    return row
+
+
+@mock.patch('sky.utils.resource_checker.skypilot_config.get_workspace_name',
+            side_effect=lambda ws: ws)
+class TestCheckOutsideK8sContexts:
+
+    def test_names_only_what_is_outside(self, _):
+        snapshot = resource_checker.ResourceSnapshot(
+            [
+                _row('train-a', ['ctx-a']),
+                _row('train-b', ['ctx-b']),
+                _row('aws', [])
+            ],
+            [_row('7', ['ctx-a'], job_id=7),
+             _row('9', ['ctx-c'], job_id=9)],
+            [
+                _row('dev-1', 'absent', kind='devspace'),
+                _row('vol', ['ctx-a'], kind='volume')
+            ],
+        )
+        with pytest.raises(ValueError) as e:
+            resource_checker.check_no_active_resources_outside_k8s_contexts(
+                'ws', ['ctx-a'], resources=snapshot)
+        message = str(e.value)
+        assert ("1 active cluster(s): train-b and 1 active managed job(s): 9 "
+                "on context(s) 'ctx-b', 'ctx-c'") in message
+        assert '1 active devspace(s): dev-1 whose Kubernetes context' in message
+        for kept in ('train-a', 'aws', ': 7', 'vol'):
+            assert kept not in message
+
+    def test_passes_when_everything_stays_allowed(self, _):
+        snapshot = resource_checker.ResourceSnapshot(
+            [_row('train-a', ['ctx-a']),
+             _row('aws', [])], [_row('1', [], job_id=1)],
+            [_row('svc', [], kind='service')])
+        resource_checker.check_no_active_resources_outside_k8s_contexts(
+            'ws', ['ctx-a'], resources=snapshot)
+        # Other workspaces do not count.
+        other = resource_checker.ResourceSnapshot(
+            [dict(_row('x', ['ctx-b']), workspace='other')], [])
+        resource_checker.check_no_active_resources_outside_k8s_contexts(
+            'ws', ['ctx-a'], resources=other)
+
+    def test_empty_list_blocks_every_k8s_resource(self, _):
+        snapshot = resource_checker.ResourceSnapshot(
+            [_row('k8s', ['ctx-a']), _row('aws', [])], [])
+        with pytest.raises(ValueError, match='k8s') as e:
+            resource_checker.check_no_active_resources_outside_k8s_contexts(
+                'ws', [], resources=snapshot)
+        assert 'aws' not in str(e.value)
+
+    def test_controller_launched_hint(self, _):
+        snapshot = resource_checker.ResourceSnapshot([], [], [
+            _row('replica-1', ['ctx-b'],
+                 kind=resource_checker._CONTROLLER_LAUNCHED_CLUSTER)
+        ])
+        with pytest.raises(ValueError,
+                           match='goes away when its service, pool or'):
+            resource_checker.check_no_active_resources_outside_k8s_contexts(
+                'ws', ['ctx-a'], resources=snapshot)
+
+    def test_blocks_iff_something_is_outside_or_unknown(self, _):
+        rng = random.Random(0)
+        choices = [[], ['a'], ['b'], ['a', 'b'], ['c'], None, 'absent']
+        for _ in range(300):
+            rows = [[
+                _row(f'r{i}-{j}',
+                     rng.choice(choices),
+                     job_id=j,
+                     kind='volume',
+                     workspace=rng.choice(['ws', 'other']))
+                for j in range(rng.randint(0, 3))
+            ]
+                    for i in range(3)]
+            allowed = rng.sample(['a', 'b', 'c'], rng.randint(0, 3))
+            expect_block = any(r['workspace'] == 'ws' and
+                               (r.get('k8s_contexts') is None or
+                                not set(r['k8s_contexts']) <= set(allowed))
+                               for group in rows
+                               for r in group)
+            snapshot = resource_checker.ResourceSnapshot(*rows)
+            try:
+                resource_checker.check_no_active_resources_outside_k8s_contexts(
+                    'ws', allowed, resources=snapshot)
+                blocked = False
+            except ValueError:
+                blocked = True
+            assert blocked == expect_block, (rows, allowed)

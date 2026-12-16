@@ -290,9 +290,6 @@ class TestIsTrustedLocalRequest:
             _request('127.0.0.1',
                      {server_constants.INTERNAL_AUTH_HEADER: _TOKEN}))
 
-    def test_alias(self):
-        assert loopback.is_loopback_request is loopback.is_trusted_local_request
-
 
 @pytest.mark.parametrize('deploy,host,local_only', [
     (False, '127.0.0.1', '1'),

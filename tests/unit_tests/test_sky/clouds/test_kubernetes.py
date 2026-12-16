@@ -2566,8 +2566,9 @@ class TestKubernetesSecurityContext(unittest.TestCase):
     """Test cases for Kubernetes security context handling."""
 
     @patch('sky.skypilot_config.get_effective_region_config')
+    @patch('sky.skypilot_config.get_server_region_config')
     def test_user_security_context_merged_with_ipc_lock_capability(
-            self, mock_get_cloud_config_value):
+            self, mock_get_server_config, mock_get_cloud_config_value):
         """Test that user-specified securityContext is correctly merged with IPC_LOCK capability."""
 
         # Create a YAML structure with IPC_LOCK capability set
@@ -2617,6 +2618,10 @@ class TestKubernetesSecurityContext(unittest.TestCase):
             return kwargs.get('default_value')
 
         mock_get_cloud_config_value.side_effect = _side_effect
+        # The server's own config is the same file locally, so the
+        # server-vs-effective diff (GHSA-4p22) sees no client-introduced
+        # fields.
+        mock_get_server_config.side_effect = _side_effect
 
         # Call the combine_pod_config_fields function
         combined_yaml_obj = kubernetes_utils.combine_pod_config_fields(
@@ -2643,8 +2648,9 @@ class TestKubernetesSecurityContext(unittest.TestCase):
         self.assertIn('NET_RAW', drop_capabilities)
 
     @patch('sky.skypilot_config.get_effective_region_config')
+    @patch('sky.skypilot_config.get_server_region_config')
     def test_user_security_context_without_ipc_lock_capability(
-            self, mock_get_cloud_config_value):
+            self, mock_get_server_config, mock_get_cloud_config_value):
         """Test that user-specified securityContext works when IPC_LOCK capability is not needed."""
 
         # Create a YAML structure without IPC_LOCK capability
@@ -2688,6 +2694,10 @@ class TestKubernetesSecurityContext(unittest.TestCase):
             return kwargs.get('default_value')
 
         mock_get_cloud_config_value.side_effect = _side_effect
+        # The server's own config is the same file locally, so the
+        # server-vs-effective diff (GHSA-4p22) sees no client-introduced
+        # fields.
+        mock_get_server_config.side_effect = _side_effect
 
         # Call the combine_pod_config_fields function
         combined_yaml_obj = kubernetes_utils.combine_pod_config_fields(
@@ -3447,6 +3457,7 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
         mock_check_features.side_effect = check_features_side_effect
 
         resources = mock.MagicMock()
+        resources.image_id = None
         resources.get_required_cloud_features.return_value = {}
 
         regions = kubernetes.Kubernetes.regions_with_offering(
@@ -3529,6 +3540,38 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
         # Should return the region since autoscaler can create it
         self.assertEqual(len(regions), 1)
         self.assertEqual(regions[0].name, 'ctx1')
+
+    @patch('sky.clouds.kubernetes.Kubernetes.existing_allowed_contexts')
+    @patch('sky.provision.kubernetes.utils.check_instance_fits')
+    @patch('sky.provision.kubernetes.utils.is_unserved_request')
+    @patch('sky.skypilot_config.get_effective_region_config')
+    @patch('sky.provision.kubernetes.utils.get_autoscaler')
+    def test_unserved_fraction_skips_autoscaler(self, mock_get_autoscaler,
+                                                mock_get_config,
+                                                mock_is_unserved_request,
+                                                mock_check_instance_fits,
+                                                mock_existing_allowed_contexts):
+        """A fraction no listed part serves is not left to the autoscaler."""
+        mock_existing_allowed_contexts.return_value = ['ctx1']
+        mock_check_instance_fits.return_value = (False, 'No part found')
+        mock_is_unserved_request.return_value = True
+        mock_get_config.return_value = 'gke'
+        mock_autoscaler = mock.Mock()
+        mock_autoscaler.can_query_backend = True
+        mock_autoscaler.can_create_new_instance_of_type.return_value = True
+        mock_get_autoscaler.return_value = mock_autoscaler
+
+        regions = kubernetes.Kubernetes.regions_with_offering(
+            instance_type=kubernetes_utils.KubernetesInstanceType(
+                4, 16, 0.25, 'H100').name,
+            accelerators=None,
+            use_spot=False,
+            region=None,
+            zone=None,
+            resources=None)
+
+        self.assertEqual(regions, [])
+        mock_is_unserved_request.assert_called_once_with('ctx1', 'H100', 0.25)
 
     @patch('sky.clouds.kubernetes.Kubernetes.existing_allowed_contexts')
     @patch('sky.provision.kubernetes.utils.check_instance_fits')
@@ -3648,6 +3691,7 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
         mock_check_instance_fits.side_effect = check_instance_side_effect
 
         resources = mock.MagicMock()
+        resources.image_id = None
         resources.get_required_cloud_features.return_value = {}
 
         regions = kubernetes.Kubernetes.regions_with_offering(
@@ -3754,6 +3798,7 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
             lambda *args, **kwargs: _raise_unreachable(_timed_out()))
 
         resources = mock.MagicMock()
+        resources.image_id = None
         resources.instance_type = '4CPU--8GB'
         resources.region = 'ctx1'
         resources.disk_tier = None
@@ -3766,6 +3811,64 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
         self.assertEqual(len(feasible.unreachable_errors), 1)
         self.assertIn("'ctx1' is unreachable",
                       str(feasible.unreachable_errors[0]))
+
+    @patch('sky.clouds.kubernetes.Kubernetes.existing_allowed_contexts')
+    @patch('sky.clouds.kubernetes.Kubernetes.check_features_are_supported')
+    @patch('sky.provision.kubernetes.utils.check_instance_fits')
+    def test_feasible_resources_keep_unreachable_errors_on_a_fit(
+            self, mock_check_instance_fits, mock_check_features,
+            mock_existing_allowed_contexts):
+        """A context that fits does not drop another one that is down: if the
+        fitting one is blocked later, the other may still fit."""
+        del mock_check_features
+        mock_existing_allowed_contexts.return_value = ['ctx1', 'ctx2']
+
+        def check_instance_fits(context, *args, **kwargs):
+            del args, kwargs
+            if context == 'ctx2':
+                _raise_unreachable(_timed_out())
+            return True, None
+
+        mock_check_instance_fits.side_effect = check_instance_fits
+
+        # An image map without ctx2 cannot launch there, so its outage is
+        # no reason to wait; one that names ctx2 or has a default can. One
+        # naming neither context fits nowhere.
+        cases = [(None, 1, 1), ({
+            'ctx1': 'docker:a'
+        }, 1, 0), ({
+            'ctx1': 'docker:a',
+            'ctx2': 'docker:a'
+        }, 1, 1), ({
+            None: 'docker:a'
+        }, 1, 1), ({
+            'ctx3': 'docker:a'
+        }, 0, 0)]
+        for instance_type in ['4CPU--8GB', None]:
+            for image_id, num_fits, num_unreachable in cases:
+                with self.subTest(instance_type=instance_type,
+                                  image_id=image_id):
+                    resources = mock.MagicMock()
+                    resources.instance_type = instance_type
+                    resources.accelerators = None
+                    resources.cpus = '4'
+                    resources.memory = '8'
+                    resources.region = None
+                    resources.zone = None
+                    resources.disk_tier = None
+                    resources.use_spot = False
+                    resources.image_id = image_id
+                    resources.get_required_cloud_features.return_value = set()
+
+                    feasible = (kubernetes.Kubernetes().
+                                _get_feasible_launchable_resources(resources))
+
+                    self.assertEqual(len(feasible.resources_list), num_fits)
+                    self.assertEqual(len(feasible.unreachable_errors),
+                                     num_unreachable)
+                    if num_unreachable:
+                        self.assertIn("'ctx2' is unreachable",
+                                      str(feasible.unreachable_errors[0]))
 
 
 class TestKubernetesDetectNetworkType(unittest.TestCase):
@@ -5033,6 +5136,131 @@ class TestKubernetesEfaSameAzAffinity(unittest.TestCase):
         self.assertNotIn('skypilot-cluster-name', rendered)
 
 
+class TestKubernetesAwsEfaEnvVars(unittest.TestCase):
+    """AWS_EFA env vars (FI_PROVIDER=efa) are only injected when EFA is active.
+
+    An AWS-labelled GPU node without `vpc.amazonaws.com/efa` allocatable still
+    matches AWS labels in `_detect_network_type`, returning `(AWS_EFA, None)`.
+    `make_deploy_resources_variables` must not inject `FI_PROVIDER=efa` unless
+    `k8s_efa_count` was resolved (from a live node or the scale-from-zero
+    catalog fallback).
+    """
+
+    def _deploy_vars(self,
+                     nodes,
+                     autoscaler=None,
+                     derived_efa=None,
+                     acc_type='H100',
+                     acc_count=8):
+        gpu_resources = mock.MagicMock()
+        gpu_resources.instance_type = f'8CPU--32GB--{acc_type}:{acc_count}'
+        gpu_resources.accelerators = {acc_type: acc_count}
+        gpu_resources.use_spot = False
+        gpu_resources.region = 'eks-context'
+        gpu_resources.zone = None
+        gpu_resources.cluster_config_overrides = {}
+        gpu_resources.image_id = None
+        gpu_resources.hooks = None
+        gpu_resources.disk_size_specified = False
+        setattr(gpu_resources, 'assert_launchable', lambda: gpu_resources)
+        gpu_resources.network_tier = resources_utils.NetworkTier.BEST
+
+        region_config = {
+            ('kubernetes', 'remote_identity'): 'SERVICE_ACCOUNT',
+            ('kubernetes', 'provision_timeout'): 10,
+            ('kubernetes', 'high_availability', 'storage_class_name'): None,
+            ('kubernetes', 'autoscaler'): autoscaler,
+        }
+
+        with patch('sky.provision.kubernetes.utils.get_kubernetes_nodes',
+                   return_value=nodes), \
+             patch('sky.provision.kubernetes.utils.'
+                   'get_current_kube_config_context_name',
+                   return_value='eks-context'), \
+             patch('sky.provision.kubernetes.utils.'
+                   'get_kube_config_context_namespace',
+                   return_value='default'), \
+             patch('sky.provision.kubernetes.utils.get_accelerator_label_keys',
+                   return_value=[]), \
+             patch('sky.provision.kubernetes.utils.'
+                   'get_accelerator_label_key_values',
+                   return_value=('nvidia.com/gpu.product',
+                                 ['NVIDIA-H100-80GB-HBM3'], None, None)), \
+             patch('sky.provision.kubernetes.utils.get_gpu_resource_key',
+                   return_value='nvidia.com/gpu'), \
+             patch('sky.provision.kubernetes.utils.is_kubeconfig_exec_auth',
+                   return_value=(False, None)), \
+             patch('sky.provision.kubernetes.utils.get_spot_label',
+                   return_value=(None, None)), \
+             patch('sky.skypilot_config.get_workspace_cloud') as mock_ws, \
+             patch('sky.skypilot_config.get_effective_region_config',
+                   side_effect=lambda cloud, keys, region, default_value=None,
+                   override_configs=None: region_config.get(
+                       (cloud,) + keys, default_value)), \
+             patch('sky.provision.kubernetes.network_utils.get_port_mode'
+                  ) as mock_pm, \
+             patch('sky.catalog.get_image_id_from_tag',
+                   return_value='img:latest'), \
+             patch.object(kubernetes.Kubernetes,
+                          '_derive_efa_count_from_catalog',
+                          return_value=derived_efa):
+            mock_ws.return_value.get.return_value = None
+            mock_pm.return_value.value = 'portforward'
+            k8s_cloud = kubernetes.Kubernetes()
+            return k8s_cloud.make_deploy_resources_variables(
+                resources=gpu_resources,
+                cluster_name=resources_utils.ClusterName(display_name='c',
+                                                         name_on_cloud='c'),
+                region=mock.MagicMock(name='eks-context'),
+                zones=None,
+                num_nodes=1,
+                dryrun=True)
+
+    def _make_node(self, labels, allocatable):
+        node = mock.MagicMock()
+        node.metadata.labels = labels
+        node.status.allocatable = allocatable
+        return node
+
+    def test_aws_gpu_node_without_efa_omits_fi_provider(self):
+        node = self._make_node(
+            labels={
+                'k8s.io/cloud-provider-aws': 'true',
+                'nvidia.com/gpu.product': 'NVIDIA-H100-80GB-HBM3',
+            },
+            allocatable={'nvidia.com/gpu': '8'},
+        )
+        deploy_vars = self._deploy_vars([node])
+        self.assertIsNone(deploy_vars['k8s_efa_count'])
+        self.assertNotIn('FI_PROVIDER', deploy_vars['k8s_env_vars'])
+
+    def test_aws_gpu_node_with_efa_sets_fi_provider(self):
+        node = self._make_node(
+            labels={
+                'k8s.io/cloud-provider-aws': 'true',
+                'nvidia.com/gpu.product': 'NVIDIA-H100-80GB-HBM3',
+            },
+            allocatable={
+                'nvidia.com/gpu': '8',
+                'vpc.amazonaws.com/efa': '4',
+            },
+        )
+        deploy_vars = self._deploy_vars([node])
+        self.assertEqual(deploy_vars['k8s_efa_count'], '4')
+        self.assertEqual(deploy_vars['k8s_env_vars']['FI_PROVIDER'], 'efa')
+
+    def test_aws_cold_cluster_catalog_fallback_sets_fi_provider(self):
+        system_node = self._make_node(
+            labels={'k8s.io/cloud-provider-aws': 'true'},
+            allocatable={'cpu': '4'},
+        )
+        deploy_vars = self._deploy_vars([system_node],
+                                        autoscaler='karpenter',
+                                        derived_efa=32)
+        self.assertEqual(deploy_vars['k8s_efa_count'], '32')
+        self.assertEqual(deploy_vars['k8s_env_vars']['FI_PROVIDER'], 'efa')
+
+
 class TestKubernetesOciRoceHostNetworkOptOut(unittest.TestCase):
     """An explicit pod_config `hostNetwork` must win over the OCI RoCE default.
 
@@ -5084,6 +5312,9 @@ class TestKubernetesOciRoceHostNetworkOptOut(unittest.TestCase):
                    side_effect=lambda cloud, keys, region, default_value=None,
                    override_configs=None: region_config.get(
                        (cloud,) + keys, default_value)), \
+             patch('sky.skypilot_config.get_server_region_config',
+                   side_effect=lambda cloud, keys,
+                   region=None: region_config.get((cloud,) + keys)), \
              patch('sky.provision.kubernetes.network_utils.get_port_mode'
                   ) as mock_pm, \
              patch('sky.catalog.get_image_id_from_tag',
@@ -5268,6 +5499,9 @@ class TestKubernetesRdmaMode(unittest.TestCase):
             node.status.allocatable = alloc
             # adjust_resources_to_allocatable() reads capacity as well.
             node.status.capacity = dict(alloc)
+            # ... and only considers nodes that are ready and not cordoned.
+            node.is_ready.return_value = True
+            node.is_cordoned.return_value = False
             node_mocks.append(node)
 
         from sky.provision.kubernetes.utils import (
@@ -5294,6 +5528,9 @@ class TestKubernetesRdmaMode(unittest.TestCase):
                    side_effect=lambda cloud, keys, region, default_value=None,
                    override_configs=None: region_config.get(
                        (cloud,) + keys, default_value)), \
+             patch('sky.skypilot_config.get_server_region_config',
+                   side_effect=lambda cloud, keys,
+                   region=None: region_config.get((cloud,) + keys)), \
              patch('sky.provision.kubernetes.network_utils.get_port_mode'
                   ) as mock_pm, \
              patch('sky.catalog.get_image_id_from_tag',

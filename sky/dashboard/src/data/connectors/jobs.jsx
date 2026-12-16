@@ -12,7 +12,7 @@ import {
 } from '@/data/connectors/constants';
 import dashboardCache from '@/lib/cache';
 import jobsCacheManager from '@/lib/jobs-cache-manager';
-import { apiClient } from './client';
+import { apiClient, getCurrentUserInfo } from './client';
 import { fetchResult } from './syncCalls';
 import { trackJobAction } from '@/lib/analytics';
 import { applyEnhancements } from '@/plugins/dataEnhancement';
@@ -367,6 +367,9 @@ export async function getManagedJobs(options = {}) {
           ? new Date(job.submitted_at * 1000)
           : null,
         started_at: job.start_at ? new Date(job.start_at * 1000) : null,
+        // Epoch seconds for Telemetry absolute from/to on finished jobs.
+        start_at: job.start_at ?? null,
+        end_at: job.end_at ?? null,
         events: events,
         dag_yaml: job.user_yaml,
         entrypoint: job.entrypoint,
@@ -1083,14 +1086,10 @@ export async function handleJobAction(action, jobId, cluster) {
 async function downloadLogsWithRetry(body, maxAttempts = 30) {
   // Step 1: dispatch the request and grab its server-side ID.
   const baseUrl = window.location.origin;
-  const userInfo = await (async () => {
-    // Mirror what apiClient.fetch does — the env_vars path matters.
-    const r = await fetch(`${baseUrl}/internal/dashboard/users/role`).catch(
-      () => null
-    );
-    if (r && r.ok) return r.json();
-    return { id: 'local', name: 'local' };
-  })();
+  // Mirror what apiClient.fetch does — the env_vars path matters. Routed
+  // through the shared getCurrentUserInfo() cache so the download button
+  // does not add its own /users/role round trip.
+  const userInfo = await getCurrentUserInfo();
   const dispatch = await fetch(`${baseUrl}${ENDPOINT}/jobs/download_logs`, {
     method: 'POST',
     headers: {

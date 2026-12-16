@@ -73,6 +73,25 @@ class OktaAutoLogin:
         service = Service(ChromeDriverManager().install())
         return webdriver.Chrome(service=service, options=chrome_options)
 
+    @staticmethod
+    def proceed_past_insecure_form_warning(driver: webdriver.Chrome) -> bool:
+        """Click through Chrome's "Form is not secure" interstitial, if shown.
+
+        The Okta sign-in page is HTTPS and posts back to the test endpoint's
+        plain-HTTP callback. Newer Chrome releases stop that submission on an
+        interstitial (chrome-error://chromewebdata/) until "Send anyway" is
+        clicked. Returns True if the interstitial was found and dismissed.
+        """
+        try:
+            return bool(
+                driver.execute_script(
+                    "var b = document.getElementById('proceed-button');"
+                    "if (b && document.title.indexOf('not secure') !== -1) {"
+                    "  b.click(); return true; }"
+                    "return false;"))
+        except Exception:  # pylint: disable=broad-except
+            return False
+
     def fill_okta_credentials(self, driver: webdriver.Chrome) -> bool:
         """
         Fill in Okta username and password fields.
@@ -165,6 +184,9 @@ class OktaAutoLogin:
                 except Exception as exc:
                     cur = f'<err:{exc.__class__.__name__}>'
                 _trace.append((round(time.monotonic() - _t2, 2), href, cur))
+                if self.proceed_past_insecure_form_warning(driver):
+                    logger.info("Dismissed Chrome's insecure form warning")
+                    return False
                 url = (href if isinstance(href, str) and
                        not href.startswith('<jserr:') else cur)
                 # On the dashboard app itself, not the IdP login pages.
@@ -297,8 +319,14 @@ class OktaAutoLogin:
                 # After Okta login, wait for redirect back to authorize page
                 # and click the Authorize button
                 logger.info("Waiting for Authorize button on authorize page...")
-                authorize_btn = WebDriverWait(self.driver, 60).until(
-                    EC.element_to_be_clickable((By.ID, "authorize-btn")))
+
+                def _authorize_button(driver):
+                    self.proceed_past_insecure_form_warning(driver)
+                    return EC.element_to_be_clickable(
+                        (By.ID, "authorize-btn"))(driver)
+
+                authorize_btn = WebDriverWait(self.driver,
+                                              60).until(_authorize_button)
                 logger.info("✅ Authorize button found, clicking...")
                 authorize_btn.click()
 

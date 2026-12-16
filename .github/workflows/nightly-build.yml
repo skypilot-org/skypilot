@@ -312,6 +312,9 @@ jobs:
 
   publish-helm:
     needs: [docker-build]
+    # always(): without it, test jobs skipped by skip_buildkite skip this job
+    # too, even though docker-build (which uses always()) succeeded.
+    if: ${{ always() && needs.docker-build.result == 'success' }}
     uses: ./.github/workflows/publish-helm.yml
     with:
       version: ${{ needs.docker-build.outputs.version }}

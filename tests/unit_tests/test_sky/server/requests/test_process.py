@@ -7,6 +7,7 @@ import signal
 import sys
 import threading
 import time
+from typing import List
 import unittest.mock
 
 import prometheus_client
@@ -1052,6 +1053,225 @@ def test_warns_when_start_up_installs_a_sigterm_handler():
         assert conn.send_bytes.call_count == 2
     finally:
         signal.signal(signal.SIGTERM, previous)
+
+
+def test_sigterm_handler_installed_before_the_worker_reports_ready():
+    """The worker installs the given SIGTERM handler after its initializer
+    and before it reports ready, without the start-up warning."""
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def handler(signum, frame):
+        del signum, frame
+
+    conn = unittest.mock.Mock()
+    conn.send_bytes.side_effect = lambda _: seen.append(
+        signal.getsignal(signal.SIGTERM))
+    seen = []
+    try:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        with unittest.mock.patch.object(requests_process.logger,
+                                        'warning') as warning:
+            requests_process._run_initializer(conn, None, (), handler)
+        warning.assert_not_called()
+        assert seen == [handler]
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _record_sigterm(signum, frame):
+    """SIGTERM handler for warm workers: records the signal, keeps running."""
+    del signum, frame
+    path = os.path.join(os.environ['SIGTERM_MARKER_DIR'], str(os.getpid()))
+    with open(path, 'w', encoding='utf-8'):
+        pass
+
+
+@requires_warm_start
+def test_warm_worker_survives_sigterm_before_its_first_task(
+        tmp_path, monkeypatch):
+    """A warm-started worker that has not run a task yet handles SIGTERM with
+    the pool's handler, so stopping idle workers does not break the pool."""
+    monkeypatch.setenv('SIGTERM_MARKER_DIR', str(tmp_path))
+    executor = PoolExecutor(max_workers=2,
+                            warm_start=True,
+                            sigterm_handler=_record_sigterm)
+    try:
+        assert _wait_until(lambda: executor.drain_start_signals() >= 0 and
+                           executor._ready_count == 2)
+        pids = set(executor._processes)
+        for pid in pids:
+            os.kill(pid, signal.SIGTERM)
+        assert _wait_until(lambda: set(map(int, os.listdir(tmp_path))) == pids)
+        assert executor.submit(get_pid).result(timeout=30) in pids
+        assert not executor._broken
+        assert set(executor._processes) == pids
+    finally:
+        executor.shutdown()
+
+
+def _ignore_sigterm(signum, frame):
+    del signum, frame
+
+
+@requires_warm_start
+def test_broken_pool_kills_workers_that_ignore_sigterm():
+    """When a worker dies, the other workers are killed after a grace period
+    even if they ignore SIGTERM, so the pool breaks instead of hanging (on
+    Python 3.12+ the stdlib waits for them without a timeout)."""
+    executor = PoolExecutor(max_workers=3,
+                            warm_start=True,
+                            sigterm_handler=_ignore_sigterm)
+    try:
+        assert _wait_until(lambda: executor.drain_start_signals() >= 0 and
+                           executor._ready_count == 3)
+        victim, *others = executor._processes.items()
+        os.kill(victim[0], signal.SIGKILL)
+        # On Python 3.11 an idle worker may also exit on the stdlib's stop
+        # sentinel, so only check that every worker exits.
+        assert _wait_until(
+            lambda: all(process.exitcode is not None for _, process in others),
+            timeout=requests_process._BROKEN_POOL_JOIN_SECONDS + 15)
+
+        outcome = []
+
+        def submit():
+            try:
+                executor.submit(get_pid)
+            except concurrent.futures.process.BrokenProcessPool:
+                outcome.append('broken')
+
+        thread = threading.Thread(target=submit, daemon=True)
+        thread.start()
+        thread.join(30)
+        assert outcome == ['broken']
+    finally:
+        executor.shutdown()
+
+
+class _FakeTimer:
+    """Records timers instead of starting threads; fire() runs them."""
+    created: List['_FakeTimer'] = []
+    fail_start = False
+
+    def __init__(self, interval, function):
+        self.interval, self.function = interval, function
+        self.daemon = False
+        _FakeTimer.created.append(self)
+
+    def start(self):
+        if _FakeTimer.fail_start:
+            raise RuntimeError("can't start new thread")
+
+    def fire(self):
+        self.function()
+
+
+@pytest.fixture
+def fake_timer():
+    _FakeTimer.created = []
+    _FakeTimer.fail_start = False
+    with unittest.mock.patch.object(requests_process.threading, 'Timer',
+                                    _FakeTimer):
+        yield _FakeTimer
+
+
+@pytest.fixture
+def fake_clock():
+    clock = _FakeClock()
+    with unittest.mock.patch.object(requests_process, 'time', clock):
+        yield clock
+
+
+def _pool_with_fake_workers(broken, count):
+    executor = PoolExecutor(max_workers=1)
+    executor._broken = broken
+    processes = [unittest.mock.Mock() for _ in range(count)]
+    sigterms = [process.terminate for process in processes]
+    for process in processes:
+        requests_process._kill_after_grace_when_broken(executor, process)
+    return executor, processes, sigterms
+
+
+@pytest.mark.parametrize('broken', [False, True])
+def test_terminate_kills_after_a_grace_period_only_in_a_broken_pool(
+        broken, fake_timer, fake_clock):
+    """terminate() always sends SIGTERM first. Only in a broken pool are the
+    workers killed after a grace period, by one timer for the whole pool, so
+    stopping a healthy pool keeps its grace period."""
+    grace = requests_process._BROKEN_POOL_STOP_GRACE_SECONDS
+    executor, processes, sigterms = _pool_with_fake_workers(
+        'worker died' if broken else False, 3)
+    try:
+        # The stdlib may call terminate() more than once per worker.
+        for process in processes * 2:
+            process.terminate()
+        for sigterm in sigterms:
+            assert sigterm.call_count == 2
+        if not broken:
+            assert fake_timer.created == []
+            for process in processes:
+                process.kill.assert_not_called()
+            return
+        assert [timer.interval for timer in fake_timer.created] == [grace]
+        for process in processes:
+            process.kill.assert_not_called()
+        fake_clock.now += grace
+        fake_timer.created[0].fire()
+        for process in processes:
+            process.kill.assert_called_once_with()
+        # A worker stopped after the timer fired gets a new grace period.
+        processes[0].terminate()
+        assert [timer.interval for timer in fake_timer.created
+               ] == [grace, grace]
+    finally:
+        executor._broken = False
+        executor.shutdown()
+
+
+def test_broken_pool_gives_each_worker_its_full_grace_period(
+        fake_timer, fake_clock):
+    """A worker stopped later than another is not killed at the first one's
+    deadline: the timer kills only workers whose grace period has ended and
+    is armed again for the rest."""
+    grace = requests_process._BROKEN_POOL_STOP_GRACE_SECONDS
+    executor, (first, second), _ = _pool_with_fake_workers('worker died', 2)
+    try:
+        first.terminate()
+        fake_clock.now += 3
+        second.terminate()
+        assert [timer.interval for timer in fake_timer.created] == [grace]
+
+        fake_clock.now += grace - 3
+        fake_timer.created[0].fire()
+        first.kill.assert_called_once_with()
+        second.kill.assert_not_called()
+        assert [timer.interval for timer in fake_timer.created] == [grace, 3]
+
+        fake_clock.now += 3
+        fake_timer.created[1].fire()
+        second.kill.assert_called_once_with()
+        assert len(fake_timer.created) == 2
+    finally:
+        executor._broken = False
+        executor.shutdown()
+
+
+def test_broken_pool_kills_workers_now_if_the_grace_timer_cannot_start(
+        fake_timer):
+    """If no thread can be started (e.g. at the host's thread limit),
+    terminate() kills the workers at once instead of raising, so the stdlib
+    goes on to stop the rest of the pool."""
+    fake_timer.fail_start = True
+    executor, processes, sigterms = _pool_with_fake_workers('worker died', 3)
+    try:
+        for process in processes:
+            process.terminate()
+        for process, sigterm in zip(processes, sigterms):
+            sigterm.assert_called_once_with()
+            process.kill.assert_called_once_with()
+    finally:
+        executor._broken = False
+        executor.shutdown()
 
 
 @requires_warm_start

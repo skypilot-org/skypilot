@@ -34,6 +34,10 @@ _SLURM_USER_PATTERN = re.compile(r'^[a-z_][a-z0-9_.+-]*$')
 
 SLURM_MARKER_FILE = '.sky_slurm_cluster'
 
+# Defaults for slurm.poll_interval / max_poll_interval (seconds).
+DEFAULT_POLL_INTERVAL_SECONDS = 5
+DEFAULT_MAX_POLL_INTERVAL_SECONDS = 60
+
 # Regex pattern for parsing GPU GRES strings.
 # Format: 'gpu[:acc_type]:acc_count(optional_extra_info)'
 # Examples: 'gpu:8', 'gpu:H100:8', 'gpu:nvidia_h100_80gb_hbm3:8(S:0-1)'
@@ -1453,8 +1457,7 @@ def _get_partition_infos(
         cluster_name: str,
         slurm_user: Optional[str]) -> Dict[str, slurm.SlurmPartition]:
     try:
-        slurm_config = SSHConfig.from_path(
-            os.path.expanduser(DEFAULT_SLURM_PATH))
+        slurm_config = get_slurm_ssh_config()
         slurm_config_dict = slurm_config.lookup(cluster_name)
 
         client = slurm.SlurmClient(
@@ -1587,6 +1590,7 @@ def srun_sshd_command(
             'socat STDIO TCP:127.0.0.1:$PORT')
         return shlex.join([
             'srun',
+            '--propagate=NONE',
             '--chdir=/tmp',
             '--overlap',
             '--quiet',
@@ -1609,6 +1613,7 @@ def srun_sshd_command(
     # Non-container: OpenSSH sshd
     return shlex.join([
         'srun',
+        '--propagate=NONE',
         '--chdir=/tmp',
         '--quiet',
         '--unbuffered',

@@ -1,4 +1,5 @@
 """Unit tests for the SkyPilot API server common module."""
+import http.client
 from http.cookiejar import Cookie
 from http.cookiejar import MozillaCookieJar
 import os
@@ -10,6 +11,7 @@ from unittest import mock
 
 import pytest
 import requests
+import urllib3
 
 import sky
 from sky import exceptions
@@ -125,6 +127,441 @@ def test_get_api_server_status_login_redirect_logs_no_credentials():
     logged = ' '.join(str(call) for call in mock_debug.call_args_list)
     assert 'idp.example.com/login' in logged
     assert 'secret' not in logged and 'frag' not in logged
+
+
+def _health_response(status_code: int,
+                     text: str = '',
+                     reason: str = '',
+                     content_type: str = 'text/plain') -> requests.Response:
+    response = requests.Response()
+    response.status_code = status_code
+    response.reason = reason
+    response._content = text.encode()  # pylint: disable=protected-access
+    response.headers['Content-Type'] = content_type
+    response.url = 'https://remote.test/api/health'
+    return response
+
+
+@pytest.fixture
+def clear_health_cache():
+    common.get_api_server_status_response.cache_clear()
+    yield
+    common.get_api_server_status_response.cache_clear()
+
+
+@pytest.mark.parametrize('failure', [
+    requests.exceptions.ConnectionError('connection reset'),
+    requests.exceptions.ReadTimeout('read timed out'),
+    requests.exceptions.ChunkedEncodingError('connection broken'),
+    requests.exceptions.ContentDecodingError('incomplete body'),
+    _health_response(500),
+    _health_response(502),
+    _health_response(504),
+    _health_response(522),
+])
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_retries_transient_failure_on_remote_server(
+        mock_make_request, unused_mock_is_local, mock_sleep, failure):
+    healthy_response = _health_response(200)
+    mock_make_request.side_effect = [failure, healthy_response]
+
+    response = common.get_api_server_status_response('https://remote.test')
+
+    assert response is healthy_response
+    assert mock_make_request.call_count == 2
+    assert mock_sleep.call_count == 1
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_does_not_retry_client_error_on_remote_server(
+        mock_make_request, unused_mock_is_local, mock_sleep):
+    mock_make_request.return_value = _health_response(401)
+
+    server_info = common.get_api_server_status('https://remote.test')
+
+    assert server_info.status == ApiServerStatus.NEEDS_AUTH
+    assert mock_make_request.call_count == 1
+    mock_sleep.assert_not_called()
+
+
+@pytest.mark.parametrize('failure, expected_error', [
+    (requests.exceptions.ConnectionError('connection refused'),
+     'connection refused'),
+    (_health_response(502, reason='Bad Gateway'), 'HTTP 502: Bad Gateway'),
+])
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=True)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_does_not_retry_local_server(mock_make_request,
+                                                  unused_mock_is_local,
+                                                  mock_sleep, failure,
+                                                  expected_error):
+    """A failing local server is reported at once so the caller can start
+    it."""
+    mock_make_request.side_effect = [failure]
+
+    server_info = common.get_api_server_status('http://127.0.0.1:46580')
+
+    assert server_info.status == ApiServerStatus.UNHEALTHY
+    assert server_info.error == expected_error
+    assert mock_make_request.call_count == 1
+    mock_sleep.assert_not_called()
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_broken_response_reason(mock_make_request,
+                                             unused_mock_is_local,
+                                             unused_mock_sleep):
+    cause = urllib3.exceptions.ProtocolError(
+        'Connection broken: IncompleteRead(0 bytes read, 5 more expected)',
+        urllib3.exceptions.IncompleteRead(0, 5))
+    mock_make_request.side_effect = requests.exceptions.ChunkedEncodingError(
+        cause)
+
+    server_info = common.get_api_server_status('https://remote.test')
+
+    assert server_info.error == (
+        'Connection broken: IncompleteRead(0 bytes read, 5 more expected)')
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_disconnect_reason_keeps_detail(mock_make_request,
+                                                     unused_mock_is_local,
+                                                     unused_mock_sleep):
+    cause = urllib3.exceptions.ProtocolError(
+        'Connection aborted.',
+        http.client.RemoteDisconnected(
+            'Remote end closed connection without response'))
+    mock_make_request.side_effect = requests.exceptions.ConnectionError(cause)
+
+    server_info = common.get_api_server_status('https://remote.test')
+
+    assert 'Remote end closed connection without response' in server_info.error
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=True)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_raises_broken_response_on_local_server(
+        mock_make_request, unused_mock_is_local, unused_mock_sleep):
+    """A local server that answered is not down, so it is not restarted."""
+    mock_make_request.side_effect = requests.exceptions.ChunkedEncodingError(
+        'connection broken')
+
+    with pytest.raises(requests.exceptions.ChunkedEncodingError):
+        common.get_api_server_status('http://127.0.0.1:46580')
+    assert mock_make_request.call_count == 1
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=True)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_retries_timeout_on_local_server(mock_make_request,
+                                                      unused_mock_is_local,
+                                                      mock_sleep):
+    mock_make_request.side_effect = requests.exceptions.ReadTimeout(
+        'read timed out')
+
+    server_info = common.get_api_server_status('http://127.0.0.1:46580')
+
+    assert server_info.status == ApiServerStatus.UNHEALTHY
+    assert server_info.error == 'health check timed out: read timed out'
+    assert mock_make_request.call_count == common.RETRY_COUNT_ON_TIMEOUT
+    mock_sleep.assert_not_called()
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_gives_up_after_retries(mock_make_request,
+                                             unused_mock_is_local,
+                                             unused_mock_sleep):
+    mock_make_request.return_value = _health_response(502, reason='Bad Gateway')
+
+    server_info = common.get_api_server_status('https://remote.test')
+
+    assert server_info.status == ApiServerStatus.UNHEALTHY
+    assert server_info.error == 'HTTP 502: Bad Gateway'
+    assert mock_make_request.call_count == 3
+
+
+@pytest.mark.parametrize('response, expected_error', [
+    (_health_response(
+        522,
+        text=('<!DOCTYPE html><html><head><title>remote.test | 522: '
+              'Connection timed out</title></head><body>...</body></html>'),
+        content_type='text/html'),
+     'HTTP 522: remote.test | 522: Connection timed out'),
+    (_health_response(
+        500,
+        text='{"detail": "Internal Server Error"}',
+        reason='Internal Server Error',
+        content_type='application/json'), 'HTTP 500: Internal Server Error'),
+    (_health_response(502,
+                      text='upstream connect error\nreset',
+                      reason='Bad Gateway'), 'HTTP 502: Bad Gateway'),
+    (_health_response(504,
+                      text='<html><body>no title</body></html>',
+                      reason='Gateway Timeout',
+                      content_type='text/html'), 'HTTP 504: Gateway Timeout'),
+    (_health_response(520), 'HTTP 520'),
+    (_health_response(
+        500, text='\x1b[2Jcleared',
+        reason='Internal Server Error'), 'HTTP 500: Internal Server Error'),
+    (_health_response(500, reason='\x1b[2J'), 'HTTP 500'),
+])
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_error_says_why(mock_make_request, unused_mock_is_local,
+                                     unused_mock_sleep, response,
+                                     expected_error):
+    mock_make_request.return_value = response
+
+    server_info = common.get_api_server_status('https://remote.test')
+
+    assert server_info.error == expected_error
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_reports_other_request_errors(mock_make_request,
+                                                   unused_mock_is_local,
+                                                   unused_mock_sleep):
+    mock_make_request.side_effect = requests.exceptions.TooManyRedirects(
+        'Exceeded 30 redirects.')
+
+    server_info = common.get_api_server_status('https://remote.test')
+
+    assert server_info.status == ApiServerStatus.UNHEALTHY
+    assert server_info.error == 'Exceeded 30 redirects.'
+
+
+_INVALID_TOKEN_HEADER = requests.exceptions.InvalidHeader(
+    'Invalid leading whitespace, reserved character(s), or return '
+    "character(s) in header value: 'Bearer sky_secret\\n'")
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_invalid_header_hides_token_on_remote_server(
+        mock_make_request, unused_mock_is_local, unused_mock_sleep):
+    mock_make_request.side_effect = _INVALID_TOKEN_HEADER
+
+    server_info = common.get_api_server_status('https://remote.test')
+
+    assert server_info.status == ApiServerStatus.UNHEALTHY
+    assert 'sky_secret' not in server_info.error
+    assert 'invalid request header' in server_info.error
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('sky.server.common._start_api_server')
+@mock.patch('sky.server.common.filelock.FileLock')
+@mock.patch('sky.server.common.is_api_server_local', return_value=True)
+@mock.patch('sky.server.common.get_server_url',
+            return_value='http://127.0.0.1:46580')
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_raises_other_request_errors_on_local_server(
+        mock_make_request, unused_mock_server_url, unused_mock_is_local,
+        unused_mock_filelock, mock_start):
+    """A request that could not be sent does not mean the local server is
+    down, so no second server is started."""
+    mock_make_request.side_effect = _INVALID_TOKEN_HEADER
+
+    with pytest.raises(common.HealthCheckRequestError) as exc_info:
+        common.check_server_healthy_or_start_fn()
+
+    assert 'sky_secret' not in str(exc_info.value)
+
+    mock_start.assert_not_called()
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_connect_timeout_message_names_cause(
+        mock_make_request, unused_mock_is_local, unused_mock_sleep):
+    cause = urllib3.exceptions.MaxRetryError(
+        pool=None,
+        url='/api/health',
+        reason=urllib3.exceptions.ConnectTimeoutError(
+            object(),
+            'Connection to remote.test timed out. (connect timeout=2.5)'))
+    mock_make_request.side_effect = requests.exceptions.ConnectTimeout(cause)
+
+    server_info = common.get_api_server_status('https://remote.test')
+
+    assert server_info.error == ('health check timed out: Connection to '
+                                 'remote.test timed out. (connect timeout=2.5)')
+
+
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.get_api_server_status')
+def test_check_server_healthy_or_start_reports_cause_once(
+        mock_get_status, unused_mock_is_local):
+    mock_get_status.return_value = ApiServerInfo(
+        status=ApiServerStatus.UNHEALTHY, error='HTTP 502')
+
+    with pytest.raises(exceptions.ApiServerConnectionError) as exc_info:
+        common.check_server_healthy_or_start_fn()
+
+    assert '(HTTP 502)' in str(exc_info.value)
+    # Raised once, not re-raised chained to a copy of itself.
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    'url, expected',
+    [
+        ('https://user:pw@remote.test',
+         'curl -u user https://remote.test/api/health'),
+        ('http://a%40b:pw@[::1]:8080/p',
+         'curl -u a@b http://[::1]:8080/p/api/health'),
+        ('https://:pw@remote.test',
+         "curl -u '' https://remote.test/api/health"),
+        # A username curl would misread, or one with control characters, is left
+        # out rather than shown.
+        ('https://a%3Ab:pw@remote.test', 'curl https://remote.test/api/health'),
+        ('https://%1b%5b2J:pw@remote.test',
+         'curl https://remote.test/api/health'),
+        ('http://127.0.0.1:46580', 'curl http://127.0.0.1:46580/api/health'),
+        ('http://user:pw@[::1', 'curl -u user http://[::1/api/health'),
+        ('http://user:pw@h:99999', 'curl -u user http://h:99999/api/health'),
+    ])
+def test_health_check_command(url, expected):
+    assert common._health_check_command(url) == expected
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.rest.logger')
+@mock.patch('sky.server.common.logger')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_retry_log_hides_secrets(mock_make_request,
+                                              unused_mock_is_local, mock_logger,
+                                              mock_rest_logger,
+                                              unused_mock_sleep):
+    """A retried 5xx is logged without the URL password or the server's
+    reason phrase."""
+    response = _health_response(502, reason='Bad\x1b[2J Gateway')
+    response.url = 'https://user:secret@remote.test/api/health'
+    mock_make_request.return_value = response
+
+    server_info = common.get_api_server_status(
+        'https://user:secret@remote.test')
+
+    logged = str(mock_logger.mock_calls) + str(mock_rest_logger.mock_calls)
+    assert 'Retry' in logged
+    assert 'secret' not in logged
+    assert '\x1b' not in logged and '\\x1b' not in logged
+    assert server_info.error == 'HTTP 502'
+
+
+@pytest.mark.parametrize('error, expected_error', [
+    (_INVALID_TOKEN_HEADER, 'invalid request header (check the API token)'),
+    (requests.exceptions.InvalidSchema(
+        "No connection adapters were found for "
+        "'htps://user:secret@remote.test/api/health'"),
+     "No connection adapters were found for "
+     "'htps://user:<redacted>@remote.test/api/health'"),
+])
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.rest.logger')
+@mock.patch('sky.server.common.logger')
+@mock.patch('sky.server.common.is_api_server_local', return_value=False)
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_health_check_request_error_not_retried(mock_make_request,
+                                                unused_mock_is_local,
+                                                mock_logger, mock_rest_logger,
+                                                mock_sleep, error,
+                                                expected_error):
+    """An error that retrying cannot fix is reported at once, without the
+    token or the URL password."""
+    mock_make_request.side_effect = error
+
+    server_info = common.get_api_server_status('htps://user:secret@remote.test')
+
+    assert mock_make_request.call_count == 1
+    mock_sleep.assert_not_called()
+    logged = str(mock_logger.mock_calls) + str(mock_rest_logger.mock_calls)
+    assert 'sky_secret' not in logged and 'user:secret@' not in logged
+    assert server_info.error == expected_error
+
+
+@pytest.mark.usefixtures('clear_health_cache')
+@mock.patch('time.sleep')
+@mock.patch('sky.server.common.make_authenticated_request')
+def test_check_server_healthy_hides_url_password_in_reason(
+        mock_make_request, unused_mock_sleep):
+    # requests repeats the whole URL in some errors.
+    mock_make_request.side_effect = requests.exceptions.InvalidSchema(
+        "No connection adapters were found for "
+        "'htps://user:p%40ss@remote.test/api/health'")
+
+    with pytest.raises(exceptions.ApiServerConnectionError) as exc_info:
+        common.check_server_healthy('htps://user:p%40ss@remote.test')
+
+    message = str(exc_info.value)
+    assert 'p%40ss' not in message and 'p@ss' not in message
+    assert "'htps://user:<redacted>@remote.test/api/health'" in message
+
+
+@mock.patch('sky.server.common.get_api_server_status')
+def test_check_server_healthy_hides_url_password(mock_get_status):
+    mock_get_status.return_value = ApiServerInfo(
+        status=ApiServerStatus.UNHEALTHY, error='HTTP 502')
+
+    with pytest.raises(exceptions.ApiServerConnectionError) as exc_info:
+        common.check_server_healthy('https://user:secret@remote.test')
+
+    message = str(exc_info.value)
+    assert 'secret' not in message
+    assert 'at https://user:<redacted>@remote.test (HTTP 502)' in message
+    # curl prompts for the password; '<redacted>' would break the command.
+    assert message.endswith('Try: curl -u user https://remote.test/api/health')
+
+
+@mock.patch('sky.server.common._start_api_server')
+@mock.patch('sky.server.common.is_running_in_api_server', return_value=True)
+@mock.patch('sky.server.common.is_api_server_local', return_value=True)
+@mock.patch('sky.server.common.get_api_server_status')
+def test_check_server_healthy_or_start_in_server_reports_cause(
+        mock_get_status, unused_mock_is_local, unused_mock_in_server,
+        mock_start):
+    mock_get_status.return_value = ApiServerInfo(
+        status=ApiServerStatus.UNHEALTHY, error='connection refused')
+
+    with pytest.raises(exceptions.ApiServerConnectionError) as exc_info:
+        common.check_server_healthy_or_start_fn()
+
+    assert '(connection refused)' in str(exc_info.value)
+    mock_start.assert_not_called()
 
 
 @mock.patch('sky.server.common._start_api_server')
@@ -761,6 +1198,57 @@ def test_start_api_server_polls_reachable_host(monkeypatch, host,
     mock_health.assert_called_once_with(expected_dial_url)
 
 
+@pytest.mark.parametrize('foreground', [False, True])
+@pytest.mark.parametrize('enable_basic_auth', [True, False])
+def test_start_api_server_warns_auth_on_local_only(monkeypatch,
+                                                   enable_basic_auth,
+                                                   foreground):
+    """The CLI warns in both modes; a background server logs only to a file."""
+    _isolate_server_url(monkeypatch)
+    for var in (constants.ENV_VAR_ENABLE_BASIC_AUTH,
+                constants.SKYPILOT_DISABLE_BASIC_AUTH_MIDDLEWARE,
+                server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR):
+        monkeypatch.delenv(var, raising=False)
+    proc = mock.Mock()
+    proc.poll.return_value = None
+    status_info = mock.Mock(version='1.0.0')
+    monkeypatch.setattr(common, 'is_api_server_local', lambda *a, **k: True)
+    monkeypatch.setattr(common.subprocess, 'Popen', lambda *a, **k: proc)
+    monkeypatch.setattr(common.os, 'makedirs', lambda *a, **k: None)
+    monkeypatch.setattr(common.common_utils, 'get_mem_size_gb', lambda: 16.0)
+    monkeypatch.setattr(common, 'get_api_server_status',
+                        lambda url: status_info)
+    monkeypatch.setattr(
+        common, 'check_server_healthy',
+        mock.Mock(return_value=(ApiServerStatus.HEALTHY, status_info)))
+
+    class _Exec(Exception):
+        pass
+
+    def _execvp(*args):
+        raise _Exec()
+
+    monkeypatch.setattr(common.os, 'execvp', _execvp)
+
+    # Foreground mode edits os.environ before exec.
+    with mock.patch.dict(os.environ), \
+            mock.patch('builtins.open', mock.mock_open()), \
+            mock.patch.object(common, 'logger') as mock_logger:
+        execed = False
+        try:
+            common._start_api_server(deploy=False,
+                                     host='127.0.0.1',
+                                     foreground=foreground,
+                                     enable_basic_auth=enable_basic_auth)
+        except _Exec:
+            execed = True
+    assert execed == foreground
+
+    warned = any('--deploy' in str(call.args[0])
+                 for call in mock_logger.warning.call_args_list)
+    assert warned == enable_basic_auth
+
+
 def test_cookies_get_no_file(monkeypatch):
     """Test getting cookies from local file."""
 
@@ -1153,15 +1641,18 @@ def test_redact_url_password_non_url_is_unchanged():
     assert common.redact_url_password('') == ''
 
 
-def test_redact_url_password_bad_port_is_returned_unchanged():
+def test_redact_url_password_bad_port_is_masked():
     """A malformed port must not raise, even with a password present.
 
     urlsplit() accepts these, but SplitResult.port only validates when read,
     so the read has to happen inside the guard. Otherwise `sky check` and
     `sky api info` would abort instead of printing their summary line.
     """
-    for url in ('http://user:pw@host:notaport', 'http://user:pw@host:99999'):
-        assert common.redact_url_password(url) == url
+    for port in ('notaport', '99999'):
+        assert common.redact_url_password(f'http://user:pw@host:{port}/p') == (
+            f'http://user:<redacted>@host:{port}/p')
+    assert common.redact_url_password('http://user:p@ss@[::1') == (
+        'http://user:<redacted>@[::1')
 
 
 def test_controller_always_uses_local_server(monkeypatch):

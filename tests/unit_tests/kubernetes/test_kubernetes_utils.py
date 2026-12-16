@@ -7,6 +7,7 @@ import copy
 import datetime
 import os
 import re
+import subprocess
 import tempfile
 from typing import Optional
 import unittest
@@ -16,12 +17,15 @@ from unittest.mock import patch
 
 import kubernetes
 import pytest
+import urllib3
 import yaml
 
 from sky import exceptions
 from sky import models
 from sky.adaptors import kubernetes as kubernetes_adaptor
 from sky.catalog import kubernetes_catalog
+from sky.clouds import kubernetes as kubernetes_cloud
+from sky.provision.kubernetes import api_errors
 from sky.provision.kubernetes import constants as k8s_constants
 from sky.provision.kubernetes import utils
 from sky.skylet import constants
@@ -34,6 +38,8 @@ pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
 def test_get_kubernetes_nodes():
     with patch('sky.provision.kubernetes.utils.kubernetes.api_client'
               ) as mock_api_client:
+        # Only call_api(), as before v37, so the read raises the 401 itself.
+        mock_api_client.return_value = mock.Mock(spec=['call_api'])
         mock_api_client.return_value.call_api.side_effect = kubernetes.client.rest.ApiException(
             status=401)
         with pytest.raises(exceptions.KubeAPIUnreachableError):
@@ -112,6 +118,95 @@ def test_register_context_unreachable_check_is_idempotent(unreachable_checks):
     utils.register_context_unreachable_check(check)
     utils.register_context_unreachable_check(check)
     assert unreachable_checks == [check]
+
+
+_NODE_TIMEOUT = (r'^Timed out when trying to get node info from Kubernetes '
+                 r'cluster\. Please check')
+_NODE_FAILED = (r'^Failed to communicate with Kubernetes cluster when trying '
+                r'to get node info: .*')
+
+
+@pytest.mark.parametrize('reason,expected', [
+    (urllib3.exceptions.SSLError(
+        '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'),
+     _NODE_FAILED + 'CERTIFICATE_VERIFY_FAILED'),
+    (urllib3.exceptions.NewConnectionError(
+        None, 'Connection refused'), _NODE_FAILED + 'Connection refused'),
+    (urllib3.exceptions.ConnectTimeoutError('connect timed out'),
+     _NODE_TIMEOUT),
+    (urllib3.exceptions.ReadTimeoutError(None, '/api/v1/nodes',
+                                         'read timed out'), _NODE_TIMEOUT),
+    (urllib3.exceptions.ProxyError(
+        'Unable to connect to proxy',
+        urllib3.exceptions.ConnectTimeoutError('connect timed out')),
+     _NODE_TIMEOUT),
+    (urllib3.exceptions.ProxyError(
+        'Unable to connect to proxy',
+        urllib3.exceptions.NewConnectionError(
+            None, 'Connection refused')), _NODE_FAILED + 'Connection refused'),
+    (None, _NODE_TIMEOUT),
+])
+def test_unreachable_message_names_the_cause(unreachable_checks, reason,
+                                             expected):
+    """Only a timeout reads as one; other connect failures show the cause."""
+
+    @utils._retry_on_error(resource_type='node')
+    def list_nodes(*, context):
+        raise urllib3.exceptions.MaxRetryError(None, '/api/v1/nodes', reason)
+
+    with patch('sky.provision.kubernetes.utils.time.sleep'):
+        with pytest.raises(exceptions.KubeAPIUnreachableError) as e:
+            list_nodes(context='ctx')
+    assert re.search(expected, str(e.value)), str(e.value)
+
+
+def test_proxy_error_without_original_error_is_not_a_timeout():
+    """urllib3 before 1.25 does not set `ProxyError.original_error`."""
+    proxy_error = urllib3.exceptions.ProxyError(
+        'Cannot connect to proxy.',
+        urllib3.exceptions.ConnectTimeoutError('connect timed out'))
+    del proxy_error.original_error
+    assert not api_errors.is_timeout(
+        urllib3.exceptions.MaxRetryError(None, '/api/v1/nodes', proxy_error))
+
+
+@pytest.mark.parametrize('reason,expected', [
+    (urllib3.exceptions.SSLError(
+        '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'),
+     r'^Failed to communicate with the cluster: .*CERTIFICATE_VERIFY_FAILED'),
+    (urllib3.exceptions.ConnectTimeoutError('connect timed out'),
+     r'^Failed to communicate with the cluster - timeout\.'),
+])
+def test_check_credentials_names_the_cause(monkeypatch, reason, expected):
+    """`sky check` reports a TLS failure as itself, not as a timeout."""
+    monkeypatch.setattr(utils, 'get_namespace', lambda **_: 'default')
+    core = mock.MagicMock()
+    core.list_namespaced_pod.side_effect = urllib3.exceptions.MaxRetryError(
+        None, '/api/v1/namespaces/default/pods', reason)
+    monkeypatch.setattr(utils.reads, 'core_api', lambda *_, **__: core)
+    ok, message = utils.check_credentials('ctx')
+    assert not ok
+    assert re.search(expected, message), message
+
+
+@pytest.mark.parametrize('reason,expected', [
+    (urllib3.exceptions.SSLError(
+        '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'),
+     r'^Kubernetes API request failed: .*CERTIFICATE_VERIFY_FAILED.*'
+     r'Please check'),
+    (urllib3.exceptions.ReadTimeoutError(None, '/api/v1/pods',
+                                         'read timed out'),
+     r'^Timed out trying to get SkyPilot pods from Kubernetes cluster\. '
+     r'Please check'),
+])
+def test_get_skypilot_pods_names_the_cause(monkeypatch, reason, expected):
+    core = mock.MagicMock()
+    core.list_pod_for_all_namespaces.side_effect = (
+        urllib3.exceptions.MaxRetryError(None, '/api/v1/pods', reason))
+    monkeypatch.setattr(utils.reads, 'core_api', lambda *_, **__: core)
+    with pytest.raises(exceptions.ResourcesUnavailableError) as e:
+        utils.get_skypilot_pods(context='ctx')
+    assert re.search(expected, str(e.value)), str(e.value)
 
 
 @pytest.mark.parametrize('status,headers,expected', [
@@ -1044,6 +1139,28 @@ def test_get_accelerator_label_key_values_gke_rtx_pro_6000(accelerator):
             1) == (label_key, ['nvidia-rtx-pro-6000'], None, None)
 
 
+@pytest.mark.parametrize(
+    'accelerator',
+    ['RTXPRO-6000-BLACKWELL-SERVER-EDITION', 'RTXPRO6000', 'RTX-PRO-6000'])
+def test_get_accelerator_label_key_values_gfd_rtx_pro_6000(accelerator):
+    """All RTX PRO 6000 names find a GFD node labeled
+    NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition."""
+    label_key = utils.GFDLabelFormatter.LABEL_KEY
+    label_value = 'NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition'
+    node_labels = {'gpu-node': [(label_key, label_value)]}
+    with mock.patch('sky.skypilot_config.get_effective_region_config',
+                    return_value=None), \
+         mock.patch('sky.provision.kubernetes.utils.detect_accelerator_resource',
+                    return_value=(True, set())), \
+         mock.patch('sky.provision.kubernetes.utils.detect_gpu_label_formatter',
+                    return_value=(utils.GFDLabelFormatter(), node_labels)):
+        assert utils.get_accelerator_label_key_values('eks-context',
+                                                      accelerator,
+                                                      1) == (label_key,
+                                                             [label_value
+                                                             ], None, None)
+
+
 @pytest.mark.parametrize('accelerator', ['RTX-PRO-6000', 'RTXPRO6000'])
 def test_gke_autoscaler_node_pool_rtx_pro_6000(accelerator):
     """A GKE autoscaling node pool of nvidia-rtx-pro-6000 GPUs, which may
@@ -1535,8 +1652,7 @@ spec:
         self._check_pod_config(
             container_without_name,
             False,
-            expected_error_msg=
-            'Validation error in spec.containers: Invalid value for `name`')
+            expected_error_msg='Validation error in spec.containers:')
 
     def test_missing_required_volume_name(self):
         """Test with missing required volume name."""
@@ -1551,8 +1667,7 @@ spec:
         self._check_pod_config(
             volume_without_name,
             False,
-            expected_error_msg=
-            'Validation error in spec.volumes: Invalid value for `name`')
+            expected_error_msg='Validation error in spec.volumes:')
 
     def test_missing_required_container_env_name(self):
         """Test with missing required container env name."""
@@ -1570,8 +1685,7 @@ spec:
         self._check_pod_config(
             container_without_env_name,
             False,
-            expected_error_msg=
-            'Validation error in spec.containers.env: Invalid value for `name`')
+            expected_error_msg='Validation error in spec.containers.env:')
 
     def test_missing_optional_container_image(self):
         """Test with missing optional container image."""
@@ -1587,11 +1701,9 @@ spec:
         spec_without_containers = '''
 spec: {}'''
 
-        self._check_pod_config(
-            spec_without_containers,
-            False,
-            expected_error_msg=
-            'Validation error in spec: Invalid value for `containers`')
+        self._check_pod_config(spec_without_containers,
+                               False,
+                               expected_error_msg='Validation error in spec:')
 
     def test_valid_field_invalid_type(self):
         """Test with valid field but invalid type.
@@ -3458,6 +3570,46 @@ class TestCheckInstanceFits:
             assert reason is not None
             assert 'Requested TPU type was not found' in reason
 
+    def test_gpu_instance_mixed_sku_ignores_larger_other_gpu_node(self):
+        """Larger nodes of another GPU SKU cannot satisfy CPU/mem or GPU count."""
+        a100_node = self._create_mock_node(
+            name='a100-node',
+            cpu_capacity='128',
+            memory_capacity='1024Gi',
+            labels={'skypilot.co/accelerator': 'a100'},
+            gpu_allocatable='8')
+        h100_node = self._create_mock_node(
+            name='h100-node',
+            cpu_capacity='32',
+            memory_capacity='128Gi',
+            labels={'skypilot.co/accelerator': 'h100'},
+            gpu_allocatable='4')
+
+        with mock.patch(
+                'sky.provision.kubernetes.utils.get_kubernetes_nodes',
+                return_value=[a100_node, h100_node]), mock.patch(
+                    'sky.provision.kubernetes.utils.'
+                    'get_accelerator_label_key_values',
+                    return_value=('skypilot.co/accelerator', ['h100'], None,
+                                  None)
+                ), mock.patch(
+                    'sky.provision.kubernetes.utils.get_node_accelerator_count',
+                    side_effect=lambda _ctx, alloc: int(
+                        alloc.get('nvidia.com/gpu', 0))):
+            # A100 node has 128 CPUs / 1024Gi, but H100 node only has 32 / 128Gi.
+            fits, reason = utils.check_instance_fits('test-context',
+                                                     '64CPU--256GB--H100:4')
+            assert fits is False
+            assert reason is not None
+            assert 'GPU nodes with H100 do not have enough CPU' in reason
+
+            # A100 node has 8 GPUs, but H100 node only has 4 GPUs.
+            fits, reason = utils.check_instance_fits('test-context',
+                                                     '16CPU--64GB--H100:8')
+            assert fits is False
+            assert reason is not None
+            assert 'No GPU nodes found with 8 or more GPUs.' in reason
+
 
 class TestV1Node(unittest.TestCase):
     """Tests for V1Node dataclass and its methods."""
@@ -4875,26 +5027,33 @@ def _make_node(cpu_cap: str,
                mem_cap: str,
                cpu_alloc: str,
                mem_alloc: str,
-               ready: bool = True) -> utils.V1Node:
+               ready: bool = True,
+               labels: Optional[dict] = None,
+               gpu_allocatable: Optional[str] = None,
+               unschedulable: bool = False,
+               name: str = 'node') -> utils.V1Node:
     """Helper to build a V1Node for adjust_resources_to_allocatable tests."""
+    allocatable = {
+        'cpu': cpu_alloc,
+        'memory': mem_alloc,
+    }
+    if gpu_allocatable is not None:
+        allocatable['nvidia.com/gpu'] = gpu_allocatable
     return utils.V1Node(
-        metadata=utils.V1ObjectMeta(name='node', labels={}),
+        metadata=utils.V1ObjectMeta(name=name, labels=labels or {}),
         status=utils.V1NodeStatus(
             capacity={
                 'cpu': cpu_cap,
                 'memory': mem_cap
             },
-            allocatable={
-                'cpu': cpu_alloc,
-                'memory': mem_alloc
-            },
+            allocatable=allocatable,
             addresses=[],
             conditions=[
                 utils.V1NodeCondition(type='Ready',
                                       status='True' if ready else 'False')
             ],
         ),
-        spec=utils.V1NodeSpec(unschedulable=False, taints=[]),
+        spec=utils.V1NodeSpec(unschedulable=unschedulable, taints=[]),
     )
 
 
@@ -5004,6 +5163,433 @@ class TestAdjustResourcesToAllocatable:
         ]
         result = utils.adjust_resources_to_allocatable(4.0, 16.0, 'ctx')
         assert result == (4.0, 16.0)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_cordoned_larger_node_does_not_skip_clamping(self, mock_nodes):
+        """A larger cordoned node must not vouch for the request fitting."""
+        mock_nodes.return_value = [
+            _make_node('128', '1024Gi', '127.96', '1000Gi', name='exact'),
+            _make_node('192',
+                       '1536Gi',
+                       '191.96',
+                       '1500Gi',
+                       unschedulable=True,
+                       name='cordoned'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(128.0, 1024.0, 'ctx')
+        assert cpus < 128.0
+        assert mem < 1024.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_cordoned_exact_match_node_still_clamps(self, mock_nodes):
+        """A cordoned node cannot prove the pod fits, but its
+        capacity-to-allocatable overhead still informs the clamp."""
+        mock_nodes.return_value = [
+            _make_node('128',
+                       '1024Gi',
+                       '127.96',
+                       '1000Gi',
+                       unschedulable=True,
+                       name='cordoned'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(128.0, 1024.0, 'ctx')
+        assert cpus < 128.0
+        assert mem < 1024.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_allocatable_capacity_gap_clamps(self, mock_nodes):
+        """A request falling between a node's allocatable and capacity
+        must clamp: the node is nominally bigger than the request, but
+        the pod cannot fit within allocatable."""
+        mock_nodes.return_value = [
+            _make_node('128', '1024Gi', '120', '950Gi'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(125.0, 960.0, 'ctx')
+        # 120 - 128 * 0.1 = 107.2
+        assert cpus == pytest.approx(107.2)
+        # 950 - 1024 * 0.05 = 898.8
+        assert mem == pytest.approx(898.8)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_allocatable_gap_clamps_per_resource(self, mock_nodes):
+        """In the gap, each resource clamps independently: a resource
+        that already fits within allocatable is left unchanged."""
+        mock_nodes.return_value = [
+            _make_node('128', '1024Gi', '120', '950Gi'),
+        ]
+        # CPU is in the gap (120 < 125 < 128); memory fits within
+        # allocatable (900 < 950).
+        cpus, mem = utils.adjust_resources_to_allocatable(125.0, 900.0, 'ctx')
+        assert cpus == pytest.approx(107.2)
+        assert mem == 900.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_fitting_larger_node_skips_clamping(self, mock_nodes):
+        """A node whose allocatable fits the request returns it
+        unchanged, even if another node cannot fit it."""
+        mock_nodes.return_value = [
+            _make_node('8', '32Gi', '7.91', '28Gi'),
+            _make_node('128', '1024Gi', '120', '950Gi'),
+        ]
+        result = utils.adjust_resources_to_allocatable(4.0, 16.0, 'ctx')
+        assert result == (4.0, 16.0)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_exact_allocatable_fit_still_clamps(self, mock_nodes):
+        """A request exactly matching allocatable must clamp: a zero-slack
+        fit leaves no room for the system daemon pods allocatable does not
+        account for. This preserves the unconditional exact-match clamp
+        for nodes where allocatable equals capacity (no kubelet
+        reservations configured)."""
+        mock_nodes.return_value = [
+            # No kubelet reservations: allocatable == capacity.
+            _make_node('8', '32Gi', '8', '32Gi'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(8.0, 32.0, 'ctx')
+        assert cpus == pytest.approx(8 - 8 * 0.1)
+        assert mem == pytest.approx(32 - 32 * 0.05)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_clamp_output_has_milli_precision(self, mock_nodes):
+        """Clamped values must carry at most three decimal places:
+        Kubernetes quantities support milli precision, and floating
+        point subtraction artifacts (127.96 - 12.8 = 115.15999...)
+        must not leak into the pod spec."""
+        mock_nodes.return_value = [
+            _make_node('128', '1024Gi', '127.96', '1000Gi'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(128.0, 1024.0, 'ctx')
+        assert cpus == 115.16
+        assert mem == 948.8
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_nonpositive_clamp_is_not_contributed(self, mock_nodes):
+        """A node so heavily reserved that the headroom alone consumes
+        its allocatable cannot host anything: its clamp would not be
+        positive, so it must not inform the clamp -- and must not abort
+        the launch via the positivity assert."""
+        mock_nodes.return_value = [
+            # CPU allocatable below the 10% capacity headroom.
+            _make_node('8', '32Gi', '500m', '28Gi'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(8.0, 32.0, 'ctx')
+        # No valid CPU clamp contributor: the request passes through so
+        # it can fail over, while memory still clamps.
+        assert cpus == 8.0
+        assert mem == pytest.approx(28 - 32 * 0.05)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_small_shortfall_clamps(self, mock_nodes):
+        """A shortfall smaller than the comparison tolerance must still
+        clamp: the pod strictly does not fit, and passing through would
+        leave it certainly unschedulable."""
+        mock_nodes.return_value = [
+            _make_node('8', '32Gi', '7995m', '31.99Gi'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(8.0, 32.0, 'ctx')
+        assert cpus == pytest.approx(7.995 - 8 * 0.1)
+        assert mem < 32.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_request_beyond_capacity_not_clamped(self, mock_nodes):
+        """A resource no node is big enough to host is never clamped:
+        shrinking it cannot make the pod schedulable, and the original
+        request must be allowed to fail over."""
+        mock_nodes.return_value = [
+            _make_node('128', '1024Gi', '120', '950Gi'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(200.0, 900.0, 'ctx')
+        assert cpus == 200.0
+        # Memory fits within allocatable, so it is left unchanged too.
+        assert mem == 900.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_node_too_small_in_one_dimension_does_not_contribute(
+            self, mock_nodes):
+        """A node whose capacity cannot accommodate the request in both
+        dimensions can never host the pod, so it must not inform the
+        clamp even for the dimension it does fit."""
+        mock_nodes.return_value = [
+            # Exact CPU match with heavy overhead, but memory capacity
+            # far below the request: not a target.
+            _make_node('8', '1Gi', '4000m', '900Mi', name='small-mem'),
+            _make_node('8', '32Gi', '7910m', '28Gi', name='exact'),
+        ]
+        cpus, mem = utils.adjust_resources_to_allocatable(8.0, 32.0, 'ctx')
+        # Clamp comes only from the exact node: 7.91 - 8 * 0.1 = 7.11.
+        # Had the small-memory node contributed, CPU would be 4 - 0.8.
+        assert cpus == pytest.approx(7.11)
+        assert mem == pytest.approx(28 - 32 * 0.05)
+
+
+class TestAdjustResourcesToAllocatableAccelerators:
+    """Accelerator-aware node filtering in adjust_resources_to_allocatable."""
+
+    @staticmethod
+    def _patch_gpu_labels(label_values):
+        return patch(
+            'sky.provision.kubernetes.utils.'
+            'get_accelerator_label_key_values',
+            return_value=('accelerator', label_values, None, None))
+
+    @staticmethod
+    def _patch_gpu_resource_key():
+        return patch('sky.provision.kubernetes.utils.get_gpu_resource_key',
+                     return_value='nvidia.com/gpu')
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_gpu_request_clamps_despite_larger_cpu_only_nodes(self, mock_nodes):
+        """The SKY-8269 scenario: larger CPU-only nodes must not bypass the
+        clamp for a GPU request."""
+        mock_nodes.return_value = [
+            _make_node('128',
+                       '1024Gi',
+                       '127.96',
+                       '1000Gi',
+                       labels={'accelerator': 'H100'},
+                       gpu_allocatable='8',
+                       name='h100-node'),
+            _make_node('192', '1536Gi', '191.96', '1500Gi', name='cpu-node'),
+        ]
+        with self._patch_gpu_labels(['H100']), self._patch_gpu_resource_key():
+            cpus, mem = utils.adjust_resources_to_allocatable(
+                128.0,
+                1024.0,
+                'ctx',
+                accelerator_type='H100',
+                accelerator_count=8)
+        # 127.96 - 128 * 0.1 = 115.16
+        assert cpus < 128.0
+        assert mem < 1024.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_gpu_request_skips_clamping_when_matching_node_is_larger(
+            self, mock_nodes):
+        """A larger node with the requested GPU still skips clamping."""
+        mock_nodes.return_value = [
+            _make_node('192',
+                       '1536Gi',
+                       '191.96',
+                       '1500Gi',
+                       labels={'accelerator': 'H100'},
+                       gpu_allocatable='8',
+                       name='big-h100-node'),
+        ]
+        with self._patch_gpu_labels(['H100']), self._patch_gpu_resource_key():
+            result = utils.adjust_resources_to_allocatable(
+                128.0,
+                1024.0,
+                'ctx',
+                accelerator_type='H100',
+                accelerator_count=8)
+        assert result == (128.0, 1024.0)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_gpu_node_allocatable_gap_clamps(self, mock_nodes):
+        """Regression test: the GPU node matches memory exactly but
+        exceeds the CPU request only in total capacity, with allocatable
+        CPU below it. The request must clamp even though no candidate
+        node has exactly-matching CPU capacity -- pre-fix, only a
+        foreign CPU-only node exactly matching the CPU request could
+        accidentally supply that clamp."""
+        mock_nodes.return_value = [
+            _make_node('10',
+                       '32Gi',
+                       '7910m',
+                       '30Gi',
+                       labels={'accelerator': 'H100'},
+                       gpu_allocatable='8',
+                       name='h100-node'),
+            # CPU-only node exactly matching the CPU request: excluded
+            # by the accelerator filter, it must not inform the clamp.
+            _make_node('8', '64Gi', '7910m', '62Gi', name='cpu-node'),
+        ]
+        with self._patch_gpu_labels(['H100']), self._patch_gpu_resource_key():
+            cpus, mem = utils.adjust_resources_to_allocatable(
+                8.0, 32.0, 'ctx', accelerator_type='H100', accelerator_count=8)
+        # 7.91 - 10 * 0.1 = 6.91
+        assert cpus == pytest.approx(6.91)
+        # 30 - 32 * 0.05 = 28.4
+        assert mem == pytest.approx(28.4)
+        # The clamped pod fits within the GPU node's allocatable.
+        assert cpus <= 7.91
+        assert mem <= 30.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_gpu_request_ignores_other_gpu_skus(self, mock_nodes):
+        """Mixed GPU SKUs: larger nodes of a different GPU type must not
+        bypass clamping."""
+        mock_nodes.return_value = [
+            _make_node('128',
+                       '1024Gi',
+                       '127.96',
+                       '1000Gi',
+                       labels={'accelerator': 'H100'},
+                       gpu_allocatable='8',
+                       name='h100-node'),
+            _make_node('192',
+                       '1536Gi',
+                       '191.96',
+                       '1500Gi',
+                       labels={'accelerator': 'B200'},
+                       gpu_allocatable='8',
+                       name='b200-node'),
+        ]
+        with self._patch_gpu_labels(['H100']), self._patch_gpu_resource_key():
+            cpus, mem = utils.adjust_resources_to_allocatable(
+                128.0,
+                1024.0,
+                'ctx',
+                accelerator_type='H100',
+                accelerator_count=8)
+        assert cpus < 128.0
+        assert mem < 1024.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_gpu_count_excludes_nodes_with_fewer_gpus(self, mock_nodes):
+        """Nodes with the right GPU type but too few GPUs are excluded."""
+        mock_nodes.return_value = [
+            _make_node('128',
+                       '1024Gi',
+                       '127.96',
+                       '1000Gi',
+                       labels={'accelerator': 'H100'},
+                       gpu_allocatable='2',
+                       name='small-h100-node'),
+        ]
+        with self._patch_gpu_labels(['H100']), self._patch_gpu_resource_key():
+            # No node can host 8 GPUs, so there is nothing to base a clamp
+            # on and the request is returned unchanged.
+            result = utils.adjust_resources_to_allocatable(
+                128.0,
+                1024.0,
+                'ctx',
+                accelerator_type='H100',
+                accelerator_count=8)
+        assert result == (128.0, 1024.0)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_gpu_request_unavailable_accelerator_returns_original(
+            self, mock_nodes):
+        """If the accelerator is not on the cluster at all, no clamping."""
+        mock_nodes.return_value = [
+            _make_node('128', '1024Gi', '127.96', '1000Gi', name='cpu-node'),
+        ]
+        with patch(
+                'sky.provision.kubernetes.utils.'
+                'get_accelerator_label_key_values',
+                side_effect=exceptions.ResourcesUnavailableError('not found')):
+            result = utils.adjust_resources_to_allocatable(
+                128.0,
+                1024.0,
+                'ctx',
+                accelerator_type='H100',
+                accelerator_count=8)
+        assert result == (128.0, 1024.0)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_tpu_single_host_exact_chip_count(self, mock_nodes):
+        """A single-host TPU request only matches nodes with exactly the
+        requested chip count, never VMs of a multi-host slice."""
+        tpu_labels = {
+            'cloud.google.com/gke-tpu-accelerator': 'tpu-v6e-slice',
+        }
+        mock_nodes.return_value = [
+            # Single-host 4-chip VM: exact match for the request.
+            _make_node('100',
+                       '400Gi',
+                       '99.9',
+                       '390Gi',
+                       labels={
+                           **tpu_labels,
+                           'cloud.google.com/gke-tpu-topology': '2x2',
+                           'cloud.google.com/gke-accelerator-count': '4',
+                       },
+                       name='tpu-4chip'),
+            # Single-host 8-chip VM: larger, but wrong chip count.
+            _make_node('200',
+                       '800Gi',
+                       '199.9',
+                       '790Gi',
+                       labels={
+                           **tpu_labels,
+                           'cloud.google.com/gke-tpu-topology': '2x4',
+                           'cloud.google.com/gke-accelerator-count': '8',
+                       },
+                       name='tpu-8chip'),
+            # VM of a multi-host 2x4 slice: right chip count, wrong kind.
+            _make_node('200',
+                       '800Gi',
+                       '199.9',
+                       '790Gi',
+                       labels={
+                           **tpu_labels,
+                           'cloud.google.com/gke-tpu-topology': '2x4',
+                           'cloud.google.com/gke-accelerator-count': '4',
+                       },
+                       name='tpu-slice-vm'),
+        ]
+        with patch(
+                'sky.provision.kubernetes.utils.'
+                'get_accelerator_label_key_values',
+                return_value=('cloud.google.com/gke-tpu-accelerator',
+                              ['tpu-v6e-slice'
+                              ], 'cloud.google.com/gke-tpu-topology', '2x2')):
+            cpus, mem = utils.adjust_resources_to_allocatable(
+                100.0,
+                400.0,
+                'ctx',
+                accelerator_type='tpu-v6e-slice',
+                accelerator_count=4)
+        # Only the 4-chip single-host VM is a candidate; the larger nodes
+        # must not bypass clamping.
+        assert cpus < 100.0
+        assert mem < 400.0
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_tpu_multi_host_shape_filters_slice_vms(self, mock_nodes):
+        """A multi-host slice request matches only the slice's VMs."""
+        tpu_labels = {
+            'cloud.google.com/gke-tpu-accelerator': 'tpu-v6e-slice',
+        }
+        mock_nodes.return_value = [
+            # VM of the requested 2x4 slice: exact CPU/memory match.
+            _make_node('100',
+                       '400Gi',
+                       '99.9',
+                       '390Gi',
+                       labels={
+                           **tpu_labels,
+                           'cloud.google.com/gke-tpu-topology': '2x4',
+                           'cloud.google.com/gke-accelerator-count': '4',
+                       },
+                       name='tpu-slice-vm'),
+            # Single-host 8-chip VM: larger, but not part of a 2x4 slice
+            # of 4-chip VMs... it is single-host because chips == topology.
+            _make_node('200',
+                       '800Gi',
+                       '199.9',
+                       '790Gi',
+                       labels={
+                           **tpu_labels,
+                           'cloud.google.com/gke-tpu-topology': '2x4',
+                           'cloud.google.com/gke-accelerator-count': '8',
+                       },
+                       name='tpu-8chip'),
+        ]
+        shape = utils.TPUMultiHostShape(accelerator='tpu-v6e-slice',
+                                        chips_in_slice=8,
+                                        topology='2x4',
+                                        chips_per_vm=4)
+        cpus, mem = utils.adjust_resources_to_allocatable(
+            100.0,
+            400.0,
+            'ctx',
+            accelerator_type='tpu-v6e-slice',
+            accelerator_count=8,
+            tpu_multi_host_shape=shape)
+        assert cpus < 100.0
+        assert mem < 400.0
 
 
 class TestGetNamespace:
@@ -6939,3 +7525,654 @@ def test_get_cluster_uid_rereads_after_kubeconfig_changes(
         os.replace(replacement, kubeconfig)
         assert utils.get_cluster_uid('ctx-a') == 'uid-b'
         assert core.read_namespace.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# GHSA-4p22: a task-supplied kubernetes.pod_config override must not be able
+# to turn a task pod into a privileged / host-escape pod. The API server
+# merges the untrusted override into the pod it creates with its own
+# credentials, so dangerous fields have to be rejected at the chokepoint
+# (resolve_effective_pod_config) BEFORE the merge — and only on the
+# task-supplied override, never on the trusted server-global pod_config
+# (SkyPilot itself legitimately emits privileged / hostPath for its own
+# FUSE daemonset and volumes feature).
+# ---------------------------------------------------------------------------
+
+
+def _attack_override(spec_extra: dict) -> dict:
+    """A cluster_config_overrides carrying a hostile pod_config fragment."""
+    return {'kubernetes': {'pod_config': {'spec': spec_extra}}}
+
+
+@pytest.mark.parametrize(
+    'spec_extra,expect_field',
+    [
+        # nodeName: pin the pod onto an arbitrary node, bypassing the scheduler.
+        ({
+            'nodeName': 'victim-control-plane'
+        }, 'nodeName'),
+        # host namespaces: share the host's process/network/IPC namespace.
+        ({
+            'hostPID': True
+        }, 'hostPID'),
+        ({
+            'hostNetwork': True
+        }, 'hostNetwork'),
+        ({
+            'hostIPC': True
+        }, 'hostIPC'),
+        # hostPath: mount the node's filesystem (e.g. path: '/') into the pod.
+        ({
+            'volumes': [{
+                'name': 'host',
+                'hostPath': {
+                    'path': '/'
+                }
+            }]
+        }, 'hostPath'),
+        # privileged container: disables most container security mechanisms.
+        ({
+            'containers': [{
+                'name': 'ray',
+                'securityContext': {
+                    'privileged': True
+                }
+            }]
+        }, 'privileged'),
+        # allowPrivilegeEscalation on an init container.
+        ({
+            'initContainers': [{
+                'name': 'init',
+                'securityContext': {
+                    'allowPrivilegeEscalation': True
+                }
+            }]
+        }, 'allowPrivilegeEscalation'),
+        # capabilities.add on the main container.
+        ({
+            'containers': [{
+                'name': 'ray',
+                'securityContext': {
+                    'capabilities': {
+                        'add': ['SYS_ADMIN']
+                    }
+                }
+            }]
+        }, 'capabilities'),
+        # runAsUser: 0 on the container securityContext.
+        ({
+            'containers': [{
+                'name': 'ray',
+                'securityContext': {
+                    'runAsUser': 0
+                }
+            }]
+        }, 'runAsUser'),
+        # runAsUser: 0 on the pod-level securityContext.
+        ({
+            'securityContext': {
+                'runAsUser': 0
+            }
+        }, 'runAsUser'),
+        # --- Sink B via pod_config: borrow a ServiceAccount identity. ---
+        # serviceAccountName attaches an arbitrary account (e.g. the API
+        # server's own skypilot-api-sa) to the pod.
+        ({
+            'serviceAccountName': 'skypilot-api-sa'
+        }, 'serviceAccountName'),
+        # serviceAccount is the deprecated alias of serviceAccountName.
+        ({
+            'serviceAccount': 'skypilot-api-sa'
+        }, 'serviceAccount'),
+        # Re-mounting the token for whatever account the pod runs as.
+        ({
+            'automountServiceAccountToken': True
+        }, 'automountServiceAccountToken'),
+        # Projecting a serviceAccountToken into a volume.
+        ({
+            'volumes': [{
+                'name': 'tok',
+                'projected': {
+                    'sources': [{
+                        'serviceAccountToken': {
+                            'path': 'token'
+                        }
+                    }]
+                }
+            }]
+        }, 'serviceAccountToken'),
+    ])
+def test_task_pod_config_rejects_privilege_escalation(spec_extra, expect_field):
+    """A hostile task pod_config override must raise, not silently merge.
+
+    Revert-check: on unfixed master these fields pass through
+    resolve_effective_pod_config untouched (no raise), so every parametrized
+    case fails. Once the reject-at-chokepoint fix lands, they all pass.
+    """
+    with patch('sky.skypilot_config.get_effective_region_config') as mock_get:
+        mock_get.return_value = {}  # empty server-global config
+        with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                           match=expect_field):
+            utils.resolve_effective_pod_config(_attack_override(spec_extra))
+
+
+def test_task_pod_config_allows_benign_override():
+    """A benign per-task override (tolerations/resources) must still pass.
+
+    Guards against the validator being over-broad and breaking the legitimate,
+    documented pod_config feature.
+    """
+    benign = _attack_override({
+        'tolerations': [{
+            'key': 'nvidia.com/gpu',
+            'operator': 'Exists'
+        }],
+        'containers': [{
+            'name': 'ray',
+            'resources': {
+                'requests': {
+                    'nvidia.com/gpu': '1'
+                }
+            }
+        }],
+    })
+    with patch('sky.skypilot_config.get_effective_region_config') as mock_get:
+        mock_get.return_value = {}
+        merged = utils.resolve_effective_pod_config(benign)
+        # The benign fields survive into the merged config unchanged.
+        assert merged['spec']['tolerations'][0]['key'] == 'nvidia.com/gpu'
+        assert merged['spec']['containers'][0]['resources']['requests'][
+            'nvidia.com/gpu'] == '1'
+
+
+def test_server_global_pod_config_with_dangerous_fields_is_allowed():
+    """The trusted server-global pod_config is NOT subject to the check.
+
+    SkyPilot admins legitimately set privileged / hostPath / nodeName in the
+    server-global kubernetes.pod_config (FUSE daemonset, volumes feature,
+    node pinning). The reject must apply only to the untrusted task override,
+    so a global config carrying these fields with an EMPTY override passes.
+    The server-only read returns the same config: nothing was layered on top.
+    """
+    dangerous = {
+        'spec': {
+            'nodeName': 'admin-pinned-node',
+            'volumes': [{
+                'name': 'host',
+                'hostPath': {
+                    'path': '/var/lib'
+                }
+            }],
+            'containers': [{
+                'name': 'ray',
+                'securityContext': {
+                    'privileged': True
+                }
+            }],
+        }
+    }
+    with patch('sky.skypilot_config.get_effective_region_config') as mock_get, \
+         patch('sky.skypilot_config.get_server_region_config') as mock_server:
+        mock_get.return_value = dangerous
+        mock_server.return_value = dangerous
+        # Empty task override → nothing untrusted to reject.
+        merged = utils.resolve_effective_pod_config({})
+        assert merged['spec']['nodeName'] == 'admin-pinned-node'
+        assert merged['spec']['containers'][0]['securityContext'][
+            'privileged'] is True
+
+
+def test_task_pod_config_allows_baseline_capabilities():
+    """IPC_LOCK (RDMA/InfiniBand, see examples/nebius_infiniband) and the
+    PSS-baseline capabilities must still be addable per task."""
+    benign = _attack_override({
+        'containers': [{
+            'name': 'ray',
+            'securityContext': {
+                'capabilities': {
+                    'add': ['IPC_LOCK', 'AUDIT_WRITE']
+                }
+            }
+        }],
+    })
+    with patch('sky.skypilot_config.get_effective_region_config') as mock_get:
+        mock_get.return_value = {}
+        merged = utils.resolve_effective_pod_config(benign)
+        assert merged['spec']['containers'][0]['securityContext'][
+            'capabilities']['add'] == ['IPC_LOCK', 'AUDIT_WRITE']
+
+
+def test_task_pod_config_rejects_dangerous_capability():
+    """A node-reaching capability (e.g. NET_ADMIN) is still rejected."""
+    attack = _attack_override({
+        'containers': [{
+            'name': 'ray',
+            'securityContext': {
+                'capabilities': {
+                    'add': ['IPC_LOCK', 'NET_ADMIN']
+                }
+            }
+        }],
+    })
+    with patch('sky.skypilot_config.get_effective_region_config') as mock_get:
+        mock_get.return_value = {}
+        with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                           match='NET_ADMIN'):
+            utils.resolve_effective_pod_config(attack)
+
+
+# ---------------------------------------------------------------------------
+# GHSA-4p22, client-config vector: kubernetes.pod_config is not among the
+# skipped client override keys, so on the API server the requester's client
+# config is merged into the "server-global" pod_config the launch reads.
+# The fix diffs the effective pod_config against the server's own
+# (get_server_region_config) and rejects escalation fields the requester
+# introduced or changed.
+# ---------------------------------------------------------------------------
+
+
+def test_client_config_pod_config_escalation_is_rejected():
+    """An attack payload in the requester's client config must raise.
+
+    Revert-check: on the previous commit the same payload in the client
+    config (override_skypilot_config) merged as-is -- both Sink A and Sink B
+    reopened through this vector.
+    """
+    attack = {
+        'spec': {
+            'hostPID': True,
+            'serviceAccountName': 'skypilot-api-sa',
+        }
+    }
+    with patch('sky.skypilot_config.get_effective_region_config') as mock_get, \
+         patch('sky.skypilot_config.get_server_region_config') as mock_server:
+        mock_get.return_value = attack
+        mock_server.return_value = {}
+        with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                           match='hostPID'):
+            utils.resolve_effective_pod_config({})
+
+
+def test_client_config_cannot_swap_server_pinned_fields():
+    """The requester may not change a value the server's config pinned:
+    the violation strings are value-qualified, so a swap still differs."""
+    effective = {
+        'spec': {
+            'serviceAccountName': 'attacker-sa',
+            'nodeName': 'victim-control-plane'
+        }
+    }
+    server = {
+        'spec': {
+            'serviceAccountName': 'admin-pinned-sa',
+            'nodeName': 'admin-pinned-node'
+        }
+    }
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='serviceAccountName'):
+        utils.check_client_pod_config_no_escalation(effective, server)
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError, match='nodeName'):
+        utils.check_client_pod_config_no_escalation(effective, server)
+
+
+def test_client_config_cannot_swap_hostpath_volume():
+    """A requester may not redefine an admin's hostPath volume name with a
+    different path: volumes patch-merge by name, and the violation string
+    carries the whole hostPath dict, so path '/' under the admin's volume
+    name still differs (GHSA-4p22 review round 2)."""
+    effective = {
+        'spec': {
+            'volumes': [{
+                'name': 'scratch',
+                'hostPath': {
+                    'path': '/'
+                }
+            }]
+        }
+    }
+    server = {
+        'spec': {
+            'volumes': [{
+                'name': 'scratch',
+                'hostPath': {
+                    'path': '/mnt/nvme'
+                }
+            }]
+        }
+    }
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError, match='hostPath'):
+        utils.check_client_pod_config_no_escalation(effective, server)
+
+
+def test_client_config_cannot_swap_projected_token_volume():
+    """Same shape for a projected serviceAccountToken volume: redefining an
+    admin's volume name with a different projection must be refused."""
+    effective = {
+        'spec': {
+            'volumes': [{
+                'name': 'tok',
+                'projected': {
+                    'sources': [{
+                        'serviceAccountToken': {
+                            'path': 'token',
+                            'audience': 'attacker'
+                        }
+                    }]
+                }
+            }]
+        }
+    }
+    server = {
+        'spec': {
+            'volumes': [{
+                'name': 'tok',
+                'projected': {
+                    'sources': [{
+                        'serviceAccountToken': {
+                            'path': 'token',
+                            'audience': 'vault'
+                        }
+                    }]
+                }
+            }]
+        }
+    }
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='serviceAccountToken'):
+        utils.check_client_pod_config_no_escalation(effective, server)
+
+
+def test_client_config_matching_server_fields_is_allowed():
+    """A field the server's own config already sets, with the same value,
+    is not an escalation by the requester."""
+    same = {'spec': {'serviceAccountName': 'admin-pinned-sa', 'hostPID': True}}
+    # Must not raise.
+    utils.check_client_pod_config_no_escalation(same, same)
+
+
+def test_check_request_pod_config_no_escalation_reads_both_layers():
+    """The submit-time helper resolves the effective and server-only
+    pod_config and enforces the same diff."""
+    attack = {'spec': {'hostNetwork': True}}
+    with patch('sky.skypilot_config.get_effective_region_config') as mock_get, \
+         patch('sky.skypilot_config.get_server_region_config') as mock_server:
+        mock_get.return_value = attack
+        mock_server.return_value = {}
+        with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                           match='hostNetwork'):
+            utils.check_request_pod_config_no_escalation('ctx')
+
+
+# ---------------------------------------------------------------------------
+# GHSA-4p22 Sink B (remote_identity): a task-supplied
+# kubernetes.remote_identity must not name an arbitrary ServiceAccount (e.g.
+# the API server's own skypilot-api-sa) and run the pod under that identity.
+# Only an admin may pin a fixed account, in the trusted server-global config.
+# Checked by Kubernetes._refuse_task_fixed_service_account, called at both
+# submit time and launch time.
+# ---------------------------------------------------------------------------
+
+
+def _patch_identity(monkeypatch, *, effective, server):
+    """Patch the two inputs _refuse_task_fixed_service_account reads.
+
+    Patches the names as bound inside sky.clouds.kubernetes, so the exact
+    references the code uses are replaced. `effective` is the remote_identity
+    the untrusted layer resolves to; `server` is the trusted server/workspace
+    value. The trust decision is server-vs-effective, independent of the
+    caller's role (so it holds even where user management is off).
+    """
+    monkeypatch.setattr(kubernetes_cloud.skypilot_config,
+                        'get_effective_workspace_region_config',
+                        lambda **kwargs: effective)
+    monkeypatch.setattr(kubernetes_cloud.Kubernetes, '_server_remote_identity',
+                        classmethod(lambda cls, context: server))
+
+
+def test_task_remote_identity_fixed_sa_is_rejected(monkeypatch):
+    """A task override naming a fixed ServiceAccount must raise.
+
+    Revert-check: on unfixed master a fixed name falls through the `else`
+    branch of make_deploy_resources_variables ("operator-supplied account")
+    with no owner check, so it is accepted.
+    """
+    _patch_identity(monkeypatch,
+                    effective='skypilot-api-sa',
+                    server='SERVICE_ACCOUNT')
+    with pytest.raises(exceptions.InvalidCloudConfigs, match='skypilot-api-sa'):
+        kubernetes_cloud.Kubernetes._refuse_task_fixed_service_account(
+            'ctx', {'kubernetes': {
+                'remote_identity': 'skypilot-api-sa'
+            }})
+
+
+@pytest.mark.parametrize(
+    'enum_value', ['SERVICE_ACCOUNT', 'NONE', 'LOCAL_CREDENTIALS', 'NO_UPLOAD'])
+def test_task_remote_identity_enum_is_allowed(monkeypatch, enum_value):
+    """The safe enum identities may still be chosen per task (no regression)."""
+    _patch_identity(monkeypatch, effective=enum_value, server='SERVICE_ACCOUNT')
+    # Must not raise.
+    kubernetes_cloud.Kubernetes._refuse_task_fixed_service_account(
+        'ctx', {'kubernetes': {
+            'remote_identity': enum_value
+        }})
+
+
+def test_override_cannot_swap_server_pinned_sa(monkeypatch):
+    """An override may not change the account the server config pinned."""
+    _patch_identity(monkeypatch,
+                    effective='attacker-sa',
+                    server='admin-pinned-sa')
+    with pytest.raises(exceptions.InvalidCloudConfigs, match='attacker-sa'):
+        kubernetes_cloud.Kubernetes._refuse_task_fixed_service_account(
+            'ctx', {'kubernetes': {
+                'remote_identity': 'attacker-sa'
+            }})
+
+
+def test_server_pinned_fixed_sa_is_allowed(monkeypatch):
+    """The documented minimum-permissions hardening must keep working: when the
+    admin pins `remote_identity: <sa>` in the API server's OWN config, a launch
+    against it is not refused (no untrusted layer introduced the fixed name)."""
+    _patch_identity(monkeypatch,
+                    effective='skypilot-api-sa',
+                    server='skypilot-api-sa')
+    # Must not raise: server and effective agree, so no override introduced it.
+    kubernetes_cloud.Kubernetes._refuse_task_fixed_service_account('ctx', {})
+
+
+# ---------------------------------------------------------------------------
+# GHSA-4p22, enable_docker: `kubernetes.enable_docker: true` (ALL) adds a
+# privileged DinD sidecar (node-root equivalent through the docker socket).
+# Only the server's own config may enable it; BUILD (rootless BuildKit,
+# unprivileged) stays available to every task.
+# ---------------------------------------------------------------------------
+
+
+def _patch_docker(monkeypatch, *, effective, server):
+    """Patch the two config reads _refuse_untrusted_enable_docker does."""
+    monkeypatch.setattr(kubernetes_cloud.skypilot_config,
+                        'get_effective_region_config',
+                        lambda **kwargs: effective)
+    monkeypatch.setattr(kubernetes_cloud.skypilot_config,
+                        'get_server_region_config', lambda **kwargs: server)
+
+
+def test_task_enable_docker_all_is_rejected(monkeypatch):
+    """A task turning on privileged DinD must raise.
+
+    Revert-check: on unfixed master `enable_docker: true` in a task renders
+    the privileged dind sidecar with no owner check.
+    """
+    _patch_docker(monkeypatch, effective=True, server=None)
+    with pytest.raises(exceptions.InvalidCloudConfigs, match='enable_docker'):
+        kubernetes_cloud.Kubernetes._refuse_untrusted_enable_docker(
+            'ctx', {'kubernetes': {
+                'enable_docker': True
+            }})
+
+
+def test_task_enable_docker_cannot_upgrade_build_to_all(monkeypatch):
+    """A task may not widen a server-pinned BUILD into privileged ALL."""
+    _patch_docker(monkeypatch, effective='ALL', server='BUILD')
+    with pytest.raises(exceptions.InvalidCloudConfigs, match='privileged'):
+        kubernetes_cloud.Kubernetes._refuse_untrusted_enable_docker(
+            'ctx', {'kubernetes': {
+                'enable_docker': 'ALL'
+            }})
+
+
+@pytest.mark.parametrize('value', [False, None, 'BUILD', {'mode': 'BUILD'}])
+def test_task_enable_docker_non_all_is_allowed(monkeypatch, value):
+    """BUILD (rootless BuildKit) and disabled stay settable per task."""
+    _patch_docker(monkeypatch, effective=value, server=None)
+    # Must not raise.
+    kubernetes_cloud.Kubernetes._refuse_untrusted_enable_docker(
+        'ctx', {'kubernetes': {
+            'enable_docker': value
+        }})
+
+
+def test_server_enabled_docker_all_is_allowed(monkeypatch):
+    """An admin opting a context into privileged DinD keeps it working for
+    every task there."""
+    _patch_docker(monkeypatch, effective=True, server=True)
+    # Must not raise.
+    kubernetes_cloud.Kubernetes._refuse_untrusted_enable_docker('ctx', {})
+
+
+def test_invalid_enable_docker_value_is_left_to_the_launch(monkeypatch):
+    """An unparseable value is reported by the schema/launch, not here."""
+    _patch_docker(monkeypatch, effective='bogus', server=None)
+    # Must not raise.
+    kubernetes_cloud.Kubernetes._refuse_untrusted_enable_docker(
+        'ctx', {'kubernetes': {
+            'enable_docker': 'bogus'
+        }})
+
+
+def _install_fake_kubectl(bin_dir) -> None:
+    """Puts a `kubectl` on PATH that prints each argument on its own line."""
+    fake = bin_dir / 'kubectl'
+    fake.write_text(
+        '#!/bin/sh\nfor arg in "$@"; do printf "%s\\n" "$arg"; done\n')
+    fake.chmod(0o755)
+
+
+@pytest.mark.parametrize('context', [
+    'ctx;touch${IFS}{marker};#',
+    'ctx$(touch {marker})',
+    'ctx`touch {marker}`',
+    'ctx && touch {marker}',
+    'arn:aws:eks:us-east-1:123456789012:cluster/my cluster',
+])
+def test_get_kubeconfig_text_for_context_passes_context_verbatim(
+        tmp_path, monkeypatch, context):
+    """A context name reaches kubectl as one argument, never through a shell."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    _install_fake_kubectl(bin_dir)
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    marker = tmp_path / 'marker'
+    context = context.replace('{marker}', str(marker))
+
+    try:
+        text = utils._get_kubeconfig_text_for_context(context)
+    finally:
+        assert not marker.exists()
+    assert text.splitlines() == [
+        'config', 'view', '--minify', f'--context={context}'
+    ]
+
+
+def _write_script(path, body: str) -> None:
+    path.write_text(body)
+    path.chmod(0o755)
+
+
+@pytest.mark.parametrize('context', [
+    'ctx;touch {marker};#',
+    'ctx$(touch {marker})',
+    'ctx`touch {marker}`',
+    "ctx'; touch {marker}; '",
+    'arn:aws:eks:us-east-1:123456789012:cluster/my cluster',
+])
+def test_ssh_jump_proxy_command_passes_context_verbatim(tmp_path, monkeypatch,
+                                                        context):
+    """The ProxyCommand passes the context name to the proxy script as one
+    argument, through both shells that run it: the one that runs the outer
+    ssh command and the one ssh runs the ProxyCommand with."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    # A fake ssh that runs its ProxyCommand option the way ssh does.
+    _write_script(
+        bin_dir / 'ssh', '#!/bin/sh\n'
+        'for arg in "$@"; do\n'
+        '  case "$arg" in ProxyCommand=*) exec /bin/sh -c "${arg#ProxyCommand=}";; esac\n'
+        'done\n'
+        'exit 1\n')
+    proxy_script = tmp_path / 'proxy.sh'
+    _write_script(
+        proxy_script,
+        '#!/bin/sh\nfor arg in "$@"; do printf "%s\\n" "$arg"; done\n')
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    marker = tmp_path / 'marker'
+    context = context.replace('{marker}', str(marker))
+
+    command = utils.construct_ssh_jump_command('key',
+                                               '127.0.0.1',
+                                               proxy_cmd_path=str(proxy_script),
+                                               proxy_cmd_target_pod='pod',
+                                               current_kube_context=context,
+                                               current_kube_namespace='ns')
+    try:
+        proc = subprocess.run(['/bin/sh', '-c', command],
+                              capture_output=True,
+                              text=True,
+                              check=False)
+    finally:
+        assert not marker.exists()
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.splitlines() == ['-c', context, '-n', 'ns', 'pod']
+
+
+def test_ssh_jump_proxy_command_unchanged_for_plain_names(tmp_path):
+    """Names without shell syntax give the same command as before quoting."""
+    proxy_script = tmp_path / 'proxy.sh'
+    _write_script(proxy_script, '#!/bin/sh\n')
+
+    command = utils.construct_ssh_jump_command('key',
+                                               '127.0.0.1',
+                                               ssh_jump_user='sky',
+                                               proxy_cmd_path=str(proxy_script),
+                                               proxy_cmd_target_pod='pod',
+                                               current_kube_context='my-ctx',
+                                               current_kube_namespace='default',
+                                               host_network=True)
+
+    assert command == ('ssh -tt -i key -o StrictHostKeyChecking=no '
+                       '-o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes '
+                       r'-W \[%h\]:%p sky@127.0.0.1 '
+                       f"-o ProxyCommand='{proxy_script} -c my-ctx "
+                       "-n default -N pod'")
+
+
+def test_get_kubeconfig_text_for_context_without_context(tmp_path, monkeypatch):
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    _install_fake_kubectl(bin_dir)
+    monkeypatch.setenv('PATH', str(bin_dir))
+
+    text = utils._get_kubeconfig_text_for_context(None)
+
+    assert text.splitlines() == ['config', 'view', '--minify']
+
+
+def test_get_kubeconfig_text_for_context_kubectl_missing(tmp_path, monkeypatch):
+    """A missing kubectl raises RuntimeError, as a failed kubectl run does."""
+    empty_dir = tmp_path / 'empty'
+    empty_dir.mkdir()
+    monkeypatch.setenv('PATH', str(empty_dir))
+
+    with pytest.raises(RuntimeError, match='Failed to get kubeconfig text'):
+        utils._get_kubeconfig_text_for_context('ctx')

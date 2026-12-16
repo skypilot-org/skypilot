@@ -25,7 +25,7 @@ import {
   persistPageSize,
 } from '@/lib/utils';
 import { getVolumes, deleteVolume } from '@/data/connectors/volumes';
-import { getCurrentUserInfo } from '@/data/connectors/client';
+import { getUserRole } from '@/data/connectors/client';
 import { REFRESH_INTERVALS } from '@/lib/config';
 import { sortData } from '@/data/utils';
 import { RotateCwIcon, Trash2Icon, AlertTriangleIcon } from 'lucide-react';
@@ -577,13 +577,14 @@ export function VolumesTable({
   const { isWorkspaceWritable, workspacesConfig, loaded } =
     useWorkspacesConfig();
   // Only an admin may delete a k8s-hostpath volume. Unknown (null) leaves
-  // delete enabled; the server still enforces it. The cached lookup keeps
-  // this page from adding a /users/role call.
+  // delete enabled; the server still enforces it. Routed through the shared
+  // getUserRole() cache in client.js, so this joins the page's single
+  // /users/role request and follows its TTL.
   const [isAdmin, setIsAdmin] = useState(null);
   useEffect(() => {
     let cancelled = false;
-    getCurrentUserInfo().then((info) => {
-      if (!cancelled && info?.role) setIsAdmin(info.role === 'admin');
+    getUserRole().then((data) => {
+      if (!cancelled && data?.role) setIsAdmin(data.role === 'admin');
     });
     return () => {
       cancelled = true;

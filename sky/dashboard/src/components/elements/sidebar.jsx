@@ -48,6 +48,7 @@ const ICON_MAP = {
   activity: Activity,
 };
 import { BASE_PATH, ENDPOINT } from '@/data/connectors/constants';
+import { getUserRole } from '@/data/connectors/client';
 import { CustomTooltip } from '@/components/utils';
 import { useMobile } from '@/hooks/useMobile';
 import { UpgradeHint } from '@/components/elements/version-display';
@@ -92,30 +93,16 @@ export function SidebarProvider({ children }) {
         }
 
         // Always resolve the role from /users/role rather than inferring it
-        // from the presence of a user in /api/health.
-        // Fetch directly (no cache) to avoid a race that misbehaves on
-        // the workspaces and users pages.
-        const getUserRole = async () => {
-          try {
-            const response = await fetch(`${fullEndpoint}/users/role`);
-            if (response.ok) {
-              const roleData = await response.json();
-              // Fall back to the regular 'user' role if the payload has no
-              // role, so admin-gated views (e.g. the Config page) never hang
-              // waiting on a null role.
-              setUserRole(roleData.role || 'user');
-            } else {
-              setUserRole('user');
-            }
-          } catch (error) {
-            // On any failure, resolve to the regular 'user' role rather
-            // than leaving it null (which would hang admin-gated views).
-            console.log('Could not fetch user role:', error);
-            setUserRole('user');
-          }
-        };
-
-        getUserRole();
+        // from the presence of a user in /api/health. Routed through the
+        // shared getUserRole() cache in client.js, so the sidebar joins the
+        // page's single /users/role request instead of sending its own.
+        // getUserRole never rejects: a failed lookup resolves the anonymous
+        // sentinel, whose empty role falls back to the regular 'user' role
+        // below, so admin-gated views (e.g. the Config page) never hang
+        // waiting on a null role.
+        getUserRole().then((roleData) => {
+          setUserRole(roleData.role || 'user');
+        });
       })
       .catch((error) => {
         console.error('Error fetching user data:', error);

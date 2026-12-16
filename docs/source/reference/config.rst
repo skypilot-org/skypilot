@@ -45,6 +45,7 @@ Below is the configuration syntax and some example values. See detailed explanat
     :ref:`status_check <config-yaml-jobs-status-check>`:
       min_elapsed_seconds: 60
       min_retries: 5
+      :ref:`network_check <config-yaml-jobs-status-check-network-check>`: true
     :ref:`max_launching_jobs_per_user <config-yaml-jobs-max-launching-jobs-per-user>`: 200
     :ref:`allow_event_callback <config-yaml-jobs-allow-event-callback>`: false
     controller:
@@ -160,6 +161,8 @@ Below is the configuration syntax and some example values. See detailed explanat
       - mycluster2
     :ref:`submit_as_user <config-yaml-slurm-submit-as-user>`: false
     :ref:`provision_timeout <config-yaml-slurm-provision-timeout>`: 120
+    :ref:`poll_interval <config-yaml-slurm-poll-interval>`: 5
+    :ref:`max_poll_interval <config-yaml-slurm-poll-interval>`: 60
     :ref:`pricing <config-yaml-slurm-pricing>`:
       cpu: 0.04        # $/vCPU/hr
       memory: 0.01     # $/GB/hr
@@ -176,6 +179,7 @@ Below is the configuration syntax and some example values. See detailed explanat
     :ref:`cluster_configs <config-yaml-slurm-cluster-configs>`:
       mycluster1:
         submit_as_user: true
+        max_poll_interval: 300
         workdir: /mnt/lustre/$USER
         tmpdir: /local_scratch/sky
         pricing:
@@ -519,6 +523,34 @@ Example:
     status_check:
       min_elapsed_seconds: 600
       min_retries: 10
+
+.. _config-yaml-jobs-status-check-network-check:
+
+``jobs.status_check.network_check``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Whether the managed jobs controller checks its own network connection before each status check of a job (optional).
+
+The check sends an HTTPS ``HEAD`` request to ``https://8.8.8.8``, and to ``https://1.1.1.1`` if that fails. It does not use an HTTP proxy. If neither address answers, the controller assumes its own network is down, skips that status check and tries again about 15 seconds later, so that a network outage on the controller is not mistaken for a failed job. One successful check is shared by all jobs in a controller process for one status-check interval.
+
+On a network that blocks outbound traffic to these addresses, the check always fails and the controller never checks its jobs: they show ``RUNNING`` after they finish, and preemptions and failures are not recovered. ``sky jobs pool status`` runs the same check and fails with ``Failed to refresh pools status due to network error``. Set this to ``false`` on such networks. The controller then checks job status directly, and ``sky jobs pool status`` skips the check. ``sky serve status`` still runs it.
+
+With the check off, a status check that fails on a network error is handled like any other failed status check: the controller then asks the cloud provider for the cluster's status and checks that it can reach the cluster.
+
+- If the provider cannot be reached either, as in an outage of the controller's own network, the controller retries within the ``min_elapsed_seconds`` and ``min_retries`` budgets above, and recovers the job once both are used up. If such outages are expected, raise the budgets as well.
+- If the provider reports the cluster's nodes as running but the controller cannot reach the cluster, the controller treats the cluster as unhealthy and recovers the job right away. It does the same with the check on whenever the check succeeds.
+
+Set this in the API server's config. It cannot be set from a client's config. The setting applies to jobs submitted after it is set. Jobs that are already running keep checking. To apply it to a job that is already running, cancel the job and submit it again.
+
+Default: ``true``.
+
+Example:
+
+.. code-block:: yaml
+
+  jobs:
+    status_check:
+      network_check: false
 
 .. _config-yaml-jobs-max-launching-jobs-per-user:
 
@@ -1287,6 +1319,25 @@ Supported values:
 
 ---
 
+**With a remote API server**
+
+The credential files uploaded are the API server's own, shared by all of its
+users, so which ones reach clusters is the admin's choice:
+
+- A user who is not an admin cannot upload a cloud's credential files that the
+  API server's config does not (see the exceptions below), for example with
+  ``LOCAL_CREDENTIALS`` where the server sets ``SERVICE_ACCOUNT``, or by
+  overriding the server's ``NO_UPLOAD``. Such a value in their client config,
+  task or admin policy output is refused, for clusters, managed jobs and
+  services alike; set it in the API server's config instead. Users can still
+  upload less, such as with ``NO_UPLOAD``.
+- The same applies to ``remote_identity`` of GCP, Azure, Kubernetes and the
+  other clouds that have it.
+- ``NO_UPLOAD`` keeps a cloud's credentials off clusters on other clouds only
+  as a plain value, not inside a list.
+
+---
+
 **Example configuration**
 
 .. code-block:: yaml
@@ -1902,7 +1953,9 @@ With a remote API server, a user who is not an admin cannot make the API
 server's kubeconfig reach clusters that the server's own config does not send
 it to, such as with ``LOCAL_CREDENTIALS`` or by overriding the server's
 ``NO_UPLOAD``. Such a value in their client config, task or admin policy
-output is refused; set it in the API server's config instead.
+output is refused; set it in the API server's config instead. See
+:ref:`aws.remote_identity <config-yaml-aws-remote-identity>` for the other
+clouds.
 
 .. _config-yaml-kubernetes-allowed-contexts:
 
@@ -2177,9 +2230,11 @@ installs the ``docker`` CLI and ``docker buildx`` plugin.
 Accepted values:
 
 - ``true`` or ``ALL`` — Full Docker access (build, push, and ``docker run``).
-  Requires ``privileged: true`` permission on the cluster.
+  Requires ``privileged: true`` permission on the cluster. On a SkyPilot API
+  server this can only be enabled by an admin, in the server's own config; a
+  task or client config cannot turn it on.
 - ``BUILD`` — Build and push images only (via ``docker buildx build``). Does
-  not require privileged permissions.
+  not require privileged permissions, so it stays settable per task.
 - ``false`` (default) — Docker is not injected.
 
 Simple form:
@@ -2198,7 +2253,9 @@ Detailed form with a persistent cache volume:
        mode: ALL            # or BUILD
        cache_volume: my-builder-cache  # SkyPilot volume name
 
-This can also be set per-task in the task YAML's ``config`` field:
+This can also be set per-task in the task YAML's ``config`` field — ``BUILD``
+anywhere, and ``true``/``ALL`` only where the server's own config already
+enables it:
 
 .. code-block:: yaml
 
@@ -2764,6 +2821,33 @@ Example:
   slurm:
     provision_timeout: 1200
 
+.. _config-yaml-slurm-poll-interval:
+
+``slurm.poll_interval`` and ``slurm.max_poll_interval``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+How often SkyPilot queries the Slurm scheduler while a launched job waits for
+its allocation, in seconds (optional).
+
+Each query runs several ``squeue`` commands on the login node. The interval
+starts at ``poll_interval``, doubles after each query up to
+``max_poll_interval``, and resets when the job's state changes. Raise them on
+shared clusters where jobs queue for hours, to keep the load on ``slurmctld``
+low; set both to the same value for a fixed interval. Both can be set per
+cluster under :ref:`cluster_configs <config-yaml-slurm-cluster-configs>`.
+
+Default: ``poll_interval: 5``, ``max_poll_interval: 60``. If only one is set,
+the other adapts to it (e.g., ``poll_interval: 120`` alone polls every 120
+seconds); if ``max_poll_interval`` is below ``poll_interval``, it wins.
+
+Example:
+
+.. code-block:: yaml
+
+  slurm:
+    poll_interval: 10
+    max_poll_interval: 300
+
 .. _config-yaml-slurm-pricing:
 
 ``slurm.pricing``
@@ -2980,6 +3064,10 @@ Supported fields:
 
 - ``tmpdir``: Per-node temporary storage for the SkyPilot runtime.
   Defaults to ``/tmp``.
+
+- ``poll_interval`` and ``max_poll_interval``:
+  :ref:`Scheduler polling <config-yaml-slurm-poll-interval>` overrides for the
+  cluster.
 
 - ``pricing``: :ref:`Pricing <config-yaml-slurm-pricing>` overrides at both
   the cluster and partition level. Pricing at each level is deep-merged with the
@@ -3264,6 +3352,55 @@ Pricing tiers and free quotas are ignored in this estimate, and the final cost c
 
 Default: ``true``.
 
+.. _config-yaml-nebius-spot-pricing:
+
+``nebius.spot_pricing``
+~~~~~~~~~~~~~~~~~~~~~~~
+
+For Nebius spot launches, map each region and compute platform to an existing
+`Nebius pricing policy <https://docs.nebius.com/signup-billing/manage-pricing-policy>`_
+ID, ``price_taker`` to accept the market price, or ``skip`` to exclude its spot
+offers. A policy caps the price per GPU-hour across all presets of the platform,
+including multi-GPU presets. A platform entry always overrides the fallback
+in its region.
+
+.. code-block:: yaml
+
+    nebius:
+      spot_pricing:
+        policies:
+          eu-north1:
+            gpu-h100-sxm: pricingpolicy-<id>
+            gpu-l40s-a: price_taker
+        fallback: skip
+
+For an unmapped offer, ``price_taker`` (the default) accepts the current market
+price. With ``skip``, SkyPilot excludes unmapped offers from selection.
+If the task requires Nebius spot VMs and every matching offer is excluded,
+SkyPilot reports that it cannot find matching resources.
+Nebius currently offers spot VMs only on GPU platforms, regardless of the
+fallback setting.
+For an offer mapped to a policy ID, Nebius enforces the policy even
+if its cap is below the market price. Even when the spot price is at or below the
+cap, the launch can still fail if Nebius has no capacity for the requested VM.
+Policy changes apply to new VMs. Restarted VMs retain their Nebius pricing model.
+For example, if you add workers with a capped policy to a price-taker cluster,
+Nebius can preempt those workers when the spot price exceeds the cap while the
+head keeps running.
+
+If the spot price exceeds the cap, SkyPilot can try the selected instance type
+in another region allowed by the task. For a GPU request such as ``H100:1``,
+SkyPilot can exhaust the regions for its chosen instance type without trying
+another matching type. Managed jobs retry an above-cap offer during both
+initial launch and recovery. When price is the only reason to retry,
+``sky jobs queue -v`` shows that the job is waiting for the spot price to drop.
+An invalid policy ID fails the job once no retryable offers remain.
+For a cluster launch, use ``--retry-until-up`` to keep waiting for an
+affordable offer.
+
+In task YAML, place the same block under ``config.nebius``. The task can
+override individual region and platform mappings or the fallback.
+
 .. _config-yaml-nebius-disk-encrypted:
 
 ``nebius.disk_encrypted``
@@ -3529,7 +3666,8 @@ RBAC configuration (optional).
 ``rbac.default_role``
 ~~~~~~~~~~~~~~~~~~~~~
 
-Default role for new users (optional).  Either ``admin`` or ``user``.
+Default role for new users (optional).  One of ``admin``, ``user``, or
+``viewer`` (read-only, see :ref:`SkyPilot RBAC <skypilot-rbac>`).
 
 If not specified:
 
@@ -3660,11 +3798,15 @@ Valid daemon names are:
 ``log_level``
     Log level to set for the daemon. Valid values are ``DEBUG``, ``INFO`` and ``WARNING``.
 
+``interval_seconds``
+    Seconds between runs, for daemons that support it. For ``skypilot-status-refresh-daemon`` (default ``60``), each run queries every cluster's cloud; raise it to cut load on shared schedulers such as Slurm.
+
 .. code-block:: yaml
 
   daemons:
     skypilot-status-refresh-daemon:
       log_level: DEBUG
+      interval_seconds: 600
     skypilot-volume-status-refresh-daemon:
       log_level: INFO
     managed-job-status-refresh-daemon:

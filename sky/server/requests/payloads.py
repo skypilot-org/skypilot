@@ -179,7 +179,8 @@ class RequestBody(BasePayload):
     # the header — i.e. an old client.
     client_api_version: Optional[int] = None
     # The access level this request needs on the caller's *active* workspace
-    # ('read' or 'write'), classified server-side in `prepare_request_async`
+    # ('read' or 'write', or 'none' for delegated admin work that skips the
+    # workspace check), classified server-side in `prepare_request_async`
     # from the dispatched endpoint. Like `client_api_version` above, it exists
     # because the worker process that runs the request cannot see the
     # dispatch-context ContextVar it is derived from. Clients do NOT populate
@@ -1229,9 +1230,9 @@ class RecipeCreateBody(RequestBody):
         # Fallback to 'local' for unauthenticated local servers
         kwargs['user_id'] = self.env_vars.get(constants.USER_ID_ENV_VAR,
                                               'local')
-        # Use owner_name if provided (for unauthenticated users), else use env
-        # var.
-        if self.owner_name:
+        # owner_name is only honored for unauthenticated callers; a signed-in
+        # caller is always recorded under their own name.
+        if self.owner_name and not self.authenticated:
             kwargs['user_name'] = self.owner_name
         else:
             kwargs['user_name'] = self.env_vars.get(constants.USER_ENV_VAR,

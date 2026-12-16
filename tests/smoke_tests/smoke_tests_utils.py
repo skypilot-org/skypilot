@@ -1631,6 +1631,30 @@ RESTORE_API_SERVER_CONFIG = (
     f'{SKY_API_RESTART}')
 
 
+def restart_api_server_with_kubernetes_config(
+        kubernetes_fields: Dict[str,
+                                Any]) -> Tuple[str, str, Callable[[], None]]:
+    """Restarts the local API server with `kubernetes_fields` in its config.
+
+    The Kubernetes pod_config / enable_docker validation allows
+    privilege-escalating fields (``hostNetwork``, privileged
+    Docker-in-Docker, ...) only from the API server's own config, so a test
+    that needs one of them restarts the local server with it for the
+    duration of the test. Tests using this must be marked ``no_remote_server``
+    (a remote server's config cannot be changed at runtime) and
+    ``no_dependency`` (restarting the API server needs the server
+    dependencies), and their teardown must end with the restore command.
+
+    Returns:
+        (restart, restore, cleanup): prepend `restart` to the test's steps,
+        append `restore` to its teardown, and call `cleanup` after the test
+        passed and the server was restored, to remove the config file.
+    """
+    path = write_api_server_config({'kubernetes': kubernetes_fields})
+    return (restart_api_server_with_config(path), RESTORE_API_SERVER_CONFIG,
+            lambda: os.unlink(path))
+
+
 def assert_header_user_role_cmd(email: str, role: str) -> str:
     """Shell command asserting the auth-proxy identity `email` has `role`.
 
@@ -1899,6 +1923,51 @@ def wait_for_managed_job_status_sdk(job_name: Optional[str] = None,
         time.sleep(5)
     raise TimeoutError(f'Timeout waiting for job {job_name or job_id} to reach '
                        f'{target_statuses}')
+
+
+def wait_for_managed_job_recovery_count(
+        job_name: str,
+        min_recovery_count: int,
+        timeout: int = 360) -> Generator[str, None, None]:
+    """Wait until a managed job has recovered at least a number of times.
+
+    Prefer this over waiting for the ``RECOVERING`` status when a recovery
+    can be fast: on Kubernetes a job can go ``RECOVERING`` and back to
+    ``RUNNING`` within a few seconds, so the status can come and go between
+    two polls of the queue. The recovery count only goes up, so a poll
+    cannot miss it. It is incremented when a recovery completes.
+
+    Job names are not unique: as in ``wait_for_managed_job_status_sdk``, the
+    newest exactly-matching job is tracked.
+
+    A generator, to be used as a callable test command: it yields one line
+    per poll for the test log, and raises ``TimeoutError`` on timeout.
+    """
+    start_time = time.time()
+    while time.time() - start_time < timeout:
+        jobs_list = sky.get(
+            sky.jobs.queue_v2(
+                refresh=False,
+                fields=['job_id', 'job_name', 'status', 'recovery_count']))[0]
+        matches = [j for j in jobs_list if j['job_name'] == job_name]
+        if matches:
+            newest_job_id = max(j['job_id'] for j in matches)
+            # One record per task: a recovery of any task of the job counts.
+            tasks = [j for j in matches if j['job_id'] == newest_job_id]
+            recovery_count = sum(j.get('recovery_count') or 0 for j in tasks)
+            statuses = [str(j['status']) for j in tasks]
+            if recovery_count >= min_recovery_count:
+                yield (f'Job {job_name} (ID {newest_job_id}) has recovered '
+                       f'{recovery_count} time(s); status: {statuses}')
+                return
+            yield (f'Waiting for job {job_name} (ID {newest_job_id}) to '
+                   f'recover {min_recovery_count} time(s); recovery count: '
+                   f'{recovery_count}, status: {statuses}')
+        else:
+            yield f'Waiting for job {job_name} to appear in the queue'
+        time.sleep(2)
+    raise TimeoutError(f'Timeout after {timeout} seconds waiting for job '
+                       f'{job_name} to recover {min_recovery_count} time(s)')
 
 
 def unprovisionable_storage_class_name(test_name: str) -> str:

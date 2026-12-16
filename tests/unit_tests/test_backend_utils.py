@@ -1024,6 +1024,17 @@ def test_make_safe_symlink_command_leaves_target_unquoted():
     assert "'~/.sky/file_mounts/etc/config'" not in cmd
 
 
+def test_path_size_megabytes_does_not_expand_shell_syntax_in_path(
+        tmp_path, monkeypatch):
+    """The path can be a file mount source uploaded by the user, so `$(...)`
+    in its name must not run in the API server's shell."""
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "d'$(touch injected)'"
+    path.mkdir()
+    backend_utils.path_size_megabytes(str(path))
+    assert not (tmp_path / 'injected').exists()
+
+
 class _PicklableHandle:
     launched_resources = None
     cluster_name_on_cloud = 'on-cloud'

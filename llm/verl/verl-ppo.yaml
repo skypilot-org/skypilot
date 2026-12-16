@@ -55,7 +55,7 @@ setup: |
 
   uv pip install datasets
 
-  uv pip install "ray[train]" "click<8.2.0"
+  uv pip install "ray[train]<2.61" "click<8.2.0"
   uv pip install tqdm
 
   # Pin uvloop to 0.21.0 to work around asyncio event loop bug

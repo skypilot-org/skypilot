@@ -40,6 +40,7 @@ from fastapi.middleware import cors
 import jwt as pyjwt
 import starlette.background
 import starlette.datastructures
+import starlette.middleware
 import starlette.requests
 import starlette.types
 import uvloop
@@ -76,6 +77,7 @@ from sky.server import csp_utils
 from sky.server import daemons
 from sky.server import download_utils
 from sky.server import local_disk
+from sky.server import local_disk_gc
 from sky.server import loop_stall
 from sky.server import metrics
 from sky.server import middleware_utils
@@ -195,19 +197,15 @@ def _basic_auth_401_response(request: fastapi.Request, content: str):
 
 def _bearer_auth_401_response(request: fastapi.Request,
                               content: Dict[str, str],
-                              subject: Optional[str] = None,
-                              audit_detail: Optional[str] = None):
+                              subject: Optional[str] = None):
     """Return a 401 response for bearer token authentication failures.
 
     `subject` is the service account the token was verified to belong to,
     when it was rejected after verification (revoked, expired, user gone).
-    `audit_detail` replaces the response detail in the audit stamp when the
-    detail carries variable text (an exception message).
     """
     middleware_utils.mark_rejection(request,
                                     middleware_utils.REJECT_REASON_UNAUTHORIZED)
-    middleware_utils.mark_auth_rejection(request, audit_detail or
-                                         content['detail'], subject)
+    middleware_utils.mark_auth_rejection(request, content['detail'], subject)
     return fastapi.responses.JSONResponse(
         status_code=401,
         headers={
@@ -342,8 +340,8 @@ class RBACMiddleware(middleware_utils.ASGIMiddleware):
         # request on this worker. Fails closed: a timeout is a retryable
         # 503, never an allow.
         try:
-            blocked = await db_lookup.call_with_deadline(
-                permission_service.check_endpoint_permission, auth_user.id,
+            decision = await db_lookup.call_with_deadline(
+                permission_service.authorize_endpoint, auth_user.id,
                 request.url.path, request.method)
         except asyncio.TimeoutError:
             logger.error('RBAC check timed out, path: %s', request.url.path)
@@ -351,12 +349,17 @@ class RBACMiddleware(middleware_utils.ASGIMiddleware):
         except exceptions.ConcurrentWorkerExhaustedError as e:
             logger.error(f'Concurrent worker exhausted during RBAC check: {e}')
             return db_lookup.worker_exhausted_response(request)
-        if blocked:
+        if decision.blocked:
             middleware_utils.mark_rejection(
                 request, middleware_utils.REJECT_REASON_FORBIDDEN)
             return fastapi.responses.JSONResponse(
                 status_code=403, content={'detail': 'Forbidden'})
         middleware_utils.mark_rbac_allowed(request, auth_user.id)
+        # So scheduling this request reuses the decision instead of asking the
+        # permission authorizer again (`executor._may_skip_workspace_check`).
+        workspace_access.record_skip_decision(auth_user.id, request.url.path,
+                                              request.method,
+                                              decision.skip_workspace_check)
 
         return None
 
@@ -804,12 +807,19 @@ class BearerTokenMiddleware(middleware_utils.ASGIMiddleware):
             logger.error(f'Service account auth unavailable: {e}')
             return db_lookup.jwt_secret_unavailable_response(request)
         except Exception as e:  # pylint: disable=broad-except
+            # A 500: the token was never judged, so a 401 would send the
+            # caller to re-login (and audit a credential failure), and a 503
+            # would make the client wait out a bug for its 503 retry budget.
             logger.error(f'Service account authentication failed: {e}',
                          exc_info=True)
-            return _bearer_auth_401_response(
-                request,
-                {'detail': f'Service account authentication failed: {str(e)}'},
-                audit_detail='Service account authentication failed')
+            middleware_utils.mark_rejection(
+                request, middleware_utils.REJECT_REASON_UNHANDLED_EXCEPTION)
+            return fastapi.responses.JSONResponse(
+                status_code=500,
+                headers={'Cache-Control': 'no-store'},
+                content={
+                    'detail': f'Service account authentication failed: {e}'
+                })
 
         return None
 
@@ -910,6 +920,46 @@ class TrustedProxyAuthMiddleware(middleware_utils.ASGIMiddleware):
         if request.url.path.startswith('/api/health'):
             return None
         return _trusted_proxy_401_response(request)
+
+
+# Reachable without an identity on a server that rejects anonymous requests:
+# health checks, unchanged (a proxy may exempt them from auth, so marking them
+# anonymous would tell logged-in clients to log in), and the CLI login poll
+# (bound to its PKCE verifier).
+_ANONYMOUS_ALLOWED_PATHS = ('/api/health', '/api/v1/auth/token')
+
+
+@middleware_utils.websocket_aware
+class AnonymousRequestMiddleware(middleware_utils.ASGIMiddleware):
+    """Reject requests without an identity on an external proxy server.
+
+    See `server_config.rejects_anonymous_requests`. Innermost, so every core
+    and plugin authentication middleware has had its chance to set auth_user.
+    Unaffected: the server's own internal requests, and paths an auth
+    middleware marked as allowed anonymously (`anonymous_user`).
+    """
+
+    async def on_request(self, request: fastapi.Request):
+        if (request.state.auth_user is not None or
+                getattr(request.state, 'anonymous_user', False) or
+                not server_config.rejects_anonymous_requests() or
+                loopback.is_trusted_local_request(request)):
+            return None
+        if request.url.path in _ANONYMOUS_ALLOWED_PATHS:
+            return None
+        middleware_utils.mark_rejection(
+            request, middleware_utils.REJECT_REASON_UNAUTHORIZED)
+        middleware_utils.mark_auth_rejection(
+            request, 'Request without an identity on an external proxy '
+            'server.')
+        return fastapi.responses.JSONResponse(
+            status_code=401,
+            headers={'Cache-Control': 'no-store'},
+            content={
+                'detail': ('Authentication required: log in through the '
+                           'authenticating proxy, or use a service account '
+                           'token.')
+            })
 
 
 @middleware_utils.websocket_aware
@@ -1615,6 +1665,11 @@ if __name__ == 'sky.server.server':
     plugins.load_plugins(
         plugins.ExtensionContext(context=plugins.PluginContext.UVICORN,
                                  app=app))
+
+# Appended, not added: innermost, inside every plugin middleware above, so it
+# sees the identity plugin authentication sets.
+app.user_middleware.append(
+    starlette.middleware.Middleware(AnonymousRequestMiddleware))
 
 # The metrics middleware must be the OUTERMOST middleware, so it is added
 # after every core and plugin middleware: it counts the response the client
@@ -2337,18 +2392,38 @@ def _on_disk_bytes(members: List[zipfile.ZipInfo]) -> int:
 def _admit_extraction(members: List[zipfile.ZipInfo], target_dir: pathlib.Path):
     """Refuses an extraction that would not fit, and holds its space.
 
+    Before refusing, it asks the local disk GC to make room, e.g. by
+    deleting debug logs of finished requests, if the destination counts
+    against this container's ephemeral storage. An extraction larger than
+    the whole allowance is refused without deleting anything, since no
+    amount of room would admit it.
+
     The space stays reserved for as long as the extraction is writing, so
     a concurrent one measures against what is left rather than against
     the same free space.
     """
     needed = _on_disk_bytes(members)
-    available = local_disk.available_for_path(str(target_dir))
-    if available is not None and needed > available:
+    room = local_disk.room_for_path(str(target_dir))
+    if room is not None and room.allowance_bytes is not None:
+        if needed > room.allowance_bytes:
+            raise fastapi.HTTPException(
+                status_code=507,
+                detail=(f'Extracting this upload needs {_gb(needed)} of '
+                        f'disk under {target_dir}, more than the '
+                        f'{_gb(room.allowance_bytes)} this server allows '
+                        'for local data. Upload fewer or smaller files.'))
+        # The headroom is negative when use is already over the allowance,
+        # so the shortfall also covers that overage.
+        if (needed > room.available_bytes and
+                local_disk_gc.reclaim(needed - room.headroom_bytes) > 0):
+            room = local_disk.room_for_path(str(target_dir))
+    if room is not None and needed > room.available_bytes:
         raise fastapi.HTTPException(
             status_code=507,
             detail=(f'Extracting this upload needs {_gb(needed)} of disk '
-                    f'under {target_dir}, but only {_gb(available)} is '
-                    'available there. Upload fewer or smaller files.'))
+                    f'under {target_dir}, but only '
+                    f'{_gb(room.available_bytes)} is available there. Upload '
+                    'fewer or smaller files.'))
     with local_disk.reserve(needed):
         yield
 
@@ -5111,7 +5186,8 @@ if __name__ == '__main__':
     config = server_config.compute_server_config(
         cmd_args.deploy,
         max_db_connections,
-        reserved_memory_mb=reserved_memory_mb)
+        reserved_memory_mb=reserved_memory_mb,
+        check_min_pools_fit=True)
 
     num_workers = config.num_server_workers
 
@@ -5137,6 +5213,9 @@ if __name__ == '__main__':
                 background.create_task(metrics.multiproc_reaper_daemon()))
         global_tasks.append(
             background.create_task(requests_lib.requests_gc_daemon()))
+        # Per server: each one has its own local disk.
+        global_tasks.append(
+            background.create_task(local_disk_gc.local_disk_gc_daemon()))
         global_tasks.append(
             background.create_task(
                 global_user_state.cluster_event_retention_daemon()))

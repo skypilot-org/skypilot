@@ -5233,6 +5233,9 @@ class NebiusStore(S3CompatibleStore):
     @classmethod
     def get_config(cls) -> S3CompatibleConfig:
         """Return the configuration for Nebius Object Storage."""
+        # None (the [nebius] profile in ~/.aws) leaves the aws CLI defaults.
+        credentials_file, config_file = (nebius.storage_credential_files() or
+                                         (None, None))
         return S3CompatibleConfig(
             store_type='NEBIUS',
             url_prefix='nebius://',
@@ -5241,6 +5244,8 @@ class NebiusStore(S3CompatibleStore):
             split_path=data_utils.split_nebius_path,
             verify_bucket=data_utils.verify_nebius_bucket,
             aws_profile=nebius.NEBIUS_PROFILE_NAME,
+            credentials_file=credentials_file,
+            config_file=config_file,
             cloud_name=str(clouds.Nebius()),
             mount_cmd_factory=cls._get_nebius_mount_cmd,
         )
@@ -5256,12 +5261,15 @@ class NebiusStore(S3CompatibleStore):
         # we'll need to create a client to get it
         client = data_utils.create_nebius_client()
         endpoint_url = client.meta.endpoint_url
-        return mounting_utils.get_nebius_mount_cmd(nebius.NEBIUS_PROFILE_NAME,
-                                                   bucket_name,
-                                                   endpoint_url,
-                                                   mount_path,
-                                                   bucket_sub_path,
-                                                   read_only=read_only)
+        files = nebius.storage_credential_files()
+        return mounting_utils.get_nebius_mount_cmd(
+            nebius.NEBIUS_PROFILE_NAME,
+            bucket_name,
+            endpoint_url,
+            mount_path,
+            bucket_sub_path,
+            read_only=read_only,
+            credentials_path=files[0] if files else None)
 
     def mount_cached_command(self,
                              mount_path: str,

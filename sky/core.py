@@ -24,6 +24,7 @@ from sky.adaptors import common as adaptors_common
 from sky.backends import backend_utils
 from sky.backends import cloud_vm_ray_backend
 from sky.backends import task_codegen
+from sky.catalog import kubernetes_catalog
 from sky.clouds import cloud as sky_cloud
 from sky.jobs.server import core as managed_jobs_core
 from sky.provision.kubernetes import utils as kubernetes_utils
@@ -1984,16 +1985,24 @@ def realtime_kubernetes_gpu_availability(
         capacity = {key: capacity.get(key, 0) for key in all_keys}
         available = {key: available.get(key, 0) for key in all_keys}
 
+        # A context the catalog skipped, e.g., for invalid credentials, has no
+        # counts, and its nodes are not read.
+        parts = (kubernetes_catalog.list_accelerator_parts(context)
+                 if context is not None and counts else {})
+
         realtime_gpu_availability_list: List[
             models.RealtimeGpuAvailability] = []
 
         for gpu, _ in sorted(counts.items()):
+            parent, fraction = parts.get(gpu, (None, None))
             realtime_gpu_availability_list.append(
                 models.RealtimeGpuAvailability(
                     gpu,
                     counts.pop(gpu),
                     capacity[gpu],
                     available[gpu],
+                    parent,
+                    fraction,
                 ))
         return realtime_gpu_availability_list
 

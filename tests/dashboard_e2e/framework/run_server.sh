@@ -165,8 +165,14 @@ auth = (os.environ['E2E_ADMIN_USER'], os.environ['E2E_ADMIN_PW'])
 
 
 def warm(_):
+    # A limit, like the dashboard's jobs page: the server refuses an all-users
+    # listing with no field list, no job ids and no limit.
     r = requests.post(f'{base}/jobs/queue/v2',
-                      json={'all_users': True, 'skip_finished': False},
+                      json={
+                          'all_users': True,
+                          'skip_finished': False,
+                          'limit': 50
+                      },
                       auth=auth,
                       timeout=60)
     r.raise_for_status()

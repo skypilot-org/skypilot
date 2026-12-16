@@ -491,6 +491,10 @@ function JobDetails({
                   jobId: parseInt(Array.isArray(jobId) ? jobId[0] : jobId),
                   jobName: detailJobData.name,
                   jobStatus,
+                  // Every task's status: for a job group, jobStatus follows
+                  // the primary tasks only, while auxiliary tasks may still
+                  // be running.
+                  taskStatuses: allTasks.map((t) => t.status),
                   isTask: !!taskContext,
                   onRefresh: handleManualRefresh,
                 }}
@@ -1003,6 +1007,8 @@ function JobDetails({
                 }
                 storageKey={TELEMETRY_EXPANDED_KEY}
                 hasGpu={hasAccelerator(telemetryTask?.accelerators)}
+                jobStartAt={telemetryTask?.start_at}
+                jobEndAt={telemetryTask?.end_at}
                 noMetricsMessage={
                   telemetryTask?.pool
                     ? 'Telemetry is not available for pool jobs.'

@@ -137,7 +137,8 @@ REJECT_REASON_REQUEST_WORKER_EXHAUSTED = 'request_worker_exhausted'
 REJECT_REASON_USER_ID_CONFLICT = 'user_id_conflict'
 # Stamped by `websocket_aware` when a middleware raises while judging a
 # WebSocket handshake, so the crash is attributed in the rejection counter
-# instead of showing up as an unexplained `error` outcome.
+# instead of showing up as an unexplained `error` outcome. Also stamped by the
+# bearer-token middleware's catch-all.
 REJECT_REASON_UNHANDLED_EXCEPTION = 'unhandled_exception'
 
 # Key in `scope['state']` (i.e. `request.state`) the reason is stored under.
