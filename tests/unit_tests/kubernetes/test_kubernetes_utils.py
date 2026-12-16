@@ -8938,3 +8938,123 @@ def test_rendered_check_refuses_admin_volume_name_reuse(
         utils.combine_pod_config_fields(base, override, context='ctx-a')
     # The admin's own, unchanged volume still renders fine.
     utils.combine_pod_config_fields(base, {}, context='ctx-a')
+
+
+_CROSS_LAYER_ALLOW = utils.TaskEscalationAllowlist(
+    host_path_prefixes=frozenset({'/etc/nccl'}))
+
+
+def _nccl_volume(name='nccl', path='/etc/nccl'):
+    return {'name': name, 'hostPath': {'path': path}}
+
+
+def _mount(name='nccl', **extra):
+    return {'name': name, 'mountPath': '/nccl', **extra}
+
+
+def _spec(volumes=(), mounts=()):
+    return {
+        'spec': {
+            'containers': [{
+                'name': 'ray-node',
+                'volumeMounts': list(mounts)
+            }],
+            'volumes': list(volumes)
+        }
+    }
+
+
+def test_cross_layer_read_write_mount_is_refused():
+    """The volume from one untrusted layer (client config) and its mount
+    from another (task): neither layer alone has both, merged they mount a
+    read-only prefix read-write."""
+    merged = _spec([_nccl_volume()], [_mount()])
+    assert utils.cross_layer_read_write_mount_violations(
+        {}, merged, _CROSS_LAYER_ALLOW) == [
+            'pod_config.spec.volumes[nccl].hostPath (read-write mount of a '
+            'read-only prefix)'
+        ]
+    merged = _spec([_nccl_volume()], [_mount(readOnly=False)])
+    assert utils.cross_layer_read_write_mount_violations({}, merged,
+                                                         _CROSS_LAYER_ALLOW)
+
+
+def test_cross_layer_read_only_and_admin_shapes_pass():
+    # Mounted read-only: fine.
+    assert not utils.cross_layer_read_write_mount_violations(
+        {}, _spec([_nccl_volume()],
+                  [_mount(readOnly=True)]), _CROSS_LAYER_ALLOW)
+    # The admin's own volume (same name and hostPath in the server config).
+    server = _spec([_nccl_volume()], [])
+    assert not utils.cross_layer_read_write_mount_violations(
+        server, _spec([_nccl_volume()], [_mount()]), _CROSS_LAYER_ALLOW)
+    # The admin's own mount, verbatim (e.g. a subPath patch relying on the
+    # template's readOnly), on a volume a task repointed: left to the
+    # rendered check, which sees the template's readOnly.
+    server = _spec([], [_mount(subPath='lib')])
+    assert not utils.cross_layer_read_write_mount_violations(
+        server, _spec([_nccl_volume()], [_mount(subPath='lib')]),
+        _CROSS_LAYER_ALLOW)
+    # A writable prefix.
+    writable = utils.TaskEscalationAllowlist(
+        host_path_prefixes=frozenset({'/etc/nccl'}),
+        writable_host_path_prefixes=frozenset({'/etc/nccl'}))
+    assert not utils.cross_layer_read_write_mount_violations(
+        {}, _spec([_nccl_volume()], [_mount()]), writable)
+    # No read-only prefixes configured: nothing to check.
+    assert not utils.cross_layer_read_write_mount_violations(
+        {}, _spec([_nccl_volume()],
+                  [_mount()]), utils.TaskEscalationAllowlist())
+
+
+def test_cross_layer_admin_volume_name_with_other_path_is_untrusted():
+    server = _spec([_nccl_volume(path='/opt/data')], [])
+    merged = _spec([_nccl_volume(path='/etc/nccl')], [_mount()])
+    assert utils.cross_layer_read_write_mount_violations(
+        server, merged, _CROSS_LAYER_ALLOW)
+
+
+def test_submit_check_refuses_client_volume_with_task_mount(
+        allowlist_server_config):
+    """End to end on the API server: the client config (merged into the
+    request's loaded config) carries the volume, the task override the
+    mount without readOnly."""
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            'allow_task_escalations': {
+                'host_path_prefixes': ['/etc/nccl']
+            },
+        },
+    })
+    client = {
+        'kubernetes': {
+            'pod_config': {
+                'spec': {
+                    'volumes': [_nccl_volume()]
+                }
+            }
+        }
+    }
+    task_override = {
+        'kubernetes': {
+            'pod_config': {
+                'spec': {
+                    'containers': [{
+                        'name': 'ray-node',
+                        'volumeMounts': [_mount()]
+                    }]
+                }
+            }
+        }
+    }
+    with skypilot_config.override_skypilot_config(client):
+        with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                           match='read-write mount of a read-only prefix'):
+            utils.check_task_pod_config_no_cross_layer_rw_mounts(
+                task_override, ['ctx-a'])
+        ro_override = copy.deepcopy(task_override)
+        ro_override['kubernetes']['pod_config']['spec']['containers'][0][
+            'volumeMounts'][0]['readOnly'] = True
+        utils.check_task_pod_config_no_cross_layer_rw_mounts(
+            ro_override, ['ctx-a'])

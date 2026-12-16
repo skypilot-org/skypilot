@@ -6187,6 +6187,115 @@ def register_pod_config_hook(hook: PodConfigHook) -> None:
         _POD_CONFIG_HOOKS.append(hook)
 
 
+def _spec_volume_mounts(spec: Dict[str, Any]) -> List[Dict[str, Any]]:
+    mounts: List[Dict[str, Any]] = []
+    for key in ('containers', 'initContainers'):
+        for container in spec.get(key) or []:
+            if isinstance(container, dict):
+                mounts.extend(m for m in container.get('volumeMounts') or []
+                              if isinstance(m, dict))
+    return mounts
+
+
+def cross_layer_read_write_mount_violations(
+        server_pod_config: Dict[str, Any], untrusted_pod_config: Dict[str, Any],
+        allowed: TaskEscalationAllowlist) -> List[str]:
+    """Read-write mounts of read-only-prefix volumes across untrusted layers.
+
+    The per-layer check sees a volume and its mount only when one layer has
+    both. A requester can split them: the hostPath volume in its client
+    config, a mount of it without ``readOnly`` in the task. This checks the
+    MERGED untrusted pod_config (server + client config + task override):
+    a hostPath volume under a read-only allowlist prefix that the server does
+    not define with that same hostPath, mounted by a mount the server does
+    not define verbatim, must be mounted ``readOnly: true``. Mounts the
+    server defines verbatim are the admin's (e.g. a subPath patch relying on
+    the template's readOnly) and are left to the rendered check.
+    """
+    if not allowed.host_path_prefixes:
+        return []
+    server_spec = (server_pod_config or {}).get('spec') or {}
+    spec = (untrusted_pod_config or {}).get('spec') or {}
+    if not isinstance(spec, dict):
+        return []
+    if not isinstance(server_spec, dict):
+        server_spec = {}
+    server_host_paths = {
+        v.get('name'): v.get('hostPath')
+        for v in server_spec.get('volumes') or []
+        if isinstance(v, dict)
+    }
+    read_only_names = set()
+    for volume in spec.get('volumes') or []:
+        if not (isinstance(volume, dict) and volume.get('hostPath')):
+            continue
+        name = volume.get('name')
+        if (name in server_host_paths and
+                server_host_paths[name] == volume.get('hostPath')):
+            continue
+        host_path = volume.get('hostPath')
+        path = host_path.get('path') if isinstance(host_path, dict) else None
+        if _host_path_access(path, allowed.host_path_prefixes,
+                             allowed.writable_host_path_prefixes) == 'ro':
+            read_only_names.add(name)
+    if not read_only_names:
+        return []
+    server_mounts = _spec_volume_mounts(server_spec)
+    violations = []
+    for mount in _spec_volume_mounts(spec):
+        if mount.get('name') not in read_only_names or mount in server_mounts:
+            continue
+        if mount.get('readOnly') is not True:
+            violations.append(f'pod_config.spec.volumes[{mount.get("name")}]'
+                              '.hostPath (read-write mount of a read-only '
+                              'prefix)')
+    return sorted(set(violations))
+
+
+def check_task_pod_config_no_cross_layer_rw_mounts(
+        cluster_config_overrides: Dict[str, Any],
+        contexts: List[Optional[str]]) -> None:
+    """Submit-time check of the client config and the task override together.
+
+    For managed jobs and services, the controller reads the submit-time
+    config snapshot as its server config, so it cannot tell a client-config
+    volume from an admin's. This runs on the main API server, where the
+    layers are still distinct, for every context the task may land on.
+
+    Raises:
+        exceptions.InvalidSkyPilotConfigError: on a violation.
+    """
+    for context in contexts:
+        allowed = get_task_escalation_allowlist('kubernetes', context)
+        if not allowed.host_path_prefixes:
+            continue
+        merged = copy.deepcopy(
+            skypilot_config.get_effective_region_config(cloud='kubernetes',
+                                                        region=context,
+                                                        keys=('pod_config',),
+                                                        default_value={}) or {})
+        override = config_utils.get_cloud_config_value_from_dict(
+            dict_config=cluster_config_overrides or {},
+            cloud='kubernetes',
+            region=context,
+            keys=('pod_config',),
+            default_value={}) or {}
+        config_utils.merge_k8s_configs(merged, copy.deepcopy(override))
+        server = skypilot_config.get_server_region_config(
+            cloud='kubernetes', keys=('pod_config',), region=context) or {}
+        violations = cross_layer_read_write_mount_violations(
+            server, merged, allowed)
+        if violations:
+            raise exceptions.InvalidSkyPilotConfigError(
+                'The task config and your SkyPilot config together mount a '
+                'hostPath volume under a read-only allowlist prefix '
+                'read-write: ' + ', '.join(violations) + '. Set '
+                '`readOnly: true` on the mount; read-write mounts need the '
+                'prefix in '
+                '`kubernetes.allow_task_escalations.writable_host_path_prefixes`.'
+            )
+
+
 def _refuse_rendered_rw_mounts(rendered_node_config: Dict[str, Any],
                                combined_pod_config: Dict[str, Any],
                                context: Optional[str]) -> None:
@@ -6210,7 +6319,12 @@ def _refuse_rendered_rw_mounts(rendered_node_config: Dict[str, Any],
     allowlist = get_task_escalation_allowlist('kubernetes', context)
     if not allowlist.host_path_prefixes:
         return
-    server_pod_config = skypilot_config.get_server_region_config(
+    # The server's CURRENT pod_config: on a consolidated controller the loaded
+    # config is the job's submit-time snapshot, which already carries the
+    # requester's client config, so a client volume would pass as the admin's.
+    # (A dedicated controller only has that snapshot; the submit-time
+    # check_task_pod_config_no_cross_layer_rw_mounts covers it.)
+    server_pod_config = skypilot_config.get_current_server_region_config(
         cloud='kubernetes', keys=('pod_config',), region=context) or {}
     server_spec = (server_pod_config or {}).get('spec') or {}
     # A volume is the admin's only if the server's pod_config defines it
