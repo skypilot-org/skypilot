@@ -761,6 +761,11 @@ SKIPPED_CLIENT_OVERRIDE_KEYS: List[Tuple[str, ...]] = [
     # Opt-in for the deprecated managed-job `event_callback`; set by the API
     # server's administrator, not by clients.
     ('jobs', 'allow_event_callback'),
+    # Permits specific escalation fields in task-supplied pod_config
+    # (runAsUser: 0, hostPath prefixes, extra capabilities, ...), which the
+    # task-config validation rejects by default. Opting a context in is the
+    # administrator's decision, so a client config must not set it.
+    ('kubernetes', 'allow_task_escalations'),
     # Whether the jobs controller can reach the public addresses its network
     # check uses depends on the server's network, so the server sets it.
     ('jobs', 'status_check', 'network_check'),

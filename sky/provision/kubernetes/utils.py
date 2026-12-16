@@ -16,8 +16,8 @@ import subprocess
 import threading
 import time
 import typing
-from typing import (Any, Callable, Dict, Iterable, List, Literal, Optional, Set,
-                    Tuple, Union)
+from typing import (Any, Callable, Dict, FrozenSet, Iterable, List, Literal,
+                    Optional, Set, Tuple, Union)
 
 from sky import clouds
 from sky import exceptions
@@ -5647,15 +5647,129 @@ _TASK_ALLOWED_CAPABILITIES = frozenset({
 })
 
 
+@dataclasses.dataclass(frozen=True)
+class TaskEscalationAllowlist:
+    """The escalation shapes an admin lets task pod_config set.
+
+    All shapes default to off. An admin opts a context in through
+    ``kubernetes.allow_task_escalations`` in the API server's own config
+    (see :func:`get_task_escalation_allowlist`); every field outside these
+    shapes stays rejected.
+    """
+    # runAsUser: 0, at the pod level or on any container.
+    run_as_user_zero: bool = False
+    # privileged: true on any container.
+    privileged: bool = False
+    # hostPath volumes whose path is under one of these absolute prefixes.
+    host_path_prefixes: Tuple[str, ...] = ()
+    # Capabilities a task may add beyond _TASK_ALLOWED_CAPABILITIES.
+    capabilities: FrozenSet[str] = frozenset()
+    # Audiences of projected serviceAccountToken volumes a task may request.
+    # A projection with no audience targets the Kubernetes API and is never
+    # allowed.
+    service_account_token_audiences: Tuple[str, ...] = ()
+
+    @classmethod
+    def from_config(cls, raw: Any) -> 'TaskEscalationAllowlist':
+        """Parses the ``kubernetes.allow_task_escalations`` config value.
+
+        The config schema types the value; this only normalizes (capability
+        names to uppercase). ``None``/``{}`` parse to the all-off default.
+        """
+        if raw is None or raw is False or raw == {}:
+            return cls()
+        if not isinstance(raw, dict):
+            raise ValueError(f'Invalid allow_task_escalations value: {raw!r}')
+        capabilities = raw.get('capabilities') or []
+        return cls(
+            run_as_user_zero=raw.get('run_as_user_zero') is True,
+            privileged=raw.get('privileged') is True,
+            host_path_prefixes=tuple(raw.get('host_path_prefixes') or ()),
+            capabilities=frozenset(str(cap).upper() for cap in capabilities),
+            service_account_token_audiences=tuple(
+                raw.get('service_account_token_audiences') or ()))
+
+
+def get_task_escalation_allowlist(
+        cloud_str: str, context: Optional[str]) -> TaskEscalationAllowlist:
+    """The admin's opt-in for escalation fields in task pod_config.
+
+    Read from the API server's own config only
+    (``get_server_region_config``), so neither a task override nor a client
+    config can turn it on: the key is in ``SKIPPED_CLIENT_OVERRIDE_KEYS``
+    and is not task-overridable. The all-off default keeps every escalation
+    field rejected.
+
+    Only Kubernetes has the opt-in. SSH node pools share the pod_config
+    plumbing but keep the default.
+    """
+    if cloud_str != 'kubernetes':
+        return TaskEscalationAllowlist()
+    raw = skypilot_config.get_server_region_config(
+        cloud=cloud_str, region=context, keys=('allow_task_escalations',))
+    return TaskEscalationAllowlist.from_config(raw)
+
+
+def _host_path_allowed(path: Any, prefixes: Tuple[str, ...]) -> bool:
+    """Whether a hostPath ``path`` falls under one of the admin's prefixes.
+
+    Fails closed: anything that is not an absolute path under a prefix is
+    not allowed. Prefix matching is on path boundaries, so ``/etc/nccl``
+    covers ``/etc/nccl/topo.xml`` but not ``/etc/nccl2``.
+    """
+    if not isinstance(path, str) or not path.startswith('/'):
+        return False
+    for prefix in prefixes:
+        if not isinstance(prefix, str) or not prefix.startswith('/'):
+            continue
+        boundary = prefix.rstrip('/')
+        if path == boundary or path.startswith(boundary + '/'):
+            return True
+    return False
+
+
+def _projected_service_account_tokens(volume: Dict[str, Any]) -> List[Any]:
+    """The serviceAccountToken projections of a pod_config volume."""
+    sources = (volume.get('projected') or {}).get('sources') or []
+    return [
+        src['serviceAccountToken']
+        for src in sources
+        if isinstance(src, dict) and 'serviceAccountToken' in src
+    ]
+
+
+# Points at the admin opt-in when what got rejected is allowlist-shaped.
+_ESCALATION_ALLOWLIST_HINT = (
+    ' An admin can permit specific of these fields in task pod_config by '
+    'setting `kubernetes.allow_task_escalations` in the API server\'s own '
+    'config.')
+
+
+def _escalation_allowlist_hint(violations: List[str]) -> str:
+    joined = ' '.join(violations)
+    if any(marker in joined
+           for marker in ('runAsUser=0', '.privileged', 'hostPath',
+                          'capabilities.add', 'projected serviceAccountToken')):
+        return _ESCALATION_ALLOWLIST_HINT
+    return ''
+
+
 def task_pod_config_escalation_violations(
-        pod_config: Dict[str, Any]) -> List[str]:
+        pod_config: Dict[str, Any],
+        allowed: Optional[TaskEscalationAllowlist] = None) -> List[str]:
     """The privilege-escalation fields present in a ``pod_config``'s spec.
 
     The strings qualify by value or name where two configs could set the same
     field differently (nodeName, serviceAccountName, capabilities), so that
     ``check_client_pod_config_no_escalation`` can tell an admin's own setting
     from one a requester layered on top of it.
+
+    ``allowed`` is the admin's :class:`TaskEscalationAllowlist`; the shapes
+    it names are not reported. ``None`` (the default) rejects everything,
+    the behavior without an opt-in.
     """
+    if allowed is None:
+        allowed = TaskEscalationAllowlist()
     spec = (pod_config or {}).get('spec') or {}
     if not isinstance(spec, dict):
         # Schema validity is checked separately by check_pod_config(); nothing
@@ -5674,16 +5788,23 @@ def task_pod_config_escalation_violations(
     # hostPath mounts arbitrary node paths (e.g. '/') into the pod. The
     # violation carries the whole hostPath dict: volumes patch-merge by
     # name, so a requester must not redefine an admin's volume name with a
-    # different path (GHSA-4p22).
+    # different path (GHSA-4p22). An admin may open specific path prefixes
+    # through allow_task_escalations.host_path_prefixes.
     for volume in spec.get('volumes') or []:
         if isinstance(volume, dict) and volume.get('hostPath'):
+            host_path = volume.get('hostPath')
+            path = host_path.get('path') if isinstance(host_path,
+                                                       dict) else None
+            if _host_path_allowed(path, allowed.host_path_prefixes):
+                continue
             name = volume.get('name', '<unnamed>')
             violations.append(f'pod_config.spec.volumes[{name}].hostPath='
                               f'{volume["hostPath"]!r}')
 
     # Pod-level securityContext running as root.
     pod_sc = spec.get('securityContext') or {}
-    if isinstance(pod_sc, dict) and pod_sc.get('runAsUser') == 0:
+    if (isinstance(pod_sc, dict) and pod_sc.get('runAsUser') == 0 and
+            not allowed.run_as_user_zero):
         violations.append('pod_config.spec.securityContext.runAsUser=0')
 
     # Per-container escalation, across every container kind.
@@ -5696,7 +5817,7 @@ def task_pod_config_escalation_violations(
             if not isinstance(sc, dict):
                 continue
             base = f'pod_config.spec.{kind}[{name}].securityContext'
-            if sc.get('privileged') is True:
+            if sc.get('privileged') is True and not allowed.privileged:
                 violations.append(f'{base}.privileged')
             if sc.get('allowPrivilegeEscalation') is True:
                 violations.append(f'{base}.allowPrivilegeEscalation')
@@ -5705,12 +5826,13 @@ def task_pod_config_escalation_violations(
                 added = [
                     str(cap)
                     for cap in caps['add']
-                    if str(cap).upper() not in _TASK_ALLOWED_CAPABILITIES
+                    if str(cap).upper() not in _TASK_ALLOWED_CAPABILITIES and
+                    str(cap).upper() not in allowed.capabilities
                 ]
                 if added:
                     violations.append(
                         f'{base}.capabilities.add[{",".join(added)}]')
-            if sc.get('runAsUser') == 0:
+            if sc.get('runAsUser') == 0 and not allowed.run_as_user_zero:
                 violations.append(f'{base}.runAsUser=0')
 
     _check_containers(spec.get('containers'), 'containers')
@@ -5723,11 +5845,37 @@ def task_pod_config_escalation_violations(
     # (GHSA-4p22 Sink B). These are the same fields `remote_identity: NONE`
     # refuses, so reuse that list. `remote_identity` itself is guarded
     # separately (Kubernetes._refuse_task_fixed_service_account).
-    violations.extend(pod_spec_identity_conflicts(spec))
+    # A projected serviceAccountToken volume is exempt when every one of its
+    # projections targets an admin-approved audience: such a token cannot
+    # talk to the Kubernetes API (it is an outbound identity, e.g. GCP
+    # workload identity federation). A projection with no audience targets
+    # the API and is never exempt.
+    for volume in spec.get('volumes') or []:
+        if not isinstance(volume, dict):
+            continue
+        tokens = _projected_service_account_tokens(volume)
+        if not tokens:
+            continue
+        if all(
+                isinstance(token, dict) and
+                isinstance(token.get('audience'), str) and
+                token['audience'] in allowed.service_account_token_audiences
+                for token in tokens):
+            continue
+        violations.append(f'pod_config.spec.volumes[{volume.get("name")}]'
+                          f' (projected serviceAccountToken={tokens!r})')
+    # serviceAccountName / serviceAccount / automountServiceAccountToken
+    # hand the pod the API identity itself; they have no allowlist shape.
+    # (The projected-token part of pod_spec_identity_conflicts is handled by
+    # the loop above, audience-aware.)
+    violations.extend(conflict for conflict in pod_spec_identity_conflicts(spec)
+                      if 'projected serviceAccountToken' not in conflict)
     return violations
 
 
-def check_task_pod_config_no_escalation(pod_config: Dict[str, Any]) -> None:
+def check_task_pod_config_no_escalation(
+        pod_config: Dict[str, Any],
+        allowed: Optional[TaskEscalationAllowlist] = None) -> None:
     """Rejects privilege-escalating fields in a *task-supplied* pod_config.
 
     A task's ``config.kubernetes.pod_config`` is untrusted input: the API
@@ -5744,10 +5892,14 @@ def check_task_pod_config_no_escalation(pod_config: Dict[str, Any]) -> None:
     (tolerations, nodeSelector, resources, imagePullSecrets, ...) are not
     listed and pass through untouched.
 
+    ``allowed`` is the admin's ``kubernetes.allow_task_escalations`` (see
+    :func:`get_task_escalation_allowlist`); the shapes it names are
+    permitted, everything else stays rejected.
+
     Raises:
         exceptions.InvalidSkyPilotConfigError: if any escalation field is set.
     """
-    violations = task_pod_config_escalation_violations(pod_config)
+    violations = task_pod_config_escalation_violations(pod_config, allowed)
     if violations:
         raise exceptions.InvalidSkyPilotConfigError(
             'The task config.kubernetes.pod_config contains fields that '
@@ -5756,12 +5908,14 @@ def check_task_pod_config_no_escalation(pod_config: Dict[str, Any]) -> None:
             'overrides: ' + ', '.join(violations) +
             '. These fields are only permitted in the admin-managed '
             'server-global kubernetes.pod_config. Remove them, or use the '
-            'dedicated features (e.g. volumes) instead.')
+            'dedicated features (e.g. volumes) instead.' +
+            _escalation_allowlist_hint(violations))
 
 
 def check_client_pod_config_no_escalation(
         effective_pod_config: Dict[str, Any],
-        server_pod_config: Dict[str, Any]) -> None:
+        server_pod_config: Dict[str, Any],
+        allowed: Optional[TaskEscalationAllowlist] = None) -> None:
     """Rejects escalation fields a requester's config layered over the
     server's own pod_config.
 
@@ -5774,15 +5928,18 @@ def check_client_pod_config_no_escalation(
     the requester introduced or changed. A field the admin's own config
     already sets, with the same value, is left alone.
 
+    ``allowed`` is the admin's ``kubernetes.allow_task_escalations``; the
+    shapes it names are exempt on both sides of the diff.
+
     Raises:
         exceptions.InvalidSkyPilotConfigError: if the requester's layer
             introduced or changed an escalation field.
     """
     server_violations = set(
-        task_pod_config_escalation_violations(server_pod_config))
+        task_pod_config_escalation_violations(server_pod_config, allowed))
     extra = [
         violation for violation in task_pod_config_escalation_violations(
-            effective_pod_config) if violation not in server_violations
+            effective_pod_config, allowed) if violation not in server_violations
     ]
     if extra:
         raise exceptions.InvalidSkyPilotConfigError(
@@ -5791,7 +5948,8 @@ def check_client_pod_config_no_escalation(
             'under another identity: ' + ', '.join(extra) +
             '. These fields can only be set by an admin, in the API server\'s '
             'config. Remove them from your ~/.sky/config.yaml, or use the '
-            'dedicated features (e.g. volumes) instead.')
+            'dedicated features (e.g. volumes) instead.' +
+            _escalation_allowlist_hint(extra))
 
 
 def check_request_pod_config_no_escalation(context: Optional[str]) -> None:
@@ -5810,7 +5968,8 @@ def check_request_pod_config_no_escalation(context: Optional[str]) -> None:
         default_value={})
     server = skypilot_config.get_server_region_config(
         cloud='kubernetes', keys=('pod_config',), region=context) or {}
-    check_client_pod_config_no_escalation(effective, server)
+    check_client_pod_config_no_escalation(
+        effective, server, get_task_escalation_allowlist('kubernetes', context))
 
 
 def resolve_effective_pod_config(
@@ -5843,10 +6002,14 @@ def resolve_effective_pod_config(
     # kubernetes_config is not fully trusted either. Diff it against the
     # server's own pod_config and reject escalation fields the requester
     # introduced or changed (GHSA-4p22). Off-server the two reads come from
-    # the same config, so this is a no-op for local use.
+    # the same config, so this is a no-op for local use. The admin's
+    # escalation allowlist is read from the server's own config too, so a
+    # task or client config can never widen it.
     server_pod_config = skypilot_config.get_server_region_config(
         cloud=cloud_str, keys=('pod_config',), region=context_str) or {}
-    check_client_pod_config_no_escalation(kubernetes_config, server_pod_config)
+    allowlist = get_task_escalation_allowlist(cloud_str, context_str)
+    check_client_pod_config_no_escalation(kubernetes_config, server_pod_config,
+                                          allowlist)
     override_pod_config = config_utils.get_cloud_config_value_from_dict(
         dict_config=cluster_config_overrides,
         cloud=cloud_str,
@@ -5856,7 +6019,7 @@ def resolve_effective_pod_config(
     # The task override is untrusted: reject privilege-escalating fields
     # before folding it into the pod the API server creates with its own
     # credentials (GHSA-4p22).
-    check_task_pod_config_no_escalation(override_pod_config)
+    check_task_pod_config_no_escalation(override_pod_config, allowlist)
     config_utils.merge_k8s_configs(kubernetes_config, override_pod_config)
     return kubernetes_config
 

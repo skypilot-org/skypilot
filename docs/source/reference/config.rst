@@ -2265,6 +2265,49 @@ enables it:
 
 See :ref:`use-docker-in-pod` for a full guide.
 
+.. _config-yaml-kubernetes-allow-task-escalations:
+
+``kubernetes.allow_task_escalations``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Admin opt-in (optional, default: all off) that permits *specific*
+privilege-escalating fields in a task's
+:ref:`pod_config <config-yaml-kubernetes-pod-config>`. Without it, those
+fields are rejected in task-supplied ``pod_config`` and may only be set in
+the admin-managed server-global ``pod_config``.
+
+This key is read from the API server's own config only — a task override or
+a client config cannot set it. Every shape defaults to off, and every field
+outside the named shapes (``nodeName``, host namespaces,
+``serviceAccountName``, ``automountServiceAccountToken``, ...) stays
+rejected.
+
+.. code-block:: yaml
+
+   kubernetes:
+     allow_task_escalations:
+       # runAsUser: 0, at the pod level or on any container.
+       run_as_user_zero: true
+       # privileged: true on any container.
+       privileged: false
+       # hostPath volumes whose path falls under one of these absolute
+       # path prefixes (matching is on path boundaries: /etc/nccl covers
+       # /etc/nccl/topo.xml but not /etc/nccl2).
+       host_path_prefixes:
+         - /etc/nccl
+       # Capabilities a task may add beyond the Pod Security Standards
+       # baseline allow-list (names are case-insensitive).
+       capabilities:
+         - SYS_PTRACE
+       # Audiences of projected serviceAccountToken volumes a task may
+       # request — outbound identities such as GCP workload identity
+       # federation. A projection with no audience targets the Kubernetes
+       # API and is never permitted.
+       service_account_token_audiences:
+         - iam.googleapis.com/projects/.../providers/...
+
+It can also be scoped to a single context via ``context_configs``.
+
 .. _config-yaml-kubernetes-kueue:
 
 ``kubernetes.kueue``
