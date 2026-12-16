@@ -2288,13 +2288,23 @@ rejected.
      allow_task_escalations:
        # runAsUser: 0, at the pod level or on any container.
        run_as_user_zero: true
-       # privileged: true on any container.
+       # privileged: true on any container. Also permits
+       # allowPrivilegeEscalation, which Kubernetes treats as always true
+       # for a privileged container.
        privileged: false
        # hostPath volumes whose path falls under one of these absolute
        # path prefixes (matching is on path boundaries: /etc/nccl covers
-       # /etc/nccl/topo.xml but not /etc/nccl2).
+       # /etc/nccl/topo.xml but not /etc/nccl2). Such a volume must be
+       # mounted readOnly — see writable_host_path_prefixes.
        host_path_prefixes:
          - /etc/nccl
+       # Prefixes whose hostPath volumes may also be mounted read-write.
+       # A writable prefix is equivalent to root on the node: a task with a
+       # writable mount under an allowed prefix can plant a symlink there
+       # for the next task (the PodSecurityPolicy allowedHostPaths
+       # caveat), so read-write access is a separate, deliberate opt-in.
+       writable_host_path_prefixes:
+         - /mnt/data
        # Capabilities a task may add beyond the Pod Security Standards
        # baseline allow-list (names are case-insensitive).
        capabilities:
@@ -2306,7 +2316,19 @@ rejected.
        service_account_token_audiences:
          - iam.googleapis.com/projects/.../providers/...
 
-It can also be scoped to a single context via ``context_configs``.
+It can also be scoped to a single context via ``context_configs``. Per the
+established Kubernetes config semantics, list values from a context are
+appended to the global ones, while a boolean set in a context replaces the
+global one.
+
+Two boundaries worth knowing. Prefix matching is by spelling: the API
+server cannot resolve symlinks on the target node (kubelet follows them at
+mount time), so opting a prefix in is the admin vouching for that subtree —
+the same trust the server-global ``pod_config`` hostPath already requires.
+And the key is read from the server's *current* config, so a job whose
+submit-time config predates the opt-in still picks it up on its next
+retry; a jobs controller running on its own cluster cannot read the main
+server's config, so jobs there need a resubmit after the opt-in.
 
 .. _config-yaml-kubernetes-kueue:
 

@@ -2071,12 +2071,25 @@ _CONTEXT_CONFIG_SCHEMA_KUBERNETES = {
                 'type': 'boolean',
             },
             # hostPath volumes whose path falls under one of these absolute
-            # path prefixes.
+            # path prefixes. Such a volume must be mounted readOnly; a
+            # writable mount needs writable_host_path_prefixes below.
             'host_path_prefixes': {
                 'type': 'array',
                 'items': {
                     'type': 'string',
                     'minLength': 1,
+                    'pattern': '^/',
+                },
+            },
+            # Prefixes whose hostPath volumes may also be mounted
+            # read-write. A writable prefix is equivalent to root on the
+            # node.
+            'writable_host_path_prefixes': {
+                'type': 'array',
+                'items': {
+                    'type': 'string',
+                    'minLength': 1,
+                    'pattern': '^/',
                 },
             },
             # Capabilities a task may add beyond the Pod Security Standards

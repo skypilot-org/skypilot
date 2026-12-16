@@ -5658,10 +5658,17 @@ class TaskEscalationAllowlist:
     """
     # runAsUser: 0, at the pod level or on any container.
     run_as_user_zero: bool = False
-    # privileged: true on any container.
+    # privileged: true on any container (which also permits
+    # allowPrivilegeEscalation, implied for a privileged container).
     privileged: bool = False
     # hostPath volumes whose path is under one of these absolute prefixes.
+    # Such a volume must be mounted readOnly: a task with a writable mount
+    # under an allowed prefix can plant a symlink there for the next task
+    # (the PodSecurityPolicy allowedHostPaths caveat).
     host_path_prefixes: Tuple[str, ...] = ()
+    # Prefixes whose hostPath volumes may also be mounted read-write.
+    # A writable prefix is equivalent to root on the node.
+    writable_host_path_prefixes: Tuple[str, ...] = ()
     # Capabilities a task may add beyond _TASK_ALLOWED_CAPABILITIES.
     capabilities: FrozenSet[str] = frozenset()
     # Audiences of projected serviceAccountToken volumes a task may request.
@@ -5690,61 +5697,83 @@ class TaskEscalationAllowlist:
                          if isinstance(entry, str) and entry.strip())
 
         capabilities = _strings('capabilities')
-        return cls(run_as_user_zero=raw.get('run_as_user_zero') is True,
-                   privileged=raw.get('privileged') is True,
-                   host_path_prefixes=_strings('host_path_prefixes'),
-                   capabilities=frozenset(
-                       str(cap).upper() for cap in capabilities),
-                   service_account_token_audiences=_strings(
-                       'service_account_token_audiences'))
+        return cls(
+            run_as_user_zero=raw.get('run_as_user_zero') is True,
+            privileged=raw.get('privileged') is True,
+            host_path_prefixes=_strings('host_path_prefixes'),
+            writable_host_path_prefixes=_strings('writable_host_path_prefixes'),
+            capabilities=frozenset(str(cap).upper() for cap in capabilities),
+            service_account_token_audiences=_strings(
+                'service_account_token_audiences'))
 
 
 def get_task_escalation_allowlist(
         cloud_str: str, context: Optional[str]) -> TaskEscalationAllowlist:
     """The admin's opt-in for escalation fields in task pod_config.
 
-    Read from the API server's own config only
-    (``get_server_region_config``), so neither a task override nor a client
-    config can turn it on: the key is in ``SKIPPED_CLIENT_OVERRIDE_KEYS``
-    and is not task-overridable. The all-off default keeps every escalation
-    field rejected.
+    Read from the API server's own CURRENT config
+    (``get_current_server_region_config``), so neither a task override nor
+    a client config can turn it on — the key is in
+    ``SKIPPED_CLIENT_OVERRIDE_KEYS`` and is not task-overridable — and a
+    job whose submit-time config predates the opt-in still picks it up on
+    its next retry (a consolidated controller replays that older config as
+    its loaded config). The all-off default keeps every escalation field
+    rejected. A controller on its own cluster cannot read the main server's
+    config; jobs there need a resubmit after the opt-in.
 
     Only Kubernetes has the opt-in. SSH node pools share the pod_config
     plumbing but keep the default.
 
-    Per the established Kubernetes config semantics, a per-context value
-    MERGES with (adds to) the global one — ``merge_k8s_configs`` appends
-    lists — so a context cannot narrow a global shape; to scope a context
-    tighter, leave the global unset.
+    Per the established Kubernetes config semantics, list values from a
+    context are APPENDED to the global ones, while a boolean set in a
+    context REPLACES the global one.
     """
     if cloud_str != 'kubernetes':
         return TaskEscalationAllowlist()
-    raw = skypilot_config.get_server_region_config(
-        cloud=cloud_str, region=context, keys=('allow_task_escalations',))
+    raw = skypilot_config.get_current_server_region_config(
+        cloud=cloud_str, keys=('allow_task_escalations',), region=context)
     return TaskEscalationAllowlist.from_config(raw)
 
 
-def _host_path_allowed(path: Any, prefixes: Tuple[str, ...]) -> bool:
-    """Whether a hostPath ``path`` falls under one of the admin's prefixes.
+def _host_path_access(path: Any, read_only: Tuple[str, ...],
+                      writable: Tuple[str, ...]) -> Optional[str]:
+    """A hostPath ``path``'s access under the admin's prefixes.
 
-    Fails closed: anything that is not an absolute path under a prefix is
-    not allowed. Prefix matching is on path boundaries, so ``/etc/nccl``
-    covers ``/etc/nccl/topo.xml`` but not ``/etc/nccl2``.
+    Returns ``'rw'`` when the path falls under a writable prefix, ``'ro'``
+    when under a read-only one, ``None`` otherwise. Fails closed: anything
+    that is not an absolute, ``..``-free path under a prefix gets ``None``
+    (the Kubernetes API server rejects ``..`` in a hostPath; this check
+    does not lean on that). Prefix matching is on path boundaries, so
+    ``/etc/nccl`` covers ``/etc/nccl/topo.xml`` but not ``/etc/nccl2``.
 
     Spelling only: the API server cannot resolve symlinks on the target
     node, and kubelet follows them at mount time. Opting a prefix in is the
     admin vouching for that subtree on the node — the same trust the
-    server-global ``pod_config`` hostPath already requires.
+    server-global ``pod_config`` hostPath already requires. A writable
+    prefix goes further: a task can plant a symlink under it for the next
+    task, so a writable prefix is equivalent to root on the node.
     """
     if not isinstance(path, str) or not path.startswith('/'):
+        return None
+    if '..' in path.split('/'):
+        return None
+
+    def _under(prefixes: Tuple[str, ...]) -> bool:
+        for prefix in prefixes:
+            if not isinstance(prefix, str) or not prefix.startswith('/'):
+                continue
+            if '..' in prefix.split('/'):
+                continue
+            boundary = prefix.rstrip('/')
+            if path == boundary or path.startswith(boundary + '/'):
+                return True
         return False
-    for prefix in prefixes:
-        if not isinstance(prefix, str) or not prefix.startswith('/'):
-            continue
-        boundary = prefix.rstrip('/')
-        if path == boundary or path.startswith(boundary + '/'):
-            return True
-    return False
+
+    if _under(writable):
+        return 'rw'
+    if _under(read_only):
+        return 'ro'
+    return None
 
 
 def _projected_service_account_tokens(volume: Dict[str, Any]) -> List[Any]:
@@ -5755,6 +5784,52 @@ def _projected_service_account_tokens(volume: Dict[str, Any]) -> List[Any]:
         for src in sources
         if isinstance(src, dict) and 'serviceAccountToken' in src
     ]
+
+
+def _pod_spec_identity_key_conflicts(spec: Dict[str, Any]) -> List[str]:
+    """The pod_config spec fields that hand the pod the API identity itself.
+
+    ``serviceAccountName`` / ``serviceAccount`` (value-qualified: volumes
+    and specs patch-merge by name, so a requester must not redefine an
+    admin's setting) and ``automountServiceAccountToken``.
+    """
+    conflicts = [
+        f'pod_config.spec.{key}={spec[key]!r}' for key in ('serviceAccountName',
+                                                           'serviceAccount')
+        if key in spec
+    ]
+    if spec.get('automountServiceAccountToken') is True:
+        conflicts.append('pod_config.spec.automountServiceAccountToken')
+    return conflicts
+
+
+def _projected_token_volume_conflicts(
+    spec: Dict[str, Any], allowed_audiences: Tuple[str, ...] = ()) -> List[str]:
+    """The projected serviceAccountToken volumes a spec must not keep.
+
+    The violation string carries the token projections, so a requester
+    cannot redefine an admin's volume name with a different projection. A
+    volume is exempt when every one of its projections targets an
+    admin-approved audience — such a token cannot talk to the Kubernetes
+    API (it is an outbound identity, e.g. GCP workload identity
+    federation). A projection with no audience targets the API and is never
+    exempt.
+    """
+    conflicts = []
+    for volume in spec.get('volumes') or []:
+        if not isinstance(volume, dict):
+            continue
+        tokens = _projected_service_account_tokens(volume)
+        if not tokens:
+            continue
+        if all(
+                isinstance(token, dict) and isinstance(token.get(
+                    'audience'), str) and token['audience'] in allowed_audiences
+                for token in tokens):
+            continue
+        conflicts.append(f'pod_config.spec.volumes[{volume.get("name")}]'
+                         f' (projected serviceAccountToken={tokens!r})')
+    return conflicts
 
 
 # Points at the admin opt-in when what got rejected is allowlist-shaped.
@@ -5808,17 +5883,44 @@ def task_pod_config_escalation_violations(
     # violation carries the whole hostPath dict: volumes patch-merge by
     # name, so a requester must not redefine an admin's volume name with a
     # different path (GHSA-4p22). An admin may open specific path prefixes
-    # through allow_task_escalations.host_path_prefixes.
+    # through allow_task_escalations.host_path_prefixes; a volume under a
+    # read-only prefix must be mounted readOnly, unless the prefix is also
+    # in writable_host_path_prefixes (a writable prefix is equivalent to
+    # root on the node: a task can plant a symlink under it for the next
+    # task).
+    def _volume_mounts(volume_name: str) -> List[Dict[str, Any]]:
+        mounts = []
+        for containers in (spec.get('containers'), spec.get('initContainers'),
+                           spec.get('ephemeralContainers')):
+            for ctr in containers or []:
+                if not isinstance(ctr, dict):
+                    continue
+                for mount in ctr.get('volumeMounts') or []:
+                    if (isinstance(mount, dict) and
+                            mount.get('name') == volume_name):
+                        mounts.append(mount)
+        return mounts
+
     for volume in spec.get('volumes') or []:
         if isinstance(volume, dict) and volume.get('hostPath'):
             host_path = volume.get('hostPath')
             path = host_path.get('path') if isinstance(host_path,
                                                        dict) else None
-            if _host_path_allowed(path, allowed.host_path_prefixes):
-                continue
             name = volume.get('name', '<unnamed>')
-            violations.append(f'pod_config.spec.volumes[{name}].hostPath='
-                              f'{volume["hostPath"]!r}')
+            access = _host_path_access(path, allowed.host_path_prefixes,
+                                       allowed.writable_host_path_prefixes)
+            if access is None:
+                violations.append(f'pod_config.spec.volumes[{name}].hostPath='
+                                  f'{volume["hostPath"]!r}')
+            elif access == 'ro':
+                # A read-write mount of a read-only prefix would let a task
+                # plant a symlink under it for the next task.
+                if any(
+                        mount.get('readOnly') is not True
+                        for mount in _volume_mounts(name)):
+                    violations.append(
+                        f'pod_config.spec.volumes[{name}].hostPath'
+                        ' (read-write mount of a read-only prefix)')
 
     # Pod-level securityContext running as root.
     pod_sc = spec.get('securityContext') or {}
@@ -5838,7 +5940,10 @@ def task_pod_config_escalation_violations(
             base = f'pod_config.spec.{kind}[{name}].securityContext'
             if sc.get('privileged') is True and not allowed.privileged:
                 violations.append(f'{base}.privileged')
-            if sc.get('allowPrivilegeEscalation') is True:
+            # Kubernetes treats allowPrivilegeEscalation as always true for
+            # a privileged container, so the privileged opt-in covers it.
+            if (sc.get('allowPrivilegeEscalation') is True and
+                    not allowed.privileged):
                 violations.append(f'{base}.allowPrivilegeEscalation')
             caps = sc.get('capabilities') or {}
             if isinstance(caps, dict) and caps.get('add'):
@@ -5864,31 +5969,17 @@ def task_pod_config_escalation_violations(
     # (GHSA-4p22 Sink B). These are the same fields `remote_identity: NONE`
     # refuses, so reuse that list. `remote_identity` itself is guarded
     # separately (Kubernetes._refuse_task_fixed_service_account).
+    # serviceAccountName / serviceAccount / automountServiceAccountToken
+    # hand the pod the API identity itself; they have no allowlist shape.
+    violations.extend(_pod_spec_identity_key_conflicts(spec))
     # A projected serviceAccountToken volume is exempt when every one of its
     # projections targets an admin-approved audience: such a token cannot
     # talk to the Kubernetes API (it is an outbound identity, e.g. GCP
     # workload identity federation). A projection with no audience targets
     # the API and is never exempt.
-    for volume in spec.get('volumes') or []:
-        if not isinstance(volume, dict):
-            continue
-        tokens = _projected_service_account_tokens(volume)
-        if not tokens:
-            continue
-        if all(
-                isinstance(token, dict) and
-                isinstance(token.get('audience'), str) and
-                token['audience'] in allowed.service_account_token_audiences
-                for token in tokens):
-            continue
-        violations.append(f'pod_config.spec.volumes[{volume.get("name")}]'
-                          f' (projected serviceAccountToken={tokens!r})')
-    # serviceAccountName / serviceAccount / automountServiceAccountToken
-    # hand the pod the API identity itself; they have no allowlist shape.
-    # (The projected-token part of pod_spec_identity_conflicts is handled by
-    # the loop above, audience-aware.)
-    violations.extend(conflict for conflict in pod_spec_identity_conflicts(spec)
-                      if 'projected serviceAccountToken' not in conflict)
+    violations.extend(
+        _projected_token_volume_conflicts(
+            spec, allowed.service_account_token_audiences))
     return violations
 
 
@@ -6049,27 +6140,8 @@ def pod_spec_identity_conflicts(spec: Dict[str, Any]) -> List[str]:
     ``remote_identity: NONE`` refuses any of them, so callers that decide
     whether NONE can apply share this one list.
     """
-    conflicts = [
-        f'pod_config.spec.{key}={spec[key]!r}' for key in ('serviceAccountName',
-                                                           'serviceAccount')
-        if key in spec
-    ]
-    if spec.get('automountServiceAccountToken') is True:
-        conflicts.append('pod_config.spec.automountServiceAccountToken')
-    for volume in spec.get('volumes') or []:
-        sources = (volume.get('projected') or {}).get('sources') or []
-        # The token projection is part of the violation string: volumes
-        # patch-merge by name, so a requester must not redefine an admin's
-        # volume name with a different projection (e.g. audience).
-        tokens = [
-            src['serviceAccountToken']
-            for src in sources
-            if 'serviceAccountToken' in src
-        ]
-        if tokens:
-            conflicts.append(f'pod_config.spec.volumes[{volume.get("name")}]'
-                             f' (projected serviceAccountToken={tokens!r})')
-    return conflicts
+    return (_pod_spec_identity_key_conflicts(spec) +
+            _projected_token_volume_conflicts(spec))
 
 
 def combine_pod_fields(cluster_yaml_obj: Dict[str, Any],

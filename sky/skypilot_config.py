@@ -1156,6 +1156,32 @@ def get_server_allowed_contexts(workspace: str) -> Any:
         ('workspaces', workspace, 'kubernetes', 'allowed_contexts'), None)
 
 
+def get_current_server_region_config(cloud: str,
+                                     keys: Tuple[str, ...],
+                                     region: Optional[str] = None) -> Any:
+    """Like ``get_server_region_config``, from the server's CURRENT config.
+
+    The loaded config during a request is that request's own (a consolidated
+    jobs or serve controller replays each job's submit-time config file), so
+    a key an admin set after the job was submitted would be invisible to it.
+    This reads the server's own config file as it is now, the way
+    ``get_server_allowed_contexts`` does, so such a job picks the change up
+    on its next retry. A controller on its own cluster cannot read the main
+    server's config; callers whose decision must travel with such a
+    controller should document that.
+
+    Off-server this reads the same file the loaded config came from, so it
+    changes nothing for local use.
+    """
+    server = _load_server_config()
+    if server is None:
+        return None
+    return config_utils.get_cloud_config_value_from_dict(dict_config=server[1],
+                                                         cloud=cloud,
+                                                         keys=keys,
+                                                         region=region)
+
+
 def _with_server_allowed_contexts(
         config: config_utils.Config) -> config_utils.Config:
     """Replaces each workspace's kubernetes.allowed_contexts with the server's
