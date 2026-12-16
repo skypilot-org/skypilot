@@ -5913,10 +5913,14 @@ def task_pod_config_escalation_violations(
                 violations.append(f'pod_config.spec.volumes[{name}].hostPath='
                                   f'{volume["hostPath"]!r}')
             elif access == 'ro':
-                # A read-write mount of a read-only prefix would let a task
-                # plant a symlink under it for the next task.
+                # An explicitly read-write mount of a read-only prefix would
+                # let a task plant a symlink under it for the next task. A
+                # mount that merely OMITS readOnly is not decided here:
+                # merge_k8s_configs preserves fields a patch omits, so the
+                # rendered template may supply readOnly: true -- the
+                # rendered check in combine_pod_config_fields decides those.
                 if any(
-                        mount.get('readOnly') is not True
+                        mount.get('readOnly') is False
                         for mount in _volume_mounts(name)):
                     violations.append(
                         f'pod_config.spec.volumes[{name}].hostPath'
@@ -6131,67 +6135,7 @@ def resolve_effective_pod_config(
     # credentials (GHSA-4p22).
     check_task_pod_config_no_escalation(override_pod_config, allowlist)
     config_utils.merge_k8s_configs(kubernetes_config, override_pod_config)
-    # The override's own mounts were checked above, but a read-only-prefix
-    # volume the override introduces can be mounted read-write by a layer
-    # the override alone cannot see (the server-global pod_config); the
-    # merge just combined them, so check the merged spec for those volumes.
-    _refuse_override_rw_mounts(kubernetes_config, override_pod_config,
-                               allowlist)
     return kubernetes_config
-
-
-def _refuse_override_rw_mounts(merged_pod_config: Dict[str, Any],
-                               override_pod_config: Dict[str, Any],
-                               allowed: TaskEscalationAllowlist) -> None:
-    """Raises if an override's read-only-prefix volume mounts read-write
-    after the merge.
-
-    The per-layer checks see each layer's own volumeMounts; the merge runs
-    after them, so a mount from the trusted server-global pod_config (or
-    any other layer) could pair with a hostPath volume the untrusted
-    override introduces under a read-only prefix, landing a read-write
-    mount the override was never allowed to express.
-
-    Raises:
-        exceptions.InvalidSkyPilotConfigError: if such a pair exists.
-    """
-    override_spec = (override_pod_config or {}).get('spec') or {}
-    if not isinstance(override_spec, dict):
-        return
-    read_only_names = set()
-    for volume in override_spec.get('volumes') or []:
-        if not (isinstance(volume, dict) and volume.get('hostPath')):
-            continue
-        host_path = volume.get('hostPath')
-        path = host_path.get('path') if isinstance(host_path, dict) else None
-        if _host_path_access(path, allowed.host_path_prefixes,
-                             allowed.writable_host_path_prefixes) == 'ro':
-            name = volume.get('name')
-            if isinstance(name, str):
-                read_only_names.add(name)
-    if not read_only_names:
-        return
-    merged_spec = (merged_pod_config or {}).get('spec') or {}
-    if not isinstance(merged_spec, dict):
-        return
-    for containers in (merged_spec.get('containers'),
-                       merged_spec.get('initContainers'),
-                       merged_spec.get('ephemeralContainers')):
-        for ctr in containers or []:
-            if not isinstance(ctr, dict):
-                continue
-            for mount in ctr.get('volumeMounts') or []:
-                if (isinstance(mount, dict) and
-                        mount.get('name') in read_only_names and
-                        mount.get('readOnly') is not True):
-                    raise exceptions.InvalidSkyPilotConfigError(
-                        'The task config.kubernetes.pod_config introduces '
-                        f'the hostPath volume {mount.get("name")!r} under a '
-                        'read-only allowlist prefix, but the merged pod '
-                        'mounts it read-write. Read-write mounts need the '
-                        'prefix in '
-                        '`kubernetes.allow_task_escalations.'
-                        'writable_host_path_prefixes`.')
 
 
 def pod_spec_identity_conflicts(spec: Dict[str, Any]) -> List[str]:
@@ -6238,6 +6182,77 @@ def register_pod_config_hook(hook: PodConfigHook) -> None:
     """
     if hook not in _POD_CONFIG_HOOKS:
         _POD_CONFIG_HOOKS.append(hook)
+
+
+def _refuse_rendered_rw_mounts(rendered_node_config: Dict[str, Any],
+                               combined_pod_config: Dict[str, Any],
+                               context: Optional[str]) -> None:
+    """Raises if a read-only-prefix volume renders with a read-write mount.
+
+    A hostPath volume under a ``host_path_prefixes`` prefix that an
+    untrusted layer (task override or client config) introduced must be
+    mounted ``readOnly`` in the final, rendered pod: a read-write mount
+    would let a task plant a symlink under the prefix for the next task.
+    Only the rendered pod can decide this -- a patch mount that omits
+    ``readOnly`` inherits it from the rendered template, and a mount from a
+    layer the patch alone cannot see pairs with the volume only after the
+    merge -- so this runs in ``combine_pod_config_fields``, after every
+    layer has merged. Volumes the server's own config defines are the
+    admin's and are not checked.
+
+    Raises:
+        exceptions.InvalidSkyPilotConfigError: if such a volume is mounted
+            read-write in the rendered pod.
+    """
+    allowlist = get_task_escalation_allowlist('kubernetes', context)
+    if not allowlist.host_path_prefixes:
+        return
+    server_pod_config = skypilot_config.get_server_region_config(
+        cloud='kubernetes', keys=('pod_config',), region=context) or {}
+    server_spec = (server_pod_config or {}).get('spec') or {}
+    server_volume_names = {
+        volume.get('name')
+        for volume in (server_spec.get('volumes') or [] if isinstance(
+            server_spec, dict) else [])
+        if isinstance(volume, dict)
+    }
+    combined_spec = (combined_pod_config or {}).get('spec') or {}
+    if not isinstance(combined_spec, dict):
+        return
+    read_only_names = set()
+    for volume in combined_spec.get('volumes') or []:
+        if not (isinstance(volume, dict) and volume.get('hostPath')):
+            continue
+        name = volume.get('name')
+        if (not isinstance(name, str) or name in server_volume_names):
+            continue
+        host_path = volume.get('hostPath')
+        path = host_path.get('path') if isinstance(host_path, dict) else None
+        if _host_path_access(path, allowlist.host_path_prefixes,
+                             allowlist.writable_host_path_prefixes) == 'ro':
+            read_only_names.add(name)
+    if not read_only_names:
+        return
+    rendered_spec = (rendered_node_config or {}).get('spec') or {}
+    if not isinstance(rendered_spec, dict):
+        return
+    for containers in (rendered_spec.get('containers'),
+                       rendered_spec.get('initContainers'),
+                       rendered_spec.get('ephemeralContainers')):
+        for ctr in containers or []:
+            if not isinstance(ctr, dict):
+                continue
+            for mount in ctr.get('volumeMounts') or []:
+                if (isinstance(mount, dict) and
+                        mount.get('name') in read_only_names and
+                        mount.get('readOnly') is not True):
+                    raise exceptions.InvalidSkyPilotConfigError(
+                        'The task config.kubernetes.pod_config introduces '
+                        f'the hostPath volume {mount.get("name")!r} under a '
+                        'read-only allowlist prefix, and the rendered pod '
+                        'mounts it read-write. Read-write mounts need the '
+                        'prefix in `kubernetes.allow_task_escalations.'
+                        'writable_host_path_prefixes`.')
 
 
 def combine_pod_config_fields(
@@ -6294,6 +6309,15 @@ def combine_pod_config_fields(
     config_utils.merge_k8s_configs(
         merged_cluster_yaml_obj['available_node_types']['ray_head_default']
         ['node_config'], kubernetes_config)
+    # Whether a mount is read-write can only be decided on the RENDERED pod:
+    # merge_k8s_configs preserves fields a patch omits, so a mount that omits
+    # readOnly inherits it from the rendered template (e.g. GPUDirect TCPX's
+    # read-only libraries mounts). Volumes under a read-only allowlist prefix
+    # that an untrusted layer introduced are re-checked here, after every
+    # layer has merged.
+    _refuse_rendered_rw_mounts(
+        merged_cluster_yaml_obj['available_node_types']['ray_head_default']
+        ['node_config'], kubernetes_config, context)
     for hook in _POD_CONFIG_HOOKS:
         hook(merged_cluster_yaml_obj, cluster_config_overrides, context)
     return merged_cluster_yaml_obj

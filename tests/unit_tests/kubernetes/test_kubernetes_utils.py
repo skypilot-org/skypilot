@@ -8317,6 +8317,11 @@ def test_allowlist_read_only_prefix_requires_read_only_mounts():
     read-write mounts."""
     read_only = utils.TaskEscalationAllowlist(host_path_prefixes=('/etc/nccl',))
     volume = {'name': 'nccl', 'hostPath': {'path': '/etc/nccl/topo.xml'}}
+    # A mount that explicitly sets readOnly: false is refused at the layer.
+    # One that merely OMITS readOnly is not decided here: the rendered
+    # template may supply readOnly: true (merge_k8s_configs preserves
+    # fields a patch omits), so the rendered check in
+    # combine_pod_config_fields decides it — see the rendered tests below.
     read_write_mount = {
         'spec': {
             'volumes': [volume],
@@ -8324,7 +8329,8 @@ def test_allowlist_read_only_prefix_requires_read_only_mounts():
                 'name': 'c',
                 'volumeMounts': [{
                     'name': 'nccl',
-                    'mountPath': '/nccl'
+                    'mountPath': '/nccl',
+                    'readOnly': False
                 }]
             }],
         }
@@ -8819,3 +8825,131 @@ def test_override_read_only_volume_cannot_mount_rw_after_merge(
     })
     merged = utils.resolve_effective_pod_config(override, context='ctx-a')
     assert merged['spec']['volumes'][0]['name'] == 'nccl'
+
+
+def _rendered_cluster_yaml(mount_read_only):
+    """A minimal rendered pod template whose ray-node container mounts the
+    `nccl` volume (read-only or not, per the argument)."""
+    return {
+        'available_node_types': {
+            'ray_head_default': {
+                'node_config': {
+                    'apiVersion': 'v1',
+                    'kind': 'Pod',
+                    'spec': {
+                        'containers': [{
+                            'name': 'ray-node',
+                            'image': 'test-image',
+                            'volumeMounts': [{
+                                'name': 'nccl',
+                                'mountPath': '/nccl',
+                                'readOnly': mount_read_only,
+                            }],
+                        }],
+                    },
+                },
+            },
+        },
+    }
+
+
+def test_rendered_read_only_mount_inherits_from_the_template(
+        allowlist_server_config):
+    """A patch mount that omits readOnly inherits it from the rendered
+    template (merge_k8s_configs preserves omitted fields): a server patch
+    adjusting a template mount without restating readOnly, plus a task
+    pointing the volume at another read-only-prefix path, renders
+    read-only and must NOT be refused."""
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            # The server patch adjusts the mount without restating readOnly.
+            'pod_config': {
+                'spec': {
+                    'containers': [{
+                        'name': 'ray-node',
+                        'volumeMounts': [{
+                            'name': 'nccl',
+                            'mountPath': '/nccl',
+                            'subPath': 'topo',
+                        }]
+                    }]
+                }
+            },
+            'context_configs': {
+                'ctx-a': {
+                    'allow_task_escalations': {
+                        'host_path_prefixes': ['/etc/nccl']
+                    }
+                },
+            },
+        },
+    })
+    override = {
+        'kubernetes': {
+            'pod_config': {
+                'spec': {
+                    'volumes': [{
+                        'name': 'nccl',
+                        'hostPath': {
+                            'path': '/etc/nccl/topo.xml'
+                        }
+                    }]
+                }
+            }
+        }
+    }
+    # The template supplies readOnly: true on the mount.
+    combined = utils.combine_pod_config_fields(_rendered_cluster_yaml(True),
+                                               override,
+                                               context='ctx-a')
+    merged_spec = combined['available_node_types']['ray_head_default'][
+        'node_config']['spec']
+    assert merged_spec['volumes'][0]['name'] == 'nccl'
+    assert merged_spec['containers'][0]['volumeMounts'][0]['readOnly'] is True
+
+
+def test_rendered_read_write_mount_of_read_only_prefix_refused(
+        allowlist_server_config):
+    """A volume under a read-only prefix whose rendered mount is
+    read-write is refused at render time — the layer checks alone cannot
+    see the merged outcome."""
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            'context_configs': {
+                'ctx-a': {
+                    'allow_task_escalations': {
+                        'host_path_prefixes': ['/etc/nccl']
+                    }
+                },
+            },
+        },
+    })
+    override = {
+        'kubernetes': {
+            'pod_config': {
+                'spec': {
+                    'volumes': [{
+                        'name': 'nccl',
+                        'hostPath': {
+                            'path': '/etc/nccl/topo.xml'
+                        }
+                    }],
+                    'containers': [{
+                        'name': 'ray-node',
+                        'volumeMounts': [{
+                            'name': 'nccl',
+                            'mountPath': '/nccl'
+                        }]
+                    }],
+                }
+            }
+        }
+    }
+    # The rendered template mounts it read-write (no inheritance).
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='read-write'):
+        utils.combine_pod_config_fields(_rendered_cluster_yaml(False),
+                                        override,
+                                        context='ctx-a')
