@@ -430,3 +430,32 @@ class TestRcloneFlushScript:
                                 check=False)
         assert result.returncode == 7, result.stderr
         assert 'cached mount upload complete' in result.stdout
+
+    def test_flush_script_preserves_parent_shell_for_exit_trap(
+            self, tmp_path, monkeypatch):
+        """Subshell keeps user shell options and vars intact for EXIT trap."""
+        env = self._setup_large_rclone_log_env(tmp_path,
+                                               monkeypatch,
+                                               already_clean=True)
+        user_cmd = ('set -euo pipefail\n'
+                    'file=user_value\n'
+                    'trap \'echo "TRAP flags=$- pipefail=$(shopt -po pipefail) '
+                    'file=$file"\' EXIT\n'
+                    'true')
+        script = task_codegen.TaskCodeGen.build_task_bash_script(user_cmd)
+        result = subprocess.run(['bash', '-c', script],
+                                capture_output=True,
+                                text=True,
+                                env=env,
+                                check=False)
+        assert result.returncode == 0, result.stderr
+        assert 'cached mount upload complete' in result.stdout
+        trap_lines = [
+            line for line in result.stdout.splitlines()
+            if line.startswith('TRAP ')
+        ]
+        assert len(trap_lines) == 1
+        assert 'e' in trap_lines[0].split()[1]
+        assert 'u' in trap_lines[0].split()[1]
+        assert 'pipefail=set -o pipefail' in trap_lines[0]
+        assert 'file=user_value' in trap_lines[0]

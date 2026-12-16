@@ -143,60 +143,64 @@ class TaskCodeGen:
         Returns:
             Bash script as string
         """
+        # Run the flush loop in a subshell with strict shell options disabled
+        # so flags leaked from the user's run script (e.g. `set -euo pipefail`,
+        # `set -f`) do not cause early-exit pipelines (`tac | grep -m 1`,
+        # `head`) to abort with SIGPIPE (141), and without mutating the parent
+        # shell's options or variables before any user EXIT trap runs.
         return textwrap.dedent(f"""\
 
         __skypilot_user_exit_code=$?
-        # Reset strict shell options the user's run script may have enabled
-        # (e.g. `set -euo pipefail`), so early-exit pipelines (`tac | grep -m 1`,
-        # `head`) do not abort with SIGPIPE (141) before preserving the exit code.
-        set +e +u +f
-        set +o pipefail 2>/dev/null || true
-        # Only waits if cached mount is enabled (RCLONE_MOUNT_CACHED_LOG_DIR is not empty)
-        # findmnt alone is not enough, as some clouds (e.g. AWS on ARM64) uses
-        # rclone for normal mounts as well.
-        if [ $(findmnt -t fuse.rclone --noheading | wc -l) -gt 0 ] && \
-           [ -d {constants.RCLONE_MOUNT_CACHED_LOG_DIR} ] && \
-           [ "$(ls -A {constants.RCLONE_MOUNT_CACHED_LOG_DIR})" ]; then
-            FLUSH_START_TIME=$(date +%s)
-            flushed=0
-            # extra second on top of --vfs-cache-poll-interval to
-            # avoid race condition between rclone log line creation and this check.
-            sleep 1
-            while [ $flushed -eq 0 ]; do
-                # sleep for the same interval as --vfs-cache-poll-interval
-                sleep {constants.RCLONE_CACHE_REFRESH_INTERVAL}
-                flushed=1
-                for file in {constants.RCLONE_MOUNT_CACHED_LOG_DIR}/*; do
-                    exitcode=0
-                    tac $file | grep "vfs cache: cleaned:" -m 1 | grep "in use 0, to upload 0, uploading 0" -q || exitcode=$?
-                    if [ $exitcode -ne 0 ]; then
-                        ELAPSED=$(($(date +%s) - FLUSH_START_TIME))
-                        # Extract the last vfs cache status line to show what we're waiting for
-                        CACHE_STATUS=$(tac $file | grep "vfs cache: cleaned:" -m 1 | sed 's/.*vfs cache: cleaned: //' 2>/dev/null)
-                        # Extract currently uploading files from recent log lines (show up to 2 files)
-                        UPLOADING_FILES=$(tac $file | head -30 | grep -E "queuing for upload" | head -2 | sed 's/.*INFO  : //' | sed 's/: vfs cache:.*//' | tr '\\n' ',' | sed 's/,$//' | sed 's/,/, /g' 2>/dev/null)
-                        # Build status message with available info
-                        if [ -n "$CACHE_STATUS" ] && [ -n "$UPLOADING_FILES" ]; then
-                            echo "skypilot: cached mount is still uploading (elapsed: ${{ELAPSED}}s) [${{CACHE_STATUS}}] uploading: ${{UPLOADING_FILES}}"
-                        elif [ -n "$CACHE_STATUS" ]; then
-                            echo "skypilot: cached mount is still uploading (elapsed: ${{ELAPSED}}s) [${{CACHE_STATUS}}]"
-                        else
-                            # Fallback: show last non-empty line from log
-                            LAST_LINE=$(tac $file | grep -v "^$" | head -1 | sed 's/.*INFO  : //' | sed 's/.*ERROR : //' | sed 's/.*NOTICE: //' 2>/dev/null)
-                            if [ -n "$LAST_LINE" ]; then
-                                echo "skypilot: cached mount is still uploading (elapsed: ${{ELAPSED}}s) ${{LAST_LINE}}"
+        (
+            set +e +u +f
+            set +o pipefail 2>/dev/null || true
+            # Only waits if cached mount is enabled (RCLONE_MOUNT_CACHED_LOG_DIR is not empty)
+            # findmnt alone is not enough, as some clouds (e.g. AWS on ARM64) uses
+            # rclone for normal mounts as well.
+            if [ $(findmnt -t fuse.rclone --noheading | wc -l) -gt 0 ] && \
+               [ -d {constants.RCLONE_MOUNT_CACHED_LOG_DIR} ] && \
+               [ "$(ls -A {constants.RCLONE_MOUNT_CACHED_LOG_DIR})" ]; then
+                FLUSH_START_TIME=$(date +%s)
+                flushed=0
+                # extra second on top of --vfs-cache-poll-interval to
+                # avoid race condition between rclone log line creation and this check.
+                sleep 1
+                while [ $flushed -eq 0 ]; do
+                    # sleep for the same interval as --vfs-cache-poll-interval
+                    sleep {constants.RCLONE_CACHE_REFRESH_INTERVAL}
+                    flushed=1
+                    for file in {constants.RCLONE_MOUNT_CACHED_LOG_DIR}/*; do
+                        exitcode=0
+                        tac $file | grep "vfs cache: cleaned:" -m 1 | grep "in use 0, to upload 0, uploading 0" -q || exitcode=$?
+                        if [ $exitcode -ne 0 ]; then
+                            ELAPSED=$(($(date +%s) - FLUSH_START_TIME))
+                            # Extract the last vfs cache status line to show what we're waiting for
+                            CACHE_STATUS=$(tac $file | grep "vfs cache: cleaned:" -m 1 | sed 's/.*vfs cache: cleaned: //' 2>/dev/null)
+                            # Extract currently uploading files from recent log lines (show up to 2 files)
+                            UPLOADING_FILES=$(tac $file | head -30 | grep -E "queuing for upload" | head -2 | sed 's/.*INFO  : //' | sed 's/: vfs cache:.*//' | tr '\\n' ',' | sed 's/,$//' | sed 's/,/, /g' 2>/dev/null)
+                            # Build status message with available info
+                            if [ -n "$CACHE_STATUS" ] && [ -n "$UPLOADING_FILES" ]; then
+                                echo "skypilot: cached mount is still uploading (elapsed: ${{ELAPSED}}s) [${{CACHE_STATUS}}] uploading: ${{UPLOADING_FILES}}"
+                            elif [ -n "$CACHE_STATUS" ]; then
+                                echo "skypilot: cached mount is still uploading (elapsed: ${{ELAPSED}}s) [${{CACHE_STATUS}}]"
                             else
-                                echo "skypilot: cached mount is still uploading (elapsed: ${{ELAPSED}}s)"
+                                # Fallback: show last non-empty line from log
+                                LAST_LINE=$(tac $file | grep -v "^$" | head -1 | sed 's/.*INFO  : //' | sed 's/.*ERROR : //' | sed 's/.*NOTICE: //' 2>/dev/null)
+                                if [ -n "$LAST_LINE" ]; then
+                                    echo "skypilot: cached mount is still uploading (elapsed: ${{ELAPSED}}s) ${{LAST_LINE}}"
+                                else
+                                    echo "skypilot: cached mount is still uploading (elapsed: ${{ELAPSED}}s)"
+                                fi
                             fi
+                            flushed=0
+                            break
                         fi
-                        flushed=0
-                        break
-                    fi
+                    done
                 done
-            done
-            TOTAL_FLUSH_TIME=$(($(date +%s) - FLUSH_START_TIME))
-            echo "skypilot: cached mount upload complete (took ${{TOTAL_FLUSH_TIME}}s)"
-        fi
+                TOTAL_FLUSH_TIME=$(($(date +%s) - FLUSH_START_TIME))
+                echo "skypilot: cached mount upload complete (took ${{TOTAL_FLUSH_TIME}}s)"
+            fi
+        ) || true
         exit $__skypilot_user_exit_code""")
 
     @staticmethod
