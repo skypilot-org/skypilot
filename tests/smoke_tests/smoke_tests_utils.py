@@ -2206,7 +2206,9 @@ ALLOW_ESCALATIONS_TASK = f"""\
     run: |
       test "$(id -u)" = 0
       if touch /ro-host/planted 2>/dev/null; then echo HOST_PATH_WRITABLE; exit 1; fi
-      echo escalated-task-ok
+      # Computed, so the marker appears only when the script really runs:
+      # debug logs print the task's run command verbatim.
+      echo "escalated-task-$((40 + 2))"
     """
 
 # The same volume, mounted read-write: a task could plant a symlink under
@@ -2227,5 +2229,9 @@ ALLOW_ESCALATIONS_RW_TASK = f"""\
                 hostPath:
                   path: {ALLOW_ESCALATIONS_RO_PREFIX}
                   type: DirectoryOrCreate
-    run: echo SHOULD_NOT_RUN
+    run: echo "rw-task-ran-$((40 + 2))"
     """
+
+# What the two tasks above print when they really run.
+ALLOW_ESCALATIONS_TASK_RAN = 'escalated-task-42'
+ALLOW_ESCALATIONS_RW_TASK_RAN = 'rw-task-ran-42'

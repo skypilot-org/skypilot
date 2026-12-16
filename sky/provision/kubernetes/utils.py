@@ -5834,7 +5834,7 @@ def _projected_token_volume_conflicts(
 
 # Points at the admin opt-in when what got rejected is allowlist-shaped.
 _ESCALATION_ALLOWLIST_HINT = (
-    ' An admin can permit specific of these fields in task pod_config by '
+    ' An admin can permit some of these fields in task pod_config by '
     'setting `kubernetes.allow_task_escalations` in the API server\'s own '
     'config.')
 
