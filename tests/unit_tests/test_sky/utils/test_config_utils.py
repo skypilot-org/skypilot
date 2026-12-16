@@ -2230,3 +2230,210 @@ def test_merge_k8s_configs_node_selector_terms_idempotent_relaunch():
     self_cfg = copy.deepcopy(after_first)
     config_utils.merge_k8s_configs(self_cfg, copy.deepcopy(after_first))
     assert self_cfg == after_first
+
+
+@pytest.mark.parametrize(
+    'key,override_value',
+    [
+        ('securityContext', {
+            'runAsUser': 1000
+        }),
+        ('env', [{
+            'name': 'FOO',
+            'value': 'bar'
+        }]),
+        ('tolerations', [{
+            'key': 'gpu'
+        }]),
+        ('imagePullSecrets', [{
+            'name': 'regcred'
+        }]),
+        ('nodeSelectorTerms', [{
+            'matchExpressions': [{
+                'key': 'gpu',
+                'operator': 'In',
+                'values': ['H100'],
+            }]
+        }]),
+        ('runtimeClassName', 'nvidia'),
+        ('securityContext', None),
+    ],
+    ids=[
+        'dict-over-null',
+        'keyed-list-over-null',
+        'appended-list-over-null',
+        'atomic-list-over-null',
+        'node-selector-terms-over-null',
+        'scalar-over-null',
+        'null-over-null',
+    ],
+)
+def test_merge_k8s_configs_overrides_null_base(key, override_value):
+    """A null base field is treated as absent and replaced by any override."""
+    base_config = {key: None}
+    override = {key: copy.deepcopy(override_value)}
+
+    config_utils.merge_k8s_configs(base_config, override)
+
+    assert base_config == {key: override_value}
+    if isinstance(override_value, (dict, list)):
+        assert base_config[key] is not override[key]
+
+
+def test_merge_k8s_configs_three_layer_clear_then_set():
+    """Clearing a field with null lets a later layer set a new value."""
+    base = {
+        'spec': {
+            'securityContext': {
+                'runAsUser': 0,
+                'fsGroup': 1000,
+            },
+            'tolerations': [{
+                'key': 'spot'
+            }],
+            'containers': [{
+                'name': 'ray-node',
+                'env': [{
+                    'name': 'OLD',
+                    'value': '0'
+                }],
+            }],
+        }
+    }
+    clear_layer = {
+        'spec': {
+            'securityContext': None,
+            'tolerations': None,
+            'containers': [{
+                'name': 'ray-node',
+                'env': None,
+            }],
+        }
+    }
+    task_layer = {
+        'spec': {
+            'securityContext': {
+                'runAsUser': 1000
+            },
+            'tolerations': [{
+                'key': 'gpu'
+            }],
+            'containers': [{
+                'name': 'ray-node',
+                'env': [{
+                    'name': 'NEW',
+                    'value': '1'
+                }],
+            }],
+        }
+    }
+
+    config_utils.merge_k8s_configs(base, clear_layer)
+    config_utils.merge_k8s_configs(base, task_layer)
+
+    assert base == task_layer
+
+
+def test_recursive_update_k8s_config_null_values():
+    """Null kubernetes/pod_config/custom_metadata values do not crash merge."""
+    # Clearing pod_config and custom_metadata with null.
+    base = config_utils.Config({
+        'kubernetes': {
+            'pod_config': {
+                'metadata': {
+                    'labels': {
+                        'a': '1'
+                    }
+                }
+            },
+            'custom_metadata': {
+                'labels': {
+                    'b': '2'
+                }
+            },
+        }
+    })
+    assert base.get_nested(
+        ('kubernetes', 'pod_config'),
+        default_value='missing',
+        override_configs={'kubernetes': {
+            'pod_config': None
+        }}) is None
+    assert base.get_nested(
+        ('kubernetes', 'custom_metadata'),
+        default_value='missing',
+        override_configs={'kubernetes': {
+            'custom_metadata': None
+        }}) is None
+
+    # Overriding a null pod_config / custom_metadata with a dict.
+    null_pod_base = config_utils.Config(
+        {'kubernetes': {
+            'pod_config': None,
+            'custom_metadata': None,
+        }})
+    pod_override = {'metadata': {'labels': {'a': '1'}}}
+    assert null_pod_base.get_nested(
+        ('kubernetes', 'pod_config'),
+        default_value=None,
+        override_configs={'kubernetes': {
+            'pod_config': pod_override
+        }}) == pod_override
+    assert null_pod_base.get_nested(('kubernetes', 'custom_metadata'),
+                                    default_value=None,
+                                    override_configs={
+                                        'kubernetes': {
+                                            'custom_metadata': {
+                                                'labels': {
+                                                    'b': '2'
+                                                }
+                                            }
+                                        }
+                                    }) == {
+                                        'labels': {
+                                            'b': '2'
+                                        }
+                                    }
+
+    # Clearing kubernetes with null and overriding a null kubernetes block.
+    k8s_base = config_utils.Config({'kubernetes': {'namespace': 'prod'}})
+    assert k8s_base.get_nested(('kubernetes',),
+                               default_value='missing',
+                               override_configs={'kubernetes': None}) is None
+
+    null_k8s_base = config_utils.Config({'kubernetes': None})
+    assert null_k8s_base.get_nested(
+        ('kubernetes', 'namespace'),
+        default_value=None,
+        override_configs={'kubernetes': {
+            'namespace': 'dev'
+        }}) == 'dev'
+
+
+def test_merge_k8s_configs_node_selector_terms_null_base_field():
+    """A null non-list field in a base nodeSelectorTerm can be overridden."""
+    gpu = {'key': 'gpu', 'operator': 'In', 'values': ['H100']}
+    zone = {'key': 'zone', 'operator': 'In', 'values': ['us-west-2a']}
+    base_cfg = {
+        'nodeSelectorTerms': [{
+            'matchExpressions': [gpu],
+            'extra': None,
+        }]
+    }
+    override_cfg = {
+        'nodeSelectorTerms': [{
+            'matchExpressions': [zone],
+            'extra': {
+                'k': 'v'
+            },
+        }]
+    }
+
+    config_utils.merge_k8s_configs(base_cfg, override_cfg)
+
+    assert base_cfg['nodeSelectorTerms'] == [{
+        'matchExpressions': [gpu, zone],
+        'extra': {
+            'k': 'v'
+        },
+    }]
