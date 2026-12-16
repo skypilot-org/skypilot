@@ -620,7 +620,9 @@ def _stdout_to_stderr() -> Generator[typing.TextIO, None, None]:
     hold the original sys.stdout object. Yields a stream to the original
     stdout.
     """
-    streams = [s for s in (sys.stdout, sys.__stdout__) if s is not None]
+    streams = [
+        s for s in (sys.stdout, sys.__stdout__, sys.stderr) if s is not None
+    ]
     for stream in streams:
         stream.flush()
     saved_stdout_fd = os.dup(1)
@@ -2934,42 +2936,54 @@ def queue(clusters: List[str],
           output_format: str = 'table'):
     # NOTE(dev): Keep the docstring consistent between the Python API and CLI.
     """Show the job queue for cluster(s)."""
-    if output_format != flags.OUTPUT_FORMAT_JSON:
+    json_output = output_format == flags.OUTPUT_FORMAT_JSON
+    # Reserve stdout for the result even when another cluster fails or the
+    # API sends progress logs. Keep those diagnostics visible on stderr.
+    output_stream = (typing.cast(io.TextIOBase, sys.stderr)
+                     if json_output else None)
+    if not json_output:
         click.secho('Fetching and parsing job queue...', fg='cyan')
-    if not clusters:
-        cluster_records = _get_cluster_records_and_set_ssh_config(
-            None, all_users=all_users)
-        clusters = [cluster['name'] for cluster in cluster_records]
 
     unsupported_clusters = []
-    logger.info(f'Fetching job queue for: {", ".join(clusters)}')
     job_tables = {}
     job_records: Dict[str, list] = {}
 
     def _get_job_queue(cluster):
         try:
-            job_table = sdk.stream_and_get(
-                sdk.queue(cluster, skip_finished, all_users))
+            job_table = sdk.stream_and_get(sdk.queue(cluster, skip_finished,
+                                                     all_users),
+                                           output_stream=output_stream)
         except (RuntimeError, exceptions.CommandError, ValueError,
                 exceptions.NotSupportedError, exceptions.ClusterNotUpError,
                 exceptions.CloudUserIdentityError,
                 exceptions.ClusterOwnerIdentityMismatchError) as e:
             if isinstance(e, exceptions.NotSupportedError):
                 unsupported_clusters.append(cluster)
-            click.echo(f'{colorama.Fore.YELLOW}Failed to get the job queue for '
-                       f'cluster {cluster!r}.{colorama.Style.RESET_ALL}\n'
-                       f'  {common_utils.format_exception(e)}')
+            click.echo(
+                f'{colorama.Fore.YELLOW}Failed to get the job queue for '
+                f'cluster {cluster!r}.{colorama.Style.RESET_ALL}\n'
+                f'  {common_utils.format_exception(e)}',
+                err=json_output)
             return
-        if output_format == flags.OUTPUT_FORMAT_JSON:
+        if json_output:
             job_records[cluster] = [
                 r.model_dump(mode='json') for r in job_table
             ]
         else:
             job_tables[cluster] = table_utils.format_job_queue(job_table)
 
-    subprocess_utils.run_in_parallel(_get_job_queue, clusters)
+    # SDK startup and local SSH setup also write progress outside the request
+    # stream. Route those diagnostics before starting any SDK calls.
+    with _stdout_to_stderr() if json_output else contextlib.nullcontext():
+        if not clusters:
+            cluster_records = _get_cluster_records_and_set_ssh_config(
+                None, all_users=all_users, output_stream=output_stream)
+            clusters = [cluster['name'] for cluster in cluster_records]
+        if not json_output:
+            logger.info(f'Fetching job queue for: {", ".join(clusters)}')
+        subprocess_utils.run_in_parallel(_get_job_queue, clusters)
 
-    if output_format == flags.OUTPUT_FORMAT_JSON:
+    if json_output:
         click.echo(json.dumps(job_records, indent=2))
         return
 
