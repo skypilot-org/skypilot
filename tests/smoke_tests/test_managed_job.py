@@ -1951,6 +1951,79 @@ def test_managed_jobs_logs_sync_down(generic_cloud: str):
     smoke_tests_utils.run_one_test(test)
 
 
+@pytest.mark.kubernetes
+@pytest.mark.managed_jobs
+@pytest.mark.no_remote_server
+@pytest.mark.no_dependency  # Restarts the API server.
+def test_managed_jobs_allow_task_escalations_after_submit():
+    """A job submitted before the admin opts in runs once the admin does.
+
+    The job's launches are refused, so it stays PENDING and retries. In
+    consolidation mode the controller reads the server's current config, so
+    the retry after the opt-in launches it. A dedicated controller only has
+    the job's submit-time config, so there the job is resubmitted.
+    """
+    name = smoke_tests_utils.get_cluster_name()
+    task = smoke_tests_utils.write_task_yaml(
+        smoke_tests_utils.ALLOW_ESCALATIONS_TASK)
+    restart, restore, cleanup = (
+        smoke_tests_utils.restart_api_server_with_kubernetes_config(
+            smoke_tests_utils.ALLOW_ESCALATIONS_OPT_IN))
+
+    def submit(job_name: str) -> str:
+        return (f'sky jobs launch -n {job_name} --infra kubernetes '
+                f'{smoke_tests_utils.LOW_RESOURCE_ARG} -y -d {task}')
+
+    def show_controller(job_name: str) -> str:
+        return (f'sky jobs logs --controller -n {job_name} --no-follow | '
+                'tail -40')
+
+    wait_pending = (
+        smoke_tests_utils.
+        get_cmd_wait_until_managed_job_status_contains_matching_job_name(
+            job_name=name,
+            job_status=[sky.ManagedJobStatus.PENDING],
+            timeout=300))
+    if smoke_tests_utils.server_side_is_consolidation_mode():
+        # The same job picks the opt-in up on its next retry.
+        final = name
+        after_opt_in = restart
+    else:
+        # Resubmitted under its own name, so `-n` stays unambiguous.
+        final = f'{name}-2'
+        after_opt_in = (f'{restart} && sky jobs cancel -y -n {name} && '
+                        f'{submit(final)}')
+    wait_succeeded = (
+        smoke_tests_utils.
+        get_cmd_wait_until_managed_job_status_contains_matching_job_name(
+            job_name=final,
+            job_status=[sky.ManagedJobStatus.SUCCEEDED],
+            timeout=900))
+    test = smoke_tests_utils.Test(
+        'managed_jobs_allow_task_escalations_after_submit',
+        [
+            submit(name),
+            wait_pending,
+            # The controller's launch is refused by the task check, and it
+            # retries. A dedicated controller first has to come up itself.
+            'for i in $(seq 1 60); do '
+            f'{show_controller(name)} | grep -q "allow_task_escalations" '
+            '&& break; sleep 10; done; '
+            f'{show_controller(name)} | grep "allow_task_escalations"',
+            after_opt_in,
+            f'( {wait_succeeded} ) || {{ {show_controller(final)}; false; }}',
+        ],
+        f'sky jobs cancel -y -n {name}; sky jobs cancel -y -n {final}; '
+        f'{restore}',
+        env=smoke_tests_utils.LOW_CONTROLLER_RESOURCE_ENV,
+        timeout=30 * 60)
+    try:
+        smoke_tests_utils.run_one_test(test)
+        cleanup()
+    finally:
+        os.unlink(task)
+
+
 # Only run this test on Kubernetes since this test relies on kubernetes.pod_config
 @pytest.mark.kubernetes
 @pytest.mark.managed_jobs
