@@ -615,6 +615,8 @@ class Kubernetes(clouds.Cloud):
                 resources.cluster_config_overrides)
         for resources in task.resources:
             cls.check_resources_no_fixed_service_account(resources)
+        for resources in task.resources:
+            cls._refuse_cross_layer_rw_mounts(resources)
         errors = []
         for resources in task.resources:
             try:
@@ -625,6 +627,27 @@ class Kubernetes(clouds.Cloud):
             return
         if errors:
             raise errors[0]
+
+    @classmethod
+    def _refuse_cross_layer_rw_mounts(
+            cls, resources: 'resources_lib.Resources') -> None:
+        """Raises if the client config and the task override together would
+        mount a read-only allowlist prefix read-write, in any context the
+        resources may land on (pinned to another cloud: none)."""
+        if resources.cloud is not None and not isinstance(
+                resources.cloud, Kubernetes):
+            return
+        if isinstance(resources.cloud, clouds.SSH):
+            return
+        if resources.region is not None:
+            contexts: List[Optional[str]] = [resources.region]
+        else:
+            try:
+                contexts = list(cls.existing_allowed_contexts()) or [None]
+            except Exception:  # pylint: disable=broad-except
+                return
+        kubernetes_utils.check_task_pod_config_no_cross_layer_rw_mounts(
+            resources.cluster_config_overrides, contexts)
 
     @classmethod
     def check_resources_keep_server_none(

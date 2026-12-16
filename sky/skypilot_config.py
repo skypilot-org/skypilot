@@ -1156,6 +1156,45 @@ def get_server_allowed_contexts(workspace: str) -> Any:
         ('workspaces', workspace, 'kubernetes', 'allowed_contexts'), None)
 
 
+def get_current_server_region_config(cloud: str,
+                                     keys: Tuple[str, ...],
+                                     region: Optional[str] = None) -> Any:
+    """Like ``get_server_region_config``, from the server's CURRENT config.
+
+    The loaded config during a request is that request's own (a consolidated
+    jobs or serve controller replays each job's submit-time config file), so
+    a key an admin set after the job was submitted would be invisible to it.
+    This reads the server's own config file as it is now, the way
+    ``get_server_allowed_contexts`` does, so such a job picks the change up
+    on its next retry.
+
+    The decision is by config SOURCE, not by config mode: a consolidated
+    controller also runs its launches in internal mode (the local API
+    server keeps ``SKYPILOT_CONFIG``), yet it can read the server's own
+    config, so it gets the live read — a revocation reaches retrying jobs.
+    Only when the process has no server config source at all (a dedicated
+    controller: its shipped job config is a separate file, not
+    ``~/.sky/config.yaml``) does this fall back to the loaded config, the
+    shipped one, which is server-owned (client-set server-only keys are
+    stripped at submission). A job submitted before an opt-in still needs a
+    resubmit on a dedicated controller.
+
+    Off-server this reads the same file the loaded config came from, so it
+    changes nothing for local use.
+    """
+    server = _load_server_config()
+    if server is None or (server[2] is None and not server[1]):
+        return config_utils.get_cloud_config_value_from_dict(
+            dict_config=_get_loaded_config(),
+            cloud=cloud,
+            keys=keys,
+            region=region)
+    return config_utils.get_cloud_config_value_from_dict(dict_config=server[1],
+                                                         cloud=cloud,
+                                                         keys=keys,
+                                                         region=region)
+
+
 def _with_server_allowed_contexts(
         config: config_utils.Config) -> config_utils.Config:
     """Replaces each workspace's kubernetes.allowed_contexts with the server's
@@ -1353,18 +1392,21 @@ def override_skypilot_config(
             (cloud_name, 'ssh_proxy_command'), default_value=None):
             disallowed_diff_keys.append(f'{cloud_name}.ssh_proxy_command')
     if not from_loopback:
-        # The per-context form of ('kubernetes', 'auto_mounts') above.
+        # The per-context forms of ('kubernetes', 'auto_mounts') and
+        # ('kubernetes', 'allow_task_escalations') above.
         context_configs = override_configs.get_nested(
             ('kubernetes', 'context_configs'), default_value=None)
         if not isinstance(context_configs, dict):
             # Malformed; the schema check below reports it.
             context_configs = {}
         for context_name in context_configs:
-            key = ('kubernetes', 'context_configs', context_name, 'auto_mounts')
-            value = override_configs.pop_nested(key, default_value=None)
-            if (value is not None and value != original_config.get_nested(
-                    key, default_value=None)):
-                disallowed_diff_keys.append('.'.join(key))
+            for context_key in ('auto_mounts', 'allow_task_escalations'):
+                key = ('kubernetes', 'context_configs', context_name,
+                       context_key)
+                value = override_configs.pop_nested(key, default_value=None)
+                if (value is not None and value != original_config.get_nested(
+                        key, default_value=None)):
+                    disallowed_diff_keys.append('.'.join(key))
     # Only warn if there is a diff in disallowed override keys, as the client
     # use the same config file when connecting to a local server.
     if disallowed_diff_keys:
