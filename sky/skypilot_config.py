@@ -1166,13 +1166,24 @@ def get_current_server_region_config(cloud: str,
     a key an admin set after the job was submitted would be invisible to it.
     This reads the server's own config file as it is now, the way
     ``get_server_allowed_contexts`` does, so such a job picks the change up
-    on its next retry. A controller on its own cluster cannot read the main
-    server's config; callers whose decision must travel with such a
-    controller should document that.
+    on its next retry.
+
+    In internal config mode (a dedicated controller, whose config file is
+    the one shipped with the job) the main server's current config is not
+    reachable: the shipped config is itself server-owned, so that is what
+    is read instead. A job submitted before an opt-in still needs a
+    resubmit there.
 
     Off-server this reads the same file the loaded config came from, so it
     changes nothing for local use.
     """
+    mode, _ = _config_mode()
+    if mode == 'internal':
+        return config_utils.get_cloud_config_value_from_dict(
+            dict_config=_get_loaded_config(),
+            cloud=cloud,
+            keys=keys,
+            region=region)
     server = _load_server_config()
     if server is None:
         return None

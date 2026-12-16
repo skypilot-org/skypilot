@@ -8708,3 +8708,114 @@ def test_get_kubeconfig_text_for_context_kubectl_missing(tmp_path, monkeypatch):
 
     with pytest.raises(RuntimeError, match='Failed to get kubeconfig text'):
         utils._get_kubeconfig_text_for_context('ctx')
+
+
+def test_allowlist_internal_config_mode_uses_the_shipped_config(
+        tmp_path, monkeypatch):
+    """A dedicated controller reads the config shipped with the job.
+
+    In internal config mode (SKYPILOT_CONFIG pointing at the shipped file)
+    the main server's current config is unreachable; the shipped config is
+    itself server-owned, so the allowlist comes from it — a fresh
+    submission with approved settings launches. (Regression test for the
+    dedicated-controller miss.)
+    """
+    shipped = {
+        'kubernetes': {
+            'context_configs': {
+                'ctx-a': {
+                    'allow_task_escalations': {
+                        'run_as_user_zero': True
+                    }
+                },
+            },
+        },
+    }
+    shipped_path = tmp_path / 'shipped-config.yaml'
+    shipped_path.write_text(yaml.safe_dump(shipped))
+    monkeypatch.setenv(skypilot_config.ENV_VAR_SKYPILOT_CONFIG,
+                       str(shipped_path))
+    skypilot_config.reload_config()
+    try:
+        allowlist = utils.get_task_escalation_allowlist('kubernetes', 'ctx-a')
+        assert allowlist.run_as_user_zero is True
+    finally:
+        monkeypatch.delenv(skypilot_config.ENV_VAR_SKYPILOT_CONFIG)
+        skypilot_config.reload_config()
+
+
+def test_override_read_only_volume_cannot_mount_rw_after_merge(
+        allowlist_server_config):
+    """A read-only-prefix volume the override introduces must stay
+    read-only in the MERGED spec: the mount can come from a layer the
+    override alone cannot see (the server-global pod_config), and the
+    merge runs after the per-layer checks."""
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            # The server-global pod_config mounts the volume the task is
+            # about to introduce, read-write.
+            'pod_config': {
+                'spec': {
+                    'containers': [{
+                        'name': 'ray-node',
+                        'volumeMounts': [{
+                            'name': 'nccl',
+                            'mountPath': '/nccl'
+                        }]
+                    }]
+                }
+            },
+            'context_configs': {
+                'ctx-a': {
+                    'allow_task_escalations': {
+                        'host_path_prefixes': ['/etc/nccl']
+                    }
+                },
+            },
+        },
+    })
+    override = {
+        'kubernetes': {
+            'pod_config': {
+                'spec': {
+                    'volumes': [{
+                        'name': 'nccl',
+                        'hostPath': {
+                            'path': '/etc/nccl/topo.xml'
+                        }
+                    }]
+                }
+            }
+        }
+    }
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='read-write'):
+        utils.resolve_effective_pod_config(override, context='ctx-a')
+    # With the server's mount read-only, the same override passes.
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            'pod_config': {
+                'spec': {
+                    'containers': [{
+                        'name': 'ray-node',
+                        'volumeMounts': [{
+                            'name': 'nccl',
+                            'mountPath': '/nccl',
+                            'readOnly': True
+                        }]
+                    }]
+                }
+            },
+            'context_configs': {
+                'ctx-a': {
+                    'allow_task_escalations': {
+                        'host_path_prefixes': ['/etc/nccl']
+                    }
+                },
+            },
+        },
+    })
+    merged = utils.resolve_effective_pod_config(override, context='ctx-a')
+    assert merged['spec']['volumes'][0]['name'] == 'nccl'
