@@ -839,3 +839,20 @@ def test_explicit_fractional_instance_type_with_whole_only_source(claims):
             assert (result.acc_type, result.acc_count) == ('ACCEL', 1)
     finally:
         plugin_extensions.AcceleratorSource.unregister()
+
+
+@pytest.mark.parametrize('acc_type,acc_count', [('H100', 0.5), ('ACCEL', 0.5),
+                                                ('H100', 1.5), ('ACCEL', 2)])
+def test_accelerator_share_with_whole_only_source(whole_only_source, acc_type,
+                                                  acc_count):
+    """Default CPUs and memory scale as with no source: a whole-only source
+    lists no parts, so it does not size a request, even in a context it lists
+    a whole accelerator of that name in."""
+    del whole_only_source
+    with mock.patch.object(kubernetes.Kubernetes,
+                           'existing_allowed_contexts',
+                           return_value=[_CONTEXT]), \
+            mock.patch.object(kubernetes_utils, 'get_kubernetes_nodes',
+                              return_value=[_WHOLE_H100_NODE, _ACCEL_NODE]):
+        assert kubernetes.Kubernetes._accelerator_share(acc_type,
+                                                        acc_count) == acc_count

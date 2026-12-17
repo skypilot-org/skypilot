@@ -1091,8 +1091,12 @@ class Kubernetes(clouds.Cloud):
         """Returns the number of whole accelerators acc_type:acc_count
         amounts to in the first allowed context an AcceleratorSource
         resolves it in, e.g. 0.5 for two parts that are each a quarter of
-        an accelerator, or acc_count if no source resolves it."""
-        if not plugin_extensions.AcceleratorSource.is_registered():
+        an accelerator, or acc_count if no source resolves it.
+
+        A source that serves no fractions lists only whole accelerators, so
+        it resolves no shares: acc_count is used as with no source.
+        """
+        if not plugin_extensions.AcceleratorSource.serves_fractions():
             return acc_count
         for context in cls.existing_allowed_contexts(silent=True):
             try:
