@@ -1,10 +1,11 @@
 """Utilities for streaming logs from response."""
 
 import asyncio
+import codecs
 import collections
 import pathlib
 import random
-from typing import Any, AsyncGenerator, Deque, List, Optional, Set
+from typing import Any, AsyncGenerator, Deque, List, Optional, Set, Union
 import zlib
 
 import aiofiles
@@ -12,6 +13,7 @@ import fastapi
 
 from sky import global_user_state
 from sky import sky_logging
+from sky.server import log_pipe as log_pipe_lib
 from sky.server.requests import requests as requests_lib
 from sky.utils import common_utils
 from sky.utils import message_utils
@@ -228,7 +230,8 @@ async def log_streamer(
     tail: Optional[int] = None,
     follow: bool = True,
     cluster_name: Optional[str] = None,
-    polling_interval: float = DEFAULT_POLL_INTERVAL
+    polling_interval: float = DEFAULT_POLL_INTERVAL,
+    log_pipe: Optional[log_pipe_lib.LogPipe] = None,
 ) -> AsyncGenerator[str, None]:
     """Streams the logs of a request, and never dies silently doing it.
 
@@ -246,7 +249,7 @@ async def log_streamer(
     try:
         async for chunk in _log_stream_chunks(request_id, log_path, plain_logs,
                                               tail, follow, cluster_name,
-                                              polling_interval):
+                                              polling_interval, log_pipe):
             # `bool(chunk)`, not True: `gzipped()` one layer up counts bytes
             # for the same decision, and an empty chunk would make the two
             # disagree -- a marker emitted here while gzip still saw nothing,
@@ -363,6 +366,7 @@ async def _log_stream_chunks(
     follow: bool,
     cluster_name: Optional[str],
     polling_interval: float,
+    log_pipe: Optional[log_pipe_lib.LogPipe],
 ) -> AsyncGenerator[str, None]:
     """Streams the logs of a request.
 
@@ -377,7 +381,25 @@ async def _log_stream_chunks(
         follow: Whether to follow the log file.
         cluster_name: The cluster name to check status for provision logs.
             If provided and cluster status is UP, streaming will terminate.
+        log_pipe: The pipe the request writes its logs to, if it does not
+            write them to ``log_path``. Closed when the stream ends.
     """
+    if log_pipe is not None:
+        try:
+            assert request_id is not None
+            async for chunk in wait_for_request_to_start(
+                    request_id,
+                    plain_logs=plain_logs,
+                    follow=follow,
+                    polling_interval=polling_interval):
+                yield chunk
+            async for chunk in _tail_log_file(log_pipe, request_id, plain_logs,
+                                              tail, follow, cluster_name,
+                                              polling_interval):
+                yield chunk
+        finally:
+            log_pipe.close()
+        return
 
     if request_id is not None:
         async for chunk in wait_for_request_to_start(
@@ -439,7 +461,8 @@ async def _stream_log_file(
 
 
 async def _tail_log_file(
-    f: aiofiles.threadpool.binary.AsyncBufferedReader,
+    f: Union[aiofiles.threadpool.binary.AsyncBufferedReader,
+             log_pipe_lib.LogPipe],
     request_id: Optional[str] = None,
     plain_logs: bool = False,
     tail: Optional[int] = None,
@@ -502,7 +525,11 @@ async def _tail_log_file(
         if not file_chunk:
             # Process any remaining incomplete line
             if incomplete_line:
-                line_str = incomplete_line.decode('utf-8', errors='replace')
+                # It can end within a character, the rest of which is still to
+                # come, e.g. if it filled up a pipe. Leave that for later.
+                decoder = codecs.getincrementaldecoder('utf-8')('replace')
+                line_str = decoder.decode(incomplete_line)
+                incomplete_line = decoder.getstate()[0]
                 if plain_logs:
                     is_payload, line_str = message_utils.decode_payload(
                         line_str, raise_for_mismatch=False)
@@ -512,7 +539,6 @@ async def _tail_log_file(
                 else:
                     buffer.append(line_str)
                     buffer_bytes += len(line_str.encode('utf-8'))
-                incomplete_line = b''
 
             # Avoid checking the status too frequently to avoid overloading the
             # DB.
@@ -555,6 +581,17 @@ async def _tail_log_file(
                     last_waiting_msg = None
                     status_check_interval.reset()
                 if req_status.status > requests_lib.RequestStatus.RUNNING:
+                    # The request may have written its last output after the
+                    # read above, and before it finished.
+                    last_output = incomplete_line + await f.read()
+                    for line_bytes in last_output.splitlines(keepends=True):
+                        line_str = line_bytes.decode('utf-8', errors='replace')
+                        if plain_logs:
+                            is_payload, line_str = message_utils.decode_payload(
+                                line_str, raise_for_mismatch=False)
+                            if is_payload:
+                                continue
+                        buffer.append(line_str)
                     if (req_status.status ==
                             requests_lib.RequestStatus.CANCELLED):
                         request_task = await requests_lib.get_request_async(
@@ -627,7 +664,11 @@ async def _tail_log_file(
                 idle_sleep = max(
                     _IDLE_READ_INTERVAL,
                     min(_WAITING_IDLE_READ_INTERVAL, until_next_check))
-            await asyncio.sleep(idle_sleep)
+            if isinstance(f, log_pipe_lib.LogPipe):
+                # A pipe is small: refill it as soon as it has been read.
+                await f.wait_readable(idle_sleep)
+            else:
+                await asyncio.sleep(idle_sleep)
             continue
 
         # Refresh the heartbeat time, this is a trivial optimization for
@@ -718,6 +759,7 @@ def stream_response_for_long_request(
     background_tasks: fastapi.BackgroundTasks,
     kill_request_on_disconnect: bool = True,
     discard_log_after_stream: bool = True,
+    log_pipe: Optional[log_pipe_lib.LogPipe] = None,
 ) -> fastapi.responses.StreamingResponse:
     """Stream the logs of a long request.
 
@@ -729,6 +771,9 @@ def stream_response_for_long_request(
 
     Args:
         discard_log_after_stream: Set False to keep the request log.
+        log_pipe: The pipe the request was started with, if any: the response
+            reads the output from it, and the request log stays empty. Only
+            if nothing else reads the request log, e.g. through /api/stream.
     """
     return stream_response(
         request_id,
@@ -737,6 +782,7 @@ def stream_response_for_long_request(
         polling_interval=LONG_REQUEST_POLL_INTERVAL,
         kill_request_on_disconnect=kill_request_on_disconnect,
         discard_log_after_stream=discard_log_after_stream,
+        log_pipe=log_pipe,
     )
 
 
@@ -747,6 +793,7 @@ def stream_response(
     polling_interval: float = DEFAULT_POLL_INTERVAL,
     kill_request_on_disconnect: bool = True,
     discard_log_after_stream: bool = False,
+    log_pipe: Optional[log_pipe_lib.LogPipe] = None,
 ) -> fastapi.responses.StreamingResponse:
 
     if kill_request_on_disconnect:
@@ -763,9 +810,17 @@ def stream_response(
     # Route through LogProvider.
     # pylint: disable=import-outside-toplevel
     from sky.server.requests import log_provider as lp
-    stream = lp.get_log_provider().log_stream(request_id=request_id,
-                                              log_path=logs_path,
-                                              polling_interval=polling_interval)
+    if log_pipe is not None:
+        # Not through the LogProvider: the request runs in this process.
+        stream = log_streamer(request_id,
+                              logs_path,
+                              polling_interval=polling_interval,
+                              log_pipe=log_pipe)
+    else:
+        stream = lp.get_log_provider().log_stream(
+            request_id=request_id,
+            log_path=logs_path,
+            polling_interval=polling_interval)
     if discard_log_after_stream:
         stream = _discard_log_after_stream(stream, request_id)
     return fastapi.responses.StreamingResponse(

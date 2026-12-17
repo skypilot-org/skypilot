@@ -53,6 +53,7 @@ from sky.server import common as server_common
 from sky.server import config as server_config
 from sky.server import constants as server_constants
 from sky.server import daemons
+from sky.server import log_pipe as log_pipe_lib
 from sky.server import metrics as metrics_lib
 from sky.server import plugins
 from sky.server import versions
@@ -1701,16 +1702,20 @@ def check_request_thread_executor_available() -> None:
 
 
 def execute_request_in_coroutine(
-        request: api_requests.Request) -> CoroutineTask:
+        request: api_requests.Request,
+        log_pipe: Optional[log_pipe_lib.LogPipe] = None) -> CoroutineTask:
     """Execute a request in current event loop.
 
     Args:
         request: The request to execute.
+        log_pipe: If given, the output of the request goes to this pipe
+            instead of its log file.
 
     Returns:
         A CoroutineTask handle to operate the background task.
     """
-    task = asyncio.create_task(_execute_request_coroutine(request))
+    task = asyncio.create_task(
+        _execute_request_coroutine(request, log_pipe=log_pipe))
     return CoroutineTask(task)
 
 
@@ -1730,6 +1735,18 @@ def _execute_with_config_override(func: Callable,
                                    group='request_execution'), \
             _caller_execution(request_id, caller, request_name, kind):
             return func(**kwargs)
+
+
+def _flush_after(func: Callable, stream: log_pipe_lib.PipeWriter) -> Callable:
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        try:
+            return func(*args, **kwargs)
+        finally:
+            stream.flush()
+
+    return wrapper
 
 
 def _caller_of(user_id: str,
@@ -1753,7 +1770,8 @@ def _caller_execution(request_id: str, caller: caller_usage.Caller,
 async def _execute_request_coroutine(
         request: api_requests.Request,
         ignore_return_value: bool = False,
-        on_executor_exhausted: Optional[Callable[[], Awaitable[None]]] = None):
+        on_executor_exhausted: Optional[Callable[[], Awaitable[None]]] = None,
+        log_pipe: Optional[log_pipe_lib.LogPipe] = None):
     """Execute a request in current event loop.
 
     Similar to _request_execution_wrapper, but executed as coroutine in current
@@ -1765,6 +1783,8 @@ async def _execute_request_coroutine(
         ignore_return_value: If True, the return value is not stored.
         on_executor_exhausted: Called instead of failing the request when the
             request thread executor has no free thread.
+        log_pipe: If given, the output of the request goes to this pipe
+            instead of its log file.
     """
     context.initialize()
     ctx = context.get()
@@ -1796,6 +1816,14 @@ async def _execute_request_coroutine(
     _maybe_observe_request_pending(request)
     # Redirect stdout and stderr to the request log path.
     original_output = ctx.redirect_log(request.log_path)
+    if log_pipe is not None:
+        # For a reader of the request log, e.g. `sky api logs`.
+        print('The output of this request is streamed to its client and not '
+              'stored.')
+        log_pipe.writer.is_canceled = ctx.is_canceled
+        ctx.redirect_to_pipe(log_pipe.writer)
+        # In the thread of the request, as it waits for the client.
+        func = _flush_after(func, log_pipe.writer)
     try:
         fut: asyncio.Future = context_utils.to_thread_with_executor(
             get_request_thread_executor(), _execute_with_config_override, func,
