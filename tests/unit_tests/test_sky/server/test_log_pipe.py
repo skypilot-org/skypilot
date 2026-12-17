@@ -191,6 +191,31 @@ async def test_waiting_for_output_does_not_spin(monkeypatch):
     assert time.monotonic() - started >= 0.19
 
 
+@pytest.mark.asyncio
+async def test_a_cancel_that_coincides_with_output_is_not_lost(monkeypatch):
+    """The client of a busy stream disconnects just as output arrives."""
+    pipe = log_pipe_lib.LogPipe()
+    loop = asyncio.get_running_loop()
+    on_readable = []
+    monkeypatch.setattr(loop, 'add_reader',
+                        lambda fd, callback: on_readable.append(callback))
+    monkeypatch.setattr(loop, 'remove_reader', lambda fd: None)
+
+    async def stream():
+        while True:
+            await pipe.wait_readable(10)
+
+    task = asyncio.create_task(stream())
+    while not on_readable:
+        await asyncio.sleep(0)
+
+    on_readable[0]()
+    loop.call_soon(task.cancel)
+
+    await asyncio.wait({task}, timeout=1)
+    assert task.cancelled()
+
+
 def test_an_unused_pipe_leaks_no_file_descriptors():
     if not os.path.isdir('/proc/self/fd'):
         pytest.skip('needs /proc')

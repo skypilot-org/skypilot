@@ -165,14 +165,22 @@ class LogPipe:
             # A pipe without a writer is always readable.
             await asyncio.sleep(timeout)
             return
+        # Not asyncio.wait_for(), which can lose a cancel that coincides with
+        # new output before Python 3.12. The client of a busy stream would then
+        # disconnect without ending it.
         loop = asyncio.get_running_loop()
-        readable = asyncio.Event()
-        loop.add_reader(self._read_fd, readable.set)
+        wake: asyncio.Future = loop.create_future()
+
+        def set_wake() -> None:
+            if not wake.done():
+                wake.set_result(None)
+
+        timer = loop.call_later(timeout, set_wake)
+        loop.add_reader(self._read_fd, set_wake)
         try:
-            await asyncio.wait_for(readable.wait(), timeout)
-        except asyncio.TimeoutError:
-            pass
+            await wake
         finally:
+            timer.cancel()
             loop.remove_reader(self._read_fd)
 
     def close(self) -> None:
