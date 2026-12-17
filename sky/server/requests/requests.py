@@ -44,6 +44,7 @@ from sky.server.requests.serializers import return_value_serializers
 from sky.skylet import constants as skylet_constants
 from sky.utils import asyncio_utils
 from sky.utils import common_utils
+from sky.utils import gc_utils
 from sky.utils import leader_election
 from sky.utils import ux_utils
 from sky.utils.db import db_utils
@@ -619,14 +620,21 @@ def list_requests_json(req_filter: 'RequestTaskFilter') -> bytes:
 
     Blocking; listings can run to many MB, so call it off the event loop.
     """
-    encoded = encode_requests(get_request_tasks(req_filter))
-    # Per row: one dump of the whole list holds the GIL, and so blocks the
-    # event loop, for tens of milliseconds.
-    return b''.join([
-        b'[', b','.join(
-            payload.model_dump_json().encode('utf-8') for payload in encoded),
-        b']'
-    ])
+    # A listing holds several objects per row until it is rendered, so with
+    # hundreds of thousands of rows automatic collection would keep walking
+    # them, holding the GIL, without freeing any.
+    with gc_utils.pause_collection():
+        encoded = encode_requests(get_request_tasks(req_filter))
+        # Per row: one dump of the whole list holds the GIL, and so blocks the
+        # event loop, for tens of milliseconds.
+        content = b''.join([
+            b'[', b','.join(payload.model_dump_json().encode('utf-8')
+                            for payload in encoded), b']'
+        ])
+        # Free the rows before collection resumes, so that the first
+        # collection after the pause does not have to walk them.
+        del encoded
+    return content
 
 
 def _update_request_row_fields(
