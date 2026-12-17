@@ -3815,6 +3815,13 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                 # from cluster_info.
                 handle.cached_cluster_info = cluster_info
                 handle.docker_user = cluster_info.docker_user
+                if provision_record.is_instance_just_booted(
+                        provision_record.head_instance_id):
+                    # A recorded tunnel was opened to the previous head. A
+                    # `kubectl port-forward` to a deleted pod keeps listening
+                    # until something connects to it, so the tunnel would
+                    # still look healthy to get_grpc_channel().
+                    handle.close_skylet_ssh_tunnel()
                 handle.update_cluster_ips(max_attempts=_FETCH_IP_MAX_ATTEMPTS,
                                           cluster_info=cluster_info)
                 handle.update_ssh_ports(max_attempts=_FETCH_IP_MAX_ATTEMPTS)
@@ -6175,7 +6182,8 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
             # store misleading timeouts).
             if isinstance(handle.launched_resources.cloud, clouds.Kubernetes):
                 hooks = k8s_cloud.cap_preemption_hook_timeouts(hooks)
-            if handle.is_grpc_enabled_with_flag:
+            use_legacy = not handle.is_grpc_enabled_with_flag
+            if not use_legacy:
                 request = autostopv1_pb2.SetAutostopRequest(
                     idle_minutes=idle_minutes_to_autostop,
                     backend=self.NAME,
@@ -6198,9 +6206,14 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                     request.clear_hooks = True
                 else:
                     request.hooks.extend(autostop_lib.hooks_to_protobuf(hooks))
-                backend_utils.invoke_skylet_with_retries(lambda: SkyletClient(
-                    handle.get_grpc_channel()).set_autostop(request))
-            else:
+                try:
+                    backend_utils.invoke_skylet_with_retries(
+                        lambda: SkyletClient(handle.get_grpc_channel()
+                                            ).set_autostop(request))
+                except exceptions.SKYLET_GRPC_FALLBACK_ERRORS as e:
+                    logger.debug(f'gRPC failed, falling back to SSH: {e}')
+                    use_legacy = True
+            if use_legacy:
                 code = autostop_lib.AutostopCodeGen.set_autostop(
                     idle_minutes_to_autostop, self.NAME, wait_for, down, hook,
                     hook_timeout, hooks)

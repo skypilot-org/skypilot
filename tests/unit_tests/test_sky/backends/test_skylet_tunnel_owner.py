@@ -1,17 +1,22 @@
 """Tests for per-host skylet tunnel bookkeeping."""
 import json
 import pickle
+import types
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
+import grpc
 import pytest
 import sqlalchemy
 from sqlalchemy import orm
 
+from sky import clouds
 from sky import global_user_state
 from sky.backends import backend_utils
+from sky.backends import cloud_vm_ray_backend
 from sky.backends.cloud_vm_ray_backend import CloudVmRayResourceHandle
 from sky.backends.cloud_vm_ray_backend import SSHTunnelInfo
+from sky.provision import common as provision_common
 from sky.skylet import constants
 from sky.utils import locks
 from sky.utils.db import db_utils
@@ -201,3 +206,93 @@ def test_cluster_tunnel_lock_id_is_per_owner(monkeypatch):
     lock_b = backend_utils.cluster_tunnel_lock_id(_CLUSTER)
     assert lock_a == f'{_CLUSTER}_host-a_ssh_tunnel'
     assert lock_a != lock_b
+
+
+@pytest.mark.parametrize('created,resumed,closed', [
+    (['head'], [], True),
+    ([], ['head'], True),
+    (['worker'], [], False),
+    ([], [], False),
+])
+def test_provisioning_a_new_head_closes_the_old_tunnel(fresh_db, monkeypatch,
+                                                       created, resumed,
+                                                       closed):
+    _as_owner(monkeypatch, 'host-a')
+    global_user_state.set_cluster_skylet_ssh_tunnel(_CLUSTER, 'host-a',
+                                                    (10000, 111))
+    handle = _handle()
+    record = provision_common.ProvisionRecord(provider_name='kubernetes',
+                                              region='ctx',
+                                              zone=None,
+                                              cluster_name=_CLUSTER,
+                                              head_instance_id='head',
+                                              resumed_instance_ids=resumed,
+                                              created_instance_ids=created)
+    provisioner = MagicMock(log_dir='/tmp')
+    provisioner.provision_with_retries.return_value = {
+        'provisioning_skipped': False,
+        'handle': handle,
+        'provision_record': record,
+        'resources_vars': {},
+    }
+    backend = cloud_vm_ray_backend.CloudVmRayBackend()
+    backend.register_info(dag=MagicMock(),
+                          optimize_target=MagicMock(),
+                          requested_features=set())
+    with patch.object(cloud_vm_ray_backend.lock_events,
+                      'DistributedLockEvent'), \
+            patch.object(cloud_vm_ray_backend.wheel_utils, 'build_sky_wheel',
+                         return_value=('w', 'h')), \
+            patch.object(cloud_vm_ray_backend, 'RetryingVmProvisioner',
+                         return_value=provisioner), \
+            patch.object(cloud_vm_ray_backend.provisioner,
+                         'post_provision_runtime_setup'), \
+            patch.object(backend, '_check_existing_cluster',
+                         return_value=MagicMock(prev_cluster_status=None)), \
+            patch.object(backend, '_update_after_cluster_provisioned'), \
+            patch.object(cloud_vm_ray_backend, 'usage_lib'), \
+            patch.object(handle, 'update_cluster_ips'), \
+            patch.object(handle, 'update_ssh_ports'), \
+            patch.object(handle, '_terminate_ssh_tunnel_process') as terminate:
+        backend._locked_provision('lock',
+                                  MagicMock(),
+                                  MagicMock(),
+                                  dryrun=False,
+                                  stream_logs=False,
+                                  cluster_name=_CLUSTER)
+
+    recorded = global_user_state.get_cluster_skylet_ssh_tunnel(
+        _CLUSTER, 'host-a')
+    if closed:
+        terminate.assert_called_once_with(SSHTunnelInfo(port=10000, pid=111))
+        assert recorded is None
+    else:
+        terminate.assert_not_called()
+        assert recorded == (10000, 111)
+
+
+class _RefusedError(grpc.RpcError):
+
+    def code(self):
+        return grpc.StatusCode.UNAVAILABLE
+
+    def details(self):
+        return 'ipv4:127.0.0.1:10000: Connection refused'
+
+
+def test_set_autostop_falls_back_to_ssh_when_skylet_is_unreachable():
+    handle = MagicMock()
+    handle.is_grpc_enabled_with_flag = True
+    handle.launched_resources = types.SimpleNamespace(cloud=clouds.AWS())
+    backend = cloud_vm_ray_backend.CloudVmRayBackend()
+    with patch.object(cloud_vm_ray_backend, 'SkyletClient') as client, \
+            patch.object(cloud_vm_ray_backend, 'global_user_state') as state, \
+            patch.object(backend, 'run_on_head',
+                         return_value=(0, '', '')) as run_on_head:
+        client.return_value.set_autostop.side_effect = _RefusedError()
+        backend.set_autostop(handle, 10, None, down=True)
+
+    run_on_head.assert_called_once()
+    assert 'set_autostop' in run_on_head.call_args.args[1]
+    state.set_cluster_autostop_value.assert_called_once_with(
+        handle.cluster_name, 10, True)
