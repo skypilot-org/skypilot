@@ -7,6 +7,7 @@ from typing import AsyncGenerator, Optional
 
 from sky import sky_logging
 from sky.server import constants as server_constants
+from sky.server import live_tail
 from sky.server import stream_utils
 
 logger = sky_logging.init_logger(__name__)
@@ -86,7 +87,12 @@ class LogProvider(abc.ABC):
         src_path = local_log_path(request_id, log_type)
         if not src_path.exists():
             return False
-        shutil.copy2(src_path, dest_path)
+        with open(src_path, 'rb') as src, open(dest_path, 'wb') as dest:
+            # Not the part a live tail freed: copied, it would take its full
+            # size on disk again.
+            live_tail.stored_from(src)
+            shutil.copyfileobj(src, dest, length=1024**2)
+        shutil.copystat(src_path, dest_path)
         return True
 
     def discard_log(self, request_id: str) -> None:

@@ -127,12 +127,18 @@ class SkyPilotContext(object):
                 pass
 
     def redirect_log(
-            self, log_file: Optional[pathlib.Path]) -> Optional[pathlib.Path]:
+        self,
+        log_file: Optional[pathlib.Path],
+        after_write: Optional[Callable[[int], None]] = None
+    ) -> Optional[pathlib.Path]:
         """Redirect the stdout and stderr of current context to a file.
 
         Args:
             log_file: The log file to redirect to. If None, the stdout and
             stderr will be restored to the original streams.
+            after_write: Called with the size of the log file after about every
+            8 MiB written to it, on the writing thread. It may block, to slow
+            down the writer.
 
         Returns:
             The old log file, or None if the stdout and stderr were not
@@ -144,6 +150,9 @@ class SkyPilotContext(object):
             self._log_file_handle = None
         else:
             self._log_file_handle = open(log_file, 'a', encoding='utf-8')
+            if after_write is not None:
+                self._log_file_handle = _ObservedFile(self._log_file_handle,
+                                                      after_write)
         self._log_file = log_file
         if original_log_handle is not None:
             original_log_handle.close()
@@ -455,6 +464,31 @@ def initialize(
     ) if base_context is not None else SkyPilotContext()
     _CONTEXT.set(new_context)
     return new_context
+
+
+class _ObservedFile:
+    """A text file that reports its size as it is written.
+
+    Everything but ``write`` is delegated to the file.
+    """
+    _REPORT_EVERY_CHARS = 8 * 1024**2
+
+    def __init__(self, file: TextIO, after_write: Callable[[int], None]):
+        self._file = file
+        self._after_write = after_write
+        self._unreported_chars = 0
+
+    def write(self, text: str) -> int:
+        written = self._file.write(text)
+        self._unreported_chars += len(text)
+        if self._unreported_chars >= self._REPORT_EVERY_CHARS:
+            self._unreported_chars = 0
+            self._file.flush()
+            self._after_write(os.fstat(self._file.fileno()).st_size)
+        return written
+
+    def __getattr__(self, attr: str):
+        return getattr(self._file, attr)
 
 
 class _ContextualStream:

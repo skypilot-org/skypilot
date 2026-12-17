@@ -53,6 +53,7 @@ from sky.server import common as server_common
 from sky.server import config as server_config
 from sky.server import constants as server_constants
 from sky.server import daemons
+from sky.server import live_tail
 from sky.server import metrics as metrics_lib
 from sky.server import plugins
 from sky.server import versions
@@ -1794,8 +1795,13 @@ async def _execute_request_coroutine(
     request_body = request.request_body
     caller = _caller_of(request.user_id, request_body)
     _maybe_observe_request_pending(request)
-    # Redirect stdout and stderr to the request log path.
-    original_output = ctx.redirect_log(request.log_path)
+    # Redirect stdout and stderr to the request log path. A log tail waits there
+    # for a response that reads the log too slowly.
+    log_path = request.log_path
+    original_output = ctx.redirect_log(
+        log_path,
+        after_write=lambda size: live_tail.wait_for_reader(
+            log_path, size, ctx.is_canceled))
     try:
         fut: asyncio.Future = context_utils.to_thread_with_executor(
             get_request_thread_executor(), _execute_with_config_override, func,

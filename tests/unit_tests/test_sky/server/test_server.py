@@ -226,10 +226,12 @@ async def test_validate():
 
 
 @pytest.mark.asyncio
-async def test_logs():
+@pytest.mark.parametrize('follow', [True, False])
+async def test_logs(follow):
     """Test the logs endpoint."""
     mock_cluster_job_body = mock.MagicMock()
     mock_cluster_job_body.cluster_name = 'test-cluster'
+    mock_cluster_job_body.follow = follow
     background_tasks = fastapi.BackgroundTasks()
 
     # Create an event to track when logs streaming starts
@@ -280,7 +282,8 @@ async def test_logs():
                                             mock.ANY,
                                             polling_interval=1,
                                             kill_request_on_disconnect=False,
-                                            discard_log_after_stream=True)
+                                            discard_log_after_stream=True,
+                                            free_sent_log=follow)
 
 
 @mock.patch('sky.utils.context_utils.hijack_sys_attrs')

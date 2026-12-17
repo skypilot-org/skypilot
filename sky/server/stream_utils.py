@@ -2,6 +2,7 @@
 
 import asyncio
 import collections
+import os
 import pathlib
 import random
 from typing import Any, AsyncGenerator, Deque, List, Optional, Set
@@ -12,6 +13,7 @@ import fastapi
 
 from sky import global_user_state
 from sky import sky_logging
+from sky.server import live_tail
 from sky.server.requests import requests as requests_lib
 from sky.utils import common_utils
 from sky.utils import message_utils
@@ -430,12 +432,40 @@ async def _stream_log_file(
                'server.\n')
         return
     try:
-        async for chunk in _tail_log_file(log_file, request_id, plain_logs,
-                                          tail, follow, cluster_name,
-                                          polling_interval):
+        async for chunk in _tail_log_file(log_file,
+                                          request_id,
+                                          plain_logs,
+                                          tail,
+                                          follow,
+                                          cluster_name,
+                                          polling_interval,
+                                          live=live_tail.current()):
             yield chunk
     finally:
         await log_file.close()
+
+
+async def _skip_freed_part(f: aiofiles.threadpool.binary.AsyncBufferedReader,
+                           offset: int) -> int:
+    """Moves a log file past a part that a live tail freed at ``offset``.
+
+    Returns the new position: ``offset`` if nothing was freed there, else the
+    start of the first whole line still stored.
+    """
+    try:
+        position = await f.seek(offset, os.SEEK_DATA)
+    except (OSError, ValueError, AttributeError):
+        # As in live_tail.stored_from.
+        return await f.seek(offset)
+    if position > offset:
+        # A block boundary, most likely inside a line.
+        position += len(await f.readline())
+    return position
+
+
+_FREED_PART_NOTICE = ('[SkyPilot] The earlier part of this log was already '
+                      'sent to another reader and is no longer stored on the '
+                      'API server.\n')
 
 
 async def _tail_log_file(
@@ -445,9 +475,18 @@ async def _tail_log_file(
     tail: Optional[int] = None,
     follow: bool = True,
     cluster_name: Optional[str] = None,
-    polling_interval: float = DEFAULT_POLL_INTERVAL
+    polling_interval: float = DEFAULT_POLL_INTERVAL,
+    live: Optional[live_tail.LiveTail] = None,
 ) -> AsyncGenerator[str, None]:
-    """Tail the opened log file, buffer the lines and flush in chunks."""
+    """Tail the opened log file, buffer the lines and flush in chunks.
+
+    If ``live`` is given, reports the progress to it, and frees the part of
+    the file already sent.
+    """
+    # Position in the file. Not maintained after a ``tail`` read.
+    read_bytes = await _skip_freed_part(f, 0)
+    if read_bytes > 0:
+        yield _FREED_PART_NOTICE
 
     if tail is not None:
         # Find last n lines of the log file. Do not read the whole file into
@@ -460,6 +499,7 @@ async def _tail_log_file(
             lines.append(line_str)
         for line_str in lines:
             yield line_str
+        live = None
 
     last_heartbeat_time = asyncio.get_event_loop().time()
     last_status_check_time = asyncio.get_event_loop().time()
@@ -484,6 +524,11 @@ async def _tail_log_file(
             buffer.clear()
             buffer_bytes = 0
             last_flush_time = asyncio.get_event_loop().time()
+        if live is not None:
+            # The consumer asked for the next chunk, so it has sent this one.
+            sent_bytes = read_bytes - len(incomplete_line)
+            if live.should_release(sent_bytes):
+                await asyncio.to_thread(live.release, sent_bytes)
 
     while True:
         # Sleep 0 to yield control to allow other coroutines to run,
@@ -499,6 +544,20 @@ async def _tail_log_file(
 
         # Read file in chunks for better I/O performance
         file_chunk: bytes = await f.read(_READ_CHUNK_SIZE)
+        if tail is None and live is None and file_chunk.startswith(b'\0'):
+            # Log text has no NUL bytes: most likely a live tail overtook this
+            # reader and freed what it was about to read.
+            position = await _skip_freed_part(f, read_bytes)
+            if position > read_bytes:
+                read_bytes = position
+                incomplete_line = b''
+                buffer.append(_FREED_PART_NOTICE)
+                buffer_bytes += len(_FREED_PART_NOTICE)
+                continue
+            await f.seek(read_bytes + len(file_chunk))
+        read_bytes += len(file_chunk)
+        if live is not None:
+            live.read_bytes = read_bytes
         if not file_chunk:
             # Process any remaining incomplete line
             if incomplete_line:
@@ -679,17 +738,22 @@ async def _tail_log_file(
 
 async def _discard_log_after_stream(
         stream: AsyncGenerator[str, None],
-        request_id: str) -> AsyncGenerator[str, None]:
+        request_id: str,
+        live_log_path: Optional[pathlib.Path] = None
+) -> AsyncGenerator[str, None]:
     """Yields from ``stream``, then discards the request's log.
 
     For a log tail the request log only bridges the tail and this response,
-    and holds a full copy of the tailed log.
+    and holds a full copy of the tailed log. If ``live_log_path`` is given,
+    the part already sent is freed while the stream is still open.
     """
     # log_provider imports this module, so this cannot be a top-level import.
     # pylint: disable=import-outside-toplevel
     from sky.server.requests import log_provider as lp
 
     async def close_and_discard() -> None:
+        if live_log_path is not None:
+            live_tail.stop(live_log_path)
         # Close first: ``stream`` holds the log file open, and an open fd keeps
         # its blocks allocated after the unlink. The unlink runs in a thread
         # because ~/.sky can be on the state volume, where it is a network
@@ -700,6 +764,8 @@ async def _discard_log_after_stream(
             await asyncio.to_thread(lp.get_log_provider().discard_log,
                                     request_id)
 
+    if live_log_path is not None:
+        live_tail.start(live_log_path)
     try:
         async for chunk in stream:
             yield chunk
@@ -718,6 +784,7 @@ def stream_response_for_long_request(
     background_tasks: fastapi.BackgroundTasks,
     kill_request_on_disconnect: bool = True,
     discard_log_after_stream: bool = True,
+    free_sent_log: bool = False,
 ) -> fastapi.responses.StreamingResponse:
     """Stream the logs of a long request.
 
@@ -729,6 +796,11 @@ def stream_response_for_long_request(
 
     Args:
         discard_log_after_stream: Set False to keep the request log.
+        free_sent_log: Also free the part of the request log already sent
+            while the response is open. For a tail that follows a running
+            job, which can stay open for days. Not for a tail that ends by
+            itself: a log download reads its request log a second time,
+            through /api/stream.
     """
     return stream_response(
         request_id,
@@ -737,6 +809,7 @@ def stream_response_for_long_request(
         polling_interval=LONG_REQUEST_POLL_INTERVAL,
         kill_request_on_disconnect=kill_request_on_disconnect,
         discard_log_after_stream=discard_log_after_stream,
+        free_sent_log=free_sent_log,
     )
 
 
@@ -747,6 +820,7 @@ def stream_response(
     polling_interval: float = DEFAULT_POLL_INTERVAL,
     kill_request_on_disconnect: bool = True,
     discard_log_after_stream: bool = False,
+    free_sent_log: bool = False,
 ) -> fastapi.responses.StreamingResponse:
 
     if kill_request_on_disconnect:
@@ -767,7 +841,10 @@ def stream_response(
                                               log_path=logs_path,
                                               polling_interval=polling_interval)
     if discard_log_after_stream:
-        stream = _discard_log_after_stream(stream, request_id)
+        stream = _discard_log_after_stream(
+            stream,
+            request_id,
+            live_log_path=logs_path if free_sent_log else None)
     return fastapi.responses.StreamingResponse(
         stream,
         media_type='text/plain',
