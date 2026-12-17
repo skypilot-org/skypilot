@@ -43,6 +43,9 @@ class ProfilingSFTTrainer(SFTTrainer):
 
             if checkpoint_path:
                 print(f"Resuming from checkpoint: {checkpoint_path}")
+                # Trainer.train() ignores args.resume_from_checkpoint, so
+                # pass the path, or training restarts from step 0.
+                resume_from_checkpoint = checkpoint_path
 
         return super().train(resume_from_checkpoint=resume_from_checkpoint,
                              *args,

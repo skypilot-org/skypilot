@@ -29,9 +29,13 @@ For more details on how to setup your cloud credentials see [SkyPilot docs](http
 sky check
 ```
 
+On Kubernetes, `disk_size` in the YAMLs (512 GB, or 1 TB for gpt-oss-120b) is requested as the pod's ephemeral storage. If your nodes have less, lower it with `--disk-size`, e.g. `sky launch ... --disk-size 200`.
+
 ### Configure checkpoint storage (Optional)
 
 Checkpoint storage is optional and only needed if you want to resume training from interruptions. By default, checkpoints are saved locally on the cluster in `/checkpoints`, and are deleted when the cluster is torn down.
+
+Multi-node runs (`gpt-oss-120b-sft.yaml`) need the bucket to resume: without it, each node keeps only its own shards of a checkpoint.
 
 To enable checkpoint persistence across cluster restarts, uncomment and configure the S3 bucket in the YAML files:
 
@@ -76,11 +80,16 @@ envs:
 num_nodes: 4
 
 setup: |
+  # Checkpoints go to /checkpoints. Create it when no bucket is mounted
+  # there, so the (non-root) task user can write to it.
+  [ -d /checkpoints ] || (sudo mkdir -p /checkpoints && sudo chown $(whoami) /checkpoints)
   conda install cuda -c nvidia
   uv venv ~/training --seed --python 3.10
   source ~/training/bin/activate
   uv pip install torch --index-url https://download.pytorch.org/whl/cu128
-  uv pip install "trl>=0.20.0" "peft>=0.17.0" "transformers>=4.55.0"
+  # Versions tested with sft/train.py. Newer releases have removed or
+  # changed training arguments it uses.
+  uv pip install "trl==1.14.2" "peft==0.21.3" "transformers==5.20.2"
   uv pip install deepspeed
   uv pip install git+https://github.com/huggingface/accelerate.git@c0a3aefea8aa5008a0fbf55b049bd3f0efa9cbf2
   uv pip install wandb
