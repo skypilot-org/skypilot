@@ -31,7 +31,7 @@ sky check
 
 ### Configure checkpoint storage (Optional)
 
-Checkpoint storage is optional and only needed if you want to resume training from interruptions. By default, checkpoints are saved locally on the cluster.
+Checkpoint storage is optional and only needed if you want to resume training from interruptions. By default, checkpoints are saved locally on the cluster in `/checkpoints`, and are deleted when the cluster is torn down.
 
 To enable checkpoint persistence across cluster restarts, uncomment and configure the S3 bucket in the YAML files:
 
