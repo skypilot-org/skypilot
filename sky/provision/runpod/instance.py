@@ -12,6 +12,11 @@ from sky.utils import status_lib
 from sky.utils import ux_utils
 
 POLL_INTERVAL = 5
+# A new pod is normally RUNNING with an SSH port within a few minutes (a large
+# image pull can take longer). Without a limit, a pod that never gets there
+# keeps run_instances() waiting forever while it bills. On timeout, the
+# provisioner tears the pods down and fails over.
+_WAIT_READY_TIMEOUT_SECONDS = 20 * 60
 QUERY_PORTS_TIMEOUT_SECONDS = 30
 # A pod in one of these states never becomes RUNNING again.
 _FAILED_STATUSES = ('EXITED', 'ERROR', 'TERMINATED')
@@ -137,6 +142,7 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
             head_instance_id = instance_id
 
     # Wait for instances to be ready.
+    wait_start = time.time()
     while True:
         instances = _filter_instances(cluster_name_on_cloud, None)
         failed_instances = {
@@ -157,6 +163,11 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
                     f'({ready_instance_cnt}/{config.count}).')
         if ready_instance_cnt == config.count:
             break
+        if time.time() - wait_start > _WAIT_READY_TIMEOUT_SECONDS:
+            raise TimeoutError(
+                f'Timed out after {_WAIT_READY_TIMEOUT_SECONDS}s waiting for '
+                f'RunPod pods of {cluster_name_on_cloud!r} to be RUNNING with '
+                f'an SSH port ({ready_instance_cnt}/{config.count} ready).')
 
         time.sleep(POLL_INTERVAL)
     assert head_instance_id is not None, 'head_instance_id should not be None'

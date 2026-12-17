@@ -123,6 +123,16 @@ class TestRunInstances:
         assert record.created_instance_ids == ['p2']
         assert record.head_instance_id == 'p2'
 
+    def test_times_out_when_ssh_port_never_appears(self, instances,
+                                                   monkeypatch):
+        # A RUNNING pod without an SSH port used to be waited on forever.
+        monkeypatch.setattr(runpod_instance.utils, 'launch',
+                            _launch_into(instances, 'p1', 'RUNNING'))
+        clock = iter(range(0, 10**6, 60))
+        monkeypatch.setattr(runpod_instance.time, 'time', lambda: next(clock))
+        with pytest.raises(TimeoutError, match='SSH port'):
+            runpod_instance.run_instances('RO', _CLUSTER, _CLUSTER, _config())
+
     def test_reuses_running_pod(self, instances, monkeypatch):
         launch = mock.Mock()
         monkeypatch.setattr(runpod_instance.utils, 'launch', launch)
