@@ -858,6 +858,7 @@ def tail_logs(
         tail=tail,
         tail_offset=tail_offset,
         task=task,
+        response_only=True,
     )
     response = server_common.make_authenticated_request(
         'POST',

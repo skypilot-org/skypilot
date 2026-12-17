@@ -78,6 +78,7 @@ from sky.server import daemons
 from sky.server import download_utils
 from sky.server import local_disk
 from sky.server import local_disk_gc
+from sky.server import log_pipe as log_pipe_lib
 from sky.server import loop_stall
 from sky.server import metrics
 from sky.server import middleware_utils
@@ -3143,7 +3144,9 @@ async def logs(
         request_cluster_name=cluster_job_body.cluster_name,
         auth_user=request.state.auth_user,
     )
-    task = executor.execute_request_in_coroutine(request_task)
+    log_pipe = log_pipe_lib.LogPipe()
+    task = executor.execute_request_in_coroutine(request_task,
+                                                 log_pipe=log_pipe)
     background_tasks.add_task(task.cancel)
     # TODO(zhwu): This makes viewing logs in browser impossible. We should adopt
     # the same approach as /stream.
@@ -3152,6 +3155,7 @@ async def logs(
         logs_path=request_task.log_path,
         background_tasks=background_tasks,
         kill_request_on_disconnect=False,
+        log_pipe=log_pipe,
     )
 
 
