@@ -112,7 +112,7 @@ class InfraInfo:
             # TODO(romilb): This is a workaround while we use the global
             # kubeconfig to store the ssh contexts.
             region = '/'.join(parts[1:]) if len(parts) >= 2 else None
-            if region:
+            if region and region != '*':
                 region = f'ssh-{region}'
             zone = None
         else:
@@ -165,7 +165,7 @@ class InfraInfo:
         # If the cloud is ssh, we remove the ssh- prefix from the region
         # TODO(romilb): This is a workaround while we use the global
         # kubeconfig to store the ssh contexts.
-        if region and region.startswith('ssh-'):
+        if cloud.lower() == 'ssh' and region and region.startswith('ssh-'):
             region = region[4:]
 
         # Build the parts list and filter out trailing wildcards
@@ -203,7 +203,10 @@ class InfraInfo:
             # Node Pools.
             # TODO(romilb): This is a workaround while we use the global
             # kubeconfig to store the ssh contexts.
-            region_or_zone = common_utils.removeprefix(self.region, 'ssh-')
+            if self.cloud.lower() == 'ssh':
+                region_or_zone = common_utils.removeprefix(self.region, 'ssh-')
+            else:
+                region_or_zone = self.region
 
         if region_or_zone is not None and truncate:
             region_or_zone = common_utils.truncate_long_string(
