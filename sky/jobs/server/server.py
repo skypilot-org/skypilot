@@ -6,6 +6,7 @@ import pathlib
 import fastapi
 
 from sky import sky_logging
+from sky.jobs import constants as managed_job_constants
 from sky.jobs import utils as managed_jobs_utils
 from sky.jobs.server import core
 from sky.server import download_utils
@@ -90,20 +91,28 @@ async def queue(
 
 
 def _is_unbounded_full_listing(body: payloads.JobsQueueV2Body) -> bool:
-    """Whether the request asks for every column of every user's jobs at once.
+    """Whether the request asks for every user's jobs with their stored files.
 
     With no field list the server returns every column, including each job's
-    stored task YAML, which is repeated on every task row. With no job ids
-    and no limit it does so for every matching job, and with all_users for
-    every user's. On a server with many multi-task jobs such a response is
-    tens of GiB, and building it can exhaust the API server's memory. Current
-    clients send a field list unless they ask for specific job ids, and page
-    their listings.
+    stored task YAML, which is repeated on every task row. A field list that
+    names the YAML returns it just the same. With no job ids and no limit the
+    response has it for every matching job, and with all_users for every
+    user's. On a server with many multi-task jobs such a response is tens of
+    GiB, and building it can exhaust the API server's memory. Current clients
+    send a field list without the YAML unless they ask for specific job ids,
+    and page their listings.
     """
+    if (not body.all_users or body.job_ids is not None or
+            body.limit is not None):
+        return False
     # An empty field list also returns every column (`get_managed_job_queue`
     # tests `if fields:`), so treat it like no field list.
-    return (body.all_users and not body.fields and body.job_ids is None and
-            body.limit is None)
+    if not body.fields:
+        return True
+    # Old dashboards name the YAML when they list the active jobs. Those are
+    # few next to the finished ones, so that listing is still allowed.
+    file_fields = managed_job_constants.FILE_CONTENT_MANAGED_JOB_FIELDS
+    return not body.skip_finished and not file_fields.isdisjoint(body.fields)
 
 
 @router.post('/queue/v2')
@@ -115,9 +124,11 @@ async def queue_v2(
     if _is_unbounded_full_listing(jobs_queue_body_v2):
         raise fastapi.HTTPException(
             status_code=400,
-            detail=('Listing all users\' managed jobs with every field '
-                    'requires job IDs or a limit. Pass a field list, job IDs '
-                    'or a limit, or upgrade the SkyPilot client.'))
+            detail=('Listing all users\' managed jobs with every field, or '
+                    'with a field that returns file contents such as '
+                    'user_yaml, requires job IDs or a limit. Leave those '
+                    'fields out, or pass job IDs or a limit. An old client '
+                    'may need an upgrade.'))
     needs_long = await _controller_refresh_need_long(jobs_queue_body_v2.refresh)
     await executor.schedule_request_async(
         request_id=request.state.request_id,
