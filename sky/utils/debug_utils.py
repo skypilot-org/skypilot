@@ -32,6 +32,7 @@ from sky.jobs import utils as managed_job_utils
 from sky.jobs.server import core as managed_jobs_core
 from sky.provision.kubernetes import debug as kubernetes_debug
 from sky.provision.kubernetes import utils as kubernetes_utils
+from sky.server import common as server_common
 from sky.server import constants as server_constants
 from sky.server import daemons
 from sky.server.requests import log_provider
@@ -952,8 +953,9 @@ def _dump_server_info(dump_dir: str,
     env = {}
     for k, v in sorted(os.environ.items()):
         if k.startswith(('SKYPILOT_', 'SKY_')):
-            env[k] = (bool(v)
-                      if k in debug_dump_helpers.SENSITIVE_ENV_VARS else v)
+            # For a credential, show only whether it is set.
+            env[k] = (bool(v) if debug_dump_helpers.is_sensitive_env_var(k) else
+                      server_common.redact_url_password(v))
     server_info['environment'] = env
 
     # Add cloud status (keyed by workspace name, each mapping cloud names

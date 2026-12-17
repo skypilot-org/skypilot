@@ -2339,6 +2339,23 @@ class TestSensitiveEnvVarRedaction:
         assert 'SKYPILOT_DB_CONNECTION_URI' in debug_dump_helpers.SENSITIVE_ENV_VARS
         assert 'SKYPILOT_INITIAL_BASIC_AUTH' in debug_dump_helpers.SENSITIVE_ENV_VARS
 
+    def test_redact_env_vars_by_name_and_url(self):
+        assert debug_dump_helpers.redact_env_vars({
+            'EXAMPLE_API_KEY': 'secret',
+            'example_password': 'secret',
+            'EXAMPLE_KEY_FILE': '/path/to/key',
+            'EXAMPLE_TOKENS_ENABLED': 'true',
+            'EXAMPLE_URL': 'https://user:secret@host/path',
+            'EXAMPLE_COUNT': 3,
+        }) == {
+            'EXAMPLE_API_KEY': '<redacted>',
+            'example_password': '<redacted>',
+            'EXAMPLE_KEY_FILE': '/path/to/key',
+            'EXAMPLE_TOKENS_ENABLED': 'true',
+            'EXAMPLE_URL': 'https://user:<redacted>@host/path',
+            'EXAMPLE_COUNT': 3,
+        }
+
     @mock.patch('sky.utils.debug_utils.sky_check.check', return_value={})
     @mock.patch('sky.utils.debug_utils.requests_lib.get_request',
                 return_value=None)
@@ -2350,6 +2367,9 @@ class TestSensitiveEnvVarRedaction:
             'SKYPILOT_DEBUG': '1',
             'SKYPILOT_DB_CONNECTION_URI': 'postgresql://secret@host/db',
             'SKY_NORMAL_VAR': 'visible',
+            'SKYPILOT_SERVER_EXAMPLE_KEY': 'secret-key',
+            'SKYPILOT_EXAMPLE_TOKEN': '',
+            'SKYPILOT_EXAMPLE_REDIS_URL': 'redis://user:secret-pw@host:6379/0',
         }
         with mock.patch.dict(os.environ, env_patch, clear=False):
             debug_utils._dump_server_info(str(tmp_path))
@@ -2362,6 +2382,11 @@ class TestSensitiveEnvVarRedaction:
         assert env['SKY_NORMAL_VAR'] == 'visible'
         # Sensitive var should be redacted to bool
         assert env['SKYPILOT_DB_CONNECTION_URI'] is True
+        # A credential that is not in SENSITIVE_ENV_VARS is known by its name.
+        assert env['SKYPILOT_SERVER_EXAMPLE_KEY'] is True
+        assert env['SKYPILOT_EXAMPLE_TOKEN'] is False
+        assert (env['SKYPILOT_EXAMPLE_REDIS_URL'] ==
+                'redis://user:<redacted>@host:6379/0')
 
     @mock.patch('sky.utils.debug_utils.requests_lib.get_request',
                 return_value=None)
