@@ -50,6 +50,18 @@ class RequestBackend(abc.ABC):
         """
         raise NotImplementedError
 
+    @contextlib.contextmanager
+    def claim_request(
+            self, request_id: str) -> Generator[Optional[Request], None, None]:
+        """``update_request`` for the executor that is about to run a request.
+
+        A backend shared by several API servers also yields None when another
+        server has taken the request over since this server dequeued it. The
+        caller must not run the request then.
+        """
+        with self.update_request(request_id) as request:
+            yield request
+
     async def update_if_status_async(self, request_id: str,
                                      from_statuses: List[RequestStatus],
                                      values: Dict[str, Any]) -> bool:

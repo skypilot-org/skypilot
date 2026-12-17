@@ -468,6 +468,24 @@ class SlowStartMultiprocess(multiprocess.Multiprocess):
                                               on_start=self.processes.append,
                                               should_exit=self.should_exit)
 
+    def handle_term(self) -> None:
+        self._stop_dequeuing()
+        super().handle_term()
+
+    def handle_int(self) -> None:
+        self._stop_dequeuing()
+        super().handle_int()
+
+    def _stop_dequeuing(self) -> None:
+        """Stop taking requests from a queue shared with other servers.
+
+        The request dispatchers run in this process, while the worker
+        processes block new submissions for themselves in
+        ``Server._graceful_shutdown``. A queue that only this server reads
+        ignores the flag, so its requests still drain.
+        """
+        state.set_block_requests(True)
+
     def terminate_all(self) -> None:
         """Wait init thread to finish before terminating all processes."""
         if self._init_thread is not None:

@@ -964,6 +964,15 @@ class RequestInterruptedError(Exception):
     pass
 
 
+class RequestTakenOverError(Exception):
+    """Raised in a request that another run of the same request replaced.
+
+    The request's record belongs to the other run, so the run that raises this
+    must end without writing to it.
+    """
+    pass
+
+
 class SkyletInternalError(Exception):
     """Raised when a Skylet internal error occurs."""
     pass
