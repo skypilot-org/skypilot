@@ -2011,7 +2011,9 @@ available_node_types:
               rdma/ib: 1
               {% endif %}
               {% if k8s_network_type == 'together' and k8s_resource_key is not none %}
-              nvidia.com/rdma_ib: {{accelerator_count}}
+              # nvidia.com/rdma_ib (SR-IOV plugin) or rdma/infiniband (RDMA shared
+              # plugin), whichever the nodes advertise.
+              {{ k8s_together_ib_resource_key | default('nvidia.com/rdma_ib', true) }}: {{accelerator_count}}
               {% endif %}
               {% if k8s_efa_count is not none %}
               vpc.amazonaws.com/efa: {{k8s_efa_count}}
@@ -2037,7 +2039,7 @@ available_node_types:
               rdma/ib: 1
               {% endif %}
               {% if k8s_network_type == 'together' %}
-              nvidia.com/rdma_ib: {{accelerator_count}}
+              {{ k8s_together_ib_resource_key | default('nvidia.com/rdma_ib', true) }}: {{accelerator_count}}
               {% endif %}
               {% if k8s_efa_count is not none %}
               vpc.amazonaws.com/efa: {{k8s_efa_count}}

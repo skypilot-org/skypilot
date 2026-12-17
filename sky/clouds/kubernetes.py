@@ -60,6 +60,16 @@ _SKYPILOT_SYSTEM_NAMESPACE = 'skypilot-system'
 
 AWS_EFA_RESOURCE_KEY = 'vpc.amazonaws.com/efa'
 
+# InfiniBand resources a Together AI node can advertise, depending on which
+# NVIDIA network-operator device plugin the cluster runs:
+# - SR-IOV device plugin (older clusters): one exclusive unit per HCA, so a
+#   pod requests one per GPU.
+# - RDMA shared device plugin (the default for newer clusters): shared units
+#   per node (63), and a pod holding any of them sees all of the node's HCAs.
+# Pods request one unit per GPU either way.
+TOGETHER_SRIOV_IB_RESOURCE_KEY = 'nvidia.com/rdma_ib'
+TOGETHER_SHARED_IB_RESOURCE_KEY = 'rdma/infiniband'
+
 # Cluster-autoscaler caps graceful pod termination at this many
 # seconds by default (--max-graceful-termination-sec=600). Rendering a
 # higher `terminationGracePeriodSeconds` doesn't extend the autoscaler's
@@ -1545,6 +1555,15 @@ class Kubernetes(clouds.Cloud):
                     f'No EFA interfaces detected on AWS nodes with '
                     f'accelerator {k8s_acc_label_key}, skipping enabling EFA.')
 
+        # InfiniBand resource Together AI pods request, one unit per GPU:
+        # nvidia.com/rdma_ib (SR-IOV device plugin) or rdma/infiniband (RDMA
+        # shared device plugin), whichever the nodes advertise.
+        k8s_together_ib_resource_key = None
+        if network_type == KubernetesHighPerformanceNetworkType.TOGETHER:
+            k8s_together_ib_resource_key = ((metadata or
+                                             {}).get('ib_resource_key') or
+                                            TOGETHER_SRIOV_IB_RESOURCE_KEY)
+
         # Multi-node EFA jobs must co-locate every replica in a single AZ: an
         # AWS EFA placement group is single-AZ, so pods that scatter across AZs
         # cannot form the fabric (NCCL degrades or fails to init). SkyPilot
@@ -1930,6 +1949,7 @@ class Kubernetes(clouds.Cloud):
                 (k8s_ha_storage_class_name),
             'k8s_max_run_duration_seconds': max_run_duration_seconds,
             'k8s_network_type': network_type.value,
+            'k8s_together_ib_resource_key': k8s_together_ib_resource_key,
             'k8s_context': context,
             # Uncached: a context can be re-pointed without a kubeconfig change.
             'k8s_cluster_uid':
@@ -2594,6 +2614,30 @@ class Kubernetes(clouds.Cloud):
             # Any catalog miss/parse issue -> degrade to no EFA (today's path).
             return None
 
+    @staticmethod
+    def _detect_together_ib_resource_key(nodes: List[Any]) -> str:
+        """InfiniBand resource the Together AI nodes advertise.
+
+        A Together cluster runs either the SR-IOV device plugin
+        (``nvidia.com/rdma_ib``) or the RDMA shared device plugin
+        (``rdma/infiniband``); clusters created since the shared plugin became
+        the default advertise only the latter, so a hard-coded
+        ``nvidia.com/rdma_ib`` request leaves the pod Pending. Prefers the
+        SR-IOV resource whenever a node advertises it, which keeps today's
+        request on existing clusters, and falls back to it when no node
+        advertises either (e.g. no GPU node is up yet).
+        """
+        saw_shared = False
+        for node in nodes:
+            allocatable = getattr(node.status, 'allocatable', None) or {}
+            if TOGETHER_SRIOV_IB_RESOURCE_KEY in allocatable:
+                return TOGETHER_SRIOV_IB_RESOURCE_KEY
+            if TOGETHER_SHARED_IB_RESOURCE_KEY in allocatable:
+                saw_shared = True
+        if saw_shared:
+            return TOGETHER_SHARED_IB_RESOURCE_KEY
+        return TOGETHER_SRIOV_IB_RESOURCE_KEY
+
     @classmethod
     def _detect_network_type(
         cls,
@@ -2626,7 +2670,8 @@ class Kubernetes(clouds.Cloud):
             A tuple of (network_type, metadata).
             - network_type: The detected high-performance network type
             - metadata: Optional dict with cloud-specific info
-              (e.g., {'instance_type': str, 'efa_count': int})
+              (e.g., {'instance_type': str, 'efa_count': int}, or
+              {'ib_resource_key': str} for Together AI)
         """
         # If network_tier is None or not BEST, return NONE
         if (network_tier is None or
@@ -2655,8 +2700,11 @@ class Kubernetes(clouds.Cloud):
                                 None)
                         if label_key.startswith('node-role.together.ai/'):
                             return (
-                                KubernetesHighPerformanceNetworkType.TOGETHER,
-                                None)
+                                KubernetesHighPerformanceNetworkType.TOGETHER, {
+                                    'ib_resource_key':
+                                        cls._detect_together_ib_resource_key(
+                                            nodes)
+                                })
                         # OCI OKE bare-metal GPU nodes provisioned in a
                         # dedicated RDMA capacity pool. The `rdma.*` label
                         # family is only set on RoCE-capable nodes; matching
