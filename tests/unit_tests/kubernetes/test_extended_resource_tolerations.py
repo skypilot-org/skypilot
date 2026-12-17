@@ -44,12 +44,31 @@ def _spec(*limits: Dict[str, Any],
         }), [], []),
         # A zero request is not a request.
         (_spec({'example.com/accel': 0}), [], []),
-        # The keys SkyPilot handles itself keep their own tolerations.
+        # Zero, with or without a unit, and invalid quantities are not
+        # requests.
+        (_spec({
+            'example.com/a': '0m',
+            'example.com/b': '0Gi',
+            'example.com/c': 'abc'
+        }), [], []),
+        (_spec({'cpu': '1'}, {'rdma/ib': '0m'},
+               init={'limits': {
+                   'example.com/accel': '0'
+               }}), [], []),
+        # The TPU key keeps its own toleration, which matches GKE's taint
+        # value.
+        (_spec({'google.com/tpu': 4}), [], []),
+        # A GPU key the pod already tolerates gets no second toleration...
         (_spec({
             'nvidia.com/gpu': 8,
-            'google.com/tpu': 4,
             'aws.amazon.com/neuron': 1
-        }), [], []),
+        }),
+         [_toleration('nvidia.com/gpu'),
+          _toleration('aws.amazon.com/neuron')], []),
+        # ...but one other than the context's default GPU key, which core
+        # tolerates, does.
+        (_spec({'nvidia.com/gpu': 1}), [_toleration('amd.com/gpu')
+                                       ], [_toleration('nvidia.com/gpu')]),
         # A resource only a sidecar or an init container requests.
         (_spec({'cpu': '1'}, {'rdma/ib': 1}), [], [_toleration('rdma/ib')]),
         (_spec({'cpu': '1'}, init={'limits': {

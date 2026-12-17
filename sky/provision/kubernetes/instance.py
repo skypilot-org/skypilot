@@ -2550,6 +2550,17 @@ def _tolerates_no_schedule(toleration: Any, key: str) -> bool:
     return toleration.get('key') in (None, '', key)
 
 
+def _is_positive_quantity(quantity: Any) -> bool:
+    """Whether quantity is a Kubernetes quantity above zero, e.g. not '0m'.
+
+    An invalid quantity is left to the API server's validation of the pod.
+    """
+    try:
+        return kubernetes.parse_quantity(str(quantity)) > 0
+    except (ValueError, TypeError, ArithmeticError):
+        return False
+
+
 def _extended_resource_tolerations(
         pod_spec: Dict[str, Any],
         existing_tolerations: List[Any]) -> List[Dict[str, Any]]:
@@ -2559,19 +2570,18 @@ def _extended_resource_tolerations(
     request that resource, as Kubernetes' ExtendedResourceToleration admission
     plugin assumes. This tolerates every extended resource (a name with a
     domain prefix, e.g. 'example.com/accel') that a container or init
-    container of pod_spec requests a nonzero quantity of, unless a toleration
-    in existing_tolerations already tolerates its NoSchedule taint. The keys
-    SkyPilot handles itself (GPU, TPU, Neuron) keep their own tolerations.
+    container of pod_spec requests a positive quantity of, unless a
+    toleration in existing_tolerations already tolerates its NoSchedule taint.
+    The TPU key keeps its own toleration, which matches GKE's TPU taint value.
     """
-    handled_keys = set(kubernetes_utils.get_handled_taint_keys())
     keys = set()
     for container in ((pod_spec.get('containers') or []) +
                       (pod_spec.get('initContainers') or [])):
         resources = container.get('resources') or {}
         for field in ('limits', 'requests'):
             for key, quantity in (resources.get(field) or {}).items():
-                if ('/' in key and key not in handled_keys and
-                        str(quantity).strip() not in ('', '0')):
+                if ('/' in key and key != kubernetes_utils.TPU_RESOURCE_KEY and
+                        _is_positive_quantity(quantity)):
                     keys.add(key)
     return [{
         'key': key,
