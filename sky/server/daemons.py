@@ -7,12 +7,14 @@ import sys
 import time
 from typing import Callable, Optional
 
+from sky import exceptions
 from sky import global_user_state
 from sky import sky_logging
 from sky import skypilot_config
 from sky.metrics import utils as metrics_lib
 from sky.server import constants as server_constants
 from sky.server.requests import request_names
+from sky.server.requests import storage as request_storage
 from sky.skylet import constants
 from sky.utils import annotations
 from sky.utils import common_utils
@@ -111,8 +113,45 @@ class InternalRequestDaemon:
             logger.exception(f'Error refreshing log level for {self.id}: {e}')
             return logging.DEBUG
 
+    def _check_not_taken_over(self,
+                              created_at: Optional[float]) -> Optional[float]:
+        """Raise if another run of this daemon has replaced this one.
+
+        Another API server that considers this one dead creates the request
+        again and runs it there, while this process is still alive.
+
+        Args:
+            created_at: ``created_at`` of the request this run belongs to, or
+                None on the first check.
+
+        Returns:
+            ``created_at`` to pass to the next check.
+
+        Raises:
+            exceptions.RequestTakenOverError: If this run was replaced.
+        """
+        # Imported here since sky.server.requests.requests imports this module.
+        # pylint: disable=import-outside-toplevel
+        from sky.server.requests import requests as requests_lib
+        try:
+            request = request_storage.get_request_backend().get_request(
+                self.id, fields=['status', 'pid', 'created_at'])
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f'Failed to check whether {self.id} was taken over: '
+                           f'{common_utils.format_exception(e)}')
+            return created_at
+        # Pids of servers on different hosts can be equal, so created_at is
+        # compared too.
+        if (request is None or
+                request.status != requests_lib.RequestStatus.RUNNING or
+                request.pid != os.getpid() or
+                created_at not in (None, request.created_at)):
+            raise exceptions.RequestTakenOverError(
+                f'{self.id} is no longer run by process {os.getpid()}')
+        return request.created_at
+
     def run_event(self):
-        """Run the event."""
+        """Run the event until another run of this daemon replaces it."""
         global _user_disabled_usage_collection
         # Capture the original DISABLE_LOGGING value once per process,
         # before we override it below.
@@ -129,7 +168,19 @@ class InternalRequestDaemon:
             self.id + '.log')
 
         level = self.refresh_log_level()
+        created_at: Optional[float] = None
         while True:
+            try:
+                created_at = self._check_not_taken_over(created_at)
+            except exceptions.RequestTakenOverError:
+                # This process goes on to run other requests, so the locks that
+                # the new run waits for are not released by its exit.
+                try:
+                    _release_serve_and_pool_consolidation_mode_locks()
+                except Exception:  # pylint: disable=broad-except
+                    logger.exception(
+                        f'Failed to release the locks of {self.id}')
+                raise
             try:
                 with ux_utils.enable_traceback(), \
                     sky_logging.set_sky_logging_levels(level):

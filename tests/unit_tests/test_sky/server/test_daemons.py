@@ -6,8 +6,11 @@ from unittest import mock
 
 import pytest
 
+from sky import exceptions
 from sky import skypilot_config
 from sky.server import daemons
+from sky.server.requests import requests as requests_lib
+from sky.server.requests import storage as request_storage
 
 
 def _mock_get_nested(max_bytes):
@@ -307,3 +310,74 @@ def test_status_refresh_interval_is_configurable(monkeypatch, configured,
     daemons.refresh_cluster_status_event()
 
     sleep.assert_called_once_with(expected)
+
+
+class _DaemonRecords:
+    """A request backend that returns one daemon record per check."""
+
+    def __init__(self, *records):
+        self._records = list(records)
+
+    def get_request(self, request_id, fields):
+        del request_id, fields
+        record = self._records.pop(0)
+        if isinstance(record, Exception):
+            raise record
+        return record
+
+
+def _record(status=requests_lib.RequestStatus.RUNNING,
+            pid=None,
+            created_at=1.0):
+    return mock.Mock(status=status,
+                     pid=os.getpid() if pid is None else pid,
+                     created_at=created_at)
+
+
+class TestDaemonTakenOver:
+    """A daemon stops once another run of it has replaced this one."""
+
+    def _rounds_before_taken_over(self, monkeypatch, *records):
+        backend = _DaemonRecords(*records)
+        monkeypatch.setattr(request_storage, 'get_request_backend',
+                            lambda: backend)
+        monkeypatch.setattr(daemons.subprocess_utils, 'kill_children_processes',
+                            lambda: None)
+        monkeypatch.setattr(daemons, '_user_disabled_usage_collection', False)
+        monkeypatch.setenv(daemons.env_options.Options.DISABLE_LOGGING.env_key,
+                           '0')
+        rounds = []
+        daemon = daemons.InternalRequestDaemon(
+            id='test-daemon',
+            name=mock.Mock(),
+            event_fn=lambda: rounds.append(None))
+        with pytest.raises(exceptions.RequestTakenOverError):
+            daemon.run_event()
+        return len(rounds)
+
+    @pytest.mark.parametrize('replaced', [
+        None,
+        _record(pid=-1),
+        _record(created_at=2.0),
+        _record(status=requests_lib.RequestStatus.PENDING),
+    ],
+                             ids=['deleted', 'pid', 'created_at', 'status'])
+    def test_stops_before_the_next_round(self, monkeypatch, replaced):
+        assert self._rounds_before_taken_over(monkeypatch, _record(), _record(),
+                                              replaced) == 2
+
+    def test_keeps_running_while_the_check_fails(self, monkeypatch):
+        """The run it belongs to is remembered across a failed check."""
+        assert self._rounds_before_taken_over(monkeypatch, _record(),
+                                              ConnectionError('down'),
+                                              _record(created_at=2.0)) == 2
+
+    @pytest.mark.parametrize('release_error', [None, ConnectionError('down')])
+    def test_releases_the_locks_its_replacement_waits_for(
+            self, monkeypatch, release_error):
+        pool_lock = mock.Mock()
+        pool_lock.release.side_effect = release_error
+        monkeypatch.setattr(daemons, '_pool_consolidation_mode_lock', pool_lock)
+        monkeypatch.setattr(daemons, '_serve_consolidation_mode_lock', None)
+        assert self._rounds_before_taken_over(monkeypatch, _record(), None) == 1
+        pool_lock.release.assert_called_once_with()

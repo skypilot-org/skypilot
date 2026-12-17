@@ -64,6 +64,7 @@ from sky.server.requests import preconditions
 from sky.server.requests import process
 from sky.server.requests import request_names
 from sky.server.requests import requests as api_requests
+from sky.server.requests import storage as request_storage
 from sky.server.requests import threads
 from sky.server.requests import workspace_access
 from sky.server.requests.queues import base as queue_base
@@ -1470,8 +1471,12 @@ def _request_execution_wrapper(request_id: str,
         # As soon as the request is updated with the executor PID, we can
         # receive SIGTERM from cancellation. So, we update the request inside
         # the try block to ensure we have the KeyboardInterrupt handling.
-        with api_requests.update_request(request_id) as request_task:
-            assert request_task is not None, request_id
+        with request_storage.get_request_backend().claim_request(
+                request_id) as request_task:
+            if request_task is None:
+                logger.warning(f'Request {request_id} was removed or taken '
+                               'over by another server, skipping execution')
+                return
             if (request_task.status
                     not in api_requests.RequestStatus.executable_statuses()):
                 logger.warning(
@@ -1534,6 +1539,10 @@ def _request_execution_wrapper(request_id: str,
         # This is required as python does not pass the KeyboardInterrupt to the
         # threads that are not main thread.
         subprocess_utils.kill_children_processes()
+        return
+    except exceptions.RequestTakenOverError as e:
+        _restore_output()
+        logger.warning(f'Stopped running request {request_id}: {e}')
         return
     except exceptions.ExecutionRetryableError as e:
         logger.error(e)

@@ -1,6 +1,7 @@
 """Unit tests for sky.server.requests.executor module."""
 import asyncio
 import concurrent.futures
+import contextlib
 import functools
 import gc
 import os
@@ -204,6 +205,51 @@ async def test_api_cancel_race_condition(isolated_database):
     updated = requests_lib.get_request('race-cancel-before')
     assert updated is not None
     assert updated.status == requests_lib.RequestStatus.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_request_taken_over_before_it_starts_is_not_run(
+        isolated_database, monkeypatch):
+    """The wrapper leaves a request alone that the backend does not hand out."""
+    CALLED_FLAG[0] = False
+    request_id = 'taken-over-before-start'
+    assert await requests_lib.create_if_not_exists_async(
+        _make_pending_request(request_id)) is True
+
+    @contextlib.contextmanager
+    def not_ours(self, request_id):
+        del self, request_id
+        yield None
+
+    monkeypatch.setattr(requests_lib.SqliteRequestBackend, 'claim_request',
+                        not_ours)
+    executor._request_execution_wrapper(request_id, ignore_return_value=False)
+
+    assert CALLED_FLAG[0] is False
+    updated = requests_lib.get_request(request_id)
+    assert updated.status == requests_lib.RequestStatus.PENDING
+    assert updated.pid is None
+
+
+def _taken_over_entrypoint():
+    raise exceptions.RequestTakenOverError('replaced')
+
+
+@pytest.mark.asyncio
+async def test_request_taken_over_while_running_keeps_its_record(
+        isolated_database):
+    """The replaced run ends without writing to the other run's record."""
+    request_id = 'taken-over-while-running'
+    request = _make_pending_request(request_id)
+    request.entrypoint = _taken_over_entrypoint
+    assert await requests_lib.create_if_not_exists_async(request) is True
+
+    executor._request_execution_wrapper(request_id, ignore_return_value=False)
+
+    updated = requests_lib.get_request(request_id)
+    assert updated.status == requests_lib.RequestStatus.RUNNING
+    assert updated.finished_at is None
+    assert updated.get_error() is None
 
 
 def _make_pending_request(request_id: str) -> requests_lib.Request:

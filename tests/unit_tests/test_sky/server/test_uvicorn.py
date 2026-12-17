@@ -15,6 +15,7 @@ import sys
 import pytest
 import uvicorn as uvicorn_lib
 
+from sky.server import state
 from sky.server import uvicorn
 from sky.skylet import constants
 from sky.utils import asyncio_utils
@@ -197,3 +198,18 @@ def test_run_resolves_ephemeral_port(monkeypatch, on_linux):
     assert captured['sockets'] == []
     assert captured['port'] != 0
     assert config.port == captured['port']
+
+
+@pytest.mark.parametrize('handler', ['handle_term', 'handle_int'])
+def test_supervisor_stops_dequeuing_on_exit_signal(monkeypatch, handler):
+    """The dispatchers, which run in the supervisor, stop before the drain."""
+    monkeypatch.setattr(state, '_block_requests', False)
+    monkeypatch.setattr(uvicorn.multiprocess.signal, 'signal',
+                        lambda *args: None)
+    supervisor = uvicorn.SlowStartMultiprocess(_config(),
+                                               target=lambda sockets: None,
+                                               sockets=[])
+    assert not state.get_block_requests()
+    getattr(supervisor, handler)()
+    assert state.get_block_requests()
+    assert supervisor.should_exit.is_set()
