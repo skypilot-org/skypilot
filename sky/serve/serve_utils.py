@@ -1186,51 +1186,105 @@ def _is_empty_resource(resource: 'resources_lib.Resources') -> bool:
             resource.accelerators is None)
 
 
-def get_free_worker_resources(
-        pool: str) -> Optional[Dict[str, Optional[resources_lib.Resources]]]:
-    """Get free resources for each worker in a pool.
+@dataclasses.dataclass
+class _PoolSchedulingState:
+    """Batched scheduling snapshot for a pool's READY workers."""
+    ready_replicas: List['replica_managers.ReplicaInfo']
+    handles_by_cluster: Dict[str, Optional['backends.CloudVmRayResourceHandle']]
+    jobs_by_cluster: Dict[Optional[str], List[int]]
+    free_resources: Optional[Dict[str, Optional[resources_lib.Resources]]]
+
+
+def _get_pool_scheduling_state(
+    pool: str,
+    *,
+    compute_free_resources: bool = True,
+) -> _PoolSchedulingState:
+    """Fetch READY replicas, handles, active jobs, and free resources in O(1)
+    batched DB queries.
 
     Args:
-        pool: Pool name (service name)
-
-    Returns:
-        Dictionary mapping cluster_name (worker) to free Resources object (or
-        None if worker is not available or has no free resources).
+        pool: Pool name (service name).
+        compute_free_resources: When True, also batch-fetch cluster handles and
+            per-worker used resources to compute ``free_resources``. When False
+            (resource-unaware scheduling), skip those queries.
     """
+    replicas = serve_state.get_replica_infos(pool)
+    ready_replicas = [
+        info for info in replicas
+        if info.status == serve_state.ReplicaStatus.READY
+    ]
+    if not ready_replicas:
+        return _PoolSchedulingState(
+            ready_replicas=[],
+            handles_by_cluster={},
+            jobs_by_cluster={},
+            free_resources={} if compute_free_resources else None,
+        )
+
+    ready_cluster_names = {info.cluster_name for info in ready_replicas}
+    jobs_by_cluster = (
+        managed_job_state.get_nonterminal_job_ids_by_pool_grouped(
+            pool, cluster_names=ready_cluster_names))
+
+    if not compute_free_resources:
+        return _PoolSchedulingState(
+            ready_replicas=ready_replicas,
+            handles_by_cluster={},
+            jobs_by_cluster=jobs_by_cluster,
+            free_resources=None,
+        )
+
+    raw_handles = global_user_state.get_handles_from_cluster_names(
+        ready_cluster_names)
+    handles_by_cluster: Dict[str,
+                             Optional[backends.CloudVmRayResourceHandle]] = {}
+    for cluster_name in ready_cluster_names:
+        handle = raw_handles.get(cluster_name)
+        if handle is not None:
+            assert isinstance(handle, backends.CloudVmRayResourceHandle)
+        handles_by_cluster[cluster_name] = handle
+
+    busy_job_ids_by_cluster: Dict[str, Set[int]] = {}
+    for replica_info in ready_replicas:
+        cluster_name = replica_info.cluster_name
+        handle = handles_by_cluster.get(cluster_name)
+        if handle is None or handle.launched_resources is None:
+            continue
+        job_ids = jobs_by_cluster.get(cluster_name, [])
+        if job_ids:
+            busy_job_ids_by_cluster[cluster_name] = set(job_ids)
+
+    used_resources_by_cluster = (
+        managed_job_state.get_pool_workers_used_resources(
+            busy_job_ids_by_cluster) if busy_job_ids_by_cluster else {})
 
     free_resources: Dict[str, Optional[resources_lib.Resources]] = {}
-    replicas = serve_state.get_replica_infos(pool)
-
-    for replica_info in replicas:
+    for replica_info in ready_replicas:
         cluster_name = replica_info.cluster_name
-
-        # Get cluster handle
-        handle = replica_info.handle()
+        handle = handles_by_cluster.get(cluster_name)
         if handle is None or handle.launched_resources is None:
             free_resources[cluster_name] = None
             continue
 
         total_resources = handle.launched_resources
-
-        # Get job IDs running on this worker
-        job_ids = managed_job_state.get_nonterminal_job_ids_by_pool(
-            pool, cluster_name)
-
-        if len(job_ids) == 0:
+        job_ids = jobs_by_cluster.get(cluster_name, [])
+        if not job_ids:
             free_resources[cluster_name] = total_resources
             continue
 
-        # Get used resources
-        # TODO(lloyd): We should batch the database calls here so that we
-        # make a single call to get all the used resources for all the jobs.
-        used_resources = managed_job_state.get_pool_worker_used_resources(
-            set(job_ids))
+        used_resources = used_resources_by_cluster.get(cluster_name)
         if used_resources is None:
             # We failed to get the used resources. We should return None since
             # we can't make any guarantees about what resources are being used.
             logger.warning(
                 f'Failed to get used resources for cluster {cluster_name!r}')
-            return None
+            return _PoolSchedulingState(
+                ready_replicas=ready_replicas,
+                handles_by_cluster=handles_by_cluster,
+                jobs_by_cluster=jobs_by_cluster,
+                free_resources=None,
+            )
 
         if _is_empty_resource(used_resources):
             # We encountered a job that has no resources specified. We
@@ -1247,7 +1301,28 @@ def get_free_worker_resources(
             free = total_resources - used_resources
             free_resources[cluster_name] = free
 
-    return free_resources
+    return _PoolSchedulingState(
+        ready_replicas=ready_replicas,
+        handles_by_cluster=handles_by_cluster,
+        jobs_by_cluster=jobs_by_cluster,
+        free_resources=free_resources,
+    )
+
+
+def get_free_worker_resources(
+        pool: str) -> Optional[Dict[str, Optional[resources_lib.Resources]]]:
+    """Get free resources for each READY worker in a pool.
+
+    Args:
+        pool: Pool name (service name)
+
+    Returns:
+        Dictionary mapping cluster_name (worker) to free Resources object (or
+        None if worker is not available or has no free resources), or None if
+        used resources could not be determined for any busy worker.
+    """
+    return _get_pool_scheduling_state(
+        pool, compute_free_resources=True).free_resources
 
 
 def get_next_cluster_name(
@@ -1290,15 +1365,6 @@ def get_next_cluster_name(
         return None
 
     with filelock.FileLock(get_service_filelock_path(service_name)):
-        free_resources = get_free_worker_resources(service_name)
-        logger.debug(f'Free resources: {free_resources!r}')
-        logger.debug(f'Get next cluster name for pool {service_name!r}')
-        ready_replicas = get_ready_replicas(service_name)
-
-        logger.debug(f'Ready replicas: {ready_replicas!r}')
-
-        idle_replicas: List['replica_managers.ReplicaInfo'] = []
-
         # If task_resources is provided, use resource-aware scheduling
         # Normalize task_resources to a list
         if isinstance(task_resources, resources_lib.Resources):
@@ -1308,15 +1374,31 @@ def get_next_cluster_name(
         else:
             task_resources_list = []
 
+        needs_resource_aware = (len(task_resources_list) > 0 and
+                                not _is_empty_resource(task_resources_list[0]))
+        scheduling_state = _get_pool_scheduling_state(
+            service_name, compute_free_resources=needs_resource_aware)
+        free_resources = scheduling_state.free_resources
+        ready_replicas = scheduling_state.ready_replicas
+        jobs_by_cluster = scheduling_state.jobs_by_cluster
+        handles_by_cluster = scheduling_state.handles_by_cluster
+
+        logger.debug(f'Free resources: {free_resources!r}')
+        logger.debug(f'Get next cluster name for pool {service_name!r}')
+        # Log cluster names rather than repr(ready_replicas):
+        # ReplicaInfo.__repr__ calls to_info_dict(), which does a per-replica
+        # DB lookup.
+        logger.debug('Ready replicas: '
+                     f'{[info.cluster_name for info in ready_replicas]!r}')
+
+        idle_replicas: List['replica_managers.ReplicaInfo'] = []
+
         # We should do resource aware scheduling if:
         # 1. There are task resources.
         # 2. The first task resource has some resources listed.
         # 3. There are free resources.
         # 4. Any free resource has some resources listed.
-        resource_aware = len(task_resources_list) > 0
-        resource_aware = (resource_aware and
-                          not _is_empty_resource(task_resources_list[0]))
-        resource_aware = resource_aware and free_resources is not None
+        resource_aware = needs_resource_aware and free_resources is not None
         if free_resources is not None:
             for free_resource in free_resources.values():
                 if free_resource is not None and not _is_empty_resource(
@@ -1370,9 +1452,8 @@ def get_next_cluster_name(
             # Fall back to resource unaware scheduling if no task resources
             # are provided.
             for replica_info in ready_replicas:
-                jobs_on_replica = (
-                    managed_job_state.get_nonterminal_job_ids_by_pool(
-                        service_name, replica_info.cluster_name))
+                jobs_on_replica = jobs_by_cluster.get(replica_info.cluster_name,
+                                                      [])
                 if not jobs_on_replica:
                     idle_replicas.append(replica_info)
 
@@ -1410,8 +1491,13 @@ def get_next_cluster_name(
         managed_job_state.set_current_cluster_name(job_id,
                                                    replica_info.cluster_name)
 
-        # Set infrastructure info for sorting/filtering
-        handle = replica_info.handle()
+        # Set infrastructure info for sorting/filtering. Reuse the pre-fetched
+        # handle when available; only hit the DB when compute_free_resources was
+        # False (so handles_by_cluster was not populated).
+        if replica_info.cluster_name in handles_by_cluster:
+            handle = handles_by_cluster[replica_info.cluster_name]
+        else:
+            handle = replica_info.handle()
         if handle is not None and handle.launched_resources is not None:
             lr = handle.launched_resources
             managed_job_state.set_job_infra(
