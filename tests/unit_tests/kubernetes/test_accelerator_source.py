@@ -714,3 +714,98 @@ def test_resolve_matches_alias_of_listed_name():
         plugin_extensions.AcceleratorSource.unregister()
     assert request is not None
     assert (request.name, request.count) == ('RTXPRO6000', 1)
+
+
+# ---- A source that lists only whole accelerators ------------------------------
+
+_ACCEL_KEY = 'example.com/accel'
+_ACCEL_LABEL = 'example.com/accel.type'
+_ACCEL_NODE = _node('accel-node', {_ACCEL_LABEL: 'accel'}, {_ACCEL_KEY: '1'})
+
+
+def _list_whole_only(
+        context: str, labels: Dict[str, str], capacity: Dict[str, str],
+        allocatable: Dict[str, str]) -> Optional[List[NodeAccelerator]]:
+    """Lists one whole 'accel' per node that advertises example.com/accel."""
+    del context, labels
+    if _ACCEL_KEY not in capacity:
+        return None
+    return [
+        NodeAccelerator(name='ACCEL',
+                        resource_key=_ACCEL_KEY,
+                        capacity=int(capacity[_ACCEL_KEY]),
+                        allocatable=int(allocatable.get(_ACCEL_KEY, 0)),
+                        label_key=_ACCEL_LABEL,
+                        label_value='accel')
+    ]
+
+
+@pytest.fixture
+def whole_only_source():
+    plugin_extensions.AcceleratorSource.register(_list_whole_only,
+                                                 serves_fractions=False)
+    yield
+    plugin_extensions.AcceleratorSource.unregister()
+
+
+def test_serves_fractions():
+    source = plugin_extensions.AcceleratorSource
+    assert not source.serves_fractions()
+    source.register(_list_parts)
+    try:
+        assert source.serves_fractions()
+        source.register(_list_whole_only, serves_fractions=False)
+        assert source.is_registered()
+        assert not source.serves_fractions()
+    finally:
+        source.unregister()
+    # Unregistering restores the default for the next source.
+    source.register(_list_parts)
+    try:
+        assert source.serves_fractions()
+    finally:
+        source.unregister()
+
+
+def test_from_resources_rounds_up_fraction_with_whole_only_source(
+        whole_only_source):
+    del whole_only_source
+    instance_type = kubernetes_utils.KubernetesInstanceType.from_resources(
+        2, 8, 0.5, 'H100')
+    assert instance_type.name == '2CPU--8GB--H100:1'
+
+
+def test_fraction_is_not_unserved_with_whole_only_source(whole_only_source):
+    del whole_only_source
+    nodes = [_WHOLE_H100_NODE, _ACCEL_NODE]
+    with mock.patch.object(kubernetes_utils,
+                           'get_kubernetes_nodes',
+                           return_value=nodes):
+        assert not kubernetes_utils.is_unserved_request(_CONTEXT, 'H100', 0.5)
+
+
+def test_filter_nodes_rounds_up_fraction_with_whole_only_source(
+        whole_only_source):
+    """'H100:0.5' gets a whole H100, as with no source registered, while the
+    source's own accelerator stays schedulable."""
+    del whole_only_source
+    nodes = [_WHOLE_H100_NODE, _ACCEL_NODE]
+    with mock.patch.object(kubernetes_utils,
+                           'get_kubernetes_nodes',
+                           return_value=nodes), \
+        mock.patch.object(kubernetes_utils,
+                          'detect_gpu_label_formatter',
+                          return_value=kubernetes_utils.
+                          detect_gpu_label_formatter_from_nodes(nodes)), \
+        mock.patch.object(kubernetes_utils,
+                          'get_gpu_resource_key',
+                          return_value='nvidia.com/gpu'):
+        result = kubernetes_utils._filter_nodes_by_accelerator(
+            _CONTEXT, nodes, 'H100', 0.5)
+        assert [n.metadata.name for n in result.candidate_nodes
+               ] == ['whole-node']
+        assert result.acc_count == 1
+        result = kubernetes_utils._filter_nodes_by_accelerator(
+            _CONTEXT, nodes, 'accel', 1)
+        assert [n.metadata.name for n in result.candidate_nodes
+               ] == ['accel-node']

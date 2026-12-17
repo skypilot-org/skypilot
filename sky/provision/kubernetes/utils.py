@@ -3532,13 +3532,15 @@ def is_unserved_request(context: Optional[str], acc_type: str,
     """Returns whether acc_type:acc_count is a request only an
     AcceleratorSource serves, and no accelerator the source lists serves it.
 
-    Once a source is registered, a count below 1 is served only by a part, and
-    a name the source claims only by an accelerator the source lists. Neither
-    is served by a whole accelerator of the default inventory.
+    Once a source that serves fractions is registered, a count below 1 is
+    served only by a part; once any source is registered, a name the source
+    claims is served only by an accelerator the source lists. Neither is
+    served by a whole accelerator of the default inventory.
     """
     source = plugin_extensions.AcceleratorSource
     return (source.is_registered() and
-            (0 < acc_count < 1 or source.claims_name(acc_type)) and
+            ((0 < acc_count < 1 and source.serves_fractions()) or
+             source.claims_name(acc_type)) and
             resolve_accelerator_request(context, acc_type, acc_count) is None)
 
 
@@ -5201,10 +5203,10 @@ class KubernetesInstanceType:
         """
         name = f'{cpus}CPU--{memory}GB'
         # Round up accelerator_count if it is not an int, unless an
-        # AcceleratorSource may serve the fraction with a part of the
-        # accelerator (see resolve_accelerator_request).
+        # AcceleratorSource that serves fractions may serve it with a part of
+        # the accelerator (see resolve_accelerator_request).
         if (float(accelerator_count).is_integer() or
-                not plugin_extensions.AcceleratorSource.is_registered()):
+                not plugin_extensions.AcceleratorSource.serves_fractions()):
             accelerator_count = math.ceil(accelerator_count)
         if accelerator_count > 0:
             name += f'--{accelerator_type}:{accelerator_count}'

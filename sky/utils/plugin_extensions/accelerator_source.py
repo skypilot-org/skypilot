@@ -68,9 +68,10 @@ class NodeAccelerator:
         fraction: The share of parent this accelerator is, in (0, 1], or None
             for a whole accelerator. A request for a fraction of parent, e.g.
             'H100:0.5', is served by the smallest part whose fraction is at
-            least the requested one. While a source is registered, a request
-            below 1 is served only by a part: a context with no such part
-            does not fit it.
+            least the requested one. While a source that serves fractions is
+            registered (see AcceleratorSource.register), a request below 1 is
+            served only by a part: a context with no such part does not fit
+            it.
         compute_units: The number of compute units a part has, or None if
             unknown. Of parts with the same fraction, one with the fewest
             compute_units serves a fractional request.
@@ -109,13 +110,15 @@ class AcceleratorSource:
     _func: Optional[NodeAcceleratorsFunc] = None
     _claims_name_func: Optional[ClaimsNameFunc] = None
     _label_key_prefixes: List[str] = []
+    _serves_fractions: bool = True
 
     @classmethod
     def register(
         cls,
         func: NodeAcceleratorsFunc,
         claims_name: Optional[ClaimsNameFunc] = None,
-        label_key_prefixes: Sequence[str] = ()
+        label_key_prefixes: Sequence[str] = (),
+        serves_fractions: bool = True,
     ) -> None:
         """Registers the accelerator inventory source.
 
@@ -127,10 +130,15 @@ class AcceleratorSource:
             claims_name: Returns whether a requested accelerator name is one
                 of the source's names, or None if the source claims no names.
             label_key_prefixes: Prefixes of the node label keys func reads.
+            serves_fractions: Whether the source serves requests below 1,
+                e.g. 'H100:0.5', with parts of an accelerator. If False, the
+                source lists only whole accelerators, and a request below 1
+                is rounded up to a whole accelerator as with no source.
         """
         cls._func = func
         cls._claims_name_func = claims_name
         cls._label_key_prefixes = list(label_key_prefixes)
+        cls._serves_fractions = serves_fractions
         logger.debug('Registered external accelerator source')
 
     @classmethod
@@ -138,10 +146,16 @@ class AcceleratorSource:
         cls._func = None
         cls._claims_name_func = None
         cls._label_key_prefixes = []
+        cls._serves_fractions = True
 
     @classmethod
     def is_registered(cls) -> bool:
         return cls._func is not None
+
+    @classmethod
+    def serves_fractions(cls) -> bool:
+        """Returns whether a registered source serves requests below 1."""
+        return cls._func is not None and cls._serves_fractions
 
     @classmethod
     def label_key_prefixes(cls) -> List[str]:
