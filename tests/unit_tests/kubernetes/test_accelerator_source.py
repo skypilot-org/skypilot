@@ -809,3 +809,33 @@ def test_filter_nodes_rounds_up_fraction_with_whole_only_source(
             _CONTEXT, nodes, 'accel', 1)
         assert [n.metadata.name for n in result.candidate_nodes
                ] == ['accel-node']
+
+
+@pytest.mark.parametrize('claims', [False, True])
+def test_explicit_fractional_instance_type_with_whole_only_source(claims):
+    """An explicit instance type such as '2CPU--8GB--ACCEL:0.5' keeps its
+    fraction; with a whole-only source it is served by one whole ACCEL,
+    whether or not the source claims the name."""
+    plugin_extensions.AcceleratorSource.register(
+        _list_whole_only,
+        claims_name=(lambda name: name.upper() == 'ACCEL') if claims else None,
+        serves_fractions=False)
+    nodes = [_WHOLE_H100_NODE, _ACCEL_NODE]
+    try:
+        with mock.patch.object(kubernetes_utils,
+                               'get_kubernetes_nodes',
+                               return_value=nodes):
+            request = kubernetes_utils.resolve_accelerator_request(
+                _CONTEXT, 'ACCEL', 0.5)
+            assert request is not None
+            assert (request.name, request.resource_key,
+                    request.count) == ('ACCEL', _ACCEL_KEY, 1)
+            assert not kubernetes_utils.is_unserved_request(
+                _CONTEXT, 'ACCEL', 0.5)
+            result = kubernetes_utils._filter_nodes_by_accelerator(
+                _CONTEXT, nodes, 'ACCEL', 0.5)
+            assert [n.metadata.name for n in result.candidate_nodes
+                   ] == ['accel-node']
+            assert (result.acc_type, result.acc_count) == ('ACCEL', 1)
+    finally:
+        plugin_extensions.AcceleratorSource.unregister()

@@ -3457,6 +3457,13 @@ def resolve_accelerator_request(
     """
     if not plugin_extensions.AcceleratorSource.is_registered():
         return None
+    if 0 < acc_count < 1 and (
+            not plugin_extensions.AcceleratorSource.serves_fractions()):
+        # A source that serves no fractions lists whole accelerators only, so
+        # a fraction rounds up to one, as KubernetesInstanceType does for a
+        # generated instance type. An explicit instance type such as
+        # '2CPU--8GB--ACCEL:0.5' keeps its fraction until here.
+        acc_count = 1
     if nodes is None:
         nodes = get_kubernetes_nodes(context=context, consistency=reads.CACHED)
 
