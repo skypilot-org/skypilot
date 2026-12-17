@@ -382,7 +382,8 @@ def _get_requests_from_managed_jobs(
                                   refresh=False,
                                   job_ids=list(
                                       debug_dump_context['managed_job_ids']),
-                                  all_users=True),
+                                  all_users=True,
+                                  fields=_MANAGED_JOB_DETAILS_FIELDS),
                 _bounded_timeout(_MANAGED_JOB_QUEUE_TIMEOUT, deadline),
                 component='cross_link',
                 resource='managed_job_details',
@@ -592,6 +593,17 @@ def _get_managed_jobs_from_requests(
             })
 
 
+# Fields the dump reads when it looks for related or recent managed jobs. With
+# no field list queue_v2 returns every column, including each job's task YAML,
+# and some of these lookups read every job on the server.
+_MANAGED_JOB_DETAILS_FIELDS = ['job_name', 'user_hash']
+# The fields _managed_job_cluster_names_from_records reads.
+_MANAGED_JOB_CLUSTER_NAME_FIELDS = [
+    'job_id', 'task_name', 'pool', 'current_cluster_name'
+]
+_RECENT_MANAGED_JOB_FIELDS = ['job_id', 'submitted_at', 'end_at']
+
+
 def _managed_job_cluster_names_from_records(
         job_records: List[Dict[str, Any]]) -> Dict[int, Set[str]]:
     """Map job IDs to the underlying cluster name(s) of their tasks.
@@ -661,7 +673,8 @@ def _get_managed_jobs_from_clusters(
         ok, result = _run_with_deadline(
             functools.partial(managed_jobs_core.queue_v2,
                               refresh=False,
-                              all_users=True),
+                              all_users=True,
+                              fields=_MANAGED_JOB_CLUSTER_NAME_FIELDS),
             _bounded_timeout(_MANAGED_JOB_QUEUE_TIMEOUT, deadline),
             component='cross_link',
             resource='managed_jobs_from_clusters',
@@ -710,10 +723,12 @@ def _get_job_clusters_from_managed_jobs(
     job_ids = list(debug_dump_context['managed_job_ids'])
     logger.debug(f'Getting job clusters for {len(job_ids)} managed jobs')
     try:
-        jobs, _, _, _, _ = managed_jobs_core.queue_v2(refresh=False,
-                                                      job_ids=job_ids,
-                                                      all_users=True,
-                                                      include_counts=False)
+        jobs, _, _, _, _ = managed_jobs_core.queue_v2(
+            refresh=False,
+            job_ids=job_ids,
+            all_users=True,
+            fields=_MANAGED_JOB_CLUSTER_NAME_FIELDS,
+            include_counts=False)
         job_cluster_names = _managed_job_cluster_names_from_records(jobs)
     except Exception as e:  # pylint: disable=broad-except
         logger.warning(f'Failed to get job clusters for managed jobs: {e}')
@@ -848,7 +863,8 @@ def _populate_recent_context(
             ok, result = _run_with_deadline(
                 functools.partial(managed_jobs_core.queue_v2,
                                   refresh=False,
-                                  all_users=True),
+                                  all_users=True,
+                                  fields=_RECENT_MANAGED_JOB_FIELDS),
                 _bounded_timeout(_MANAGED_JOB_QUEUE_TIMEOUT, deadline),
                 component='recent_context',
                 resource='managed_jobs',
