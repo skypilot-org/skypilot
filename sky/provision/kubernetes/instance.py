@@ -2537,6 +2537,61 @@ def _wait_for_deployment_pod(context,
         'ready.')
 
 
+def _tolerates_no_schedule(toleration: Any, key: str) -> bool:
+    """Whether toleration tolerates every NoSchedule taint keyed key."""
+    if not isinstance(toleration, dict):
+        return False
+    if toleration.get('effect') not in (None, '', 'NoSchedule'):
+        return False
+    if toleration.get('operator') != 'Exists':
+        # An Equal toleration matches only one value of the taint.
+        return False
+    # An Exists toleration without a key tolerates every taint.
+    return toleration.get('key') in (None, '', key)
+
+
+def _is_positive_quantity(quantity: Any) -> bool:
+    """Whether quantity is a Kubernetes quantity above zero, e.g. not '0m'.
+
+    An invalid quantity is left to the API server's validation of the pod.
+    """
+    try:
+        return kubernetes.parse_quantity(str(quantity)) > 0
+    except (ValueError, TypeError, ArithmeticError):
+        return False
+
+
+def _extended_resource_tolerations(
+        pod_spec: Dict[str, Any],
+        existing_tolerations: List[Any]) -> List[Dict[str, Any]]:
+    """Returns NoSchedule tolerations for the extended resources a pod requests.
+
+    A node tainted with an extended resource's name is meant for pods that
+    request that resource, as Kubernetes' ExtendedResourceToleration admission
+    plugin assumes. This tolerates every extended resource (a name with a
+    domain prefix, e.g. 'example.com/accel') that a container or init
+    container of pod_spec requests a positive quantity of, unless a
+    toleration in existing_tolerations already tolerates its NoSchedule taint.
+    The TPU key keeps its own toleration, which matches GKE's TPU taint value.
+    """
+    keys = set()
+    for container in ((pod_spec.get('containers') or []) +
+                      (pod_spec.get('initContainers') or [])):
+        resources = container.get('resources') or {}
+        for field in ('limits', 'requests'):
+            for key, quantity in (resources.get(field) or {}).items():
+                if ('/' in key and key != kubernetes_utils.TPU_RESOURCE_KEY and
+                        _is_positive_quantity(quantity)):
+                    keys.add(key)
+    return [{
+        'key': key,
+        'operator': 'Exists',
+        'effect': 'NoSchedule'
+    } for key in sorted(keys) if not any(
+        _tolerates_no_schedule(toleration, key)
+        for toleration in existing_tolerations)]
+
+
 def _configure_runtime_class(pod_spec: Dict[str,
                                             Any], nvidia_runtime_exists: bool,
                              needs_gpus_nvidia: bool) -> None:
@@ -2970,6 +3025,15 @@ def _create_pods(region: str, cluster_name: str, cluster_name_on_cloud: str,
             pod_spec_copy['spec']['tolerations'] = existing_tolerations + [
                 neuron_toleration
             ]
+        # Tolerate the taints of the other extended resources the pod
+        # requests, e.g. an accelerator an AcceleratorSource lists under its
+        # own resource key.
+        existing_tolerations = pod_spec_copy['spec'].get('tolerations') or []
+        extra_tolerations = _extended_resource_tolerations(
+            pod_spec_copy['spec'], existing_tolerations)
+        if extra_tolerations:
+            pod_spec_copy['spec']['tolerations'] = (existing_tolerations +
+                                                    extra_tolerations)
 
         # Apply allowed_nodes scheduling constraints to restrict pods to
         # nodes permitted by the user's config. This is required in addition

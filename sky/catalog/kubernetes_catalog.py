@@ -480,13 +480,25 @@ def _list_accelerators_in_context(
     configured_tolerations = kubernetes_utils.get_configured_tolerations(
         context)
 
-    def _is_tainted(node) -> bool:
+    def _is_tainted(node, resource_key: Optional[str] = None) -> bool:
+        """Whether a taint keeps pods off node.
+
+        With resource_key, for a pod that requests that extended resource:
+        the pod tolerates its NoSchedule taint (see
+        provision.kubernetes.instance._extended_resource_tolerations).
+        """
         node_taints = node.get_taints(
             exclude_cordon=True,
             exclude_not_ready=True,
             exclude_effects=['PreferNoSchedule'],
             exclude_keys=kubernetes_utils.get_handled_taint_keys(),
             tolerations=configured_tolerations)
+        if resource_key is not None:
+            node_taints = [
+                taint for taint in node_taints
+                if not (taint['key'] == resource_key and
+                        taint['effect'] == 'NoSchedule')
+            ]
         # A taint that is tolerated by the user's configured pod tolerations
         # does not make the node un-schedulable for the user's workloads.
         # Without configured tolerations, every retained taint has
@@ -554,7 +566,8 @@ def _list_accelerators_in_context(
                         min_quantity_filter *
                         (acc_capacity // min_quantity_filter))
                 total_accelerators_available.setdefault(acc.name, 0)
-                if not node_is_ready or node_is_cordoned or node_is_tainted:
+                if (not node_is_ready or node_is_cordoned or
+                        _is_tainted(node, acc.resource_key)):
                     continue
                 if error_on_get_allocated_gpu_qty_by_node:
                     total_accelerators_available[acc.name] = -1

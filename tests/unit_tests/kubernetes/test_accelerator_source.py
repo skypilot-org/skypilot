@@ -714,3 +714,93 @@ def test_resolve_matches_alias_of_listed_name():
         plugin_extensions.AcceleratorSource.unregister()
     assert request is not None
     assert (request.name, request.count) == ('RTXPRO6000', 1)
+
+
+# ---- Taints keyed by a listed accelerator's resource key ----------------------
+
+_ACCEL_KEY = 'example.com/accel'
+_ACCEL_LABEL = 'skypilot.co/accelerator'
+
+
+def _list_custom(
+        context: str, labels: Dict[str, str], capacity: Dict[str, str],
+        allocatable: Dict[str, str]) -> Optional[List[NodeAccelerator]]:
+    """Lists one 'accel' per node that advertises example.com/accel."""
+    del context
+    if _ACCEL_KEY not in capacity:
+        return None
+    return [
+        NodeAccelerator(name='ACCEL',
+                        resource_key=_ACCEL_KEY,
+                        capacity=int(capacity[_ACCEL_KEY]),
+                        allocatable=int(allocatable.get(_ACCEL_KEY, 0)),
+                        label_key=_ACCEL_LABEL,
+                        label_value=labels.get(_ACCEL_LABEL, 'accel'))
+    ]
+
+
+@pytest.fixture
+def custom_source():
+    plugin_extensions.AcceleratorSource.register(_list_custom)
+    yield
+    plugin_extensions.AcceleratorSource.unregister()
+
+
+def _tainted(node: kubernetes_utils.V1Node,
+             key: str,
+             effect: str = 'NoSchedule') -> kubernetes_utils.V1Node:
+    data = {
+        'metadata': {
+            'name': node.metadata.name,
+            'labels': dict(node.metadata.labels)
+        },
+        'spec': {
+            'taints': [{
+                'key': key,
+                'value': 'present',
+                'effect': effect
+            }]
+        },
+        'status': {
+            'capacity': dict(node.status.capacity),
+            'allocatable': dict(node.status.allocatable),
+            'conditions': [{
+                'type': 'Ready',
+                'status': 'True'
+            }],
+        },
+    }
+    return kubernetes_utils.V1Node.from_dict(data)
+
+
+_ACCEL_NODE = _node('accel-node', {_ACCEL_LABEL: 'accel'}, {_ACCEL_KEY: '1'})
+
+
+@pytest.mark.parametrize(
+    'key,effect,available',
+    [
+        # A pod requesting the accelerator tolerates the NoSchedule taint of
+        # its key, like a GPU pod tolerates nvidia.com/gpu.
+        (_ACCEL_KEY, 'NoSchedule', 1),
+        # It tolerates no other effect of that key, and no other key.
+        (_ACCEL_KEY, 'NoExecute', 0),
+        ('example.com/maintenance', 'NoSchedule', 0),
+    ])
+def test_list_accelerators_with_taint_on_listed_node(custom_source, key, effect,
+                                                     available):
+    del custom_source
+    node = _tainted(_ACCEL_NODE, key, effect)
+    _, capacity, avail = _list_accelerators_in_context([node], [])
+    assert capacity == {'ACCEL': 1}
+    assert avail == {'ACCEL': available}
+
+
+def test_list_accelerators_with_part_taint_on_mixed_node(mig_source):
+    """A taint keyed by a part's resource leaves the part available but not
+    the node's whole GPUs: a whole-GPU pod requests only nvidia.com/gpu, so
+    it does not tolerate the taint."""
+    del mig_source
+    node = _tainted(_MIXED_NODE, 'nvidia.com/mig-3g.40gb')
+    _, capacity, available = _list_accelerators_in_context([node], [])
+    assert capacity == {'A100-80GB': 4, 'A100-80GB-MIG-3g.40gb': 2}
+    assert available == {'A100-80GB': 0, 'A100-80GB-MIG-3g.40gb': 2}
