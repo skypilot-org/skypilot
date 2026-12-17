@@ -714,3 +714,98 @@ def test_resolve_matches_alias_of_listed_name():
         plugin_extensions.AcceleratorSource.unregister()
     assert request is not None
     assert (request.name, request.count) == ('RTXPRO6000', 1)
+
+
+# ---- Taints keyed by a listed accelerator's resource key ----------------------
+
+_ACCEL_KEY = 'example.com/accel'
+_ACCEL_LABEL = 'skypilot.co/accelerator'
+
+
+def _list_custom(
+        context: str, labels: Dict[str, str], capacity: Dict[str, str],
+        allocatable: Dict[str, str]) -> Optional[List[NodeAccelerator]]:
+    """Lists one 'accel' per node that advertises example.com/accel."""
+    del context
+    if _ACCEL_KEY not in capacity:
+        return None
+    return [
+        NodeAccelerator(name='ACCEL',
+                        resource_key=_ACCEL_KEY,
+                        capacity=int(capacity[_ACCEL_KEY]),
+                        allocatable=int(allocatable.get(_ACCEL_KEY, 0)),
+                        label_key=_ACCEL_LABEL,
+                        label_value=labels.get(_ACCEL_LABEL, 'accel'))
+    ]
+
+
+@pytest.fixture
+def custom_source():
+    plugin_extensions.AcceleratorSource.register(_list_custom)
+    yield
+    plugin_extensions.AcceleratorSource.unregister()
+
+
+def _tainted(node: kubernetes_utils.V1Node,
+             key: str) -> kubernetes_utils.V1Node:
+    data = {
+        'metadata': {
+            'name': node.metadata.name,
+            'labels': dict(node.metadata.labels)
+        },
+        'spec': {
+            'taints': [{
+                'key': key,
+                'value': 'present',
+                'effect': 'NoSchedule'
+            }]
+        },
+        'status': {
+            'capacity': dict(node.status.capacity),
+            'allocatable': dict(node.status.allocatable),
+            'conditions': [{
+                'type': 'Ready',
+                'status': 'True'
+            }],
+        },
+    }
+    return kubernetes_utils.V1Node.from_dict(data)
+
+
+_ACCEL_NODE = _node('accel-node', {_ACCEL_LABEL: 'accel'}, {_ACCEL_KEY: '1'})
+
+
+def test_handled_taint_keys_include_listed_resource_keys(custom_source):
+    del custom_source
+    default_keys = kubernetes_utils.get_handled_taint_keys()
+    assert _ACCEL_KEY not in default_keys
+    assert _ACCEL_KEY in kubernetes_utils.get_handled_taint_keys(
+        _CONTEXT, _ACCEL_NODE)
+    # A node the source lists nothing for keeps the default keys.
+    gpu_node = _node('gpu-node', {}, {'nvidia.com/gpu': '8'})
+    assert kubernetes_utils.get_handled_taint_keys(_CONTEXT,
+                                                   gpu_node) == default_keys
+
+
+def test_handled_taint_keys_without_source():
+    assert (kubernetes_utils.get_handled_taint_keys(
+        _CONTEXT, _ACCEL_NODE) == kubernetes_utils.get_handled_taint_keys())
+
+
+def test_list_accelerators_counts_node_tainted_with_its_resource_key(
+        custom_source):
+    """A node tainted with the key of the accelerator it offers is free for
+    pods that request it, like a GPU node tainted with nvidia.com/gpu."""
+    del custom_source
+    node = _tainted(_ACCEL_NODE, _ACCEL_KEY)
+    _, capacity, available = _list_accelerators_in_context([node], [])
+    assert capacity == {'ACCEL': 1}
+    assert available == {'ACCEL': 1}
+
+
+def test_list_accelerators_still_skips_node_with_other_taint(custom_source):
+    del custom_source
+    node = _tainted(_ACCEL_NODE, 'example.com/maintenance')
+    _, capacity, available = _list_accelerators_in_context([node], [])
+    assert capacity == {'ACCEL': 1}
+    assert available == {'ACCEL': 0}

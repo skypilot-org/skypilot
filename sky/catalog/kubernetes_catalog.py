@@ -485,7 +485,7 @@ def _list_accelerators_in_context(
             exclude_cordon=True,
             exclude_not_ready=True,
             exclude_effects=['PreferNoSchedule'],
-            exclude_keys=kubernetes_utils.get_handled_taint_keys(),
+            exclude_keys=kubernetes_utils.get_handled_taint_keys(context, node),
             tolerations=configured_tolerations)
         # A taint that is tolerated by the user's configured pod tolerations
         # does not make the node un-schedulable for the user's workloads.

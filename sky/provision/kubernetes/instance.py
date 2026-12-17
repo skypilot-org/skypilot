@@ -2537,6 +2537,37 @@ def _wait_for_deployment_pod(context,
         'ready.')
 
 
+def _extended_resource_tolerations(
+        limits: Dict[str, Any],
+        existing_tolerations: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Returns NoSchedule tolerations for the extended resources in limits.
+
+    A node tainted with an extended resource's name is meant for pods that
+    request that resource, as Kubernetes' ExtendedResourceToleration admission
+    plugin assumes. This tolerates every extended resource (a name with a
+    domain prefix, e.g. 'example.com/accel') the pod requests a nonzero
+    quantity of, except those a toleration in existing_tolerations already
+    names.
+    """
+    tolerated_keys = {
+        toleration.get('key')
+        for toleration in existing_tolerations
+        if isinstance(toleration, dict)
+    }
+    tolerations = []
+    for key, quantity in sorted(limits.items()):
+        if '/' not in key or key in tolerated_keys:
+            continue
+        if str(quantity).strip() in ('', '0'):
+            continue
+        tolerations.append({
+            'key': key,
+            'operator': 'Exists',
+            'effect': 'NoSchedule'
+        })
+    return tolerations
+
+
 def _configure_runtime_class(pod_spec: Dict[str,
                                             Any], nvidia_runtime_exists: bool,
                              needs_gpus_nvidia: bool) -> None:
@@ -2970,6 +3001,17 @@ def _create_pods(region: str, cluster_name: str, cluster_name_on_cloud: str,
             pod_spec_copy['spec']['tolerations'] = existing_tolerations + [
                 neuron_toleration
             ]
+        # Tolerate the taints of the other extended resources the pod
+        # requests, e.g. an accelerator an AcceleratorSource lists under its
+        # own resource key.
+        if limits is not None:
+            existing_tolerations = pod_spec_copy['spec'].get(
+                'tolerations') or []
+            extra_tolerations = _extended_resource_tolerations(
+                limits, existing_tolerations)
+            if extra_tolerations:
+                pod_spec_copy['spec']['tolerations'] = (existing_tolerations +
+                                                        extra_tolerations)
 
         # Apply allowed_nodes scheduling constraints to restrict pods to
         # nodes permitted by the user's config. This is required in addition
