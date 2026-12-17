@@ -10,7 +10,7 @@ Infra choices configured in this guide (pick any combination or all):
 * GKE Kubernetes cluster
 * Nebius Managed Kubernetes cluster
 
-More infra choices (AWS, Lambda Cloud, RunPod, SSH Node Pools, and more) are covered in the `admin deployment docs <https://docs.skypilot.co/en/latest/reference/api-server/api-server-admin-deploy.html#optional-configure-cloud-accounts>`_.
+More infra choices (AWS, Lambda Cloud, Runpod, SSH Node Pools, and more) are covered in the `admin deployment docs <https://docs.skypilot.co/en/latest/reference/api-server/api-server-admin-deploy.html#optional-configure-cloud-accounts>`_.
 
 .. figure:: https://i.imgur.com/k17TpJU.png
    :width: 600px

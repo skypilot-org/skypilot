@@ -958,12 +958,12 @@ Together AI
 
   KUBECONFIG=./together-kubeconfig:~/.kube/config kubectl config view --flatten > /tmp/merged_kubeconfig && mv /tmp/merged_kubeconfig ~/.kube/config
 
-RunPod |community-badge|
+Runpod |community-badge|
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-`RunPod <https://runpod.io/>`__ is a specialized AI cloud provider that offers low-cost GPUs. To configure RunPod access:
+`Runpod <https://runpod.io/>`__ is a specialized AI cloud provider that offers low-cost GPUs. To configure Runpod access:
 
-Install the necessary dependencies for RunPod
+Install the necessary dependencies for Runpod
 
 .. tab-set::
   .. tab-item:: uv venv
@@ -1001,7 +1001,7 @@ Install the necessary dependencies for RunPod
       # From source
       pip install -e ".[runpod]"
 
-Go to the `Settings <https://www.runpod.io/console/user/settings>`_ page on your RunPod console and generate an **API key**. Then, run:
+Go to the `Settings <https://www.runpod.io/console/user/settings>`_ page on your Runpod console and generate an **API key**. Then, run:
 
 .. code-block:: shell
 

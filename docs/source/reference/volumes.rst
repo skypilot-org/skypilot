@@ -11,7 +11,7 @@ Benefits of using volumes:
 * **Data persistence**: Volumes can persist data independently of task life cycles, making it easy to share data between different tasks (e.g., datasets, caches) or preserve results.
 * **Size control**: You can set volume size limits to manage costs and limit storage usage.
 
-Volumes are currently supported on Kubernetes clusters and RunPod.
+Volumes are currently supported on Kubernetes clusters and Runpod.
 
 
 .. _volumes-quickstart:
@@ -859,20 +859,20 @@ Below are example configurations for setting up shared filesystems like JuiceFS 
 
 .. _volumes-on-runpod:
 
-Volumes on RunPod
+Volumes on Runpod
 ------------------
 
-RunPod Network Volumes provide persistent storage that can be mounted into pods on RunPod. SkyPilot supports creating and managing RunPod network volumes via the same three commands:
+Runpod Network Volumes provide persistent storage that can be mounted into pods on Runpod. SkyPilot supports creating and managing Runpod network volumes via the same three commands:
 
 - ``sky volumes apply``: Create a new network volume
 - ``sky volumes ls``: List all volumes
 - ``sky volumes delete``: Delete a volume
 
-Notes specific to RunPod:
+Notes specific to Runpod:
 
-- ``infra`` must specify the RunPod data center (zone), e.g. ``runpod/CA/CA-MTL-1``.
+- ``infra`` must specify the Runpod data center (zone), e.g. ``runpod/CA/CA-MTL-1``.
 - Volume name length is limited (max 30 characters).
-- Labels are not currently supported for RunPod volumes.
+- Labels are not currently supported for Runpod volumes.
 
 Quickstart
 ~~~~~~~~~~
@@ -886,8 +886,8 @@ Quickstart
      type: runpod-network-volume
      infra: runpod/CA/CA-MTL-1  # DataCenterId (zone)
      size: 100Gi                # GiB
-     # If the RunPod network volume already exists, set `use_existing` to true and
-     # set the `name` to the existing RunPod network volume name
+     # If the Runpod network volume already exists, set `use_existing` to true and
+     # set the `name` to the existing Runpod network volume name
      # use_existing: true
 
 2. Create the volume with ``sky volumes apply runpod-volume.yaml``:
