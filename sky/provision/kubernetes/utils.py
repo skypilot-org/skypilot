@@ -6844,15 +6844,8 @@ def get_unlabeled_accelerator_nodes(context: Optional[str] = None) -> List[Any]:
     return unlabeled_nodes
 
 
-def get_handled_taint_keys(context: Optional[str] = None,
-                           node: Optional['V1Node'] = None) -> List[str]:
-    """Get the taint keys that will be handled automatically by SkyPilot.
-
-    With a node, these also include the resource keys of the accelerators the
-    registered AcceleratorSource lists on it: a pod requesting one of them
-    tolerates the taint of its key (see
-    provision.kubernetes.instance._extended_resource_tolerations).
-    """
+def get_handled_taint_keys() -> List[str]:
+    """Get the taint keys that will be handled automatically by SkyPilot."""
     keys = [
         TPU_RESOURCE_KEY, NEURON_RESOURCE_KEY,
         *SUPPORTED_GPU_RESOURCE_KEYS.values()
@@ -6860,10 +6853,6 @@ def get_handled_taint_keys(context: Optional[str] = None,
     custom_key = os.getenv('CUSTOM_GPU_RESOURCE_KEY', None)
     if custom_key:
         keys.append(custom_key)
-    if node is not None:
-        for acc in get_node_accelerators(context, node) or []:
-            if acc.resource_key not in keys:
-                keys.append(acc.resource_key)
     return keys
 
 
@@ -7097,7 +7086,7 @@ def _get_kubernetes_node_info(
             exclude_cordon=True,
             exclude_not_ready=True,
             exclude_effects=['PreferNoSchedule'],
-            exclude_keys=get_handled_taint_keys(context, node),
+            exclude_keys=get_handled_taint_keys(),
             exclude_key_prefixes=_ROLE_TAINT_KEY_PREFIXES,
             tolerations=configured_tolerations)
         # A node is "tainted" (un-schedulable from a taint perspective) only if

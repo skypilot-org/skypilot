@@ -747,7 +747,8 @@ def custom_source():
 
 
 def _tainted(node: kubernetes_utils.V1Node,
-             key: str) -> kubernetes_utils.V1Node:
+             key: str,
+             effect: str = 'NoSchedule') -> kubernetes_utils.V1Node:
     data = {
         'metadata': {
             'name': node.metadata.name,
@@ -757,7 +758,7 @@ def _tainted(node: kubernetes_utils.V1Node,
             'taints': [{
                 'key': key,
                 'value': 'present',
-                'effect': 'NoSchedule'
+                'effect': effect
             }]
         },
         'status': {
@@ -775,37 +776,31 @@ def _tainted(node: kubernetes_utils.V1Node,
 _ACCEL_NODE = _node('accel-node', {_ACCEL_LABEL: 'accel'}, {_ACCEL_KEY: '1'})
 
 
-def test_handled_taint_keys_include_listed_resource_keys(custom_source):
+@pytest.mark.parametrize(
+    'key,effect,available',
+    [
+        # A pod requesting the accelerator tolerates the NoSchedule taint of
+        # its key, like a GPU pod tolerates nvidia.com/gpu.
+        (_ACCEL_KEY, 'NoSchedule', 1),
+        # It tolerates no other effect of that key, and no other key.
+        (_ACCEL_KEY, 'NoExecute', 0),
+        ('example.com/maintenance', 'NoSchedule', 0),
+    ])
+def test_list_accelerators_with_taint_on_listed_node(custom_source, key, effect,
+                                                     available):
     del custom_source
-    default_keys = kubernetes_utils.get_handled_taint_keys()
-    assert _ACCEL_KEY not in default_keys
-    assert _ACCEL_KEY in kubernetes_utils.get_handled_taint_keys(
-        _CONTEXT, _ACCEL_NODE)
-    # A node the source lists nothing for keeps the default keys.
-    gpu_node = _node('gpu-node', {}, {'nvidia.com/gpu': '8'})
-    assert kubernetes_utils.get_handled_taint_keys(_CONTEXT,
-                                                   gpu_node) == default_keys
-
-
-def test_handled_taint_keys_without_source():
-    assert (kubernetes_utils.get_handled_taint_keys(
-        _CONTEXT, _ACCEL_NODE) == kubernetes_utils.get_handled_taint_keys())
-
-
-def test_list_accelerators_counts_node_tainted_with_its_resource_key(
-        custom_source):
-    """A node tainted with the key of the accelerator it offers is free for
-    pods that request it, like a GPU node tainted with nvidia.com/gpu."""
-    del custom_source
-    node = _tainted(_ACCEL_NODE, _ACCEL_KEY)
-    _, capacity, available = _list_accelerators_in_context([node], [])
+    node = _tainted(_ACCEL_NODE, key, effect)
+    _, capacity, avail = _list_accelerators_in_context([node], [])
     assert capacity == {'ACCEL': 1}
-    assert available == {'ACCEL': 1}
+    assert avail == {'ACCEL': available}
 
 
-def test_list_accelerators_still_skips_node_with_other_taint(custom_source):
-    del custom_source
-    node = _tainted(_ACCEL_NODE, 'example.com/maintenance')
+def test_list_accelerators_with_part_taint_on_mixed_node(mig_source):
+    """A taint keyed by a part's resource leaves the part available but not
+    the node's whole GPUs: a whole-GPU pod requests only nvidia.com/gpu, so
+    it does not tolerate the taint."""
+    del mig_source
+    node = _tainted(_MIXED_NODE, 'nvidia.com/mig-3g.40gb')
     _, capacity, available = _list_accelerators_in_context([node], [])
-    assert capacity == {'ACCEL': 1}
-    assert available == {'ACCEL': 0}
+    assert capacity == {'A100-80GB': 4, 'A100-80GB-MIG-3g.40gb': 2}
+    assert available == {'A100-80GB': 0, 'A100-80GB-MIG-3g.40gb': 2}
