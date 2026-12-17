@@ -714,3 +714,130 @@ def test_resolve_matches_alias_of_listed_name():
         plugin_extensions.AcceleratorSource.unregister()
     assert request is not None
     assert (request.name, request.count) == ('RTXPRO6000', 1)
+
+
+_DEVICE_HOST_LABEL = 'kubernetes.io/hostname'
+
+
+def _list_attached_devices(
+        context: str, labels: Dict[str, str], capacity: Dict[str, str],
+        allocatable: Dict[str, str]) -> Optional[List[NodeAccelerator]]:
+    """Lists 4 'XPU' devices, 1 of them in use, on nodes named device-*,
+    which report the devices under no resource key."""
+    del context, capacity, allocatable
+    host = labels.get(_DEVICE_HOST_LABEL, '')
+    if not host.startswith('device-'):
+        return None
+    return [
+        NodeAccelerator(name='XPU',
+                        resource_key='example.com/xpu',
+                        capacity=4,
+                        allocatable=3,
+                        label_key=_DEVICE_HOST_LABEL,
+                        label_value=host)
+    ]
+
+
+@pytest.fixture
+def device_source():
+    plugin_extensions.AcceleratorSource.register(_list_attached_devices)
+    yield
+    plugin_extensions.AcceleratorSource.unregister()
+
+
+def _node_info(nodes: List[kubernetes_utils.V1Node],
+               requested: Optional[Dict[str, Dict[str, int]]] = None,
+               node_info_source: Any = None):
+    with mock.patch.object(kubernetes_utils, 'get_kubernetes_nodes',
+                           return_value=nodes), \
+            mock.patch.object(kubernetes_utils,
+                              'get_allocated_resources_by_node',
+                              return_value=(collections.defaultdict(int),
+                                            {})), \
+            mock.patch.object(kubernetes_utils,
+                              'get_allocated_qty_by_node_and_key',
+                              return_value=requested or {}), \
+            mock.patch.object(kubernetes_utils,
+                              'get_current_kube_config_context_name',
+                              return_value=_CONTEXT), \
+            mock.patch.object(kubernetes_utils, 'get_allowed_nodes_config',
+                              return_value=None), \
+            mock.patch.object(kubernetes_utils, 'detect_gpu_label_formatter',
+                              return_value=(None, None)):
+        with mock.patch.object(plugin_extensions.NodeInfoSource,
+                               '_provider_func', node_info_source):
+            return kubernetes_utils._get_kubernetes_node_info(_CONTEXT)
+
+
+def test_node_info_lists_source_accelerators(device_source):
+    nodes = [
+        _node('device-1', {_DEVICE_HOST_LABEL: 'device-1'}, {}),
+        _node('cpu-1', {_DEVICE_HOST_LABEL: 'cpu-1'}, {}),
+    ]
+    info = _node_info(nodes, {'device-1': {'example.com/xpu': 1}})
+    device = info.node_info_dict['device-1']
+    assert device.accelerator_type == 'XPU'
+    assert device.total == {
+        'accelerator_count': 4,
+        'accelerator_allocatable': 3
+    }
+    # 3 allocatable less 1 a pod requests by the source's resource key.
+    assert device.free == {'accelerators_available': 2}
+    assert device.cpu_count == 8.0
+    cpu = info.node_info_dict['cpu-1']
+    assert cpu.accelerator_type is None
+    assert cpu.total['accelerator_count'] == 0
+
+
+def test_node_info_reports_no_free_source_accelerators_on_cordoned_node(
+        device_source):
+    node = _node('device-1', {_DEVICE_HOST_LABEL: 'device-1'}, {})
+    node.spec.unschedulable = True
+    info = _node_info([node]).node_info_dict['device-1']
+    assert info.total['accelerator_count'] == 4
+    assert info.free == {'accelerators_available': 0}
+
+
+def test_node_info_keeps_default_inventory_over_source(mig_source):
+    """A node the default inventory counts accelerators on keeps them."""
+    nodes = [
+        _node('whole-node', {_PRODUCT_LABEL: 'NVIDIA-H100-80GB-HBM3'},
+              {'nvidia.com/gpu': '8'})
+    ]
+    info = _node_info(nodes).node_info_dict['whole-node']
+    assert info.total['accelerator_count'] == 8
+
+
+def test_node_info_skips_failing_source():
+
+    def _fail(*args):
+        raise RuntimeError('source down')
+
+    plugin_extensions.AcceleratorSource.register(_fail)
+    try:
+        info = _node_info([_node('device-1', {}, {})])
+    finally:
+        plugin_extensions.AcceleratorSource.unregister()
+    assert info.node_info_dict['device-1'].total['accelerator_count'] == 0
+
+
+def test_node_info_from_node_info_source_lists_source_accelerators(
+        device_source):
+    """Node info a NodeInfoSource returns gets source accelerators too."""
+    from sky import models  # pylint: disable=import-outside-toplevel
+    provided = models.KubernetesNodesInfo(node_info_dict={
+        'device-1': models.KubernetesNodeInfo(
+            name='device-1',
+            accelerator_type=None,
+            total={
+                'accelerator_count': 0,
+                'accelerator_allocatable': 0
+            },
+            free={'accelerators_available': 0})
+    },
+                                          hint='')
+    nodes = [_node('device-1', {_DEVICE_HOST_LABEL: 'device-1'}, {})]
+    info = _node_info(nodes, node_info_source=lambda context: provided)
+    device = info.node_info_dict['device-1']
+    assert device.accelerator_type == 'XPU'
+    assert device.free == {'accelerators_available': 3}
