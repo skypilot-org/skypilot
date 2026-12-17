@@ -10,7 +10,7 @@ SkyPilot can run a container either as the runtime environment of compute nodes,
 
 .. note::
 
-    **RunPod specific:** Running docker containers is `not supported on RunPod <https://docs.runpod.io/references/faq#can-i-run-my-own-docker-daemon-on-runpod>`_. To use RunPod, either use your docker image :ref:`as a runtime environment <docker-containers-as-runtime-environments>` or use ``setup`` and ``run`` to configure your environment. See `GitHub issue <https://github.com/skypilot-org/skypilot/issues/3096#issuecomment-2150559797>`_ for more.
+    **Runpod specific:** Running docker containers is `not supported on Runpod <https://docs.runpod.io/references/faq#can-i-run-my-own-docker-daemon-on-runpod>`_. To use Runpod, either use your docker image :ref:`as a runtime environment <docker-containers-as-runtime-environments>` or use ``setup`` and ``run`` to configure your environment. See `GitHub issue <https://github.com/skypilot-org/skypilot/issues/3096#issuecomment-2150559797>`_ for more.
 
 
 
@@ -42,7 +42,7 @@ For example, to use the :code:`ubuntu:20.04` image from Docker Hub:
 
 .. note::
 
-  **RunPod specific:** For **non-root** docker images on RunPod, you must manually set the :code:`SKYPILOT_RUNPOD_DOCKER_USERNAME` environment variable to match the login user of the docker image (set by the last `USER` instruction in the Dockerfile).
+  **Runpod specific:** For **non-root** docker images on Runpod, you must manually set the :code:`SKYPILOT_RUNPOD_DOCKER_USERNAME` environment variable to match the login user of the docker image (set by the last `USER` instruction in the Dockerfile).
 
   You can set this environment variable in the :code:`envs` section of your task YAML file:
 
@@ -51,7 +51,7 @@ For example, to use the :code:`ubuntu:20.04` image from Docker Hub:
     envs:
       SKYPILOT_RUNPOD_DOCKER_USERNAME: <ssh-user>
 
-  It's a workaround for RunPod's limitation that we can't get the login user for the created pods, and even `runpodctl` uses a hardcoded `root` for SSH access.
+  It's a workaround for Runpod's limitation that we can't get the login user for the created pods, and even `runpodctl` uses a hardcoded `root` for SSH access.
   But for other clouds, the login users for the created docker containers are automatically fetched and used.
 
 As another example, here's how to use `NVIDIA's PyTorch NGC Container <https://catalog.ngc.nvidia.com/orgs/nvidia/containers/pytorch>`_:
@@ -102,8 +102,8 @@ Any GPUs assigned to the task will be automatically mapped to your Docker contai
   Using a container with a customized entrypoint as a runtime environment is
   supported, with the container's entrypoint being overridden by :code:`/bin/bash`.
   Specific commands can be executed in the :code:`setup` and :code:`run` sections
-  of the task YAML file. However, this approach is not compatible with RunPod due
-  to limitations in the RunPod API, so ensure that you choose a container with a
+  of the task YAML file. However, this approach is not compatible with Runpod due
+  to limitations in the Runpod API, so ensure that you choose a container with a
   default entrypoint (i.e. :code:`/bin/bash`).
 
 .. _docker-containers-private-registries:
@@ -229,7 +229,7 @@ you can use :ref:`task environment variables <env-vars>`:
 
         .. note::
 
-            ``RunPod`` requires Docker to authenticate to GAR using the `base64-encoded version of the key <https://contact.runpod.io/hc/en-us/articles/39403705226003-Help-to-setup-Google-Cloud-s-Artifact-Registry-GAR-with-RunPod>`_. To base64 encode the JSON key:
+            ``Runpod`` requires Docker to authenticate to GAR using the `base64-encoded version of the key <https://contact.runpod.io/hc/en-us/articles/39403705226003-Help-to-setup-Google-Cloud-s-Artifact-Registry-GAR-with-RunPod>`_. To base64 encode the JSON key:
 
             .. code-block:: shell
 

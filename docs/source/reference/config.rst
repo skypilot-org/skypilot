@@ -645,7 +645,7 @@ Example:
 
 Configure :ref:`autostop <auto-stop>` for the remote managed jobs controller. Not applicable when :ref:`consolidation mode <jobs-consolidation-mode>` is active (the default for remote API servers), since the controller lifecycle is tied to the API server.
 
-By default, the jobs controller is autostopped after 10 minutes, except on Kubernetes and RunPod, where it is not supported. The controller will be automatically restarted when a new job is launched.
+By default, the jobs controller is autostopped after 10 minutes, except on Kubernetes and Runpod, where it is not supported. The controller will be automatically restarted when a new job is launched.
 
 If you want the controller to automatically terminate instead of autostopping, set ``down: true``. Use this with caution: ``down: true`` can leak clusters if SkyPilot crashes and all job logs will be lost when the controller is terminated.
 
@@ -824,8 +824,8 @@ Set to true to disable ECC for NVIDIA GPUs during provisioning. This is
 useful to improve the GPU performance in some cases (up to 30%
 improvement). This will only be applied if a cluster is requested with
 NVIDIA GPUs. This is best-effort -- not guaranteed to work on all clouds
-e.g., RunPod and Kubernetes does not allow rebooting the node, though
-RunPod has ECC disabled by default.
+e.g., Runpod and Kubernetes does not allow rebooting the node, though
+Runpod has ECC disabled by default.
 
 Note: this setting will cause a reboot during the first provisioning of
 the cluster, which may take a few minutes.
