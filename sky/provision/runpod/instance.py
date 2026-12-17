@@ -191,8 +191,6 @@ def terminate_instances(
     """See sky/provision/__init__.py"""
     del provider_config  # unused
     instances = _filter_instances(cluster_name_on_cloud, None)
-    template_id, registry_auth_id = utils.get_registry_auth_resources(
-        cluster_name_on_cloud)
     for inst_id, inst in instances.items():
         logger.debug(f'Terminating instance {inst_id}: {inst}')
         if worker_only and inst['name'].endswith('-head'):
@@ -205,6 +203,18 @@ def terminate_instances(
                     f'Failed to terminate instance {inst_id}: '
                     f'{common_utils.format_exception(e, use_bracket=False)}'
                 ) from e
+    # Look up the docker login template only after the pods are deleted: a
+    # failure here (e.g. an API key without templates:read, or a 5xx) must
+    # not leave billing pods behind, while a leftover template costs nothing.
+    try:
+        template_id, registry_auth_id = utils.get_registry_auth_resources(
+            cluster_name_on_cloud)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning('Failed to look up the docker login template of '
+                       f'{cluster_name_on_cloud!r}: '
+                       f'{common_utils.format_exception(e)}. If it exists, '
+                       'delete it in the RunPod console.')
+        return
     if template_id is not None:
         utils.delete_pod_template(template_id)
     if registry_auth_id is not None:

@@ -3,6 +3,7 @@ from unittest import mock
 
 import pytest
 
+from sky.adaptors import runpod as runpod_adaptor
 from sky.provision import common
 from sky.provision.runpod import instance as runpod_instance
 from sky.utils import status_lib
@@ -147,3 +148,47 @@ class TestGetClusterInfo:
         assert node.ssh_port == 2222
         assert info.head_instance_id == 'p1'
         assert info.custom_ray_options == {'num-cpus': '8'}
+
+
+class TestTerminateInstances:
+
+    def test_deletes_pods_when_template_lookup_fails(self, instances,
+                                                     monkeypatch):
+        # An API key without templates:read gets a 403 from GET /templates.
+        # That used to abort teardown before any pod was deleted.
+        instances['p1'] = _pod('p1', 'RUNNING', ssh_port=22)
+        monkeypatch.setattr(
+            runpod_instance.utils, 'get_registry_auth_resources',
+            mock.Mock(side_effect=runpod_adaptor.RunPodRestError(
+                'RunPod REST error 403: this token does not grant '
+                'templates:read')))
+
+        runpod_instance.terminate_instances(_CLUSTER)
+
+        assert not instances
+
+    def test_deletes_docker_login_template_after_pods(self, instances,
+                                                      monkeypatch):
+        instances['p1'] = _pod('p1', 'RUNNING', ssh_port=22)
+        remaining_at_lookup = []
+
+        def lookup(cluster_name):
+            assert cluster_name == _CLUSTER
+            remaining_at_lookup.extend(instances)
+            return 'tpl-1', 'reg-1'
+
+        delete_template = mock.Mock()
+        delete_auth = mock.Mock()
+        monkeypatch.setattr(runpod_instance.utils,
+                            'get_registry_auth_resources', lookup)
+        monkeypatch.setattr(runpod_instance.utils, 'delete_pod_template',
+                            delete_template)
+        monkeypatch.setattr(runpod_instance.utils, 'delete_register_auth',
+                            delete_auth)
+
+        runpod_instance.terminate_instances(_CLUSTER)
+
+        assert not instances
+        assert not remaining_at_lookup
+        delete_template.assert_called_once_with('tpl-1')
+        delete_auth.assert_called_once_with('reg-1')
