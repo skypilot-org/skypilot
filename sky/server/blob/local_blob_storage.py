@@ -5,6 +5,7 @@ import contextlib
 import os
 import pathlib
 import shutil
+import stat
 import time
 from typing import Dict, List, Tuple
 
@@ -103,15 +104,16 @@ class LocalFilesystemBlobStorage(bs.BlobStorage):
         if not bd.exists():
             return []
         result = []
-        for entry in bd.iterdir():
-            if not entry.is_dir():
-                continue
-            if entry.name in ('.locks', '.staging'):
-                continue
-            try:
-                result.append((entry.name, entry.stat().st_mtime))
-            except OSError:
-                pass
+        with os.scandir(bd) as entries:
+            for entry in entries:
+                if entry.name in ('.locks', '.staging'):
+                    continue
+                try:
+                    st = os.stat(entry.path)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    result.append((entry.name, st.st_mtime))
         return result
 
     def release_stale_uploads(self, user_id: str) -> None:
@@ -119,13 +121,15 @@ class LocalFilesystemBlobStorage(bs.BlobStorage):
         if not staging_base.exists():
             return
         grace_cutoff = time.time() - bs.GC_GRACE_SECONDS
-        for entry in staging_base.iterdir():
-            if entry.is_dir():
-                try:
-                    if entry.stat().st_mtime < grace_cutoff:
-                        shutil.rmtree(entry, ignore_errors=True)
-                except OSError:
-                    pass
+        with os.scandir(staging_base) as it:
+            entries = list(it)
+        for entry in entries:
+            try:
+                st = os.stat(entry.path)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode) and st.st_mtime < grace_cutoff:
+                shutil.rmtree(entry.path, ignore_errors=True)
 
     def list_users(self) -> List[str]:
 
@@ -133,9 +137,11 @@ class LocalFilesystemBlobStorage(bs.BlobStorage):
         if not clients_dir.exists():
             return []
         users = []
-        for entry in clients_dir.iterdir():
-            if entry.is_dir() and (entry / 'file_mounts' / 'blobs').is_dir():
-                users.append(entry.name)
+        with os.scandir(clients_dir) as entries:
+            for entry in entries:
+                if os.path.isdir(
+                        os.path.join(entry.path, 'file_mounts', 'blobs')):
+                    users.append(entry.name)
         return users
 
     def reset_on_startup(self) -> None:
