@@ -738,7 +738,7 @@ class ReplicaInfo:
                 msg += '.'
                 log_method = logger.info
             else:
-                msg += '.'
+                msg += f' and response {response.text}.'
                 msg = f'{colorama.Fore.YELLOW}{msg}{colorama.Style.RESET_ALL}'
                 log_method = logger.error
             log_method(msg)

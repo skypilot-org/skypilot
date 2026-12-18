@@ -331,12 +331,12 @@ def test_readiness_manager_redacts_non_object_post_data(post_data):
     assert 'Post data: <redacted>' in log.call_args.args[0]
 
 
-def test_probe_logs_redact_request_and_response():
+def test_probe_logs_redact_request_and_show_failed_response():
     replica = replica_managers.ReplicaInfo(1, 'cluster', '8080', False, None, 1,
                                            None)
     path = '/health?token=query-secret'
     body = {'prompt': 'body-secret'}
-    response = SimpleNamespace(status_code=500, text='response-secret')
+    response = SimpleNamespace(status_code=500, text='model not ready')
     with mock.patch.object(replica_managers.ReplicaInfo, 'url',
                            new_callable=mock.PropertyMock,
                            return_value='http://replica:8080'), \
@@ -353,7 +353,7 @@ def test_probe_logs_redact_request_and_response():
         output = str(info.call_args_list) + str(error.call_args_list)
         assert 'token=<redacted>' in output
         assert 'query-secret' not in output
-        assert 'response-secret' not in output
+        assert 'model not ready' in output
 
 
 def test_probe_exception_redacts_url_query():
