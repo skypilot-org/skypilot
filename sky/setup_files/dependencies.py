@@ -258,7 +258,11 @@ cloud_dependencies: Dict[str, List[str]] = {
     'primeintellect': [],  # No dependencies needed for primeintellect
     # TODO:(jason810496): azure-core 1.38.0+ required for CVE-2026-21226
     'do': ['pydo>=0.3.0', 'azure-core>=1.24.0', 'azure-common'],
-    'vast': ['vastai-sdk>=0.1.12'],
+    # 1.1.0 is the first vastai-sdk that lists instances through
+    # /api/v1/instances/; Vast deprecated the v0 listing older releases call
+    # (#10517). It needs Python 3.10+. The marker uses single quotes because
+    # controller setup wraps each package in double quotes for the shell.
+    'vast': ['vastai-sdk>=1.1.0; python_version>=\'3.10\''],
     'vsphere': [
         'pyvmomi==8.0.1.0.2',
         # vsphere-automation-sdk is also required, but it does not have
