@@ -85,7 +85,7 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "avg(avg by (cluster, Hostname, gpu) (DCGM_FI_DEV_GPU_UTIL{cluster=~\"$cluster\"} >= 0 <= 100))",
+          "expr": "avg(avg by (cluster, Hostname, gpu) ((DCGM_FI_DEV_GPU_UTIL{cluster=~\"$cluster\"} or DCGM_FI_DEV_GPU_UTIL_RATIO{cluster=~\"$cluster\"} * 100) >= 0 <= 100))",
           "instant": false,
           "legendFormat": "",
           "range": true,
@@ -375,7 +375,7 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "avg(avg by (cluster, Hostname, gpu) (DCGM_FI_DEV_GPU_UTIL{cluster=~\"$cluster\"} >= 0 <= 100))",
+          "expr": "avg(avg by (cluster, Hostname, gpu) ((DCGM_FI_DEV_GPU_UTIL{cluster=~\"$cluster\"} or DCGM_FI_DEV_GPU_UTIL_RATIO{cluster=~\"$cluster\"} * 100) >= 0 <= 100))",
           "instant": false,
           "legendFormat": "GPU Utilization",
           "range": true,
@@ -399,7 +399,7 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "avg_over_time((avg(avg by (cluster, Hostname, gpu) (DCGM_FI_DEV_GPU_UTIL{cluster=~\"$cluster\"} >= 0 <= 100)))[$__range:$__interval] @ end())",
+          "expr": "avg_over_time((avg(avg by (cluster, Hostname, gpu) ((DCGM_FI_DEV_GPU_UTIL{cluster=~\"$cluster\"} or DCGM_FI_DEV_GPU_UTIL_RATIO{cluster=~\"$cluster\"} * 100) >= 0 <= 100)))[$__range:$__interval] @ end())",
           "instant": false,
           "legendFormat": "Avg GPU Utilization",
           "range": true,
@@ -465,7 +465,7 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "sum(DCGM_FI_DEV_POWER_USAGE{cluster=~\"$cluster\"}) / 1000",
+          "expr": "sum((DCGM_FI_DEV_POWER_USAGE{cluster=~\"$cluster\"} or DCGM_FI_DEV_BOARD_POWER_WATTS{cluster=~\"$cluster\"})) / 1000",
           "instant": false,
           "legendFormat": "Power (kW)",
           "range": true,
@@ -538,7 +538,7 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "avg(DCGM_FI_DEV_GPU_TEMP{cluster=~\"$cluster\"})",
+          "expr": "avg((DCGM_FI_DEV_GPU_TEMP{cluster=~\"$cluster\"} or DCGM_FI_DEV_GPU_TEMP_CELSIUS{cluster=~\"$cluster\"}))",
           "instant": false,
           "legendFormat": "Temperature",
           "range": true,
