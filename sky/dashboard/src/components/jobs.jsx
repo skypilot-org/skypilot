@@ -37,7 +37,7 @@ import {
 } from '@/components/utils';
 import { UI_CONFIG } from '@/lib/config';
 import { getPoolStatus } from '@/data/connectors/jobs';
-import jobsCacheManager from '@/lib/jobs-cache-manager';
+import jobsCacheManager, { isServerSorted } from '@/lib/jobs-cache-manager';
 import { getClusters, downloadJobLogs } from '@/data/connectors/clusters';
 import { getWorkspaces } from '@/data/connectors/workspaces';
 import {
@@ -229,6 +229,22 @@ export function groupJobRowsByTree(rows) {
     groups.set(key, own.concat(members));
   });
   return groups;
+}
+
+// How much a request like '64x[B200:8]' asks for in total, to compare two of
+// them. Any accelerator outranks CPUs. Same rule as _requested_size in
+// sky/jobs/state.py, which orders the table.
+function requestSize(request) {
+  const [, nodes, devices = ''] =
+    /^\s*(\d+)x\s*\[([^\]]*)\]/.exec(request) || [];
+  const sizes = devices.split(',').map((device) => {
+    const [, name, count] =
+      /^([^:]+):(\d+(?:\.\d+)?)\+?$/.exec(device.trim()) || [];
+    if (!name) return 0;
+    const [, slice = 1] = /^tpu-.*-(\d+)$/.exec(name) || [];
+    return nodes * count * slice + (name === 'CPU' ? 0 : 1e9);
+  });
+  return Math.max(...sizes);
 }
 
 export function getAggregatedStatus(tasks) {
@@ -1323,10 +1339,13 @@ export function ManagedJobsTable({
 
   const requestSort = React.useCallback(
     (key) => {
-      let direction = 'ascending';
-      if (sortConfig.key === key && sortConfig.direction === 'ascending') {
-        direction = 'descending';
-      }
+      // Resources starts with the largest jobs, the ones people look for.
+      const first = key === 'resources' ? 'descending' : 'ascending';
+      const second = first === 'ascending' ? 'descending' : 'ascending';
+      const direction =
+        sortConfig.key === key && sortConfig.direction === first
+          ? second
+          : first;
       setSortConfig({ key, direction });
     },
     [sortConfig]
@@ -1406,6 +1425,8 @@ export function ManagedJobsTable({
   // Sort the filtered data
   const sortedData = React.useMemo(() => {
     if (!sortConfig.key) return filteredData;
+    // Already in order across pages; the rows only carry the display text.
+    if (isServerSorted(sortConfig.key)) return filteredData;
 
     return [...filteredData].sort((a, b) => {
       if (a[sortConfig.key] < b[sortConfig.key]) {
@@ -1471,21 +1492,24 @@ export function ManagedJobsTable({
               .join('\n')}`
           : ownStatusTooltip;
 
-        // Compute aggregated resources
-        const resourcesList = tasks
-          .map((t) => t.requested_resources || t.resources_str)
-          .filter(Boolean);
-        const uniqueResources = [...new Set(resourcesList)];
+        // Compute aggregated resources: the largest request, launched jobs
+        // included, which is what the Resources sort ranks the group by
+        const resourcesOf = (t) => t.requested_resources || t.resources_str;
+        const resourcesList = rows.map(resourcesOf).filter(Boolean);
+        const largestRequest = resourcesList.reduce(
+          (a, b) => (requestSize(b) > requestSize(a) ? b : a),
+          resourcesList[0]
+        );
         const resourcesDisplay =
           resourcesList.length === 0
             ? '-'
-            : uniqueResources.length === 1
-              ? uniqueResources[0]
-              : `${uniqueResources[0]} (+${tasks.length - 1} more)`;
+            : new Set(resourcesList).size === 1
+              ? largestRequest
+              : `${largestRequest} (+${rows.length - 1} more)`;
         const resourcesTooltip =
           resourcesList.length === 0
             ? null
-            : `Aggregated from ${tasks.length} tasks:\n${resourcesList.map((r, i) => `Task ${i}: ${r}`).join('\n')}`;
+            : `Aggregated from ${rows.length} tasks:\n${rows.map((t, i) => `Task ${t.dynamic_task_index ?? i}: ${resourcesOf(t) || '-'}`).join('\n')}`;
 
         // Compute total recoveries
         const totalRecoveries = tasks.reduce(
@@ -2180,9 +2204,9 @@ export function ManagedJobsTable({
         renderHeader: () => (
           <TableHead
             className="sortable whitespace-nowrap"
-            onClick={() => requestSort('cluster')}
+            onClick={() => requestSort('resources')}
           >
-            Resources{getSortDirection('cluster')}
+            Resources{getSortDirection('resources')}
           </TableHead>
         ),
         renderCell: (item, ctx) => {

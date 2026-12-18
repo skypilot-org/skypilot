@@ -18,6 +18,14 @@ function getPluginFetch() {
   return typeof window !== 'undefined' ? window.__skyJobsPaginationFetch : null;
 }
 
+// Columns the server orders across every page. The table reorders the page in
+// view for the others.
+const SERVER_SORTED_KEYS = new Set(['resources']);
+
+export function isServerSorted(sortBy) {
+  return SERVER_SORTED_KEYS.has(sortBy);
+}
+
 class JobsCacheManager {
   constructor() {
     // Cache for paginated data, keyed by full options (including page, limit, sort)
@@ -169,6 +177,7 @@ class JobsCacheManager {
     const pageResponse = await dashboardCache.get(getManagedJobs, [
       {
         ...filterOptions,
+        ...(isServerSorted(sortBy) ? { sortBy, sortOrder } : {}),
         page,
         limit,
       },
@@ -249,7 +258,10 @@ class JobsCacheManager {
 
     // Fetch all jobs without pagination
     const fullDataResponse = await dashboardCache.get(getManagedJobs, [
-      filterOptions,
+      {
+        ...filterOptions,
+        ...(isServerSorted(sortBy) ? { sortBy, sortOrder } : {}),
+      },
     ]);
 
     if (fullDataResponse.__skipCache || fullDataResponse.controllerStopped) {
