@@ -3948,10 +3948,81 @@ class TestKubernetesDetectNetworkType(unittest.TestCase):
             context='test-context',
             network_tier=resources_utils.NetworkTier.BEST)
 
+        # No node advertises an InfiniBand resource: keep the SR-IOV request.
         self.assertEqual(
             result,
-            (kubernetes_utils.KubernetesHighPerformanceNetworkType.TOGETHER,
-             None))
+            (kubernetes_utils.KubernetesHighPerformanceNetworkType.TOGETHER, {
+                'ib_resource_key': 'nvidia.com/rdma_ib'
+            }))
+
+    def _create_together_node(self, allocatable):
+        mock_node = self._create_mock_node(
+            {'node-role.together.ai/gpu': 'true'})
+        mock_node.status.allocatable = allocatable
+        return mock_node
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_together_sriov_ib_resource(self, mock_get_nodes):
+        """Together nodes on the SR-IOV device plugin: nvidia.com/rdma_ib."""
+        mock_get_nodes.return_value = [
+            self._create_together_node({
+                'nvidia.com/gpu': '8',
+                'nvidia.com/rdma_ib': '8'
+            })
+        ]
+
+        result = kubernetes.Kubernetes._detect_network_type(
+            context='test-context',
+            network_tier=resources_utils.NetworkTier.BEST)
+
+        self.assertEqual(
+            result,
+            (kubernetes_utils.KubernetesHighPerformanceNetworkType.TOGETHER, {
+                'ib_resource_key': 'nvidia.com/rdma_ib'
+            }))
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_together_shared_ib_resource(self, mock_get_nodes):
+        """Together nodes on the RDMA shared device plugin: rdma/infiniband.
+
+        The label match can land on a CPU node first; the resource is still
+        read off the GPU node that advertises it.
+        """
+        mock_get_nodes.return_value = [
+            self._create_together_node({'cpu': '32'}),
+            self._create_together_node({
+                'nvidia.com/gpu': '8',
+                'rdma/infiniband': '63'
+            }),
+        ]
+
+        result = kubernetes.Kubernetes._detect_network_type(
+            context='test-context',
+            network_tier=resources_utils.NetworkTier.BEST)
+
+        self.assertEqual(
+            result,
+            (kubernetes_utils.KubernetesHighPerformanceNetworkType.TOGETHER, {
+                'ib_resource_key': 'rdma/infiniband'
+            }))
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_together_both_ib_resources_prefers_sriov(self, mock_get_nodes):
+        """When both resources exist, keep the existing SR-IOV request."""
+        mock_get_nodes.return_value = [
+            self._create_together_node({'rdma/infiniband': '63'}),
+            self._create_together_node({'nvidia.com/rdma_ib': '8'}),
+        ]
+
+        result = kubernetes.Kubernetes._detect_network_type(
+            context='test-context',
+            network_tier=resources_utils.NetworkTier.BEST)
+
+        self.assertEqual(
+            result,
+            (kubernetes_utils.KubernetesHighPerformanceNetworkType.TOGETHER, {
+                'ib_resource_key': 'nvidia.com/rdma_ib'
+            }))
 
     @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
     def test_oci_oke_rdma_detection(self, mock_get_nodes):
