@@ -3428,8 +3428,8 @@ def _default_inventory_serves(context: Optional[str], node: 'V1Node',
             _names_accelerator(acc_type, accelerator))
 
 
-def _lists_parts(context: Optional[str], acc_type: str,
-                 nodes: List['V1Node']) -> bool:
+def lists_parts(context: Optional[str], acc_type: str,
+                nodes: List['V1Node']) -> bool:
     """Returns whether the AcceleratorSource lists a part of acc_type on any
     of the context's nodes, e.g. a MIG profile of 'H100'."""
     for node in nodes:
@@ -3474,7 +3474,7 @@ def resolve_accelerator_request(
         return None
     if nodes is None:
         nodes = get_kubernetes_nodes(context=context, consistency=reads.CACHED)
-    if 0 < acc_count < 1 and not _lists_parts(context, acc_type, nodes):
+    if 0 < acc_count < 1 and not lists_parts(context, acc_type, nodes):
         # The context has no parts of acc_type, so a fraction is a request for
         # one whole accelerator, as with no source.
         acc_count = 1
@@ -3564,7 +3564,7 @@ def is_unserved_request(context: Optional[str], acc_type: str,
     if not (claimed or 0 < acc_count < 1):
         return False
     nodes = get_kubernetes_nodes(context=context, consistency=reads.CACHED)
-    if not claimed and not _lists_parts(context, acc_type, nodes):
+    if not claimed and not lists_parts(context, acc_type, nodes):
         return False
     return resolve_accelerator_request(
         context, acc_type, acc_count, nodes=nodes) is None

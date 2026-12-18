@@ -867,3 +867,49 @@ def test_accelerator_share_without_parts(whole_only_source, acc_type,
                               return_value=[_WHOLE_H100_NODE, _ACCEL_NODE]):
         assert kubernetes.Kubernetes._accelerator_share(acc_type,
                                                         acc_count) == acc_count
+
+
+def _chosen_instance_type(nodes, acc_type, acc_count):
+    resources = mock.MagicMock()
+    resources.instance_type = None
+    resources.accelerators = {acc_type: acc_count}
+    resources.accelerator_args = None
+    resources.cpus = None
+    resources.memory = None
+    resources.region = None
+    resources.zone = None
+    resources.disk_tier = None
+    resources.use_spot = False
+    resources.image_id = None
+    resources.get_required_cloud_features.return_value = set()
+    with mock.patch.object(kubernetes.Kubernetes,
+                           'existing_allowed_contexts',
+                           return_value=[_CONTEXT]), \
+            mock.patch.object(kubernetes.Kubernetes,
+                              'check_features_are_supported'), \
+            mock.patch.object(kubernetes.Kubernetes,
+                              'regions_with_offering',
+                              return_value=[mock.MagicMock()]), \
+            mock.patch.object(kubernetes_utils, 'get_kubernetes_nodes',
+                              return_value=nodes):
+        feasible = (kubernetes.Kubernetes()._get_feasible_launchable_resources(
+            resources))
+    assert len(feasible.resources_list) == 1
+    return resources.copy.call_args.kwargs['instance_type']
+
+
+def test_instance_type_records_a_whole_accelerator_without_parts(
+        whole_only_source):
+    """Where no allowed context lists a part of the accelerator, the
+    instance type records the whole accelerator a pod gets, so the cluster's
+    resources match it: a later `sky exec --gpus H100:1` fits."""
+    del whole_only_source
+    instance_type = _chosen_instance_type([_WHOLE_H100_NODE, _ACCEL_NODE],
+                                          'H100', 0.5)
+    assert instance_type.endswith('--H100:1'), instance_type
+
+
+def test_instance_type_keeps_the_fraction_where_parts_exist(source):
+    del source
+    instance_type = _chosen_instance_type([_MIXED_NODE], 'A100-80GB', 0.25)
+    assert instance_type.endswith('--A100-80GB:0.25'), instance_type

@@ -1086,6 +1086,24 @@ class Kubernetes(clouds.Cloud):
         return self._REPR
 
     @classmethod
+    def _lists_parts(cls, acc_type: str, region: Optional[str]) -> bool:
+        """Returns whether an AcceleratorSource lists a part of acc_type in
+        region, or in any allowed context if region is None."""
+        if not plugin_extensions.AcceleratorSource.is_registered():
+            return False
+        contexts = ([region] if region is not None else
+                    cls.existing_allowed_contexts(silent=True))
+        for context in contexts:
+            try:
+                nodes = kubernetes_utils.get_kubernetes_nodes(
+                    context=context, consistency=reads.CACHED)
+            except exceptions.KubeAPIUnreachableError:
+                continue
+            if kubernetes_utils.lists_parts(context, acc_type, nodes):
+                return True
+        return False
+
+    @classmethod
     def _accelerator_share(cls, acc_type: str,
                            acc_count: Union[int, float]) -> Union[int, float]:
         """Returns the number of whole accelerators acc_type:acc_count
@@ -2163,6 +2181,13 @@ class Kubernetes(clouds.Cloud):
             gpu_task_memory = (float(resources.memory.strip('+')) if
                                resources.memory is not None else gpu_task_cpus *
                                self._DEFAULT_MEMORY_CPU_RATIO_WITH_GPU)
+            if 0 < acc_count < 1 and not self._lists_parts(
+                    acc_type, resources.region):
+                # No context the task may run in lists a part of acc_type, so
+                # whichever one it lands in serves the fraction with a whole
+                # accelerator. Record that count in the instance type, so the
+                # cluster's resources match what its pods hold.
+                acc_count = math.ceil(acc_count)
             chosen_instance_type = (
                 kubernetes_utils.KubernetesInstanceType.from_resources(
                     gpu_task_cpus, gpu_task_memory, acc_count, acc_type).name)
