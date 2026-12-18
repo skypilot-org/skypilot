@@ -1088,7 +1088,13 @@ class Kubernetes(clouds.Cloud):
     @classmethod
     def _lists_parts(cls, acc_type: str, region: Optional[str]) -> bool:
         """Returns whether an AcceleratorSource lists a part of acc_type in
-        region, or in any allowed context if region is None."""
+        region, or in any allowed context if region is None.
+
+        Reads nodes fresh from the API server: a missing part rounds the
+        request up to a whole accelerator for good (it is recorded in the
+        instance type), so a part a stale cache has not seen yet must not be
+        taken as absent.
+        """
         if not plugin_extensions.AcceleratorSource.is_registered():
             return False
         contexts = ([region] if region is not None else
@@ -1096,9 +1102,11 @@ class Kubernetes(clouds.Cloud):
         for context in contexts:
             try:
                 nodes = kubernetes_utils.get_kubernetes_nodes(
-                    context=context, consistency=reads.CACHED)
+                    context=context, consistency=reads.FRESH)
             except exceptions.KubeAPIUnreachableError:
-                continue
+                # Unknown: keep the fraction, which a context that lists
+                # parts may serve, rather than round it up.
+                return True
             if kubernetes_utils.lists_parts(context, acc_type, nodes):
                 return True
         return False

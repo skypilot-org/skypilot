@@ -8,6 +8,7 @@ import pytest
 from sky import exceptions
 from sky.catalog import kubernetes_catalog
 from sky.clouds import kubernetes
+from sky.provision.kubernetes import reads
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.utils import plugin_extensions
 from sky.utils.plugin_extensions import NodeAccelerator
@@ -913,3 +914,34 @@ def test_instance_type_keeps_the_fraction_where_parts_exist(source):
     del source
     instance_type = _chosen_instance_type([_MIXED_NODE], 'A100-80GB', 0.25)
     assert instance_type.endswith('--A100-80GB:0.25'), instance_type
+
+
+def test_instance_type_reads_parts_fresh(source):
+    """A part that the cached inventory has not seen yet is not taken as
+    absent: the rounding decision reads nodes from the API server."""
+    del source
+
+    def get_nodes(context, consistency):
+        del context
+        if consistency is reads.FRESH:
+            return [_MIXED_NODE]
+        return [_WHOLE_H100_NODE]
+
+    with mock.patch.object(kubernetes.Kubernetes,
+                           'existing_allowed_contexts',
+                           return_value=[_CONTEXT]), \
+            mock.patch.object(kubernetes_utils, 'get_kubernetes_nodes',
+                              side_effect=get_nodes):
+        assert kubernetes.Kubernetes._lists_parts('A100-80GB', None)
+        assert kubernetes.Kubernetes._lists_parts('A100-80GB', _CONTEXT)
+
+
+def test_unreachable_context_keeps_the_fraction(whole_only_source):
+    del whole_only_source
+    with mock.patch.object(kubernetes.Kubernetes,
+                           'existing_allowed_contexts',
+                           return_value=[_CONTEXT]), \
+            mock.patch.object(
+                kubernetes_utils, 'get_kubernetes_nodes',
+                side_effect=exceptions.KubeAPIUnreachableError('down')):
+        assert kubernetes.Kubernetes._lists_parts('H100', None)
