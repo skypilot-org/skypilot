@@ -273,8 +273,13 @@ async def with_db_retries_async(
         *,
         initial_backoff: float = _DEFAULT_INITIAL_BACKOFF,
         max_backoff: float = _DEFAULT_MAX_BACKOFF,
-        deadline: Optional[float] = None) -> T:
-    """Async equivalent of with_db_retries."""
+        deadline: Optional[float] = None,
+        retry_if: Optional[Callable[[Exception], bool]] = None) -> T:
+    """Async equivalent of with_db_retries.
+
+    `retry_if` can opt this operation into retrying an additional error under
+    the same attempt and deadline limits.
+    """
     _check_bounds(max_retries, deadline, initial_backoff, max_backoff)
     backoff = _new_backoff(initial_backoff, max_backoff)
     attempt = 0
@@ -286,7 +291,8 @@ async def with_db_retries_async(
                     f'Transient DB error recovered after {attempt} retries.')
             return result
         except Exception as e:  # pylint: disable=broad-except
-            if not _is_transient(e, include_pool_timeout=False):
+            if (not _is_transient(e, include_pool_timeout=False) and
+                (retry_if is None or not retry_if(e))):
                 raise
             attempt += 1
             if _budget_spent(attempt, max_retries, deadline):

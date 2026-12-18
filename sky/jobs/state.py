@@ -9,6 +9,7 @@ import dataclasses
 import datetime
 import enum
 import json
+import sys
 import time
 import typing
 from typing import (Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple,
@@ -5091,15 +5092,38 @@ async def finalize_job_done_async(
         await callback_func('CANCELLED')
 
 
-@db_retries.retry_async
+def _is_asyncpg_error_consume_disconnect(error: Exception) -> bool:
+    """Match a disconnected asyncpg session that tried to prepare a query."""
+    if (not isinstance(error, sqlalchemy_exc.DBAPIError) or
+            not error.connection_invalidated):
+        return False
+    asyncpg = sys.modules.get('asyncpg')
+    driver_error = error.orig.__cause__
+    # asyncpg raises InternalClientError without a SQLSTATE when it tries
+    # PROTOCOL_PREPARE (11) while still in PROTOCOL_ERROR_CONSUME (2).
+    return (
+        asyncpg is not None and
+        isinstance(driver_error, asyncpg.exceptions.InternalClientError) and
+        str(driver_error)
+        == 'cannot switch to state 11; another operation (2) is in progress')
+
+
 async def remove_ha_recovery_script_async(job_id: int) -> None:
     """Remove the HA recovery script for a job."""
-    engine = await _db_manager.get_async_engine()
-    async with sql_async.AsyncSession(engine) as session:
-        await session.execute(
-            sqlalchemy.delete(ha_recovery_script_table).where(
-                ha_recovery_script_table.c.job_id == job_id))
-        await session.commit()
+
+    async def _remove(attempt: int) -> None:
+        del attempt
+        engine = await _db_manager.get_async_engine()
+        async with sql_async.AsyncSession(engine) as session:
+            await session.execute(
+                sqlalchemy.delete(ha_recovery_script_table).where(
+                    ha_recovery_script_table.c.job_id == job_id))
+            await session.commit()
+
+    # The DELETE is idempotent. Each attempt uses a new session, and
+    # SQLAlchemy has already discarded the connection for this error.
+    await db_retries.with_db_retries_async(
+        _remove, retry_if=_is_asyncpg_error_consume_disconnect)
 
 
 async def get_status_async(job_id: int) -> Optional[ManagedJobStatus]:
