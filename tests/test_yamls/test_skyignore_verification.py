@@ -44,8 +44,10 @@ if __name__ == '__main__':
     if os.path.isfile(os.path.join(workdir, '.skyignore')):
         excluded_files.extend(['other.json', '.cfg/other.yaml'])
     else:
-        # The .gitignore variant uses only the original exclusion rules.
-        expected_files.extend(['other.json', '.cfg/other.yaml'])
+        # The .gitignore variant uses only the original exclusion rules, plus
+        # a negation that re-includes one log file.
+        expected_files.extend(
+            ['other.json', '.cfg/other.yaml', 'important.log'])
 
     all_files = list_all_files(workdir)
     print('All files:', all_files)
