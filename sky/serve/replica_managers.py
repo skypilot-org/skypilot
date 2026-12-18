@@ -719,7 +719,8 @@ class ReplicaInfo:
                             'Cannot get the endpoint.')
                 return self, False, probe_time
             readiness_path = (f'{url}{readiness_path}')
-            logger.info(f'Probing {replica_identity} with {readiness_path}.')
+            logged_path = serve_utils.redact_url_target(readiness_path)
+            logger.info(f'Probing {replica_identity} with {logged_path}.')
             if post_data is not None:
                 msg += 'POST'
                 response = requests.post(readiness_path,
@@ -737,7 +738,7 @@ class ReplicaInfo:
                 msg += '.'
                 log_method = logger.info
             else:
-                msg += f' and response {response.text}.'
+                msg += '.'
                 msg = f'{colorama.Fore.YELLOW}{msg}{colorama.Style.RESET_ALL}'
                 log_method = logger.error
             log_method(msg)
@@ -747,7 +748,7 @@ class ReplicaInfo:
         except requests.exceptions.RequestException as e:
             logger.error(
                 f'{colorama.Fore.YELLOW}Error when probing {replica_identity}:'
-                f' {common_utils.format_exception(e)}.'
+                f' {serve_utils.redact_urls(common_utils.format_exception(e))}.'
                 f'{colorama.Style.RESET_ALL}')
         return self, False, probe_time
 
@@ -787,11 +788,13 @@ class ReplicaManager:
         header_keys = None
         if spec.readiness_headers is not None:
             header_keys = list(spec.readiness_headers.keys())
-        logger.info(f'Readiness probe path: {spec.readiness_path}\n'
+        logged_path = serve_utils.redact_url_target(spec.readiness_path)
+        logged_post_data = serve_utils.format_redacted_post_data(spec.post_data)
+        logger.info(f'Readiness probe path: {logged_path}\n'
                     f'Initial delay seconds: {spec.initial_delay_seconds}\n'
                     'Endpoint probe interval seconds: '
                     f'{spec.endpoint_probe_interval_seconds}\n'
-                    f'Post data: {spec.post_data}\n'
+                    f'Post data: {logged_post_data}\n'
                     f'Readiness header keys: {header_keys}')
 
         # Newest version among the currently provisioned and launched replicas

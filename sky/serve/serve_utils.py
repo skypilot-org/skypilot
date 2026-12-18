@@ -6,6 +6,7 @@ import contextvars
 import dataclasses
 import datetime
 import enum
+import json
 import logging
 import os
 import pathlib
@@ -76,6 +77,19 @@ def redact_field_values(fields: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
+def format_redacted_post_data(post_data: Any) -> str:
+    """Format readiness POST data without exposing its values."""
+    try:
+        if post_data is None:
+            return 'None'
+        if isinstance(post_data, dict):
+            return json.dumps(redact_field_values(post_data))
+        # A JSON string in the service YAML can decode to a scalar or array.
+        return _REDACTED
+    except Exception:  # pylint: disable=broad-except
+        return _REDACTED
+
+
 def redact_urls(text: str) -> str:
     """Remove query strings and fragments from HTTP URLs in text.
 
@@ -95,30 +109,39 @@ def redact_urls(text: str) -> str:
             (parsed.scheme, parsed.netloc, parsed.path, '', ''))
         return redacted + suffix
 
-    return _HTTP_URL_PATTERN.sub(_redact_url, text)
+    try:
+        return _HTTP_URL_PATTERN.sub(_redact_url, text)
+    except Exception:  # pylint: disable=broad-except
+        return _REDACTED
 
 
-def _redact_url_target(target: str) -> str:
+def redact_url_target(target: str) -> str:
     """Redact query parameter values and remove fragments from a target."""
-    parsed = urlsplit(target)
-    redacted_query = '&'.join(
-        (f'{param.split("=", 1)[0]}={_REDACTED}'
-         if '=' in param and param.split('=', 1)[1] else param)
-        for param in parsed.query.split('&'))
-    return urlunsplit(
-        (parsed.scheme, parsed.netloc, parsed.path, redacted_query, ''))
+    try:
+        parsed = urlsplit(target)
+        redacted_query = '&'.join(
+            (f'{param.split("=", 1)[0]}={_REDACTED}'
+             if '=' in param and param.split('=', 1)[1] else param)
+            for param in parsed.query.split('&'))
+        return urlunsplit(
+            (parsed.scheme, parsed.netloc, parsed.path, redacted_query, ''))
+    except Exception:  # pylint: disable=broad-except
+        return _REDACTED
 
 
 class UvicornAccessLogFilter(logging.Filter):
     """Redact query values in Uvicorn access-log request lines."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        message = record.getMessage()
-        sanitized = _ACCESS_LOG_REQUEST_PATTERN.sub(
-            lambda match: (f'{match.group("method")} '
-                           f'{_redact_url_target(match.group("target"))}'
-                           f'{match.group("protocol")}'), message)
-        record.msg = sanitized
+        try:
+            message = record.getMessage()
+            sanitized, count = _ACCESS_LOG_REQUEST_PATTERN.subn(
+                lambda match: (f'{match.group("method")} '
+                               f'{redact_url_target(match.group("target"))}'
+                               f'{match.group("protocol")}'), message)
+            record.msg = sanitized if count else _REDACTED
+        except Exception:  # pylint: disable=broad-except
+            record.msg = _REDACTED
         record.args = ()
         return True
 

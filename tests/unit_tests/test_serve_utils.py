@@ -55,6 +55,32 @@ def test_uvicorn_access_log_filter_redacts_query_values():
         'prompt=<redacted>&empty= HTTP/1.1" 200')
 
 
+def test_redaction_fails_closed_on_invalid_input():
+    assert serve_utils.redact_url_target('//[?token=secret') == '<redacted>'
+    assert serve_utils.redact_urls(
+        'error at http://[?token=secret') == '<redacted>'
+    invalid_post_data = {('invalid',): 'secret'}
+    assert serve_utils.format_redacted_post_data(invalid_post_data) == (
+        '<redacted>')
+
+
+def test_uvicorn_access_log_filter_fails_closed():
+    record = logging.LogRecord('uvicorn.access', logging.INFO, '', 0,
+                               'GET //[?token=secret HTTP/1.1', (), None)
+    assert serve_utils.UvicornAccessLogFilter().filter(record)
+    assert record.getMessage() == 'GET <redacted> HTTP/1.1'
+
+    record = logging.LogRecord('uvicorn.access', logging.INFO, '', 0,
+                               'unexpected ?token=secret', (), None)
+    assert serve_utils.UvicornAccessLogFilter().filter(record)
+    assert record.getMessage() == '<redacted>'
+
+    record = logging.LogRecord('uvicorn.access', logging.INFO, '', 0, '%s %s',
+                               ('secret',), None)
+    assert serve_utils.UvicornAccessLogFilter().filter(record)
+    assert record.getMessage() == '<redacted>'
+
+
 def test_task_fits():
     # Test exact fit.
     task_resources = Resources(cpus=1, memory=1, cloud=clouds.AWS())

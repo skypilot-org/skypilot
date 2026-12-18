@@ -1,6 +1,10 @@
 """Tests for replica manager probe configuration behavior."""
+from types import SimpleNamespace
 from typing import Optional
 from unittest import mock
+
+import pytest
+import requests
 
 from sky import backends
 from sky.serve import replica_managers
@@ -272,3 +276,97 @@ class TestHandlePreemption:
 
         assert manager._handle_preemption(info) is True
         placer.set_preemptive.assert_not_called()
+
+
+def test_readiness_spec_and_manager_logs_redact_values():
+    spec = service_spec.SkyServiceSpec.from_yaml_config({
+        'readiness_probe': {
+            'path': '/health?token=query-secret',
+            'post_data': {
+                'prompt': 'body-secret',
+                'nested': {
+                    'content': 'nested-secret'
+                },
+                'empty': '',
+            },
+            'headers': {
+                'X-Custom': 'header-secret',
+                'X-Empty': '',
+            },
+        },
+        'replica_policy': {
+            'min_replicas': 1
+        },
+    })
+    with mock.patch.object(replica_managers.logger, 'info') as log:
+        replica_managers.ReplicaManager('service', spec, 1)
+
+    assert ('Post data: {"prompt": "<redacted>", "nested": "<redacted>", '
+            '"empty": ""}') in log.call_args.args[0]
+    output = str(spec) + str(log.call_args)
+    assert '/health?token=<redacted>' in output
+    assert 'query-secret' not in output
+    assert 'body-secret' not in output
+    assert 'nested-secret' not in output
+    assert ('POST /health?token=<redacted> '
+            '{"prompt": "<redacted>", "nested": "<redacted>", '
+            '"empty": ""}') in output
+    assert 'header-secret' not in output
+    assert "with headers {'X-Custom': '<redacted>', 'X-Empty': ''}" in output
+
+
+@pytest.mark.parametrize('post_data', ['["secret"]', '"secret"', '42'])
+def test_readiness_manager_redacts_non_object_post_data(post_data):
+    spec = service_spec.SkyServiceSpec.from_yaml_config({
+        'readiness_probe': {
+            'path': '/health',
+            'post_data': post_data
+        },
+        'replica_policy': {
+            'min_replicas': 1
+        },
+    })
+    with mock.patch.object(replica_managers.logger, 'info') as log:
+        replica_managers.ReplicaManager('service', spec, 1)
+    assert 'Post data: <redacted>' in log.call_args.args[0]
+
+
+def test_probe_logs_redact_request_and_response():
+    replica = replica_managers.ReplicaInfo(1, 'cluster', '8080', False, None, 1,
+                                           None)
+    path = '/health?token=query-secret'
+    body = {'prompt': 'body-secret'}
+    response = SimpleNamespace(status_code=500, text='response-secret')
+    with mock.patch.object(replica_managers.ReplicaInfo, 'url',
+                           new_callable=mock.PropertyMock,
+                           return_value='http://replica:8080'), \
+         mock.patch.object(replica_managers.requests, 'post',
+                           return_value=response) as post, \
+         mock.patch.object(replica_managers.logger, 'info') as info, \
+         mock.patch.object(replica_managers.logger, 'error') as error:
+        _, ready, _ = replica.probe(path, body, 10, None)
+        assert not ready
+        post.assert_called_once_with('http://replica:8080' + path,
+                                     json=body,
+                                     headers=None,
+                                     timeout=10)
+        output = str(info.call_args_list) + str(error.call_args_list)
+        assert 'token=<redacted>' in output
+        assert 'query-secret' not in output
+        assert 'response-secret' not in output
+
+
+def test_probe_exception_redacts_url_query():
+    replica = replica_managers.ReplicaInfo(1, 'cluster', '8080', False, None, 1,
+                                           None)
+    with mock.patch.object(replica_managers.ReplicaInfo, 'url',
+                           new_callable=mock.PropertyMock,
+                           return_value='http://replica:8080'), \
+         mock.patch.object(replica_managers.requests, 'get',
+                           side_effect=requests.RequestException(
+                               'failed http://replica:8080/health?token=secret'
+                           )), \
+         mock.patch.object(replica_managers.logger, 'error') as error:
+        _, ready, _ = replica.probe('/health?token=secret', None, 10, None)
+        assert not ready
+        assert 'secret' not in str(error.call_args)
