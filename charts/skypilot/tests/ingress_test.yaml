@@ -104,6 +104,16 @@ tests:
           path: metadata.annotations["nginx.ingress.kubernetes.io/auth-response-headers"]
           value: "X-Auth-Request-Email, X-Skypilot-Auth"
 
+  - it: should forward groups only when the ingress requests them
+    set:
+      ingress.enabled: true
+      ingress.oauth2-proxy.enabled: true
+      ingress.oauth2-proxy.scope: "openid email groups"
+    asserts:
+      - equal:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/auth-response-headers"]
+          value: "X-Auth-Request-Email, X-Auth-Request-Groups, X-Skypilot-Auth"
+
   # Test basic auth annotations
   - it: should add basic auth annotations when authSecret is provided and user management disabled
     set:

@@ -3,6 +3,7 @@ import asyncio
 import concurrent.futures
 import functools
 import gc
+import json
 import os
 import pathlib
 import pickle
@@ -27,6 +28,7 @@ from sky.server import caller_usage
 from sky.server import config as server_config
 from sky.server import constants as server_constants
 from sky.server import daemons as server_daemons
+from sky.server import versions
 from sky.server.auth import loopback
 from sky.server.requests import continue_condition as continue_condition_lib
 from sky.server.requests import executor
@@ -35,6 +37,7 @@ from sky.server.requests import preconditions
 from sky.server.requests import process
 from sky.server.requests import requests as requests_lib
 from sky.server.requests import threads
+from sky.server.requests import workspace_access
 from sky.skylet import constants
 from sky.usage import constants as usage_constants
 from sky.utils import common_utils
@@ -1540,6 +1543,43 @@ def stub_override_request_env_deps(monkeypatch):
 
     monkeypatch.setattr('sky.global_user_state.add_or_update_user',
                         fake_add_or_update_user)
+    return fake_user
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('authenticated, groups, expected',
+                         [(False, None, None), (True, None, None),
+                          (True, [], []), (True, ['vision'], ['vision'])])
+async def test_authenticated_groups_survive_request_handoff(
+        stub_override_request_env_deps, monkeypatch, tmp_path, authenticated,
+        groups, expected):
+    """Workers see only IdP groups, preserving absent versus empty."""
+    monkeypatch.setattr(server_constants, 'REQUEST_LOG_PATH_PREFIX',
+                        str(tmp_path))
+    monkeypatch.setattr(requests_lib, 'create_if_not_exists_async',
+                        mock.AsyncMock(return_value=True))
+    monkeypatch.setattr(versions, 'get_remote_api_version', lambda: None)
+    monkeypatch.setattr(workspace_access, 'for_current_request', lambda: None)
+    body = payloads.RequestBody(env_vars={
+        constants.USER_GROUPS_ENV_VAR: 'client-spoofed',
+        constants.USER_ID_ENV_VAR: 'client-user-id',
+        constants.USER_ENV_VAR: 'client-user',
+    },
+                                from_loopback=False)
+    request = await executor.prepare_request_async(
+        request_id='test-groups',
+        request_name='test.groups',
+        request_body=body,
+        func=dummy_entrypoint,
+        auth_user=(models.User(id='test-user-id',
+                               name='user@example.com',
+                               groups=groups) if authenticated else None))
+    with executor.override_request_env_and_config(request.request_body,
+                                                  request_id=request.request_id,
+                                                  request_name=request.name):
+        user = executor.server_common.reload_for_new_request.call_args.kwargs[
+            'user']
+        assert user.groups == expected
 
 
 def test_override_env_skipped_for_daemon_request(stub_override_request_env_deps,
@@ -2731,6 +2771,16 @@ def test_stamp_keeps_only_remote_env_for_remote_request(monkeypatch):
     assert body.env_vars['SKYPILOT_CLIENT_TYPE'] == 'cli'
     for value in ('server-canary', 'postgresql://pool-secret', 'client-token'):
         assert value not in body.model_dump_json()
+
+
+def test_stamp_preserves_comma_in_authenticated_group(monkeypatch):
+    body = _body_with_server_env(monkeypatch)
+    executor.stamp_request_body(body,
+                                auth_user=models.User(id='abcd1234',
+                                                      name='alice',
+                                                      groups=['team,admin']))
+    assert json.loads(
+        body.env_vars[constants.USER_GROUPS_ENV_VAR]) == ['team,admin']
 
 
 @pytest.mark.parametrize('enforce_containment', [True, False])
