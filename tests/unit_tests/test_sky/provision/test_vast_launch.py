@@ -149,3 +149,77 @@ def test_spot_bid_is_sent_as_price(use_sdk, cls):
     sdk = use_sdk(cls)
     _launch(preemptible=True)
     assert sdk.created['price'] == 0.2
+
+
+class _Sdk1Modes(_FakeSdk):
+    """vastai-sdk 1.5.6+ with its launch-mode options. Resolves the mode the
+    way the SDK's resolve_runtype() does, so a conflicting runtype raises."""
+
+    def create_instance(  # pylint: disable=redefined-builtin
+            self,
+            id,
+            image=None,
+            disk=10,
+            env=None,
+            price=None,
+            label=None,
+            onstart_cmd=None,
+            login=None,
+            template_hash=None,
+            runtype=None,
+            args=None,
+            ssh=False,
+            jupyter=False,
+            direct=False,
+            jupyter_lab=False,
+            jupyter_dir=None):
+        del image, disk, env, price, label, onstart_cmd, login, template_hash
+        empty_args = args in ('', [''], [])
+        if runtype:
+            if ssh or jupyter or direct:
+                raise ValueError('Pass either runtype= or the '
+                                 'ssh/jupyter/direct flags, not both.')
+            resolved = runtype
+        else:
+            resolved = 'args' if (args or empty_args) else None
+            jupyter = jupyter or bool(jupyter_dir or jupyter_lab)
+            if jupyter:
+                resolved = ('jupyter_direc ssh_direc ssh_proxy'
+                            if direct else 'jupyter_proxy ssh_proxy')
+            elif ssh:
+                resolved = 'ssh_direc ssh_proxy' if direct else 'ssh_proxy'
+        return self._record(id=id, runtype=runtype, resolved=resolved)
+
+
+@pytest.mark.parametrize('kwargs,expected', [
+    ({
+        'ssh': True,
+        'direct': True
+    }, 'ssh_direc ssh_proxy'),
+    ({
+        'ssh': True
+    }, 'ssh_proxy'),
+    ({
+        'jupyter_lab': True
+    }, 'jupyter_proxy ssh_proxy'),
+    ({
+        'jupyter_dir': '/workspace'
+    }, 'jupyter_proxy ssh_proxy'),
+    ({
+        'args': []
+    }, 'args'),
+    ({
+        'args': ['python', 'serve.py']
+    }, 'args'),
+])
+def test_user_selected_mode_is_left_alone(use_sdk, kwargs, expected):
+    sdk = use_sdk(_Sdk1Modes)
+    assert _launch(dict(kwargs)) == 456
+    assert sdk.created['runtype'] is None
+    assert sdk.created['resolved'] == expected
+
+
+def test_false_mode_flags_still_get_ssh(use_sdk):
+    sdk = use_sdk(_Sdk1Modes)
+    _launch({'ssh': False, 'jupyter': False, 'direct': False})
+    assert sdk.created['resolved'] == 'ssh'
