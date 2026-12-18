@@ -236,6 +236,8 @@ cloud_dependencies: Dict[str, List[str]] = {
     'oci': ['oci'],
     'kubernetes': kubernetes_dependencies,
     'ssh': kubernetes_dependencies,
+    # The SSH proxy tunnels through a Run:ai connect URL over WebSocket.
+    'runai': ['websockets'],
     'runpod': [
         # Pods, templates and registry credentials go through the REST API v2
         # in sky/adaptors/runpod.py. The SDK reads the API key from
