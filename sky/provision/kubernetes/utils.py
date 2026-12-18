@@ -3428,6 +3428,19 @@ def _default_inventory_serves(context: Optional[str], node: 'V1Node',
             _names_accelerator(acc_type, accelerator))
 
 
+def _lists_parts(context: Optional[str], acc_type: str,
+                 nodes: List['V1Node']) -> bool:
+    """Returns whether the AcceleratorSource lists a part of acc_type on any
+    of the context's nodes, e.g. a MIG profile of 'H100'."""
+    for node in nodes:
+        for acc in get_node_accelerators(context, node) or []:
+            if (acc.parent is not None and acc.fraction is not None and
+                (acc.capacity > 0 or acc.allocatable > 0) and
+                    _names_accelerator(acc_type, acc.parent)):
+                return True
+    return False
+
+
 def resolve_accelerator_request(
         context: Optional[str],
         acc_type: str,
@@ -3438,8 +3451,10 @@ def resolve_accelerator_request(
     A count of at least 1 of an accelerator the source lists by name is
     requested as is, rounded up. A count below 1 of an accelerator the source
     lists parts of is served by one of the smallest parts whose fraction is at
-    least acc_count, with the fewest compute units. An accelerator the source
-    lists with zero capacity and zero allocatable does not exist on the node.
+    least acc_count, with the fewest compute units. On a context where the
+    source lists no part of acc_type, a count below 1 is a request for one
+    whole accelerator. An accelerator the source lists with zero capacity and
+    zero allocatable does not exist on the node.
 
     For example, if the source lists 'H100-80GB-MIG-1g.10gb' (fraction 0.125),
     'H100-80GB-MIG-1g.20gb' (0.25, 1 compute unit) and
@@ -3457,15 +3472,12 @@ def resolve_accelerator_request(
     """
     if not plugin_extensions.AcceleratorSource.is_registered():
         return None
-    if 0 < acc_count < 1 and (
-            not plugin_extensions.AcceleratorSource.serves_fractions()):
-        # A source that serves no fractions lists whole accelerators only, so
-        # a fraction rounds up to one, as KubernetesInstanceType does for a
-        # generated instance type. An explicit instance type such as
-        # '2CPU--8GB--ACCEL:0.5' keeps its fraction until here.
-        acc_count = 1
     if nodes is None:
         nodes = get_kubernetes_nodes(context=context, consistency=reads.CACHED)
+    if 0 < acc_count < 1 and not _lists_parts(context, acc_type, nodes):
+        # The context has no parts of acc_type, so a fraction is a request for
+        # one whole accelerator, as with no source.
+        acc_count = 1
 
     # Collect the listed accelerators that can serve the request, across all
     # nodes: for a count of at least 1, the ones named acc_type; for a count
@@ -3539,16 +3551,23 @@ def is_unserved_request(context: Optional[str], acc_type: str,
     """Returns whether acc_type:acc_count is a request only an
     AcceleratorSource serves, and no accelerator the source lists serves it.
 
-    Once a source that serves fractions is registered, a count below 1 is
-    served only by a part; once any source is registered, a name the source
-    claims is served only by an accelerator the source lists. Neither is
-    served by a whole accelerator of the default inventory.
+    On a context where the source lists parts of acc_type, a count below 1 is
+    served only by a part; elsewhere it is a request for one whole accelerator
+    (see resolve_accelerator_request). A name the source claims is served only
+    by an accelerator the source lists. Neither is served by a whole
+    accelerator of the default inventory.
     """
     source = plugin_extensions.AcceleratorSource
-    return (source.is_registered() and
-            ((0 < acc_count < 1 and source.serves_fractions()) or
-             source.claims_name(acc_type)) and
-            resolve_accelerator_request(context, acc_type, acc_count) is None)
+    if not source.is_registered():
+        return False
+    claimed = source.claims_name(acc_type)
+    if not (claimed or 0 < acc_count < 1):
+        return False
+    nodes = get_kubernetes_nodes(context=context, consistency=reads.CACHED)
+    if not claimed and not _lists_parts(context, acc_type, nodes):
+        return False
+    return resolve_accelerator_request(
+        context, acc_type, acc_count, nodes=nodes) is None
 
 
 def _filter_nodes_by_accelerator(
@@ -5210,10 +5229,11 @@ class KubernetesInstanceType:
         """
         name = f'{cpus}CPU--{memory}GB'
         # Round up accelerator_count if it is not an int, unless an
-        # AcceleratorSource that serves fractions may serve it with a part of
-        # the accelerator (see resolve_accelerator_request).
+        # AcceleratorSource may serve the fraction with a part of the
+        # accelerator. A context where the source lists no part of it rounds
+        # the fraction up there (see resolve_accelerator_request).
         if (float(accelerator_count).is_integer() or
-                not plugin_extensions.AcceleratorSource.serves_fractions()):
+                not plugin_extensions.AcceleratorSource.is_registered()):
             accelerator_count = math.ceil(accelerator_count)
         if accelerator_count > 0:
             name += f'--{accelerator_type}:{accelerator_count}'

@@ -716,7 +716,11 @@ def test_resolve_matches_alias_of_listed_name():
     assert (request.name, request.count) == ('RTXPRO6000', 1)
 
 
-# ---- A source that lists only whole accelerators ------------------------------
+# ---- Fractions on a context with no parts ------------------------------------
+#
+# Whether a fraction needs a part is decided per context: where the source lists
+# a part of the accelerator, 'H100:0.5' is served only by a part; elsewhere it
+# is a request for one whole accelerator, as with no source.
 
 _ACCEL_KEY = 'example.com/accel'
 _ACCEL_LABEL = 'example.com/accel.type'
@@ -740,56 +744,22 @@ def _list_whole_only(
     ]
 
 
+def _list_both(context: str, labels: Dict[str, str], capacity: Dict[str, str],
+               allocatable: Dict[str, str]) -> Optional[List[NodeAccelerator]]:
+    """A source that lists MIG parts on one context and whole accelerators of
+    another kind on another, as several sources sharing the slot would."""
+    return (_list_parts(context, labels, capacity, allocatable) or
+            _list_whole_only(context, labels, capacity, allocatable))
+
+
 @pytest.fixture
 def whole_only_source():
-    plugin_extensions.AcceleratorSource.register(_list_whole_only,
-                                                 serves_fractions=False)
+    plugin_extensions.AcceleratorSource.register(_list_whole_only)
     yield
     plugin_extensions.AcceleratorSource.unregister()
 
 
-def test_serves_fractions():
-    source = plugin_extensions.AcceleratorSource
-    assert not source.serves_fractions()
-    source.register(_list_parts)
-    try:
-        assert source.serves_fractions()
-        source.register(_list_whole_only, serves_fractions=False)
-        assert source.is_registered()
-        assert not source.serves_fractions()
-    finally:
-        source.unregister()
-    # Unregistering restores the default for the next source.
-    source.register(_list_parts)
-    try:
-        assert source.serves_fractions()
-    finally:
-        source.unregister()
-
-
-def test_from_resources_rounds_up_fraction_with_whole_only_source(
-        whole_only_source):
-    del whole_only_source
-    instance_type = kubernetes_utils.KubernetesInstanceType.from_resources(
-        2, 8, 0.5, 'H100')
-    assert instance_type.name == '2CPU--8GB--H100:1'
-
-
-def test_fraction_is_not_unserved_with_whole_only_source(whole_only_source):
-    del whole_only_source
-    nodes = [_WHOLE_H100_NODE, _ACCEL_NODE]
-    with mock.patch.object(kubernetes_utils,
-                           'get_kubernetes_nodes',
-                           return_value=nodes):
-        assert not kubernetes_utils.is_unserved_request(_CONTEXT, 'H100', 0.5)
-
-
-def test_filter_nodes_rounds_up_fraction_with_whole_only_source(
-        whole_only_source):
-    """'H100:0.5' gets a whole H100, as with no source registered, while the
-    source's own accelerator stays schedulable."""
-    del whole_only_source
-    nodes = [_WHOLE_H100_NODE, _ACCEL_NODE]
+def _filter(nodes, acc_type, acc_count):
     with mock.patch.object(kubernetes_utils,
                            'get_kubernetes_nodes',
                            return_value=nodes), \
@@ -800,26 +770,68 @@ def test_filter_nodes_rounds_up_fraction_with_whole_only_source(
         mock.patch.object(kubernetes_utils,
                           'get_gpu_resource_key',
                           return_value='nvidia.com/gpu'):
-        result = kubernetes_utils._filter_nodes_by_accelerator(
-            _CONTEXT, nodes, 'H100', 0.5)
+        return kubernetes_utils._filter_nodes_by_accelerator(
+            _CONTEXT, nodes, acc_type, acc_count)
+
+
+def test_fraction_is_not_unserved_without_parts(whole_only_source):
+    del whole_only_source
+    nodes = [_WHOLE_H100_NODE, _ACCEL_NODE]
+    with mock.patch.object(kubernetes_utils,
+                           'get_kubernetes_nodes',
+                           return_value=nodes):
+        assert not kubernetes_utils.is_unserved_request(_CONTEXT, 'H100', 0.5)
+
+
+def test_fraction_gets_a_whole_accelerator_without_parts(whole_only_source):
+    """'H100:0.5' gets a whole H100, as with no source registered, while the
+    source's own accelerator stays schedulable."""
+    del whole_only_source
+    nodes = [_WHOLE_H100_NODE, _ACCEL_NODE]
+    result = _filter(nodes, 'H100', 0.5)
+    assert [n.metadata.name for n in result.candidate_nodes] == ['whole-node']
+    assert result.acc_count == 1
+    result = _filter(nodes, 'accel', 1)
+    assert [n.metadata.name for n in result.candidate_nodes] == ['accel-node']
+
+
+def test_fraction_is_decided_per_context():
+    """One source lists MIG parts on one context and whole accelerators on
+    another: a fraction is a part on the first and a whole on the second."""
+    plugin_extensions.AcceleratorSource.register(_list_both)
+    try:
+        # A context with MIG parts of A100-80GB: a fraction is a part.
+        request = kubernetes_utils.resolve_accelerator_request(
+            _CONTEXT, 'A100-80GB', 0.25, nodes=[_MIXED_NODE])
+        assert request is not None and request.fraction is not None
+        # A context with whole H100s and the other accelerator only.
+        nodes = [_WHOLE_H100_NODE, _ACCEL_NODE]
+        result = _filter(nodes, 'H100', 0.5)
         assert [n.metadata.name for n in result.candidate_nodes
                ] == ['whole-node']
         assert result.acc_count == 1
-        result = kubernetes_utils._filter_nodes_by_accelerator(
-            _CONTEXT, nodes, 'accel', 1)
-        assert [n.metadata.name for n in result.candidate_nodes
-               ] == ['accel-node']
+    finally:
+        plugin_extensions.AcceleratorSource.unregister()
+
+
+def test_fraction_without_a_large_enough_part_is_unserved(source):
+    """Where the source lists parts of the accelerator, a fraction that no
+    part is large enough for does not fall back to a whole one."""
+    del source
+    with mock.patch.object(kubernetes_utils,
+                           'get_kubernetes_nodes',
+                           return_value=[_MIXED_NODE]):
+        assert kubernetes_utils.is_unserved_request(_CONTEXT, 'A100-80GB', 0.75)
 
 
 @pytest.mark.parametrize('claims', [False, True])
-def test_explicit_fractional_instance_type_with_whole_only_source(claims):
+def test_explicit_fractional_instance_type_without_parts(claims):
     """An explicit instance type such as '2CPU--8GB--ACCEL:0.5' keeps its
-    fraction; with a whole-only source it is served by one whole ACCEL,
-    whether or not the source claims the name."""
+    fraction; where the source lists no part of ACCEL it is served by one
+    whole ACCEL, whether or not the source claims the name."""
     plugin_extensions.AcceleratorSource.register(
         _list_whole_only,
-        claims_name=(lambda name: name.upper() == 'ACCEL') if claims else None,
-        serves_fractions=False)
+        claims_name=(lambda name: name.upper() == 'ACCEL') if claims else None)
     nodes = [_WHOLE_H100_NODE, _ACCEL_NODE]
     try:
         with mock.patch.object(kubernetes_utils,
@@ -832,22 +844,21 @@ def test_explicit_fractional_instance_type_with_whole_only_source(claims):
                     request.count) == ('ACCEL', _ACCEL_KEY, 1)
             assert not kubernetes_utils.is_unserved_request(
                 _CONTEXT, 'ACCEL', 0.5)
-            result = kubernetes_utils._filter_nodes_by_accelerator(
-                _CONTEXT, nodes, 'ACCEL', 0.5)
-            assert [n.metadata.name for n in result.candidate_nodes
-                   ] == ['accel-node']
-            assert (result.acc_type, result.acc_count) == ('ACCEL', 1)
+        result = _filter(nodes, 'ACCEL', 0.5)
+        assert [n.metadata.name for n in result.candidate_nodes
+               ] == ['accel-node']
+        assert (result.acc_type, result.acc_count) == ('ACCEL', 1)
     finally:
         plugin_extensions.AcceleratorSource.unregister()
 
 
 @pytest.mark.parametrize('acc_type,acc_count', [('H100', 0.5), ('ACCEL', 0.5),
                                                 ('H100', 1.5), ('ACCEL', 2)])
-def test_accelerator_share_with_whole_only_source(whole_only_source, acc_type,
-                                                  acc_count):
-    """Default CPUs and memory scale as with no source: a whole-only source
-    lists no parts, so it does not size a request, even in a context it lists
-    a whole accelerator of that name in."""
+def test_accelerator_share_without_parts(whole_only_source, acc_type,
+                                         acc_count):
+    """Default CPUs and memory scale as with no source where the source lists
+    no parts: a fraction rounded up to a whole accelerator is not sized as
+    one."""
     del whole_only_source
     with mock.patch.object(kubernetes.Kubernetes,
                            'existing_allowed_contexts',
