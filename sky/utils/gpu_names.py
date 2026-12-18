@@ -28,6 +28,7 @@ CANONICAL_GPU_NAMES = [
     'A10',
     'A16',
     'A30',
+    'A4000',
     'A40',
     # Ada Lovelace architecture - Professional (RTX Ada)
     'RTX6000-Ada',
@@ -37,13 +38,12 @@ CANONICAL_GPU_NAMES = [
     # Quadro/RTX Professional (Ampere)
     'A6000',
     'A5000',
-    'A4000',
     # Older architectures - Volta/Pascal/Turing
     'V100-32GB',
     'V100',
     'P100',
-    'P40',
     'P4000',
+    'P40',
     'P4',
     'T4g',
     'T4',
