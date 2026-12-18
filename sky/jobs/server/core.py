@@ -2286,6 +2286,8 @@ def cancel(name: Optional[str] = None,
                             managed_jobsv1_pb2.JobIds(ids=job_ids))
                 elif name is not None:
                     request.job_name = name
+                    # Resolve the name among the caller's jobs only.
+                    request.user_hash = common_utils.get_user_hash()
                 else:
                     assert pool is not None, (job_ids, name, pool, all)
                     request.pool_name = pool

@@ -3070,3 +3070,67 @@ def test_set_job_infra_persists_cluster_name_per_task(
         loop.run_until_complete(_run())
     finally:
         loop.close()
+
+
+class TestCancelByNameCodegen:
+    """Generated cancel-by-name code against controllers of each version.
+
+    The name is resolved among the caller's jobs only if the controller is
+    told who the caller is; controllers older than the dispatcher take the
+    old call unchanged.
+    """
+
+    def _run_branch(self, built: str, version: int):
+        """Runs the generated cancel branch against a stub; returns the call.
+
+        Returns (function name, positional args, keyword args) of the call
+        the generated code would make on the controller.
+        """
+        code = shlex.split(built)[-1]
+        branch_at = code.index('if managed_job_version < 19:')
+        start = code.rindex('\n', 0, branch_at) + 1
+        end = code.index('print(msg')
+        branch = textwrap.dedent(code[start:end])
+        calls = []
+
+        class _Utils:
+
+            @staticmethod
+            def cancel_managed_jobs(**kwargs):
+                calls.append(('cancel_managed_jobs', (), kwargs))
+                return ''
+
+            @staticmethod
+            def cancel_job_by_name(*args, **kwargs):
+                calls.append(('cancel_job_by_name', args, kwargs))
+                return ''
+
+        exec(  # pylint: disable=exec-used
+            branch, {
+                'utils': _Utils,
+                'managed_job_version': version
+            })
+        assert len(calls) == 1, calls
+        return calls[0]
+
+    def _build(self) -> str:
+        with mock.patch.object(jobs_utils.common_utils,
+                               'get_user_hash',
+                               return_value='abcd1234'):
+            return jobs_utils.ManagedJobCodeGen.cancel_managed_jobs(
+                name='train')
+
+    @pytest.mark.parametrize('version', [19, 23])
+    def test_dispatcher_is_told_the_caller(self, version):
+        """Controllers with the dispatcher get the caller's user hash."""
+        func, _, kwargs = self._run_branch(self._build(), version)
+        assert func == 'cancel_managed_jobs'
+        assert kwargs['name'] == 'train'
+        assert kwargs['user_hash'] == 'abcd1234'
+
+    def test_old_controller_call_is_unchanged(self):
+        """A controller older than the dispatcher is not handed user_hash."""
+        func, args, kwargs = self._run_branch(self._build(), 18)
+        assert func == 'cancel_job_by_name'
+        assert args[0] == 'train'
+        assert 'user_hash' not in kwargs
