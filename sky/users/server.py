@@ -711,7 +711,14 @@ def _delete_user(user_id: str) -> None:
     except ValueError as e:
         raise fastapi.HTTPException(status_code=400, detail=str(e))
 
+    # A person's own tokens (e.g. managed jobs'), since a user recreated with
+    # the same name gets the same id. Service accounts the user created
+    # outlive them. Rows first, so a failed delete retries. A service account's
+    # id is never reused, and its own row is left to the token delete.
     with _user_lock(user_id):
+        if not user_info.is_service_account():
+            global_user_state.delete_service_account_tokens_of_principal(
+                user_id)
         permission.permission_service.delete_user_and_record(user_id)
 
 
@@ -943,8 +950,7 @@ def get_service_account_tokens(
         request: fastapi.Request) -> List[Dict[str, Any]]:
     """Get service account tokens.
 
-    Admins see all tokens and other users the tokens they created, the same
-    rule as the single-token endpoints.
+    Admins see all tokens and other users the tokens they created.
     """
     auth_user = request.state.auth_user
     if auth_user is None:
@@ -1108,13 +1114,23 @@ def create_service_account_token(
             detail=f'Failed to create service account token: {e}')
 
 
+def _token_denied_detail(action: str, noun: str, auth_user_id: str,
+                         token_info: Dict[str, Any]) -> str:
+    """403 detail once check_service_account_token_permission refused."""
+    if auth_user_id == token_info['creator_user_hash']:
+        return f'Only admins can {action} {noun} with a higher role than yours.'
+    return (f'You can only {action} your own {noun}. Only admins can '
+            f'{action} {noun} owned by other users.')
+
+
 @router.post('/service-account-tokens/delete')
 def delete_service_account_token(
         request: fastapi.Request,
         token_body: payloads.ServiceAccountTokenDeleteBody) -> Dict[str, str]:
     """Delete a service account token.
 
-    Admins can delete any token, users can only delete their own.
+    Admins can delete any token, users only their own that do not outrank
+    them.
     """
     auth_user = request.state.auth_user
     if auth_user is None:
@@ -1129,22 +1145,23 @@ def delete_service_account_token(
 
     # Check permissions using Casbin policy system
     if not permission.permission_service.check_service_account_token_permission(
-            auth_user.id, token_info['creator_user_hash'], 'delete'):
-        raise fastapi.HTTPException(
-            status_code=403,
-            detail='You can only delete your own tokens. Only admins can '
-            'delete tokens owned by other users.')
+            auth_user.id, token_info['creator_user_hash'], 'delete',
+            token_info['service_account_user_id']):
+        raise fastapi.HTTPException(status_code=403,
+                                    detail=_token_denied_detail(
+                                        'delete', 'tokens', auth_user.id,
+                                        token_info))
 
-    # Try to delete the service account user first to make sure there is no
-    # active resources owned by the service account.
+    # Delete the service account user first, so one with active resources
+    # stays. A managed job's token acts as its creator, and a deleted
+    # account's row is an orphan: delete only the row.
     service_account_user_id = token_info['service_account_user_id']
-    _delete_user(service_account_user_id)
+    if (service_account_user_id != token_info['creator_user_hash'] and
+            global_user_state.get_user(service_account_user_id) is not None):
+        _delete_user(service_account_user_id)
 
-    # Delete the token
-    deleted = global_user_state.delete_service_account_token(
-        token_body.token_id)
-    if not deleted:
-        raise fastapi.HTTPException(status_code=404, detail='Token not found')
+    # Already gone if a retry follows a failure after this point.
+    global_user_state.delete_service_account_token(token_body.token_id)
 
     return {'message': 'Token deleted successfully'}
 
@@ -1166,7 +1183,8 @@ def get_service_account_role(
 
     # Check permissions - only creator or admin can view roles
     if not permission.permission_service.check_service_account_token_permission(
-            auth_user.id, token_info['creator_user_hash'], 'view'):
+            auth_user.id, token_info['creator_user_hash'], 'view',
+            token_info['service_account_user_id']):
         raise fastapi.HTTPException(
             status_code=403,
             detail='You can only view roles for your own service accounts. '
@@ -1203,12 +1221,12 @@ def update_service_account_role(
 
     # Check permissions - only creator or admin can update roles
     if not permission.permission_service.check_service_account_token_permission(
-            auth_user.id, token_info['creator_user_hash'], 'update'):
-        raise fastapi.HTTPException(
-            status_code=403,
-            detail='You can only update roles for your own service accounts. '
-            'Only admins can update roles for service accounts owned by other '
-            'users.')
+            auth_user.id, token_info['creator_user_hash'], 'update',
+            token_info['service_account_user_id']):
+        raise fastapi.HTTPException(status_code=403,
+                                    detail=_token_denied_detail(
+                                        'update roles for', 'service accounts',
+                                        auth_user.id, token_info))
 
     # Owning a service account does not entitle the caller to raise its role
     # above their own. Kept outside the try below so the 400/403 is not
@@ -1255,11 +1273,12 @@ def rotate_service_account_token(
 
     # Check permissions - same as delete permission (only creator or admin)
     if not permission.permission_service.check_service_account_token_permission(
-            auth_user.id, token_info['creator_user_hash'], 'delete'):
-        raise fastapi.HTTPException(
-            status_code=403,
-            detail='You can only rotate your own tokens. Only admins can '
-            'rotate tokens owned by other users.')
+            auth_user.id, token_info['creator_user_hash'], 'delete',
+            token_info['service_account_user_id']):
+        raise fastapi.HTTPException(status_code=403,
+                                    detail=_token_denied_detail(
+                                        'rotate', 'tokens', auth_user.id,
+                                        token_info))
 
     # Validate expiration if provided (allow 0 as special value for "never
     # expire")
