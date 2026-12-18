@@ -82,7 +82,8 @@ def test_compute_server_config_low_resources(cpu_count, mem_size_gb):
     assert c.num_server_workers == 1
     assert c.long_worker_config.garanteed_parallelism == 1
     assert c.long_worker_config.burstable_parallelism == 0
-    assert c.short_worker_config.garanteed_parallelism == 5
+    assert c.short_worker_config.garanteed_parallelism == (
+        len(daemons.INTERNAL_REQUEST_DAEMONS) + 1)
     assert c.short_worker_config.burstable_parallelism == 0
     assert c.queue_backend == config.QueueBackend.MULTIPROCESSING
 
@@ -309,7 +310,7 @@ def test_invalid_explicit_long_workers_rejected(value, message):
 
 def test_explicit_short_workers_below_daemon_floor_rejected_at_startup():
     """The short pool may not be pinned below the internal daemons' need."""
-    floor = config._min_pinned_short_workers()
+    floor = config._get_min_short_workers()
     with _explicit_counts(short=floor - 1), pytest.raises(ValueError,
                                                           match='at least'):
         config.validate_explicit_worker_counts()
@@ -319,15 +320,17 @@ def test_explicit_short_workers_below_daemon_floor_rejected_at_startup():
     assert c.short_worker_config.garanteed_parallelism == floor
 
 
-def test_pinned_short_floor_counts_disabled_daemons():
-    """A daemon disabled at startup can be enabled later by live config."""
-    all_daemons = config._min_pinned_short_workers()
-    with mock.patch.object(config,
-                           '_get_min_short_workers',
-                           return_value=all_daemons - 1), \
-         _explicit_counts(short=all_daemons - 1), \
+def test_short_worker_floor_counts_disabled_daemons(monkeypatch):
+    """Both sizing modes preserve headroom for daemons enabled later."""
+    monkeypatch.setattr(config.common_utils, 'get_mem_size_gb', lambda: 1)
+    monkeypatch.setattr(config.common_utils, 'get_cpu_count', lambda: 1)
+    daemon = mock.Mock(should_skip=mock.Mock(return_value=True))
+    with mock.patch.object(daemons, 'INTERNAL_REQUEST_DAEMONS', [daemon]):
+        derived = config.compute_server_config(deploy=True, quiet=True)
+        assert derived.short_worker_config.garanteed_parallelism == 2
+        with _explicit_counts(short=1), \
          pytest.raises(ValueError, match='at least'):
-        config.validate_explicit_worker_counts()
+            config.validate_explicit_worker_counts()
 
 
 @mock.patch('sky.utils.common_utils.get_mem_size_gb', return_value=48)
@@ -335,7 +338,7 @@ def test_pinned_short_floor_counts_disabled_daemons():
 def test_daemons_enabled_after_startup_leave_an_idle_short_worker(
         cpu_count, mem_size_gb):
     """Live config enables every daemon after startup on a pinned pool."""
-    pinned = config._min_pinned_short_workers()
+    pinned = config._get_min_short_workers()
     with mock.patch.object(controller_utils, 'is_jobs_consolidation_mode',
                            return_value=True), \
          mock.patch.object(controller_utils, '_is_consolidation_mode',
@@ -343,14 +346,10 @@ def test_daemons_enabled_after_startup_leave_an_idle_short_worker(
          mock.patch('sky.jobs.utils.is_consolidation_mode', return_value=True), \
          _explicit_counts(short=pinned):
         config.validate_explicit_worker_counts()
-        with mock.patch.object(config,
-                               '_get_min_short_workers',
-                               return_value=config._MIN_IDLE_SHORT_WORKERS +
-                               len(daemons.INTERNAL_REQUEST_DAEMONS)):
-            # The derived controller count re-runs compute_server_config().
-            annotations.clear_request_level_cache()
-            c = config.compute_server_config(deploy=True, quiet=True)
-            controllers = controller_utils.get_number_of_jobs_controllers()
+        # The derived controller count re-runs compute_server_config().
+        annotations.clear_request_level_cache()
+        c = config.compute_server_config(deploy=True, quiet=True)
+        controllers = controller_utils.get_number_of_jobs_controllers()
     annotations.clear_request_level_cache()
     short = c.short_worker_config.garanteed_parallelism
     assert short == pinned
@@ -361,7 +360,7 @@ def test_daemons_enabled_after_startup_leave_an_idle_short_worker(
 @mock.patch('sky.utils.common_utils.get_mem_size_gb', return_value=48)
 @mock.patch('sky.utils.common_utils.get_cpu_count', return_value=12)
 def test_short_floor_computed_only_when_needed(cpu_count, mem_size_gb):
-    """The floor walks the daemon skip checks, some of which log."""
+    """Explicit counts are validated at startup and reused on request paths."""
     with mock.patch.object(config,
                            '_get_min_short_workers',
                            wraps=config._get_min_short_workers) as floor:
@@ -372,7 +371,7 @@ def test_short_floor_computed_only_when_needed(cpu_count, mem_size_gb):
         with _explicit_counts(short=40):
             config.validate_explicit_worker_counts()
             config.compute_server_config(deploy=True, quiet=True)
-        assert floor.call_count == 1
+        assert floor.call_count == 2
 
 
 @mock.patch('sky.utils.common_utils.get_mem_size_gb', return_value=48)
@@ -560,7 +559,7 @@ def test_parallel_size_short():
     # Test with insufficient memory
     blocking_size = 1
     mem_size_gb = 2
-    expected = 5
+    expected = len(daemons.INTERNAL_REQUEST_DAEMONS) + 1
     assert config._max_short_worker_parallism(mem_size_gb,
                                               blocking_size) == expected
 
@@ -574,7 +573,7 @@ def test_parallel_size_short():
     # Test with limited memory
     blocking_size = 1
     mem_size_gb = 3
-    expected = 5
+    expected = len(daemons.INTERNAL_REQUEST_DAEMONS) + 1
     assert config._max_short_worker_parallism(mem_size_gb,
                                               blocking_size) == expected
 
