@@ -132,6 +132,45 @@ class TestRunInstances:
         monkeypatch.setattr(runpod_instance.time, 'time', lambda: next(clock))
         with pytest.raises(TimeoutError, match='SSH port'):
             runpod_instance.run_instances('RO', _CLUSTER, _CLUSTER, _config())
+        # The pod it created is deleted, so it can't keep billing.
+        assert 'p1' not in instances
+
+    def test_timeout_after_replacing_exited_pod_leaves_no_pods(
+            self, instances, monkeypatch):
+        # `sky start` on a cluster whose pod exited: the exited pod is
+        # replaced, and the replacement never gets an SSH port. RunPod can't
+        # stop pods, so the provisioner's stop-on-failure for a previously-up
+        # cluster can't clean up; run_instances has to.
+        instances['p1'] = _pod('p1', 'EXITED')
+        monkeypatch.setattr(runpod_instance.utils, 'launch',
+                            _launch_into(instances, 'p2', 'RUNNING'))
+        clock = iter(range(0, 10**6, 60))
+        monkeypatch.setattr(runpod_instance.time, 'time', lambda: next(clock))
+        with pytest.raises(TimeoutError):
+            runpod_instance.run_instances('RO', _CLUSTER, _CLUSTER, _config())
+        assert not instances
+
+    def test_timeout_keeps_reused_pods(self, instances, monkeypatch):
+        instances['p1'] = _pod('p1', 'RUNNING', ssh_port=2222)
+        monkeypatch.setattr(runpod_instance.utils, 'launch',
+                            _launch_into(instances, 'p2', 'RUNNING'))
+        clock = iter(range(0, 10**6, 60))
+        monkeypatch.setattr(runpod_instance.time, 'time', lambda: next(clock))
+        with pytest.raises(TimeoutError):
+            runpod_instance.run_instances('RO', _CLUSTER, _CLUSTER,
+                                          _config(count=2))
+        assert list(instances) == ['p1']
+
+    def test_timeout_still_raises_when_delete_fails(self, instances,
+                                                    monkeypatch):
+        monkeypatch.setattr(runpod_instance.utils, 'launch',
+                            _launch_into(instances, 'p1', 'RUNNING'))
+        monkeypatch.setattr(runpod_instance.utils, 'remove',
+                            mock.Mock(side_effect=RuntimeError('API down')))
+        clock = iter(range(0, 10**6, 60))
+        monkeypatch.setattr(runpod_instance.time, 'time', lambda: next(clock))
+        with pytest.raises(TimeoutError):
+            runpod_instance.run_instances('RO', _CLUSTER, _CLUSTER, _config())
 
     def test_reuses_running_pod(self, instances, monkeypatch):
         launch = mock.Mock()

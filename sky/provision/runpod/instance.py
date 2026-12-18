@@ -52,6 +52,16 @@ def _get_head_instance_id(instances: Dict[str, Any]) -> Optional[str]:
     return head_instance_id
 
 
+def _remove_instances_best_effort(instance_ids: List[str]) -> None:
+    """Deletes pods, logging failures instead of raising."""
+    for instance_id in instance_ids:
+        try:
+            utils.remove(instance_id)
+            logger.info(f'Deleted instance {instance_id}.')
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f'Failed to delete instance {instance_id}: {e}')
+
+
 def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
                   config: common.ProvisionConfig) -> common.ProvisionRecord:
     """Runs instances for the given cluster."""
@@ -164,6 +174,11 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
         if ready_instance_cnt == config.count:
             break
         if time.time() - wait_start > _WAIT_READY_TIMEOUT_SECONDS:
+            # RunPod can't stop pods. If the cluster was up before (e.g.
+            # `sky start` replacing an exited pod), the provisioner's cleanup
+            # asks for a stop, which fails, and nothing would delete the pods
+            # created here. Delete them now; pods reused from before stay.
+            _remove_instances_best_effort(created_instance_ids)
             raise TimeoutError(
                 f'Timed out after {_WAIT_READY_TIMEOUT_SECONDS}s waiting for '
                 f'RunPod pods of {cluster_name_on_cloud!r} to be RUNNING with '
