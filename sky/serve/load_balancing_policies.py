@@ -25,9 +25,9 @@ def _request_repr(request: 'fastapi.Request') -> str:
         # Do not include the query string in the URL: it may contain a
         # secret even when the parameter name is not available here.
         f'url="{request.url.path}" '
-        f'headers={serve_utils.redact_request_fields(request.headers)} '
+        f'headers={serve_utils.redact_field_values(request.headers)} '
         f'query_params='
-        f'{serve_utils.redact_query_params(request.query_params)}>')
+        f'{serve_utils.redact_field_values(request.query_params)}>')
 
 
 class LoadBalancingPolicy:

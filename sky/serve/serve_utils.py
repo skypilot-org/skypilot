@@ -63,29 +63,14 @@ else:
 
 logger = sky_logging.init_logger(__name__)
 
-# Request headers and query parameters are user-controlled.  In particular,
-# serving requests commonly carry bearer tokens or API keys, so they must not
-# be included verbatim in controller/load-balancer logs.
-_SENSITIVE_REQUEST_FIELD_PATTERN = re.compile(
-    r'(?:authorization|auth|cookie|credential|password|secret|token|'
-    r'api[-_]?key|proxy[-_]?authorization)', re.IGNORECASE)
+_REDACTED = '<redacted>'
 
 
-def redact_request_fields(fields: Mapping[str, Any]) -> Dict[str, Any]:
-    """Redact sensitive request header or query parameter values."""
+def redact_field_values(fields: Mapping[str, Any]) -> Dict[str, Any]:
+    """Redact nonempty request field values."""
     return {
-        key: ('<redacted>'
-              if _SENSITIVE_REQUEST_FIELD_PATTERN.search(str(key)) else value)
-        for key, value in fields.items()
+        key: '' if value == '' else _REDACTED for key, value in fields.items()
     }
-
-
-def redact_query_params(fields: Mapping[str, Any]) -> Dict[str, Any]:
-    """Redact query parameter values according to SkyServe config."""
-    if skypilot_config.get_nested(('serve', 'redact_query_params'),
-                                  default_value=False):
-        return {key: '<redacted>' for key in fields}
-    return redact_request_fields(fields)
 
 
 _HTTP_URL_PATTERN = re.compile(r'https?://[^\s\'\"]+')
@@ -119,7 +104,8 @@ def _redact_url_target(target: str) -> str:
     """Redact query parameter values and remove fragments from a target."""
     parsed = urlsplit(target)
     redacted_query = '&'.join(
-        (f'{param.split("=", 1)[0]}=<redacted>' if '=' in param else param)
+        (f'{param.split("=", 1)[0]}={_REDACTED}'
+         if '=' in param and param.split('=', 1)[1] else param)
         for param in parsed.query.split('&'))
     return urlunsplit(
         (parsed.scheme, parsed.netloc, parsed.path, redacted_query, ''))

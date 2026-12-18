@@ -506,24 +506,6 @@ SkyServe also supports a High Availability Controller mode when running controll
 
 For more details on setting up and configuring high availability, see :ref:`High availability controller <sky-serve-high-availability-controller>`.
 
-Redacting query parameters in logs
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-By default, SkyServe redacts query parameter values whose names look
-sensitive (such as ``token`` or ``api_key``) in its request-selection logs.
-To redact the value of every query parameter, set ``serve.redact_query_params``
-to ``true`` in ``~/.sky/config.yaml``:
-
-.. code-block:: yaml
-
-  serve:
-    redact_query_params: true
-
-Parameter names remain visible in request-selection logs. Uvicorn access logs
-also preserve parameter names and redact their values. This setting controls
-SkyServe's request-selection log; it does not control logs emitted by the
-serving application on a replica.
-
 .. _customizing-sky-serve-controller-resources:
 
 Customizing SkyServe controller resources

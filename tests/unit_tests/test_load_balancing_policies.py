@@ -8,10 +8,12 @@ def test_request_repr_redacts_sensitive_fields():
         'type': 'http',
         'method': 'GET',
         'path': '/v1/generate',
-        'query_string': (b'prompt=hello&api_key=query-secret'),
+        'query_string': (b'prompt=hello&api_key=query-secret&empty='),
         'headers': [
             (b'authorization', b'Bearer header-secret'),
-            (b'x-request-id', b'request-id'),
+            (b'x-custom', b'custom-secret'),
+            (b'x-empty', b''),
+            (b'x-request-id', b'example-id-123'),
         ],
         'scheme': 'https',
         'server': ('localhost', 443),
@@ -22,8 +24,9 @@ def test_request_repr_redacts_sensitive_fields():
 
     result = load_balancing_policies._request_repr(request)
 
-    assert 'header-secret' not in result
-    assert 'query-secret' not in result
-    assert "'authorization': '<redacted>'" in result
-    assert "'x-request-id': 'request-id'" in result
-    assert 'url="/v1/generate"' in result
+    assert result == (
+        '<Request method="GET" url="/v1/generate" '
+        "headers={'authorization': '<redacted>', 'x-custom': '<redacted>', "
+        "'x-empty': '', 'x-request-id': '<redacted>'} "
+        "query_params={'prompt': '<redacted>', 'api_key': '<redacted>', "
+        "'empty': ''}>")
