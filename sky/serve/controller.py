@@ -66,6 +66,7 @@ class SkyServeController:
         for handler in uvicorn_access_logger.handlers:
             handler.setFormatter(sky_logging.FORMATTER)
             handler.addFilter(AutoscalerInfoFilter())
+            handler.addFilter(serve_utils.UvicornAccessLogFilter())
         yield
 
     def _run_autoscaler(self):

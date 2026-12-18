@@ -6,6 +6,7 @@ import contextvars
 import dataclasses
 import datetime
 import enum
+import logging
 import os
 import pathlib
 import pickle
@@ -80,6 +81,8 @@ def redact_request_fields(fields: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 _HTTP_URL_PATTERN = re.compile(r'https?://[^\s\'\"]+')
+_ACCESS_LOG_REQUEST_PATTERN = re.compile(
+    r'(?P<method>[A-Z]+) (?P<target>\S+)(?P<protocol> HTTP/\S+)')
 
 
 def redact_urls(text: str) -> str:
@@ -102,6 +105,26 @@ def redact_urls(text: str) -> str:
         return redacted + suffix
 
     return _HTTP_URL_PATTERN.sub(_redact_url, text)
+
+
+def _redact_url_target(target: str) -> str:
+    """Remove query strings and fragments from a request target."""
+    parsed = urlsplit(target)
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, '', ''))
+
+
+class UvicornAccessLogFilter(logging.Filter):
+    """Remove query strings from Uvicorn access-log request lines."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        sanitized = _ACCESS_LOG_REQUEST_PATTERN.sub(
+            lambda match: (f'{match.group("method")} '
+                           f'{_redact_url_target(match.group("target"))}'
+                           f'{match.group("protocol")}'), message)
+        record.msg = sanitized
+        record.args = ()
+        return True
 
 
 # Retry settings for cross-pod controller HTTP calls. The DB row update of
