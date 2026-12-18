@@ -178,6 +178,12 @@ class RequestBody(BasePayload):
     # client-specific code. `None` means the request arrived without
     # the header — i.e. an old client.
     client_api_version: Optional[int] = None
+    # The client's version string as captured server-side from the
+    # `X-SkyPilot-Version` request header in `prepare_request_async` (same
+    # reason as `client_api_version` above: the worker process cannot see the
+    # dispatch-context ContextVar). Overwritten server-side; clients do not
+    # populate it.
+    client_version: Optional[str] = None
     # The access level this request needs on the caller's *active* workspace
     # ('read' or 'write', or 'none' for delegated admin work that skips the
     # workspace check), classified server-side in `prepare_request_async`
@@ -243,6 +249,7 @@ class RequestBody(BasePayload):
         kwargs.pop('override_skypilot_config_path')
         kwargs.pop('file_mounts_blob_id')
         kwargs.pop('client_api_version', None)
+        kwargs.pop('client_version', None)
         kwargs.pop('workspace_access', None)
         kwargs.pop('from_loopback', None)
         kwargs.pop('authenticated', None)
