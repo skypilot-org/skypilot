@@ -289,11 +289,11 @@ For team-c, since it has no workspace set, all CLI or API calls there will use t
 
 .. tip::
 
-   You can also set the workspace in the CLI using ``--config active_workspace=<workspace>``:
+   You can also set the workspace in the CLI using the ``-w``/``--workspace`` shorthand:
 
    .. code-block:: bash
 
-      sky launch --config active_workspace=team-a ...
+      sky launch -w team-a ...
 
    See also :ref:`config-sources-and-overrides` for various ways to set configuration.
 
