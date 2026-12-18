@@ -64,6 +64,9 @@ else:
 logger = sky_logging.init_logger(__name__)
 
 _REDACTED = '<redacted>'
+_HTTP_URL_PATTERN = re.compile(r'https?://[^\s\'\"]+')
+_ACCESS_LOG_REQUEST_PATTERN = re.compile(
+    r'(?P<method>[A-Z]+) (?P<target>\S+)(?P<protocol> HTTP/\S+)')
 
 
 def redact_field_values(fields: Mapping[str, Any]) -> Dict[str, Any]:
@@ -71,11 +74,6 @@ def redact_field_values(fields: Mapping[str, Any]) -> Dict[str, Any]:
     return {
         key: '' if value == '' else _REDACTED for key, value in fields.items()
     }
-
-
-_HTTP_URL_PATTERN = re.compile(r'https?://[^\s\'\"]+')
-_ACCESS_LOG_REQUEST_PATTERN = re.compile(
-    r'(?P<method>[A-Z]+) (?P<target>\S+)(?P<protocol> HTTP/\S+)')
 
 
 def redact_urls(text: str) -> str:
