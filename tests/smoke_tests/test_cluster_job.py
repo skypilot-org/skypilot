@@ -1254,6 +1254,29 @@ def test_multi_hostname(generic_cloud: str):
 @pytest.mark.no_shadeform  # Shadeform does not support num_nodes > 1 yet
 @pytest.mark.no_hyperbolic  # Hyperbolic does not support num_nodes > 1 yet
 @pytest.mark.no_seeweb  # Seeweb does not support multi-node
+def test_multi_node_ssh_between_nodes(generic_cloud: str):
+    """Every node can SSH to every node with the cluster key (MPI, pdsh)."""
+    name = smoke_tests_utils.get_cluster_name()
+    test = smoke_tests_utils.Test(
+        'multi_node_ssh_between_nodes',
+        [
+            f'sky launch -y -c {name} --infra {generic_cloud} {smoke_tests_utils.LOW_RESOURCE_ARG} tests/test_yamls/multi_node_ssh.yaml',
+            f'sky logs {name} 1 --status',  # Ensure the job succeeded.
+            # 2 nodes x 2 targets each.
+            f'sky logs {name} 1 | grep "SSH OK:" | wc -l | grep 4',
+            f'sky exec {name} tests/test_yamls/multi_node_ssh.yaml',
+            f'sky logs {name} 2 --status',
+        ],
+        f'sky down -y {name}',
+        timeout=smoke_tests_utils.get_timeout(generic_cloud),
+    )
+    smoke_tests_utils.run_one_test(test)
+
+
+@pytest.mark.no_vast  # Vast does not support num_nodes > 1 yet
+@pytest.mark.no_shadeform  # Shadeform does not support num_nodes > 1 yet
+@pytest.mark.no_hyperbolic  # Hyperbolic does not support num_nodes > 1 yet
+@pytest.mark.no_seeweb  # Seeweb does not support multi-node
 def test_multi_node_failure(generic_cloud: str):
     name = smoke_tests_utils.get_cluster_name()
     test = smoke_tests_utils.Test(
