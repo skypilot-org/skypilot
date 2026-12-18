@@ -2813,6 +2813,15 @@ async def unzip_file(zip_file_path: pathlib.Path,
     await asyncio.to_thread(_do_unzip)
 
 
+def _is_canonical_uuid4(value: str) -> bool:
+    """Return True if value is a canonical lowercase UUID4 string."""
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError:
+        return False
+    return parsed.version == 4 and str(parsed) == value
+
+
 @app.post('/launch')
 async def launch(launch_body: payloads.LaunchBody,
                  request: fastapi.Request) -> None:
@@ -2823,8 +2832,8 @@ async def launch(launch_body: payloads.LaunchBody,
     # admin policy request name and the provisioning path.
     if ((launch_body.is_launched_by_jobs_controller or
          launch_body.is_launched_by_sky_serve_controller or
-         launch_body.extra_launch_context) and
-            not loopback.is_trusted_local_request(request)):
+         launch_body.extra_launch_context or launch_body.request_id is not None)
+            and not loopback.is_trusted_local_request(request)):
         peer = request.client.host if request.client else None
         logger.warning(f'Rejected launch request {request_id} for cluster '
                        f'{launch_body.cluster_name!r} from {peer}: '
@@ -2833,17 +2842,32 @@ async def launch(launch_body: payloads.LaunchBody,
             status_code=403,
             detail='Controller-only launch fields are not accepted from '
             'remote clients.')
+    if launch_body.request_id is not None:
+        if not _is_canonical_uuid4(launch_body.request_id):
+            raise fastapi.HTTPException(
+                status_code=400,
+                detail='Invalid launch request_id; expected canonical UUID4.')
+        request_id = launch_body.request_id
+        request.state.request_id = request_id
     logger.info(f'Launching request: {request_id}')
-    await executor.schedule_request_async(
-        request_id,
-        request_name=request_names.RequestName.CLUSTER_LAUNCH,
-        request_body=launch_body,
-        func=execution.launch,
-        schedule_type=requests_lib.ScheduleType.LONG,
-        request_cluster_name=launch_body.cluster_name,
-        retryable=launch_body.retry_until_up,
-        auth_user=request.state.auth_user,
-    )
+    try:
+        await executor.schedule_request_async(
+            request_id,
+            request_name=request_names.RequestName.CLUSTER_LAUNCH,
+            request_body=launch_body,
+            func=execution.launch,
+            schedule_type=requests_lib.ScheduleType.LONG,
+            request_cluster_name=launch_body.cluster_name,
+            retryable=launch_body.retry_until_up,
+            auth_user=request.state.auth_user,
+        )
+    except exceptions.RequestAlreadyExistsError as e:
+        if launch_body.request_id is not None:
+            raise fastapi.HTTPException(
+                status_code=409,
+                detail=f'Launch request {request_id} already exists or was '
+                'cancelled.') from e
+        raise
 
 
 async def _reject_cluster_write_for_unauthorized(
@@ -3781,6 +3805,41 @@ async def api_cancel(
         role_filter.force_caller_scope_cancel_body),
 ) -> None:
     """Cancels requests."""
+    if request_cancel_body.fence_missing:
+        if not loopback.is_trusted_local_request(request):
+            peer = request.client.host if request.client else None
+            logger.warning(
+                f'Rejected api_cancel with fence_missing from {peer}: '
+                'controller-only field set by a non-local caller.')
+            raise fastapi.HTTPException(
+                status_code=403,
+                detail='Controller-only cancel fields are not accepted from '
+                'remote clients.')
+        if not request_cancel_body.request_ids:
+            raise fastapi.HTTPException(
+                status_code=400,
+                detail='fence_missing requires non-empty request_ids.')
+        auth_user = request.state.auth_user
+        tombstone_user_id = (auth_user.id if auth_user is not None else
+                             (request_cancel_body.user_id or
+                              constants.SKYPILOT_SYSTEM_USER_ID))
+        now = time.time()
+        for rid in request_cancel_body.request_ids:
+            if not _is_canonical_uuid4(rid):
+                continue
+            tombstone = requests_lib.Request(
+                request_id=rid,
+                name=(server_constants.REQUEST_NAME_PREFIX +
+                      request_names.RequestName.CLUSTER_LAUNCH),
+                entrypoint=execution.launch,
+                request_body=payloads.RequestBody(),
+                status=requests_lib.RequestStatus.CANCELLED,
+                created_at=now,
+                finished_at=now,
+                schedule_type=requests_lib.ScheduleType.LONG,
+                user_id=tombstone_user_id,
+            )
+            await requests_lib.create_if_not_exists_async(tombstone)
     await executor.schedule_request_async(
         request_id=request.state.request_id,
         request_name=request_names.RequestName.API_CANCEL,
