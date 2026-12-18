@@ -54,6 +54,7 @@ from sky.server import config as server_config
 from sky.server import constants as server_constants
 from sky.server import daemons
 from sky.server import metrics as metrics_lib
+from sky.server import plugin_hooks
 from sky.server import plugins
 from sky.server import versions
 from sky.server.auth import loopback
@@ -1186,7 +1187,7 @@ def override_request_env_and_config(
                 # created; a logged-in user's row keeps its name.
                 _, user = global_user_state.add_or_update_user(
                     user, return_user=True, allow_rename=True)
-                _seed_role_if_missing(user.id)
+                _seed_role_if_missing(user.id, actor=user.name or user.id)
             using_remote_api_server = request_body.using_remote_api_server
 
         # Force color to be enabled.
@@ -1197,7 +1198,9 @@ def override_request_env_and_config(
             using_remote_api_server=using_remote_api_server,
             user=user,
             request_id=request_id,
-            sync_refresh=sync_refresh)
+            sync_refresh=sync_refresh,
+            request_name=request_name,
+            client_version=getattr(request_body, 'client_version', None))
         logger.debug(
             f'override path: {request_body.override_skypilot_config_path}')
         # A new request: forget any workspace left on this (reused) thread.
@@ -1379,7 +1382,7 @@ def _maybe_observe_request_pending(request: api_requests.Request) -> None:
                                           time.time() - request.created_at)
 
 
-def _seed_role_if_missing(user_id: str) -> None:
+def _seed_role_if_missing(user_id: str, actor: Optional[str] = None) -> None:
     """Give the request's user a role if they do not have one yet.
 
     The auth middlewares seed a role when they first see a user, but a request
@@ -1399,7 +1402,10 @@ def _seed_role_if_missing(user_id: str) -> None:
             service.claim_role_seed_attempt(user_id)):
         return
     try:
-        permission.seed_new_user_role(user_id)
+        with plugin_hooks.access_change_context('unauthenticated_seed',
+                                                actor=actor,
+                                                actor_id=user_id):
+            permission.seed_new_user_role(user_id)
     except Exception as e:  # pylint: disable=broad-except
         logger.warning(f'Failed to seed a role for user {user_id}: '
                        f'{common_utils.format_exception(e)}')
@@ -1913,6 +1919,9 @@ def stamp_request_body(request_body: payloads.RequestBody,
     # clients (no header) yield None, which the worker-side gate treats
     # as "skip the workspace resolver".
     request_body.client_api_version = versions.get_remote_api_version()
+    # Likewise carry the client version string across the process boundary so
+    # the worker can tell which client surface sent the request.
+    request_body.client_version = versions.get_remote_version()
     # Same reason as above: classify the access level this request needs on the
     # caller's active workspace here, while the dispatched endpoint is still
     # visible, and stamp it so the worker can enforce it. Overwrite

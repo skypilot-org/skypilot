@@ -1,6 +1,7 @@
 """Utils shared between all of sky"""
 
 import base64
+import contextvars
 import ctypes
 import difflib
 import enum
@@ -389,12 +390,31 @@ _CLIENT_ENTRYPOINT_KEY = 'client_entrypoint'
 _USING_REMOTE_API_SERVER_KEY = 'using_remote_api_server'
 _USER_KEY = 'user'
 _REQUEST_ID_KEY = 'request_id'
+_REQUEST_NAME_KEY = 'request_name'
+_CLIENT_VERSION_KEY = 'client_version'
+
+# The HTTP request the current code runs on behalf of, set by the server's
+# request-ID middleware. Unlike the request-context vars above it is set for
+# every HTTP request, including synchronous handlers that run in the server
+# process rather than on an executor worker. A plain ContextVar so it is
+# isolated per request task and thread.
+_HTTP_REQUEST_ID: contextvars.ContextVar[
+    Optional[str]] = contextvars.ContextVar('http_request_id', default=None)
+
+# The authenticated user of the request being served, for code (such as a
+# synchronous handler) that runs without a request context. A plain ContextVar
+# so a value never leaks across requests.
+_CURRENT_AUTH_USER: contextvars.ContextVar[Optional['models.User']] = (
+    contextvars.ContextVar('current_auth_user', default=None))
 
 
 def set_request_context(client_entrypoint: Optional[str],
                         client_command: Optional[str],
                         using_remote_api_server: bool,
-                        user: Optional['models.User'], request_id: str) -> None:
+                        user: Optional['models.User'],
+                        request_id: str,
+                        request_name: Optional[str] = None,
+                        client_version: Optional[str] = None) -> None:
     """Override the current client entrypoint and command.
 
     This is useful when we are on the SkyPilot API server side and we have a
@@ -408,6 +428,18 @@ def set_request_context(client_entrypoint: Optional[str],
                             using_remote_api_server)
     context.set_context_var(_USER_KEY, user)
     context.set_context_var(_REQUEST_ID_KEY, request_id)
+    context.set_context_var(_REQUEST_NAME_KEY, request_name)
+    context.set_context_var(_CLIENT_VERSION_KEY, client_version)
+
+
+def set_http_request_id(request_id: Optional[str]) -> None:
+    """Records the id of the HTTP request being served."""
+    _HTTP_REQUEST_ID.set(request_id)
+
+
+def set_current_auth_user(user: Optional['models.User']) -> None:
+    """Records the authenticated user of the HTTP request being served."""
+    _CURRENT_AUTH_USER.set(user)
 
 
 def get_current_request_id() -> str:
@@ -415,7 +447,26 @@ def get_current_request_id() -> str:
     value = context.get_context_var('request_id')
     if value is not None:
         return value
+    http_request_id = _HTTP_REQUEST_ID.get()
+    if http_request_id is not None:
+        return http_request_id
     return 'dummy-request-id'
+
+
+def get_current_request_name() -> Optional[str]:
+    """Returns the name of the request being executed, if known."""
+    return context.get_context_var(_REQUEST_NAME_KEY)
+
+
+def get_current_client_version() -> Optional[str]:
+    """Returns the version string of the client that sent the current request,
+    as reported in the request header, if known."""
+    return context.get_context_var(_CLIENT_VERSION_KEY)
+
+
+def is_in_http_request() -> bool:
+    """Whether this code runs on behalf of an HTTP API request."""
+    return (is_in_request_context() or _HTTP_REQUEST_ID.get() is not None)
 
 
 def is_in_request_context() -> bool:
@@ -465,6 +516,9 @@ def get_current_command() -> str:
 def get_current_user() -> 'models.User':
     """Returns the user in current server session."""
     value = context.get_context_var(_USER_KEY)
+    if value is not None:
+        return value
+    value = _CURRENT_AUTH_USER.get()
     if value is not None:
         return value
     return models.User.get_current_user()

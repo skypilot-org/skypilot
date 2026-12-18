@@ -17,6 +17,7 @@ from sky import models
 from sky import sky_logging
 from sky import skypilot_config
 from sky.server import common as server_common
+from sky.server import plugin_hooks
 from sky.server.requests import payloads
 from sky.skylet import constants
 from sky.users import permission
@@ -621,22 +622,33 @@ def user_batch_update(request: fastapi.Request,
     failed: List[Dict[str, str]] = []
     # Users whose role changes, written together after the checks below.
     to_update: List[str] = []
+    # Failures in the per-user checks above, which never reach the policy
+    # write; reported to observers as failed role changes.
+    precheck_failures: Dict[str, List[plugin_hooks.AccessChange]] = {}
 
     for user_id in user_ids:
         try:
             user_info = all_users_map.get(user_id)
             if user_info is None:
-                failed.append({
-                    'user_id': user_id,
-                    'error': f'User {user_id} does not exist'
-                })
+                error = f'User {user_id} does not exist'
+                failed.append({'user_id': user_id, 'error': error})
+                precheck_failures.setdefault(error, []).append(
+                    plugin_hooks.AccessChange(
+                        subject_id=user_id,
+                        kind='role',
+                        before=([users_to_role[user_id]]
+                                if users_to_role.get(user_id) else []),
+                        after=[role]))
                 continue
             if user_info.id in _INTERNAL_USER_IDS:
-                failed.append({
-                    'user_id': user_id,
-                    'error': (f'Cannot update role for internal API server '
-                              f'user {user_info.name}')
-                })
+                error = (f'Cannot update role for internal API server '
+                         f'user {user_info.name}')
+                failed.append({'user_id': user_id, 'error': error})
+                precheck_failures.setdefault(error, []).append(
+                    plugin_hooks.AccessChange(subject_id=user_id,
+                                              kind='role',
+                                              before=[],
+                                              after=[role]))
                 continue
             current_role = users_to_role.get(user_id)
             target_user_roles = [current_role] if current_role else []
@@ -651,20 +663,32 @@ def user_batch_update(request: fastapi.Request,
             # they will lose implicit access to. Reuse the per-batch
             # pre-fetched workspaces + active resources to keep this O(C+J)
             # for the whole batch instead of O(N * (C+J)).
-            if (target_user_roles and
-                    target_user_roles[0] == rbac.RoleName.ADMIN.value and
-                    role != rbac.RoleName.ADMIN.value):
-                resource_checker.check_user_role_demotion(
-                    user_info,
-                    workspaces=batch_workspaces,
-                    resources=batch_resources,
-                    workspaces_allowed_users=batch_workspaces_allowed_users)
+            try:
+                if (target_user_roles and
+                        target_user_roles[0] == rbac.RoleName.ADMIN.value and
+                        role != rbac.RoleName.ADMIN.value):
+                    resource_checker.check_user_role_demotion(
+                        user_info,
+                        workspaces=batch_workspaces,
+                        resources=batch_resources,
+                        workspaces_allowed_users=batch_workspaces_allowed_users)
+            except ValueError as e:
+                failed.append({'user_id': user_id, 'error': str(e)})
+                precheck_failures.setdefault(str(e), []).append(
+                    plugin_hooks.AccessChange(subject_id=user_id,
+                                              kind='role',
+                                              before=target_user_roles,
+                                              after=[role]))
+                continue
             to_update.append(user_info.id)
         except ValueError as e:
             failed.append({'user_id': user_id, 'error': str(e)})
         except Exception as e:  # pylint: disable=broad-except
             logger.exception(f'Failed to update role for user {user_id}')
             failed.append({'user_id': user_id, 'error': str(e)})
+
+    for error, changes in precheck_failures.items():
+        plugin_hooks.fire_access_changes(changes, success=False, error=error)
 
     # No per-user locks: the checks above ran without them, and update_roles
     # writes every role in one transaction under the policy lock, which

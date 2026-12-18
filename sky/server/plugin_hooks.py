@@ -5,11 +5,15 @@ Plugins can register callbacks here to react to events emitted by core code
 by a callback is logged and swallowed so it cannot affect the originating
 operation.
 """
+import contextlib
+import contextvars
 import copy
-from typing import (Callable, Dict, FrozenSet, Iterable, List, Optional, Tuple,
-                    TYPE_CHECKING)
+import dataclasses
+from typing import (Callable, Dict, FrozenSet, Iterable, Iterator, List,
+                    Optional, Sequence, Tuple, TYPE_CHECKING)
 
 from sky import sky_logging
+from sky.utils import common_utils
 
 if TYPE_CHECKING:
     from sky import admin_policy
@@ -173,3 +177,170 @@ def fire_admin_policy_applied(
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f'admin-policy-applied hook {hook_id!r} raised '
                            f'for request {request_name.value!r}: {e}')
+
+
+# ---------------------------------------------------------------------------
+# Access-control change hooks
+# ---------------------------------------------------------------------------
+
+# A change of a user's role or workspace membership. ``before`` and ``after``
+# are the values held for that ``kind``: role names for ``'role'``, and
+# ``['member']`` / ``[]`` for ``'workspace_member'`` (scoped by
+# ``workspace``). ``workspace`` is None for roles. ``subject_name``, when
+# known at the time of the write, carries the subject's display name (e.g.
+# read before a user row is deleted).
+
+
+@dataclasses.dataclass
+class AccessChange:
+    """One subject's access-control change, before and after."""
+    subject_id: str
+    kind: str  # 'role' or 'workspace_member'
+    before: List[str]
+    after: List[str]
+    workspace: Optional[str] = None
+    subject_name: Optional[str] = None
+
+
+@dataclasses.dataclass(frozen=True)
+class AccessChangeContext:
+    """Who made a batch of access changes, through what, and how it went.
+
+    ``source`` labels the surface: ``'api'`` for an HTTP request, another
+    caller-provided label for a non-HTTP path (e.g. a login seed or a repair
+    worker), or ``'internal'`` when unset. ``actor``/``actor_id`` name the
+    acting user: the current request's user unless the caller set one with
+    :func:`access_change_context`. ``request_id`` and ``request_name`` are
+    set when the change happens in a request context.
+    """
+    source: str
+    actor: Optional[str] = None
+    actor_id: Optional[str] = None
+    request_id: Optional[str] = None
+    request_name: Optional[str] = None
+    success: bool = True
+    error: Optional[str] = None
+
+
+AccessChangeHook = Callable[[List[AccessChange], AccessChangeContext], None]
+_ACCESS_CHANGE_HOOKS: Dict[str, AccessChangeHook] = {}
+
+# Per-call overrides set by `access_change_context`. Plain contextvars (not
+# `sky.utils.context`) so they are isolated per thread/task even in processes
+# that never initialized a SkyPilot context.
+_ACCESS_CHANGE_SOURCE: contextvars.ContextVar[Optional[str]] = (
+    contextvars.ContextVar('access_change_source', default=None))
+_ACCESS_CHANGE_ACTOR: contextvars.ContextVar[Optional[
+    Tuple[Optional[str],
+          Optional[str]]]] = contextvars.ContextVar('access_change_actor',
+                                                    default=None)
+
+
+def register_access_change_hook(hook_id: str, fn: AccessChangeHook) -> None:
+    """Register a callback to observe access-control changes.
+
+    The callback receives the batch of :class:`AccessChange` objects and an
+    :class:`AccessChangeContext`. It runs synchronously and should return
+    promptly: the changes have already been committed when it runs. Callbacks
+    are per process, so register in every process whose writes you want to
+    observe.
+
+    Args:
+        hook_id: A stable, unique identifier. Re-registering with the same ID
+            replaces the previous callback.
+        fn: The callback to invoke.
+    """
+    if hook_id in _ACCESS_CHANGE_HOOKS:
+        logger.debug(
+            f'Replacing existing access-change hook for id {hook_id!r}.')
+    _ACCESS_CHANGE_HOOKS[hook_id] = fn
+
+
+@contextlib.contextmanager
+def access_change_context(source: str,
+                          actor: Optional[str] = None,
+                          actor_id: Optional[str] = None) -> Iterator[None]:
+    """Label the surface (and optionally the actor) of access changes made
+    within the block.
+
+    For callers that are not an HTTP request (a login seed, an identity
+    provider sync, a background repair, startup). The label applies to the
+    next :func:`fire_access_changes` calls in this context. A ``None``
+    ``actor`` keeps an enclosing context's actor.
+
+    Args:
+        source: The surface label recorded with the changes.
+        actor: Display name (or id) of the acting user.
+        actor_id: Id of the acting user, when known.
+    """
+    source_token = _ACCESS_CHANGE_SOURCE.set(source)
+    actor_token = None
+    if actor is not None or actor_id is not None:
+        actor_token = _ACCESS_CHANGE_ACTOR.set((actor, actor_id))
+    try:
+        yield
+    finally:
+        _ACCESS_CHANGE_SOURCE.reset(source_token)
+        if actor_token is not None:
+            _ACCESS_CHANGE_ACTOR.reset(actor_token)
+
+
+def _access_change_context(success: bool,
+                           error: Optional[str]) -> AccessChangeContext:
+    in_request = common_utils.is_in_http_request()
+    source = _ACCESS_CHANGE_SOURCE.get()
+    if source is None:
+        source = 'api' if in_request else 'internal'
+    actor: Optional[str] = None
+    actor_id: Optional[str] = None
+    actor_override = _ACCESS_CHANGE_ACTOR.get()
+    if actor_override is not None:
+        actor, actor_id = actor_override
+    elif in_request:
+        user = common_utils.get_current_user()
+        actor = user.name or user.id
+        actor_id = user.id
+    request_id = common_utils.get_current_request_id() if in_request else None
+    request_name = (common_utils.get_current_request_name()
+                    if in_request else None)
+    return AccessChangeContext(source=source,
+                               actor=actor,
+                               actor_id=actor_id,
+                               request_id=request_id,
+                               request_name=request_name,
+                               success=success,
+                               error=error)
+
+
+def fire_access_changes(changes: Sequence[AccessChange],
+                        *,
+                        success: bool = True,
+                        error: Optional[str] = None) -> None:
+    """Invoke all registered access-change callbacks.
+
+    Call this after the write has committed. On a failed write, pass the
+    intended changes with ``success=False`` and the error text. Each callback
+    runs in isolation and gets its own copy of the changes; an exception in
+    one never affects other callbacks or the caller.
+    """
+    batch = list(changes)
+    if not batch:
+        return
+    try:
+        context = _access_change_context(success, error)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(f'Failed to resolve access-change context: {e}')
+        context = AccessChangeContext(source='internal',
+                                      success=success,
+                                      error=error)
+    for hook_id, fn in list(_ACCESS_CHANGE_HOOKS.items()):
+        try:
+            fn([
+                dataclasses.replace(change,
+                                    before=list(change.before),
+                                    after=list(change.after))
+                for change in batch
+            ], context)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f'access-change hook {hook_id!r} raised for '
+                           f'{len(batch)} change(s): {e}')

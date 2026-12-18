@@ -193,7 +193,10 @@ class OAuth2ProxyMiddleware(middleware_utils.ASGIMiddleware):
                 except exceptions.UserIdConflictError as e:
                     return db_lookup.user_id_conflict_response(e, request)
                 failed = await db_lookup.ensure_role_for_authenticated_user(
-                    auth_user.id, newly_added, request=request)
+                    auth_user.id,
+                    newly_added,
+                    request=request,
+                    actor=auth_user.name or auth_user.id)
                 if failed is not None:
                     return failed
                 request.state.auth_user = auth_user
