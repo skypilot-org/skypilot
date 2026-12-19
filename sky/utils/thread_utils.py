@@ -1,7 +1,7 @@
 """Utility functions for threads."""
 
 import threading
-from typing import Any, Dict, Generic, Optional, overload, TypeVar
+from typing import Any, Dict, Generic, List, Optional, overload, Tuple, TypeVar
 
 from sky.utils import common_utils
 
@@ -62,13 +62,13 @@ class ThreadSafeDict(Generic[KeyType, ValueType]):
         with self._lock:
             return self._dict.__contains__(key)
 
-    def items(self):
+    def items(self) -> List[Tuple[KeyType, ValueType]]:
         with self._lock:
-            return self._dict.items()
+            return list(self._dict.items())
 
-    def values(self):
+    def values(self) -> List[ValueType]:
         with self._lock:
-            return self._dict.values()
+            return list(self._dict.values())
 
     @overload
     def get(self, key: KeyType, default: ValueType) -> ValueType:
