@@ -6,6 +6,8 @@ import pytest
 
 from sky import skypilot_config
 from sky.provision.kubernetes import utils
+from sky.utils import common_utils
+from sky.utils import schemas
 from sky.utils import yaml_utils
 
 _ACCEL_CTX = 'accel-ctx'
@@ -208,8 +210,6 @@ def test_without_the_setting_nothing_changes(server_config):
     ('example.com/', False),
 ])
 def test_schema(value, valid):
-    from sky.utils import common_utils  # pylint: disable=import-outside-toplevel
-    from sky.utils import schemas  # pylint: disable=import-outside-toplevel
     config = {
         'kubernetes': {
             'context_configs': {
