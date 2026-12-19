@@ -122,6 +122,33 @@ def test_setting_takes_precedence_over_the_env_var(server_config, monkeypatch):
                                                  _GPU_CTX) == 'example.com/env'
 
 
+def test_in_cluster_context_is_read_by_name(server_config):
+    # Provisioning passes None for the in-cluster context (it authenticates
+    # with in-cluster auth); its setting is under the in-cluster name, the
+    # same name the pod's resource request was rendered with.
+    in_cluster = utils.kubernetes.in_cluster_context_name()
+    server_config({
+        'kubernetes': {
+            'context_configs': {
+                in_cluster: {
+                    'custom_gpu_resource_key': _ACCEL_KEY
+                }
+            }
+        }
+    })
+    with mock.patch.object(utils,
+                           'is_incluster_config_available',
+                           return_value=True):
+        assert utils._custom_gpu_resource_key(None) == _ACCEL_KEY
+        assert utils._custom_gpu_resource_key(in_cluster) == _ACCEL_KEY
+        assert _ACCEL_KEY in utils.get_handled_taint_keys(None)
+    with mock.patch.object(utils,
+                           'is_incluster_config_available',
+                           return_value=False):
+        # Outside a cluster, None is the kubeconfig's current context.
+        assert utils._custom_gpu_resource_key(None) is None
+
+
 def test_get_gpu_resource_key_reads_the_context(server_config):
     server_config({
         'kubernetes': {

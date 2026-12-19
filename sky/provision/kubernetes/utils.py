@@ -7755,7 +7755,13 @@ def _custom_gpu_resource_key(context: Optional[str]) -> Optional[str]:
     cluster's accelerators are advertised under is an administrator's setting.
     Falls back to the CUSTOM_GPU_RESOURCE_KEY environment variable, which
     applies to every context.
+
+    A None context with in-cluster auth available is the in-cluster context,
+    whose setting is under its name (see get_context_from_config, which maps
+    that name to None for authentication).
     """
+    if context is None and is_incluster_config_available():
+        context = kubernetes.in_cluster_context_name()
     try:
         configured = skypilot_config.get_server_workspace_region_config(
             'kubernetes', ('custom_gpu_resource_key',), region=context)
