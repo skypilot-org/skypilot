@@ -714,6 +714,31 @@ class TestWaitForJobNodesPolling:
         with pytest.raises(TimeoutError):
             self._wait(['PENDING'] * 10, timeout=10)
 
+    @pytest.mark.parametrize('code', [255, 124])
+    def test_reconnect_polls_at_deadline(self, code):
+        client = mock.Mock()
+        failure = exceptions.CommandError(code, 'squeue', 'login failed', None)
+        client.get_job_state.side_effect = ['PENDING', failure, 'PENDING']
+        now = [0.0]
+        # Nodes granted after the deadline must not rescue this allocation.
+        client.check_job_has_nodes.side_effect = lambda _: now[0] > 3
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        with mock.patch.object(instance.time, 'sleep', side_effect=sleep), \
+             mock.patch.object(instance.time, 'time',
+                               side_effect=lambda: now[0]), \
+             pytest.raises(TimeoutError):
+            instance._wait_for_job_nodes(client,
+                                         '1',
+                                         3,
+                                         'gpu',
+                                         mock.Mock(),
+                                         poll_interval=2)
+        assert now[0] == 3
+        assert client.get_job_state.call_count == 3
+
     def test_checks_nodes_at_deadline(self):
         # Polls at 0, 2, 6 and 10 s; nodes granted by the last, at the deadline.
         assert self._wait(['PENDING'] * 4, timeout=10) == [2, 4, 4]

@@ -1068,6 +1068,23 @@ class TestSSHCommandRunnerAuthFailureDetection:
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
 
+    def test_interactive_retry_timeout(self, runner_with_interactive_auth):
+        fd, path = tempfile.mkstemp()
+        os.write(fd, b'Authentication failed.')
+        results = [(255, '', ''), subprocess.TimeoutExpired('ssh', 10)]
+        with mock.patch('tempfile.mkstemp', return_value=(fd, path)), \
+             mock.patch.object(command_runner.log_lib, 'run_with_log',
+                               side_effect=results) as run, \
+             mock.patch.object(socket, 'socket') as server:
+            server.return_value.accept.side_effect = socket.timeout()
+            code, _, _ = runner_with_interactive_auth.run('squeue',
+                                                          timeout=10,
+                                                          require_outputs=True,
+                                                          separate_stderr=True)
+        assert run.call_count == 2
+        assert code == command_runner.TIMEOUT_RETURNCODE
+        server.return_value.close.assert_called_once()
+
     def test_interactive_auth_retry_on_log_read_failure(
             self, runner_with_interactive_auth):
         """Test retry fallback when SSH log file cannot be read."""

@@ -740,8 +740,11 @@ def _wait_for_job_nodes(
         except exceptions.CommandError as exc:
             if exc.returncode not in (255, command_runner.TIMEOUT_RETURNCODE):
                 raise
-            if timeout >= 0 and time.time() - start_time >= timeout:
-                break
+            if timeout >= 0:
+                remaining = timeout - (time.time() - start_time)
+                if remaining <= 0:
+                    break
+                interval = min(interval, remaining)
             logger.warning(f'Slurm login unavailable, retaining job {job_id}')
             time.sleep(interval)
             interval = min(interval * 2, max_poll_interval)
