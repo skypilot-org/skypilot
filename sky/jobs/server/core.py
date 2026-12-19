@@ -20,6 +20,7 @@ import colorama
 from pydantic import SecretStr as _SecretStr
 
 from sky import backends
+from sky import clouds
 from sky import core
 from sky import exceptions
 from sky import execution
@@ -1206,6 +1207,13 @@ def _launch(
     for task_ in dag.tasks:
         for storage in (task_.storage_mounts or {}).values():
             storage.check_accessible()
+    if (pool is None and not managed_job_utils.is_consolidation_mode() and any(
+            isinstance(resource.cloud, clouds.RunAI)
+            for task_ in dag.tasks
+            for resource in task_.resources)):
+        raise exceptions.NotSupportedError(
+            'Run:ai managed jobs require a consolidated controller on the '
+            'API server. Separate controllers lack Run:ai credentials.')
     if pool is None:  # A pool job launches no cluster of its own.
         backend_utils.check_request_keeps_server_credentials(
             dag.tasks, mutated_user_config)

@@ -2726,7 +2726,7 @@ def _failover_executor(cls):
     executor._try_cancel_jobs = mock.AsyncMock()
     executor._refresh_priority_from_persisted_dag = mock.AsyncMock()
     task = mock.MagicMock()
-    task.resources = {'original'}
+    task.resources = {mock.Mock(cloud=None)}
     executor.dag.tasks = [task]
     return executor, task
 
@@ -2747,7 +2747,7 @@ async def test_failover_recover_refused_in_last_region_tries_everywhere(
         await asyncio.wait_for(executor.recover(), timeout=10)
     assert executor._await_launch_request.await_count == 2
     executor._cleanup_cluster.assert_called_once()
-    assert task.set_resources.call_args_list[-1] == mock.call({'original'})
+    assert task.set_resources.call_args_list[-1] == mock.call(task.resources)
 
 
 @pytest.mark.asyncio
@@ -2761,3 +2761,19 @@ async def test_eager_recover_refused_everywhere_fails(monkeypatch):
 
     with pytest.raises(exceptions.ProvisionPrechecksError):
         await asyncio.wait_for(executor.recover(), timeout=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('runai', [True, False])
+async def test_controller_worker_timer(monkeypatch, runai):
+    executor = _make_launch_executor()
+    patches = _patch_launch_environment(monkeypatch)
+    executor._await_launch_request = mock.AsyncMock(return_value=None)
+    cloud = recovery_strategy.clouds.RunAI() if runai else None
+    resource = types.SimpleNamespace(cloud=cloud)
+    executor.dag.tasks = [types.SimpleNamespace(resources=[resource])]
+    await executor._launch(max_retry=1, raise_on_failure=True)
+    args = patches.sdk_launch.call_args.kwargs
+    assert args['down'] is (not runai)
+    assert args['idle_minutes_to_autostop'] == (
+        None if runai else recovery_strategy._AUTODOWN_MINUTES)

@@ -35,6 +35,11 @@ class RunAI(clouds.Cloud):
     """NVIDIA Run:ai."""
     _REPR = 'RunAI'
     _CLOUD_UNSUPPORTED_FEATURES = {
+        clouds.CloudImplementationFeatures.AUTODOWN:
+            ('Run:ai credentials stay on the API server. Use sky down '
+             'from the client instead of a workspace timer.'),
+        clouds.CloudImplementationFeatures.AUTOSTOP:
+            ('Run:ai workspaces cannot stop themselves.'),
         clouds.CloudImplementationFeatures.STOP:
             ('A stopped Run:ai workload loses its container state.'),
         clouds.CloudImplementationFeatures.IMAGE_ID:

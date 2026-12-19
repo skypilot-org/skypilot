@@ -37,8 +37,8 @@ file_mounts: {
   "{{sky_remote_path}}/{{sky_wheel_hash}}": "{{sky_local_path}}",
 {%- for remote_path, local_path in credentials.items() %}
   "{{remote_path}}": "{{local_path}}",
-  "~/.ssh/sky-cluster-key": "{{ssh_private_key}}",
 {%- endfor %}
+  "~/.ssh/sky-cluster-key": "{{ssh_private_key}}",
 }
 
 rsync_exclude: []

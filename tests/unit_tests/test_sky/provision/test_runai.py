@@ -1,13 +1,18 @@
 """Tests for the Run:ai cloud and provisioner, against a fake REST API."""
+import json
+from pathlib import Path
 from unittest import mock
 
+import jinja2
 import pytest
 
 from sky import clouds
+from sky import exceptions
 from sky import resources as resources_lib
 from sky.provision import common
 from sky.provision.runai import instance
 from sky.provision.runai import utils
+from sky.server.requests.serializers import return_value_serializers as serializers
 from sky.utils import status_lib
 
 _PROJECTS = [{
@@ -361,3 +366,47 @@ def test_runtime_downloads(monkeypatch):
 
 def test_no_application_credentials_in_workloads():
     assert not clouds.RunAI().get_credential_file_mounts()
+
+
+def test_empty_credentials_still_mount_cluster_key():
+    path = Path(instance.__file__).parents[2] / 'templates/runai-ray.yml.j2'
+    rendered = jinja2.Template(path.read_text(encoding='utf-8')).render(
+        credentials={}, ssh_private_key='/cluster-key', num_nodes=2)
+    assert rendered.count('"~/.ssh/sky-cluster-key": "/cluster-key"') == 1
+    assert utils.CONFIG_PATH not in rendered
+
+
+def test_runai_no_worker_autodown():
+    cloud = clouds.RunAI()
+    with pytest.raises(exceptions.NotSupportedError):
+        cloud.check_features_are_supported(
+            resources_lib.Resources(cloud=cloud),
+            {clouds.CloudImplementationFeatures.AUTODOWN})
+
+
+@pytest.mark.parametrize('memory,expected', [('4x', 32), ('4+', 4), ('4', 4)])
+def test_explicit_cpu_memory(memory, expected):
+    assert clouds.RunAI.get_default_instance_type(
+        cpus='8', memory=memory) == f'8CPU--{expected}GB'
+
+
+def test_mixed_status_compat(monkeypatch):
+    records = [{
+        'cloud': 'RunAI',
+        'status': 'UP',
+        'handle': 'new',
+        'credentials': {}
+    }, {
+        'cloud': 'AWS',
+        'status': 'UP',
+        'handle': 'old'
+    }]
+    monkeypatch.setattr(serializers.versions, 'get_remote_api_version',
+                        lambda: 77)
+    compat = json.loads(serializers.serialize_status(records))
+    assert compat[0]['handle'] is None and compat[0]['status'] == 'UP'
+    assert compat[1] == records[1]
+    monkeypatch.setattr(serializers.versions, 'get_remote_api_version',
+                        lambda: 78)
+    assert json.loads(
+        serializers.serialize_status(records))[0]['handle'] == 'new'
