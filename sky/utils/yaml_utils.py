@@ -103,9 +103,14 @@ def read_yaml_str(yaml_str: str) -> Dict[str, Any]:
 
 
 def read_yaml_all_str(yaml_str: str) -> List[Dict[str, Any]]:
+    """Reads YAML configuration mappings and preserves empty documents."""
     stream = io.StringIO(yaml_str)
     config = safe_load_all(stream)
     configs = list(config)
+    for document_number, document in enumerate(configs, start=1):
+        if document is not None and not isinstance(document, dict):
+            raise ValueError(f'YAML document {document_number} must be a '
+                             f'mapping, got {type(document).__name__}.')
     if not configs:
         # Empty YAML file.
         return [{}]
