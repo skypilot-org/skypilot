@@ -27,6 +27,7 @@ from sky import execution
 from sky import global_user_state
 from sky import optimizer as optimizer_lib
 from sky import provision as provision_lib
+from sky import resources
 from sky import sky_logging
 from sky import skypilot_config
 from sky import task as task_lib
@@ -72,7 +73,6 @@ if typing.TYPE_CHECKING:
     from google.protobuf import json_format
 
     import sky
-    from sky import resources
     from sky.schemas.generated import managed_jobsv1_pb2
 else:
     json_format = adaptors_common.LazyImport('google.protobuf.json_format')
@@ -1147,6 +1147,20 @@ def _validate_launch_dag_name(dag_name: Any) -> None:
                 f'name: {task_lib.VALID_NAME_DESCR}')
 
 
+def _exclude_runai_from_separate_controller(task: 'sky.Task') -> None:
+    """Keep the order of fallback offers and the semantics of unordered sets."""
+    candidates = task.resources
+    eligible = [r for r in candidates if not isinstance(r.cloud, clouds.RunAI)]
+    if len(eligible) == len(candidates):
+        return
+    if not eligible:
+        raise exceptions.NotSupportedError(
+            'Run:ai managed jobs require a consolidated controller on the '
+            'API server. Separate controllers lack Run:ai credentials.')
+    task.set_resources(
+        eligible if isinstance(candidates, list) else set(eligible))
+
+
 def _launch(
     task: Union['sky.Task', 'sky.Dag'],
     dag: 'sky.Dag',
@@ -1207,13 +1221,10 @@ def _launch(
     for task_ in dag.tasks:
         for storage in (task_.storage_mounts or {}).values():
             storage.check_accessible()
-    if (pool is None and not managed_job_utils.is_consolidation_mode() and any(
-            isinstance(resource.cloud, clouds.RunAI)
-            for task_ in dag.tasks
-            for resource in task_.resources)):
-        raise exceptions.NotSupportedError(
-            'Run:ai managed jobs require a consolidated controller on the '
-            'API server. Separate controllers lack Run:ai credentials.')
+    separate = pool is None and not managed_job_utils.is_consolidation_mode()
+    if separate:
+        for task_ in dag.tasks:
+            _exclude_runai_from_separate_controller(task_)
     if pool is None:  # A pool job launches no cluster of its own.
         backend_utils.check_request_keeps_server_credentials(
             dag.tasks, mutated_user_config)
@@ -1224,7 +1235,12 @@ def _launch(
     # Optimize JobGroup before sending to controller
     # This pre-determines cloud+region for all tasks, enabling parallel launch
     if dag.is_job_group():
-        dag = optimizer_lib.Optimizer.optimize_job_group(dag)
+        # Unpinned group tasks are placed here, before serialization to
+        # the separate controller, which has no Run:ai credentials.
+        blocked = [resources.Resources(
+            cloud=clouds.RunAI())] if separate else None
+        dag = optimizer_lib.Optimizer.optimize_job_group(
+            dag, blocked_resources=blocked)
         # Apply optimized cloud/region to task resources so they persist
         # through serialization. Without this, each task would be re-optimized
         # independently on the controller, potentially ending up on different

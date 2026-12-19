@@ -6,13 +6,18 @@ from unittest import mock
 import jinja2
 import pytest
 
+from sky import backends
 from sky import clouds
 from sky import exceptions
+from sky import execution
 from sky import resources as resources_lib
+from sky import task as task_lib
+from sky.jobs.server import core as jobs_core
 from sky.provision import common
 from sky.provision.runai import instance
 from sky.provision.runai import utils
 from sky.server.requests.serializers import return_value_serializers as serializers
+from sky.utils import cluster_utils
 from sky.utils import status_lib
 
 _PROJECTS = [{
@@ -410,3 +415,40 @@ def test_mixed_status_compat(monkeypatch):
                         lambda: 78)
     assert json.loads(
         serializers.serialize_status(records))[0]['handle'] == 'new'
+
+
+@pytest.mark.parametrize('cloud,skip', [(clouds.RunAI(), True),
+                                        (clouds.AWS(), False)])
+def test_autodown_uses_selected_cloud(cloud, skip):
+    handle = mock.Mock(spec=backends.CloudVmRayResourceHandle)
+    handle.launched_resources = resources_lib.Resources(cloud=cloud)
+    assert execution._autodown_needs_identity_it_lacks(handle) is skip
+
+
+@pytest.mark.parametrize('container', [list, set])
+def test_separate_controller_preserves_alternatives(container):
+    aws = resources_lib.Resources(cloud=clouds.AWS())
+    other = resources_lib.Resources(cloud=clouds.GCP())
+    runai = resources_lib.Resources(cloud=clouds.RunAI())
+    task = task_lib.Task().set_resources(container([aws, runai, other]))
+    jobs_core._exclude_runai_from_separate_controller(task)
+    assert task.resources == container([aws, other])
+    task.set_resources(container([runai]))
+    with pytest.raises(exceptions.NotSupportedError):
+        jobs_core._exclude_runai_from_separate_controller(task)
+
+
+def test_windows_proxy_indices(tmp_path, monkeypatch):
+    helper = cluster_utils.SSHConfigHelper
+    key = tmp_path / 'key'
+    key.touch()
+    directory = tmp_path / '.sky' / 'ssh'
+    paths = (str(tmp_path / '.ssh' / 'config'), str(directory), str(tmp_path))
+    monkeypatch.setattr(helper, '_get_windows_ssh_paths', lambda: paths)
+    helper._add_cluster_to_windows_ssh_config(
+        'job', 'job', ['head', 'worker'], 'user', str(key), [22, 22],
+        'python proxy.py server job runai-ssh-proxy %w', False)
+    config = (directory / 'job').read_text(encoding='utf-8')
+    assert '%w' not in config
+    assert config.count('runai-ssh-proxy 0') == 1
+    assert config.count('runai-ssh-proxy 1') == 1

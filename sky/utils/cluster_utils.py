@@ -368,7 +368,8 @@ class SSHConfigHelper:
                     ip,
                     username,
                     windows_key_path,
-                    windows_proxy_command,
+                    (windows_proxy_command.replace('%w', str(i))
+                     if windows_proxy_command is not None else None),
                     ports[i],
                     None,
                 ) + '\n'

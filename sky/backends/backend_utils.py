@@ -1143,6 +1143,15 @@ def _refuse_loosening_credential_upload_at_submit(task: 'task_lib.Task',
         raise _credential_loosening_error(loosened)
 
 
+def lacks_worker_autodown_credentials(
+        resource: 'resources_lib.Resources') -> bool:
+    """Check the selected placement, including jobs with no cloud pin."""
+    return (
+        isinstance(resource.cloud, clouds.RunAI) or
+        (isinstance(resource.cloud, clouds.Kubernetes) and
+         clouds.Kubernetes.remote_identity_is_none(resource.region, resource)))
+
+
 def check_request_keeps_server_credentials(tasks: Iterable['task_lib.Task'],
                                            config: Optional[
                                                config_utils.Config] = None,

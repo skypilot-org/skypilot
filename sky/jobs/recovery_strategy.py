@@ -17,7 +17,6 @@ import typing
 from typing import Any, Callable, Coroutine, Dict, List, Optional, Set, Tuple
 
 from sky import backends
-from sky import clouds
 from sky import dag as dag_lib
 from sky import exceptions
 from sky import global_user_state
@@ -1597,12 +1596,6 @@ class StrategyExecutor:
                                         'recover_on_exit_codes':
                                             self.recover_on_exit_codes,
                                     }
-                                    # Only the controller can delete Run:ai
-                                    # workspaces. Do not arm a worker timer.
-                                    timer = not any(
-                                        isinstance(r.cloud, clouds.RunAI)
-                                        for t in self.dag.tasks
-                                        for r in t.resources)
                                     request_id = await asyncio.to_thread(
                                         sdk.launch,
                                         self.dag,
@@ -1613,15 +1606,13 @@ class StrategyExecutor:
                                         # autodown to try and avoid a resource
                                         # leak.
                                         idle_minutes_to_autostop=(
-                                            _AUTODOWN_MINUTES
-                                            if timer else None),
-                                        down=timer,
+                                            _AUTODOWN_MINUTES),
+                                        down=True,
                                         _is_launched_by_jobs_controller=True,
                                         _file_mounts_blob_id=blob_id,
                                         _extra_launch_context=(
                                             extra_ctx if extra_ctx else None),
                                     )
-                                    assert request_id is not None
                                     logger.debug('sdk.launch request ID: '
                                                  f'{request_id}')
                                     stream_task = self._start_stream_task(
