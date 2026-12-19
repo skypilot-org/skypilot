@@ -16,7 +16,7 @@ from sky.jobs.server import core as jobs_core
 from sky.provision import common
 from sky.provision.runai import instance
 from sky.provision.runai import utils
-from sky.server.requests.serializers import return_value_serializers as serializers
+from sky.server.requests.serializers import return_value_serializers
 from sky.utils import cluster_utils
 from sky.utils import status_lib
 
@@ -406,15 +406,15 @@ def test_mixed_status_compat(monkeypatch):
         'status': 'UP',
         'handle': 'old'
     }]
-    monkeypatch.setattr(serializers.versions, 'get_remote_api_version',
-                        lambda: 77)
-    compat = json.loads(serializers.serialize_status(records))
+    monkeypatch.setattr(return_value_serializers.versions,
+                        'get_remote_api_version', lambda: 77)
+    compat = json.loads(return_value_serializers.serialize_status(records))
     assert compat[0]['handle'] is None and compat[0]['status'] == 'UP'
     assert compat[1] == records[1]
-    monkeypatch.setattr(serializers.versions, 'get_remote_api_version',
-                        lambda: 78)
-    assert json.loads(
-        serializers.serialize_status(records))[0]['handle'] == 'new'
+    monkeypatch.setattr(return_value_serializers.versions,
+                        'get_remote_api_version', lambda: 78)
+    assert json.loads(return_value_serializers.serialize_status(
+        records))[0]['handle'] == 'new'
 
 
 @pytest.mark.parametrize('cloud,skip', [(clouds.RunAI(), True),
