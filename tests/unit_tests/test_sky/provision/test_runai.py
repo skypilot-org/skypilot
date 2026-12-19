@@ -1,4 +1,6 @@
 """Tests for the Run:ai cloud and provisioner, against a fake REST API."""
+from unittest import mock
+
 import pytest
 
 from sky import clouds
@@ -250,3 +252,112 @@ def test_no_regions_without_config(monkeypatch, tmp_path):
                                               None) == []
     with pytest.raises(ValueError, match='Failed to list'):
         clouds.RunAI().validate_region_zone('proj', None)
+
+
+@pytest.mark.parametrize('method,attempts', [('GET', 12), ('POST', 1),
+                                             ('DELETE', 1)])
+def test_ambiguous_reset(monkeypatch, method, attempts):
+    calls = []
+
+    def reset(*args, **kwargs):
+        calls.append(args)
+        raise utils.requests.ConnectionError()
+
+    monkeypatch.setattr(utils.requests, 'request', reset)
+    monkeypatch.setattr(utils.time, 'sleep', lambda _: None)
+    with pytest.raises(utils.requests.ConnectionError):
+        utils._send(method, 'https://example.invalid/workspaces')
+    assert len(calls) == attempts
+
+
+def test_rejected_token_refreshed_once(monkeypatch):
+    token = mock.Mock(return_value='test')
+    monkeypatch.setattr(utils, 'load_config',
+                        lambda: {'base_url': 'https://example.invalid'})
+    monkeypatch.setattr(utils, '_token', token)
+    monkeypatch.setattr(
+        utils, '_send',
+        mock.Mock(side_effect=[
+            mock.Mock(status_code=401),
+            mock.Mock(status_code=200, content=b'')
+        ]))
+    utils.request('GET', '/projects')
+    assert [call.kwargs['refresh'] for call in token.call_args_list
+           ] == [False, True]
+
+
+def test_private_pull_by_repository(monkeypatch):
+    api = _FakeApi(monkeypatch)
+    repo = 'registry.example:5000/lab/train'
+    monkeypatch.setattr(
+        utils, 'load_config', lambda: {
+            'image_pull_credentials': {
+                repo: 'lab-pull'
+            },
+            'runtime_python_downloads': [repo],
+        })
+    instance.run_instances(
+        'proj', 'c', 'c-1234',
+        _config(count=1, ImageId=repo + '@sha256:' + 'a' * 64))
+    spec = api.created[0]['spec']
+    assert spec['imagePullSecrets'] == [{
+        'name': 'lab-pull',
+        'userCredential': True
+    }]
+    assert 'UV_PYTHON_DOWNLOADS=automatic' in spec['environmentVariables'][0][
+        'value']
+
+
+def test_lost_create_ack(monkeypatch):
+    api = _FakeApi(monkeypatch)
+    create = utils.create_workspace
+
+    def lose_reply(body):
+        create(body)
+        raise utils.requests.ConnectionError()
+
+    monkeypatch.setattr(utils, 'create_workspace', lose_reply)
+    instance.run_instances('proj', 'c', 'c-1234', _config(count=1))
+    assert len(api.created) == 1
+
+
+def test_private_ghcr(monkeypatch):
+    monkeypatch.setattr(
+        utils, 'load_config',
+        lambda: {'image_pull_credentials': {
+            'ghcr.io/a/b': 'personal'
+        }})
+    for name in [
+            'ghcr.io/a/b@sha256:abc', 'ghcr.io/a/b:dev',
+            'ghcr.io/a/b-other:dev', 'ubuntu:22.04'
+    ]:
+        spec = instance._workspace_body(
+            'test', _PROJECTS[0],
+            _config(ImageId=name).node_config)['spec']
+        assert spec.get('imagePullSecrets') == ([{
+            'name': 'personal',
+            'userCredential': True
+        }] if name.startswith(('ghcr.io/a/b@', 'ghcr.io/a/b:')) else None)
+
+
+def test_transient_read_failures(monkeypatch):
+    monkeypatch.setattr(utils.time, 'sleep', lambda _: None)
+    req = mock.Mock(side_effect=[utils.requests.ConnectionError()] * 6 + ['ok'])
+    monkeypatch.setattr(utils.requests, 'request', req)
+    assert utils._send('GET', 'https://test.invalid') == 'ok'
+
+
+def test_runtime_downloads(monkeypatch):
+    monkeypatch.setattr(utils, 'load_config',
+                        lambda: {'runtime_python_downloads': ['ghcr.io/a/b']})
+    for name in ['ghcr.io/a/b@sha256:abc', 'ubuntu:22.04']:
+        spec = instance._workspace_body(
+            'test', _PROJECTS[0],
+            _config(ImageId=name).node_config)['spec']
+        assert ('UV_PYTHON_DOWNLOADS=automatic'
+                in spec['environmentVariables'][0]['value']
+               ) == name.startswith('ghcr.io/')
+
+
+def test_no_application_credentials_in_workloads():
+    assert not clouds.RunAI().get_credential_file_mounts()

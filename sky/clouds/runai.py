@@ -268,7 +268,9 @@ class RunAI(clouds.Cloud):
         return True, None
 
     def get_credential_file_mounts(self) -> Dict[str, str]:
-        return {runai_utils.CONFIG_PATH: runai_utils.CONFIG_PATH}
+        # The API server owns the application credential. Training nodes
+        # must never inherit access to unrelated projects.
+        return {}
 
     @classmethod
     def get_user_identities(cls) -> Optional[List[List[str]]]:

@@ -38,22 +38,29 @@ def load_config() -> Dict[str, Any]:
 
 def _send(method: str, url: str, **kwargs: Any) -> requests.Response:
     """Sends a request, retrying when the control plane drops the connection."""
-    for attempt in range(_CONNECT_RETRIES):
+    # A reset after a write may mean the workspace already exists. Only
+    # replay reads, token issuance, or a known pre-send connect timeout.
+    replayable = method == 'GET' or url.endswith('/api/v1/token')
+    attempts = 12 if method == 'GET' else _CONNECT_RETRIES
+    for attempt in range(attempts):
         try:
-            return requests.request(method, url, timeout=60, **kwargs)
-        except requests.ConnectionError:
-            if attempt == _CONNECT_RETRIES - 1:
+            return requests.request(method, url, timeout=(10, 60), **kwargs)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            if (attempt == attempts - 1 or
+                    isinstance(exc, requests.exceptions.SSLError) or
+                    not (replayable or
+                         isinstance(exc, requests.ConnectTimeout))):
                 raise
-            time.sleep(2**attempt)
+            time.sleep(min(2**attempt, 8))
     raise AssertionError('unreachable')
 
 
-def _token(config: Dict[str, Any]) -> str:
+def _token(config: Dict[str, Any], refresh: bool = False) -> str:
     cache_path = os.path.expanduser(_TOKEN_CACHE_PATH)
     try:
         with open(cache_path, 'r', encoding='utf-8') as f:
             cached = json.load(f)
-        if (cached['client_id'] == config['client_id'] and
+        if (not refresh and cached['client_id'] == config['client_id'] and
                 cached['expires_at'] > time.time() + 60):
             return cached['token']
     except (OSError, ValueError, KeyError):
@@ -70,8 +77,7 @@ def _token(config: Dict[str, Any]) -> str:
             'clientSecret': config['client_secret'],
         })
     if resp.status_code >= 400:
-        raise RunaiError(
-            f'Run:ai token request failed: {resp.status_code} {resp.text}')
+        raise RunaiError(f'Run:ai token request failed: {resp.status_code}')
     data = resp.json()
     fd = os.open(cache_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, 'w', encoding='utf-8') as f:
@@ -86,13 +92,16 @@ def _token(config: Dict[str, Any]) -> str:
 
 def request(method: str, path: str, **kwargs: Any) -> Any:
     config = load_config()
-    resp = _send(method,
-                 config['base_url'].rstrip('/') + path,
-                 headers={'Authorization': f'Bearer {_token(config)}'},
-                 **kwargs)
+    for refresh in (False, True):
+        token = _token(config, refresh=refresh)
+        resp = _send(method,
+                     config['base_url'].rstrip('/') + path,
+                     headers={'Authorization': f'Bearer {token}'},
+                     **kwargs)
+        if resp.status_code != 401:
+            break
     if resp.status_code >= 400:
-        raise RunaiError(
-            f'Run:ai {method} {path} failed: {resp.status_code} {resp.text}')
+        raise RunaiError(f'Run:ai {method} {path} failed: {resp.status_code}')
     return resp.json() if resp.content else None
 
 
@@ -150,12 +159,21 @@ def main() -> None:
     if url is None:
         sys.exit(f'Run:ai workload {name!r} in project {project!r} has no '
                  'SSH connect URL.')
-    with connect(url,
-                 additional_headers={
-                     'Authorization': f'Bearer {_token(load_config())}'
-                 },
-                 max_size=None,
-                 open_timeout=60) as ws:
+    # Retry the handshake only. Never replay an established SSH stream.
+    for attempt in range(_CONNECT_RETRIES):
+        try:
+            ws = connect(url,
+                         additional_headers={
+                             'Authorization': f'Bearer {_token(load_config())}'
+                         },
+                         max_size=None,
+                         open_timeout=15)
+            break
+        except (OSError, EOFError):
+            if attempt == _CONNECT_RETRIES - 1:
+                raise
+            time.sleep(min(2**attempt, 8))
+    with ws:
 
         def _stdin_to_ws() -> None:
             while True:

@@ -3,6 +3,8 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+import requests
+
 from sky import sky_logging
 from sky.provision import common
 from sky.provision.runai import utils
@@ -93,6 +95,18 @@ def _workspace_body(name: str, project: Dict[str, Any],
             'name': 'ssh'
         }],
     }
+    image = re.sub(r':[^/]*$', '', node_config['ImageId'].split('@')[0])
+    settings = utils.load_config()
+    credential = settings.get('image_pull_credentials', {}).get(image)
+    if credential:
+        spec['imagePullSecrets'] = [{
+            'name': credential,
+            'userCredential': True
+        }]
+    if image in settings.get('runtime_python_downloads', []):
+        # SkyPilot bootstraps its own Python before the training entrypoint.
+        spec['environmentVariables'][0]['value'] = (
+            'export UV_PYTHON_DOWNLOADS=automatic\n' + _INIT_SCRIPT)
     if node_config.get('NodePool'):
         spec['nodePools'] = [node_config['NodePool']]
     if node_config.get('Preemptible'):
@@ -140,8 +154,18 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
     ]
     created = [name for name in names if name not in existing]
     for name in created:
-        utils.create_workspace(
-            _workspace_body(name, project, config.node_config))
+        try:
+            utils.create_workspace(
+                _workspace_body(name, project, config.node_config))
+        except (requests.ConnectionError, requests.Timeout):
+            # A lost response may follow an accepted creation. Reconcile by
+            # exact project and workload name without issuing another POST.
+            for attempt in range(5):
+                if name in _workloads(cluster_name_on_cloud, region):
+                    break
+                if attempt == 4 or time.time() >= deadline:
+                    raise
+                time.sleep(POLL_INTERVAL)
         logger.info(f'Created workload {name}.')
 
     while True:
