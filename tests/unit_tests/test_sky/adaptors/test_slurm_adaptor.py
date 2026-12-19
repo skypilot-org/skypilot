@@ -189,6 +189,30 @@ class TestRunCommand:
         assert mock_run.call_args.kwargs['timeout'] == 9
 
 
+class TestResumeTimeout:
+    """get_resume_timeout(): boot time limit from the Slurm config."""
+
+    @staticmethod
+    def _client():
+        return slurm.SlurmClient(ssh_host='localhost',
+                                 ssh_port=22,
+                                 ssh_user='root',
+                                 ssh_key=None)
+
+    @pytest.mark.parametrize('rc,stdout,expected', [
+        (0, 'ResumeTimeout           = 1800 sec\n', 1800),
+        (0, 'ResumeTimeout = 60 sec\n', 60),
+        (0, '', None),
+        (1, '', None),
+    ])
+    def test_parses_scontrol_show_config(self, rc, stdout, expected):
+        client = self._client()
+        with mock.patch.object(client,
+                               '_run_slurm_cmd',
+                               return_value=(rc, stdout, '')):
+            assert client.get_resume_timeout() == expected
+
+
 class TestJobSteps:
     """Tests for querying and signalling Slurm job steps."""
 

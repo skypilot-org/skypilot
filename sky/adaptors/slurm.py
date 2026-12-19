@@ -1278,6 +1278,27 @@ class SlurmClient:
             return match.group(1)
         return None
 
+    def get_resume_timeout(self) -> Optional[int]:
+        """Get ResumeTimeout from Slurm configuration, in seconds.
+
+        How long Slurm waits for a powered-down node to boot before marking it
+        DOWN. See: https://slurm.schedmd.com/slurm.conf.html#OPT_ResumeTimeout
+
+        Returns:
+            The timeout in seconds, or None if it cannot be determined.
+        """
+        cmd = 'scontrol show config | grep -i "^ResumeTimeout"'
+        rc, stdout, stderr = self._run_slurm_cmd(cmd)
+        if rc != 0:
+            logger.warning(f'Failed to get ResumeTimeout: {stderr}')
+            return None
+
+        # Parse output like "ResumeTimeout           = 1800 sec"
+        match = re.search(r'ResumeTimeout\s*=\s*(\d+)', stdout)
+        if match:
+            return int(match.group(1))
+        return None
+
     def check_pyxis_enabled(self) -> bool:
         """Check if the Pyxis SPANK plugin is installed.
 

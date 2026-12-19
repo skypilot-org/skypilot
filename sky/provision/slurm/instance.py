@@ -81,6 +81,12 @@ _ESCALATION_JOB_STATES = {'RUNNING', 'SUSPENDED'}
 # States that mean the job is on its way out: terminal, or COMPLETING
 # (Slurm is already tearing it down).
 _EXITING_JOB_STATES = _TERMINAL_JOB_STATES | {'COMPLETING'}
+# Waiting for allocated nodes to finish booting (Slurm power saving / cloud
+# nodes) is bounded by the cluster's own ResumeTimeout plus a margin, since
+# Slurm marks a node DOWN once it misses ResumeTimeout. The default applies
+# when ResumeTimeout cannot be read.
+_NODE_BOOT_TIMEOUT_MARGIN_SECONDS = 60
+_DEFAULT_NODE_BOOT_TIMEOUT_SECONDS = 30 * 60
 
 # sbatch options that SkyPilot controls and must not be overridden by users.
 # These are either set dynamically based on the resource spec, or are required
@@ -782,6 +788,59 @@ def _wait_for_job_nodes(
 
     raise TimeoutError(f'Job {job_id} did not get nodes allocated within '
                        f'{timeout} seconds. Last state: {last_state}')
+
+
+def _wait_for_job_nodes_booted(
+    client: 'slurm.SlurmClient',
+    job_id: str,
+    poll_interval: float = slurm_utils.DEFAULT_POLL_INTERVAL_SECONDS,
+    max_poll_interval: float = slurm_utils.DEFAULT_MAX_POLL_INTERVAL_SECONDS,
+    timeout: Optional[float] = None,
+) -> None:
+    """Wait for a job's allocated nodes to finish booting.
+
+    With Slurm power saving (cloud or on-demand nodes), a job is CONFIGURING
+    while its allocated nodes boot. The nodes are already assigned, so
+    _wait_for_job_nodes() has returned, but until they register with
+    slurmctld their NodeAddr is still the node name, not an address, and
+    resolving it fails. The provision timeout is meant for the scheduler
+    queue, not for boot time, so this wait has its own bound: the cluster's
+    ResumeTimeout plus a margin, or a default if that cannot be read.
+
+    Returns once the job is RUNNING.
+
+    Raises:
+        RuntimeError: The job ended while its nodes were booting.
+        TimeoutError: The nodes did not finish booting in time.
+    """
+    if timeout is None:
+        resume_timeout = client.get_resume_timeout()
+        if resume_timeout is not None:
+            timeout = resume_timeout + _NODE_BOOT_TIMEOUT_MARGIN_SECONDS
+        else:
+            timeout = _DEFAULT_NODE_BOOT_TIMEOUT_SECONDS
+    start_time = time.time()
+    interval = poll_interval
+    while True:
+        state = client.get_job_state(job_id)
+        if state in _EXITING_JOB_STATES or state is None:
+            raise RuntimeError(f'Job {job_id} ended with state {state} while '
+                               'its nodes were booting.')
+        if state == 'RUNNING':
+            # Returns on the first check when the nodes were already up:
+            # always on a static cluster, and on a power-saving (e.g. cloud)
+            # cluster when an idle node has not yet been suspended
+            # (SuspendTime), so the job reuses it without a new boot.
+            return
+        elapsed = time.time() - start_time
+        if elapsed >= timeout:
+            raise TimeoutError(f'Nodes for job {job_id} did not finish booting '
+                               f'within {timeout} seconds (last state: '
+                               f'{state}).')
+        logger.debug(f'Job {job_id} is {state}; waiting for its nodes to '
+                     'boot.')
+        time.sleep(max(0, min(interval, timeout - elapsed)))
+        interval = min(interval * 2, max_poll_interval)
 
 
 def _record_pending_reason(cluster_name: str, reason: Optional[str],
@@ -1509,6 +1568,8 @@ def _create_virtual_instance(
         _wait_for_job_nodes(client, job_id, provision_timeout, partition,
                             on_pending, poll_interval, max_poll_interval)
         _record_nodes_allocated(cluster_name, slurm_cluster, job_id)
+        _wait_for_job_nodes_booted(client, job_id, poll_interval,
+                                   max_poll_interval)
         nodes, _ = client.get_job_nodes(job_id)
         # Reset spinner since nodes are now allocated
         rich_utils.force_update_status(
@@ -1984,6 +2045,7 @@ touch {sky_cluster_home_dir}/.hushlogin
     _wait_for_job_nodes(client, job_id, provision_timeout, partition,
                         on_pending, poll_interval, max_poll_interval)
     _record_nodes_allocated(cluster_name, slurm_cluster, job_id)
+    _wait_for_job_nodes_booted(client, job_id, poll_interval, max_poll_interval)
     nodes, _ = client.get_job_nodes(job_id)
     # Reset spinner since nodes are now allocated
     rich_utils.force_update_status(

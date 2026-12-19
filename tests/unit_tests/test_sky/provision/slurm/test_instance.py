@@ -719,6 +719,74 @@ class TestWaitForJobNodesPolling:
         assert self._wait(['PENDING'] * 4, timeout=10) == [2, 4, 4]
 
 
+class TestWaitForJobNodesBooted:
+    """_wait_for_job_nodes_booted(): allocated nodes still booting."""
+
+    @staticmethod
+    def _wait(states, timeout=600, resume_timeout=None):
+        """Runs the wait on a fake clock; returns (sleeps, client)."""
+        client = mock.MagicMock()
+        client.get_job_state.side_effect = states
+        client.get_resume_timeout.return_value = resume_timeout
+        now = [0.0]
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        with mock.patch.object(instance.time, 'sleep', side_effect=sleep), \
+             mock.patch.object(instance.time, 'time',
+                               side_effect=lambda: now[0]):
+            instance._wait_for_job_nodes_booted(client,
+                                                '1',
+                                                poll_interval=2,
+                                                max_poll_interval=10,
+                                                timeout=timeout)
+        return sleeps, client
+
+    def test_running_job_returns_at_once(self):
+        sleeps, client = self._wait(['RUNNING'])
+        assert not sleeps
+        client.get_job_state.assert_called_once()
+
+    def test_waits_while_configuring(self):
+        # Cloud nodes boot for a while; the job then starts running.
+        sleeps, _ = self._wait(['CONFIGURING'] * 4 + ['RUNNING'])
+        assert sleeps == [2, 4, 8, 10]
+
+    def test_job_ending_during_boot_raises(self):
+        with pytest.raises(RuntimeError):
+            self._wait(['CONFIGURING', 'NODE_FAIL'])
+
+    def test_job_completing_during_boot_raises(self):
+        with pytest.raises(RuntimeError):
+            self._wait(['CONFIGURING', 'COMPLETING'])
+
+    def test_job_gone_during_boot_raises(self):
+        with pytest.raises(RuntimeError):
+            self._wait(['CONFIGURING', None])
+
+    def test_boot_timeout(self):
+        with pytest.raises(TimeoutError):
+            self._wait(['CONFIGURING'] * 10, timeout=10)
+
+    def test_timeout_follows_cluster_resume_timeout(self):
+        # ResumeTimeout 30 s + margin: still booting after that -> timeout.
+        margin = instance._NODE_BOOT_TIMEOUT_MARGIN_SECONDS
+        polls = int((30 + margin) / 10) + 5
+        with pytest.raises(TimeoutError, match=f'{30 + margin} seconds'):
+            self._wait(['CONFIGURING'] * polls, timeout=None, resume_timeout=30)
+
+    def test_default_timeout_when_resume_timeout_unknown(self):
+        default = instance._DEFAULT_NODE_BOOT_TIMEOUT_SECONDS
+        polls = int(default / 10) + 5
+        with pytest.raises(TimeoutError, match=f'{default} seconds'):
+            self._wait(['CONFIGURING'] * polls,
+                       timeout=None,
+                       resume_timeout=None)
+
+
 class TestDrainSlurmWorkloadSteps:
     """Tests the pre-snapshot Slurm step drain."""
 
