@@ -2057,3 +2057,15 @@ def test_allocation_exit_code_without_system_python(tmp_path, has_database):
 def test_srun_on_node_does_not_propagate_login_limits():
     argv = shlex.split(instance._srun_on_node('123', 'node1', 'true'))
     assert argv[:2] == ['srun', '--propagate=NONE']
+
+
+def test_lost_control_socket_preserves_slurm_job():
+    client = mock.Mock()
+    client.get_job_state.side_effect = [
+        exceptions.CommandError(255, 'squeue', 'login failed', None), 'RUNNING'
+    ]
+    client.check_job_has_nodes.return_value = True
+    with mock.patch.object(instance.time, 'sleep') as sleep:
+        instance._wait_for_job_nodes(client, '1', 60, 'gpu', mock.Mock())
+    sleep.assert_called_once()
+    assert client.get_job_state.call_args_list == [mock.call('1')] * 2

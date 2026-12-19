@@ -732,7 +732,20 @@ def _wait_for_job_nodes(
     interval = poll_interval
 
     while True:
-        state = client.get_job_state(job_id)
+        try:
+            state = client.get_job_state(job_id)
+            has_nodes = (state not in (None, 'COMPLETED', 'CANCELLED', 'FAILED',
+                                       'TIMEOUT') and
+                         client.check_job_has_nodes(job_id))
+        except exceptions.CommandError as exc:
+            if exc.returncode not in (255, command_runner.TIMEOUT_RETURNCODE):
+                raise
+            if timeout >= 0 and time.time() - start_time >= timeout:
+                break
+            logger.warning(f'Slurm login unavailable, retaining job {job_id}')
+            time.sleep(interval)
+            interval = min(interval * 2, max_poll_interval)
+            continue
 
         if state != last_state:
             logger.debug(f'Job {job_id} state: {state}')
@@ -754,7 +767,7 @@ def _wait_for_job_nodes(
         # event. transitioned_at is whole seconds, so those two rows would tie
         # with nothing but the database's collation to separate them -- the
         # thing the two event types exist to avoid.
-        if client.check_job_has_nodes(job_id):
+        if has_nodes:
             logger.debug(f'Job {job_id} has nodes allocated')
             return
         # Checked after the node check so the round at the deadline counts.
