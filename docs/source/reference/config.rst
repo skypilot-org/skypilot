@@ -2914,6 +2914,10 @@ Example:
   slurm:
     provision_timeout: 1200
 
+``provision_timeout`` can also be set per cluster using
+:ref:`cluster_configs <config-yaml-slurm-cluster-configs>`. The per-cluster
+value overrides the global value.
+
 .. _config-yaml-slurm-poll-interval:
 
 ``slurm.poll_interval`` and ``slurm.max_poll_interval``
@@ -3157,6 +3161,10 @@ Supported fields:
 
 - ``tmpdir``: Per-node temporary storage for the SkyPilot runtime.
   Defaults to ``/tmp``.
+
+- ``provision_timeout``:
+  :ref:`Provision timeout <config-yaml-slurm-provision-timeout>` override for
+  the cluster.
 
 - ``poll_interval`` and ``max_poll_interval``:
   :ref:`Scheduler polling <config-yaml-slurm-poll-interval>` overrides for the
