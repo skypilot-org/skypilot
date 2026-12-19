@@ -607,3 +607,15 @@ class TestCreateVirtualInstance:
                 instance.run_instances('mycluster', 'test-cluster', _CLUSTER,
                                        self._config())
         assert 'no sshd binary' in log_error.call_args.args[0]
+
+
+def test_lost_control_socket_preserves_pending_job():
+    client = mock.Mock()
+    client.get_job.side_effect = [
+        exceptions.CommandError(255, 'qstat', 'login failed', None),
+        _job()
+    ]
+    with mock.patch.object(instance.time, 'sleep') as sleep:
+        instance._wait_for_job_nodes(client, '77.pbs', 60, 'workq', mock.Mock())
+    sleep.assert_called_once()
+    assert client.get_job.call_args_list == [mock.call('77.pbs')] * 2

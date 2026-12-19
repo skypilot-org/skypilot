@@ -166,8 +166,18 @@ def _wait_for_job_nodes(
     """
     start_time = time.time()
     last_state = None
+    interval = POLL_INTERVAL_SECONDS
     while timeout < 0 or time.time() - start_time < timeout:
-        job = client.get_job(job_id)
+        try:
+            job = client.get_job(job_id)
+        except exceptions.CommandError as exc:
+            if exc.returncode not in (255, command_runner.TIMEOUT_RETURNCODE):
+                raise
+            # A lost login socket says nothing about the PBS allocation.
+            logger.warning(f'PBS login unavailable, retaining job {job_id}')
+            time.sleep(interval)
+            interval = min(interval * 2, 60)
+            continue
         if job is None:
             raise RuntimeError(f'PBS job {job_id} not found. It may have been '
                                'deleted or rejected.')
@@ -192,7 +202,8 @@ def _wait_for_job_nodes(
             except Exception as e:  # pylint: disable=broad-except
                 logger.debug(f'Failed to get pending status for job '
                              f'{job_id}: {e}')
-        time.sleep(POLL_INTERVAL_SECONDS)
+        time.sleep(interval)
+        interval = min(interval * 2, 60)
     raise TimeoutError(f'PBS job {job_id} did not get nodes allocated within '
                        f'{timeout} seconds. Last state: {last_state}')
 

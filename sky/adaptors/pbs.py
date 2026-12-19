@@ -476,7 +476,7 @@ class PbsClient:
     def get_job(self, job_id: str) -> Optional[JobInfo]:
         """The job, or None if the server no longer knows it."""
         cmd = ['qstat', '-x', '-f', job_id]
-        rc, stdout, stderr = self._run_cmd(cmd)
+        rc, stdout, stderr = self._run_cmd(cmd, timeout=30)
         if rc != 0:
             if _JOB_NOT_FOUND_REGEX.search(f'{stdout}\n{stderr}'):
                 return None
@@ -497,7 +497,7 @@ class PbsClient:
                               exclude_job_id: Optional[str] = None) -> int:
         """Queued jobs in a queue, excluding our own; -1 if the query fails."""
         cmd = ['qselect', '-q', queue, '-s', 'Q']
-        rc, stdout, _ = self._run_cmd(cmd)
+        rc, stdout, _ = self._run_cmd(cmd, timeout=30)
         if rc != 0:
             return -1
         job_ids = [j.strip() for j in stdout.splitlines() if j.strip()]
