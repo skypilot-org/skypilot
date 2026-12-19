@@ -8,7 +8,7 @@ from sky.utils import thread_utils
 def test_thread_safe_dict_basic_operations():
     """Test basic dict operations on ThreadSafeDict."""
     d: thread_utils.ThreadSafeDict[str, int] = thread_utils.ThreadSafeDict(a=1,
-                                                                           b=2)"
+                                                                           b=2)
     assert len(d) == 2
     assert 'a' in d
     assert d['a'] == 1
