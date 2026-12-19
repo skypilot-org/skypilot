@@ -3298,7 +3298,7 @@ def read_node_snapshot(
     """
     try:
         nodes = [V1Node.from_dict(node) for node in snapshot.nodes]
-        gpu_resource_key = get_gpu_resource_key_from_nodes(nodes)
+        gpu_resource_key = get_gpu_resource_key_from_nodes(nodes, context)
         allocated_qty_by_node, _ = _sum_allocated_resources_by_node(
             (V1Pod.from_dict(pod) for pod in snapshot.pods),
             context,
@@ -6844,13 +6844,17 @@ def get_unlabeled_accelerator_nodes(context: Optional[str] = None) -> List[Any]:
     return unlabeled_nodes
 
 
-def get_handled_taint_keys() -> List[str]:
-    """Get the taint keys that will be handled automatically by SkyPilot."""
+def get_handled_taint_keys(context: Optional[str] = None) -> List[str]:
+    """Get the taint keys that will be handled automatically by SkyPilot.
+
+    Includes the context's custom GPU resource key (see
+    _custom_gpu_resource_key), which its pods tolerate.
+    """
     keys = [
         TPU_RESOURCE_KEY, NEURON_RESOURCE_KEY,
         *SUPPORTED_GPU_RESOURCE_KEYS.values()
     ]
-    custom_key = os.getenv('CUSTOM_GPU_RESOURCE_KEY', None)
+    custom_key = _custom_gpu_resource_key(context)
     if custom_key:
         keys.append(custom_key)
     return keys
@@ -7086,7 +7090,7 @@ def _get_kubernetes_node_info(
             exclude_cordon=True,
             exclude_not_ready=True,
             exclude_effects=['PreferNoSchedule'],
-            exclude_keys=get_handled_taint_keys(),
+            exclude_keys=get_handled_taint_keys(context),
             exclude_key_prefixes=_ROLE_TAINT_KEY_PREFIXES,
             tolerations=configured_tolerations)
         # A node is "tainted" (un-schedulable from a taint perspective) only if
@@ -7742,30 +7746,63 @@ def process_skypilot_pods(
     return list(clusters.values()), jobs_controllers, serve_controllers
 
 
-def _select_gpu_resource_key(capacity_keys: Set[str]) -> str:
+def _custom_gpu_resource_key(context: Optional[str]) -> Optional[str]:
+    """Returns the GPU resource key set for context, or None.
+
+    `kubernetes.custom_gpu_resource_key`, resolved like other per-context
+    settings (the active workspace, then `context_configs.<context>`, then the
+    top level), from the API server's config only: which resource key a
+    cluster's accelerators are advertised under is an administrator's setting.
+    Falls back to the CUSTOM_GPU_RESOURCE_KEY environment variable, which
+    applies to every context.
+
+    A None context with in-cluster auth available is the in-cluster context,
+    whose setting is under its name (see get_context_from_config, which maps
+    that name to None for authentication).
+    """
+    if context is None and is_incluster_config_available():
+        context = kubernetes.in_cluster_context_name()
+    try:
+        configured = skypilot_config.get_server_workspace_region_config(
+            'kubernetes', ('custom_gpu_resource_key',), region=context)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.debug('Could not read kubernetes.custom_gpu_resource_key for '
+                     f'context {context!r}: {e}')
+        configured = None
+    if configured:
+        return str(configured)
+    return os.getenv('CUSTOM_GPU_RESOURCE_KEY', None) or None
+
+
+def _select_gpu_resource_key(capacity_keys: Set[str],
+                             context: Optional[str] = None) -> str:
     """Picks the GPU resource key from the capacity keys of all nodes.
 
-    The CUSTOM_GPU_RESOURCE_KEY environment variable overrides the pick.
+    The context's custom GPU resource key, if set, overrides the pick (see
+    _custom_gpu_resource_key).
     """
-    detected = next(
-        (gpu_key for gpu_key in SUPPORTED_GPU_RESOURCE_KEYS.values()
-         if gpu_key in capacity_keys), SUPPORTED_GPU_RESOURCE_KEYS['nvidia'])
-    return os.getenv('CUSTOM_GPU_RESOURCE_KEY', default=detected)
+    custom_key = _custom_gpu_resource_key(context)
+    if custom_key:
+        return custom_key
+    return next((gpu_key for gpu_key in SUPPORTED_GPU_RESOURCE_KEYS.values()
+                 if gpu_key in capacity_keys),
+                SUPPORTED_GPU_RESOURCE_KEYS['nvidia'])
 
 
 def _gpu_resource_key_helper(context: Optional[str]) -> str:
     """Helper function to get the GPU resource key."""
     try:
-        return get_gpu_resource_key_from_nodes(
-            _get_unfiltered_kubernetes_nodes(context=context,
-                                             consistency=reads.CACHED))
+        return get_gpu_resource_key_from_nodes(_get_unfiltered_kubernetes_nodes(
+            context=context, consistency=reads.CACHED),
+                                               context=context)
     except Exception as e:  # pylint: disable=broad-except
         logger.warning(f'Failed to load kube config or query nodes: {e}. '
                        'Falling back to default GPU resource key.')
-    return _select_gpu_resource_key(set())
+    return _select_gpu_resource_key(set(), context)
 
 
-def get_gpu_resource_key_from_nodes(nodes: List[V1Node]) -> str:
+def get_gpu_resource_key_from_nodes(nodes: List[V1Node],
+                                    context: Optional[str] = None) -> str:
     """Gets the GPU resource key for a cluster with the given nodes.
 
     Same as get_gpu_resource_key(), for all nodes of the cluster, before
@@ -7774,7 +7811,7 @@ def get_gpu_resource_key_from_nodes(nodes: List[V1Node]) -> str:
     capacity_keys: Set[str] = set()
     for node in nodes:
         capacity_keys.update(node.status.capacity.keys())
-    return _select_gpu_resource_key(capacity_keys)
+    return _select_gpu_resource_key(capacity_keys, context)
 
 
 @annotations.lru_cache(scope='request')

@@ -1814,7 +1814,22 @@ _KAI_SCHEMA = {
     },
 }
 
+# The extended resource a cluster's accelerators are advertised under, when it
+# is not a built-in GPU key, e.g. a chip vendor's own device plugin key. Set at
+# the top level, per context or per workspace.
+_CUSTOM_GPU_KEY_SCHEMA_KUBERNETES = {
+    'custom_gpu_resource_key': {
+        'type': 'string',
+        # An extended resource name: a DNS subdomain prefix, '/', and a name
+        # of at most 63 characters.
+        'pattern': (r'^[a-z0-9]([-a-z0-9]*[a-z0-9])?'
+                    r'(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*'
+                    r'/[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$'),
+    },
+}
+
 _CONTEXT_CONFIG_SCHEMA_KUBERNETES = {
+    **_CUSTOM_GPU_KEY_SCHEMA_KUBERNETES,
     # Per context because the constraint it satisfies is per cluster: the
     # range has to sit outside the node's ephemeral port pool, and that
     # pool's floor is a per-node sysctl. Measured 32768 on GKE and OCI,
@@ -3143,11 +3158,13 @@ def get_config_schema():
                                             },
                                         },
                                     },
+                                    **_CUSTOM_GPU_KEY_SCHEMA_KUBERNETES,
                                     **_extra_kubernetes_properties,
                                     **_REMOTE_IDENTITY_SCHEMA_KUBERNETES,
                                 },
                             },
                         },
+                        **_CUSTOM_GPU_KEY_SCHEMA_KUBERNETES,
                         **_extra_kubernetes_properties,
                         **_REMOTE_IDENTITY_SCHEMA_KUBERNETES,
                     },
