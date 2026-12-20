@@ -148,8 +148,11 @@ class SkyServeLoadBalancer:
             else:
                 logger.info(f'Available Replica URLs: {ready_replica_urls}')
                 with self._client_pool_lock:
+                    # Keep the clients for draining replicas until the
+                    # controller retires them, but route no new traffic.
                     self._load_balancing_policy.set_ready_replicas(
-                        ready_replica_urls)
+                        [] if response_json.get('draining'
+                                               ) else ready_replica_urls)
                     # Set replica info for instance-aware policies
                     if isinstance(self._load_balancing_policy,
                                   lb_policies.InstanceAwareLeastLoadPolicy):

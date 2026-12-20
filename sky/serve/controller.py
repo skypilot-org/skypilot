@@ -154,8 +154,17 @@ class SkyServeController:
                 for url in missing_urls:
                     replica_info[url] = {'gpu_type': 'unknown'}
 
-            return responses.JSONResponse(
-                content={'replica_info': replica_info}, status_code=200)
+            # Fixed zero cannot launch a replacement. Stop admissions while
+            # existing streams finish, but keep reporting their clients.
+            draining = (self._autoscaler.update_mode
+                        == serve_utils.UpdateMode.BLUE_GREEN and
+                        self._autoscaler.max_replicas == 0 and
+                        self._autoscaler.get_final_target_num_replicas() == 0)
+            return responses.JSONResponse(content={
+                'replica_info': replica_info,
+                'draining': draining
+            },
+                                          status_code=200)
 
         @self._app.post('/controller/update_service')
         async def update_service(request: fastapi.Request) -> fastapi.Response:

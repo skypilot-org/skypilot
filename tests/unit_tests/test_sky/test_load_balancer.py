@@ -88,6 +88,34 @@ def _configure_multi_replica_clients(lb, replica_urls, failing_url):
 
 
 @pytest.mark.asyncio
+async def test_fixed_zero_stops_routing_without_closing_active_streams():
+    lb = _make_load_balancer()
+    url = 'http://replica'
+    lb._load_balancing_policy.set_ready_replicas([url])
+    _, responses = _configure_multi_replica_clients(lb, [url], None)
+    streams = [
+        await lb._proxy_request_to(url, _make_request()) for _ in range(2)
+    ]
+    assert lb._inflight_requests == 2
+
+    with mock.patch.object(load_balancer.aiohttp, 'ClientSession') as session:
+        session.return_value.__aenter__.return_value = mock.MagicMock()
+        post = session.return_value.__aenter__.return_value.post
+        reply = post.return_value.__aenter__.return_value
+        reply.raise_for_status = mock.Mock()
+        reply.json.return_value = {'replica_info': {url: {}}, 'draining': True}
+        for stream in streams:
+            assert not await lb._sync_with_controller_once()
+            assert lb._load_balancing_policy.select_replica(
+                _make_request()) is None
+            assert url in lb._client_pool
+            await _run_response_with_client_disconnect(stream, '2.3')
+    assert lb._inflight_requests == 0
+    for response in responses:
+        response.aclose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_proxy_error_releases_least_load_accounting():
     lb = _make_load_balancer()
     replica_url = 'http://replica'
