@@ -190,16 +190,19 @@ class SkyServeController:
                     self._service_name, service)
                 # The fallback autoscaler subclasses RequestRateAutoscaler.
                 # Disabling fallback must replace it with the base policy.
-                if type(self._autoscaler) is not type(new_autoscaler):
+                autoscaler = self._autoscaler
+                if type(autoscaler) is not type(new_autoscaler):
                     logger.info('Autoscaler type changed to '
                                 f'{type(new_autoscaler)}, updating autoscaler.')
-                    old_autoscaler = self._autoscaler
-                    self._autoscaler = new_autoscaler
-                    self._autoscaler.load_dynamic_states(
-                        old_autoscaler.dump_dynamic_states())
-                self._autoscaler.update_version(version,
-                                                service,
-                                                update_mode=update_mode)
+                    new_autoscaler.load_dynamic_states(
+                        autoscaler.dump_dynamic_states())
+                    autoscaler = new_autoscaler
+                # Publish the replacement to the decision thread only after
+                # its target has been recomputed from the restored traffic.
+                autoscaler.update_version(version,
+                                          service,
+                                          update_mode=update_mode)
+                self._autoscaler = autoscaler
                 return responses.JSONResponse(content={'message': 'Success'},
                                               status_code=200)
             except Exception as e:  # pylint: disable=broad-except

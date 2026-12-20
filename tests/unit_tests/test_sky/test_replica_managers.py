@@ -5,6 +5,7 @@ from unittest import mock
 from sky import backends
 from sky.serve import replica_managers
 from sky.serve import serve_state
+from sky.serve import serve_utils
 from sky.serve import service_spec
 from sky.utils import common_utils
 from sky.utils import status_lib
@@ -90,6 +91,35 @@ def _make_replica_info(replica_id: int = 1,
                                         location=None,
                                         version=1,
                                         resources_override=None)
+
+
+def test_disabling_fallback_only_reuses_spot_replicas(monkeypatch):
+    manager = object.__new__(replica_managers.SkyPilotReplicaManager)
+    manager._service_name = 'svc'
+    manager.latest_version = 1
+    spot = _make_replica_info(1, is_spot=True)
+    spot.resources_override = {'use_spot': True}
+    fallback = _make_replica_info(2, is_spot=False)
+    fallback.resources_override = {'use_spot': False}
+
+    task = 'resources: {use_spot: true}\nfile_mounts: {}\n'
+    old = task + 'service: {replica_policy: {dynamic_ondemand_fallback: true}}'
+    new = task + 'service: {readiness_probe: /health, replicas: 2}'
+    monkeypatch.setattr(serve_state, 'get_yaml_content', lambda name, version: {
+        1: old,
+        2: new
+    }[version])
+    monkeypatch.setattr(serve_state, 'get_replica_infos',
+                        lambda name: [spot, fallback])
+    save = mock.Mock()
+    monkeypatch.setattr(serve_state, 'add_or_update_replica', save)
+
+    manager.update_version(2, service_spec.SkyServiceSpec.from_yaml_str(new),
+                           serve_utils.UpdateMode.ROLLING)
+
+    assert spot.version == 2
+    assert fallback.version == 1
+    save.assert_called_once_with('svc', 1, spot)
 
 
 class TestToInfoDictStatusDetail:
