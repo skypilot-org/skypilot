@@ -2,7 +2,11 @@
 import unittest
 from unittest import mock
 
+import httpx
+import pytest
+
 from sky.serve import autoscalers
+from sky.serve import controller
 from sky.serve import replica_managers
 from sky.serve import serve_state
 from sky.serve import service_spec
@@ -192,6 +196,36 @@ class TestAutoscalerOnRecoveredVersion(unittest.TestCase):
         self.assertEqual(
             autoscaler.generate_scaling_decisions(replicas,
                                                   active_versions=[3]), [])
+
+
+@pytest.mark.asyncio
+async def test_disabling_fallback_switches_to_request_rate_autoscaler(tmp_path):
+    spec = _fixed_spec(1).copy(dynamic_ondemand_fallback=True)
+    with mock.patch.object(replica_managers, 'SkyPilotReplicaManager'):
+        server = controller.SkyServeController('svc', spec, 1, 'localhost', 0)
+    server._autoscaler.request_timestamps = [1.0]
+    # Register the controller routes without starting its thread or HTTP server.
+    with mock.patch.object(controller, 'threading'), mock.patch.object(
+            controller.uvicorn, 'run'):
+        server.run()
+
+    yaml_path = tmp_path / 'service.yaml'
+    yaml_path.write_text(
+        'service:\n  readiness_probe: /health\n  replicas: 1\n')
+    with mock.patch.object(controller.serve_utils,
+                           'generate_task_yaml_file_name',
+                           return_value=yaml_path), mock.patch.object(
+                               serve_state, 'add_or_update_version'):
+        transport = httpx.ASGITransport(app=server._app)
+        async with httpx.AsyncClient(transport=transport,
+                                     base_url='http://controller') as client:
+            response = await client.post('/controller/update_service',
+                                         json={'version': 2})
+
+    assert response.status_code == 200, response.text
+    assert type(server._autoscaler) is autoscalers.RequestRateAutoscaler
+    assert server._autoscaler.latest_version == 2
+    assert server._autoscaler.request_timestamps == [1.0]
 
 
 if __name__ == '__main__':

@@ -188,7 +188,9 @@ class SkyServeController:
                                                      update_mode=update_mode)
                 new_autoscaler = autoscalers.Autoscaler.from_spec(
                     self._service_name, service)
-                if not isinstance(self._autoscaler, type(new_autoscaler)):
+                # The fallback autoscaler subclasses RequestRateAutoscaler.
+                # Disabling fallback must replace it with the base policy.
+                if type(self._autoscaler) is not type(new_autoscaler):
                     logger.info('Autoscaler type changed to '
                                 f'{type(new_autoscaler)}, updating autoscaler.')
                     old_autoscaler = self._autoscaler
