@@ -9,6 +9,7 @@ from sky.serve import autoscalers
 from sky.serve import controller
 from sky.serve import replica_managers
 from sky.serve import serve_state
+from sky.serve import serve_utils
 from sky.serve import service_spec
 
 
@@ -196,6 +197,31 @@ class TestAutoscalerOnRecoveredVersion(unittest.TestCase):
         self.assertEqual(
             autoscaler.generate_scaling_decisions(replicas,
                                                   active_versions=[3]), [])
+
+
+@pytest.mark.parametrize('active_versions', [[1], []])
+def test_blue_green_scale_to_zero_drains_old_replicas(active_versions):
+    scaler = autoscalers.Autoscaler.from_spec('svc', _fixed_spec(1))
+    scaler.update_version(2, _fixed_spec(0), serve_utils.UpdateMode.BLUE_GREEN)
+    decisions = scaler.generate_scaling_decisions([_ready_replica(1, 1)],
+                                                  active_versions)
+    assert decisions == [
+        autoscalers.AutoscalerDecision(
+            autoscalers.AutoscalerDecisionOperator.SCALE_DOWN, 1)
+    ]
+
+
+def test_blue_green_new_traffic_keeps_old_replicas_until_cutover():
+    scaler = autoscalers.Autoscaler.from_spec('svc', _fixed_spec(1))
+    scaler.update_version(2,
+                          _fixed_spec(0).copy(max_replicas=2),
+                          serve_utils.UpdateMode.BLUE_GREEN)
+    scaler.request_timestamps = [1.0]
+    decisions = scaler.generate_scaling_decisions([_ready_replica(1, 1)], [1])
+    assert decisions == [
+        autoscalers.AutoscalerDecision(
+            autoscalers.AutoscalerDecisionOperator.SCALE_UP, None)
+    ]
 
 
 @pytest.mark.asyncio

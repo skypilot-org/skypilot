@@ -551,6 +551,25 @@ class RequestRateAutoscaler(_AutoscalerWithHysteresis):
         logger.info(f'Num of requests in the last {self.qps_window_size} '
                     f'seconds: {len(self.request_timestamps)}')
 
+    def _select_outdated_replicas_to_scale_down(
+        self,
+        replica_infos: List['replica_managers.ReplicaInfo'],
+        active_versions: List[int],
+    ) -> List[int]:
+        # With a zero target there will be no ready replacement to trigger
+        # blue-green cutover. Keep serving if new traffic can raise the
+        # target in this decision cycle.
+        if (self.update_mode == serve_utils.UpdateMode.BLUE_GREEN and
+                self.get_final_target_num_replicas() == 0 and
+            (self.max_replicas == 0 or not self.request_timestamps)):
+            return [
+                info.replica_id
+                for info in replica_infos
+                if info.version < self.latest_version and not info.is_terminal
+            ]
+        return super()._select_outdated_replicas_to_scale_down(
+            replica_infos, active_versions)
+
     def _generate_scaling_decisions(
         self,
         replica_infos: List['replica_managers.ReplicaInfo'],

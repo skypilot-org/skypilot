@@ -1683,15 +1683,29 @@ class SkyPilotReplicaManager(ReplicaManager):
         new_config_any_of = new_config.get('resources', {}).pop('any_of', [])
 
         replica_infos = serve_state.get_replica_infos(self._service_name)
+        # On-demand fallback replicas have the same task YAML as Spot
+        # replicas, but their launch override is incompatible with Spot-only
+        # service. Leave them on the old version for the rollout to drain.
+        if not spec.use_ondemand_fallback:
+            fallback_ids = {
+                info.replica_id
+                for info in replica_infos
+                if info.version < version and not info.is_terminal and
+                info.resources_override is not None and
+                info.resources_override.get('use_spot') is False
+            }
+            if fallback_ids:
+                # Blue-green routes to a single version. Promoting only Spot
+                # replicas would split the serving fleet before cutover.
+                if update_mode == serve_utils.UpdateMode.BLUE_GREEN:
+                    return
+                replica_infos = [
+                    info for info in replica_infos
+                    if info.replica_id not in fallback_ids
+                ]
+
         for info in replica_infos:
             if info.version < version and not info.is_terminal:
-                # Fallback replicas override the spot setting at launch.
-                # Their saved YAML still matches the spot-only task, so leave
-                # them on the old version for the normal rollout to drain.
-                if (not spec.use_ondemand_fallback and
-                        info.resources_override is not None and
-                        info.resources_override.get('use_spot') is False):
-                    continue
                 # Assume user does not change the yaml file on the controller.
                 old_yaml_content = serve_state.get_yaml_content(
                     self._service_name, info.version)

@@ -2,6 +2,8 @@
 from typing import Optional
 from unittest import mock
 
+import pytest
+
 from sky import backends
 from sky.serve import replica_managers
 from sky.serve import serve_state
@@ -93,7 +95,9 @@ def _make_replica_info(replica_id: int = 1,
                                         resources_override=None)
 
 
-def test_disabling_fallback_only_reuses_spot_replicas(monkeypatch):
+@pytest.mark.parametrize(
+    'mode', [serve_utils.UpdateMode.ROLLING, serve_utils.UpdateMode.BLUE_GREEN])
+def test_disabling_fallback_replica_reuse(monkeypatch, mode):
     manager = object.__new__(replica_managers.SkyPilotReplicaManager)
     manager._service_name = 'svc'
     manager.latest_version = 1
@@ -115,11 +119,16 @@ def test_disabling_fallback_only_reuses_spot_replicas(monkeypatch):
     monkeypatch.setattr(serve_state, 'add_or_update_replica', save)
 
     manager.update_version(2, service_spec.SkyServiceSpec.from_yaml_str(new),
-                           serve_utils.UpdateMode.ROLLING)
+                           mode)
 
-    assert spot.version == 2
     assert fallback.version == 1
-    save.assert_called_once_with('svc', 1, spot)
+    if mode == serve_utils.UpdateMode.ROLLING:
+        assert spot.version == 2
+        save.assert_called_once_with('svc', 1, spot)
+    else:
+        # Both replicas must keep serving until version 2 is ready.
+        assert spot.version == 1
+        save.assert_not_called()
 
 
 class TestToInfoDictStatusDetail:
