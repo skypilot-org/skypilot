@@ -123,7 +123,7 @@ class SkyServeController:
             request_aggregator: Dict[str, Any] = request_data.get(
                 'request_aggregator', {})
             timestamps: List[int] = request_aggregator.get('timestamps', [])
-            logger.info(f'Received {len(timestamps)} inflight requests.')
+            logger.info(f'Received {len(timestamps)} request timestamps.')
             self._autoscaler.collect_request_information(request_aggregator)
 
             # Get replica information for instance-aware load balancing

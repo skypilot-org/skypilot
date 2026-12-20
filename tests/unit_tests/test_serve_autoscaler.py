@@ -211,6 +211,32 @@ def test_blue_green_scale_to_zero_drains_old_replicas(active_versions):
     ]
 
 
+def test_blue_green_preserves_stream_after_qps_window():
+    spec = _fixed_spec(1).copy(dynamic_ondemand_fallback=True)
+    before = autoscalers.Autoscaler.from_spec('svc', spec)
+    before.collect_request_information({
+        'timestamps': [1.0],
+        'inflight_requests': 1
+    })
+    assert not before.request_timestamps
+
+    updated = _fixed_spec(0).copy(max_replicas=2)
+    scaler = autoscalers.Autoscaler.from_spec('svc', updated)
+    scaler.load_dynamic_states(before.dump_dynamic_states())
+    scaler.update_version(2, updated, serve_utils.UpdateMode.BLUE_GREEN)
+    replicas = [_ready_replica(1, 1)]
+    assert scaler.generate_scaling_decisions(replicas, [1]) == []
+
+    scaler.collect_request_information({
+        'timestamps': [],
+        'inflight_requests': 0
+    })
+    assert scaler.generate_scaling_decisions(replicas, [1]) == [
+        autoscalers.AutoscalerDecision(
+            autoscalers.AutoscalerDecisionOperator.SCALE_DOWN, 1)
+    ]
+
+
 def test_blue_green_new_traffic_keeps_old_replicas_until_cutover():
     scaler = autoscalers.Autoscaler.from_spec('svc', _fixed_spec(1))
     scaler.update_version(2,

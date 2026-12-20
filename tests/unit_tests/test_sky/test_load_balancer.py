@@ -101,6 +101,7 @@ async def test_proxy_error_releases_least_load_accounting():
     result = await lb._proxy_request_to(replica_url, _make_request())
 
     assert isinstance(result, httpx.ReadTimeout)
+    assert lb._inflight_requests == 0
     assert policy.load_map.get(replica_url) == 0
 
 
@@ -145,6 +146,7 @@ async def test_streaming_response_releases_least_load_accounting_on_close(
     response = await lb._proxy_request_to(replica_url, _make_request())
 
     assert lb._load_balancing_policy.load_map.get(replica_url) == 1
+    assert lb._inflight_requests == 1
     messages = []
 
     receive_event = asyncio.Event()
@@ -164,6 +166,7 @@ async def test_streaming_response_releases_least_load_accounting_on_close(
 
     assert lb._load_balancing_policy.load_map.get(replica_url) == 0
     assert any(message.get('body') == b'response' for message in messages)
+    assert lb._inflight_requests == 0
     proxy_response.aclose.assert_awaited_once()
 
 
@@ -230,6 +233,7 @@ async def test_client_disconnect_before_streaming_releases_load_accounting(
     await _run_response_with_client_disconnect(response, spec_version)
 
     assert lb._load_balancing_policy.load_map.get(replica_url) == 0
+    assert lb._inflight_requests == 0
     proxy_response.aclose.assert_awaited_once()
 
 
