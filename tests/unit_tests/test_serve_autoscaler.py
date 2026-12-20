@@ -257,5 +257,24 @@ def test_instance_aware_autoscaler_low_traffic_keeps_one_replica():
     assert autoscaler.target_num_replicas == 1
 
 
+def test_instance_aware_autoscaler_wakes_from_zero_on_traffic():
+    autoscaler = _make_instance_aware_autoscaler(min_replicas=0)
+    autoscaler.target_num_replicas = 0
+    autoscaler.request_timestamps = [0.0]
+
+    autoscaler._set_target_num_replicas_with_instance_aware_logic([])
+
+    assert autoscaler.target_num_replicas == 1
+
+
+def test_instance_aware_autoscaler_stays_at_zero_without_traffic():
+    autoscaler = _make_instance_aware_autoscaler(min_replicas=0)
+    autoscaler.target_num_replicas = 0
+
+    autoscaler._set_target_num_replicas_with_instance_aware_logic([])
+
+    assert autoscaler.target_num_replicas == 0
+
+
 if __name__ == '__main__':
     unittest.main()
