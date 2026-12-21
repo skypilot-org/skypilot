@@ -684,6 +684,30 @@ def _verify_and_release(client: 'slurm.SlurmClient', job_id: str,
                        detail=f' Error: {e}') from e
 
 
+def _submit_held(slurm_cluster: str) -> bool:
+    """Whether to submit a cluster's job held (`slurm.submit_held`).
+
+    Default True. A site whose job_submit plugin refuses a user's
+    `scontrol release` sets it False: the job is then submitted unheld and
+    its shape is checked as soon as it is submitted, as for a job whose hold
+    a plugin dropped (_verify_and_release); a changed job is cancelled.
+    """
+    return bool(
+        skypilot_config.get_effective_region_config(cloud='slurm',
+                                                    region=slurm_cluster,
+                                                    keys=('submit_held',),
+                                                    default_value=True))
+
+
+def _submit_job(client: 'slurm.SlurmClient', partition: str, job_name: str,
+                script_path: str, slurm_cluster: str) -> str:
+    """Submits a cluster's job, held unless `slurm.submit_held` is false."""
+    return client.submit_job(partition,
+                             job_name,
+                             script_path,
+                             hold=_submit_held(slurm_cluster))
+
+
 def _is_left_held(client: 'slurm.SlurmClient', job_id: str) -> bool:
     """Whether a reused job is pending under a user hold (_is_user_held).
 
@@ -1967,12 +1991,11 @@ touch {sky_cluster_home_dir}/.hushlogin
         tgt_path = provision_script_path
         login_node_runner.rsync(src_path, tgt_path, up=True, stream_logs=False)
 
-    # Submitted held: Slurm may adjust the request at submission, and the job
-    # must not start (or be accounted) until the shape is verified.
-    job_id = client.submit_job(partition,
-                               cluster_name_on_cloud,
-                               tgt_path,
-                               hold=True)
+    # Submitted held (unless slurm.submit_held is false): Slurm may adjust the
+    # request at submission, and the job must not start (or be accounted)
+    # until the shape is verified.
+    job_id = _submit_job(client, partition, cluster_name_on_cloud, tgt_path,
+                         slurm_cluster)
     _release_if_request_kept(client, job_id, cluster_name, partition,
                              math.ceil(float(resources['cpus'])), num_nodes,
                              resources['memory'], sbatch_options)
