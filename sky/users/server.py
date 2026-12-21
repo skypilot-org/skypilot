@@ -467,6 +467,26 @@ def user_create(user_create_body: payloads.UserCreateBody) -> None:
             user_hash)
 
 
+def _role_change_failure(user_id: str, held_roles: List[str],
+                         role: str) -> plugin_hooks.AccessChange:
+    """The role change a rejected update would have made."""
+    return plugin_hooks.AccessChange(subject_id=user_id,
+                                     kind='role',
+                                     before=list(held_roles),
+                                     after=[role])
+
+
+def _fire_precheck_failures(
+        failures: Dict[str, List[plugin_hooks.AccessChange]]) -> None:
+    """Report role changes rejected before reaching the policy service.
+
+    Keyed by error text, so users rejected for the same reason are reported
+    in one batch.
+    """
+    for error, changes in failures.items():
+        plugin_hooks.fire_access_changes(changes, success=False, error=error)
+
+
 @router.post('/update')
 @context.contextual
 def user_update(request: fastapi.Request,
@@ -528,6 +548,11 @@ def user_update(request: fastapi.Request,
         try:
             resource_checker.check_user_role_demotion(user_info)
         except ValueError as e:
+            _fire_precheck_failures({
+                str(e): [
+                    _role_change_failure(user_info.id, target_user_roles, role)
+                ]
+            })
             raise fastapi.HTTPException(status_code=400, detail=str(e))
 
     with _user_lock(user_info.id):
@@ -632,23 +657,18 @@ def user_batch_update(request: fastapi.Request,
             if user_info is None:
                 error = f'User {user_id} does not exist'
                 failed.append({'user_id': user_id, 'error': error})
+                held_role = users_to_role.get(user_id)
                 precheck_failures.setdefault(error, []).append(
-                    plugin_hooks.AccessChange(
-                        subject_id=user_id,
-                        kind='role',
-                        before=([users_to_role[user_id]]
-                                if users_to_role.get(user_id) else []),
-                        after=[role]))
+                    _role_change_failure(user_id,
+                                         [held_role] if held_role else [],
+                                         role))
                 continue
             if user_info.id in _INTERNAL_USER_IDS:
                 error = (f'Cannot update role for internal API server '
                          f'user {user_info.name}')
                 failed.append({'user_id': user_id, 'error': error})
                 precheck_failures.setdefault(error, []).append(
-                    plugin_hooks.AccessChange(subject_id=user_id,
-                                              kind='role',
-                                              before=[],
-                                              after=[role]))
+                    _role_change_failure(user_id, [], role))
                 continue
             current_role = users_to_role.get(user_id)
             target_user_roles = [current_role] if current_role else []
@@ -675,10 +695,7 @@ def user_batch_update(request: fastapi.Request,
             except ValueError as e:
                 failed.append({'user_id': user_id, 'error': str(e)})
                 precheck_failures.setdefault(str(e), []).append(
-                    plugin_hooks.AccessChange(subject_id=user_id,
-                                              kind='role',
-                                              before=target_user_roles,
-                                              after=[role]))
+                    _role_change_failure(user_id, target_user_roles, role))
                 continue
             to_update.append(user_info.id)
         except ValueError as e:
@@ -687,8 +704,7 @@ def user_batch_update(request: fastapi.Request,
             logger.exception(f'Failed to update role for user {user_id}')
             failed.append({'user_id': user_id, 'error': str(e)})
 
-    for error, changes in precheck_failures.items():
-        plugin_hooks.fire_access_changes(changes, success=False, error=error)
+    _fire_precheck_failures(precheck_failures)
 
     # No per-user locks: the checks above ran without them, and update_roles
     # writes every role in one transaction under the policy lock, which

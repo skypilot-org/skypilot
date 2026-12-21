@@ -32,6 +32,7 @@ from sky import exceptions
 from sky import models
 from sky import sky_logging
 from sky.adaptors import common as adaptors_common
+from sky.server import versions
 from sky.skylet import constants
 from sky.utils import context
 from sky.utils import ux_utils
@@ -461,7 +462,16 @@ def get_current_request_name() -> Optional[str]:
 def get_current_client_version() -> Optional[str]:
     """Returns the version string of the client that sent the current request,
     as reported in the request header, if known."""
-    return context.get_context_var(_CLIENT_VERSION_KEY)
+    value = context.get_context_var(_CLIENT_VERSION_KEY)
+    if value is not None:
+        return value
+    # Synchronous HTTP handlers run without an executor request context; the
+    # server's APIVersionMiddleware records the header's value for the HTTP
+    # request in `sky.server.versions`.
+    http_value = versions.get_remote_version()
+    if http_value == 'unknown':
+        return None
+    return http_value
 
 
 def is_in_http_request() -> bool:

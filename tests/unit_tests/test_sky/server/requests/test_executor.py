@@ -21,12 +21,15 @@ import pytest
 from sky import exceptions
 from sky import global_user_state
 from sky import models
+from sky import sky_logging
 from sky import skypilot_config
 from sky.metrics import utils as metrics_utils
 from sky.server import caller_usage
+from sky.server import common as server_common
 from sky.server import config as server_config
 from sky.server import constants as server_constants
 from sky.server import daemons as server_daemons
+from sky.server import plugin_hooks
 from sky.server.auth import loopback
 from sky.server.requests import continue_condition as continue_condition_lib
 from sky.server.requests import executor
@@ -3377,7 +3380,68 @@ def test_unauthenticated_request_upserts_user(counted_user_upsert):
     _run_override_as_user(authenticated=False)
     # The client chose the id, so a new name for it is a rename, allowed.
     assert counted_user_upsert == [('user-1', True)]
-    executor._seed_role_if_missing.assert_called_once_with('user-1', actor='alice')
+    executor._seed_role_if_missing.assert_called_once_with('user-1',
+                                                           actor='alice')
+
+
+def test_seed_access_change_carries_current_request(monkeypatch):
+    """A reused worker attributes its role seed to the current request.
+
+    The seed runs after the request context is installed, so the fired
+    access-change context carries the second request's id and name rather
+    than the previous request's.
+    """
+    fake_user = models.User(id='client-user-id', name='client-user')
+    monkeypatch.setattr('sky.global_user_state.add_or_update_user',
+                        lambda user, return_user=False, **kwargs:
+                        (True, fake_user) if return_user else True)
+    monkeypatch.setattr(
+        'sky.workspaces.core.reject_request_for_unauthorized_workspace',
+        lambda *args, **kwargs: None)
+    monkeypatch.setattr(sky_logging, 'reload_logger', lambda: None)
+    monkeypatch.setattr(skypilot_config, 'reload_config', lambda: None)
+    monkeypatch.setattr(server_common.annotations, 'clear_request_level_cache',
+                        lambda **kwargs: None)
+    monkeypatch.setattr(server_common.usage_lib.messages, 'reset',
+                        lambda *args: None)
+
+    service = executor.permission.permission_service
+    monkeypatch.setattr(service, 'role_seed_missing', lambda user_id: True)
+    monkeypatch.setattr(service, 'claim_role_seed_attempt',
+                        lambda user_id: True)
+
+    def fake_seed(user_id):
+        plugin_hooks.fire_access_changes([
+            plugin_hooks.AccessChange(subject_id=user_id,
+                                      kind='role',
+                                      before=[],
+                                      after=['user'])
+        ])
+
+    monkeypatch.setattr(executor.permission, 'seed_new_user_role', fake_seed)
+
+    seen = []
+    monkeypatch.setattr(plugin_hooks, '_ACCESS_CHANGE_HOOKS',
+                        {'test': lambda changes, ctx: seen.append(ctx)})
+
+    # No isolated context: the request context lives in process globals, as
+    # it does in a reused process executor worker.
+    monkeypatch.setattr(context, '_PROCESS_GLOBAL_VARS', {})
+    for request_id, request_name in [('req-1', 'sky.launch'),
+                                     ('req-2', 'sky.exec')]:
+        body = payloads.RequestBody(
+            env_vars={
+                constants.USER_ID_ENV_VAR: 'client-user-id',
+                constants.USER_ENV_VAR: 'client-user',
+            })
+        with executor.override_request_env_and_config(
+                body, request_id=request_id, request_name=request_name):
+            pass
+
+    assert [(ctx.request_id, ctx.request_name) for ctx in seen] == [
+        ('req-1', 'sky.launch'),
+        ('req-2', 'sky.exec'),
+    ]
 
 
 def test_authenticated_request_reads_user_for_resolver(counted_user_upsert,

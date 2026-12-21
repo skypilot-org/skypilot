@@ -1144,6 +1144,7 @@ def override_request_env_and_config(
     original_env = os.environ.copy()
     # Auth already holds the user's row and role; see stamp_request_body.
     authenticated = getattr(request_body, 'authenticated', False)
+    need_role_seed = False
     try:
         if is_daemon:
             # The SkyPilot system user is already upserted at scheduling
@@ -1187,7 +1188,7 @@ def override_request_env_and_config(
                 # created; a logged-in user's row keeps its name.
                 _, user = global_user_state.add_or_update_user(
                     user, return_user=True, allow_rename=True)
-                _seed_role_if_missing(user.id, actor=user.name or user.id)
+                need_role_seed = True
             using_remote_api_server = request_body.using_remote_api_server
 
         # Force color to be enabled.
@@ -1201,6 +1202,11 @@ def override_request_env_and_config(
             sync_refresh=sync_refresh,
             request_name=request_name,
             client_version=getattr(request_body, 'client_version', None))
+        if need_role_seed:
+            # After the request context is installed, so the emitted
+            # access-change context carries this request's id and name rather
+            # than the previous request's on a reused worker.
+            _seed_role_if_missing(user.id, actor=user.name or user.id)
         logger.debug(
             f'override path: {request_body.override_skypilot_config_path}')
         # A new request: forget any workspace left on this (reused) thread.

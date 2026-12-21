@@ -17,6 +17,7 @@ from sky import global_user_state
 from sky import models
 from sky import skypilot_config
 from sky.server import common as server_common
+from sky.server import plugin_hooks
 from sky.server.requests import payloads
 from sky.skylet import constants
 from sky.users import permission
@@ -1758,3 +1759,47 @@ class TestBatchedPolicyReads:
         other.remove_grouping_policy('sa-a', 'user')
         other.add_grouping_policy('sa-a', 'viewer')
         assert self._tokens_as(caller)['t-a'][2] == ['viewer']
+
+
+def test_user_update_rejected_demotion_reports_one_failure(monkeypatch):
+    """A demotion blocked by the resource check is reported once as a failed
+    role change, with the held role, the requested role and the reason."""
+    reason = "user 'u1' has active resources in 'private-ws'"
+    monkeypatch.setattr(server.rbac, 'get_supported_roles',
+                        lambda: ['admin', 'user', 'viewer'])
+    monkeypatch.setattr(server.permission.permission_service, 'get_user_roles',
+                        lambda user_id: ['admin'])
+    monkeypatch.setattr(server.global_user_state, 'get_user',
+                        lambda user_id: models.User(id='u1', name='alice'))
+
+    def reject(user_info):
+        del user_info
+        raise ValueError(reason)
+
+    monkeypatch.setattr(server.resource_checker, 'check_user_role_demotion',
+                        reject)
+    update_role = mock.Mock()
+    monkeypatch.setattr(server.permission.permission_service, 'update_role',
+                        update_role)
+
+    events = []
+    monkeypatch.setattr(
+        plugin_hooks, '_ACCESS_CHANGE_HOOKS',
+        {'test': lambda changes, ctx: events.append((changes, ctx))})
+
+    request = mock.MagicMock(spec=fastapi.Request)
+    request.state = mock.MagicMock()
+    request.state.auth_user = None
+    with pytest.raises(fastapi.HTTPException) as exc_info:
+        server.user_update(request,
+                           payloads.UserUpdateBody(user_id='u1', role='viewer'))
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == reason
+    update_role.assert_not_called()
+    assert len(events) == 1
+    changes, ctx = events[0]
+    assert [(c.subject_id, c.kind, c.before, c.after) for c in changes
+           ] == [('u1', 'role', ['admin'], ['viewer'])]
+    assert ctx.success is False
+    assert ctx.error == reason
