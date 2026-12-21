@@ -1326,7 +1326,8 @@ def override_skypilot_config(
             caller that applies a REMOTE client's config to the server --
             i.e. handling an untrusted request -- MUST pass the request's own
             from_loopback, so that on a remote request the
-            REMOTE_SKIPPED_CLIENT_OVERRIDE_KEYS are ignored too.
+            REMOTE_SKIPPED_CLIENT_OVERRIDE_KEYS, and their per-context
+            counterparts, are ignored too.
             Keyword-only, so this is a deliberate choice at every such site.
 
     Keeps this thread's active workspace unless the override names one, so a
@@ -1392,15 +1393,16 @@ def override_skypilot_config(
             (cloud_name, 'ssh_proxy_command'), default_value=None):
             disallowed_diff_keys.append(f'{cloud_name}.ssh_proxy_command')
     if not from_loopback:
-        # The per-context forms of ('kubernetes', 'auto_mounts') and
-        # ('kubernetes', 'allow_task_escalations') above.
+        # The per-context keys that only the server sets.
         context_configs = override_configs.get_nested(
             ('kubernetes', 'context_configs'), default_value=None)
         if not isinstance(context_configs, dict):
             # Malformed; the schema check below reports it.
             context_configs = {}
+        context_keys = (
+            constants.REMOTE_SKIPPED_CLIENT_OVERRIDE_KUBERNETES_CONTEXT_KEYS)
         for context_name in context_configs:
-            for context_key in ('auto_mounts', 'allow_task_escalations'):
+            for context_key in context_keys:
                 key = ('kubernetes', 'context_configs', context_name,
                        context_key)
                 value = override_configs.pop_nested(key, default_value=None)

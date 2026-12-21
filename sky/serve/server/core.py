@@ -206,6 +206,11 @@ def status(
                 return a full handle.
             'cloud': (Optional[str]) cloud name of the replica,
             'region': (Optional[str]) region of the replica,
+            'region_display_name': (str) display name configured for the
+                region (a Kubernetes context); only present if it has one,
+            'region_display_name_ambiguous': (bool) whether another
+                context has the same display name; only present with
+                ``region_display_name``,
             'infra': (Optional[str]) human-readable infra string,
                 e.g. ``'aws (us-east-1)'``,
             'resources_str': (Optional[str]) simplified resource string,
