@@ -413,6 +413,13 @@ def executor_initializer(proc_group: str,
     # Load plugins for executor process.
     plugins.load_plugins(
         plugins.ExtensionContext(context=plugins.PluginContext.EXECUTOR))
+    # Import networkx before this worker is handed a request. sky.dag imports
+    # it on first use, and a cancelled request raises KeyboardInterrupt
+    # wherever the worker happens to be. A networkx import that is cut short
+    # does not recover in the same process, so this worker, which is reused,
+    # would fail every later request that builds a DAG.
+    import networkx  # pylint: disable=import-outside-toplevel,unused-import
+
     # The main API server process captures its env at startup and forwards
     # it via initargs (see RequestWorker.run). Adopt that snapshot directly
     # so the worker doesn't depend on its own spawn-time os.environ, which

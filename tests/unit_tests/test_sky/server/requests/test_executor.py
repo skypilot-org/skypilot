@@ -7,6 +7,8 @@ import os
 import pathlib
 import pickle
 import queue as queue_lib
+import subprocess
+import sys
 import textwrap
 import threading
 import time
@@ -4168,3 +4170,28 @@ def test_worker_releases_user_lock_before_backing_off(pause_harness,
     worker.process_request(pool, queue)
 
     assert events == ['release', 'wait']
+
+
+def test_executor_initializer_imports_networkx():
+    """A worker imports networkx before it can be handed a request.
+
+    A cancelled request raises KeyboardInterrupt in the worker. If that lands
+    inside the first ``import networkx``, the import does not recover in that
+    process, so the initializer must not leave the import to a request. Runs
+    in a new process, because this one has usually imported networkx already.
+    """
+    code = textwrap.dedent("""\
+        import sys
+        from unittest import mock
+
+        from sky.server.requests import executor
+
+        assert 'networkx' not in sys.modules
+        with mock.patch.object(executor.plugins, 'load_plugins'), \\
+                mock.patch.object(executor.metrics_lib,
+                                  'register_multiproc_cleanup_atexit'), \\
+                mock.patch.object(executor.threading, 'Thread'):
+            executor.executor_initializer('test')
+        assert 'networkx' in sys.modules
+        """)
+    subprocess.run([sys.executable, '-c', code], check=True, timeout=120)
