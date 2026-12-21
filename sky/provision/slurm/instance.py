@@ -530,70 +530,19 @@ def _is_user_held(fields: Dict[str, str]) -> bool:
             fields.get('Priority') == '0')
 
 
-def _verify_and_release(client: 'slurm.SlurmClient', job_id: str,
-                        cluster_name: str, partition: str, cpus_per_task: int,
-                        num_nodes: int, memory: Any,
-                        sbatch_options: Dict[str, Any]) -> None:
-    """Check a submitted job's state and shape in one read, then release it.
+def _check_shape(fields: Dict[str, str], job_id: str, cluster_name: str,
+                 partition: str, cpus_per_task: int, num_nodes: int,
+                 memory: Any, sbatch_options: Dict[str, Any],
+                 known_state: str) -> None:
+    """Compare a job's `scontrol show job` fields with the request.
 
-    The job was submitted held. If it still is, its CPUs per task, per-node
-    CPU minimum (MinCPUsNode) and node count are compared with the request,
-    and it is released if they match. If Slurm already let it go (e.g. a
-    job_submit plugin dropped the hold), there is nothing to release, but
-    the shape is checked all the same.
-
-    A whole-node job (OverSubscribe=NO: user --exclusive, or a partition
-    with OverSubscribe=EXCLUSIVE) skips the per-node CPU minimum
-    (MinCPUsNode): it is allocated and billed for every CPU on each node
-    either way. Its CPUs per task is still compared, because a raised value
-    that does not match SLURM_TRES_PER_TASK makes the batch script's srun
-    calls fail (Slurm 25.05+). The node count is compared whatever the job's
-    exclusivity.
-
-    Args:
-        sbatch_options: The user's slurm.sbatch_options; options that set
-            the per-node CPU minimum (see _min_cpus_node_set_by_user) make
-            a raised MinCPUsNode part of the requested shape, so it is then
-            not compared.
+    See _verify_and_release for what is compared and why.
 
     Raises:
-        _Refusal: The job is not to be released, with what to raise instead.
-            The caller cancels the job when there is one to cancel.
+        _Refusal: ProvisionUnsupportedError if Slurm changed the shape or it
+            cannot be parsed.
     """
-    try:
-        fields = client.get_job_fields(job_id)
-    except Exception as e:  # pylint: disable=broad-except
-        raise _Refusal(RuntimeError,
-                       f'Could not read Slurm job {job_id} for cluster '
-                       f'{cluster_name!r} to check its shape.',
-                       _UNKNOWN,
-                       detail=f' Error: {e}') from e
-
     state = fields.get('JobState')
-    reason = fields.get('Reason')
-    held = _is_user_held(fields)
-    if state is None:
-        raise _Refusal(
-            RuntimeError, f'`scontrol show job` gave no state for Slurm job '
-            f'{job_id} of cluster {cluster_name!r}.', _UNKNOWN)
-    if state == 'PENDING' and reason == 'JobHeldAdmin':
-        # Submitted with --hold, the job's own hold is a user hold; an
-        # operator must have held it since (scontrol hold). That says nothing
-        # about the partition, and the user cannot release it.
-        raise _Refusal(
-            RuntimeError, f'Slurm job {job_id} of cluster {cluster_name!r} '
-            'was held by an administrator after it was submitted, so '
-            'SkyPilot cannot release it.', _HELD)
-    if not held and state not in ('PENDING', 'CONFIGURING', 'RUNNING'):
-        # Cancelled, ended, or suspended by someone else: nothing to check
-        # or release. Whatever is left of it is torn down with the cluster.
-        raise _Refusal(
-            RuntimeError, f'Slurm job {job_id} of cluster {cluster_name!r} '
-            f'is {state}, not held as submitted, so it was not checked or '
-            'released.', None)
-    # What may be claimed about the job if it is cancelled.
-    known_state = _HELD if held else _NOT_HELD
-
     # OverSubscribe=NO is exactly the whole-node cases: user --exclusive, or
     # a partition with OverSubscribe=EXCLUSIVE. (--exclusive=user/mcs/topo
     # prints USER/MCS/TOPO and is not whole-node.) The held job's own field
@@ -669,6 +618,74 @@ def _verify_and_release(client: 'slurm.SlurmClient', job_id: str,
                        'accounted) on resources that were not requested.',
                        known_state,
                        detail=hint)
+
+
+def _verify_and_release(client: 'slurm.SlurmClient', job_id: str,
+                        cluster_name: str, partition: str, cpus_per_task: int,
+                        num_nodes: int, memory: Any,
+                        sbatch_options: Dict[str, Any]) -> None:
+    """Check a submitted job's state and shape in one read, then release it.
+
+    The job was submitted held. If it still is, its CPUs per task, per-node
+    CPU minimum (MinCPUsNode) and node count are compared with the request,
+    and it is released if they match. If Slurm already let it go (e.g. a
+    job_submit plugin dropped the hold), there is nothing to release, but
+    the shape is checked all the same.
+
+    A whole-node job (OverSubscribe=NO: user --exclusive, or a partition
+    with OverSubscribe=EXCLUSIVE) skips the per-node CPU minimum
+    (MinCPUsNode): it is allocated and billed for every CPU on each node
+    either way. Its CPUs per task is still compared, because a raised value
+    that does not match SLURM_TRES_PER_TASK makes the batch script's srun
+    calls fail (Slurm 25.05+). The node count is compared whatever the job's
+    exclusivity.
+
+    Args:
+        sbatch_options: The user's slurm.sbatch_options; options that set
+            the per-node CPU minimum (see _min_cpus_node_set_by_user) make
+            a raised MinCPUsNode part of the requested shape, so it is then
+            not compared.
+
+    Raises:
+        _Refusal: The job is not to be released, with what to raise instead.
+            The caller cancels the job when there is one to cancel.
+    """
+    try:
+        fields = client.get_job_fields(job_id)
+    except Exception as e:  # pylint: disable=broad-except
+        raise _Refusal(RuntimeError,
+                       f'Could not read Slurm job {job_id} for cluster '
+                       f'{cluster_name!r} to check its shape.',
+                       _UNKNOWN,
+                       detail=f' Error: {e}') from e
+
+    state = fields.get('JobState')
+    reason = fields.get('Reason')
+    held = _is_user_held(fields)
+    if state is None:
+        raise _Refusal(
+            RuntimeError, f'`scontrol show job` gave no state for Slurm job '
+            f'{job_id} of cluster {cluster_name!r}.', _UNKNOWN)
+    if state == 'PENDING' and reason == 'JobHeldAdmin':
+        # Submitted with --hold, the job's own hold is a user hold; an
+        # operator must have held it since (scontrol hold). That says nothing
+        # about the partition, and the user cannot release it.
+        raise _Refusal(
+            RuntimeError, f'Slurm job {job_id} of cluster {cluster_name!r} '
+            'was held by an administrator after it was submitted, so '
+            'SkyPilot cannot release it.', _HELD)
+    if not held and state not in ('PENDING', 'CONFIGURING', 'RUNNING'):
+        # Cancelled, ended, or suspended by someone else: nothing to check
+        # or release. Whatever is left of it is torn down with the cluster.
+        raise _Refusal(
+            RuntimeError, f'Slurm job {job_id} of cluster {cluster_name!r} '
+            f'is {state}, not held as submitted, so it was not checked or '
+            'released.', None)
+    # What may be claimed about the job if it is cancelled.
+    known_state = _HELD if held else _NOT_HELD
+
+    _check_shape(fields, job_id, cluster_name, partition, cpus_per_task,
+                 num_nodes, memory, sbatch_options, known_state)
 
     if not held:
         logger.debug(f'Slurm job {job_id} was not held ({state}, {reason}); '
@@ -751,28 +768,32 @@ def _check_reused_job(client: 'slurm.SlurmClient', job_id: str,
     With `slurm.submit_held: false`, a launch that died between submitting
     its job and checking it (_release_if_request_kept) leaves a job that is
     neither held nor checked. Reusing it, e.g. on `sky start`, would accept
-    a shape Slurm changed. So it is checked as a new job is: one whose shape
-    Slurm changed, or whose shape cannot be parsed, is cancelled and the
-    launch refused. Anything else that stops the check, such as a failed
-    read, leaves the job as it is, since it may be a running cluster's, and
-    fails the attempt retryably.
+    a shape Slurm changed. So its shape is compared with the request as a
+    new job's is (_check_shape), whatever its state: one Slurm changed, or
+    that cannot be parsed, is cancelled and the launch refused.
+
+    If the job cannot be read, it is reused unchecked, with a warning, as it
+    was before this check: failing the launch would make the provisioner
+    tear the cluster down, losing an allocation that may be fine, or a
+    running cluster's.
 
     Raises:
-        exceptions.ProvisionUnsupportedError: As _release_if_request_kept.
-        RuntimeError: The check could not be completed; the job was kept.
+        exceptions.ProvisionUnsupportedError: Slurm changed the shape, or it
+            cannot be parsed; the job was cancelled.
     """
     try:
-        _verify_and_release(client, job_id, cluster_name, partition,
-                            cpus_per_task, num_nodes, memory, sbatch_options)
+        fields = client.get_job_fields(job_id)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(f'Could not read Slurm job {job_id} of cluster '
+                       f'{cluster_name!r} to check its shape before reusing '
+                       f'it; it is reused unchecked. Error: {e}')
+        return
+    known_state = _HELD if _is_user_held(fields) else _NOT_HELD
+    try:
+        _check_shape(fields, job_id, cluster_name, partition, cpus_per_task,
+                     num_nodes, memory, sbatch_options, known_state)
     except _Refusal as refusal:
-        if refusal.error_type is not exceptions.ProvisionUnsupportedError:
-            raise RuntimeError(
-                f'{refusal.message}{refusal.detail} The job was kept; it is '
-                'checked again on the next attempt.') from refusal.__cause__
-        outcome = ''
-        if refusal.known_state is not None:
-            outcome = ' ' + _cancel_and_describe(client, job_id,
-                                                 refusal.known_state)
+        outcome = ' ' + _cancel_and_describe(client, job_id, known_state)
         raise refusal.error_type(f'{refusal.message}{outcome}{refusal.detail}'
                                 ) from refusal.__cause__
 

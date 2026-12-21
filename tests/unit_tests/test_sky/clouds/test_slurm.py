@@ -1939,13 +1939,6 @@ class TestProvisionTimeoutPassthrough:
                                                         'gpu', mock.ANY, 5, 60)
         assert record.head_instance_id == slurm_utils.instance_id('77', 'node1')
 
-    @pytest.mark.parametrize('job_fields', [
-        RuntimeError('ssh down'),
-        {
-            'JobState': 'PENDING',
-            'Reason': 'JobHeldAdmin'
-        },
-    ])
     @patch('sky.provision.slurm.instance._wait_for_job_ready')
     @patch('sky.provision.slurm.instance._record_nodes_allocated')
     @patch('sky.provision.slurm.instance._record_allocation')
@@ -1955,31 +1948,75 @@ class TestProvisionTimeoutPassthrough:
     @patch('sky.provision.slurm.instance.slurm.SlurmClient')
     @patch('sky.provision.slurm.instance.command_runner.'
            'SlurmLoginNodeCommandRunner')
-    def test_reused_unheld_job_that_cannot_be_checked_is_kept(
+    def test_reused_unheld_job_that_cannot_be_read_is_reused_unchecked(
             self, mock_ssh_runner, mock_slurm_client, mock_get_partition_info,
             mock_get_proctrack_type, mock_wait_for_job_nodes,
             mock_record_allocation, mock_record_nodes_allocated,
-            mock_wait_for_job_ready, held_job_check, job_fields):
-        """If the check cannot be made, the job, which may be a running
-        cluster's, is left alone and the attempt fails retryably."""
-        del mock_record_nodes_allocated, mock_wait_for_job_ready
-        del held_job_check
+            mock_wait_for_job_ready, held_job_check):
+        """If the job cannot be read, it is reused unchecked, as before the
+        check: failing would make the provisioner tear the cluster down and
+        lose an allocation (or a running cluster) that may be fine."""
+        del mock_record_allocation, mock_record_nodes_allocated
+        del mock_wait_for_job_ready, held_job_check
         mock_client, _ = self._reuse_mocks(mock_ssh_runner, mock_slurm_client,
                                            mock_get_partition_info,
                                            mock_get_proctrack_type, ['77'],
-                                           job_fields)
+                                           RuntimeError('ssh down'))
+
+        with self._submitted_unheld(), \
+             patch.object(slurm_instance.logger, 'warning') as warning:
+            record = self._launch()
+
+        assert 'reused unchecked' in warning.call_args.args[0]
+        mock_client.cancel_job.assert_not_called()
+        mock_client.submit_job.assert_not_called()
+        mock_wait_for_job_nodes.assert_called_once()
+        assert record.head_instance_id == slurm_utils.instance_id('77', 'node1')
+
+    @pytest.mark.parametrize('cpus_per_task,cancelled', [('2', False),
+                                                         ('4', True)])
+    @patch('sky.provision.slurm.instance._wait_for_job_ready')
+    @patch('sky.provision.slurm.instance._record_nodes_allocated')
+    @patch('sky.provision.slurm.instance._record_allocation')
+    @patch('sky.provision.slurm.instance._wait_for_job_nodes')
+    @patch('sky.provision.slurm.instance.slurm_utils.get_proctrack_type')
+    @patch('sky.provision.slurm.instance.slurm_utils.get_partition_info')
+    @patch('sky.provision.slurm.instance.slurm.SlurmClient')
+    @patch('sky.provision.slurm.instance.command_runner.'
+           'SlurmLoginNodeCommandRunner')
+    def test_reused_unheld_job_held_by_an_administrator_is_checked(
+            self, mock_ssh_runner, mock_slurm_client, mock_get_partition_info,
+            mock_get_proctrack_type, mock_wait_for_job_nodes,
+            mock_record_allocation, mock_record_nodes_allocated,
+            mock_wait_for_job_ready, held_job_check, cpus_per_task, cancelled):
+        """An administrator's hold does not stop the shape check: a kept
+        shape is waited on (for the administrator to release it), a changed
+        one cancelled."""
+        del mock_record_allocation, mock_record_nodes_allocated
+        del mock_wait_for_job_ready, held_job_check
+        mock_client, _ = self._reuse_mocks(
+            mock_ssh_runner, mock_slurm_client, mock_get_partition_info,
+            mock_get_proctrack_type, ['77'],
+            dict(self._UNHELD_FIELDS,
+                 Reason='JobHeldAdmin',
+                 Priority='0',
+                 **{'CPUs/Task': cpus_per_task}))
 
         with self._submitted_unheld():
-            with pytest.raises(RuntimeError) as e:
+            if cancelled:
+                with pytest.raises(exceptions.ProvisionUnsupportedError):
+                    self._launch()
+            else:
                 self._launch()
 
-        assert not isinstance(e.value, exceptions.ProvisionUnsupportedError)
-        assert 'The job was kept' in str(e.value)
-        mock_client.cancel_job.assert_not_called()
+        if cancelled:
+            mock_client.cancel_job.assert_called_once_with('77')
+            mock_wait_for_job_nodes.assert_not_called()
+        else:
+            mock_client.cancel_job.assert_not_called()
+            mock_wait_for_job_nodes.assert_called_once()
         mock_client.release_job.assert_not_called()
         mock_client.submit_job.assert_not_called()
-        mock_record_allocation.assert_not_called()
-        mock_wait_for_job_nodes.assert_not_called()
 
     @patch('sky.provision.slurm.instance._wait_for_job_ready')
     @patch('sky.provision.slurm.instance._record_nodes_allocated')
