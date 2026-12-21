@@ -6848,13 +6848,13 @@ def get_handled_taint_keys(context: Optional[str] = None) -> List[str]:
     """Get the taint keys that will be handled automatically by SkyPilot.
 
     Includes the context's custom GPU resource key (see
-    _custom_gpu_resource_key), which its pods tolerate.
+    get_custom_gpu_resource_key), which its pods tolerate.
     """
     keys = [
         TPU_RESOURCE_KEY, NEURON_RESOURCE_KEY,
         *SUPPORTED_GPU_RESOURCE_KEYS.values()
     ]
-    custom_key = _custom_gpu_resource_key(context)
+    custom_key = get_custom_gpu_resource_key(context)
     if custom_key:
         keys.append(custom_key)
     return keys
@@ -7746,8 +7746,12 @@ def process_skypilot_pods(
     return list(clusters.values()), jobs_controllers, serve_controllers
 
 
-def _custom_gpu_resource_key(context: Optional[str]) -> Optional[str]:
-    """Returns the GPU resource key set for context, or None.
+def get_custom_gpu_resource_key(context: Optional[str]) -> Optional[str]:
+    """Returns the GPU resource key configured for context, or None.
+
+    Reads only configuration, never the cluster, so it is cheap to call on
+    every request. Use get_gpu_resource_key(context) for the key pods request,
+    which also detects it from the nodes when nothing is configured.
 
     `kubernetes.custom_gpu_resource_key`, resolved like other per-context
     settings (the active workspace, then `context_configs.<context>`, then the
@@ -7779,9 +7783,9 @@ def _select_gpu_resource_key(capacity_keys: Set[str],
     """Picks the GPU resource key from the capacity keys of all nodes.
 
     The context's custom GPU resource key, if set, overrides the pick (see
-    _custom_gpu_resource_key).
+    get_custom_gpu_resource_key).
     """
-    custom_key = _custom_gpu_resource_key(context)
+    custom_key = get_custom_gpu_resource_key(context)
     if custom_key:
         return custom_key
     return next((gpu_key for gpu_key in SUPPORTED_GPU_RESOURCE_KEYS.values()

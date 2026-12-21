@@ -141,14 +141,14 @@ def test_in_cluster_context_is_read_by_name(server_config):
     with mock.patch.object(utils,
                            'is_incluster_config_available',
                            return_value=True):
-        assert utils._custom_gpu_resource_key(None) == _ACCEL_KEY
-        assert utils._custom_gpu_resource_key(in_cluster) == _ACCEL_KEY
+        assert utils.get_custom_gpu_resource_key(None) == _ACCEL_KEY
+        assert utils.get_custom_gpu_resource_key(in_cluster) == _ACCEL_KEY
         assert _ACCEL_KEY in utils.get_handled_taint_keys(None)
     with mock.patch.object(utils,
                            'is_incluster_config_available',
                            return_value=False):
         # Outside a cluster, None is the kubeconfig's current context.
-        assert utils._custom_gpu_resource_key(None) is None
+        assert utils.get_custom_gpu_resource_key(None) is None
 
 
 def test_get_gpu_resource_key_reads_the_context(server_config):
