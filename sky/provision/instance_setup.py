@@ -19,6 +19,7 @@ from sky import provision
 from sky import resources as resources_lib
 from sky import sky_logging
 from sky import skypilot_config
+from sky.logs import agent as logs_agent
 from sky.provision import common
 from sky.provision import docker_utils
 from sky.provision import logging as provision_logging
@@ -63,7 +64,14 @@ _MAX_RETRY = 6
 # raise the bound (or set it non-positive) for setups that legitimately take
 # longer.
 _DEFAULT_SETUP_COMMAND_TIMEOUT = 1800
+# Printed by the Kubernetes pod startup (kubernetes-ray.yml.j2) when the image
+# has no sshd and it could not be installed.
+NO_SSHD_MARKER = 'WARNING: sshd is not installed in this image'
 _DEFAULT_FILE_MOUNT_TIMEOUT = 600
+# Cap on growing the per-node setup pool with the node count. Each remote
+# command also starts a `subprocess_daemon` process on the API server, which
+# stays for ~30s after the command ends, so more threads cost memory.
+_MAX_NODE_SETUP_THREADS = 16
 
 
 def _timeout_from_config(key: str, default: int) -> Optional[int]:
@@ -407,8 +415,8 @@ def _set_usage_run_id_cmd() -> str:
         f'cat {usage_constants.USAGE_RUN_ID_FILE} 2> /dev/null || '
         # The run id is retrieved locally for the current run, so that the
         # remote cluster will be set with the same run id as the initial
-        # launch operation.
-        f'echo "{usage_lib.messages.usage.run_id}" > '
+        # launch operation. Quoted: the run id can come from a remote client.
+        f'echo {shlex.quote(usage_lib.messages.usage.run_id)} > '
         f'{usage_constants.USAGE_RUN_ID_FILE}')
 
 
@@ -464,6 +472,21 @@ class SSHThreadPoolExecutor(futures.ThreadPoolExecutor):
         return False
 
 
+def _node_setup_threads(provider_name: str, num_nodes: int) -> int:
+    """Threads for per-node setup: one per node, up to a cap.
+
+    Never fewer than get_parallel_threads(), so no cloud gets fewer threads
+    than before.
+    """
+    if provider_name == 'slurm':
+        # All nodes share one login-node connection (sshd MaxSessions is 10 by
+        # default). Sessions above that open new connections, which may each
+        # prompt for 2FA.
+        return subprocess_utils.get_parallel_threads(provider_name)
+    return max(subprocess_utils.get_parallel_threads(provider_name),
+               min(num_nodes, _MAX_NODE_SETUP_THREADS))
+
+
 def _parallel_ssh_with_cache(func,
                              cluster_name: str,
                              stage_name: str,
@@ -471,15 +494,13 @@ def _parallel_ssh_with_cache(func,
                              cluster_info: common.ClusterInfo,
                              ssh_credentials: Dict[str, Any],
                              max_workers: Optional[int] = None) -> List[Any]:
+    runners = provision.get_command_runners(cluster_info.provider_name,
+                                            cluster_info, **ssh_credentials)
     if max_workers is None:
-        # Not using the default value of `max_workers` in ThreadPoolExecutor,
-        # as 32 is too large for some machines.
-        max_workers = subprocess_utils.get_parallel_threads(
-            cluster_info.provider_name)
+        max_workers = _node_setup_threads(cluster_info.provider_name,
+                                          len(runners))
     with SSHThreadPoolExecutor(max_workers=max_workers) as pool:
         results = []
-        runners = provision.get_command_runners(cluster_info.provider_name,
-                                                cluster_info, **ssh_credentials)
         # instance_ids is guaranteed to be in the same order as runners.
         instance_ids = cluster_info.instance_ids()
         for i, runner in enumerate(runners):
@@ -547,7 +568,10 @@ def setup_runtime_on_cluster(cluster_name: str, setup_commands: List[str],
     digest = hasher.hexdigest()
 
     @_auto_retry()
-    def _setup_node(runner: command_runner.CommandRunner, log_path: str):
+    def _setup_node(runner: command_runner.CommandRunner,
+                    log_path: str) -> bool:
+        """Returns whether the node reported that it has no sshd."""
+        no_sshd = False
         for cmd in setup_commands:
             returncode, stdout, stderr = runner.run_setup(
                 cmd,
@@ -584,13 +608,23 @@ def setup_runtime_on_cluster(cluster_name: str, setup_commands: List[str],
                     f'(exit code {returncode}). Error: '
                     f'===== stdout ===== \n{stdout}\n'
                     f'===== stderr ====={stderr}')
+            no_sshd = no_sshd or NO_SSHD_MARKER in stdout
+        return no_sshd
 
-    _parallel_ssh_with_cache(_setup_node,
-                             cluster_name,
-                             stage_name='setup_runtime_on_cluster',
-                             digest=digest,
-                             cluster_info=cluster_info,
-                             ssh_credentials=ssh_credentials)
+    # Cached nodes return None and are not counted.
+    results = _parallel_ssh_with_cache(_setup_node,
+                                       cluster_name,
+                                       stage_name='setup_runtime_on_cluster',
+                                       digest=digest,
+                                       cluster_info=cluster_info,
+                                       ssh_credentials=ssh_credentials)
+    ran = [r for r in results if r is not None]
+    num_no_sshd = sum(ran)
+    if num_no_sshd:
+        logger.warning(
+            f'{num_no_sshd} of {len(ran)} nodes have no sshd: ssh to '
+            'the cluster, VS Code and mpirun/pdsh between nodes will not '
+            'work. Install openssh-server in the image.')
 
 
 def _ray_gpu_options(custom_resource: str) -> str:
@@ -827,8 +861,8 @@ def start_ray_on_worker_nodes(cluster_name: str, no_restart: bool,
             source_bashrc=True,
             timeout=_setup_command_timeout())
 
-    num_threads = subprocess_utils.get_parallel_threads(
-        cluster_info.provider_name)
+    num_threads = _node_setup_threads(cluster_info.provider_name,
+                                      len(worker_runners))
     results = subprocess_utils.run_in_parallel(
         _setup_ray_worker, list(zip(worker_runners, cache_ids)), num_threads)
     for returncode, stdout, stderr in results:
@@ -1001,6 +1035,10 @@ def internal_file_mounts(cluster_name: str, common_file_mounts: Dict[str, str],
             common_file_mounts, cluster_info.provider_name))
 
 
+class LoggingAgentUnsupportedError(RuntimeError):
+    """The logging agent cannot be installed on a node's platform."""
+
+
 @common.log_function_start_end
 @timeline.event
 def setup_logging_on_cluster(logging_agent: logs.LoggingAgent,
@@ -1011,7 +1049,8 @@ def setup_logging_on_cluster(logging_agent: logs.LoggingAgent,
     _hint_worker_log_path(cluster_name.name_on_cloud, cluster_info,
                           'logging_setup')
 
-    @_auto_retry()
+    @_auto_retry(
+        should_retry=lambda e: not isinstance(e, LoggingAgentUnsupportedError))
     def _setup_node(runner: command_runner.CommandRunner, log_path: str):
         cmd = logging_agent.get_setup_command(cluster_name)
         logger.info(f'Running command on node: {cmd}')
@@ -1022,6 +1061,16 @@ def setup_logging_on_cluster(logging_agent: logs.LoggingAgent,
             log_path=log_path,
             source_bashrc=True,
             timeout=_setup_command_timeout())
+        if returncode == logs_agent.UNSUPPORTED_PLATFORM_EXIT_CODE:
+            # The runner merges stderr into stdout unless asked not to.
+            reason = [
+                line[len('SkyPilot: '):]
+                for line in f'{stdout}\n{stderr}'.splitlines()
+                if line.startswith('SkyPilot: ')
+            ]
+            raise LoggingAgentUnsupportedError(
+                reason[-1]
+                if reason else 'cannot install fluent-bit on this node')
         if returncode:
             raise RuntimeError(f'Failed to setup logging agent\n{cmd}\n'
                                f'(exit code {returncode}). Error: '

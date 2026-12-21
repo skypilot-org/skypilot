@@ -8,6 +8,7 @@ from unittest import mock
 from sky import exceptions
 from sky.skylet import constants
 from sky.utils import common_utils
+from sky.utils import resource_checker
 from sky.utils import schemas
 from sky.workspaces import core
 
@@ -592,12 +593,12 @@ class TestWorkspaceManagement(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             core._validate_workspace_config_changes('test-workspace', {}, {})
 
-        error_message = str(cm.exception)
-        self.assertIn("Cannot change workspace 'test-workspace' to private",
-                      error_message)
-        self.assertIn("unauthorized-user", error_message)
-        self.assertIn("2 active cluster(s): cluster-1, cluster-2",
-                      error_message)
+        self.assertEqual(
+            str(cm.exception),
+            "Cannot change workspace 'test-workspace' to private because the "
+            "user 'unauthorized-user' is not in allowed_users but has 2 "
+            'active cluster(s): cluster-1, cluster-2. Please add the user to '
+            'allowed_users, or terminate these resources first.')
 
     @mock.patch(
         'sky.utils.resource_checker.check_users_workspaces_active_resources')
@@ -627,11 +628,12 @@ class TestWorkspaceManagement(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             core._validate_workspace_config_changes('test-workspace', {}, {})
 
-        error_message = str(cm.exception)
-        self.assertIn("Cannot remove user", error_message)
-        self.assertIn("user2", error_message)
-        self.assertIn("2 active cluster(s): cluster-1, cluster-2",
-                      error_message)
+        self.assertEqual(
+            str(cm.exception),
+            "Cannot remove user 'user2' from workspace 'test-workspace' "
+            'because the user has 2 active cluster(s): cluster-1, cluster-2. '
+            'Please terminate these resources first, or keep the user in '
+            'allowed_users.')
 
     @mock.patch(
         'sky.utils.resource_checker.check_users_workspaces_active_resources')
@@ -660,10 +662,70 @@ class TestWorkspaceManagement(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             core._validate_workspace_config_changes('test-workspace', {}, {})
 
-        error_message = str(cm.exception)
-        self.assertIn("because the users", error_message)  # Plural form
-        self.assertIn("user2", error_message)
-        self.assertIn("user3", error_message)
+        self.assertEqual(
+            str(cm.exception),
+            "Cannot change workspace 'test-workspace' to private because the "
+            "users 'user2', 'user3' are not in allowed_users but have 3 "
+            'active cluster(s): cluster-1, cluster-2, cluster-3. Please add '
+            'the users to allowed_users, or terminate these resources first.')
+
+    @mock.patch(
+        'sky.utils.resource_checker.check_users_workspaces_active_resources')
+    @mock.patch('sky.workspaces.core._compare_workspace_configs')
+    def test_validate_workspace_config_changes_private_unknown_owners(
+            self, mock_compare_configs, mock_check_resources):
+        """Owners missing from the user table still yield a full sentence."""
+        mock_compare_configs.return_value = core.WorkspaceConfigComparison(
+            only_user_access_changes=True,
+            private_changed=True,
+            private_old=False,
+            private_new=True,
+            allowed_users_new=['user1'],
+            removed_users=[],
+            added_users=[],
+            allowed_users_old=[],
+            allowed_users_changed=True,
+        )
+        mock_check_resources.return_value = ('1 active cluster(s): c1', [], {})
+
+        with self.assertRaises(ValueError) as cm:
+            core._validate_workspace_config_changes('test-workspace', {}, {})
+
+        self.assertEqual(
+            str(cm.exception),
+            "Cannot change workspace 'test-workspace' to private because "
+            'users not in allowed_users have 1 active cluster(s): c1. Please '
+            'terminate these resources first.')
+
+    @mock.patch(
+        'sky.utils.resource_checker.check_users_workspaces_active_resources')
+    @mock.patch('sky.workspaces.core._compare_workspace_configs')
+    def test_validate_workspace_config_changes_remove_users_plural(
+            self, mock_compare_configs, mock_check_resources):
+        """Removing several users that own resources names each of them."""
+        mock_compare_configs.return_value = core.WorkspaceConfigComparison(
+            only_user_access_changes=True,
+            private_changed=False,
+            private_old=True,
+            private_new=True,
+            allowed_users_new=['user1'],
+            removed_users=['user2', 'user3'],
+            added_users=[],
+            allowed_users_old=['user1', 'user2', 'user3'],
+            allowed_users_changed=True,
+        )
+        mock_check_resources.return_value = ('2 active sandbox(s): s2, s3',
+                                             ['user2', 'user3'], {})
+
+        with self.assertRaises(ValueError) as cm:
+            core._validate_workspace_config_changes('test-workspace', {}, {})
+
+        self.assertEqual(
+            str(cm.exception),
+            "Cannot remove users 'user2', 'user3' from workspace "
+            "'test-workspace' because the users have 2 active sandbox(s): s2, "
+            's3. Please terminate these resources first, or keep the users in '
+            'allowed_users.')
 
     @mock.patch(
         'sky.utils.resource_checker.check_users_workspaces_active_resources')
@@ -688,7 +750,8 @@ class TestWorkspaceManagement(unittest.TestCase):
 
         # Should call resource checker for removed users
         mock_check_resources.assert_called_once_with([], ['test-workspace'],
-                                                     resources=None)
+                                                     resources=None,
+                                                     owners=['user2', 'user3'])
 
     @mock.patch(
         'sky.utils.resource_checker.check_no_active_resources_for_workspaces')
@@ -712,8 +775,8 @@ class TestWorkspaceManagement(unittest.TestCase):
         core._validate_workspace_config_changes('test-workspace', {}, {})
 
         # Should call workspace resource checker
-        mock_check_resources.assert_called_once_with([('test-workspace',
-                                                       'update')])
+        mock_check_resources.assert_called_once_with(
+            [('test-workspace', 'update')], resources=None)
 
     @mock.patch('sky.utils.resource_checker.check_no_active_resources_for_users'
                )
@@ -869,6 +932,78 @@ class TestWorkspaceManagement(unittest.TestCase):
         self.assertEqual(set(result.added_users), {'user2'})
         self.assertEqual(result.removed_users, [])
 
+    @mock.patch('sky.workspaces.utils.get_workspace_users')
+    @mock.patch('sky.users.permission.permission_service.get_users_for_role')
+    def test_compare_workspace_configs_allowed_queues_changes(
+            self, mock_get_users_for_role, mock_get_users):
+        """An allowed_queues-only change is safe while resources run."""
+        mock_get_users.return_value = []
+        mock_get_users_for_role.return_value = []
+
+        def cfg(cloud='kubernetes', **quota):
+            return {cloud: {'quota': quota}}
+
+        # (current_config, new_config, expected_safe)
+        cases = [
+            # Adding a queue, or removing the list, is safe.
+            (cfg(allowed_queues=['a']), cfg(allowed_queues=['a', 'b']), True),
+            (cfg(allowed_queues=['a']), cfg(), True),
+            # Dropping a queue, or starting to limit queues, is not.
+            (cfg(allowed_queues=['a', 'b']), cfg(allowed_queues=['a']), False),
+            ({}, cfg('slurm', allowed_queues=['qos']), False),
+            ({
+                'kubernetes': None
+            }, cfg(allowed_queues=['a']), False),
+            # With another change in the same save, it is not safe.
+            (cfg(allowed_queues=['a']), {
+                'kubernetes': {
+                    'namespace': 'ns',
+                    'quota': {
+                        'allowed_queues': ['a', 'b']
+                    }
+                }
+            }, False),
+        ]
+        for current_config, new_config, expected in cases:
+            with self.subTest(current=current_config, new=new_config):
+                result = core._compare_workspace_configs(
+                    current_config, new_config)
+                self.assertEqual(result.only_user_access_changes, expected)
+
+    @mock.patch(
+        'sky.utils.resource_checker.check_no_active_resources_for_workspaces')
+    @mock.patch(
+        'sky.utils.resource_checker.check_users_workspaces_active_resources')
+    @mock.patch('sky.users.permission.permission_service.get_users_for_role')
+    @mock.patch('sky.workspaces.utils.get_workspace_users')
+    def test_validate_allowed_queues_change_with_active_resources(
+            self, mock_get_users, mock_get_users_for_role, mock_check_users,
+            mock_check_no_active):
+        """Adding a queue is allowed while the workspace has active resources;
+        dropping one is not, even alongside an additive allowed_contexts
+        change."""
+        mock_get_users_for_role.return_value = []
+        mock_get_users.return_value = []
+        mock_check_users.return_value = ('', [], {})
+        # Simulate active resources: fail loudly if the strict check is reached.
+        mock_check_no_active.side_effect = ValueError('has active resources')
+
+        def cfg(allowed_queues, allowed_contexts=('ctx-1',)):
+            return {
+                'kubernetes': {
+                    'allowed_contexts': list(allowed_contexts),
+                    'quota': {
+                        'allowed_queues': allowed_queues
+                    },
+                }
+            }
+
+        core._validate_workspace_config_changes('ws', cfg(['a']),
+                                                cfg(['a', 'b']))
+        with self.assertRaisesRegex(ValueError, 'has active resources'):
+            core._validate_workspace_config_changes(
+                'ws', cfg(['a', 'b']), cfg(['a'], ('ctx-1', 'ctx-2')))
+
     @mock.patch(
         'sky.utils.resource_checker.check_no_active_resources_for_workspaces')
     @mock.patch('sky.workspaces.core._compare_workspace_configs')
@@ -944,8 +1079,8 @@ class TestWorkspaceManagement(unittest.TestCase):
         core._validate_workspace_config_changes('test-workspace', {}, {})
 
         # Non-additive change -> teardown guard still enforced.
-        mock_check_resources.assert_called_once_with([('test-workspace',
-                                                       'update')])
+        mock_check_resources.assert_called_once_with(
+            [('test-workspace', 'update')], resources=None)
 
 
 class TestWorkspaceNameBackwardCompatibility(unittest.TestCase):
@@ -1161,6 +1296,229 @@ class TestUpdateConfigDoesNotRunCheckInline(unittest.TestCase):
         self.assertEqual(result, new_config)
         mock_update_no_lock.assert_called_once()
         mock_sky_check.assert_not_called()
+
+
+class TestUpdateConfigFetchesResourcesOnce(unittest.TestCase):
+    """Changed and deleted workspaces share one active-resource fetch."""
+
+    @mock.patch('sky.skypilot_config.get_skypilot_config_lock_path',
+                return_value='/tmp/test-lock')
+    @mock.patch('sky.skypilot_config.update_api_server_config_no_lock')
+    @mock.patch('sky.skypilot_config.to_dict')
+    @mock.patch('sky.utils.schemas.get_config_schema', return_value={})
+    @mock.patch('sky.utils.common_utils.validate_schema', return_value=None)
+    @mock.patch('sky.users.permission.permission_service')
+    @mock.patch('sky.workspaces.core.locks.get_lock')
+    @mock.patch('sky.workspaces.core._validate_workspace_config')
+    @mock.patch('sky.workspaces.core._compare_workspace_configs')
+    def test_one_fetch_for_every_checked_workspace(self, mock_compare, *_):
+        mock_compare.return_value = core.WorkspaceConfigComparison(
+            only_user_access_changes=False,
+            private_changed=False,
+            private_old=False,
+            private_new=False,
+            allowed_users_changed=False,
+            allowed_users_old=[],
+            allowed_users_new=[],
+            removed_users=[],
+            added_users=[],
+            additive_allowed_contexts=False)
+        current = {
+            'workspaces': {
+                'default': {},
+                'a': {
+                    'gcp': {
+                        'project_id': 'p1'
+                    }
+                },
+                'b': {
+                    'gcp': {
+                        'project_id': 'p1'
+                    }
+                },
+                'c': {},
+                'unchanged': {},
+            }
+        }
+        new = {
+            'workspaces': {
+                'default': {},
+                'a': {
+                    'gcp': {
+                        'project_id': 'p2'
+                    }
+                },
+                'b': {
+                    'gcp': {
+                        'project_id': 'p2'
+                    }
+                },
+                'unchanged': {},
+            }
+        }
+        core.skypilot_config.to_dict.return_value = current
+        with mock.patch(
+                'sky.utils.resource_checker.'
+                '_get_active_resources_for_workspaces',
+                return_value=([], [], [])) as mock_fetch:
+            core.update_config(new)
+        mock_fetch.assert_called_once()
+        self.assertEqual(sorted(mock_fetch.call_args.args[0]), ['a', 'b', 'c'])
+
+    @mock.patch('sky.skypilot_config.get_skypilot_config_lock_path',
+                return_value='/tmp/test-lock')
+    @mock.patch('sky.skypilot_config.update_api_server_config_no_lock')
+    @mock.patch('sky.skypilot_config.to_dict')
+    @mock.patch('sky.utils.schemas.get_config_schema', return_value={})
+    @mock.patch('sky.utils.common_utils.validate_schema', return_value=None)
+    @mock.patch('sky.users.permission.permission_service')
+    def test_no_fetch_without_a_workspace_change(self, *_):
+        core.skypilot_config.to_dict.return_value = {
+            'workspaces': {
+                'default': {}
+            }
+        }
+        with mock.patch('sky.utils.resource_checker.'
+                        '_get_active_resources_for_workspaces') as mock_fetch:
+            core.update_config({
+                'workspaces': {
+                    'default': {}
+                },
+                'gcp': {
+                    'project_id': 'p'
+                }
+            })
+        mock_fetch.assert_not_called()
+
+
+_ABSENT = object()
+
+
+def _k8s(contexts=_ABSENT, **kubernetes):
+    if contexts is not _ABSENT:
+        kubernetes['allowed_contexts'] = contexts
+    return {'kubernetes': kubernetes}
+
+
+def _row(name, contexts, **extra):
+    return {
+        'name': name,
+        'workspace': 'ws',
+        'user_hash': 'alice',
+        'k8s_contexts': contexts,
+        **extra
+    }
+
+
+@mock.patch('sky.workspaces.utils.get_workspace_users', return_value=[])
+@mock.patch('sky.users.permission.permission_service.get_users_for_role',
+            return_value=[])
+class TestNarrowAllowedContexts(unittest.TestCase):
+    """Narrowing kubernetes.allowed_contexts checks resource placement."""
+
+    def test_classification(self, *_):
+        cases = [
+            (_k8s(), _k8s(['a']), ['a']),
+            (_k8s(['a', 'b']), _k8s(['a']), ['a']),
+            (_k8s('all'), _k8s(['a']), ['a']),
+            ({}, _k8s(['a']), ['a']),
+            (_k8s(['a']), _k8s([]), []),
+            # Additive, unchanged, or not an explicit list: not narrowed.
+            (_k8s(['a']), _k8s(['a', 'b']), None),
+            (_k8s(['a']), _k8s(['a']), None),
+            (_k8s(['a']), _k8s(), None),
+            (_k8s(), _k8s('all'), None),
+            # Any other non-access change keeps the full check.
+            (_k8s(['a', 'b']), _k8s(['a'], namespace='ns'), None),
+            (_k8s(['a', 'b']), dict(_k8s(['a']), aws={'disabled': True}), None),
+            # Dropping a queue keeps the full check.
+            (dict(_k8s(['a', 'b']),
+                  slurm={'quota': {
+                      'allowed_queues': ['q1', 'q2']
+                  }}),
+             dict(_k8s(['a']), slurm={'quota': {
+                 'allowed_queues': ['q1']
+             }}), None),
+        ]
+        for current, new, expected in cases:
+            with self.subTest(current=current, new=new):
+                result = core._compare_workspace_configs(current, new)
+                self.assertEqual(result.narrowed_allowed_contexts, expected)
+
+    @mock.patch(
+        'sky.utils.resource_checker.check_no_active_resources_for_workspaces')
+    def test_allowed_when_nothing_runs_on_a_removed_context(
+            self, mock_full_check, *_):
+        snapshot = resource_checker.ResourceSnapshot(
+            [_row('train-a', ['a']), _row('aws', [])],
+            [_row('1', [], job_id=1)], [_row('vol', ['a'], kind='volume')])
+        core._validate_workspace_config_changes('ws',
+                                                _k8s(),
+                                                _k8s(['a']),
+                                                resources=snapshot)
+        mock_full_check.assert_not_called()
+
+    def test_blocks_only_on_resources_on_a_removed_context(self, *_):
+        snapshot = resource_checker.ResourceSnapshot(
+            [_row('train-a', ['a']),
+             _row('train-b', ['b'])], [_row('7', ['a'], job_id=7)])
+        with self.assertRaises(ValueError) as e:
+            core._validate_workspace_config_changes('ws',
+                                                    _k8s(['a', 'b']),
+                                                    _k8s(['a']),
+                                                    resources=snapshot)
+        message = str(e.exception)
+        self.assertIn("1 active cluster(s): train-b on context(s) 'b'", message)
+        self.assertNotIn('train-a', message)
+        self.assertNotIn('managed job', message)
+
+    def test_unknown_placement_blocks(self, *_):
+        snapshot = resource_checker.ResourceSnapshot([], [], [{
+            'name': 'dev-1',
+            'workspace': 'ws',
+            'user_hash': 'alice',
+            'kind': 'devspace'
+        }])
+        with self.assertRaisesRegex(ValueError, 'devspace.*dev-1.*unknown'):
+            core._validate_workspace_config_changes('ws',
+                                                    _k8s(),
+                                                    _k8s(['a']),
+                                                    resources=snapshot)
+
+    def test_going_public_still_checks_placement(self, *_):
+        # The private -> public branch returns early; the placement check
+        # must run before it.
+        snapshot = resource_checker.ResourceSnapshot([_row('train-b', ['b'])],
+                                                     [])
+        with self.assertRaisesRegex(ValueError, 'train-b'):
+            core._validate_workspace_config_changes('ws',
+                                                    dict(_k8s(['a', 'b']),
+                                                         private=True),
+                                                    dict(_k8s(['a']),
+                                                         private=False),
+                                                    resources=snapshot)
+
+    @mock.patch(
+        'sky.utils.resource_checker.check_users_workspaces_active_resources',
+        return_value=('1 active cluster(s): bob-c', ['bob'], {}))
+    @mock.patch('sky.workspaces.core._compare_workspace_configs')
+    def test_removed_user_is_still_checked(self, mock_compare, mock_users, *_):
+        mock_compare.return_value = core.WorkspaceConfigComparison(
+            only_user_access_changes=False,
+            private_changed=False,
+            private_old=True,
+            private_new=True,
+            allowed_users_changed=True,
+            allowed_users_old=['alice', 'bob'],
+            allowed_users_new=['alice'],
+            removed_users=['bob'],
+            added_users=[],
+            narrowed_allowed_contexts=['a'])
+        snapshot = resource_checker.ResourceSnapshot([_row('c', ['a'])], [])
+        with self.assertRaisesRegex(ValueError, "Cannot remove user 'bob'"):
+            core._validate_workspace_config_changes('ws', {}, {},
+                                                    resources=snapshot)
+        mock_users.assert_called_once()
 
 
 if __name__ == '__main__':

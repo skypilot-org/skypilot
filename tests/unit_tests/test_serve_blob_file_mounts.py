@@ -18,7 +18,6 @@ import shutil
 from typing import Any, Dict, List, Tuple
 from unittest import mock
 
-import jinja2
 import pytest
 
 from sky import serve
@@ -29,6 +28,7 @@ from sky.server import common as server_common
 from sky.server.blob import blob_storage
 from sky.server.requests import payloads
 from sky.skylet import constants
+from sky.utils import common_utils
 from sky.utils import thread_utils
 from sky.utils import yaml_utils
 
@@ -260,25 +260,27 @@ def test_replica_launch_without_local_sources_drops_blob_id(tmp_path, blob_env):
 def test_controller_template_passes_blob_id(blob_id):
     template_path = (pathlib.Path(constants.__file__).parents[1] / 'templates' /
                      'sky-serve-controller.yaml.j2')
-    rendered = jinja2.Template(template_path.read_text()).render(
-        service_name='pool',
-        remote_task_yaml_path='~/task.yaml',
-        local_task_yaml_path='/tmp/task.yaml',
-        controller_log_file='~/controller.log',
-        entrypoint='entry',
-        user_hash=_USER,
-        file_mounts_blob_id=blob_id,
-        consolidation_mode_job_id=1,
-        modified_catalogs={},
-        local_to_controller_file_mounts={},
-        local_user_config_path=None,
-        plugin_wheel_file_mounts={},
-        local_plugins_config_path=None,
-        cloud_dependencies_installation_commands=[],
-        controller_envs={},
-        use_tls=False,
-        sky_python_cmd='python',
-    )
+    # The template uses SkyPilot's custom filters.
+    rendered = common_utils._get_sky_jinja_env().from_string(  # pylint: disable=protected-access
+        template_path.read_text()).render(
+            service_name='pool',
+            remote_task_yaml_path='~/task.yaml',
+            local_task_yaml_path='/tmp/task.yaml',
+            controller_log_file='~/controller.log',
+            entrypoint='entry',
+            user_hash=_USER,
+            file_mounts_blob_id=blob_id,
+            consolidation_mode_job_id=1,
+            modified_catalogs={},
+            local_to_controller_file_mounts={},
+            local_user_config_path=None,
+            plugin_wheel_file_mounts={},
+            local_plugins_config_path=None,
+            cloud_dependencies_installation_commands=[],
+            controller_envs={},
+            use_tls=False,
+            sky_python_cmd='python',
+        )
     run = yaml_utils.safe_load(rendered)['run']
     # An env var, not a flag: an older API server replica's HA recovery may
     # rerun this script, and its code would reject an unknown flag.

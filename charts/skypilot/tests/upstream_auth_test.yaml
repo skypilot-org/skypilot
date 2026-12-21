@@ -1,0 +1,308 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/helm-unittest/helm-unittest/main/schema/helm-testsuite.json
+# Authentication is required to deploy, and when it is enforced on the
+# ingress, the API server only accepts requests carrying the ingress's shared
+# secret (GHSA-rq7v-xgc4-gcx9).
+suite: upstream_auth_test
+release:
+  name: r
+  namespace: ns
+templates:
+  - templates/NOTES.txt
+  - templates/ingress.yaml
+  - templates/api-deployment.yaml
+  - templates/upstream-secret.yaml
+  - templates/server-config.yaml
+set:
+  apiService.skipResourceCheck: true
+tests:
+  # ---- No authentication: refuse unless explicitly allowed ----
+  - it: fails to render without any authentication
+    template: templates/NOTES.txt
+    asserts:
+      - failedTemplate:
+          errorPattern: "No authentication is configured for the SkyPilot API server"
+
+  - it: fails without authentication even when the ingress is disabled
+    template: templates/NOTES.txt
+    set:
+      ingress.enabled: false
+    asserts:
+      - failedTemplate:
+          errorPattern: "No authentication is configured"
+
+  - it: renders without authentication when explicitly allowed, with a warning
+    template: templates/NOTES.txt
+    set:
+      auth.allowUnauthenticated: true
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: renders without the opt-in when an external auth proxy is configured and protected
+    template: templates/NOTES.txt
+    set:
+      auth.externalProxy.enabled: true
+      auth.externalProxy.upstreamSecretName: my-gateway-secret
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: renders without the opt-in when OAuth runs on the API server
+    template: templates/NOTES.txt
+    set:
+      auth.oauth.enabled: true
+      auth.oauth.oidc-issuer-url: https://idp.example.com
+      auth.oauth.client-id: id
+      auth.oauth.client-secret: secret
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: renders without the opt-in or warning when auth is provided externally
+    template: templates/NOTES.txt
+    set:
+      auth.providedExternally: true
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: renders without the opt-in with basic auth in the API server (user management)
+    template: templates/NOTES.txt
+    set:
+      apiService.enableUserManagement: true
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: no shared secret when there is no ingress auth
+    set:
+      auth.allowUnauthenticated: true
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/upstream-secret.yaml
+      - notExists:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+        template: templates/ingress.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SKYPILOT_SERVER_TRUSTED_PROXY_SECRET
+          any: true
+        template: templates/api-deployment.yaml
+
+  # ---- Basic auth on the ingress ----
+  - it: basic auth adds the secret header and clears the identity header
+    template: templates/ingress.yaml
+    set:
+      ingress.authCredentials: "u:$apr1$x$y"
+    asserts:
+      - matchRegex:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+          pattern: 'proxy_set_header X-SkyPilot-Proxy-Auth "[A-Za-z0-9]{32,}";'
+      - matchRegex:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+          pattern: 'proxy_set_header X-Auth-Request-Email "";'
+
+  - it: basic auth disables identity-header auth on the API server
+    template: templates/server-config.yaml
+    set:
+      ingress.authCredentials: "u:$apr1$x$y"
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'external_proxy:\s+#[^\n]*\n[^\n]*\n\s+enabled: false'
+
+  - it: basic auth mounts the server config that disables identity headers
+    template: templates/api-deployment.yaml
+    set:
+      ingress.authCredentials: "u:$apr1$x$y"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: skypilot-server-config
+            mountPath: /root/.sky/.server.yaml
+            subPath: server.yaml
+            readOnly: true
+
+  - it: basic auth with an external identity proxy keeps the header and its config
+    set:
+      ingress.authCredentials: "u:$apr1$x$y"
+      auth.externalProxy.enabled: true
+      auth.externalProxy.headerName: X-My-User
+    asserts:
+      - notMatchRegex:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+          pattern: 'X-Auth-Request-Email ""'
+        template: templates/ingress.yaml
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'header_name: "X-My-User"'
+        template: templates/server-config.yaml
+
+  - it: the API server reads the secret from the Secret, not inline
+    template: templates/api-deployment.yaml
+    set:
+      ingress.authCredentials: "u:$apr1$x$y"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SKYPILOT_SERVER_TRUSTED_PROXY_SECRET
+            valueFrom:
+              secretKeyRef:
+                name: r-upstream-secret
+                key: secret
+      - exists:
+          path: spec.template.metadata.annotations["checksum/upstream-secret"]
+
+  - it: does not derive the secret from the htpasswd hash
+    template: templates/upstream-secret.yaml
+    set:
+      ingress.authCredentials: "u:$apr1$x$y"
+    asserts:
+      # A leaked htpasswd hash must not yield the secret: basic auth gets a
+      # random value (lookup/random path), not a hash of authCredentials.
+      - matchRegex:
+          path: stringData.secret
+          pattern: '^[A-Za-z0-9]{32}$'
+      - notEqual:
+          path: stringData.secret
+          # sha256("skypilot-upstream-auth/ns/r/u:$apr1$x$y")
+          value: c094532edf856295cde835aa4b7da2bc5e93c1825644f886cf4d7d575182e760
+
+  - it: basic auth with authUserHeaderName still strips and ignores the identity header
+    set:
+      ingress.authCredentials: "u:$apr1$x$y"
+      apiService.authUserHeaderName: X-User
+    asserts:
+      - matchRegex:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+          pattern: 'proxy_set_header X-User "";'
+        template: templates/ingress.yaml
+      - matchRegex:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+          pattern: 'proxy_set_header X-Auth-Request-Email "";'
+        template: templates/ingress.yaml
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: 'external_proxy:\s+#[^\n]*\n[^\n]*\n\s+enabled: false'
+        template: templates/server-config.yaml
+
+  # ---- OAuth2 Proxy on the ingress ----
+  - it: oauth2-proxy derives the same secret on every render (GitOps-stable)
+    template: templates/upstream-secret.yaml
+    set:
+      ingress.oauth2-proxy.enabled: true
+      ingress.oauth2-proxy.oidc-issuer-url: https://idp.example.com
+      ingress.oauth2-proxy.client-id: id
+      ingress.oauth2-proxy.client-secret: secret
+    asserts:
+      - equal:
+          path: stringData.secret
+          # sha256("skypilot-upstream-auth/ns/r/id:secret")
+          value: 31c96dd22cc01e096f5bfaf9ce3173fef3475633eda01e63aaacbdd9e86b7146
+
+  - it: oauth2-proxy adds the secret header and keeps the auth-mode header
+    template: templates/ingress.yaml
+    set:
+      ingress.oauth2-proxy.enabled: true
+      ingress.oauth2-proxy.oidc-issuer-url: https://idp.example.com
+      ingress.oauth2-proxy.client-id: id
+      ingress.oauth2-proxy.client-secret: secret
+    asserts:
+      - matchRegex:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+          pattern: 'proxy_set_header X-Skypilot-Auth-Mode \$x_skypilot_auth_mode;'
+      - matchRegex:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+          pattern: 'proxy_set_header X-SkyPilot-Proxy-Auth "[A-Za-z0-9]{32,}";'
+      - notMatchRegex:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+          pattern: 'X-Auth-Request-Email ""'
+
+  - it: oauth2-proxy takes a custom identity header from the auth response
+    template: templates/ingress.yaml
+    set:
+      ingress.oauth2-proxy.enabled: true
+      ingress.oauth2-proxy.oidc-issuer-url: https://idp.example.com
+      ingress.oauth2-proxy.client-id: id
+      ingress.oauth2-proxy.client-secret: secret
+      apiService.authUserHeaderName: X-Auth-Request-User
+    asserts:
+      - equal:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/auth-response-headers"]
+          value: X-Auth-Request-Email, X-Skypilot-Auth, X-Auth-Request-User
+
+  - it: upgrading with --reuse-values from a chart without upstreamAuthEnabled keeps the check on
+    set:
+      ingress.authCredentials: "u:$apr1$x$y"
+      ingress.upstreamAuthEnabled: null
+    asserts:
+      - hasDocuments:
+          count: 1
+        template: templates/upstream-secret.yaml
+      - matchRegex:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+          pattern: 'proxy_set_header X-SkyPilot-Proxy-Auth "[A-Za-z0-9]{32,}";'
+        template: templates/ingress.yaml
+
+  # ---- Opt-out and explicit secret ----
+  - it: upstreamAuthEnabled=false turns the check off
+    set:
+      ingress.authCredentials: "u:$apr1$x$y"
+      ingress.upstreamAuthEnabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/upstream-secret.yaml
+      - notExists:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+        template: templates/ingress.yaml
+
+  - it: an explicit secret is used for the Ingress and the Secret
+    set:
+      ingress.authCredentials: "u:$apr1$x$y"
+      ingress.upstreamSecret: abcdefghijklmnopqrstuvwxyz0123456789
+    asserts:
+      - matchRegex:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+          pattern: 'X-SkyPilot-Proxy-Auth "abcdefghijklmnopqrstuvwxyz0123456789";'
+        template: templates/ingress.yaml
+      - equal:
+          path: stringData.secret
+          value: abcdefghijklmnopqrstuvwxyz0123456789
+        template: templates/upstream-secret.yaml
+
+  - it: rejects an explicit secret with characters nginx would interpret
+    template: templates/upstream-secret.yaml
+    set:
+      ingress.authCredentials: "u:$apr1$x$y"
+      ingress.upstreamSecret: 'abcdefghijklmnopqrstuvwxyz0123456789$host'
+    asserts:
+      - failedTemplate:
+          errorPattern: "ingress.upstreamSecret must be at least 32 characters"
+
+  - it: rejects a short explicit secret
+    template: templates/upstream-secret.yaml
+    set:
+      ingress.authCredentials: "u:$apr1$x$y"
+      ingress.upstreamSecret: short
+    asserts:
+      - failedTemplate:
+          errorPattern: "ingress.upstreamSecret must be at least 32 characters"
+
+  # ---- User-supplied configuration-snippet ----
+  - it: merges a user configuration-snippet with the chart's instead of dropping one
+    template: templates/ingress.yaml
+    set:
+      ingress.authCredentials: "u:$apr1$x$y"
+      ingress.annotations:
+        nginx.ingress.kubernetes.io/configuration-snippet: 'more_set_headers "X-Foo: bar";'
+        example.com/other: kept
+    asserts:
+      - matchRegex:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+          pattern: 'more_set_headers "X-Foo: bar";'
+      - matchRegex:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+          pattern: 'X-SkyPilot-Proxy-Auth "[A-Za-z0-9]{32,}";'
+      - equal:
+          path: metadata.annotations["example.com/other"]
+          value: kept

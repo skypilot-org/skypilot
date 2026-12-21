@@ -1026,7 +1026,7 @@ curl https://your-api-server:46580/api/health
 sky api login -e https://api.example.com
 
 # Login with a service account token
-sky api login -e https://api.example.com --token sky_abc123...
+sky api login -e https://api.example.com --token "${TOKEN:?set TOKEN first}"
 
 # Logout from remote server
 sky api logout

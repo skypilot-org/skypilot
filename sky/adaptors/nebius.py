@@ -1,7 +1,9 @@
 """Nebius cloud adaptor."""
 import asyncio
+import configparser
 import logging
 import os
+import shlex
 import threading
 from typing import (Any, Awaitable, Dict, List, NamedTuple, Optional, Tuple,
                     Union)
@@ -15,6 +17,9 @@ from sky.utils import ux_utils
 
 # Default read timeout for nebius SDK
 READ_TIMEOUT = 10
+
+# Budget (seconds) for the credential check, including the token exchange.
+CREDENTIAL_CHECK_TIMEOUT = 30
 
 logger = sky_logging.init_logger(__name__)
 
@@ -131,6 +136,11 @@ def api_domain() -> Optional[str]:
 DEFAULT_REGION = 'eu-north1'
 
 NEBIUS_PROFILE_NAME = 'nebius'
+# Object Storage keys live in their own files, like ~/.oci/s3.*, so the Nebius
+# credential mount never carries ~/.aws (and the AWS keys in it) to clusters.
+# Without them, the [nebius] profile in ~/.aws is read as before.
+STORAGE_CREDENTIALS_PATH = '~/.nebius/s3.credentials'
+STORAGE_CONFIG_PATH = '~/.nebius/s3.config'
 
 MAX_RETRIES_TO_DISK_CREATE = 120
 MAX_RETRIES_TO_INSTANCE_STOP = 120
@@ -152,13 +162,17 @@ class _NebiusDeprecationFilter(logging.Filter):
     The nebius SDK emits deprecated-field warnings (e.g.
     'Field .nebius.compute.v1.PreemptibleSpec.priority is deprecated')
     to a logger named 'deprecation'. They are not actionable by users and
-    pollute user-facing CLI output. Only records originating from the
-    nebius package are dropped, so other libraries using the same logger
+    pollute user-facing CLI output. Only nebius records are dropped: those
+    from the nebius package, and service deprecations (e.g. 'Service
+    nebius.iam.v1.ProjectService is deprecated'), which the SDK attributes
+    to the calling SkyPilot frame. Other libraries using the same logger
     name are unaffected.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        return f'{os.sep}nebius{os.sep}' not in record.pathname
+        if f'{os.sep}nebius{os.sep}' in record.pathname:
+            return False
+        return not record.getMessage().startswith('Service nebius.')
 
 
 class _NebiusGrpcPollerFilter(logging.Filter):
@@ -192,11 +206,30 @@ class _NebiusGrpcPollerFilter(logging.Filter):
         return False
 
 
+class _NebiusTokenRefreshFilter(logging.Filter):
+    """Downgrades the SDK's per-attempt token refresh errors to debug.
+
+    The SDK logs every failed token refresh at ERROR with a full traceback
+    (three in a row for a rejected key) before the request reports the same
+    error to the caller, so `sky check nebius` printed ~200 lines for one
+    bad key. The records are re-logged at debug level so SKYPILOT_DEBUG=1
+    still shows them.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        logger.debug('nebius SDK token refresh: %s',
+                     record.getMessage(),
+                     exc_info=record.exc_info)
+        return False
+
+
 def _set_nebius_loggers() -> None:
     # https://github.com/grpc/grpc/issues/37642 to avoid spam in console
     os.environ['GRPC_VERBOSITY'] = 'NONE'
     logging.getLogger('deprecation').addFilter(_NebiusDeprecationFilter())
     logging.getLogger('asyncio').addFilter(_NebiusGrpcPollerFilter())
+    logging.getLogger('nebius.aio.token.renewable').addFilter(
+        _NebiusTokenRefreshFilter())
 
 
 nebius = common.LazyImport('nebius',
@@ -235,6 +268,21 @@ def iam():
     # pylint: disable=import-outside-toplevel
     from nebius.api.nebius.iam import v1 as iam_v1
     return iam_v1
+
+
+def fail_fast_auth_options() -> Dict[str, str]:
+    """Request auth options that surface a failed token exchange at once.
+
+    By default the SDK retries a failed exchange in the background until its
+    15-minute auth timeout, then reports DEADLINE_EXCEEDED instead of the
+    real error (e.g. a public key Nebius does not know).
+    """
+    # pylint: disable=import-outside-toplevel
+    from nebius.aio.token import options as token_options
+    return {
+        token_options.OPTION_RENEW_SYNCHRONOUS: '1',
+        token_options.OPTION_REPORT_ERROR: '1',
+    }
 
 
 def billing():
@@ -450,23 +498,105 @@ def get_nebius_credentials(boto3_session):
     return nebius_credentials.get_frozen_credentials()
 
 
+def _ini_sections(path: str) -> Optional[List[str]]:
+    """Sections of an INI file; [] if missing, None if it does not parse."""
+    parser = configparser.RawConfigParser()
+    try:
+        parser.read(os.path.expanduser(path), encoding='utf-8')
+    except (configparser.Error, UnicodeDecodeError):
+        return None
+    return parser.sections()
+
+
+def _config_profiles(path: str) -> Optional[List[str]]:
+    """Profile names in an aws config file: [profile x] and [profile "x"]."""
+    sections = _ini_sections(path)
+    if sections is None:
+        return None
+    names = []
+    for section in sections:
+        if not section.startswith('profile'):
+            continue
+        try:
+            parts = shlex.split(section)
+        except ValueError:
+            continue
+        if len(parts) == 2:
+            names.append(parts[1])
+    return names
+
+
+def _has_nebius(names: Optional[List[str]]) -> bool:
+    # A file that does not parse counts, so botocore reports the error
+    # instead of a silent switch to ~/.aws.
+    return names is None or NEBIUS_PROFILE_NAME in names
+
+
+def storage_credential_files() -> Optional[Tuple[str, str]]:
+    """Returns (credentials, config) for Nebius Object Storage, or None.
+
+    None means neither file carries its nebius section, and boto3 and the aws
+    CLI read the [nebius] profile from ~/.aws as before. Sections are parsed
+    like botocore does, so a commented-out header does not count.
+    """
+    if (_has_nebius(_ini_sections(STORAGE_CREDENTIALS_PATH)) and
+            _has_nebius(_config_profiles(STORAGE_CONFIG_PATH))):
+        return STORAGE_CREDENTIALS_PATH, STORAGE_CONFIG_PATH
+    return None
+
+
+def storage_credentials_env() -> str:
+    """Env prefix that points the aws CLI at storage_credential_files()."""
+    files = storage_credential_files()
+    if files is None:
+        return ''
+    return (f'AWS_SHARED_CREDENTIALS_FILE={files[0]} '
+            f'AWS_CONFIG_FILE={files[1]} ')
+
+
+def _storage_cache_key() -> Tuple[Optional[Tuple[str, str]], Optional[tuple]]:
+    """(files, stamp) for the SDK caches; stamp changes when a file changes."""
+    files = storage_credential_files()
+    if files is None:
+        return None, None
+    try:
+        stats = [os.stat(os.path.expanduser(path)) for path in files]
+    except OSError:
+        return files, None
+    return files, tuple((s.st_ino, s.st_mtime_ns, s.st_size) for s in stats)
+
+
+def session():
+    """Create an AWS session for Nebius Object Storage."""
+    return _session(*_storage_cache_key())
+
+
 # lru_cache() is thread-safe and it will return the same session object
-# for different threads.
+# for different threads. Keyed on the files and their stat stamp, so new or
+# rewritten files take effect without a restart.
 # Reference: https://docs.python.org/3/library/functools.html#functools.lru_cache # pylint: disable=line-too-long
 @annotations.lru_cache(scope='global')
-def session():
-    """Create an AWS session."""
+def _session(files: Optional[Tuple[str, str]], stamp: Optional[tuple]):
+    del stamp  # Cache key only.
     # Creating the session object is not thread-safe for boto3,
     # so we add a reentrant lock to synchronize the session creation.
     # Reference: https://github.com/boto/boto3/issues/1592
     # However, the session object itself is thread-safe, so we are
     # able to use lru_cache() to cache the session object.
     with _session_creation_lock:
-        session_ = boto3.session.Session(profile_name=NEBIUS_PROFILE_NAME)
-    return session_
+        # Importing boto3 also loads botocore.session.
+        session_cls = boto3.session.Session
+        if files is None:
+            return session_cls(profile_name=NEBIUS_PROFILE_NAME)
+        # Session variables beat the AWS_* env vars, and unlike an env swap
+        # they do not leak into other threads.
+        botocore_session = botocore.session.Session()
+        botocore_session.set_config_variable('credentials_file', files[0])
+        botocore_session.set_config_variable('config_file', files[1])
+        return session_cls(botocore_session=botocore_session,
+                           profile_name=NEBIUS_PROFILE_NAME)
 
 
-@annotations.lru_cache(scope='global')
 def resource(resource_name: str, **kwargs):
     """Create a Nebius resource.
 
@@ -474,32 +604,36 @@ def resource(resource_name: str, **kwargs):
         resource_name: Nebius resource name (e.g., 's3').
         kwargs: Other options.
     """
+    return _resource(*_storage_cache_key(), resource_name, **kwargs)
+
+
+@annotations.lru_cache(scope='global')
+def _resource(files: Optional[Tuple[str, str]], stamp: Optional[tuple],
+              resource_name: str, **kwargs):
     # Need to use the resource retrieved from the per-thread session
     # to avoid thread-safety issues (Directly creating the client
     # with boto3.resource() is not thread-safe).
     # Reference: https://stackoverflow.com/a/59635814
-
-    session_ = session()
-
-    return session_.resource(resource_name, **kwargs)
+    return _session(files, stamp).resource(resource_name, **kwargs)
 
 
-@annotations.lru_cache(scope='global')
 def client(service_name: str):
     """Create Nebius client of a certain service.
 
     Args:
         service_name: Nebius service name (e.g., 's3').
-        kwargs: Other options.
     """
+    return _client(*_storage_cache_key(), service_name)
+
+
+@annotations.lru_cache(scope='global')
+def _client(files: Optional[Tuple[str, str]], stamp: Optional[tuple],
+            service_name: str):
     # Need to use the client retrieved from the per-thread session
     # to avoid thread-safety issues (Directly creating the client
     # with boto3.client() is not thread-safe).
     # Reference: https://stackoverflow.com/a/59635814
-
-    session_ = session()
-
-    return session_.client(service_name)
+    return _session(files, stamp).client(service_name)
 
 
 @common.load_lazy_modules(_LAZY_MODULES)

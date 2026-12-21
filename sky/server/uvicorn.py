@@ -95,6 +95,11 @@ def _bind_reuse_port_socket(config: uvicorn.Config) -> socket.socket:
     Mirrors ``uvicorn.Config.bind_socket`` for the TCP host/port case but also
     sets SO_REUSEPORT so that multiple workers can bind the same address and
     the kernel load-balances new connections across them.
+
+    The socket must stay non-inheritable: a child spawned with
+    ``close_fds=False`` that held it would keep it in the SO_REUSEPORT group
+    after the worker exits, and the connections routed to it would never be
+    accepted.
     """
     host = config.host or ''
     family = socket.AF_INET
@@ -109,7 +114,6 @@ def _bind_reuse_port_socket(config: uvicorn.Config) -> socket.socket:
     except OSError as exc:
         logger.error(exc)
         sys.exit(1)
-    sock.set_inheritable(True)
     return sock
 
 
@@ -463,6 +467,26 @@ class SlowStartMultiprocess(multiprocess.Multiprocess):
         subprocess_utils.slow_start_processes(to_start,
                                               on_start=self.processes.append,
                                               should_exit=self.should_exit)
+
+    def handle_term(self) -> None:
+        self._block_requests()
+        super().handle_term()
+
+    def handle_int(self) -> None:
+        self._block_requests()
+        super().handle_int()
+
+    def _block_requests(self) -> None:
+        """Block new requests in this supervisor process.
+
+        Workers block requests in their own processes once they start
+        shutting down. Request dispatchers run in this process, and a queue
+        backend shared with other API servers reads the flag here to stop
+        taking new requests for the whole shutdown.
+        """
+        logger.info('Block new requests being dequeued in supervisor '
+                    f'{os.getpid()}.')
+        state.set_block_requests(True)
 
     def terminate_all(self) -> None:
         """Wait init thread to finish before terminating all processes."""

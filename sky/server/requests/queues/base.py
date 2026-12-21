@@ -65,7 +65,10 @@ class QueueBackend(abc.ABC):
         """Non-blocking get. Returns None if queue is empty.
 
         Implementations must emit ``SKY_APISERVER_QUEUE_WAIT_SECONDS`` for the
-        dequeued entry (see ``_observe_queue_wait``).
+        dequeued entry (see ``_observe_queue_wait``). A queue shared with other
+        API servers should return None once ``state.get_block_requests()`` is
+        True, so requests submitted while this server shuts down run on the
+        others.
         """
         raise NotImplementedError
 

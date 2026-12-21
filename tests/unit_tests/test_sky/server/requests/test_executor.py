@@ -1,36 +1,52 @@
 """Unit tests for sky.server.requests.executor module."""
 import asyncio
+import builtins
 import concurrent.futures
 import functools
 import gc
+import json
 import os
 import pathlib
+import pickle
 import queue as queue_lib
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 from typing import List, Optional
 from unittest import mock
+import uuid
 import weakref
 
+import prometheus_client as prom
 import pytest
 
 from sky import exceptions
 from sky import global_user_state
 from sky import models
 from sky import skypilot_config
+from sky.metrics import utils as metrics_utils
+from sky.server import caller_usage
 from sky.server import config as server_config
 from sky.server import constants as server_constants
 from sky.server import daemons as server_daemons
+from sky.server.auth import loopback
 from sky.server.requests import continue_condition as continue_condition_lib
 from sky.server.requests import executor
 from sky.server.requests import payloads
 from sky.server.requests import preconditions
 from sky.server.requests import process
 from sky.server.requests import requests as requests_lib
+from sky.server.requests import threads
 from sky.skylet import constants
+from sky.usage import constants as usage_constants
+from sky.utils import common_utils
+from sky.utils import context
 from sky.utils import context_utils
 from sky.utils import timeline
 from sky.utils.db import db_utils
+from sky.workspaces import constants as workspace_constants
 
 
 @pytest.fixture()
@@ -50,7 +66,16 @@ def isolated_database(tmp_path):
 
 
 @pytest.fixture()
-def mock_skypilot_config(tmp_path):
+def isolated_config_env(monkeypatch):
+    """Use the config sources selected by each test."""
+    for name in (skypilot_config.ENV_VAR_SKYPILOT_CONFIG,
+                 skypilot_config.ENV_VAR_GLOBAL_CONFIG,
+                 skypilot_config.ENV_VAR_PROJECT_CONFIG):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture()
+def mock_skypilot_config(tmp_path, isolated_config_env):
     config_content = """
 aws:
   labels:
@@ -76,7 +101,8 @@ def mock_global_user_state():
 
     def mock_add_or_update_user(user,
                                 allow_duplicate_name=True,
-                                return_user=False):
+                                return_user=False,
+                                allow_rename=False):
         if return_user:
             return True, mock_user
         return True
@@ -366,14 +392,14 @@ async def test_result_that_cannot_be_stored_fails_the_request(
 def _test_isolation_worker_fn(expected_env_a: str, expected_env_b: str,
                               expected_labels: dict, **kwargs):
     """Worker that verifies it sees the correct env vars and config overrides."""
-    # TEST_VAR_A: Should see the overridden value (not main process value)
-    assert os.environ.get('TEST_VAR_A') == expected_env_a, (
-        f"Expected TEST_VAR_A={expected_env_a}, got {os.environ.get('TEST_VAR_A')}"
+    # SKYPILOT_TEST_VAR_A: Should see the overridden value (not main process value)
+    assert os.environ.get('SKYPILOT_TEST_VAR_A') == expected_env_a, (
+        f"Expected SKYPILOT_TEST_VAR_A={expected_env_a}, got {os.environ.get('SKYPILOT_TEST_VAR_A')}"
     )
 
-    # TEST_VAR_B: Should see the new value set by this request
-    assert os.environ.get('TEST_VAR_B') == expected_env_b, (
-        f"Expected TEST_VAR_B={expected_env_b}, got {os.environ.get('TEST_VAR_B')}"
+    # SKYPILOT_TEST_VAR_B: Should see the new value set by this request
+    assert os.environ.get('SKYPILOT_TEST_VAR_B') == expected_env_b, (
+        f"Expected SKYPILOT_TEST_VAR_B={expected_env_b}, got {os.environ.get('SKYPILOT_TEST_VAR_B')}"
     )
 
     # Assert config override works - should see the overridden value, not the base.
@@ -434,8 +460,8 @@ async def test_execute_with_isolated_env_and_config(isolated_database,
             initializer=_subprocess_initializer,
             initargs=(db_path, log_path_prefix, mock_skypilot_config))
 
-    # Set TEST_VAR_A in main process that workers will override
-    os.environ['TEST_VAR_A'] = 'init'
+    # Set SKYPILOT_TEST_VAR_A in main process that workers will override
+    os.environ['SKYPILOT_TEST_VAR_A'] = 'init'
 
     # Capture main process state before spawning any workers to verify no leakage.
     env_before = dict(os.environ)
@@ -449,8 +475,8 @@ async def test_execute_with_isolated_env_and_config(isolated_database,
         }
         request_body = TestIsolationBody(
             env_vars={
-                'TEST_VAR_A': env_a,  # Override env var from main process
-                'TEST_VAR_B': env_b,  # New env var
+                'SKYPILOT_TEST_VAR_A': env_a,  # Override env var from main process
+                'SKYPILOT_TEST_VAR_B': env_b,  # New env var
                 constants.USER_ID_ENV_VAR: f'user-{request_id}',
                 constants.USER_ENV_VAR: f'user-{request_id}',
             },
@@ -466,6 +492,10 @@ async def test_execute_with_isolated_env_and_config(isolated_database,
             expected_env_b=env_b,
             expected_labels=expected_labels)
 
+        # These requests carry arbitrary SKYPILOT_ env overrides, which the
+        # worker only applies for a loopback request; stamp loopback so the
+        # isolation of those overrides is what is tested.
+        loopback.set_request_from_loopback(True)
         request = await executor.prepare_request_async(
             request_id=request_id,
             request_name='test.isolation',
@@ -526,7 +556,7 @@ async def test_execute_with_isolated_env_and_config(isolated_database,
         # Shutdown the executor if we created one
         if proc_executor is not None:
             proc_executor.shutdown()
-        os.environ.pop('TEST_VAR_A', None)
+        os.environ.pop('SKYPILOT_TEST_VAR_A', None)
 
 
 FAKE_FD_START = 100000
@@ -1548,9 +1578,15 @@ def test_override_env_skipped_for_daemon_request(stub_override_request_env_deps,
         assert os.environ['SKYPILOT_APISERVER_UUID'] == 'current-pod-uuid'
 
 
+@pytest.mark.parametrize('from_loopback, is_loopback', [(True, True),
+                                                        (None, True),
+                                                        (False, False)])
 def test_override_env_applied_for_client_request(stub_override_request_env_deps,
-                                                 monkeypatch):
-    """Regression guard: client requests must still have env_vars applied."""
+                                                 monkeypatch, from_loopback,
+                                                 is_loopback):
+    """A loopback request (including an unstamped body persisted before the
+    field existed) applies the client's SKYPILOT_ env vars; a remote request
+    does not apply server settings (here the pod memory limit)."""
     monkeypatch.setenv('SKYPILOT_POD_MEMORY_BYTES_LIMIT', str(300 * 1024**3))
 
     body = payloads.RequestBody(
@@ -1559,11 +1595,53 @@ def test_override_env_applied_for_client_request(stub_override_request_env_deps,
             constants.USER_ID_ENV_VAR: 'client-user-id',
             constants.USER_ENV_VAR: 'client-user',
         })
+    body.from_loopback = from_loopback
 
     with executor.override_request_env_and_config(
             body, request_id='not-a-daemon-uuid', request_name='sky.launch'):
-        assert os.environ['SKYPILOT_POD_MEMORY_BYTES_LIMIT'] == str(100 * 1024 *
-                                                                    1024)
+        expected = 100 * 1024 * 1024 if is_loopback else 300 * 1024**3
+        assert os.environ['SKYPILOT_POD_MEMORY_BYTES_LIMIT'] == str(expected)
+
+
+# A controller sends its job file's contents as the override.
+@pytest.mark.parametrize('override', [{}, {
+    'vast': {
+        'remote_identity': 'LOCAL_CREDENTIALS'
+    }
+}])
+def test_controller_launch_reads_its_job_config_as_server_config(
+        stub_override_request_env_deps, isolated_config_env, monkeypatch,
+        tmp_path, override):
+    """A consolidated controller's launch names its job's config file, which
+    loads as the whole config, server layer included: a job is checked when
+    it is submitted, not again against a server config changed since."""
+    server_file = tmp_path / 'server.yaml'
+    server_file.write_text('vast:\n  remote_identity: NO_UPLOAD\n')
+    job_file = tmp_path / 'job.yaml'
+    job_file.write_text('vast:\n  remote_identity: LOCAL_CREDENTIALS\n')
+    monkeypatch.setattr('sky.skypilot_config._GLOBAL_CONFIG_PATH',
+                        str(server_file))
+    monkeypatch.setenv(constants.ENV_VAR_IS_SKYPILOT_SERVER, 'true')
+    monkeypatch.setattr('sky.server.common.reload_for_new_request',
+                        lambda **kwargs: skypilot_config.reload_config())
+    body = payloads.RequestBody(env_vars={
+        skypilot_config.ENV_VAR_SKYPILOT_CONFIG: str(job_file),
+        constants.USER_ID_ENV_VAR: 'client-user-id',
+        constants.USER_ENV_VAR: 'client-user',
+    },
+                                override_skypilot_config=override,
+                                override_skypilot_config_path=None)
+    body.from_loopback = True
+    keys = ('remote_identity',)
+
+    with executor.override_request_env_and_config(
+            body, request_id='not-a-daemon-uuid', request_name='sky.launch'):
+        assert skypilot_config.get_nested(('vast',) + keys,
+                                          None) == 'LOCAL_CREDENTIALS'
+        server_value = skypilot_config.get_server_region_config('vast', keys)
+    assert server_value == 'LOCAL_CREDENTIALS'
+    assert skypilot_config._get_config_context().server_config is None  # pylint: disable=protected-access
+    skypilot_config.reload_config()
 
 
 @pytest.mark.parametrize('server_value', [None, '8'])
@@ -1780,6 +1858,7 @@ async def test_wrapper_releases_result_before_release_memory(
 
     monkeypatch.setattr(executor.common_utils, 'release_memory',
                         _check_release_memory)
+    monkeypatch.setattr(executor, '_rss_after_release', None)
     result_alive_at_rss_sample = []
 
     class _Process(executor.psutil.Process):
@@ -1800,6 +1879,177 @@ async def test_wrapper_releases_result_before_release_memory(
     assert requests_lib.get_request('result-released').get_return_value() == [
         'x' * 1024
     ]
+
+
+@pytest.mark.asyncio
+async def test_wrapper_request_peak_rss_ignores_window_peak(
+        isolated_database, reset_sigterm_gate, monkeypatch):
+    """A request's recorded peak uses the latest RSS sample, not the worker's
+    30 s window peak, which can hold an earlier request's spike."""
+    req = requests_lib.Request(request_id='peak-isolated',
+                               name='test',
+                               entrypoint=_result_entrypoint,
+                               request_body=payloads.RequestBody(),
+                               status=requests_lib.RequestStatus.PENDING,
+                               created_at=0.0,
+                               user_id='test-user')
+    assert await requests_lib.create_if_not_exists_async(req) is True
+    # An earlier request left a 64 GB spike in this worker's window peak.
+    spike = 64 * 1024 * 1024 * 1024
+    monkeypatch.setattr(executor.metrics_lib, 'peak_rss_bytes', spike)
+    monkeypatch.setattr(executor.metrics_lib, 'latest_rss_bytes', 0)
+    recorded = []
+    monkeypatch.setattr(
+        executor, '_record_memory_metrics',
+        lambda *args, **_: recorded.append(args[3]))  # args[3] is peak_rss.
+
+    executor._request_execution_wrapper('peak-isolated',
+                                        ignore_return_value=False)
+
+    assert len(recorded) == 1
+    assert recorded[0] < spike
+
+
+_MB = 1024 * 1024
+
+
+class _FakeProcess:
+
+    def __init__(self, rss: int):
+        self.rss = rss
+
+    def memory_info(self):
+        return mock.Mock(rss=self.rss)
+
+
+@pytest.fixture
+def release_memory_harness(monkeypatch):
+    """Fake RSS, count release_memory() calls, default threshold."""
+    monkeypatch.delenv(constants.ENV_VAR_SERVER_RELEASE_MEMORY_THRESHOLD_MB,
+                       raising=False)
+    executor._release_memory_threshold_bytes.cache_clear()
+    monkeypatch.setattr(executor, '_rss_after_release', None)
+    proc = _FakeProcess(rss=300 * _MB)
+    calls = []
+    monkeypatch.setattr(executor.common_utils, 'release_memory',
+                        lambda: calls.append(proc.rss))
+    yield proc, calls
+    executor._release_memory_threshold_bytes.cache_clear()
+
+
+def _releases(result: str) -> float:
+    return prom.REGISTRY.get_sample_value('sky_apiserver_memory_releases_total',
+                                          {'result': result}) or 0.0
+
+
+def test_release_memory_on_first_request(release_memory_harness):
+    proc, calls = release_memory_harness
+    released_before = _releases('released')
+
+    executor._maybe_release_memory(proc)
+
+    assert calls == [300 * _MB]
+    assert executor._rss_after_release == 300 * _MB
+    assert _releases('released') - released_before == 1
+
+
+def test_release_memory_skipped_below_threshold(release_memory_harness):
+    proc, calls = release_memory_harness
+    executor._maybe_release_memory(proc)
+    skipped_before = _releases('skipped')
+
+    proc.rss += 31 * _MB
+    executor._maybe_release_memory(proc)
+
+    assert calls == [300 * _MB]
+    assert _releases('skipped') - skipped_before == 1
+
+
+def test_release_memory_after_growth_across_requests(release_memory_harness):
+    proc, calls = release_memory_harness
+    executor._maybe_release_memory(proc)
+
+    for _ in range(3):
+        proc.rss += 11 * _MB
+        executor._maybe_release_memory(proc)
+
+    assert calls == [300 * _MB, 333 * _MB]
+
+
+def test_release_memory_measures_growth_from_rss_after_release(
+        release_memory_harness, monkeypatch):
+    proc, calls = release_memory_harness
+
+    def _release():
+        calls.append(proc.rss)
+        proc.rss -= 100 * _MB
+
+    monkeypatch.setattr(executor.common_utils, 'release_memory', _release)
+    proc.rss = 400 * _MB
+    executor._maybe_release_memory(proc)
+    assert executor._rss_after_release == 300 * _MB
+
+    proc.rss = 340 * _MB
+    executor._maybe_release_memory(proc)
+
+    assert calls == [400 * _MB, 340 * _MB]
+
+
+@pytest.mark.parametrize('value', ['0', '-5'])
+def test_release_memory_every_request_without_threshold(release_memory_harness,
+                                                        monkeypatch, value):
+    proc, calls = release_memory_harness
+    monkeypatch.setenv(constants.ENV_VAR_SERVER_RELEASE_MEMORY_THRESHOLD_MB,
+                       value)
+
+    for _ in range(3):
+        executor._maybe_release_memory(proc)
+
+    assert len(calls) == 3
+
+
+def test_release_memory_threshold_from_env(release_memory_harness, monkeypatch):
+    monkeypatch.setenv(constants.ENV_VAR_SERVER_RELEASE_MEMORY_THRESHOLD_MB,
+                       '0.5')
+    assert executor._release_memory_threshold_bytes() == 512 * 1024
+
+
+def test_release_memory_invalid_threshold_uses_default(release_memory_harness,
+                                                       monkeypatch):
+    monkeypatch.setenv(constants.ENV_VAR_SERVER_RELEASE_MEMORY_THRESHOLD_MB,
+                       'lots')
+    assert executor._release_memory_threshold_bytes() == (
+        constants.DEFAULT_RELEASE_MEMORY_THRESHOLD_MB * _MB)
+
+
+@pytest.mark.asyncio
+async def test_wrapper_clears_request_cache_when_release_is_skipped(
+        isolated_database, reset_sigterm_gate, monkeypatch):
+    req = requests_lib.Request(request_id='release-skipped',
+                               name='test',
+                               entrypoint=_result_entrypoint,
+                               request_body=payloads.RequestBody(),
+                               status=requests_lib.RequestStatus.PENDING,
+                               created_at=0.0,
+                               user_id='test-user')
+    assert await requests_lib.create_if_not_exists_async(req) is True
+    release_memory = mock.Mock()
+    clear_cache = mock.Mock()
+    monkeypatch.setattr(executor.common_utils, 'release_memory', release_memory)
+    monkeypatch.setattr(executor.annotations, 'clear_request_level_cache',
+                        clear_cache)
+    monkeypatch.setattr(executor, '_rss_after_release',
+                        executor.psutil.Process().memory_info().rss)
+    monkeypatch.setattr(executor, '_release_memory_threshold_bytes',
+                        lambda: 1024 * _MB)
+
+    executor._request_execution_wrapper('release-skipped',
+                                        ignore_return_value=False)
+
+    assert mock.call() in clear_cache.mock_calls
+    release_memory.assert_not_called()
+    assert requests_lib.get_request('release-skipped').status == (
+        requests_lib.RequestStatus.SUCCEEDED)
 
 
 def _install_gated_handler_in_worker():
@@ -2032,6 +2282,8 @@ def test_auth_and_request_executors_are_distinct():
         auth_executor = executor.get_auth_thread_executor()
         assert request_executor is not auth_executor
         assert request_executor.name != auth_executor.name
+        assert auth_executor.max_queued > 0
+        assert request_executor.max_queued == 0
         # Each getter still memoizes per process.
         assert executor.get_request_thread_executor() is request_executor
         assert executor.get_auth_thread_executor() is auth_executor
@@ -2255,3 +2507,1905 @@ def test_override_env_seeds_role_before_workspace_check(
         pass
 
     assert calls == [('seed', 'client-user-id'), ('workspace_check',)]
+
+
+def _sanitize(env_vars):
+    # These cases cover a loopback request on each kind of server.
+    return executor._sanitize_request_env_vars(env_vars, from_loopback=True)
+
+
+def test_sanitize_request_env_vars_reachable_server_drops_credentials():
+    """On a reachable/deployed server, credential and non-allowlisted vars go.
+
+    A client request must not be able to overlay KUBECONFIG (or any other
+    credential override, server-only var, or arbitrary env var) onto a server
+    that is reachable by other parties.
+    """
+    env_vars = {
+        # Legitimate task/user vars that must survive.
+        constants.USER_ID_ENV_VAR: 'client-user-id',
+        constants.USER_ENV_VAR: 'client-user',
+        'SKYPILOT_DEBUG': '1',
+        # Credential override: must be dropped on a reachable server.
+        'KUBECONFIG': '/tmp/attacker-kubeconfig.yaml',
+        # Server-only SKYPILOT_ vars: must be dropped even though SKYPILOT_.
+        constants.ENV_VAR_DB_CONNECTION_URI: 'postgresql://x',
+        timeline.TIMELINE_FILE_PATH_ENV_VAR: '/tmp/x',
+        f'{constants.SKYPILOT_SERVER_ENV_VAR_PREFIX}DEPLOY_MODE': '1',
+        # Arbitrary process env: must be dropped.
+        'LD_PRELOAD': '/tmp/evil.so',
+        'PATH': '/tmp/evil/bin',
+    }
+    with mock.patch('sky.server.common.should_enforce_mount_containment',
+                    return_value=True):
+        sanitized = _sanitize(env_vars)
+
+    assert sanitized == {
+        constants.USER_ID_ENV_VAR: 'client-user-id',
+        constants.USER_ENV_VAR: 'client-user',
+        'SKYPILOT_DEBUG': '1',
+    }
+
+
+def test_sanitize_request_env_vars_loopback_server_keeps_credentials():
+    """On a loopback single-user server, same-user credential overrides stay.
+
+    A loopback `sky api start` serves only the invoking user, so KUBECONFIG
+    and other credential overrides are same-user and allowed; server-only and
+    arbitrary vars are still dropped.
+    """
+    env_vars = {
+        constants.USER_ID_ENV_VAR: 'client-user-id',
+        constants.USER_ENV_VAR: 'client-user',
+        'KUBECONFIG': '/home/user/.kube/config',
+        'AWS_PROFILE': 'dev',
+        # Still dropped regardless of server mode.
+        constants.ENV_VAR_DB_CONNECTION_URI: 'postgresql://x',
+        f'{constants.SKYPILOT_SERVER_ENV_VAR_PREFIX}DEPLOY_MODE': '1',
+        'LD_PRELOAD': '/tmp/evil.so',
+    }
+    with mock.patch('sky.server.common.should_enforce_mount_containment',
+                    return_value=False):
+        sanitized = _sanitize(env_vars)
+
+    assert sanitized == {
+        constants.USER_ID_ENV_VAR: 'client-user-id',
+        constants.USER_ENV_VAR: 'client-user',
+        'KUBECONFIG': '/home/user/.kube/config',
+        'AWS_PROFILE': 'dev',
+    }
+
+
+# Server settings a client sends that a remote request must not apply.
+_SERVER_SETTING_ENV_VARS = {
+    'KUBECONFIG': '/tmp/uploaded-kubeconfig.yaml',
+    'AWS_PROFILE': 'other',
+    'SKYPILOT_CONFIG': '/tmp/uploaded-config.yaml',
+    'SKYPILOT_GLOBAL_CONFIG': '/tmp/uploaded-config.yaml',
+    'SKYPILOT_PROJECT_CONFIG': '/tmp/uploaded-config.yaml',
+    'SKYPILOT_ALLOW_ALL_KUBERNETES_CONTEXTS': 'true',
+    'SKYPILOT_ALL_KUBERNETES_CONTEXTS_INCLUDES_IN_CLUSTER': 'true',
+    'SKYPILOT_POD_MEMORY_GB_LIMIT': '1',
+    'SKYPILOT_FUTURE_SETTING': '1',
+    constants.OVERRIDE_CONSOLIDATION_MODE: 'true',
+    'LD_PRELOAD': '/tmp/x.so',
+}
+# What a remote client may set: identity and this request's logging.
+_REMOTE_CLIENT_ENV_VARS = {
+    constants.USER_ID_ENV_VAR: 'client-user-id',
+    constants.USER_ENV_VAR: 'client-user',
+    constants.CLIENT_USER_HASH_ENV_VAR: 'client-hash',
+    'SKYPILOT_CLIENT_TYPE': 'cli',
+    usage_constants.USAGE_RUN_ID_ENV_VAR: 'run-1',
+    'SKYPILOT_IS_FROM_DASHBOARD': 'true',
+    'SKYPILOT_DISABLE_USAGE_COLLECTION': '1',
+    'SKYPILOT_MINIMIZE_LOGGING': '0',
+    'SKYPILOT_SUPPRESS_SENSITIVE_LOG': '1',
+    'SKYPILOT_DEBUG': '1',
+}
+
+
+def test_remote_filter_classifies_every_sender_var(monkeypatch):
+    """Non-circular: drive the real client sender (request_body_env_vars) under
+    a remote-server setting, then the real server filter. Every var the sender
+    emits is either kept (identity/logging) or dropped (infra/config), the
+    server keeps nothing outside the allowlist, and a dangerous var that the
+    sender does emit (SKYPILOT_ALLOW_ALL_KUBERNETES_CONTEXTS) is dropped. A new
+    sender var that leaked past the filter without being allowlisted fails the
+    last assertion."""
+    monkeypatch.setattr('sky.server.common.is_api_server_local', lambda: False)
+    monkeypatch.setattr('sky.server.common.basic_auth_enabled', True)
+    monkeypatch.setattr('sky.server.common.client_user_hash', 'client-hash')
+    # A realistic remote client environment: allowlisted identity/logging vars
+    # plus a widening var the client can set and the server must ignore.
+    monkeypatch.setenv('SKYPILOT_DEBUG', '1')
+    monkeypatch.setenv('SKYPILOT_MINIMIZE_LOGGING', '0')
+    monkeypatch.setenv('SKYPILOT_SUPPRESS_SENSITIVE_LOG', '1')
+    monkeypatch.setenv('SKYPILOT_DISABLE_USAGE_COLLECTION', '1')
+    monkeypatch.setenv('SKYPILOT_ALLOW_ALL_KUBERNETES_CONTEXTS', 'true')
+
+    emitted = payloads.request_body_env_vars()
+    # The sender does forward the widening var (it is the server's job to drop
+    # it), so the filter is actually exercised on a dangerous input.
+    assert 'SKYPILOT_ALLOW_ALL_KUBERNETES_CONTEXTS' in emitted
+
+    kept = executor._sanitize_request_env_vars(emitted, from_loopback=False)
+
+    # Identity survives so the remote user is still recognized.
+    assert kept.get(constants.USER_ID_ENV_VAR)
+    assert kept.get(constants.USER_ENV_VAR)
+    # The widening var is dropped.
+    assert 'SKYPILOT_ALLOW_ALL_KUBERNETES_CONTEXTS' not in kept
+    # The server keeps nothing outside the allowlist, whatever the sender emits.
+    for key in kept:
+        assert key in executor._REMOTE_REQUEST_ENV_VARS, key
+
+
+@pytest.mark.parametrize('enforce_containment', [True, False])
+def test_remote_request_applies_only_allowlisted_env(
+        stub_override_request_env_deps, monkeypatch, enforce_containment):
+    """Through the real entry point: a remote request (no loopback stamp)
+    applies only the allowlist, whatever the containment setting."""
+    for key in _SERVER_SETTING_ENV_VARS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr('sky.server.common.should_enforce_mount_containment',
+                        lambda: enforce_containment)
+    body = payloads.RequestBody(env_vars={
+        **_SERVER_SETTING_ENV_VARS,
+        **_REMOTE_CLIENT_ENV_VARS
+    })
+    # A fresh body defaults to remote (fail closed): an unstamped future path
+    # must not be treated as loopback.
+    assert body.from_loopback is False
+
+    with executor.override_request_env_and_config(
+            body, request_id='not-a-daemon-uuid', request_name='sky.launch'):
+        for key in _SERVER_SETTING_ENV_VARS:
+            assert key not in os.environ, key
+        for key, value in _REMOTE_CLIENT_ENV_VARS.items():
+            assert os.environ[key] == value, key
+
+
+@pytest.mark.parametrize('enforce_containment', [True, False])
+def test_loopback_request_keeps_skypilot_env(stub_override_request_env_deps,
+                                             monkeypatch, enforce_containment):
+    """A loopback request (local server, or a controller with the job's
+    config snapshot in SKYPILOT_CONFIG) keeps SKYPILOT_ vars; credential vars
+    only when containment is off; other process env never."""
+    for key in _SERVER_SETTING_ENV_VARS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr('sky.server.common.should_enforce_mount_containment',
+                        lambda: enforce_containment)
+    body = payloads.RequestBody(env_vars={
+        **_SERVER_SETTING_ENV_VARS,
+        **_REMOTE_CLIENT_ENV_VARS
+    })
+    body.from_loopback = True
+
+    with executor.override_request_env_and_config(
+            body, request_id='not-a-daemon-uuid', request_name='sky.launch'):
+        assert os.environ['SKYPILOT_CONFIG'] == '/tmp/uploaded-config.yaml'
+        assert os.environ['SKYPILOT_FUTURE_SETTING'] == '1'
+        assert ('KUBECONFIG' in os.environ) is (not enforce_containment)
+        assert ('AWS_PROFILE' in os.environ) is (not enforce_containment)
+        assert 'LD_PRELOAD' not in os.environ
+        assert constants.OVERRIDE_CONSOLIDATION_MODE not in os.environ
+
+
+def test_stamp_overwrites_client_from_loopback():
+    """A client cannot claim loopback: the stamp comes from the dispatch
+    context, and outside a loopback request it is False."""
+    body = payloads.RequestBody(env_vars={
+        constants.USER_ID_ENV_VAR: 'abcd1234',
+        constants.USER_ENV_VAR: 'client-user',
+    },
+                                from_loopback=True)
+    executor.stamp_request_body(body, auth_user=None)
+    assert body.from_loopback is False
+
+    token = loopback._request_from_loopback.set(True)
+    try:
+        executor.stamp_request_body(body, auth_user=None)
+    finally:
+        loopback._request_from_loopback.reset(token)
+    assert body.from_loopback is True
+
+
+def _body_with_server_env(monkeypatch) -> payloads.RequestBody:
+    """A body built on the server: env_vars captured from os.environ."""
+    monkeypatch.setenv('SKYPILOT_UT_ENV_CANARY', 'server-canary')
+    monkeypatch.setenv(constants.ENV_VAR_DB_POOL_CONNECTION_URI,
+                       'postgresql://pool-secret')
+    body = payloads.RequestBody()
+    assert body.env_vars['SKYPILOT_UT_ENV_CANARY'] == 'server-canary'
+    body.env_vars.update(_REMOTE_CLIENT_ENV_VARS)
+    body.env_vars['SKYPILOT_SERVICE_ACCOUNT_TOKEN'] = 'client-token'
+    return body
+
+
+def test_stamp_keeps_only_remote_env_for_remote_request(monkeypatch):
+    body = _body_with_server_env(monkeypatch)
+    executor.stamp_request_body(body,
+                                auth_user=models.User(id='abcd1234',
+                                                      name='alice'))
+    assert body.from_loopback is False
+    assert set(body.env_vars) <= executor._REMOTE_REQUEST_ENV_VARS
+    assert body.env_vars[constants.USER_ID_ENV_VAR] == 'abcd1234'
+    assert body.env_vars[constants.USER_ENV_VAR] == 'alice'
+    assert body.env_vars['SKYPILOT_CLIENT_TYPE'] == 'cli'
+    for value in ('server-canary', 'postgresql://pool-secret', 'client-token'):
+        assert value not in body.model_dump_json()
+
+
+@pytest.mark.parametrize('enforce_containment', [True, False])
+def test_stamp_keeps_loopback_env(monkeypatch, enforce_containment):
+    monkeypatch.setattr('sky.server.common.should_enforce_mount_containment',
+                        lambda: enforce_containment)
+    monkeypatch.setenv('KUBECONFIG', '/tmp/local-kubeconfig')
+    body = _body_with_server_env(monkeypatch)
+    token = loopback._request_from_loopback.set(True)
+    try:
+        executor.stamp_request_body(body, auth_user=None)
+    finally:
+        loopback._request_from_loopback.reset(token)
+    assert body.from_loopback is True
+    assert body.env_vars['SKYPILOT_UT_ENV_CANARY'] == 'server-canary'
+    assert body.env_vars['SKYPILOT_SERVICE_ACCOUNT_TOKEN'] == 'client-token'
+    assert constants.ENV_VAR_DB_POOL_CONNECTION_URI not in body.env_vars
+    assert ('KUBECONFIG' in body.env_vars) is (not enforce_containment)
+
+
+def test_to_kwargs_drops_from_loopback():
+    body = payloads.RequestBody(env_vars={}, from_loopback=True)
+    assert 'from_loopback' not in body.to_kwargs()
+
+
+def test_old_pickle_body_is_treated_as_loopback(stub_override_request_env_deps,
+                                                monkeypatch):
+    """A body persisted before `from_loopback` existed has no such attribute,
+    so it keeps its pre-upgrade behavior: SKYPILOT_CONFIG survives, and an
+    in-flight controller launch resumed across an upgrade does not lose its
+    config snapshot. (A fresh body defaults to False/remote; only a genuinely
+    old pickle is attribute-less.)"""
+    monkeypatch.delenv('SKYPILOT_CONFIG', raising=False)
+    monkeypatch.setattr('sky.server.common.should_enforce_mount_containment',
+                        lambda: True)
+    body = payloads.RequestBody(
+        env_vars={
+            constants.USER_ID_ENV_VAR: 'client-user-id',
+            constants.USER_ENV_VAR: 'client-user',
+            'SKYPILOT_CONFIG': '/snapshot/config.yaml',
+        })
+    # Simulate an old pickle: the field is absent from __dict__, so a round
+    # trip restores a body without it and getattr falls back to None.
+    del body.__dict__['from_loopback']
+    body = pickle.loads(pickle.dumps(body))
+    assert getattr(body, 'from_loopback', None) is None
+
+    with executor.override_request_env_and_config(
+            body, request_id='not-a-daemon-uuid', request_name='sky.launch'):
+        assert os.environ['SKYPILOT_CONFIG'] == '/snapshot/config.yaml'
+
+
+@pytest.mark.parametrize('from_loopback', [True, False])
+def test_config_override_infra_keys_gated_through_entry_point(
+        stub_override_request_env_deps, isolated_config_env, monkeypatch,
+        tmp_path, from_loopback):
+    """Through the real entry point: a remote request cannot widen the three
+    infra keys the server allows, while a non-infra override still applies; a
+    loopback request layers both.
+
+    This drives the override_skypilot_config wiring in
+    override_request_env_and_config (the body's stamped from_loopback bit),
+    not override_skypilot_config directly. Reverting that wiring to the default
+    (from_loopback=True) must fail this test for the remote arm.
+    """
+    config_path = tmp_path / 'config.yaml'
+    config_path.write_text(
+        textwrap.dedent("""\
+            kubernetes:
+              allowed_contexts: [server-ctx]
+            ssh:
+              allowed_node_pools: [server-pool]
+            slurm:
+              allowed_clusters: [server-cluster]
+            """))
+    monkeypatch.setattr(skypilot_config, '_GLOBAL_CONFIG_PATH', config_path)
+    skypilot_config.reload_config()
+
+    body = payloads.RequestBody(env_vars={
+        constants.USER_ID_ENV_VAR: 'client-user-id',
+        constants.USER_ENV_VAR: 'client-user',
+    },
+                                override_skypilot_config={
+                                    'kubernetes': {
+                                        'allowed_contexts': 'all',
+                                        'provision_timeout': 123,
+                                    },
+                                    'ssh': {
+                                        'allowed_node_pools': ['other-pool']
+                                    },
+                                    'slurm': {
+                                        'allowed_clusters': 'all'
+                                    },
+                                })
+    body.from_loopback = from_loopback
+
+    with executor.override_request_env_and_config(
+            body, request_id='not-a-daemon-uuid', request_name='sky.launch'):
+        got = (
+            skypilot_config.get_nested(('kubernetes', 'allowed_contexts'),
+                                       None),
+            skypilot_config.get_nested(('ssh', 'allowed_node_pools'), None),
+            skypilot_config.get_nested(('slurm', 'allowed_clusters'), None),
+        )
+        # A non-infra key always layers, loopback or not.
+        assert skypilot_config.get_nested(('kubernetes', 'provision_timeout'),
+                                          None) == 123
+    if from_loopback:
+        assert got == ('all', ['other-pool'], 'all')
+    else:
+        assert got == (['server-ctx'], ['server-pool'], ['server-cluster'])
+
+
+class _InProcessBody(payloads.RequestBody):
+    value: str
+
+
+IN_PROCESS_CALLED = threading.Event()
+
+
+def _in_process_entrypoint(value: str):
+    IN_PROCESS_CALLED.set()
+    return {'value': value, 'user': os.environ.get(constants.USER_ID_ENV_VAR)}
+
+
+def _in_process_body() -> _InProcessBody:
+    loopback.set_request_from_loopback(True)
+    return _InProcessBody(value='v',
+                          env_vars={
+                              constants.USER_ID_ENV_VAR: 'user-1',
+                              constants.USER_ENV_VAR: 'user-1',
+                          })
+
+
+async def _prepare_in_process(request_id: str, func=_in_process_entrypoint):
+    return await executor.prepare_request_async(
+        request_id=request_id,
+        request_name='test.in_process',
+        request_body=_in_process_body(),
+        func=func,
+        schedule_type=requests_lib.ScheduleType.SHORT)
+
+
+@pytest.fixture()
+def in_process_env(isolated_database, mock_global_user_state,
+                   mock_skypilot_config, hijacked_sys_attrs, monkeypatch):
+    """Records queue puts; tests install their own execution policy."""
+    _reset_thread_executors()
+    monkeypatch.setattr(executor, '_execution_policy', None)
+    IN_PROCESS_CALLED.clear()
+    queue = mock.Mock()
+    queue.put_async = mock.AsyncMock()
+    monkeypatch.setattr(executor, '_get_queue', lambda schedule_type: queue)
+    yield queue
+    _reset_thread_executors()
+
+
+async def _wait_in_process_tasks():
+    await asyncio.wait_for(asyncio.gather(*list(executor._in_process_tasks)),
+                           timeout=10)
+    # A request thread can outlive its task (e.g. a cancelled request); it must
+    # finish before teardown restores os.environ, or its env restore leaks.
+    pool = executor._REQUEST_THREAD_EXECUTOR
+    deadline = time.monotonic() + 10
+    while (pool is not None and pool.running.get() > 0 and
+           time.monotonic() < deadline):
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_in_process_request_runs_in_process(in_process_env, monkeypatch):
+    """An in-process request finishes without polling."""
+    # Completion must not wait for the cancellation check.
+    monkeypatch.setattr(executor, '_COROUTINE_CANCEL_CHECK_INTERVAL_SECONDS',
+                        60)
+    request = await _prepare_in_process('in-process-ok')
+
+    await executor.schedule_prepared_request(request, in_process=True)
+    await _wait_in_process_tasks()
+
+    in_process_env.put_async.assert_not_called()
+    done = requests_lib.get_request('in-process-ok')
+    assert done is not None
+    assert done.status == requests_lib.RequestStatus.SUCCEEDED
+    assert done.get_return_value() == {'value': 'v', 'user': 'user-1'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('in_process,retryable,with_precondition', [
+    (False, False, False),
+    (True, True, False),
+    (True, False, True),
+])
+async def test_ineligible_request_is_queued(in_process_env, in_process,
+                                            retryable, with_precondition):
+    """Not in-process, retryable or preconditioned requests use the queue."""
+    request = await _prepare_in_process(
+        f'queued-{in_process}-{retryable}-{with_precondition}')
+    precondition = _AlwaysMetPrecondition(
+        request.request_id) if with_precondition else None
+    await executor.schedule_prepared_request(request,
+                                             precondition=precondition,
+                                             retryable=retryable,
+                                             in_process=in_process)
+    await asyncio.gather(*list(preconditions.background_tasks))
+
+    in_process_env.put_async.assert_awaited_once()
+    assert not executor._in_process_tasks
+    assert not IN_PROCESS_CALLED.is_set()
+
+
+@pytest.mark.asyncio
+async def test_in_process_request_queued_when_executor_full(
+        in_process_env, monkeypatch):
+    """A full request thread executor sends the request to the queue."""
+    monkeypatch.setattr(
+        executor, 'get_request_thread_executor',
+        lambda: threads.OnDemandThreadExecutor(name='full', max_workers=0))
+    request = await _prepare_in_process('in-process-full')
+
+    await executor.schedule_prepared_request(request, in_process=True)
+
+    in_process_env.put_async.assert_awaited_once()
+    assert not IN_PROCESS_CALLED.is_set()
+
+
+@pytest.mark.asyncio
+async def test_in_process_request_queued_when_submit_rejected(
+        in_process_env, monkeypatch):
+    """A thread executor that fills up before submit sends it to the queue."""
+
+    class _FullExecutor(concurrent.futures.Executor):
+
+        def check_available(self, borrow=False):
+            del borrow
+            return 0
+
+        def submit(self, fn, /, *args, **kwargs):
+            raise exceptions.ConcurrentWorkerExhaustedError('full')
+
+    monkeypatch.setattr(executor, 'get_request_thread_executor',
+                        lambda: _FullExecutor())
+    request = await _prepare_in_process('in-process-rejected')
+
+    await executor.schedule_prepared_request(request, in_process=True)
+    await _wait_in_process_tasks()
+
+    in_process_env.put_async.assert_awaited_once()
+    assert not IN_PROCESS_CALLED.is_set()
+    pending = requests_lib.get_request('in-process-rejected')
+    assert pending is not None
+    assert pending.status == requests_lib.RequestStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_in_process_request_cancelled_before_start_stays_cancelled(
+        in_process_env):
+    """A request cancelled before it starts never runs its entrypoint."""
+    request = await _prepare_in_process('in-process-cancelled')
+    assert await requests_lib.kill_request_async('in-process-cancelled')
+
+    await executor.schedule_prepared_request(request, in_process=True)
+    await _wait_in_process_tasks()
+
+    assert not IN_PROCESS_CALLED.is_set()
+    cancelled = requests_lib.get_request('in-process-cancelled')
+    assert cancelled is not None
+    assert cancelled.status == requests_lib.RequestStatus.CANCELLED
+    assert cancelled.get_return_value() is None
+
+
+ENTRYPOINT_STARTED = threading.Event()
+RELEASE_ENTRYPOINT = threading.Event()
+
+
+def _gated_in_process_entrypoint(value: str):
+    ENTRYPOINT_STARTED.set()
+    RELEASE_ENTRYPOINT.wait(5)
+    return value
+
+
+async def _start_gated_request(request_id: str):
+    ENTRYPOINT_STARTED.clear()
+    RELEASE_ENTRYPOINT.clear()
+    request = await _prepare_in_process(request_id,
+                                        func=_gated_in_process_entrypoint)
+    await executor.schedule_prepared_request(request, in_process=True)
+    assert await asyncio.get_running_loop().run_in_executor(
+        None, ENTRYPOINT_STARTED.wait, 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'check_interval,release_before_check',
+    [
+        # The cancellation poll sees CANCELLED while the request runs.
+        (0.05, False),
+        # The result is ready before any cancellation poll.
+        (60, True),
+    ])
+async def test_in_process_request_cancelled_while_running_stays_cancelled(
+        in_process_env, monkeypatch, check_interval, release_before_check):
+    """Cancelling a running in-process request keeps it CANCELLED."""
+    monkeypatch.setattr(executor, '_COROUTINE_CANCEL_CHECK_INTERVAL_SECONDS',
+                        check_interval)
+    await _start_gated_request('in-process-running')
+    assert await requests_lib.kill_request_async('in-process-running')
+    if release_before_check:
+        RELEASE_ENTRYPOINT.set()
+    else:
+        await asyncio.wait_for(
+            asyncio.gather(*list(executor._in_process_tasks)), timeout=10)
+        RELEASE_ENTRYPOINT.set()
+    await _wait_in_process_tasks()
+
+    cancelled = requests_lib.get_request('in-process-running')
+    assert cancelled is not None
+    assert cancelled.status == requests_lib.RequestStatus.CANCELLED
+    assert cancelled.get_return_value() is None
+
+
+@pytest.mark.asyncio
+async def test_in_process_request_queued_above_cap(in_process_env, monkeypatch):
+    """Requests beyond the per-process in-process cap use the queue."""
+    monkeypatch.setattr(executor, '_MAX_IN_PROCESS_REQUESTS', 1)
+    await _start_gated_request('in-process-holding')
+    second = await _prepare_in_process('in-process-over-cap')
+
+    await executor.schedule_prepared_request(second, in_process=True)
+
+    in_process_env.put_async.assert_awaited_once()
+    assert len(executor._in_process_tasks) == 1
+    RELEASE_ENTRYPOINT.set()
+    await _wait_in_process_tasks()
+    held = requests_lib.get_request('in-process-holding')
+    assert held is not None
+    assert held.status == requests_lib.RequestStatus.SUCCEEDED
+
+
+@pytest.mark.asyncio
+async def test_in_process_request_fails_when_claim_raises(
+        in_process_env, monkeypatch):
+    """A storage error while claiming the request marks it FAILED."""
+
+    async def _raise(*args, **kwargs):
+        del args, kwargs
+        raise RuntimeError('db down')
+
+    monkeypatch.setattr(requests_lib, 'transition_request_status_async', _raise)
+    request = await _prepare_in_process('in-process-claim-error')
+
+    await executor.schedule_prepared_request(request, in_process=True)
+    await _wait_in_process_tasks()
+
+    in_process_env.put_async.assert_not_called()
+    assert not IN_PROCESS_CALLED.is_set()
+    failed = requests_lib.get_request('in-process-claim-error')
+    assert failed is not None
+    assert failed.status == requests_lib.RequestStatus.FAILED
+
+
+@pytest.mark.asyncio
+async def test_in_process_request_cancelled_during_claim(
+        in_process_env, monkeypatch):
+    """Cancelling the task mid-claim ends CANCELLED once the claim commits."""
+    real_transition = requests_lib.transition_request_status_async
+    claim_started = asyncio.Event()
+    release_claim = asyncio.Event()
+
+    async def _slow_transition(*args, **kwargs):
+        claim_started.set()
+        await release_claim.wait()
+        return await real_transition(*args, **kwargs)
+
+    monkeypatch.setattr(requests_lib, 'transition_request_status_async',
+                        _slow_transition)
+    request = await _prepare_in_process('in-process-claim-cancel')
+    await executor.schedule_prepared_request(request, in_process=True)
+    await asyncio.wait_for(claim_started.wait(), timeout=5)
+    (task,) = executor._in_process_tasks
+    task.cancel()
+    await asyncio.sleep(0)
+    release_claim.set()
+    await _wait_in_process_tasks()
+
+    assert not IN_PROCESS_CALLED.is_set()
+    cancelled = requests_lib.get_request('in-process-claim-cancel')
+    assert cancelled is not None
+    assert cancelled.status == requests_lib.RequestStatus.CANCELLED
+
+
+def _request_to_schedule(
+        request_id: str,
+        func=_in_process_entrypoint) -> executor.RequestToSchedule:
+    body = _in_process_body()
+    user_id = executor.stamp_request_body(body, auth_user=None)
+    return executor.RequestToSchedule(
+        request_id=request_id,
+        request_name='sky.test.in_process',
+        request_body=body,
+        user_id=user_id,
+        func=func,
+        schedule_type=requests_lib.ScheduleType.SHORT,
+        request_cluster_name=None,
+        ignore_return_value=False)
+
+
+async def _schedule_with_policy(request_id: str, policy, **kwargs) -> None:
+    executor.set_execution_policy(policy)
+    await executor.schedule_request_async(
+        request_id=request_id,
+        request_name='test.in_process',
+        request_body=_in_process_body(),
+        func=_in_process_entrypoint,
+        schedule_type=requests_lib.ScheduleType.SHORT,
+        **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_policy_handled_request_writes_no_row(in_process_env):
+    """A request the policy handles is neither recorded nor queued."""
+    results = []
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+
+    async def policy(request):
+        assert request.request_name == 'sky.test.in_process'
+        assert request.user_id == 'user-1'
+        assert request.request_body.authenticated is False
+        results.append(await executor.run_request_inline(request, pool))
+        return executor.ExecutionMode.HANDLED
+
+    await _schedule_with_policy('handled', policy)
+    pool.shutdown(wait=True)
+
+    assert results == [{'value': 'v', 'user': 'user-1'}]
+    assert requests_lib.get_request('handled') is None
+    in_process_env.put_async.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_policy_sees_sanitized_env(in_process_env, monkeypatch):
+    """The policy may answer the request itself, so the env must already be
+    reduced to what a remote caller may see."""
+    monkeypatch.setenv('SKYPILOT_UT_ENV_CANARY', 'server-canary')
+    seen = []
+
+    async def policy(request):
+        seen.append(dict(request.request_body.env_vars))
+        return executor.ExecutionMode.HANDLED
+
+    executor.set_execution_policy(policy)
+    body = _InProcessBody(value='v')
+    assert 'SKYPILOT_UT_ENV_CANARY' in body.env_vars
+    token = loopback._request_from_loopback.set(False)
+    try:
+        await executor.schedule_request_async(
+            request_id='policy-env',
+            request_name='test.in_process',
+            request_body=body,
+            func=_in_process_entrypoint,
+            schedule_type=requests_lib.ScheduleType.SHORT,
+            auth_user=models.User(id='abcd1234', name='alice'))
+    finally:
+        loopback._request_from_loopback.reset(token)
+
+    (env,) = seen
+    assert set(env) <= executor._REMOTE_REQUEST_ENV_VARS
+    assert env[constants.USER_ID_ENV_VAR] == 'abcd1234'
+    assert 'server-canary' not in env.values()
+
+
+@pytest.mark.asyncio
+async def test_policy_in_process_request_runs_in_process(
+        in_process_env, monkeypatch):
+    """IN_PROCESS from the policy records the request and runs it here."""
+    monkeypatch.setattr(executor, '_COROUTINE_CANCEL_CHECK_INTERVAL_SECONDS',
+                        60)
+
+    async def policy(request):
+        del request
+        return executor.ExecutionMode.IN_PROCESS
+
+    await _schedule_with_policy('policy-in-process', policy)
+    await _wait_in_process_tasks()
+
+    in_process_env.put_async.assert_not_called()
+    done = requests_lib.get_request('policy-in-process')
+    assert done is not None
+    assert done.status == requests_lib.RequestStatus.SUCCEEDED
+    assert done.get_return_value() == {'value': 'v', 'user': 'user-1'}
+
+
+def _replacement_entrypoint(value: str):
+    return f'replaced-{value}'
+
+
+@pytest.mark.asyncio
+async def test_policy_replaced_entrypoint_is_recorded(in_process_env,
+                                                      monkeypatch):
+    """The entrypoint the policy sets is what the queued request runs."""
+
+    async def policy(request):
+        request.func = functools.partial(_replacement_entrypoint)
+        return executor.ExecutionMode.QUEUE
+
+    await _schedule_with_policy('policy-replaced', policy)
+
+    in_process_env.put_async.assert_awaited_once()
+    queued = requests_lib.get_request('policy-replaced')
+    assert queued is not None
+    assert queued.status == requests_lib.RequestStatus.PENDING
+    assert queued.entrypoint.func is _replacement_entrypoint
+    # Request listings name a wrapper without __name__ by its type.
+    assert queued.readable_encode().entrypoint == 'partial'
+    monkeypatch.setattr(global_user_state, 'get_all_users', lambda: [])
+    assert requests_lib.encode_requests([queued])[0].entrypoint == 'partial'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('retryable,with_precondition', [(True, False),
+                                                         (False, True)])
+async def test_policy_skipped_for_retryable_or_preconditioned(
+        in_process_env, retryable, with_precondition):
+    """Retryable and preconditioned requests are queued without the policy."""
+    policy = mock.AsyncMock(return_value=executor.ExecutionMode.HANDLED)
+    request_id = f'policy-skipped-{retryable}'
+    precondition = (_AlwaysMetPrecondition(request_id)
+                    if with_precondition else None)
+
+    await _schedule_with_policy(request_id,
+                                policy,
+                                retryable=retryable,
+                                precondition=precondition)
+    await asyncio.gather(*list(preconditions.background_tasks))
+
+    policy.assert_not_called()
+    in_process_env.put_async.assert_awaited_once()
+    assert requests_lib.get_request(request_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_policy_error_propagates_without_row(in_process_env):
+    """An exception from the policy reaches the caller; nothing is written."""
+
+    async def policy(request):
+        del request
+        raise RuntimeError('rejected')
+
+    with pytest.raises(RuntimeError, match='rejected'):
+        await _schedule_with_policy('policy-error', policy)
+
+    assert requests_lib.get_request('policy-error') is None
+    in_process_env.put_async.assert_not_called()
+
+
+def _failing_entrypoint(value: str):
+    raise ValueError(f'bad {value}')
+
+
+@pytest.mark.asyncio
+async def test_run_request_inline_raises_entrypoint_error(in_process_env):
+    """The entrypoint's error reaches the caller, whose context is kept."""
+    del in_process_env
+    caller_ctx = context.get()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    with pytest.raises(ValueError, match='bad v'):
+        await executor.run_request_inline(
+            _request_to_schedule('inline-error', _failing_entrypoint), pool)
+    pool.shutdown(wait=True)
+    assert context.get() is caller_ctx
+
+
+INLINE_CANCEL_OBSERVED = threading.Event()
+
+
+def _cancellable_entrypoint(value: str):
+    del value
+    ENTRYPOINT_STARTED.set()
+    ctx = context.get()
+    assert ctx is not None
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if ctx.is_canceled():
+            INLINE_CANCEL_OBSERVED.set()
+            return
+        time.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_run_request_inline_cancel_cancels_context(in_process_env):
+    """Cancelling the caller cancels the request context of the thread."""
+    del in_process_env
+    ENTRYPOINT_STARTED.clear()
+    INLINE_CANCEL_OBSERVED.clear()
+    caller_ctx = context.get()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    task = executor.run_request_inline(
+        _request_to_schedule('inline-cancel', _cancellable_entrypoint), pool)
+    assert await asyncio.get_running_loop().run_in_executor(
+        None, ENTRYPOINT_STARTED.wait, 5)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    pool.shutdown(wait=True)
+
+    assert INLINE_CANCEL_OBSERVED.is_set()
+    assert context.get() is caller_ctx
+
+
+@pytest.fixture()
+def counted_user_upsert(stub_override_request_env_deps, monkeypatch):
+    """Counts users-table upserts and role seeds of the override."""
+    upserts = []
+
+    def fake_add_or_update_user(user, return_user=False, **kwargs):
+        upserts.append((user.id, kwargs.get('allow_rename', False)))
+        return (True, user) if return_user else True
+
+    monkeypatch.setattr('sky.global_user_state.add_or_update_user',
+                        fake_add_or_update_user)
+    monkeypatch.setattr(executor, '_seed_role_if_missing', mock.Mock())
+    return upserts
+
+
+def _run_override_as_user(authenticated: bool) -> None:
+    body = payloads.RequestBody(env_vars={
+        constants.USER_ID_ENV_VAR: 'user-1',
+        constants.USER_ENV_VAR: 'alice',
+    },
+                                authenticated=authenticated)
+    with executor.override_request_env_and_config(
+            body, request_id='not-a-daemon-uuid', request_name='sky.status'):
+        pass
+
+
+def test_authenticated_request_skips_user_upsert(counted_user_upsert):
+    _run_override_as_user(authenticated=True)
+    assert not counted_user_upsert
+    executor._seed_role_if_missing.assert_not_called()
+
+
+def test_unauthenticated_request_upserts_user(counted_user_upsert):
+    _run_override_as_user(authenticated=False)
+    # The client chose the id, so a new name for it is a rename, allowed.
+    assert counted_user_upsert == [('user-1', True)]
+    executor._seed_role_if_missing.assert_called_once_with('user-1')
+
+
+def test_authenticated_request_reads_user_for_resolver(counted_user_upsert,
+                                                       monkeypatch):
+    monkeypatch.setattr(executor, '_should_apply_workspace_resolver',
+                        lambda *args: True)
+    resolved_for = []
+
+    def fake_resolve(user, action, pick_for_read):
+        del action, pick_for_read
+        resolved_for.append(user.preferred_workspace)
+        return mock.Mock(workspace=constants.SKYPILOT_DEFAULT_WORKSPACE,
+                         source='explicit')
+
+    monkeypatch.setattr('sky.workspaces.core.resolve_workspace_for_user',
+                        fake_resolve)
+    monkeypatch.setattr(
+        'sky.global_user_state.get_user',
+        mock.Mock(return_value=models.User(
+            id='user-1', name='alice', preferred_workspace='ws-2')))
+
+    _run_override_as_user(authenticated=True)
+
+    assert resolved_for == ['ws-2']
+    assert not counted_user_upsert
+
+
+def test_stamp_sets_authenticated_from_auth_user():
+    """A client cannot claim to be authenticated."""
+    body = payloads.RequestBody(env_vars={
+        constants.USER_ID_ENV_VAR: 'abcd1234',
+        constants.USER_ENV_VAR: 'client-user',
+    },
+                                authenticated=True)
+    executor.stamp_request_body(body, auth_user=None)
+    assert body.authenticated is False
+
+    executor.stamp_request_body(body,
+                                auth_user=models.User(id='abcd1234',
+                                                      name='alice'))
+    assert body.authenticated is True
+
+
+def test_to_kwargs_drops_authenticated():
+    body = payloads.RequestBody(env_vars={}, authenticated=True)
+    assert 'authenticated' not in body.to_kwargs()
+
+
+_CALLER_COUNTERS = (
+    metrics_utils.SKY_APISERVER_CALLER_CALLS_TOTAL,
+    metrics_utils.SKY_APISERVER_CALLER_EXECUTION_SECONDS_TOTAL,
+    metrics_utils.SKY_APISERVER_CALLER_STORED_RESULT_BYTES_TOTAL)
+
+
+@pytest.fixture()
+def caller_usage_enabled(monkeypatch):
+    monkeypatch.setattr(metrics_utils, 'METRICS_ENABLED', True)
+    monkeypatch.setattr(caller_usage, '_caller_names',
+                        caller_usage._Admitted(caller_usage.MAX_CALLER_NAMES))  # pylint: disable=protected-access
+    for counter in _CALLER_COUNTERS:
+        counter.clear()
+    yield
+    for counter in _CALLER_COUNTERS:
+        counter.clear()
+
+
+def _caller_sample(counter, **labels) -> float:
+    return sum(sample.value
+               for family in counter.collect()
+               for sample in family.samples
+               if sample.name.endswith('_total') and all(
+                   sample.labels.get(k) == v for k, v in labels.items()))
+
+
+@pytest.mark.asyncio
+async def test_caller_usage_of_a_queued_request(mock_fd_operations,
+                                                mock_global_user_state,
+                                                mock_skypilot_config,
+                                                caller_usage_enabled):
+    body = payloads.RequestBody()
+    body.env_vars[constants.USER_ENV_VAR] = 'alice'
+    req = requests_lib.Request(request_id='caller-usage-queued',
+                               name='test',
+                               entrypoint=_success_entrypoint,
+                               request_body=body,
+                               status=requests_lib.RequestStatus.PENDING,
+                               created_at=0.0,
+                               user_id='test-user')
+    await requests_lib.create_if_not_exists_async(req)
+
+    executor._request_execution_wrapper('caller-usage-queued',
+                                        ignore_return_value=False)
+
+    labels = dict(caller='alice', caller_id='test-user', name='test')
+    assert _caller_sample(metrics_utils.SKY_APISERVER_CALLER_CALLS_TOTAL,
+                          kind='long',
+                          **labels) == 1
+    assert _caller_sample(
+        metrics_utils.SKY_APISERVER_CALLER_STORED_RESULT_BYTES_TOTAL,
+        **labels) == len('"success"')
+
+
+@pytest.mark.asyncio
+async def test_caller_usage_of_an_in_process_request(in_process_env,
+                                                     caller_usage_enabled):
+    request = await _prepare_in_process('caller-usage-in-process')
+    await executor.schedule_prepared_request(request, in_process=True)
+    await _wait_in_process_tasks()
+
+    labels = dict(caller_id='user-1', name='sky.test.in_process')
+    assert _caller_sample(metrics_utils.SKY_APISERVER_CALLER_CALLS_TOTAL,
+                          kind='short',
+                          **labels) == 1
+    assert _caller_sample(
+        metrics_utils.SKY_APISERVER_CALLER_STORED_RESULT_BYTES_TOTAL, **
+        labels) > 0
+
+
+@pytest.mark.asyncio
+async def test_caller_usage_of_an_inline_request(in_process_env,
+                                                 caller_usage_enabled):
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+
+    async def policy(request):
+        await executor.run_request_inline(request, pool)
+        return executor.ExecutionMode.HANDLED
+
+    await _schedule_with_policy('caller-usage-inline', policy)
+    pool.shutdown(wait=True)
+
+    assert _caller_sample(metrics_utils.SKY_APISERVER_CALLER_CALLS_TOTAL,
+                          caller_id='user-1',
+                          name='sky.test.in_process',
+                          kind='sync') == 1
+    assert _caller_sample(
+        metrics_utils.SKY_APISERVER_CALLER_STORED_RESULT_BYTES_TOTAL) == 0
+
+
+@pytest.mark.parametrize(
+    'flag,db_uri,pool_hostport,expected',
+    [
+        (None, None, None, False),
+        ('0', None, None, False),
+        # SQLite: no database connections to run out of.
+        ('1', None, None, True),
+        ('true', None, None, True),
+        # Postgres without a pooler: workers start on demand.
+        ('1', 'postgresql://u:p@db:5432/sky', None, False),
+        # Postgres behind a pooler.
+        ('1', 'postgresql://u:p@db:5432/sky', '127.0.0.1:6432', True),
+        ('1', 'postgresql://u:p@db:5432/sky', 'uri', True),
+        ('0', 'postgresql://u:p@db:5432/sky', '127.0.0.1:6432', False),
+    ])
+def test_eager_workers_enabled(monkeypatch, flag, db_uri, pool_hostport,
+                               expected):
+    """Warm start needs the flag, and on Postgres also a connection pooler."""
+    env = {
+        'SKYPILOT_EAGER_EXECUTOR_WORKERS': flag,
+        constants.ENV_VAR_DB_CONNECTION_URI: db_uri,
+        # 'uri' sets the pooler connection URI instead of the host:port.
+        constants.ENV_VAR_DB_POOL_HOSTPORT:
+            (None if pool_hostport == 'uri' else pool_hostport),
+        constants.ENV_VAR_DB_POOL_CONNECTION_URI:
+            ('postgresql://u:p@pooler:6432/sky'
+             if pool_hostport == 'uri' else None),
+    }
+    for name, value in env.items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    executor.eager_workers_enabled.cache_clear()
+    try:
+        assert executor.eager_workers_enabled() is expected
+    finally:
+        executor.eager_workers_enabled.cache_clear()
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+def test_request_worker_passes_eager_workers_flag(monkeypatch, enabled):
+    """RequestWorker passes eager_workers_enabled() to its pool."""
+    monkeypatch.setattr(executor, 'eager_workers_enabled', lambda: enabled)
+    captured = {}
+
+    class FakeExecutor:
+
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def shutdown(self):
+            pass
+
+    monkeypatch.setattr(executor.process, 'BurstableExecutor', FakeExecutor)
+    monkeypatch.setattr(executor, '_get_queue',
+                        lambda schedule_type: mock.Mock())
+    worker = executor.RequestWorker(
+        schedule_type=requests_lib.ScheduleType.SHORT,
+        config=server_config.WorkerConfig(garanteed_parallelism=2,
+                                          burstable_parallelism=0,
+                                          num_db_connections_per_worker=0))
+    worker._cancel_event.set()
+    # Run off the main thread so run() leaves signal handlers and the
+    # process title alone.
+    thread = threading.Thread(target=worker.run)
+    thread.start()
+    thread.join(timeout=30)
+    assert not thread.is_alive()
+    assert captured['warm_start'] is enabled
+    assert captured['name'] == requests_lib.ScheduleType.SHORT.value
+    assert captured['sigterm_handler'] is executor._gated_sigterm_handler
+
+
+@pytest.mark.parametrize('sizing,warns', [(None, True), ('1', False)])
+def test_eager_workers_warns_without_memory_aware_sizing(
+        monkeypatch, sizing, warns):
+    """Warm start stays on, but warns when memory-aware sizing is off, and
+    only then."""
+    monkeypatch.setenv('SKYPILOT_EAGER_EXECUTOR_WORKERS', '1')
+    if sizing is None:
+        monkeypatch.delenv('SKYPILOT_MEMORY_AWARE_WORKER_SIZING', raising=False)
+    else:
+        monkeypatch.setenv('SKYPILOT_MEMORY_AWARE_WORKER_SIZING', sizing)
+    monkeypatch.delenv(constants.ENV_VAR_DB_CONNECTION_URI, raising=False)
+    warnings = []
+    monkeypatch.setattr(executor.logger, 'warning', warnings.append)
+    executor.eager_workers_enabled.cache_clear()
+    try:
+        assert executor.eager_workers_enabled() is True
+        assert any('SKYPILOT_MEMORY_AWARE_WORKER_SIZING' in w
+                   for w in warnings) is warns
+    finally:
+        executor.eager_workers_enabled.cache_clear()
+
+
+def _client_body(active_workspace=None):
+    overrides = ({} if active_workspace is None else {
+        'active_workspace': active_workspace
+    })
+    return payloads.RequestBody(env_vars={
+        constants.USER_ID_ENV_VAR: 'abcd1234',
+        constants.USER_ENV_VAR: 'alice',
+    },
+                                override_skypilot_config=overrides)
+
+
+@pytest.fixture
+def server_workspaces(monkeypatch):
+    """The server defines a workspace the caller is not in, and team-b."""
+    real_get_nested = skypilot_config.get_nested
+
+    def get_nested(keys, default_value, override_configs=None):
+        if keys == ('workspaces',):
+            return {'someone-elses': {'private': True}, 'team-b': {}}
+        return real_get_nested(keys, default_value, override_configs)
+
+    monkeypatch.setattr(skypilot_config, 'get_nested', get_nested)
+
+
+def test_stamp_writes_active_workspace_for_workspace_independent_requests(
+        monkeypatch):
+    """For a workspace-independent request the server writes the request's
+    `active_workspace` last: the scheduling code's choice, or the default.
+    Other requests keep the client's value."""
+    alice = models.User(id='abcd1234', name='alice')
+    access = {'value': workspace_constants.WORKSPACE_ACTION_WRITE}
+    monkeypatch.setattr(executor.workspace_access,
+                        'for_current_request',
+                        lambda skip_workspace_check=False: access['value'])
+
+    body = _client_body('someone-elses')
+    executor.stamp_request_body(body,
+                                auth_user=alice,
+                                active_workspace='team-b')
+    assert body.override_skypilot_config['active_workspace'] == 'someone-elses'
+
+    access['value'] = workspace_constants.WORKSPACE_ACTION_NONE
+    body = _client_body('someone-elses')
+    executor.stamp_request_body(body,
+                                auth_user=alice,
+                                active_workspace='team-b')
+    assert body.override_skypilot_config['active_workspace'] == 'team-b'
+
+    body = _client_body('someone-elses')
+    executor.stamp_request_body(body, auth_user=alice)
+    assert (body.override_skypilot_config['active_workspace'] ==
+            constants.SKYPILOT_DEFAULT_WORKSPACE)
+
+
+@pytest.mark.parametrize('chosen, expected', [
+    ('team-b', 'team-b'),
+    ('deleted-workspace', constants.SKYPILOT_DEFAULT_WORKSPACE),
+    (None, constants.SKYPILOT_DEFAULT_WORKSPACE),
+])
+def test_workspace_independent_request_skips_the_workspace_step(
+        stub_override_request_env_deps, server_workspaces, monkeypatch, chosen,
+        expected):
+    """Stamped workspace-independent, the request is not checked against the
+    caller's workspaces and runs in the workspace the server wrote, or the
+    default if that one no longer exists; never the one the client named."""
+    checks = []
+    monkeypatch.setattr(
+        'sky.workspaces.core.reject_request_for_unauthorized_workspace',
+        lambda *args, **kwargs: checks.append('check'))
+    monkeypatch.setattr('sky.workspaces.core.resolve_workspace_for_user',
+                        lambda *args, **kwargs: checks.append('resolve'))
+    monkeypatch.setattr(executor.workspace_access,
+                        'for_current_request',
+                        lambda skip_workspace_check=False: workspace_constants.
+                        WORKSPACE_ACTION_NONE)
+    body = _client_body('someone-elses')
+    executor.stamp_request_body(body,
+                                auth_user=models.User(id='abcd1234',
+                                                      name='alice'),
+                                active_workspace=chosen)
+    with executor.override_request_env_and_config(
+            body,
+            request_id='not-a-daemon-uuid',
+            request_name='plugins.node_cordon'):
+        active = skypilot_config.get_active_workspace()
+    assert checks == []
+    assert active == expected
+
+
+def test_other_requests_still_get_the_workspace_check(
+        stub_override_request_env_deps, monkeypatch):
+    checks = []
+    monkeypatch.setattr(
+        'sky.workspaces.core.reject_request_for_unauthorized_workspace',
+        lambda *args, **kwargs: checks.append(args[1]))
+    body = payloads.RequestBody(
+        env_vars={
+            constants.USER_ID_ENV_VAR: 'client-user-id',
+            constants.USER_ENV_VAR: 'client-user',
+        })
+    body.workspace_access = workspace_constants.WORKSPACE_ACTION_WRITE
+    with executor.override_request_env_and_config(
+            body, request_id='not-a-daemon-uuid', request_name='sky.launch'):
+        pass
+    assert checks == [workspace_constants.WORKSPACE_ACTION_WRITE]
+
+
+def test_other_requests_naming_a_deleted_workspace_still_fail(
+        stub_override_request_env_deps):
+    body = payloads.RequestBody(
+        env_vars={
+            constants.USER_ID_ENV_VAR: 'client-user-id',
+            constants.USER_ENV_VAR: 'client-user',
+        },
+        override_skypilot_config={'active_workspace': 'deleted-workspace'})
+    body.workspace_access = workspace_constants.WORKSPACE_ACTION_WRITE
+    with pytest.raises(ValueError, match='does not exist'):
+        with executor.override_request_env_and_config(
+                body, request_id='not-a-daemon-uuid',
+                request_name='sky.launch'):
+            pass
+
+
+def test_stamp_never_lets_an_unauthenticated_caller_skip(monkeypatch):
+    """A client-asserted user id (no authenticated user) never skips the
+    workspace check, even if a skip was computed, and its workspace stays."""
+    seen = []
+
+    def classify(skip_workspace_check=False):
+        seen.append(skip_workspace_check)
+        return workspace_constants.WORKSPACE_ACTION_WRITE
+
+    monkeypatch.setattr(executor.workspace_access, 'for_current_request',
+                        classify)
+    body = _client_body('someone-elses')
+    body.env_vars[constants.USER_ID_ENV_VAR] = 'abcd1234'
+    executor.stamp_request_body(body,
+                                auth_user=None,
+                                active_workspace='team-b',
+                                skip_workspace_check=True)
+    assert seen == [False]
+    assert body.workspace_access == workspace_constants.WORKSPACE_ACTION_WRITE
+    assert body.override_skypilot_config['active_workspace'] == 'someone-elses'
+
+
+@pytest.fixture
+def plugin_endpoint():
+    """Records a plugin endpoint for one test and restores the previous value
+    afterwards, so later tests on the same worker never see it."""
+    token = executor.workspace_access._request_endpoint.set(  # pylint: disable=protected-access
+        ('/plugins/api/x/op', 'POST'))
+    yield
+    executor.workspace_access._request_endpoint.reset(token)  # pylint: disable=protected-access
+
+
+class TestMaySkipWorkspaceCheck:
+    """Only for delegated endpoints: reuses the RBAC check's decision, or
+    decides on the auth executor under the auth deadline. Only a definite
+    answer is used; a delegated request that gets none fails."""
+
+    _ALICE = models.User(id='abcd1234', name='alice')
+
+    @pytest.fixture
+    def service(self, monkeypatch, plugin_endpoint):
+        del plugin_endpoint
+        service = mock.Mock()
+        service.is_workspace_independent_endpoint.return_value = True
+        service.may_skip_workspace_check.return_value = True
+        monkeypatch.setattr(executor.permission, 'permission_service', service)
+        return service
+
+    @pytest.fixture(autouse=True)
+    def no_recorded_decision(self):
+        """Each test starts without an RBAC decision, and leaves none."""
+        var = executor.workspace_access._skip_decision  # pylint: disable=protected-access
+        token = var.set(None)
+        yield
+        var.reset(token)
+
+    def _decide(self, auth_user):
+        return asyncio.run(executor._may_skip_workspace_check(auth_user))  # pylint: disable=protected-access
+
+    def test_holder_skips_and_the_check_runs_off_the_event_loop(self, service):
+        threads = []
+
+        def may_skip(user_id, path, method):
+            threads.append(threading.current_thread())
+            return (user_id, path, method) == ('abcd1234', '/plugins/api/x/op',
+                                               'POST')
+
+        service.may_skip_workspace_check.side_effect = may_skip
+        assert self._decide(self._ALICE) is True
+        assert threads and threads[0] is not threading.main_thread()
+
+    def test_unauthenticated_never_asks(self, service):
+        assert self._decide(None) is False
+        service.may_skip_workspace_check.assert_not_called()
+
+    def test_other_endpoints_never_ask(self, service):
+        service.is_workspace_independent_endpoint.return_value = False
+        assert self._decide(self._ALICE) is False
+        service.may_skip_workspace_check.assert_not_called()
+
+    def test_other_endpoints_ignore_an_undecided_record(self, service):
+        service.is_workspace_independent_endpoint.return_value = False
+        executor.workspace_access.record_skip_decision('abcd1234',
+                                                       '/plugins/api/x/op',
+                                                       'POST', None)
+        assert self._decide(self._ALICE) is False
+        service.may_skip_workspace_check.assert_not_called()
+
+    def test_outside_an_endpoint_never_asks(self, service):
+        executor.workspace_access._request_endpoint.set(None)  # pylint: disable=protected-access
+        assert self._decide(self._ALICE) is False
+        service.may_skip_workspace_check.assert_not_called()
+
+    @pytest.mark.parametrize('answer', [False, 'yes'])
+    def test_a_definite_no_keeps_the_check(self, service, answer):
+        service.may_skip_workspace_check.return_value = answer
+        assert self._decide(self._ALICE) is False
+
+    def test_an_error_keeps_the_check(self, service):
+        service.may_skip_workspace_check.side_effect = RuntimeError('down')
+        assert self._decide(self._ALICE) is False
+
+    def test_a_late_answer_keeps_the_check(self, service, monkeypatch):
+        monkeypatch.setattr(executor.db_utils, 'get_auth_db_timeout_seconds',
+                            lambda: 0.01)
+        release = threading.Event()
+        returned = threading.Event()
+
+        def may_skip(*args):
+            del args
+            release.wait()
+            returned.set()
+            return True
+
+        service.may_skip_workspace_check.side_effect = may_skip
+        try:
+            assert self._decide(self._ALICE) is False
+        finally:
+            release.set()
+            # Hand the auth executor thread back before the next test.
+            assert returned.wait(timeout=10)
+
+    @pytest.mark.parametrize('recorded', [True, False])
+    def test_the_rbac_decision_is_reused(self, service, recorded):
+        executor.workspace_access.record_skip_decision('abcd1234',
+                                                       '/plugins/api/x/op',
+                                                       'POST', recorded)
+        assert self._decide(self._ALICE) is recorded
+        service.may_skip_workspace_check.assert_not_called()
+
+    def test_an_undecided_rbac_decision_keeps_the_check(self, service):
+        executor.workspace_access.record_skip_decision('abcd1234',
+                                                       '/plugins/api/x/op',
+                                                       'POST', None)
+        assert self._decide(self._ALICE) is False
+        service.may_skip_workspace_check.assert_not_called()
+
+    @pytest.mark.parametrize('recorded_for', [
+        ('someone-else', '/plugins/api/x/op', 'POST'),
+        ('abcd1234', '/plugins/api/x/other', 'POST'),
+        ('abcd1234', '/plugins/api/x/op', 'GET'),
+    ])
+    def test_a_decision_for_another_request_is_not_reused(
+            self, service, recorded_for):
+        executor.workspace_access.record_skip_decision(*recorded_for, True)
+        service.may_skip_workspace_check.return_value = False
+        assert self._decide(self._ALICE) is False
+        service.may_skip_workspace_check.assert_called_once_with(
+            'abcd1234', '/plugins/api/x/op', 'POST')
+
+
+def test_stamp_request_body_async_decides_the_skip_then_stamps(
+        monkeypatch, plugin_endpoint):
+    """The skip decided off the event loop is what the stamp uses, together
+    with the scheduling code's workspace."""
+    decided = []
+
+    async def may_skip(auth_user):
+        decided.append(auth_user.id)
+        return True
+
+    del plugin_endpoint
+    monkeypatch.setattr(executor, '_may_skip_workspace_check', may_skip)
+    alice = models.User(id='abcd1234', name='alice')
+    body = _client_body('someone-elses')
+    user_id = asyncio.run(
+        executor._stamp_request_body_async(body, alice, False, 'team-b'))  # pylint: disable=protected-access
+    assert user_id == 'abcd1234'
+    assert decided == ['abcd1234']
+    assert body.workspace_access == workspace_constants.WORKSPACE_ACTION_NONE
+    assert body.override_skypilot_config['active_workspace'] == 'team-b'
+
+
+class _Stamped(Exception):
+    pass
+
+
+@pytest.mark.parametrize('entry', ['prepare', 'schedule'])
+def test_both_scheduling_paths_stamp_through_the_skip_decision(
+        monkeypatch, entry):
+    """`prepare_request_async` and `schedule_request_async` both stamp via
+    `_stamp_request_body_async`, passing the caller and the workspace."""
+    seen = []
+
+    async def stamp(request_body, auth_user, is_skypilot_system,
+                    active_workspace):
+        seen.append((auth_user.id, is_skypilot_system, active_workspace))
+        raise _Stamped()
+
+    monkeypatch.setattr(executor, '_stamp_request_body_async', stamp)
+    alice = models.User(id='abcd1234', name='alice')
+    kwargs = dict(request_id='r',
+                  request_name='plugins.op',
+                  request_body=_client_body(),
+                  func=lambda: None,
+                  auth_user=alice,
+                  active_workspace='team-b')
+    call = (executor.prepare_request_async
+            if entry == 'prepare' else executor.schedule_request_async)
+    with pytest.raises(_Stamped):
+        asyncio.run(call(**kwargs))
+    assert seen == [('abcd1234', False, 'team-b')]
+
+
+class _BreakablePool:
+    """Hands out futures that the test fails, as a broken worker pool does."""
+
+    def __init__(self):
+        self.futures: List[concurrent.futures.Future] = []
+
+    def submit_until_success(self, fn, *args, **kwargs):
+        del fn, args, kwargs
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        self.futures.append(fut)
+        return fut
+
+
+class _SingleItemQueue:
+
+    def __init__(self, item):
+        self._item = item
+
+    def get(self):
+        item, self._item = self._item, None
+        return item
+
+
+@pytest.mark.parametrize('recreated', [False, True])
+def test_broken_pool_spares_a_recreated_request(pause_harness, monkeypatch,
+                                                recreated):
+    """A broken pool fails and re-queues only the row its run started from.
+
+    Another API server sharing the request table can take over a request
+    while it still runs here and create its row again under the same id
+    (internal daemons are handed over this way during a rolling update).
+    When this server's pool then breaks, failing that row would mark the
+    other server's live run FAILED, and re-queueing it would start a second
+    copy.
+    """
+    monitors = []
+    real_thread = executor.threading.Thread
+
+    def _thread_factory(*args, **kwargs):
+        if kwargs.get('target') == pause_harness.worker.handle_task_result:
+            monitors.append(kwargs['args'])
+            return mock.Mock()
+        return real_thread(*args, **kwargs)
+
+    monkeypatch.setattr(executor.threading, 'Thread', _thread_factory)
+    request_id = pause_harness.request_id
+    request_element = (request_id, False, True)
+    pool = _BreakablePool()
+
+    pause_harness.worker.process_request(pool,
+                                         _SingleItemQueue(request_element))
+    assert len(pool.futures) == 1 and len(monitors) == 1
+
+    if recreated:
+        # The other server's row: same id, later created_at, running there.
+        with requests_lib.update_request(request_id) as request_task:
+            assert request_task is not None
+            request_task.created_at += 60
+    pool.futures[0].set_exception(
+        concurrent.futures.process.BrokenProcessPool('worker died'))
+    pause_harness.worker.handle_task_result(*monitors[0])
+
+    request = requests_lib.get_request(request_id)
+    assert request is not None
+    if recreated:
+        assert request.status == requests_lib.RequestStatus.RUNNING
+        assert request.get_error() is None
+        assert pause_harness.queue_items == []
+    else:
+        assert request.status == requests_lib.RequestStatus.FAILED
+        assert pause_harness.queue_items == [request_element]
+
+
+def test_sanitize_request_env_vars_drops_malformed_usage_values():
+    """A remote usage-attribution value off its real-client shape is dropped,
+    not forwarded: it could otherwise reach a shell on a cluster (the run id
+    is echoed into a file at first provision)."""
+    good = {
+        usage_constants.USAGE_RUN_ID_ENV_VAR: str(uuid.uuid4()),
+        constants.CLIENT_USER_HASH_ENV_VAR: 'abcd1234',
+        'SKYPILOT_CLIENT_TYPE': 'enterprise-autoupgrade',
+    }
+    assert executor._sanitize_request_env_vars(dict(good),
+                                               from_loopback=False) == good
+    for key in good:
+        for bad in ['x$(touch m)', 'a`id`', "a'b", 'a b', '', '-n']:
+            assert executor._sanitize_request_env_vars(
+                {key: bad}, from_loopback=False) == {}, (key, bad)
+    # The username is not charset-restricted: emails and spaces are legit.
+    user = {constants.USER_ENV_VAR: 'Alice Smith@example.com'}
+    assert executor._sanitize_request_env_vars(dict(user),
+                                               from_loopback=False) == user
+
+
+def test_sanitize_request_env_vars_rejects_control_chars():
+    """A non-loopback request must not forward an allowlisted env value that
+    contains a control character: it could inject extra keys into the
+    controller task's YAML `envs:` block."""
+    user_key = executor.constants.USER_ENV_VAR
+    # A clean allowlisted value passes through.
+    assert executor._sanitize_request_env_vars({user_key: 'alice'},
+                                               from_loopback=False) == {
+                                                   user_key: 'alice'
+                                               }
+    # A control character in an allowlisted value is rejected.
+    for bad in ['bob\nINJECTED: x', 'a\tb', 'a\x00b', 'a\rb']:
+        with pytest.raises(ValueError):
+            executor._sanitize_request_env_vars({user_key: bad},
+                                                from_loopback=False)
+    # A non-allowlisted key is dropped before the check, not raised on.
+    assert executor._sanitize_request_env_vars({'RANDOM_KEY': 'x\ny'},
+                                               from_loopback=False) == {}
+
+
+def _failing_queue(*outcomes):
+    """A queue whose get() raises BrokenPipeError for each 'fail' outcome."""
+    queue = mock.Mock()
+    queue.get.side_effect = [
+        BrokenPipeError('queue manager is gone') if o == 'fail' else None
+        for o in outcomes
+    ]
+    return queue
+
+
+@pytest.fixture()
+def no_backoff_jitter(monkeypatch):
+    """Pins Backoff's jitter to zero so the wait sequence is exact."""
+    monkeypatch.setattr(common_utils.Backoff, 'JITTER', 0)
+
+
+def test_worker_backs_off_with_growing_waits_on_persistent_error(
+        pause_harness, no_backoff_jitter, monkeypatch):
+    """A dead queue makes the worker wait longer after each failed turn."""
+    worker = pause_harness.worker
+    waits = []
+    monkeypatch.setattr(
+        worker._cancel_event,  # pylint: disable=protected-access
+        'wait',
+        lambda timeout=None: waits.append(timeout))
+    queue = _failing_queue(*['fail'] * 12)
+    for _ in range(12):
+        worker.process_request(mock.Mock(), queue)
+
+    # 0.1 s, multiplied by 1.6 each turn, capped at 5 s.
+    assert waits == pytest.approx([min(0.1 * 1.6**i, 5.0) for i in range(12)])
+
+
+def test_worker_backoff_wait_is_capped_after_jitter(pause_harness, monkeypatch):
+    """A jittered backoff above the cap still waits only five seconds."""
+    worker = pause_harness.worker
+    waits = []
+    monkeypatch.setattr(
+        worker._cancel_event,  # pylint: disable=protected-access
+        'wait',
+        lambda timeout=None: waits.append(timeout))
+    monkeypatch.setattr(
+        worker._backoff,  # pylint: disable=protected-access
+        'current_backoff',
+        lambda: 7.0)
+    worker.process_request(mock.Mock(), _failing_queue('fail'))
+
+    assert waits == [5.0]
+
+
+def test_worker_backoff_resets_after_a_clean_turn(pause_harness,
+                                                  no_backoff_jitter,
+                                                  monkeypatch):
+    """A turn that raises nothing resets the wait to its initial value."""
+    worker = pause_harness.worker
+    waits = []
+    monkeypatch.setattr(
+        worker._cancel_event,  # pylint: disable=protected-access
+        'wait',
+        lambda timeout=None: waits.append(timeout))
+    queue = _failing_queue(*['fail'] * 8, 'ok', 'fail')
+    for _ in range(10):
+        worker.process_request(mock.Mock(), queue)
+
+    assert len(waits) == 9
+    assert waits == pytest.approx([0.1 * 1.6**i for i in range(8)] + [0.1])
+
+
+def test_worker_backoff_does_not_delay_cancel(pause_harness, monkeypatch):
+    """The backoff waits on the cancel event, so cancel() ends it at once."""
+    worker = pause_harness.worker
+    event = threading.Event()
+    event.set()
+    spy = mock.Mock(wraps=event)
+    worker._cancel_event = spy  # pylint: disable=protected-access
+
+    def _no_sleep(seconds):
+        raise AssertionError(f'time.sleep({seconds}) delays cancel()')
+
+    monkeypatch.setattr('time.sleep', _no_sleep)
+    queue = _failing_queue(*['fail'] * 12)
+    start = time.monotonic()
+    for _ in range(12):
+        worker.process_request(mock.Mock(), queue)
+
+    assert spy.wait.call_count == 12
+    assert all(c.args[0] > 0 for c in spy.wait.call_args_list)
+    assert time.monotonic() - start < 1.0
+
+
+def test_worker_releases_user_lock_before_backing_off(pause_harness,
+                                                      monkeypatch):
+    """A failed heavy turn releases the user's lock before it waits."""
+    worker = executor.RequestWorker(
+        schedule_type=requests_lib.ScheduleType.HEAVY,
+        config=server_config.WorkerConfig(garanteed_parallelism=1,
+                                          burstable_parallelism=0,
+                                          num_db_connections_per_worker=0))
+    events = []
+    user_lock = mock.Mock()
+    user_lock.release.side_effect = lambda: events.append('release')
+    monkeypatch.setattr(worker, '_lock_user', lambda user_id, name:
+                        (True, user_lock))
+    monkeypatch.setattr(
+        worker._cancel_event,  # pylint: disable=protected-access
+        'wait',
+        lambda timeout=None: events.append('wait'))
+    pool = mock.Mock()
+    pool.submit_until_success.side_effect = RuntimeError('pool is gone')
+    queue = mock.Mock()
+    queue.get.return_value = (pause_harness.request_id, False, True)
+
+    worker.process_request(pool, queue)
+
+    assert events == ['release', 'wait']
+
+
+def test_executor_initializer_preloads_networkx():
+    """executor_initializer preloads networkx while module import stays lazy."""
+    script = """
+import sys
+from unittest import mock
+
+from sky.server.requests import executor
+
+assert 'networkx' not in sys.modules, (
+    'networkx should remain lazily imported at module load time'
+)
+
+with mock.patch.object(executor.setproctitle, 'setproctitle'), \\
+     mock.patch.object(executor.metrics_lib,
+                       'register_multiproc_cleanup_atexit'), \\
+     mock.patch.object(executor.plugins, 'load_plugins'), \\
+     mock.patch.object(executor.threading, 'Thread'):
+    executor.executor_initializer('long')
+
+assert 'networkx' in sys.modules
+nx = sys.modules['networkx']
+assert hasattr(nx, 'DiGraph')
+assert hasattr(nx, 'topological_generations')
+assert list(nx.topological_sort(nx.DiGraph())) == []
+"""
+    proc = subprocess.run(
+        [sys.executable, '-c', script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (f'stdout:\n{proc.stdout}\n'
+                                  f'stderr:\n{proc.stderr}')
+
+
+def test_executor_initializer_swallows_networkx_import_error(monkeypatch):
+    """Preload failures log a warning instead of breaking the pool."""
+    real_import = builtins.__import__
+
+    def _failing_import(name, *args, **kwargs):
+        if name == 'networkx' or name.startswith('networkx.'):
+            raise RuntimeError('simulated networkx import failure')
+        return real_import(name, *args, **kwargs)
+
+    warnings = []
+    monkeypatch.setattr(executor.setproctitle, 'setproctitle', lambda _: None)
+    monkeypatch.setattr(executor.metrics_lib,
+                        'register_multiproc_cleanup_atexit', lambda: None)
+    monkeypatch.setattr(executor.plugins, 'load_plugins', lambda _: None)
+    monkeypatch.setattr(executor.threading, 'Thread', mock.Mock())
+    monkeypatch.setattr(executor.logger, 'warning', warnings.append)
+    monkeypatch.delitem(sys.modules, 'networkx', raising=False)
+    monkeypatch.setattr(builtins, '__import__', _failing_import)
+
+    executor.executor_initializer('long')
+
+    assert any('Failed to preload networkx in executor worker' in w and
+               'simulated networkx import failure' in w for w in warnings)
+
+
+_NETWORKX_POISON_SCRIPT = textwrap.dedent("""
+    import asyncio
+    import json
+    import logging
+    import multiprocessing
+    import os
+    import sys
+    import time
+
+    logging.disable(logging.CRITICAL)
+
+    db_dir = sys.argv[1]
+    log_dir = os.path.join(db_dir, 'logs')
+    os.makedirs(log_dir, exist_ok=True)
+    db_path = os.path.join(db_dir, 'requests.db')
+    marker_path = os.path.join(db_dir, 'interrupted')
+
+    from sky.server import constants as server_constants
+    from sky.server.requests import executor
+    from sky.server.requests import payloads
+    from sky.server.requests import process
+    from sky.server.requests import requests as requests_lib
+
+    server_constants.API_SERVER_REQUEST_DB_PATH = db_path
+    server_constants.REQUEST_LOG_PATH_PREFIX = log_dir
+    requests_lib._DB = None
+
+    assert 'networkx' not in sys.modules, (
+        'networkx must be lazily imported before any worker starts')
+
+    # Patches inherited by the forked workers, keeping the initializer's
+    # side effects (plugins, metrics) out of the test.
+    executor.plugins.load_plugins = lambda *a, **k: None
+    executor.setproctitle.setproctitle = lambda *a, **k: None
+    executor.metrics_lib.register_multiproc_cleanup_atexit = lambda: None
+    executor.metrics_lib.process_monitor = lambda *a, **k: None
+
+
+    def _worker_init():
+        server_constants.API_SERVER_REQUEST_DB_PATH = db_path
+        server_constants.REQUEST_LOG_PATH_PREFIX = log_dir
+        requests_lib._DB = None
+        executor.executor_initializer('long', None)
+
+
+    def _probe():
+        return os.getpid(), 'networkx' in sys.modules
+
+
+    def _interrupted_import_entrypoint():
+        from sky import dag
+        target = 'networkx/algorithms/bipartite/generators.py'
+
+        def trace(frame, event, arg):
+            if (event == 'line' and
+                    frame.f_code.co_filename.replace('\\\\', '/').endswith(
+                        target)):
+                backends = sys.modules.get('networkx.utils.backends')
+                reg = getattr(backends, '_registered_algorithms', ())
+                if 'complete_bipartite_graph' in reg:
+                    sys.settrace(None)
+                    with open(marker_path, 'w', encoding='utf-8') as f:
+                        f.write(str(frame.f_lineno))
+                    raise KeyboardInterrupt
+            return trace
+
+        sys.settrace(trace)
+        try:
+            dag.Dag()
+        finally:
+            sys.settrace(None)
+
+
+    def _networkx_entrypoint():
+        from sky import dag
+        return dag.Dag().graph.number_of_nodes()
+
+
+    def _restore_default_sigterm():
+        import signal
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
+    def _make_request(request_id, entrypoint):
+        request = requests_lib.Request(
+            request_id=request_id,
+            name='test',
+            entrypoint=entrypoint,
+            request_body=payloads.RequestBody(),
+            status=requests_lib.RequestStatus.PENDING,
+            created_at=time.time(),
+            user_id='test-user')
+        asyncio.run(requests_lib.create_if_not_exists_async(request))
+
+
+    _make_request('nx-interrupted', _interrupted_import_entrypoint)
+    _make_request('nx-after', _networkx_entrypoint)
+
+    pool = process.PoolExecutor(
+        max_workers=1,
+        name='nx-import-poison-test',
+        mp_context=multiprocessing.get_context('fork'),
+        initializer=_worker_init)
+    try:
+        pid, preloaded = pool.submit(_probe).result(timeout=60)
+        pool.submit(executor._request_execution_wrapper, 'nx-interrupted',
+                    False, 0).result(timeout=60)
+        pool.submit(executor._request_execution_wrapper, 'nx-after', False,
+                    0).result(timeout=60)
+        pool.submit(_restore_default_sigterm).result(timeout=60)
+    finally:
+        pool.shutdown()
+
+    first = requests_lib.get_request('nx-interrupted')
+    second = requests_lib.get_request('nx-after')
+    error = second.get_error()
+    result = {
+        'pid': pid,
+        'preloaded': preloaded,
+        'interrupted': os.path.exists(marker_path),
+        'first_pid': first.pid,
+        'second_pid': second.pid,
+        'second_status': second.status.value,
+        'second_value': (second.get_return_value() if second.status ==
+                         requests_lib.RequestStatus.SUCCEEDED else None),
+        'second_error': error['message'] if error else None,
+    }
+    requests_lib._cleanup()
+    requests_lib._DB = None
+    print('RESULT:' + json.dumps(result))
+""")
+
+
+def test_cancelled_request_does_not_poison_worker_networkx_import(tmp_path):
+    """A cancellation during a request's first `import networkx` must not make
+    later requests in the same executor worker fail.
+
+    The first request imports networkx lazily (via `sky.dag.Dag`, as
+    `sky launch` does) while a trace hook raises KeyboardInterrupt inside
+    networkx/algorithms/bipartite/generators.py after
+    `complete_bipartite_graph` was registered with `@_dispatchable`, the way
+    `_gated_sigterm_handler` interrupts a cancelled request. The second request
+    imports networkx on the same single-worker pool.
+    """
+    repo_root = pathlib.Path(__file__).resolve().parents[5]
+    env = dict(os.environ)
+    existing_pythonpath = env.get('PYTHONPATH', '')
+    env['PYTHONPATH'] = (os.pathsep.join([str(repo_root), existing_pythonpath])
+                         if existing_pythonpath else str(repo_root))
+    env['SKYPILOT_DISABLE_USAGE_COLLECTION'] = '1'
+    proc = subprocess.run(
+        [sys.executable, '-c', _NETWORKX_POISON_SCRIPT,
+         str(tmp_path)],
+        capture_output=True,
+        text=True,
+        cwd=repo_root,
+        env=env,
+        check=False,
+        timeout=120)
+    result_lines = [
+        line for line in proc.stdout.splitlines() if line.startswith('RESULT:')
+    ]
+    assert result_lines, (f'Test script produced no result '
+                          f'(exit {proc.returncode}).\n'
+                          f'stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}')
+    result = json.loads(result_lines[-1].split('RESULT:', 1)[1])
+
+    # The cancellation must have been interrupted as arranged unless networkx
+    # was already imported in the worker before the first request.
+    assert result['interrupted'] == (not result['preloaded']), result
+    assert result['second_pid'] == result['pid'], result
+    assert result['second_status'] == 'SUCCEEDED', (
+        'Request after the interrupted import failed: {} (result: {})'.format(
+            result['second_error'], result))
+    assert result['second_value'] == 0, result

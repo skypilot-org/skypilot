@@ -2,6 +2,7 @@ import configparser
 import contextlib
 import enum
 import functools
+import hashlib
 import inspect
 import json
 import os
@@ -10,6 +11,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import traceback
 from types import MethodType
@@ -1503,6 +1505,27 @@ def is_docker_remote_api_server() -> bool:
     return False
 
 
+def get_api_server_config() -> Dict[str, Any]:
+    """Returns the API server's own config (not this client's)."""
+    response = server_common.make_authenticated_request(
+        'GET', '/workspaces/config', server_url=get_api_server_url())
+    return get_response_from_request_id_dashboard(
+        server_common.get_request_id(response))
+
+
+def update_api_server_config(config: Dict[str, Any]) -> None:
+    """Replaces the API server's config, e.g. to set keys a remote server
+    ignores in a client's config. Restore the original after the test."""
+    body = payloads.UpdateConfigBody(config=config)
+    response = server_common.make_authenticated_request(
+        'POST',
+        '/workspaces/config',
+        json=json.loads(body.model_dump_json()),
+        server_url=get_api_server_url())
+    get_response_from_request_id_dashboard(
+        server_common.get_request_id(response))
+
+
 def get_dashboard_cluster_status_request_id() -> str:
     """Get the status of the cluster from the dashboard."""
     body = payloads.StatusBody(all_users=True,)
@@ -1609,6 +1632,66 @@ RESTORE_API_SERVER_CONFIG = (
     f'{SKY_API_RESTART}')
 
 
+def restart_api_server_with_kubernetes_config(
+        kubernetes_fields: Dict[str,
+                                Any]) -> Tuple[str, str, Callable[[], None]]:
+    """Restarts the local API server with `kubernetes_fields` in its config.
+
+    The Kubernetes pod_config / enable_docker validation allows
+    privilege-escalating fields (``hostNetwork``, privileged
+    Docker-in-Docker, ...) only from the API server's own config, so a test
+    that needs one of them restarts the local server with it for the
+    duration of the test. Tests using this must be marked ``no_remote_server``
+    (a remote server's config cannot be changed at runtime) and
+    ``no_dependency`` (restarting the API server needs the server
+    dependencies), and their teardown must end with the restore command.
+
+    Returns:
+        (restart, restore, cleanup): prepend `restart` to the test's steps,
+        append `restore` to its teardown, and call `cleanup` after the test
+        passed and the server was restored, to remove the config file.
+    """
+    path = write_api_server_config({'kubernetes': kubernetes_fields})
+    return (restart_api_server_with_config(path), RESTORE_API_SERVER_CONFIG,
+            lambda: os.unlink(path))
+
+
+def assert_header_user_role_cmd(email: str, role: str) -> str:
+    """Shell command asserting the auth-proxy identity `email` has `role`.
+
+    Its first request with the header creates it and seeds its role.
+    """
+    base_url = ENDPOINT.rsplit('/api/health', 1)[0]
+    # The name check: /users/role answers admin for a caller without the
+    # header too.
+    return (f'r=$(curl -sS -H "X-Auth-Request-Email: {email}" '
+            f'{base_url}/users/role); echo "$r"; '
+            f'echo "$r" | python3 -c "import sys, json; '
+            f'd = json.load(sys.stdin); '
+            f"assert (d.get('name'), d.get('role')) == ({email!r}, {role!r}), "
+            f'd"')
+
+
+def promote_header_user_to_admin_cmd(email: str) -> str:
+    """Shell command creating the auth-proxy identity `email` as an admin.
+
+    The promotion is sent without the header, as the local unauthenticated
+    caller, which is admin.
+    """
+    base_url = ENDPOINT.rsplit('/api/health', 1)[0]
+    user_id = hashlib.md5(
+        email.encode(),
+        usedforsecurity=False).hexdigest()[:common_utils.USER_HASH_LENGTH]
+    body = json.dumps({'user_id': user_id, 'role': 'admin'})
+    return (f'curl -sS -o /dev/null -H "X-Auth-Request-Email: {email}" '
+            f'{base_url}/users/role && '
+            f'code=$(curl -sS -o /dev/null -w "%{{http_code}}" -X POST '
+            f'-H "Content-Type: application/json" -d \'{body}\' '
+            f'{base_url}/users/update); echo "promote {email}: HTTP $code"; '
+            f'[ "$code" = 200 ] || exit 1; '
+            f'{assert_header_user_role_cmd(email, "admin")}')
+
+
 def _get_controller_pod_name(controller_name: str) -> str:
     return (
         'kubectl get pods -l app -o custom-columns=NAME:.metadata.name,'
@@ -1656,9 +1739,11 @@ def server_side_is_consolidation_mode() -> bool:
             text=True,
             check=False,
         )
-        # If we see a jobs controller cluster, consolidation is off.
+        # If we see a jobs controller cluster, consolidation is off. Match the
+        # table row: with SKYPILOT_DEBUG=1, the config dump can print
+        # 'sky-jobs-controller-' on stdout before the table.
         for line in result.stdout.splitlines():
-            if 'sky-jobs-controller-' in line:
+            if line.startswith('sky-jobs-controller-'):
                 return False
         # No controller cluster found. Check if managed jobs work (i.e.
         # consolidation mode is active) by checking if jobs queue succeeds.
@@ -1687,24 +1772,51 @@ def is_in_buildkite_env() -> bool:
 def get_available_gpus(default_gpu: str = 'T4',
                        infra: str = 'kubernetes',
                        count: int = 1) -> str:
-    """Get the available GPUs for K8s or Slurm."""
+    """Get the available GPUs for K8s or Slurm.
+
+    Returns the GPU on the last table row of `sky gpus list` that offers
+    `count`, or '' when no row does.
+
+    Raises:
+        RuntimeError: if `sky gpus list` exits non-zero, or prints that the
+            infra is not enabled (which it does with exit 0). An infra with
+            no GPUs exits 0 without that message, so neither case is an
+            empty inventory.
+    """
     try:
         prefix = ''
         env_file = pytest_config_file_override()
         if env_file is not None:
             prefix = f'{skypilot_config.ENV_VAR_GLOBAL_CONFIG}={env_file}'
-        command = f'{prefix} sky gpus list --infra {infra} | grep -A1 "^GPU" | grep " {count}" | tail -1 | awk "{{print \$1}}"'
+        command = f'{prefix} sky gpus list --infra {infra}'
         Test.echo_without_prefix(command)
         result = subprocess_utils.run(command,
                                       shell=True,
-                                      check=True,
+                                      check=False,
                                       capture_output=True,
                                       text=True)
-        gpu_name = result.stdout.strip()
-        return gpu_name
     except Exception as e:
         Test.echo_without_prefix(f'Error getting available GPUs: {e}')
         return default_gpu
+    if result.returncode != 0:
+        raise RuntimeError(f'`sky gpus list --infra {infra}` failed with exit '
+                           f'code {result.returncode}:\n'
+                           f'{result.stdout}{result.stderr}')
+    if 'is not enabled. To fix, run: sky check' in result.stdout:
+        raise RuntimeError(f'`sky gpus list --infra {infra}` reports the infra '
+                           f'as not enabled, so its GPUs cannot be listed:\n'
+                           f'{result.stdout}')
+    lines = result.stdout.splitlines()
+    rows = [
+        row for header, row in zip(lines, lines[1:])
+        if header.startswith('GPU') and f' {count}' in row
+    ]
+    if not rows:
+        Test.echo_without_prefix(
+            f'No GPU offering {count} in `sky gpus list --infra {infra}`:\n'
+            f'{result.stdout}{result.stderr}')
+        return ''
+    return rows[-1].split()[0]
 
 
 def get_enabled_cloud_storages() -> List[clouds.Cloud]:
@@ -1798,7 +1910,8 @@ def wait_for_managed_job_status_sdk(job_name: Optional[str] = None,
             sky.jobs.queue_v2(refresh=False,
                               all_users=all_users,
                               job_ids=None if job_id is None else [job_id],
-                              fields=['job_id', 'job_name', 'status']))[0]
+                              fields=['job_id', 'job_name', 'status'],
+                              include_counts=False))[0]
         if job_id is None:
             matches = [j for j in jobs_list if j['job_name'] == job_name]
         else:
@@ -1811,6 +1924,51 @@ def wait_for_managed_job_status_sdk(job_name: Optional[str] = None,
         time.sleep(5)
     raise TimeoutError(f'Timeout waiting for job {job_name or job_id} to reach '
                        f'{target_statuses}')
+
+
+def wait_for_managed_job_recovery_count(
+        job_name: str,
+        min_recovery_count: int,
+        timeout: int = 360) -> Generator[str, None, None]:
+    """Wait until a managed job has recovered at least a number of times.
+
+    Prefer this over waiting for the ``RECOVERING`` status when a recovery
+    can be fast: on Kubernetes a job can go ``RECOVERING`` and back to
+    ``RUNNING`` within a few seconds, so the status can come and go between
+    two polls of the queue. The recovery count only goes up, so a poll
+    cannot miss it. It is incremented when a recovery completes.
+
+    Job names are not unique: as in ``wait_for_managed_job_status_sdk``, the
+    newest exactly-matching job is tracked.
+
+    A generator, to be used as a callable test command: it yields one line
+    per poll for the test log, and raises ``TimeoutError`` on timeout.
+    """
+    start_time = time.time()
+    while time.time() - start_time < timeout:
+        jobs_list = sky.get(
+            sky.jobs.queue_v2(
+                refresh=False,
+                fields=['job_id', 'job_name', 'status', 'recovery_count']))[0]
+        matches = [j for j in jobs_list if j['job_name'] == job_name]
+        if matches:
+            newest_job_id = max(j['job_id'] for j in matches)
+            # One record per task: a recovery of any task of the job counts.
+            tasks = [j for j in matches if j['job_id'] == newest_job_id]
+            recovery_count = sum(j.get('recovery_count') or 0 for j in tasks)
+            statuses = [str(j['status']) for j in tasks]
+            if recovery_count >= min_recovery_count:
+                yield (f'Job {job_name} (ID {newest_job_id}) has recovered '
+                       f'{recovery_count} time(s); status: {statuses}')
+                return
+            yield (f'Waiting for job {job_name} (ID {newest_job_id}) to '
+                   f'recover {min_recovery_count} time(s); recovery count: '
+                   f'{recovery_count}, status: {statuses}')
+        else:
+            yield f'Waiting for job {job_name} to appear in the queue'
+        time.sleep(2)
+    raise TimeoutError(f'Timeout after {timeout} seconds waiting for job '
+                       f'{job_name} to recover {min_recovery_count} time(s)')
 
 
 def unprovisionable_storage_class_name(test_name: str) -> str:
@@ -1998,3 +2156,82 @@ def wait_until_volume_is_rejected_cmd(volume_name: str,
 # Pins a command to the cluster the agent's kubectl points at, so a volume and
 # the storage class created for it land together.
 AGENT_K8S_INFRA = '--infra k8s/$(kubectl config current-context)'
+
+# kubernetes.allow_task_escalations fixtures, shared by the launch test
+# (test_cluster_job.py) and the managed-job test (test_managed_job.py).
+# A read-only host path prefix of our own, so the test creates nothing under
+# a real system directory of the node.
+ALLOW_ESCALATIONS_RO_PREFIX = '/tmp/sky-smoke-allow-ro'
+
+ALLOW_ESCALATIONS_OPT_IN = {
+    'allow_task_escalations': {
+        'run_as_user_zero': True,
+        'capabilities': ['SYS_PTRACE'],
+        'host_path_prefixes': [ALLOW_ESCALATIONS_RO_PREFIX],
+    }
+}
+
+
+def write_task_yaml(body: str) -> str:
+    with tempfile.NamedTemporaryFile(prefix='task_',
+                                     suffix='.yaml',
+                                     delete=False,
+                                     mode='w') as f:
+        f.write(textwrap.dedent(body))
+        return f.name
+
+
+# runAsUser 0, an extra capability, and a read-only hostPath mount under the
+# allowed prefix; the run step checks all three inside the pod.
+ALLOW_ESCALATIONS_TASK = f"""\
+    config:
+      kubernetes:
+        pod_config:
+          spec:
+            containers:
+              - name: ray-node
+                securityContext:
+                  runAsUser: 0
+                  capabilities:
+                    add: [SYS_PTRACE]
+                volumeMounts:
+                  - name: ro-host
+                    mountPath: /ro-host
+                    readOnly: true
+            volumes:
+              - name: ro-host
+                hostPath:
+                  path: {ALLOW_ESCALATIONS_RO_PREFIX}
+                  type: DirectoryOrCreate
+    run: |
+      test "$(id -u)" = 0
+      if touch /ro-host/planted 2>/dev/null; then echo HOST_PATH_WRITABLE; exit 1; fi
+      # Computed, so the marker appears only when the script really runs:
+      # debug logs print the task's run command verbatim.
+      echo "escalated-task-$((40 + 2))"
+    """
+
+# The same volume, mounted read-write: a task could plant a symlink under
+# the prefix for the next task, so it is refused even with the opt-in.
+ALLOW_ESCALATIONS_RW_TASK = f"""\
+    config:
+      kubernetes:
+        pod_config:
+          spec:
+            containers:
+              - name: ray-node
+                volumeMounts:
+                  - name: ro-host
+                    mountPath: /ro-host
+                    readOnly: false
+            volumes:
+              - name: ro-host
+                hostPath:
+                  path: {ALLOW_ESCALATIONS_RO_PREFIX}
+                  type: DirectoryOrCreate
+    run: echo "rw-task-ran-$((40 + 2))"
+    """
+
+# What the two tasks above print when they really run.
+ALLOW_ESCALATIONS_TASK_RAN = 'escalated-task-42'
+ALLOW_ESCALATIONS_RW_TASK_RAN = 'rw-task-ran-42'

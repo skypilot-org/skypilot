@@ -121,6 +121,9 @@ def terminate_replica(service_name: str, replica_id: int, purge: bool) -> None:
     )
 
     assert isinstance(handle, backends.CloudVmRayResourceHandle)
+    # Terminating a replica changes the service, so the same rule as `down`
+    # and `update` applies: its creator or an admin.
+    impl.check_service_owned_by_caller(service_name, pool=False, handle=handle)
     use_legacy = not handle.is_grpc_enabled_with_flag
 
     if not use_legacy:
@@ -203,6 +206,11 @@ def status(
                 return a full handle.
             'cloud': (Optional[str]) cloud name of the replica,
             'region': (Optional[str]) region of the replica,
+            'region_display_name': (str) display name configured for the
+                region (a Kubernetes context); only present if it has one,
+            'region_display_name_ambiguous': (bool) whether another
+                context has the same display name; only present with
+                ``region_display_name``,
             'infra': (Optional[str]) human-readable infra string,
                 e.g. ``'aws (us-east-1)'``,
             'resources_str': (Optional[str]) simplified resource string,

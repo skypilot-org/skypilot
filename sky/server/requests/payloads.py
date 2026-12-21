@@ -107,6 +107,10 @@ def request_body_env_vars() -> dict:
     # timeouts it puts on its own users upsert from it, so a client must not
     # be able to supply it.
     env_vars.pop(constants.ENV_VAR_AUTH_DB_TIMEOUT_SECONDS, None)
+    # The user to act as is sent in a header and only applies to this client's
+    # own requests. Forwarded, it would make any request the server or a
+    # controller later sends with a service account token act as that user.
+    env_vars.pop(constants.IMPERSONATE_USER_ENV_VAR, None)
     # Remove the in-cluster context name - this is only meaningful for the
     # local Kubernetes environment and should not be forwarded to the server,
     # which has its own cluster context configuration.
@@ -175,7 +179,8 @@ class RequestBody(BasePayload):
     # the header — i.e. an old client.
     client_api_version: Optional[int] = None
     # The access level this request needs on the caller's *active* workspace
-    # ('read' or 'write'), classified server-side in `prepare_request_async`
+    # ('read' or 'write', or 'none' for delegated admin work that skips the
+    # workspace check), classified server-side in `prepare_request_async`
     # from the dispatched endpoint. Like `client_api_version` above, it exists
     # because the worker process that runs the request cannot see the
     # dispatch-context ContextVar it is derived from. Clients do NOT populate
@@ -184,6 +189,26 @@ class RequestBody(BasePayload):
     # worker-side gate then requires 'write'. See
     # `sky.server.requests.workspace_access`.
     workspace_access: Optional[str] = None
+    # Whether the request is trusted as local: the server's own process tree,
+    # or a loopback caller of a local-only server. Set server-side in
+    # `stamp_request_body`, like `workspace_access`; a client-sent value is
+    # overwritten. The default is False, so a body that is constructed but
+    # never stamped (a future code path) is treated as remote (fail closed). A
+    # body pickled before this field existed has no such attribute, so a reader
+    # using `getattr(body, 'from_loopback', None)` sees None, not this default,
+    # and keeps the pre-upgrade (loopback) behavior; see `stamp_request_body`
+    # and the override logic in `executor.py`.
+    from_loopback: bool = False
+    # The account that made an impersonated call, which usage metrics
+    # attribute the request to. Set server-side in `stamp_request_body`; a
+    # client-sent value is overwritten.
+    impersonator_id: Optional[str] = None
+    impersonator_name: Optional[str] = None
+    # Whether the server authenticated the caller, so the users row and its
+    # role exist and the worker need not upsert them. Set server-side in
+    # `stamp_request_body`; a client-sent value is overwritten. Relies on every
+    # middleware that sets `request.state.auth_user` ensuring both first.
+    authenticated: bool = False
 
     def __init__(self, **data):
         data['env_vars'] = data.get('env_vars', request_body_env_vars())
@@ -219,6 +244,10 @@ class RequestBody(BasePayload):
         kwargs.pop('file_mounts_blob_id')
         kwargs.pop('client_api_version', None)
         kwargs.pop('workspace_access', None)
+        kwargs.pop('from_loopback', None)
+        kwargs.pop('authenticated', None)
+        kwargs.pop('impersonator_id', None)
+        kwargs.pop('impersonator_name', None)
         return kwargs
 
     @property
@@ -241,7 +270,8 @@ class EnabledCloudsBody(RequestBody):
 
 class EnabledCloudsBatchBody(RequestBody):
     """The request body for the batch enabled clouds endpoint."""
-    workspaces: List[str]
+    # None: every workspace visible to the caller.
+    workspaces: Optional[List[str]] = None
     expand: bool = False
 
 
@@ -401,6 +431,11 @@ class StatusBody(RequestBody):
     summary_response: bool = False
     # Include the cluster handle in the response
     include_handle: bool = True
+    # A page of at most `limit` clusters, newest launch first. The cursor is the
+    # `launched_at` and `name` of the last cluster of the previous page.
+    limit: Optional[int] = None
+    after_launched_at: Optional[int] = None
+    after_name: Optional[str] = None
 
 
 class StartBody(RequestBody):
@@ -586,6 +621,9 @@ class VolumeDeleteBody(RequestBody):
     """The request body for the volume delete endpoint."""
     names: List[str]
     purge: bool = False
+    # Keep a k8s-hostpath volume's files even if it was registered with
+    # cleanup_on_deletion.
+    no_cleanup: bool = False
 
 
 class VolumeListBody(RequestBody):
@@ -594,6 +632,16 @@ class VolumeListBody(RequestBody):
     # None means every volume, so a client that predates this field and never
     # sends it keeps getting the whole listing.
     volume_names: Optional[List[str]] = None
+    # A page of at most `limit` volumes by name, after `after_name`.
+    limit: Optional[int] = None
+    after_name: Optional[str] = None
+
+
+class StorageListBody(RequestBody):
+    """The request body for the storage list endpoint."""
+    # A page of at most `limit` storages by name, after `after_name`.
+    limit: Optional[int] = None
+    after_name: Optional[str] = None
 
 
 class VolumeValidateBody(RequestBody):
@@ -684,6 +732,15 @@ class JobsQueueV2Body(RequestBody):
     infra_match: Optional[str] = None
     page: Optional[int] = None
     limit: Optional[int] = None
+    # Cursor: with `limit`, return the page of top-level jobs after this one
+    # in job id order. Servers older than MIN_JOBS_QUEUE_CURSOR_API_VERSION
+    # ignore this field, so the client checks the server version first.
+    after_job_id: Optional[int] = None
+    # Whether to compute total, total_no_filter, status_counts and
+    # infra_options; each reads every matching job. Without it they come back
+    # as None. Servers older than MIN_JOBS_QUEUE_INCLUDE_COUNTS_API_VERSION
+    # ignore this field and compute them.
+    include_counts: bool = True
     statuses: Optional[List[str]] = None
     # The fields to return in the response.
     # Refer to the fields in the `class ManagedJobRecord` in `response.py`
@@ -1141,6 +1198,9 @@ class RecipeListBody(RequestBody):
     my_recipes_only: bool = False
     recipe_type: Optional[
         str] = None  # See RecipeType: 'cluster', 'job', 'pool', 'volume'
+    # A page of at most `limit` recipes by name, after `after_name`.
+    limit: Optional[int] = None
+    after_name: Optional[str] = None
 
     def to_kwargs(self) -> Dict[str, Any]:
         kwargs = super().to_kwargs()
@@ -1170,9 +1230,9 @@ class RecipeCreateBody(RequestBody):
         # Fallback to 'local' for unauthenticated local servers
         kwargs['user_id'] = self.env_vars.get(constants.USER_ID_ENV_VAR,
                                               'local')
-        # Use owner_name if provided (for unauthenticated users), else use env
-        # var.
-        if self.owner_name:
+        # owner_name is only honored for unauthenticated callers; a signed-in
+        # caller is always recorded under their own name.
+        if self.owner_name and not self.authenticated:
             kwargs['user_name'] = self.owner_name
         else:
             kwargs['user_name'] = self.env_vars.get(constants.USER_ENV_VAR,

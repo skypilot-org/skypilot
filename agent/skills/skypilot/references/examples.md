@@ -126,17 +126,18 @@ run: |
 ```
 
 ```bash
-# Pass secrets and override envs from the CLI
-HF_TOKEN=hf_abc123 WANDB_API_KEY=wk_xyz789 \
-  sky launch -c train env-task.yaml \
-    --secret HF_TOKEN --secret WANDB_API_KEY \
-    --env BATCH_SIZE=64
-
-# Secrets can also be specified inline
+# Pass secrets by name and override envs from the CLI.
+# `--secret NAME` copies $NAME from the local environment, which the user
+# sets in their own shell beforehand (e.g. `export HF_TOKEN=...`).
 sky launch -c train env-task.yaml \
-  --secret HF_TOKEN=hf_abc123 \
-  --secret WANDB_API_KEY=wk_xyz789
+  --secret HF_TOKEN --secret WANDB_API_KEY \
+  --env BATCH_SIZE=64
+
+# Or read secrets from a dotenv file the user created
+sky launch -c train env-task.yaml --secret-file .secrets.env
 ```
+
+Never write a secret value into a command, a YAML file, or the conversation. If a variable is not set, ask the user to export it in their own shell.
 
 ### Inline Command (No YAML File)
 
@@ -433,7 +434,7 @@ envs:
 
 # HuggingFace token is a secret -- redacted in logs/dashboard
 secrets:
-  HF_TOKEN: null  # Pass via CLI: --secret HF_TOKEN=hf_xxx
+  HF_TOKEN: null  # Pass via CLI: --secret HF_TOKEN
 
 file_mounts:
   /output:
@@ -462,7 +463,7 @@ run: |
 
 ```bash
 # Launch with HF_TOKEN secret
-HF_TOKEN=hf_abc123 sky launch -c finetune finetune-hf.yaml --secret HF_TOKEN
+sky launch -c finetune finetune-hf.yaml --secret HF_TOKEN
 ```
 
 ---
@@ -507,7 +508,7 @@ service:
 
 ```bash
 # Deploy as a service
-HF_TOKEN=hf_xxx sky serve up vllm-serve.yaml -n llama-svc --secret HF_TOKEN
+sky serve up vllm-serve.yaml -n llama-svc --secret HF_TOKEN
 
 # Get the endpoint URL
 sky serve status llama-svc --endpoint
@@ -570,7 +571,7 @@ service:
 ```
 
 ```bash
-HF_TOKEN=hf_xxx sky serve up vllm-autoscale.yaml -n llama-auto --secret HF_TOKEN
+sky serve up vllm-autoscale.yaml -n llama-auto --secret HF_TOKEN
 ```
 
 ### Serving on Spot Instances
@@ -613,7 +614,7 @@ service:
 ```
 
 ```bash
-HF_TOKEN=hf_xxx sky serve up vllm-spot-serve.yaml -n llama-spot --secret HF_TOKEN
+sky serve up vllm-spot-serve.yaml -n llama-spot --secret HF_TOKEN
 ```
 
 ### Multi-Model Serving
@@ -653,8 +654,8 @@ service:
 
 ```bash
 # Deploy multiple model services
-HF_TOKEN=hf_xxx sky serve up vllm-serve.yaml -n llama-8b --secret HF_TOKEN
-HF_TOKEN=hf_xxx sky serve up serve-llama-70b.yaml -n llama-70b --secret HF_TOKEN
+sky serve up vllm-serve.yaml -n llama-8b --secret HF_TOKEN
+sky serve up serve-llama-70b.yaml -n llama-70b --secret HF_TOKEN
 
 # Check all services
 sky serve status
@@ -696,7 +697,7 @@ service:
 ```
 
 ```bash
-HF_TOKEN=hf_xxx sky serve up tgi-serve.yaml -n tgi-llama --secret HF_TOKEN
+sky serve up tgi-serve.yaml -n tgi-llama --secret HF_TOKEN
 sky serve status tgi-llama --endpoint
 ```
 
@@ -1617,7 +1618,7 @@ run: |
 ```
 
 ```bash
-HF_TOKEN=hf_xxx sky launch -c fsdp fsdp-train.yaml --secret HF_TOKEN
+sky launch -c fsdp fsdp-train.yaml --secret HF_TOKEN
 ```
 
 ### Ray Train Multi-Node Example
@@ -1636,7 +1637,7 @@ resources:
   accelerators: A100:4
 
 setup: |
-  pip install "ray[train]" torch torchvision
+  pip install "ray[train]<2.61" torch torchvision
   pip install transformers datasets
 
 run: |

@@ -48,6 +48,8 @@ class ManagedJobRunner(Protocol):
         infra_match: Optional[str],
         page: Optional[int],
         limit: Optional[int],
+        # Default so a caller on the previous protocol still works.
+        after_job_id: Optional[int] = None,
         user_hashes: Optional[List[Optional[str]]],
         statuses: Optional[List[str]],
         fields: Optional[List[str]],
@@ -55,9 +57,11 @@ class ManagedJobRunner(Protocol):
         sort_order: Optional[str],
         submitted_after: Optional[float],
         submitted_before: Optional[float],
-    ) -> Tuple[List[Dict[str, Any]], int,
-               'managed_job_utils.ManagedJobQueueResultType', int, Dict[
-                   str, int], List[str]]:
+        # Default so a caller on the previous protocol still works.
+        include_counts: bool = True,
+    ) -> Tuple[List[Dict[str, Any]], Optional[int],
+               'managed_job_utils.ManagedJobQueueResultType', Optional[int],
+               Optional[Dict[str, int]], Optional[List[str]]]:
         ...
 
     def cancel_managed_jobs(

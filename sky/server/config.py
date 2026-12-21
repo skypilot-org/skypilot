@@ -3,6 +3,7 @@
 import dataclasses
 import enum
 import functools
+import math
 import os
 from typing import Literal, Optional
 
@@ -31,6 +32,9 @@ from sky.utils import yaml_utils
 LONG_WORKER_MEM_GB = 0.4
 SHORT_WORKER_MEM_GB = 0.3
 SERVER_WORKER_MEM_GB = 0.4
+# Budgeted for each heavy request process; heavy requests read the whole
+# stored history and peak at several GB on large deployments.
+HEAVY_WORKER_MEM_GB = 2.0
 # To control the number of long workers.
 _CPU_MULTIPLIER_FOR_LONG_WORKERS = 2
 # Limit the number of long workers of local API server, since local server is
@@ -86,14 +90,23 @@ class ServerConfig:
     short_worker_config: WorkerConfig
     num_db_connections_per_worker: int
     queue_backend: QueueBackend
+    # Heavy requests run one per process and the process exits afterwards, so
+    # the pool is burst-only. Zero processes run heavy requests as short ones.
+    heavy_worker_config: WorkerConfig = dataclasses.field(
+        default_factory=lambda: WorkerConfig(garanteed_parallelism=0,
+                                             burstable_parallelism=0,
+                                             num_db_connections_per_worker=0))
 
 
-def compute_server_config(
-        deploy: bool,
-        max_db_connections: Optional[int] = None,
-        quiet: bool = False,
-        reserved_memory_mb: Optional[float] = None) -> ServerConfig:
+def compute_server_config(deploy: bool,
+                          max_db_connections: Optional[int] = None,
+                          quiet: bool = False,
+                          reserved_memory_mb: Optional[float] = None,
+                          check_min_pools_fit: bool = False) -> ServerConfig:
     """Compute the server config based on environment.
+
+    With ``check_min_pools_fit``, raises ValueError if overridden per-worker
+    memory estimates leave no room for the minimum pools.
 
     We have different assumptions for the resources in different deployment
     modes, which leads to different worker setups:
@@ -138,7 +151,8 @@ def compute_server_config(
         # them before, so only the excess comes off the top. In deployment mode
         # the workers are children of a parent process that stays resident too.
         resident = (num_server_workers + 1) if deploy else num_server_workers
-        excess = max(0.0, resident * SERVER_WORKER_MEM_GB - _min_avail_mem_gb())
+        excess = max(0.0,
+                     resident * server_worker_mem_gb() - _min_avail_mem_gb())
         mem_size_gb = max(0.0, mem_size_gb - excess)
         logger.debug(f'Memory size for executor pools: {mem_size_gb}GB')
     # An explicit count wins over the derived one; the derived short count
@@ -148,17 +162,32 @@ def compute_server_config(
         constants.ENV_VAR_SERVER_LONG_WORKERS, minimum=_MIN_LONG_WORKERS)
     explicit_short = explicit_process_count(
         constants.ENV_VAR_SERVER_SHORT_WORKERS, minimum=1)
+    heavy_workers = heavy_worker_count()
+    # A derived long pool leaves room for the short pool's minimum and the heavy
+    # workers, unless the short pool is pinned or the server is local.
+    min_short = (None
+                 if explicit_short is not None else _get_min_short_workers())
+    min_pools_mem_gb = 0.0
+    if deploy and min_short is not None:
+        min_pools_mem_gb = (min_short * short_worker_mem_gb() +
+                            heavy_workers * heavy_worker_mem_gb())
     if explicit_long is not None:
         max_parallel_for_long = explicit_long
     else:
-        max_parallel_for_long = _max_long_worker_parallism(cpu_count,
-                                                           mem_size_gb,
-                                                           local=not deploy)
+        max_parallel_for_long = _max_long_worker_parallism(
+            cpu_count,
+            mem_size_gb,
+            local=not deploy,
+            reserved_mem_gb=min_pools_mem_gb)
     if explicit_short is not None:
         max_parallel_for_short = explicit_short
     else:
+        assert min_short is not None
         max_parallel_for_short = _max_short_worker_parallism(
-            mem_size_gb, max_parallel_for_long)
+            mem_size_gb, max_parallel_for_long, heavy_workers, min_short)
+        if deploy and check_min_pools_fit:
+            _check_min_pools_fit(mem_size_gb, max_parallel_for_long, min_short,
+                                 heavy_workers, quiet)
     queue_backend = QueueBackend.MULTIPROCESSING
     burstable_parallel_for_long = 0
     burstable_parallel_for_short = 0
@@ -170,7 +199,7 @@ def compute_server_config(
     # +1 for the event loop running the main process
     # and gc daemons in the '__main__' body of sky/server/server.py
     max_parallel_all_workers = (max_parallel_for_long + max_parallel_for_short +
-                                num_server_workers + 1)
+                                heavy_workers + num_server_workers + 1)
 
     if not deploy:
         # For local mode, use local queue backend since we only run 1 uvicorn
@@ -221,7 +250,8 @@ def compute_server_config(
             f'processes with {max_parallel_for_long} background workers for '
             f'long requests ({long_source}) and will allow at max '
             f'{max_parallel_for_short} short requests in parallel '
-            f'({short_source}).')
+            f'({short_source}) and {heavy_workers} heavy requests in '
+            'parallel.')
     return ServerConfig(
         num_server_workers=num_server_workers,
         queue_backend=queue_backend,
@@ -234,7 +264,72 @@ def compute_server_config(
             burstable_parallelism=burstable_parallel_for_short,
             num_db_connections_per_worker=num_db_connections_per_worker),
         num_db_connections_per_worker=num_db_connections_per_worker,
+        heavy_worker_config=WorkerConfig(
+            garanteed_parallelism=0,
+            burstable_parallelism=heavy_workers,
+            num_db_connections_per_worker=num_db_connections_per_worker),
     )
+
+
+def heavy_worker_count() -> int:
+    """Processes per API server that run heavy requests; 0 when disabled.
+
+    Raises:
+        ValueError: if the variable is set but is not a non-negative integer.
+    """
+    count = explicit_process_count(constants.ENV_VAR_SERVER_HEAVY_WORKERS,
+                                   minimum=0)
+    return count or 0
+
+
+def server_worker_mem_gb() -> float:
+    """Memory one API server worker process is expected to hold, in GB.
+
+    Raises:
+        ValueError: if the override is set but is not a positive number.
+    """
+    env_var = constants.ENV_VAR_SERVER_UVICORN_WORKER_MEM_GB
+    raw = os.environ.get(env_var)
+    if raw is None or not raw.strip():
+        return SERVER_WORKER_MEM_GB
+    try:
+        mem_gb = float(raw)
+    except ValueError:
+        raise ValueError(f'{env_var}={raw!r} is not a number of GB.') from None
+    if not math.isfinite(mem_gb) or mem_gb <= 0:
+        raise ValueError(f'{env_var}={raw!r} must be greater than 0.')
+    return mem_gb
+
+
+def long_worker_mem_gb() -> float:
+    """Assumed memory of one long executor process, in GB."""
+    return _worker_mem_gb(constants.ENV_VAR_SERVER_LONG_WORKER_MEM_GB,
+                          LONG_WORKER_MEM_GB)
+
+
+def short_worker_mem_gb() -> float:
+    """Assumed memory of one short executor process, in GB."""
+    return _worker_mem_gb(constants.ENV_VAR_SERVER_SHORT_WORKER_MEM_GB,
+                          SHORT_WORKER_MEM_GB)
+
+
+def heavy_worker_mem_gb() -> float:
+    """Assumed memory of one heavy executor process, in GB."""
+    return _worker_mem_gb(constants.ENV_VAR_SERVER_HEAVY_WORKER_MEM_GB,
+                          HEAVY_WORKER_MEM_GB)
+
+
+def _worker_mem_gb(env_var: str, default: float) -> float:
+    raw = os.environ.get(env_var)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        mem_gb = float(raw)
+    except ValueError:
+        raise ValueError(f'{env_var}={raw!r} is not a number of GB.') from None
+    if not math.isfinite(mem_gb) or mem_gb <= 0:
+        raise ValueError(f'{env_var}={raw!r} must be greater than 0.')
+    return mem_gb
 
 
 def explicit_process_count(env_var: str,
@@ -270,13 +365,21 @@ def validate_explicit_worker_counts() -> None:
     Called once at server startup; compute_server_config() only parses the
     values, since it also runs on request paths.
 
+    The per-worker memory estimates are checked too: with pinned pools they
+    are otherwise first read when sizing consolidation-mode controllers.
+
     Raises:
-        ValueError: if a value is not an integer or is below its floor.
+        ValueError: if a value is not an integer or is below its floor, or a
+            memory estimate is not a positive number.
     """
     explicit_process_count(constants.ENV_VAR_SERVER_LONG_WORKERS,
                            minimum=_MIN_LONG_WORKERS)
     short = explicit_process_count(constants.ENV_VAR_SERVER_SHORT_WORKERS,
                                    minimum=1)
+    heavy_worker_count()
+    long_worker_mem_gb()
+    short_worker_mem_gb()
+    heavy_worker_mem_gb()
     if short is not None:
         floor = _min_pinned_short_workers()
         if short < floor:
@@ -311,18 +414,55 @@ def _min_avail_mem_gb() -> float:
 
 def _max_long_worker_parallism(cpu_count: int,
                                mem_size_gb: float,
-                               local=False) -> int:
-    """Max parallelism for long workers."""
+                               local=False,
+                               reserved_mem_gb: float = 0.0) -> int:
+    """Max parallelism for long workers, leaving ``reserved_mem_gb`` free."""
     # Reserve min available memory to avoid OOM.
     available_mem = max(0, mem_size_gb - _min_avail_mem_gb())
     cpu_based_max_parallel = cpu_count * _CPU_MULTIPLIER_FOR_LONG_WORKERS
     mem_based_max_parallel = int(available_mem * _MAX_MEM_PERCENT_FOR_BLOCKING /
-                                 LONG_WORKER_MEM_GB)
-    n = max(_MIN_LONG_WORKERS,
-            min(cpu_based_max_parallel, mem_based_max_parallel))
+                                 long_worker_mem_gb())
+    fit_based_max_parallel = int(
+        max(0, available_mem - reserved_mem_gb) / long_worker_mem_gb())
+    n = max(
+        _MIN_LONG_WORKERS,
+        min(cpu_based_max_parallel, mem_based_max_parallel,
+            fit_based_max_parallel))
     if local:
         return min(n, _MAX_LONG_WORKERS_LOCAL)
     return n
+
+
+def _check_min_pools_fit(mem_size_gb: float, long_workers: int, min_short: int,
+                         heavy_workers: int, quiet: bool) -> None:
+    """Raises if overridden estimates leave no room for the minimum pools.
+
+    With the built-in estimates it only warns, so existing deployments still
+    start.
+    """
+    usable_mem = max(0.0, mem_size_gb - _min_avail_mem_gb())
+    needed_mem = (long_workers * long_worker_mem_gb() +
+                  min_short * short_worker_mem_gb() +
+                  heavy_workers * heavy_worker_mem_gb())
+    # Tolerates float rounding of estimates that add up to the budget exactly.
+    if needed_mem <= usable_mem + 1e-6:
+        return
+    message = (
+        f'{long_workers} long, {min_short} short and {heavy_workers} heavy '
+        f'executor workers need {needed_mem:.1f}GB but {usable_mem:.1f}GB is '
+        'usable. Give the API server '
+        f'{math.ceil((needed_mem - usable_mem) * 10) / 10}GB more memory or '
+        'lower the per-worker memory estimates.')
+    overrides = [
+        constants.ENV_VAR_SERVER_LONG_WORKER_MEM_GB,
+        constants.ENV_VAR_SERVER_SHORT_WORKER_MEM_GB
+    ]
+    if heavy_workers:
+        overrides.append(constants.ENV_VAR_SERVER_HEAVY_WORKER_MEM_GB)
+    if any(os.environ.get(env_var, '').strip() for env_var in overrides):
+        raise ValueError(message)
+    if not quiet:
+        logger.warning(message)
 
 
 def _get_min_short_workers() -> int:
@@ -335,13 +475,18 @@ def _get_min_short_workers() -> int:
 
 
 def _max_short_worker_parallism(mem_size_gb: float,
-                                long_worker_parallism: int) -> int:
+                                long_worker_parallism: int,
+                                heavy_worker_parallelism: int = 0,
+                                min_short_workers: Optional[int] = None) -> int:
     """Max parallelism for short workers."""
-    # Reserve memory for long workers and min available memory.
+    if min_short_workers is None:
+        min_short_workers = _get_min_short_workers()
+    # Reserve memory for long and heavy workers and min available memory.
     reserved_mem = (_min_avail_mem_gb() +
-                    (long_worker_parallism * LONG_WORKER_MEM_GB))
+                    (long_worker_parallism * long_worker_mem_gb()) +
+                    (heavy_worker_parallelism * heavy_worker_mem_gb()))
     available_mem = max(0, mem_size_gb - reserved_mem)
-    n = max(_get_min_short_workers(), int(available_mem / SHORT_WORKER_MEM_GB))
+    n = max(min_short_workers, int(available_mem / short_worker_mem_gb()))
     return n
 
 
@@ -423,6 +568,24 @@ def load_server_config() -> config_utils.Config:
     common_utils.validate_schema(config_data, _get_server_config_schema(),
                                  config_path)
     return config_utils.Config.from_dict(config_data)
+
+
+@functools.lru_cache(maxsize=1)
+def rejects_anonymous_requests() -> bool:
+    """Whether a request without an identity gets 401.
+
+    Only with server.yaml `auth.external_proxy.enabled: true`, where every user
+    is meant to come through the proxy with an identity header. Not
+    `load_external_proxy_config().enabled`, which also defaults to True on
+    servers deployed without any auth. The opt-out env var keeps the legacy
+    behavior.
+    """
+    if load_server_config().get_nested(('auth', 'external_proxy', 'enabled'),
+                                       None) is not True:
+        return False
+    allow = os.environ.get(
+        server_constants.EXTERNAL_PROXY_ALLOW_ANONYMOUS_ENV_VAR, '')
+    return allow.strip().lower() not in ('1', 'true')
 
 
 @functools.lru_cache(maxsize=1)

@@ -7,6 +7,7 @@ import unittest.mock as mock
 
 import fastapi
 import pytest
+import sqlalchemy.exc
 import starlette.datastructures
 
 from sky.server import middleware_utils
@@ -16,6 +17,7 @@ from sky.server.server import _SA_LAST_USED_UPDATE_INTERVAL_SECONDS
 from sky.server.server import BearerTokenMiddleware
 from sky.skylet import constants
 from sky.users import token_service as token_service_lib
+from sky.utils import asyncio_utils
 
 # The service-account auth path runs on the request event loop for every
 # request, so its DB lookups must be offloaded. A slow (mocked) DB call that
@@ -50,6 +52,21 @@ def _blocking(return_value, delay: float = _SLOW_DB_SECONDS):
         return return_value
 
     return _call
+
+
+@pytest.fixture(autouse=True)
+def background(monkeypatch):
+    """Holds the auth bookkeeping the middleware runs in the background."""
+    pending = []
+    monkeypatch.setattr(asyncio_utils, 'run_in_background', pending.append)
+    yield pending
+    for coro in pending:
+        coro.close()
+
+
+async def _run_background(pending) -> None:
+    while pending:
+        await pending.pop(0)
 
 
 class TestBearerTokenMiddleware:
@@ -217,6 +234,36 @@ class TestBearerTokenMiddleware:
                     in response.body.decode())
 
     @pytest.mark.asyncio
+    async def test_token_lookup_db_unreachable_is_503_not_401(
+            self, middleware, base_mock_request, mock_call_next):
+        """A lost DB connection during the token lookup is not a bad token:
+        the caller gets a retryable 503, as for a lookup that timed out."""
+        base_mock_request.headers = {'authorization': 'Bearer sky_valid_token'}
+
+        mock_payload = {
+            'sub': 'sa-123456',
+            'name': 'test-service-account',
+            'token_id': 'token_123'
+        }
+
+        with mock.patch.dict(
+                os.environ,
+            {constants.ENV_VAR_ENABLE_SERVICE_ACCOUNTS: 'true'}), \
+                mock.patch('sky.users.token_service.token_service') as mock_token_service, \
+                mock.patch('sky.global_user_state.get_service_account_token_by_hash') as mock_get_by_hash:
+
+            mock_token_service.verify_token.return_value = mock_payload
+            mock_get_by_hash.side_effect = sqlalchemy.exc.OperationalError(
+                'SELECT ...', {},
+                Exception('server closed the connection unexpectedly'))
+
+            response = await middleware.dispatch(base_mock_request,
+                                                 mock_call_next)
+
+            assert response.status_code == 503
+            assert b'Authentication lookup timed out' in response.body
+
+    @pytest.mark.asyncio
     async def test_token_expired_per_db(self, middleware, base_mock_request,
                                         mock_call_next):
         """The DB row exists and the hash matches, but expires_at is in
@@ -263,7 +310,8 @@ class TestBearerTokenMiddleware:
     async def test_valid_service_account_token_success(self, middleware,
                                                        base_mock_request,
                                                        mock_call_next,
-                                                       mock_token_row):
+                                                       mock_token_row,
+                                                       background):
         """Test middleware with valid service account token."""
         base_mock_request.headers = {'authorization': 'Bearer sky_valid_token'}
 
@@ -295,6 +343,8 @@ class TestBearerTokenMiddleware:
             # Verify user was set in request state
             assert base_mock_request.state.auth_user.id == 'sa-123456'
             assert base_mock_request.state.auth_user.name == 'test-service-account'
+            mock_update_last_used.assert_not_called()
+            await _run_background(background)
             # last_used must be updated with the DB row's token_id, not
             # the JWT's.
             mock_update_last_used.assert_called_once_with(
@@ -345,7 +395,7 @@ class TestBearerTokenMiddleware:
     @pytest.mark.asyncio
     async def test_stale_last_used_is_updated(self, middleware,
                                               base_mock_request, mock_call_next,
-                                              mock_token_row):
+                                              mock_token_row, background):
         """A row whose last_used_at is older than the interval IS re-written."""
         base_mock_request.headers = {'authorization': 'Bearer sky_valid_token'}
         mock_token_row['last_used_at'] = int(time.time()) - 3600
@@ -374,6 +424,7 @@ class TestBearerTokenMiddleware:
                                                  mock_call_next)
 
             assert response.status_code == 200
+            await _run_background(background)
             mock_update_last_used.assert_called_once_with(
                 'token_db_id_456', _SA_LAST_USED_UPDATE_INTERVAL_SECONDS)
 
@@ -465,7 +516,8 @@ class TestBearerTokenMiddleware:
     async def test_update_last_used_failure_not_fatal(self, middleware,
                                                       base_mock_request,
                                                       mock_call_next,
-                                                      mock_token_row):
+                                                      mock_token_row,
+                                                      background):
         """Test that failure to update last used timestamp doesn't fail authentication."""
         base_mock_request.headers = {'authorization': 'Bearer sky_valid_token'}
 
@@ -497,6 +549,8 @@ class TestBearerTokenMiddleware:
             # Should still succeed despite update failure
             assert response.status_code == 200
             assert base_mock_request.state.auth_user.id == 'sa-123456'
+            await _run_background(background)
+            mock_update_last_used.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_token_verification_exception(self, middleware,
@@ -518,7 +572,7 @@ class TestBearerTokenMiddleware:
             response = await middleware.dispatch(base_mock_request,
                                                  mock_call_next)
 
-            assert response.status_code == 401
+            assert response.status_code == 500
             assert "Service account authentication failed" in response.body.decode(
             )
 
@@ -920,8 +974,8 @@ class TestAuthRejectionStamps:
                            middleware_utils.AUTH_REJECT_SUBJECT_STATE_KEY)
 
     @pytest.mark.asyncio
-    async def test_unexpected_error_stamps_fixed_detail(self,
-                                                        request_with_state):
+    async def test_unexpected_error_is_500_not_auth_rejection(
+            self, request_with_state):
         with mock.patch.dict(
                 os.environ,
             {constants.ENV_VAR_ENABLE_SERVICE_ACCOUNTS: 'true'}), \
@@ -930,12 +984,15 @@ class TestAuthRejectionStamps:
             response = await BearerTokenMiddleware(app=mock.Mock()).dispatch(
                 request_with_state, mock.AsyncMock())
 
-        assert response.status_code == 401
-        # The client still sees the error; the audit stamp stays fixed text.
+        # A server error, not a verdict on the token: no credential-rejection
+        # stamp for an audit trail to record.
+        assert response.status_code == 500
         assert 'row sa-123 hash=abc' in response.body.decode()
+        assert not hasattr(request_with_state.state,
+                           middleware_utils.AUTH_REJECT_DETAIL_STATE_KEY)
         assert getattr(request_with_state.state,
-                       middleware_utils.AUTH_REJECT_DETAIL_STATE_KEY) == (
-                           'Service account authentication failed')
+                       middleware_utils.REJECT_REASON_STATE_KEY) == (
+                           middleware_utils.REJECT_REASON_UNHANDLED_EXCEPTION)
 
     def test_basic_auth_401_stamps_detail(self, request_with_state):
         response = server._basic_auth_401_response(request_with_state,

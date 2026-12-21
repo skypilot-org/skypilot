@@ -1,6 +1,6 @@
 """Nebius instance provisioning."""
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from sky import exceptions
 from sky import sky_logging
@@ -15,7 +15,11 @@ from sky.utils import ux_utils
 
 PENDING_STATUS = ['STARTING', 'DELETING', 'STOPPING']
 
-MAX_RETRIES_TO_LAUNCH = 120  # Maximum number of retries
+# Polls (utils.POLL_INTERVAL seconds apart) to wait for a cluster's pending
+# instances without any of them leaving the pending states. The count resets
+# whenever one does, so a large cluster whose nodes come up one by one is not
+# cut off while it is still making progress.
+MAX_RETRIES_TO_LAUNCH = 120
 
 # Poll attempts (utils.POLL_INTERVAL seconds apart) to wait for a cluster's
 # instances to disappear from the provider after DeleteInstance is issued,
@@ -62,24 +66,35 @@ def _get_head_instance_id(instances: Dict[str, Any]) -> Optional[str]:
 
 def _wait_until_no_pending(region: str, cluster_name_on_cloud: str,
                            project_id: str) -> None:
+    """Waits until none of the cluster's instances is in a pending state.
+
+    Times out after MAX_RETRIES_TO_LAUNCH polls in a row in which no pending
+    instance left the pending states, not after a fixed total.
+    """
     retry_count = 0
+    prev_pending: Set[str] = set()
     while retry_count < MAX_RETRIES_TO_LAUNCH:
         instances = _filter_instances(region,
                                       cluster_name_on_cloud,
                                       PENDING_STATUS,
                                       project_id=project_id)
         if not instances:
-            break
-        logger.info(f'Waiting for {len(instances)} instances to be ready '
-                    f'(Attempt {retry_count + 1}/{MAX_RETRIES_TO_LAUNCH}).')
+            return
+        pending = set(instances)
+        if prev_pending - pending:
+            retry_count = 0
+        prev_pending = pending
+        logger.info(f'Waiting for {len(instances)} instances to leave '
+                    f'{"/".join(PENDING_STATUS)} '
+                    f'(Attempt {retry_count + 1}/{MAX_RETRIES_TO_LAUNCH} '
+                    'since one last did).')
         time.sleep(utils.POLL_INTERVAL)
         retry_count += 1
 
-    if retry_count == MAX_RETRIES_TO_LAUNCH:
-        raise TimeoutError(f'Exceeded maximum retries '
-                           f'({MAX_RETRIES_TO_LAUNCH * utils.POLL_INTERVAL}'
-                           f' seconds) while waiting for instances'
-                           f' to be ready.')
+    raise TimeoutError(
+        f'No instance left {"/".join(PENDING_STATUS)} for '
+        f'{MAX_RETRIES_TO_LAUNCH * utils.POLL_INTERVAL} seconds; '
+        f'still waiting on {len(prev_pending)} instances.')
 
 
 def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
@@ -128,10 +143,17 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
             'This is likely a resource leak. '
             'Use "sky down" to terminate the cluster.')
 
+    platform, preset = config.node_config['InstanceType'].split('_')
+    pricing_rule = config.node_config.get('spot_pricing', 'price_taker')
+    if (to_start_count > len(stopped_instances) and
+            config.node_config['use_spot'] and pricing_rule == 'skip'):
+        raise exceptions.ResourcesUnavailableError(
+            f'Nebius spot pricing is set to skip for {platform} in {region}.')
+
     for stopped_instance_id, _ in stopped_instances.items():
         if to_start_count > 0:
             try:
-                utils.start(stopped_instance_id)
+                utils.start(stopped_instance_id, region)
                 resumed_instance_ids.append(stopped_instance_id)
                 to_start_count -= 1
                 if stopped_instances[stopped_instance_id]['name'].endswith(
@@ -148,7 +170,6 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
     # those calls don't share state, so a thread pool gives us ~N× speedup
     # for multi-node clusters. Mirrors Azure (sky/provision/azure/instance.py)
     # and Kubernetes (sky/provision/kubernetes/instance.py).
-    platform, preset = config.node_config['InstanceType'].split('_')
     new_head_idx = 0 if head_instance_id is None else None
 
     def _launch_one(idx: int) -> str:
@@ -163,6 +184,8 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
             disk_size=config.node_config['DiskSize'],
             user_data=config.node_config['UserData'],
             use_spot=config.node_config['use_spot'],
+            spot_pricing_policy_id=(None if pricing_rule == 'price_taker' else
+                                    pricing_rule),
             associate_public_ip_address=(
                 not config.provider_config['use_internal_ips']),
             disk_tier=config.node_config['disk_tier'],

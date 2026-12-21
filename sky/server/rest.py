@@ -52,18 +52,33 @@ class RetryContext:
         # already-printed lines when the server replays from the beginning
         # on retry.
         self.line_processed = 0
-        # `progress_count` is a monotonically increasing counter of lines
-        # streamed across all retry attempts. Used by retry_transient_errors
-        # to detect whether a retried function made forward progress
-        # (regardless of whether the stream is resumable). Without this,
+        # `progress_count` counts messages (lines and heartbeats) streamed
+        # across all retry attempts; `stream_response` takes back an
+        # attempt's count when that attempt only replayed a finished stream.
+        # Used by retry_transient_errors to detect whether a retried function
+        # made forward progress (regardless of whether the stream is
+        # resumable). Without this,
         # non-resumable streams (e.g. `sky jobs logs --controller` with the
         # default --tail 1000) never reset the consecutive-failure counter
         # when the server replays content on each retry.
         self.progress_count = 0
+        # `furthest_line` is the most lines a stream that ended on its own
+        # has carried, so a later attempt that only replays them is not
+        # counted as progress. -1 until a stream has ended on its own, so the
+        # first one (even with no lines) is progress.
+        self.furthest_line = -1
 
 
 _RETRY_CONTEXT: contextvars.ContextVar[Optional[RetryContext]] = (
     contextvars.ContextVar('retry_context', default=None))
+
+# The largest `limit` the server accepts in a sync call, from the latest
+# /api/health; None when it does not answer sync calls. A stale value is
+# harmless: servers that do not answer sync calls ignore the header.
+_sync_call_max_limit: Optional[int] = None
+# Retries of a sync call the server answered with 429, before giving up.
+_SYNC_CALL_BUSY_RETRIES = 5
+_SYNC_CALL_MAX_RETRY_AFTER_SECONDS = 5.0
 
 _session = requests.Session()
 # Tune connection pool size, otherwise the default max is just 10.
@@ -371,15 +386,81 @@ async def handle_server_unavailable_async(
 
 
 @_retry_on_server_unavailable()
-def request(method, url, **kwargs) -> 'requests.Response':
+def request(method,
+            url,
+            sync_call: bool = False,
+            **kwargs) -> 'requests.Response':
     """Send a request to the API server, retry on server temporarily
-    unavailable."""
-    return request_without_retry(method, url, **kwargs)
+    unavailable. See request_without_retry for sync_call."""
+    return request_without_retry(method, url, sync_call=sync_call, **kwargs)
 
 
-def request_without_retry(method, url, **kwargs) -> 'requests.Response':
-    """Send a request to the API server without retry."""
-    response = _session.request(method, url, **kwargs)
+def set_sync_call_max_limit(max_limit: Optional[int]) -> None:
+    """Records whether the server answers sync calls, from its /api/health."""
+    global _sync_call_max_limit
+    _sync_call_max_limit = max_limit
+
+
+def get_sync_call_max_limit() -> Optional[int]:
+    """The largest `limit` the server answers as a sync call, or None."""
+    return _sync_call_max_limit
+
+
+def is_sync_response(response: 'requests.Response') -> bool:
+    """Whether the server answered the request as a sync call."""
+    return response.headers.get(constants.SYNC_CALL_HEADER) == '1'
+
+
+def _allows_sync_call(sync_call: bool, kwargs) -> bool:
+    if not sync_call or _sync_call_max_limit is None:
+        return False
+    body = kwargs.get('json')
+    if isinstance(body, dict) and 'limit' in body:
+        limit = body['limit']
+        return isinstance(limit, int) and 1 <= limit <= _sync_call_max_limit
+    return True
+
+
+def _retry_after_seconds(response: 'requests.Response') -> float:
+    try:
+        seconds = float(response.headers.get('Retry-After', 1))
+    except ValueError:
+        seconds = 1.0
+    return min(max(seconds, 0.0), _SYNC_CALL_MAX_RETRY_AFTER_SECONDS)
+
+
+def _send(method, url, sync_call: bool, **kwargs) -> 'requests.Response':
+    """Sends a request, as a sync call if asked and the server answers them."""
+    if not _allows_sync_call(sync_call, kwargs):
+        return _session.request(method, url, **kwargs)
+    headers = dict(kwargs.pop('headers', None) or {})
+    sync_headers = {**headers, constants.SYNC_CALL_HEADER: '1'}
+    for _ in range(_SYNC_CALL_BUSY_RETRIES):
+        response = _session.request(method, url, headers=sync_headers, **kwargs)
+        if not is_sync_response(response):
+            return response
+        if response.status_code == 400:
+            # These arguments do not allow a sync call: run it in the
+            # background like any other request.
+            return _session.request(method, url, headers=headers, **kwargs)
+        if response.status_code != 429:
+            return response
+        time.sleep(_retry_after_seconds(response))
+    raise exceptions.ServerTemporarilyUnavailableError(
+        'SkyPilot API server is busy.')
+
+
+def request_without_retry(method,
+                          url,
+                          sync_call: bool = False,
+                          **kwargs) -> 'requests.Response':
+    """Send a request to the API server without retry.
+
+    sync_call: the caller passes the response to server_common.get_request_id,
+    so the server may answer with the result itself (see SYNC_CALL_HEADER).
+    The request is resent as is on a refusal, so it must not stream its body.
+    """
+    response = _send(method, url, sync_call, **kwargs)
     handle_server_unavailable(response)
     # TODO (kyuds): investigate into whether we can remove this as we
     # explicitly set in `get_api_server_status`.

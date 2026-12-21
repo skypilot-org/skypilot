@@ -8,7 +8,8 @@ import subprocess
 import sys
 import tempfile
 import typing
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
+from typing import (Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple,
+                    Union)
 
 import colorama
 
@@ -22,19 +23,24 @@ from sky.clouds.utils import gcp_utils
 from sky.provision import instance_setup
 from sky.provision.gcp import constants as gcp_constants
 from sky.provision.kubernetes import fuse as kubernetes_fuse
+from sky.provision.kubernetes import kai
 from sky.provision.kubernetes import network_utils
 from sky.provision.kubernetes import oci_nccl
+from sky.provision.kubernetes import reads
+from sky.provision.kubernetes import registry_secret
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.provision.kubernetes.utils import is_tpu_on_gke
 from sky.provision.kubernetes.utils import KubernetesHighPerformanceNetworkType
-from sky.provision.kubernetes.utils import normalize_tpu_accelerator_name
+from sky.provision.kubernetes.utils import normalize_tpu_accelerator
 from sky.skylet import constants
+from sky.users import permission
 from sky.utils import annotations
 from sky.utils import common
 from sky.utils import common_utils
 from sky.utils import config_utils
 from sky.utils import env_options
 from sky.utils import kubernetes_enums
+from sky.utils import plugin_extensions
 from sky.utils import registry
 from sky.utils import resources_utils
 from sky.utils import schemas
@@ -53,6 +59,16 @@ logger = sky_logging.init_logger(__name__)
 _SKYPILOT_SYSTEM_NAMESPACE = 'skypilot-system'
 
 AWS_EFA_RESOURCE_KEY = 'vpc.amazonaws.com/efa'
+
+# InfiniBand resources a Together AI node can advertise, depending on which
+# NVIDIA network-operator device plugin the cluster runs:
+# - SR-IOV device plugin (older clusters): one exclusive unit per HCA, so a
+#   pod requests one per GPU.
+# - RDMA shared device plugin (the default for newer clusters): shared units
+#   per node (63), and a pod holding any of them sees all of the node's HCAs.
+# Pods request one unit per GPU either way.
+TOGETHER_SRIOV_IB_RESOURCE_KEY = 'nvidia.com/rdma_ib'
+TOGETHER_SHARED_IB_RESOURCE_KEY = 'rdma/infiniband'
 
 # Cluster-autoscaler caps graceful pod termination at this many
 # seconds by default (--max-graceful-termination-sec=600). Rendering a
@@ -201,6 +217,7 @@ def _match_remote_identity(remote_identity: Any,
         remote_identity = next(
             (sa_name for pattern, sa_name in remote_identity.items()
              if fnmatch.fnmatchcase(context or '', str(pattern))), None)
+    remote_identity = schemas.canonical_remote_identity(remote_identity)
     # NONE is case-insensitive: a security setting must not silently become
     # a service account named `none`.
     none = schemas.RemoteIdentityOptions.NONE.value
@@ -328,10 +345,233 @@ class Kubernetes(clouds.Cloud):
             override_configs=resources.cluster_config_overrides)
         return _match_remote_identity(merged, context) == none
 
+    @staticmethod
+    def uploads_kubeconfig(excluded_clouds: Iterable[clouds.Cloud]) -> bool:
+        """Whether the kubeconfig is uploaded with these clouds excluded.
+
+        Kubernetes and SSH share it. Same membership test as
+        sky_check.get_cloud_credential_file_mounts.
+        """
+        excluded = list(excluded_clouds)
+        return not all(
+            clouds.cloud_in_iterable(c, excluded)
+            for c in (Kubernetes(), clouds.SSH()))
+
     @classmethod
-    def check_request_keeps_server_none(cls) -> None:
+    def _refuse_loosening_kubeconfig_upload(
+            cls, cluster_config_overrides: Optional[Dict[str, Any]]) -> None:
+        """Raises if a non-admin's config would upload the API server's
+        kubeconfig where the server's own config would not.
+
+        Submit-time counterpart of the launch-time check in
+        backend_utils.write_cluster_config, which cannot tell the layers apart
+        on a controller.
+        """
+        lc = schemas.RemoteIdentityOptions.LOCAL_CREDENTIALS.value
+        no_upload = schemas.RemoteIdentityOptions.NO_UPLOAD.value
+
+        def server_and_requested(
+                cloud: str, context: Optional[str],
+                overrides: Optional[Dict[str, Any]]) -> Tuple[Any, Any]:
+            default = schemas.get_default_remote_identity(cloud)
+            server = skypilot_config.get_server_workspace_region_config(
+                cloud=cloud,
+                region=context,
+                keys=('remote_identity',),
+                default_value=default)
+            requested = skypilot_config.get_effective_workspace_region_config(
+                cloud=cloud,
+                region=context,
+                keys=('remote_identity',),
+                default_value=default,
+                override_configs=overrides)
+            return (_match_remote_identity(server, context),
+                    _match_remote_identity(requested, context))
+
+        # Worded as the launch-time check in backend_utils words it.
+        refusal = None
+        # Clusters on another cloud get the kubeconfig unless NO_UPLOAD
+        # excludes it. As at launch, a task's own overrides do not count here.
+        both = {'kubernetes': cls(), 'ssh': clouds.SSH()}
+        values = {
+            cloud: server_and_requested(cloud, None, None) for cloud in both
+        }
+        if (not cls.uploads_kubeconfig(obj for cloud, obj in both.items()
+                                       if values[cloud][0] == no_upload) and
+                cls.uploads_kubeconfig(obj for cloud, obj in both.items()
+                                       if values[cloud][1] == no_upload)):
+            refusal = ('`remote_identity: NO_UPLOAD` is set for Kubernetes on '
+                       'the API server, so its kubeconfig is not uploaded to '
+                       'clusters; your config cannot override it.')
+        for cloud_cls in (cls, clouds.SSH):
+            if refusal is not None:
+                break
+            cloud = str(cloud_cls()).lower()
+            try:
+                contexts = cloud_cls.existing_allowed_contexts(silent=True)
+            except Exception:  # pylint: disable=broad-except
+                continue  # e.g. no kubernetes package: nothing to upload.
+            for context in contexts:
+                server, requested = server_and_requested(
+                    cloud, context, cluster_config_overrides)
+                if requested == lc and server != lc:
+                    refusal = (
+                        '`remote_identity: LOCAL_CREDENTIALS` would upload the '
+                        'API server\'s kubeconfig to your clusters on '
+                        f'{cloud} ({context}); only an admin can set it, in '
+                        'the API server\'s config.')
+                    break
+        if refusal is not None and not permission.caller_is_admin():
+            raise exceptions.InvalidCloudConfigs(refusal)
+
+    @classmethod
+    def _refuse_task_fixed_service_account(
+            cls, context: Optional[str],
+            cluster_config_overrides: Optional[Dict[str, Any]]) -> None:
+        """Raises if an untrusted config layer names a fixed ServiceAccount.
+
+        A ``remote_identity`` value that is not one of the
+        ``RemoteIdentityOptions`` enums is a literal Kubernetes ServiceAccount
+        name, which becomes the pod's ``serviceAccountName``. A task could name
+        the API server's own account (e.g. ``skypilot-api-sa``), whose
+        ClusterRole holds cluster-wide RBAC, and run the pod under it -- a
+        cluster takeover (GHSA-4p22 Sink B).
+
+        Only the trusted server/workspace config may pin a specific account
+        (this is the documented minimum-permissions hardening, which sets
+        ``remote_identity: <release>-api-sa`` in the API server's own config).
+        An untrusted layer -- a task's ``config`` override or a client's
+        request config -- may not introduce or change a fixed account; the
+        safe enum identities (SERVICE_ACCOUNT / NONE / ...) are unaffected.
+        The trust decision is the server-vs-effective comparison, not the
+        caller's role, so it holds even where user management (RBAC) is off.
+
+        Checked both at submit time (via
+        ``check_{request,task}_keeps_server_identity``) and at launch time (in
+        ``make_deploy_resources_variables``): on a controller the task config
+        is read as the server config, so the comparison is only meaningful on
+        the main API server, where the task config is still an override.
+
+        Raises:
+            exceptions.InvalidCloudConfigs: if an untrusted layer names one.
+        """
+        enum_values = {opt.value for opt in schemas.RemoteIdentityOptions}
+        default = schemas.get_default_remote_identity('kubernetes')
+        requested = _match_remote_identity(
+            skypilot_config.get_effective_workspace_region_config(
+                cloud='kubernetes',
+                region=context,
+                keys=('remote_identity',),
+                default_value=default,
+                override_configs=cluster_config_overrides), context)
+        if requested is None or requested in enum_values:
+            # A safe managed identity (SERVICE_ACCOUNT / NONE / ...), not a
+            # literal account name.
+            return
+        if requested == cls._server_remote_identity(context):
+            # The trusted server/workspace config pinned this exact account;
+            # no untrusted layer introduced or changed it.
+            return
+        raise exceptions.InvalidCloudConfigs(
+            f'`remote_identity: {requested}` names a specific Kubernetes '
+            'ServiceAccount, which would run your task pod under that '
+            'identity. A ServiceAccount can only be pinned in the API '
+            'server config, not in a task or request override.')
+
+    @classmethod
+    def check_resources_no_fixed_service_account(
+            cls, resources: 'resources_lib.Resources') -> None:
+        """Raises if `resources`, pinned to Kubernetes, has a non-admin config
+        naming a fixed ServiceAccount (GHSA-4p22 Sink B).
+
+        Submit-time counterpart of the launch-time check, mirroring
+        ``check_resources_keep_server_none``.
+        """
+        cloud = resources.cloud
+        if not isinstance(cloud, Kubernetes):
+            return
+        if isinstance(resources.kubernetes_identity, str):
+            # SkyPilot's own fixed identity for a cluster it launches for
+            # itself (execution.launch's _kubernetes_identity), never user
+            # code.
+            return
+        if resources.region is not None:
+            contexts: List[Optional[str]] = [resources.region]
+        else:
+            try:
+                contexts = list(type(cloud).existing_allowed_contexts())
+            except Exception:  # pylint: disable=broad-except
+                # e.g. no kubernetes package: the launch reports it. On a
+                # controller this submit-time check is the only gate (at
+                # launch time there the task config is read as the server
+                # config), so make the skip visible rather than silent.
+                logger.warning(
+                    'Could not list allowed Kubernetes contexts; skipping '
+                    'the fixed-ServiceAccount submit-time check for '
+                    'resources not pinned to a context. The launch-time '
+                    'check still applies on the main API server.')
+                return
+        for context in contexts:
+            cls._refuse_task_fixed_service_account(
+                context, resources.cluster_config_overrides)
+
+    @classmethod
+    def _refuse_untrusted_enable_docker(
+            cls, context: Optional[str],
+            cluster_config_overrides: Optional[Dict[str, Any]]) -> None:
+        """Raises if an untrusted layer turns on privileged Docker-in-Docker.
+
+        ``kubernetes.enable_docker: true`` (ALL) adds a ``privileged: true``
+        DinD sidecar whose socket the main container can use to reach the
+        node's root filesystem -- the same node-root outcome as the
+        ``privileged`` field rejected in task pod_configs (GHSA-4p22). Only
+        the server's own config may enable it (an admin opting a context
+        in); every task there may then use it. ``BUILD`` (rootless BuildKit,
+        unprivileged) stays available to every task.
+
+        Checked at launch time (the consumption site in
+        make_deploy_resources_variables) and at submit time
+        (check_request_keeps_server_identity): a task's own override is
+        still an override on a controller, but a client config merged into
+        the request is read as the server config there, so only the
+        submit-time check can tell that layer apart.
+
+        Raises:
+            exceptions.InvalidCloudConfigs: if an untrusted layer would turn
+                on privileged Docker-in-Docker.
+        """
+        try:
+            server_cfg = kubernetes_utils.normalize_enable_docker_config(
+                skypilot_config.get_server_region_config(
+                    cloud='kubernetes', keys=('enable_docker',),
+                    region=context))
+            effective_cfg = kubernetes_utils.normalize_enable_docker_config(
+                skypilot_config.get_effective_region_config(
+                    cloud='kubernetes',
+                    region=context,
+                    keys=('enable_docker',),
+                    default_value=None,
+                    override_configs=cluster_config_overrides))
+        except ValueError:
+            # Invalid value: the config schema check / the launch's own
+            # normalize call reports it with the full context.
+            return
+        all_mode = kubernetes_utils.DockerMode.ALL
+        if (effective_cfg is not None and effective_cfg.mode == all_mode and
+            (server_cfg is None or server_cfg.mode != all_mode)):
+            raise exceptions.InvalidCloudConfigs(
+                '`kubernetes.enable_docker: true` (ALL) adds a privileged '
+                'Docker-in-Docker sidecar, which would let the task pod '
+                'reach the node as root. Privileged Docker can only be '
+                'enabled by an admin, in the API server\'s config. Use '
+                '`enable_docker: BUILD` (rootless BuildKit) for docker '
+                'builds instead.')
+
+    @classmethod
+    def check_request_keeps_server_identity(cls) -> None:
         """Raises if the request's own config loosens a NONE the server's
-        config set for an allowed context.
+        config set for an allowed context, or uploads the server's kubeconfig
+        where the server's config does not.
 
         For managed jobs and services, checked when they are submitted: the
         request's config travels with them to their controller, which reads
@@ -339,12 +579,23 @@ class Kubernetes(clouds.Cloud):
         there. Whatever the task's resources are, since that config applies to
         every cluster the controller launches.
         """
+        cls._refuse_loosening_kubeconfig_upload(None)
         try:
             contexts = cls.existing_allowed_contexts()
         except Exception:  # pylint: disable=broad-except
             return  # e.g. no kubernetes package: nothing to launch there.
         none = schemas.RemoteIdentityOptions.NONE.value
         for context in contexts:
+            # A non-admin request may not name the API server's own
+            # ServiceAccount (GHSA-4p22 Sink B).
+            cls._refuse_task_fixed_service_account(context, None)
+            # Nor add escalation fields to the pod_config through the
+            # client config this request merged in: on a controller the
+            # request config is read as the server config, so the
+            # launch-time diff cannot tell the layers apart there.
+            kubernetes_utils.check_request_pod_config_no_escalation(context)
+            # Nor turn on privileged Docker-in-Docker (GHSA-4p22).
+            cls._refuse_untrusted_enable_docker(context, None)
             if cls._server_remote_identity(context) != none:
                 continue
             requested = _match_remote_identity(
@@ -358,15 +609,24 @@ class Kubernetes(clouds.Cloud):
                 cls._refuse_undoing_none(context, requested, {})
 
     @classmethod
-    def check_task_keeps_server_none(cls, task: 'task_lib.Task') -> None:
+    def check_task_keeps_server_identity(cls, task: 'task_lib.Task') -> None:
         """Raises if every resource alternative of `task` would loosen a NONE
-        the server's config set.
+        the server's config set, or if any would upload the server's
+        kubeconfig where the server's config does not.
 
         For managed jobs and services, checked when they are submitted: their
-        cluster launch would be refused anyway, and the controller would retry
-        it forever instead of failing. An alternative that may land elsewhere
-        is left to the launch, which fails over to it.
+        cluster launch would be refused anyway, and this fails them before
+        they are queued. An alternative that may land elsewhere
+        is left to the launch, which fails over to it. The kubeconfig check
+        is not: on a controller it is no longer refused at launch.
         """
+        for resources in task.resources:
+            cls._refuse_loosening_kubeconfig_upload(
+                resources.cluster_config_overrides)
+        for resources in task.resources:
+            cls.check_resources_no_fixed_service_account(resources)
+        for resources in task.resources:
+            cls._refuse_cross_layer_rw_mounts(resources)
         errors = []
         for resources in task.resources:
             try:
@@ -377,6 +637,27 @@ class Kubernetes(clouds.Cloud):
             return
         if errors:
             raise errors[0]
+
+    @classmethod
+    def _refuse_cross_layer_rw_mounts(
+            cls, resources: 'resources_lib.Resources') -> None:
+        """Raises if the client config and the task override together would
+        mount a read-only allowlist prefix read-write, in any context the
+        resources may land on (pinned to another cloud: none)."""
+        if resources.cloud is not None and not isinstance(
+                resources.cloud, Kubernetes):
+            return
+        if isinstance(resources.cloud, clouds.SSH):
+            return
+        if resources.region is not None:
+            contexts: List[Optional[str]] = [resources.region]
+        else:
+            try:
+                contexts = list(cls.existing_allowed_contexts()) or [None]
+            except Exception:  # pylint: disable=broad-except
+                return
+        kubernetes_utils.check_task_pod_config_no_cross_layer_rw_mounts(
+            resources.cluster_config_overrides, contexts)
 
     @classmethod
     def check_resources_keep_server_none(
@@ -494,6 +775,14 @@ class Kubernetes(clouds.Cloud):
                             CUSTOM_NETWORK_TIER, None)
             except exceptions.KubeAPIUnreachableError as e:
                 cls._log_unreachable_context(context, str(e))
+                # Unknown is not unsupported: the node-fit check in
+                # regions_with_offering() reports the context as unreachable,
+                # and provisioning checks the features again.
+                unsupported_features.pop(
+                    clouds.CloudImplementationFeatures.SPOT_INSTANCE, None)
+                unsupported_features.pop(
+                    clouds.CloudImplementationFeatures.CUSTOM_NETWORK_TIER,
+                    None)
         return unsupported_features
 
     @classmethod
@@ -526,8 +815,9 @@ class Kubernetes(clouds.Cloud):
         all_contexts = kubernetes_utils.get_all_kube_context_names()
         if not all_contexts:
             return []
-
-        all_contexts = set(all_contexts)
+        # Dedupe in kubeconfig order: the in-cluster name can repeat a
+        # kubeconfig context.
+        all_contexts = list(dict.fromkeys(all_contexts))
 
         # Allowed_contexts specified for workspace should take precedence over
         # the global allowed_contexts.
@@ -640,7 +930,18 @@ class Kubernetes(clouds.Cloud):
         region: Optional[str],
         zone: Optional[str],
         resources: Optional['resources_lib.Resources'] = None,
+        *,
+        unreachable_errors: Optional[List[Exception]] = None,
     ) -> List[clouds.Region]:
+        """See Cloud.regions_with_offering.
+
+        Args:
+            unreachable_errors: If given, gets one KubeAPIUnreachableError for
+                each context that was skipped because of a failure that may
+                pass (connection error, timeout, 429 or 5xx). A context that
+                fails for any other reason, e.g. it rejects the credentials or
+                its kubeconfig entry is invalid, is not included.
+        """
         del accelerators, zone, use_spot  # unused
         existing_contexts = cls.existing_allowed_contexts()
 
@@ -650,6 +951,12 @@ class Kubernetes(clouds.Cloud):
 
         if region is not None:
             regions = [r for r in regions if r.name == region]
+        # An image map with no default launches only in its contexts (see
+        # get_valid_regions_for_launchable). Skip the others before probing
+        # them, so their outages are not reported as reasons to wait.
+        if (resources is not None and resources.image_id is not None and
+                None not in resources.image_id):
+            regions = [r for r in regions if r.name in resources.image_id]
         if resources is not None:
             filtered_regions = []
             resources_required_features = resources.get_required_cloud_features(
@@ -664,12 +971,23 @@ class Kubernetes(clouds.Cloud):
                     continue
             regions = filtered_regions
 
+        tpu_multi_host_shape = None
+        if resources is not None and resources.accelerators and len(
+                resources.accelerators) == 1:
+            acc, acc_count = next(iter(resources.accelerators.items()))
+            tpu_multi_host_shape = kubernetes_utils.get_tpu_multi_host_shape(
+                acc, acc_count,
+                kubernetes_utils.multi_host_requested(
+                    resources.accelerator_args))
+
         # Check if requested instance type will fit in the cluster.
         # TODO(zhwu,romilb): autoscaler type needs to be regional (per
         # kubernetes cluster/context).
         if instance_type is None:
             return regions
 
+        k8s_instance_type = (kubernetes_utils.KubernetesInstanceType.
+                             from_instance_type(instance_type))
         regions_to_return = []
         for r in regions:
             context = r.name
@@ -681,12 +999,22 @@ class Kubernetes(clouds.Cloud):
                 ephemeral_storage_gb = (resources.disk_size
                                         if resources is not None and
                                         resources.disk_size_specified else None)
+                fit_kwargs = ({
+                    'tpu_multi_host_shape': tpu_multi_host_shape
+                } if tpu_multi_host_shape is not None else {})
                 fits, reason = kubernetes_utils.check_instance_fits(
                     context,
                     instance_type,
-                    ephemeral_storage_gb=ephemeral_storage_gb)
+                    ephemeral_storage_gb=ephemeral_storage_gb,
+                    **fit_kwargs)
             except exceptions.KubeAPIUnreachableError as e:
                 cls._log_unreachable_context(context, str(e))
+                if (unreachable_errors is not None and
+                        kubernetes_utils.is_transient_api_error(e.__cause__)):
+                    unreachable_errors.append(
+                        exceptions.KubeAPIUnreachableError(
+                            f'Kubernetes context {context!r} is unreachable: '
+                            f'{e}'))
                 continue
             if fits:
                 regions_to_return.append(r)
@@ -695,6 +1023,14 @@ class Kubernetes(clouds.Cloud):
                          'not fit in the existing Kubernetes cluster '
                          'with context: '
                          f'{context}. Reason: {reason}')
+            # An autoscaler adds whole accelerators, not the ones only an
+            # AcceleratorSource lists.
+            if (k8s_instance_type.accelerator_type is not None and
+                    k8s_instance_type.accelerator_count is not None and
+                    kubernetes_utils.is_unserved_request(
+                        context, k8s_instance_type.accelerator_type,
+                        k8s_instance_type.accelerator_count)):
+                continue
 
             autoscaler_type = skypilot_config.get_effective_region_config(
                 cloud=cls._REPR.lower(),
@@ -725,7 +1061,9 @@ class Kubernetes(clouds.Cloud):
                 kubernetes_enums.KubernetesAutoscalerType(autoscaler_type))
             logger.debug(f'{context} has autoscaler of type: {autoscaler_type}')
             if autoscaler.can_create_new_instance_of_type(
-                    context, instance_type):
+                    context, instance_type,
+                    *((tpu_multi_host_shape,)
+                      if tpu_multi_host_shape is not None else ())):
                 logger.debug(f'Kubernetes cluster {context} can be '
                              'autoscaled to create instance type '
                              f'{instance_type}. Including {context} '
@@ -756,6 +1094,25 @@ class Kubernetes(clouds.Cloud):
 
     def __repr__(self):
         return self._REPR
+
+    @classmethod
+    def _accelerator_share(cls, acc_type: str,
+                           acc_count: Union[int, float]) -> Union[int, float]:
+        """Returns the number of whole accelerators acc_type:acc_count
+        amounts to in the first allowed context an AcceleratorSource
+        resolves it in, e.g. 0.5 for two parts that are each a quarter of
+        an accelerator, or acc_count if no source resolves it."""
+        if not plugin_extensions.AcceleratorSource.is_registered():
+            return acc_count
+        for context in cls.existing_allowed_contexts(silent=True):
+            try:
+                request = kubernetes_utils.resolve_accelerator_request(
+                    context, acc_type, acc_count)
+            except exceptions.KubeAPIUnreachableError:
+                continue
+            if request is not None:
+                return request.share
+        return acc_count
 
     @classmethod
     def get_default_instance_type(
@@ -938,22 +1295,57 @@ class Kubernetes(clouds.Cloud):
             resources.instance_type)
         cpus = k.cpus
         mem = k.memory
-        # Clamp resource requests to node allocatable capacity so that
-        # pods can schedule even when the request matches a node's total
-        # capacity (which exceeds allocatable due to system overhead).
-        cpus, mem = kubernetes_utils.adjust_resources_to_allocatable(
-            cpus, mem, context, dryrun=dryrun)
         # Optionally populate accelerator information.
         acc_type = k.accelerator_type
         acc_count = k.accelerator_count
+        tpu_multi_host_shape = None
         if acc_type is not None and is_tpu_on_gke(acc_type):
-            acc_type, acc_count = normalize_tpu_accelerator_name(acc_type)
+            tpu_multi_host_shape = kubernetes_utils.get_tpu_multi_host_shape(
+                acc_type, acc_count,
+                kubernetes_utils.multi_host_requested(
+                    resources.accelerator_args))
+            acc_type, acc_count = normalize_tpu_accelerator(acc_type, acc_count)
+            if tpu_multi_host_shape is not None:
+                # One pod per VM of the slice, each taking all of its VM's
+                # chips; the cluster has one pod per VM per slice (see
+                # kubernetes_utils.tpu_vms_per_slice()).
+                acc_count = tpu_multi_host_shape.chips_per_vm
         else:
             acc_count = acc_count or 0
+        # A fractional count is served by a part of the accelerator that an
+        # AcceleratorSource lists, or else rounded up.
+        accelerator_request = None
+        if (tpu_multi_host_shape is None and acc_type is not None and
+                acc_count > 0):
+            accelerator_request = kubernetes_utils.resolve_accelerator_request(
+                context, acc_type, acc_count)
+        if accelerator_request is not None:
+            acc_count = accelerator_request.count
+        else:
+            acc_count = math.ceil(acc_count)
+        # Clamp resource requests to node allocatable capacity so that
+        # pods can schedule even when the request matches a node's total
+        # capacity (which exceeds allocatable due to system overhead). The
+        # accelerator request is passed so that only nodes the pod can
+        # actually land on take part in the clamping decision; on a
+        # heterogeneous cluster, larger nodes without the requested
+        # accelerator must not bypass the clamp.
+        cpus, mem = kubernetes_utils.adjust_resources_to_allocatable(
+            cpus,
+            mem,
+            context,
+            dryrun=dryrun,
+            accelerator_type=k.accelerator_type,
+            accelerator_count=k.accelerator_count,
+            tpu_multi_host_shape=tpu_multi_host_shape)
 
         def _get_image_id(resources: 'resources_lib.Resources') -> str:
             image_id_dict = resources.image_id
-            if image_id_dict is not None:
+            docker_image = resources.extract_docker_image()
+            if image_id_dict is None and docker_image is not None:
+                # Given under the `docker` key of image_id.
+                image_id = docker_image
+            elif image_id_dict is not None:
                 # Use custom image specified in resources
                 if None in image_id_dict:
                     image_id = image_id_dict[None]
@@ -971,6 +1363,12 @@ class Kubernetes(clouds.Cloud):
             return image_id
 
         image_id = _get_image_id(resources)
+        if (resources.docker_login_config is not None and
+                resources.extract_docker_image() is not None):
+            # Same as on VM clouds: the image may be given without its
+            # registry when SKYPILOT_DOCKER_SERVER names it.
+            image_id = registry_secret.format_image(
+                image_id, resources.docker_login_config.server)
 
         # Set environment variables for the pod. Note that SkyPilot env vars
         # are set separately when the task is run. These env vars are
@@ -987,7 +1385,23 @@ class Kubernetes(clouds.Cloud):
         avoid_label_keys = None
 
         # If GPU/TPUs are requested, set node label to match the GPU/TPU type.
-        if acc_count > 0 and acc_type is not None:
+        tpu_chips_per_vm = None
+        if tpu_multi_host_shape is not None:
+            # A multi-host slice is selected by its type, its whole-slice
+            # topology and the chips on each VM.
+            k8s_acc_label_key = kubernetes_utils.GKELabelFormatter.TPU_LABEL_KEY
+            k8s_acc_label_values = [tpu_multi_host_shape.accelerator]
+            k8s_topology_label_key = (
+                kubernetes_utils.GKELabelFormatter.TPU_TOPOLOGY_LABEL_KEY)
+            k8s_topology_label_value = tpu_multi_host_shape.topology
+            tpu_chips_per_vm = tpu_multi_host_shape.chips_per_vm
+            tpu_requested = True
+            k8s_resource_key = kubernetes_utils.TPU_RESOURCE_KEY
+        elif accelerator_request is not None:
+            k8s_acc_label_key = accelerator_request.label_key
+            k8s_acc_label_values = accelerator_request.label_values
+            k8s_resource_key = accelerator_request.resource_key
+        elif acc_count > 0 and acc_type is not None:
             (k8s_acc_label_key, k8s_acc_label_values, k8s_topology_label_key,
              k8s_topology_label_value) = (
                  kubernetes_utils.get_accelerator_label_key_values(
@@ -1099,6 +1513,12 @@ class Kubernetes(clouds.Cloud):
                 if is_controller else
                 kubernetes_utils.DEFAULT_SERVICE_ACCOUNT_NAME)
         else:
+            # A fixed, literal ServiceAccount name. Verify it came from the
+            # trusted server config, not an untrusted task override naming an
+            # arbitrary account such as the API server's own skypilot-api-sa
+            # (GHSA-4p22 Sink B). No-op for a server/workspace-pinned account.
+            self._refuse_task_fixed_service_account(
+                context, resources.cluster_config_overrides)
             # An operator-supplied account owns its own permissions; SkyPilot
             # creates and reconciles nothing for it, controller or not.
             is_controller = False
@@ -1117,7 +1537,7 @@ class Kubernetes(clouds.Cloud):
 
         network_type, metadata = self._detect_network_type(
             context, resources.network_tier, k8s_acc_label_key,
-            k8s_resource_key, acc_count, acc_type)
+            k8s_resource_key, acc_count, acc_type, k8s_acc_label_values)
         oci_roce_enabled = (
             network_type == KubernetesHighPerformanceNetworkType.OCI_ROCE)
         # The NCCL profile picked below depends on it: a pod holding SR-IOV
@@ -1134,6 +1554,15 @@ class Kubernetes(clouds.Cloud):
                 logger.warning(
                     f'No EFA interfaces detected on AWS nodes with '
                     f'accelerator {k8s_acc_label_key}, skipping enabling EFA.')
+
+        # InfiniBand resource Together AI pods request, one unit per GPU:
+        # nvidia.com/rdma_ib (SR-IOV device plugin) or rdma/infiniband (RDMA
+        # shared device plugin), whichever the nodes advertise.
+        k8s_together_ib_resource_key = None
+        if network_type == KubernetesHighPerformanceNetworkType.TOGETHER:
+            k8s_together_ib_resource_key = ((metadata or
+                                             {}).get('ib_resource_key') or
+                                            TOGETHER_SRIOV_IB_RESOURCE_KEY)
 
         # Multi-node EFA jobs must co-locate every replica in a single AZ: an
         # AWS EFA placement group is single-AZ, so pods that scatter across AZs
@@ -1173,6 +1602,46 @@ class Kubernetes(clouds.Cloud):
                 cloud='kubernetes',
                 region=context,
                 override_configs=resources.cluster_config_overrides))
+        k8s_kai_queue_name = skypilot_config.get_effective_kai_value(
+            'queue',
+            region=context,
+            override_configs=resources.cluster_config_overrides)
+        k8s_kai_preemptibility = skypilot_config.get_effective_kai_value(
+            'preemptibility',
+            region=context,
+            override_configs=resources.cluster_config_overrides)
+        if k8s_kai_queue_name is not None and (k8s_kueue_local_queue_name
+                                               is not None):
+            raise ValueError(f'Context {context} sets both a KAI queue '
+                             f'({k8s_kai_queue_name!r}) and a Kueue queue '
+                             f'({k8s_kueue_local_queue_name!r}); set only one.')
+        if k8s_kai_preemptibility is not None and k8s_kai_queue_name is None:
+            raise ValueError(
+                f'kubernetes.kai.preemptibility is set for context {context} '
+                'without kubernetes.kai.queue.')
+        k8s_kai_topology = skypilot_config.get_effective_kai_value(
+            'topology',
+            region=context,
+            override_configs=resources.cluster_config_overrides)
+        k8s_kai_required_level = skypilot_config.get_effective_kai_value(
+            'required_topology_level',
+            region=context,
+            override_configs=resources.cluster_config_overrides)
+        k8s_kai_preferred_level = skypilot_config.get_effective_kai_value(
+            'preferred_topology_level',
+            region=context,
+            override_configs=resources.cluster_config_overrides)
+        has_topology_level = (k8s_kai_required_level is not None or
+                              k8s_kai_preferred_level is not None)
+        if k8s_kai_topology is not None and k8s_kai_queue_name is None:
+            raise ValueError(
+                f'kubernetes.kai.topology is set for context {context} '
+                'without kubernetes.kai.queue.')
+        if (k8s_kai_topology is not None) != has_topology_level:
+            raise ValueError(
+                f'Context {context} must set kubernetes.kai.topology together '
+                'with kubernetes.kai.required_topology_level or '
+                'kubernetes.kai.preferred_topology_level.')
 
         # Check DWS configuration for GKE.
         (enable_flex_start, enable_flex_start_queued_provisioning,
@@ -1202,7 +1671,8 @@ class Kubernetes(clouds.Cloud):
         # scheduling 100s of pods.
         # We use a linear scaling formula to determine the timeout based on the
         # number of nodes.
-        is_using_kueue = k8s_kueue_local_queue_name is not None
+        is_using_queueing = (k8s_kueue_local_queue_name is not None or
+                             k8s_kai_queue_name is not None)
         # auto_mounts volumes are injected later, in write_cluster_config(), so
         # they never reach volume_mounts. Resolve them here as well, or an
         # auto-mounted ReadWriteMany volume would be held to the base timeout
@@ -1212,7 +1682,7 @@ class Kubernetes(clouds.Cloud):
             num_nodes,
             volume_mounts,
             enable_flex_start or enable_flex_start_queued_provisioning,
-            is_using_kueue,
+            is_using_queueing,
             auto_mounts=auto_mounts)
 
         # Use _REPR, instead of directly using 'kubernetes' as the config key,
@@ -1276,6 +1746,10 @@ class Kubernetes(clouds.Cloud):
                         merged_pod_config.get('spec', {}).get('nodeSelector'))
                     network_env_vars = oci_nccl.get_env_vars(
                         context, namespace, shapes, pod_local_rdma=sriov_mode)
+                elif (network_type
+                      == KubernetesHighPerformanceNetworkType.AWS_EFA and
+                      k8s_efa_count is None):
+                    network_env_vars = {}
                 else:
                     network_env_vars = network_type.get_network_env_vars()
                 k8s_env_vars.update(network_env_vars)
@@ -1416,7 +1890,8 @@ class Kubernetes(clouds.Cloud):
                 topology_label_value=k8s_topology_label_value,
                 spot_label_key=spot_label_key,
                 spot_label_value=spot_label_value,
-                enable_flex_start=enable_flex_start),
+                enable_flex_start=enable_flex_start,
+                tpu_chips_per_vm=tpu_chips_per_vm),
             'k8s_service_account_name': k8s_service_account_name,
             # Gates the provisioner-only roles: only a controller pod
             # provisions, and only in non-consolidation deployments --
@@ -1428,6 +1903,12 @@ class Kubernetes(clouds.Cloud):
             'k8s_fuse_device_required': fuse_device_required,
             'k8s_kueue_local_queue_name': k8s_kueue_local_queue_name,
             'k8s_kueue_admission_timeout': k8s_kueue_admission_timeout,
+            'k8s_kai_queue_name': k8s_kai_queue_name,
+            'k8s_kai_preemptibility': k8s_kai_preemptibility,
+            'k8s_kai_topology': k8s_kai_topology,
+            'k8s_kai_required_topology_level': k8s_kai_required_level,
+            'k8s_kai_preferred_topology_level': k8s_kai_preferred_level,
+            'k8s_kai_scheduler_name': kai.SCHEDULER_NAME,
             # Namespace to run the fusermount-server daemonset in
             'k8s_skypilot_system_namespace': _SKYPILOT_SYSTEM_NAMESPACE,
             'k8s_fusermount_shared_dir': kubernetes_fuse.FUSERMOUNT_SHARED_DIR,
@@ -1468,6 +1949,7 @@ class Kubernetes(clouds.Cloud):
                 (k8s_ha_storage_class_name),
             'k8s_max_run_duration_seconds': max_run_duration_seconds,
             'k8s_network_type': network_type.value,
+            'k8s_together_ib_resource_key': k8s_together_ib_resource_key,
             'k8s_context': context,
             # Uncached: a context can be re-pointed without a kubeconfig change.
             'k8s_cluster_uid':
@@ -1558,7 +2040,11 @@ class Kubernetes(clouds.Cloud):
                 default_value=None,
                 override_configs=resources.cluster_config_overrides))
 
-        # Docker sidecar (DinD / BuildKit) support.
+        # Docker sidecar (DinD / BuildKit) support. Privileged
+        # Docker-in-Docker (ALL) is admin-only (GHSA-4p22); BUILD (rootless
+        # BuildKit) stays available to every task.
+        self._refuse_untrusted_enable_docker(context,
+                                             resources.cluster_config_overrides)
         raw_docker_cfg = skypilot_config.get_effective_region_config(
             cloud='kubernetes',
             region=context,
@@ -1602,6 +2088,7 @@ class Kubernetes(clouds.Cloud):
         # (context) that has enough resources.
         self._warn_on_disk_tier(resources)
         fuzzy_candidate_list: List[str] = []
+        unreachable_errors: List[Exception] = []
         if resources.instance_type is not None:
             assert resources.is_launchable(), resources
             regions = self.regions_with_offering(
@@ -1610,12 +2097,19 @@ class Kubernetes(clouds.Cloud):
                 use_spot=resources.use_spot,
                 region=resources.region,
                 zone=resources.zone,
-                resources=resources)
+                resources=resources,
+                unreachable_errors=unreachable_errors)
             if not regions:
-                return resources_utils.FeasibleResources([], [], None)
+                return resources_utils.FeasibleResources(
+                    [], [], None, unreachable_errors=unreachable_errors)
             resources = resources.copy(accelerators=None)
-            return resources_utils.FeasibleResources([resources],
-                                                     fuzzy_candidate_list, None)
+            # Unreachable contexts are kept even when another one fits: if
+            # that one is blocked later, they may still fit.
+            return resources_utils.FeasibleResources(
+                [resources],
+                fuzzy_candidate_list,
+                None,
+                unreachable_errors=unreachable_errors)
 
         def _make(instance_list):
             resource_list = []
@@ -1658,8 +2152,30 @@ class Kubernetes(clouds.Cloud):
                                  from_instance_type(default_instance_type))
 
             gpu_task_cpus = k8s_instance_type.cpus
+            per_pod_acc_count = acc_count
+            if kubernetes_utils.is_tpu_on_gke(acc_type):
+                normalized, chips = kubernetes_utils.normalize_tpu_accelerator(
+                    acc_type, acc_count)
+                if normalized != acc_type and acc_count > 1:
+                    # tpu-v6e-16 names one 16-chip slice; a count after it
+                    # is ambiguous (use num_nodes for several slices).
+                    return resources_utils.FeasibleResources(
+                        [], [], f'{acc_type}:{acc_count} is not supported on '
+                        f'Kubernetes: {acc_type} already names a slice of '
+                        f'{chips} chips. Use num_nodes to request several '
+                        'slices.')
+                shape = kubernetes_utils.get_tpu_multi_host_shape(
+                    acc_type, acc_count,
+                    kubernetes_utils.multi_host_requested(
+                        resources.accelerator_args))
+                if shape is not None:
+                    # A multi-host slice runs one pod per VM; size each pod
+                    # for its VM's chips.
+                    per_pod_acc_count = shape.chips_per_vm
             if resources.cpus is None:
-                gpu_task_cpus = self._DEFAULT_NUM_VCPUS_WITH_GPU * acc_count
+                gpu_task_cpus = (
+                    self._DEFAULT_NUM_VCPUS_WITH_GPU *
+                    self._accelerator_share(acc_type, per_pod_acc_count))
             # Special handling to bump up memory multiplier for GPU instances
             gpu_task_memory = (float(resources.memory.strip('+')) if
                                resources.memory is not None else gpu_task_cpus *
@@ -1674,15 +2190,19 @@ class Kubernetes(clouds.Cloud):
             use_spot=resources.use_spot,
             region=resources.region,
             zone=resources.zone,
-            resources=resources)
+            resources=resources,
+            unreachable_errors=unreachable_errors)
         if not available_regions:
-            return resources_utils.FeasibleResources([], [], None)
+            return resources_utils.FeasibleResources(
+                [], [], None, unreachable_errors=unreachable_errors)
         # No fuzzy lists for Kubernetes
         # We don't set the resources returned with regions, because the
         # optimizer will further find the valid region (context) for the
         # resources.
-        return resources_utils.FeasibleResources(_make([chosen_instance_type]),
-                                                 [], None)
+        return resources_utils.FeasibleResources(
+            _make([chosen_instance_type]), [],
+            None,
+            unreachable_errors=unreachable_errors)
 
     @classmethod
     def _check_single_context(cls, context: str) -> Tuple[bool, str]:
@@ -1724,6 +2244,18 @@ class Kubernetes(clouds.Cloud):
             cls) -> Tuple[bool, Optional[Union[str, Dict[str, str]]]]:
         """Checks if the user has access credentials to
         Kubernetes."""
+        return cls.check_contexts_compute_credentials(None)
+
+    @classmethod
+    def check_contexts_compute_credentials(
+        cls, contexts: Optional[List[str]]
+    ) -> Tuple[bool, Optional[Union[str, Dict[str, str]]]]:
+        """Checks compute access to `contexts`, or to every allowed context.
+
+        Returns whether any checked context is usable, and a dict mapping each
+        checked context to its status, or a string reason when the check
+        cannot run. An empty `contexts` checks no context.
+        """
         # Check for port forward dependencies
         logger.debug(f'Checking compute credentials for {cls.canonical_name()}')
         reasons = kubernetes_utils.check_port_forward_mode_dependencies(False)
@@ -1733,26 +2265,27 @@ class Kubernetes(clouds.Cloud):
                 [f'{cls._INDENT_PREFIX}' + r for r in reasons[1:]])
             return (False, formatted)
 
-        # Test using python API
-        try:
-            existing_allowed_contexts = cls.existing_allowed_contexts()
-        except ImportError as e:
-            return (False,
-                    f'{common_utils.format_exception(e, use_bracket=True)}')
-        if not existing_allowed_contexts:
-            if skypilot_config.loaded_config_path() is None:
-                check_skypilot_config_msg = ''
-            else:
-                check_skypilot_config_msg = (
-                    ' and check "allowed_contexts" in your '
-                    f'{skypilot_config.loaded_config_path()} file.')
-            return (False, 'No available context found in kubeconfig. '
-                    'Check if you have a valid kubeconfig file' +
-                    check_skypilot_config_msg)
+        if contexts is None:
+            # Test using python API
+            try:
+                contexts = cls.existing_allowed_contexts()
+            except ImportError as e:
+                return (False,
+                        f'{common_utils.format_exception(e, use_bracket=True)}')
+            if not contexts:
+                if skypilot_config.loaded_config_path() is None:
+                    check_skypilot_config_msg = ''
+                else:
+                    check_skypilot_config_msg = (
+                        ' and check "allowed_contexts" in your '
+                        f'{skypilot_config.loaded_config_path()} file.')
+                return (False, 'No available context found in kubeconfig. '
+                        'Check if you have a valid kubeconfig file' +
+                        check_skypilot_config_msg)
 
         ctx2text = {}
         success = False
-        for context in existing_allowed_contexts:
+        for context in contexts:
             suc, text = cls._check_single_context(context)
             success = success or suc
             ctx2text[context] = text
@@ -1817,19 +2350,56 @@ class Kubernetes(clouds.Cloud):
         return kubernetes_utils.KubernetesInstanceType.is_valid_instance_type(
             instance_type)
 
+    @classmethod
+    def resolve_context(cls, name: str) -> str:
+        """Resolves a context name or a display name to a context name.
+
+        Returns `name` unchanged if it is a context name, or if it is not the
+        display name of an allowed context. A name that is already a context
+        name costs one read of the kubeconfig, so resolving a name twice
+        (e.g. on the API server, then in the request's worker) is harmless.
+
+        Raises:
+            kubernetes_utils.AmbiguousContextDisplayNameError: a ValueError,
+                if `name` is the display name of several allowed contexts.
+        """
+        context = kubernetes_utils.resolve_context_name(
+            name, kubernetes_utils.get_all_kube_context_names(),
+            lambda: Kubernetes.existing_allowed_contexts(silent=True))
+        return name if context is None else context
+
     def validate_region_zone(self, region: Optional[str], zone: Optional[str]):
         if region == kubernetes.in_cluster_context_name():
             # If running incluster, we set region to IN_CLUSTER_REGION
             # since there is no context name available.
             return region, zone
 
-        all_contexts = kubernetes_utils.get_all_kube_context_names()
-
-        if region and region not in all_contexts:
-            raise ValueError(
-                f'Context {region} not found in kubeconfig. Kubernetes only '
-                'supports context names as regions. Available '
-                f'contexts: {all_contexts}')
+        if region:
+            # The region may be a display name set with
+            # kubernetes.context_configs.<context>.display_name. Resolve it
+            # here, so that only context names are stored.
+            context = kubernetes_utils.resolve_context_name(
+                region, kubernetes_utils.get_all_kube_context_names(),
+                lambda: self.existing_allowed_contexts(silent=True))
+            if context is None:
+                allowed_contexts = self.existing_allowed_contexts(silent=True)
+                display_names = kubernetes_utils.get_context_display_names()
+                allowed_display_names = sorted({
+                    display_names[ctx]
+                    for ctx in allowed_contexts
+                    if ctx in display_names
+                })
+                display_names_hint = ''
+                if allowed_display_names:
+                    display_names_hint = (
+                        f'. Available display names: {allowed_display_names}')
+                # List only the contexts this caller may use, not the whole
+                # kubeconfig.
+                raise ValueError(
+                    f'Context {region} not found in kubeconfig. Kubernetes '
+                    'only supports context names as regions. Available '
+                    f'contexts: {allowed_contexts}{display_names_hint}')
+            region = context
         if zone is not None:
             raise ValueError('Kubernetes support does not support setting zone.'
                              ' Cluster used is determined by the kubeconfig.')
@@ -2030,7 +2600,8 @@ class Kubernetes(clouds.Cloud):
         # Deliberately not swallowing a failure to list nodes: the caller
         # reports None as "no node advertises this resource", which would be a
         # misleading diagnosis for an API or permission error.
-        nodes = kubernetes_utils.get_kubernetes_nodes(context=context)
+        nodes = kubernetes_utils.get_kubernetes_nodes(context=context,
+                                                      consistency=reads.CACHED)
         for node in nodes:
             allocatable = node.status.allocatable or {}
             labels = node.metadata.labels or {}
@@ -2078,6 +2649,30 @@ class Kubernetes(clouds.Cloud):
             # Any catalog miss/parse issue -> degrade to no EFA (today's path).
             return None
 
+    @staticmethod
+    def _detect_together_ib_resource_key(nodes: List[Any]) -> str:
+        """InfiniBand resource the Together AI nodes advertise.
+
+        A Together cluster runs either the SR-IOV device plugin
+        (``nvidia.com/rdma_ib``) or the RDMA shared device plugin
+        (``rdma/infiniband``); clusters created since the shared plugin became
+        the default advertise only the latter, so a hard-coded
+        ``nvidia.com/rdma_ib`` request leaves the pod Pending. Prefers the
+        SR-IOV resource whenever a node advertises it, which keeps today's
+        request on existing clusters, and falls back to it when no node
+        advertises either (e.g. no GPU node is up yet).
+        """
+        saw_shared = False
+        for node in nodes:
+            allocatable = getattr(node.status, 'allocatable', None) or {}
+            if TOGETHER_SRIOV_IB_RESOURCE_KEY in allocatable:
+                return TOGETHER_SRIOV_IB_RESOURCE_KEY
+            if TOGETHER_SHARED_IB_RESOURCE_KEY in allocatable:
+                saw_shared = True
+        if saw_shared:
+            return TOGETHER_SHARED_IB_RESOURCE_KEY
+        return TOGETHER_SRIOV_IB_RESOURCE_KEY
+
     @classmethod
     def _detect_network_type(
         cls,
@@ -2087,6 +2682,7 @@ class Kubernetes(clouds.Cloud):
         k8s_resource_key: Optional[str] = None,
         acc_count: Optional[int] = None,
         acc_type: Optional[str] = None,
+        k8s_acc_label_values: Optional[List[str]] = None,
     ) -> Tuple[KubernetesHighPerformanceNetworkType, Optional[Dict[str, Any]]]:
         """Detect the type of Kubernetes network based on node labels.
 
@@ -2100,12 +2696,17 @@ class Kubernetes(clouds.Cloud):
             acc_type: The accelerator type requested (e.g. 'H100'). Used to
                 derive the EFA interface count on AWS scale-from-zero clusters
                 where no GPU+EFA node is running to scan.
+            k8s_acc_label_values: The accelerator label values the pod's
+                required node affinity pins to. A warm node whose label value
+                is not one of them can never host the pod, so it is not used
+                to size EFA.
 
         Returns:
             A tuple of (network_type, metadata).
             - network_type: The detected high-performance network type
             - metadata: Optional dict with cloud-specific info
-              (e.g., {'instance_type': str, 'efa_count': int})
+              (e.g., {'instance_type': str, 'efa_count': int}, or
+              {'ib_resource_key': str} for Together AI)
         """
         # If network_tier is None or not BEST, return NONE
         if (network_tier is None or
@@ -2119,7 +2720,8 @@ class Kubernetes(clouds.Cloud):
         saw_aws_efa_node = False
 
         try:
-            nodes = kubernetes_utils.get_kubernetes_nodes(context=context)
+            nodes = kubernetes_utils.get_kubernetes_nodes(
+                context=context, consistency=reads.CACHED)
             for node in nodes:
                 if node.metadata.labels:
                     # Check for Nebius clusters
@@ -2133,8 +2735,11 @@ class Kubernetes(clouds.Cloud):
                                 None)
                         if label_key.startswith('node-role.together.ai/'):
                             return (
-                                KubernetesHighPerformanceNetworkType.TOGETHER,
-                                None)
+                                KubernetesHighPerformanceNetworkType.TOGETHER, {
+                                    'ib_resource_key':
+                                        cls._detect_together_ib_resource_key(
+                                            nodes)
+                                })
                         # OCI OKE bare-metal GPU nodes provisioned in a
                         # dedicated RDMA capacity pool. The `rdma.*` label
                         # family is only set on RoCE-capable nodes; matching
@@ -2161,6 +2766,15 @@ class Kubernetes(clouds.Cloud):
                                     int(node.status.
                                         allocatable[k8s_resource_key]) <
                                     acc_count):
+                                continue
+                            # Same node set the pod's affinity pins to: the
+                            # label key alone doesn't mean the node runs the
+                            # requested accelerator, so an L4:8 request with a
+                            # warm p5 would otherwise derive 32 EFA interfaces
+                            # for a pod that can never land there.
+                            if (k8s_acc_label_values is not None and
+                                    node.metadata.labels[k8s_acc_label_key]
+                                    not in k8s_acc_label_values):
                                 continue
                             # Calculate EFA count proportionally
                             if AWS_EFA_RESOURCE_KEY in node.status.allocatable:
