@@ -189,8 +189,8 @@ class TestRunCommand:
         assert mock_run.call_args.kwargs['timeout'] == 9
 
 
-class TestResumeTimeout:
-    """get_resume_timeout(): boot time limit from the Slurm config."""
+class TestJobNodesPoweringUp:
+    """get_job_nodes_powering_up(): job nodes not up yet (power saving)."""
 
     @staticmethod
     def _client():
@@ -199,18 +199,55 @@ class TestResumeTimeout:
                                  ssh_user='root',
                                  ssh_key=None)
 
-    @pytest.mark.parametrize('rc,stdout,expected', [
-        (0, 'ResumeTimeout           = 1800 sec\n', 1800),
-        (0, 'ResumeTimeout = 60 sec\n', 60),
-        (0, '', None),
-        (1, '', None),
+    @staticmethod
+    def _node(name, state):
+        return (f'NodeName={name} Arch=x86_64 CoresPerSocket=1\n'
+                f'   NodeAddr={name} NodeHostName={name}\n'
+                f'   State={state} ThreadsPerCore=1\n'
+                '   Reason=power save [root@2026-01-01T00:00:00]\n')
+
+    @pytest.mark.parametrize('states,expected', [
+        ({
+            'n1': 'ALLOCATED+CLOUD+POWERING_UP'
+        }, ['n1']),
+        ({
+            'n1': 'ALLOCATED+CLOUD+POWERED_DOWN'
+        }, ['n1']),
+        ({
+            'n1': 'ALLOCATED'
+        }, []),
+        ({
+            'n1': 'MIXED+CLOUD'
+        }, []),
+        ({
+            'n1': 'ALLOCATED+CLOUD',
+            'n2': 'ALLOCATED+CLOUD+POWERING_UP',
+            'n3': 'ALLOCATED+CLOUD+POWERED_DOWN'
+        }, ['n2', 'n3']),
     ])
-    def test_parses_scontrol_show_config(self, rc, stdout, expected):
+    def test_reports_nodes_not_up(self, states, expected):
+        client = self._client()
+        stdout = ''.join(self._node(n, s) for n, s in states.items())
+        with mock.patch.object(client,
+                               '_run_slurm_cmd',
+                               return_value=(0, stdout, '')) as run:
+            assert client.get_job_nodes_powering_up('7') == expected
+        assert '--jobs 7' in run.call_args[0][0]
+
+    def test_no_nodes(self):
         client = self._client()
         with mock.patch.object(client,
                                '_run_slurm_cmd',
-                               return_value=(rc, stdout, '')):
-            assert client.get_resume_timeout() == expected
+                               return_value=(0, '', '')):
+            assert not client.get_job_nodes_powering_up('7')
+
+    def test_command_failure_raises(self):
+        client = self._client()
+        with mock.patch.object(client,
+                               '_run_slurm_cmd',
+                               return_value=(1, '', 'error')):
+            with pytest.raises(exceptions.CommandError):
+                client.get_job_nodes_powering_up('7')
 
 
 class TestJobSteps:

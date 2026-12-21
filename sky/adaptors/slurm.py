@@ -25,6 +25,10 @@ _INFO_NODES_CMD = (f'sinfo -h --Node -o '
 # Not `-o`: the one-line form runs the free-text fields below into the
 # attributes that follow them, with nothing to mark where they end.
 _ALL_NODE_DETAILS_CMD = 'scontrol show node'
+# Node state flags (scontrol show node, e.g. State=ALLOCATED+CLOUD+POWERING_UP)
+# of a power-saving node that is not up yet: POWERED_DOWN until Slurm wakes
+# it, POWERING_UP while it boots.
+_NODE_NOT_UP_FLAGS = frozenset({'POWERED_DOWN', 'POWERING_UP'})
 # Node fields holding free text with spaces, each printed on its own line.
 _NODE_FREE_TEXT_ATTRS = frozenset({'Reason', 'Comment', 'Extra', 'OS'})
 _ALL_JOBS_INFO_CMD = (f'squeue -h --states=running,completing '
@@ -1278,26 +1282,40 @@ class SlurmClient:
             return match.group(1)
         return None
 
-    def get_resume_timeout(self) -> Optional[int]:
-        """Get ResumeTimeout from Slurm configuration, in seconds.
+    def get_job_nodes_powering_up(self, job_id: str) -> List[str]:
+        """Get the job's allocated nodes that are not up yet.
 
-        How long Slurm waits for a powered-down node to boot before marking it
-        DOWN. See: https://slurm.schedmd.com/slurm.conf.html#OPT_ResumeTimeout
+        With Slurm power saving (e.g. cloud nodes), a job's nodes are assigned
+        before they are up: Slurm may not have woken a node yet (ResumeRate
+        limits how many it wakes per minute), or the node may still be
+        booting. Until such a node registers with slurmctld, its NodeAddr is
+        not a usable address. See: https://slurm.schedmd.com/power_save.html
+
+        Args:
+            job_id: The Slurm job ID.
 
         Returns:
-            The timeout in seconds, or None if it cannot be determined.
+            Names of the job's nodes whose state has a POWERED_DOWN or
+            POWERING_UP flag. Empty when all of them are up, or when the job
+            has no nodes.
         """
-        cmd = 'scontrol show config | grep -i "^ResumeTimeout"'
+        query = self._command_as_user(
+            ['squeue', '-h', '--jobs', job_id, '-o', '%N'])
+        cmd = (f'nodelist=$({query}) || exit $?; '
+               '[ -z "$nodelist" ] || scontrol show node "$nodelist"')
         rc, stdout, stderr = self._run_slurm_cmd(cmd)
-        if rc != 0:
-            logger.warning(f'Failed to get ResumeTimeout: {stderr}')
-            return None
-
-        # Parse output like "ResumeTimeout           = 1800 sec"
-        match = re.search(r'ResumeTimeout\s*=\s*(\d+)', stdout)
-        if match:
-            return int(match.group(1))
-        return None
+        subprocess_utils.handle_returncode(
+            rc,
+            cmd,
+            f'Failed to get node states for job {job_id}.',
+            stderr=f'{stdout}\n{stderr}',
+            stream_logs=False)
+        return [
+            name
+            for name, info in _parse_all_node_details_output(stdout).items()
+            if _NODE_NOT_UP_FLAGS.intersection(
+                info.get('State', '').split('+'))
+        ]
 
     def check_pyxis_enabled(self) -> bool:
         """Check if the Pyxis SPANK plugin is installed.

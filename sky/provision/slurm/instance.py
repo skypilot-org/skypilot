@@ -81,12 +81,8 @@ _ESCALATION_JOB_STATES = {'RUNNING', 'SUSPENDED'}
 # States that mean the job is on its way out: terminal, or COMPLETING
 # (Slurm is already tearing it down).
 _EXITING_JOB_STATES = _TERMINAL_JOB_STATES | {'COMPLETING'}
-# Waiting for allocated nodes to finish booting (Slurm power saving / cloud
-# nodes) is bounded by the cluster's own ResumeTimeout plus a margin, since
-# Slurm marks a node DOWN once it misses ResumeTimeout. The default applies
-# when ResumeTimeout cannot be read.
-_NODE_BOOT_TIMEOUT_MARGIN_SECONDS = 60
-_DEFAULT_NODE_BOOT_TIMEOUT_SECONDS = 30 * 60
+# Job states in which a job keeps its allocated nodes while they boot.
+_NODE_BOOT_JOB_STATES = {'CONFIGURING', 'RUNNING'}
 
 # sbatch options that SkyPilot controls and must not be overridden by users.
 # These are either set dynamically based on the resource spec, or are required
@@ -795,51 +791,39 @@ def _wait_for_job_nodes_booted(
     job_id: str,
     poll_interval: float = slurm_utils.DEFAULT_POLL_INTERVAL_SECONDS,
     max_poll_interval: float = slurm_utils.DEFAULT_MAX_POLL_INTERVAL_SECONDS,
-    timeout: Optional[float] = None,
 ) -> None:
-    """Wait for a job's allocated nodes to finish booting.
+    """Wait until none of a job's allocated nodes is still powering up.
 
-    With Slurm power saving (cloud or on-demand nodes), a job is CONFIGURING
-    while its allocated nodes boot. The nodes are already assigned, so
-    _wait_for_job_nodes() has returned, but until they register with
-    slurmctld their NodeAddr is still the node name, not an address, and
-    resolving it fails. The provision timeout is meant for the scheduler
-    queue, not for boot time, so this wait has its own bound: the cluster's
-    ResumeTimeout plus a margin, or a default if that cannot be read.
+    With Slurm power saving (cloud or on-demand nodes), _wait_for_job_nodes()
+    returns once nodes are assigned, but a node that Slurm has not woken yet,
+    or that is still booting, has no usable NodeAddr until it registers with
+    slurmctld, so get_job_nodes() cannot resolve it.
 
-    Returns once the job is RUNNING.
+    Returns at once when the nodes are already up, whatever the job state: a
+    job is also CONFIGURING while a PrologSlurmctld runs on nodes that are up,
+    and the later readiness wait covers that.
+
+    There is no deadline here. Slurm enforces ResumeTimeout per node, with
+    partition overrides and ResumeRate staggering taken into account; a node
+    that misses it is marked DOWN and its job requeued or ended, which ends
+    this wait.
 
     Raises:
-        RuntimeError: The job ended while its nodes were booting.
-        TimeoutError: The nodes did not finish booting in time.
+        RuntimeError: The job lost its nodes (requeued or ended) while they
+            were booting.
     """
-    if timeout is None:
-        resume_timeout = client.get_resume_timeout()
-        if resume_timeout is not None:
-            timeout = resume_timeout + _NODE_BOOT_TIMEOUT_MARGIN_SECONDS
-        else:
-            timeout = _DEFAULT_NODE_BOOT_TIMEOUT_SECONDS
-    start_time = time.time()
     interval = poll_interval
     while True:
         state = client.get_job_state(job_id)
-        if state in _EXITING_JOB_STATES or state is None:
-            raise RuntimeError(f'Job {job_id} ended with state {state} while '
-                               'its nodes were booting.')
-        if state == 'RUNNING':
-            # Returns on the first check when the nodes were already up:
-            # always on a static cluster, and on a power-saving (e.g. cloud)
-            # cluster when an idle node has not yet been suspended
-            # (SuspendTime), so the job reuses it without a new boot.
+        if state not in _NODE_BOOT_JOB_STATES:
+            raise RuntimeError(f'Job {job_id} is {state} while its nodes were '
+                               'booting; a node may have failed to boot.')
+        booting = client.get_job_nodes_powering_up(job_id)
+        if not booting:
             return
-        elapsed = time.time() - start_time
-        if elapsed >= timeout:
-            raise TimeoutError(f'Nodes for job {job_id} did not finish booting '
-                               f'within {timeout} seconds (last state: '
-                               f'{state}).')
-        logger.debug(f'Job {job_id} is {state}; waiting for its nodes to '
-                     'boot.')
-        time.sleep(max(0, min(interval, timeout - elapsed)))
+        logger.debug(f'Job {job_id} is {state}; waiting for nodes to boot: '
+                     f'{", ".join(booting)}.')
+        time.sleep(interval)
         interval = min(interval * 2, max_poll_interval)
 
 

@@ -720,71 +720,59 @@ class TestWaitForJobNodesPolling:
 
 
 class TestWaitForJobNodesBooted:
-    """_wait_for_job_nodes_booted(): allocated nodes still booting."""
+    """_wait_for_job_nodes_booted(): allocated nodes still powering up."""
 
     @staticmethod
-    def _wait(states, timeout=600, resume_timeout=None):
-        """Runs the wait on a fake clock; returns (sleeps, client)."""
+    def _wait(states, booting):
+        """Runs the wait with a fake sleep; returns (sleeps, client).
+
+        states: job state at each poll; booting: nodes not up at each poll.
+        """
         client = mock.MagicMock()
         client.get_job_state.side_effect = states
-        client.get_resume_timeout.return_value = resume_timeout
-        now = [0.0]
+        client.get_job_nodes_powering_up.side_effect = booting
         sleeps = []
-
-        def sleep(seconds):
-            sleeps.append(seconds)
-            now[0] += seconds
-
-        with mock.patch.object(instance.time, 'sleep', side_effect=sleep), \
-             mock.patch.object(instance.time, 'time',
-                               side_effect=lambda: now[0]):
+        with mock.patch.object(instance.time,
+                               'sleep',
+                               side_effect=sleeps.append):
             instance._wait_for_job_nodes_booted(client,
                                                 '1',
                                                 poll_interval=2,
-                                                max_poll_interval=10,
-                                                timeout=timeout)
+                                                max_poll_interval=10)
         return sleeps, client
 
-    def test_running_job_returns_at_once(self):
-        sleeps, client = self._wait(['RUNNING'])
+    def test_nodes_up_returns_at_once(self):
+        # Static cluster, or warm nodes kept up after the last job.
+        sleeps, client = self._wait(['RUNNING'], [[]])
         assert not sleeps
-        client.get_job_state.assert_called_once()
+        client.get_job_nodes_powering_up.assert_called_once_with('1')
 
-    def test_waits_while_configuring(self):
-        # Cloud nodes boot for a while; the job then starts running.
-        sleeps, _ = self._wait(['CONFIGURING'] * 4 + ['RUNNING'])
+    def test_configuring_with_nodes_up_returns_at_once(self):
+        # A PrologSlurmctld keeps the job CONFIGURING on nodes that are up;
+        # the later readiness wait covers it, with no boot deadline.
+        sleeps, _ = self._wait(['CONFIGURING'], [[]])
+        assert not sleeps
+
+    def test_waits_while_nodes_boot(self):
+        sleeps, _ = self._wait(['CONFIGURING'] * 5, [['n1']] * 4 + [[]])
         assert sleeps == [2, 4, 8, 10]
 
-    def test_job_ending_during_boot_raises(self):
-        with pytest.raises(RuntimeError):
-            self._wait(['CONFIGURING', 'NODE_FAIL'])
+    def test_waits_for_staggered_wakeups(self):
+        # ResumeRate wakes one node per minute: n2 stays POWERED_DOWN while
+        # n1 boots, and boots later. No deadline cuts the wait short.
+        booting = [['n1', 'n2']] * 3 + [['n2']] * 20 + [[]]
+        sleeps, _ = self._wait(['CONFIGURING'] * len(booting), booting)
+        assert len(sleeps) == len(booting) - 1
+        assert sum(sleeps) > 120
 
-    def test_job_completing_during_boot_raises(self):
-        with pytest.raises(RuntimeError):
-            self._wait(['CONFIGURING', 'COMPLETING'])
-
-    def test_job_gone_during_boot_raises(self):
-        with pytest.raises(RuntimeError):
-            self._wait(['CONFIGURING', None])
-
-    def test_boot_timeout(self):
-        with pytest.raises(TimeoutError):
-            self._wait(['CONFIGURING'] * 10, timeout=10)
-
-    def test_timeout_follows_cluster_resume_timeout(self):
-        # ResumeTimeout 30 s + margin: still booting after that -> timeout.
-        margin = instance._NODE_BOOT_TIMEOUT_MARGIN_SECONDS
-        polls = int((30 + margin) / 10) + 5
-        with pytest.raises(TimeoutError, match=f'{30 + margin} seconds'):
-            self._wait(['CONFIGURING'] * polls, timeout=None, resume_timeout=30)
-
-    def test_default_timeout_when_resume_timeout_unknown(self):
-        default = instance._DEFAULT_NODE_BOOT_TIMEOUT_SECONDS
-        polls = int(default / 10) + 5
-        with pytest.raises(TimeoutError, match=f'{default} seconds'):
-            self._wait(['CONFIGURING'] * polls,
-                       timeout=None,
-                       resume_timeout=None)
+    @pytest.mark.parametrize(
+        'state',
+        ['PENDING', 'REQUEUED', 'NODE_FAIL', 'COMPLETING', 'CANCELLED', None])
+    def test_job_losing_its_nodes_raises(self, state):
+        # E.g. a node missed ResumeTimeout: Slurm marks it DOWN and requeues
+        # (PENDING) or ends the job.
+        with pytest.raises(RuntimeError, match=f'is {state} while'):
+            self._wait(['CONFIGURING', state], [['n1']] * 2)
 
 
 class TestDrainSlurmWorkloadSteps:
