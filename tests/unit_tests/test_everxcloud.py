@@ -690,3 +690,15 @@ def test_unreachable_catalog_reads_as_empty():
         assert not everxcloud_catalog.instance_type_exists(f'{_SLICE}_1x')
     # Retried on the next call, not cached as empty.
     assert lazy._load_df.call_count >= 2
+
+
+def test_zones_are_rejected_without_reading_the_catalog():
+    from sky.catalog import everxcloud_catalog
+    lazy = mock.Mock()
+    wrapped = everxcloud_catalog._CatalogOrEmpty(lazy)
+    with mock.patch.object(everxcloud_catalog, '_df', wrapped):
+        with pytest.raises(ValueError, match='does not support zones'):
+            everxcloud_catalog.validate_region_zone(None, 'us-west2-a')
+        with pytest.raises(ValueError, match='does not support zones'):
+            everxcloud_catalog.get_hourly_cost(f'{_SLICE}_1x', zone='sg-a')
+    lazy._load_df.assert_not_called()
