@@ -123,10 +123,21 @@ def parse_instance_type(instance_type: str) -> Tuple[str, int]:
     return gpu_model, int(count[:-1])
 
 
-def select_offer(offers: List[Dict[str, Any]], *, gpu_model: str,
-                 gpu_count: int, region: str, use_spot: bool,
-                 template_id: Optional[str]) -> Optional[Dict[str, Any]]:
-    """Returns the cheapest available offer matching the request, or None."""
+def select_offer(offers: List[Dict[str, Any]],
+                 *,
+                 gpu_model: str,
+                 gpu_count: int,
+                 region: str,
+                 use_spot: bool,
+                 template_id: Optional[str],
+                 max_hourly_price_micro: Optional[int] = None,
+                 min_disk_gb: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    """Returns the cheapest available offer matching the request, or None.
+
+    `max_hourly_price_micro` is the user's `max_hourly_cost` and
+    `min_disk_gb` an explicitly requested `disk_size`: offers above the
+    budget or with a smaller (or unknown) disk are skipped.
+    """
     candidates = []
     for offer in offers:
         if offer.get('gpu_model') != gpu_model:
@@ -140,6 +151,12 @@ def select_offer(offers: List[Dict[str, Any]], *, gpu_model: str,
         if offer.get('availability', 'available') != 'available':
             continue
         if bool(offer.get('interruptible')) != use_spot:
+            continue
+        if (max_hourly_price_micro is not None and
+                offer.get('hourly_price_micro', 0) > max_hourly_price_micro):
+            continue
+        if min_disk_gb is not None and (offer.get('disk_gb') or
+                                        0) < min_disk_gb:
             continue
         templates = offer.get('template_ids')
         if template_id is not None and templates and (template_id
@@ -285,6 +302,11 @@ class EverXCloudClient:
     def verify_credentials(self) -> None:
         """Raises EverXCloudError if the API key is not accepted."""
         self._request('GET', '/v1/ssh-keys')
+
+    def get_organization_id(self) -> Optional[str]:
+        """Returns the id of the organization that owns the API key."""
+        me = self._request('GET', '/v1/me') or {}
+        return me.get('organization_id')
 
 
 def get_client() -> EverXCloudClient:

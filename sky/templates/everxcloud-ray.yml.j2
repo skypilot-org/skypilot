@@ -26,6 +26,12 @@ available_node_types:
 {%- if image_id %}
       ImageId: "{{image_id}}"
 {%- endif %}
+{%- if max_hourly_cost_micro is not none %}
+      MaxHourlyPriceMicro: {{max_hourly_cost_micro}}
+{%- endif %}
+{%- if min_disk_gb is not none %}
+      MinDiskGB: {{min_disk_gb}}
+{%- endif %}
       PublicKey: |-
         skypilot:ssh_public_key_content
 

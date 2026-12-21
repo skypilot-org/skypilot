@@ -5,9 +5,18 @@ query instance types and pricing information for EverXCloud.
 """
 
 import typing
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
+from sky import sky_logging
+from sky.adaptors import common as adaptors_common
 from sky.catalog import common
+
+if typing.TYPE_CHECKING:
+    import pandas as pd
+    import requests
+else:
+    pd = adaptors_common.LazyImport('pandas')
+    requests = adaptors_common.LazyImport('requests')
 
 if typing.TYPE_CHECKING:
     from sky.clouds import cloud
@@ -16,8 +25,49 @@ if typing.TYPE_CHECKING:
 # We pull the catalog every 7 hours to keep the information fresh. The final
 # offer is always chosen at launch time.
 _PULL_FREQUENCY_HOURS = 7
-_df = common.read_catalog('everxcloud/vms.csv',
-                          pull_frequency_hours=_PULL_FREQUENCY_HOURS)
+_CATALOG_COLUMNS = [
+    'InstanceType', 'AcceleratorName', 'AcceleratorCount', 'vCPUs', 'MemoryGiB',
+    'Price', 'SpotPrice', 'Region', 'GpuInfo'
+]
+
+logger = sky_logging.init_logger(__name__)
+
+
+class _CatalogOrEmpty:
+    """Catalog that reads as empty when it cannot be downloaded.
+
+    EverXCloud is listed in `ALL_CLOUDS`, so unfiltered queries such as
+    `sky show-gpus` load this catalog even for users who never enabled
+    EverXCloud. A download failure with no local copy (for example a fresh
+    install without network access to the hosted catalog) must not break
+    those queries for the other clouds: EverXCloud then contributes no
+    offerings. A local copy, even a stale one, is still used as before.
+    """
+
+    def __init__(self, lazy_df: common.LazyDataFrame) -> None:
+        self._lazy_df = lazy_df
+
+    def _load(self) -> 'pd.DataFrame':
+        # Not cached: the download is retried on the next request, so a
+        # long-running API server picks the catalog up once it is reachable.
+        try:
+            # pylint: disable=protected-access
+            return self._lazy_df._load_df()
+        except requests.exceptions.RequestException as e:
+            logger.debug(f'EverXCloud catalog unavailable ({e}); treating it '
+                         'as empty.')
+            return pd.DataFrame(columns=_CATALOG_COLUMNS)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._load(), name)
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._load()[key]
+
+
+_df = _CatalogOrEmpty(
+    common.read_catalog('everxcloud/vms.csv',
+                        pull_frequency_hours=_PULL_FREQUENCY_HOURS))
 
 
 def instance_type_exists(instance_type: str) -> bool:

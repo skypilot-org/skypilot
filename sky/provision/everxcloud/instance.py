@@ -120,6 +120,9 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
     if not (image_id and image_id.startswith(DOCKER_IMAGE_PREFIX)):
         template_id = image_id or utils.DEFAULT_TEMPLATE_ID
 
+    max_hourly_price_micro = config.node_config.get('MaxHourlyPriceMicro')
+    min_disk_gb = config.node_config.get('MinDiskGB')
+
     # Offers form a live marketplace: ids and prices change, so the offer is
     # chosen at launch time.
     offers = client.list_offers(gpu_model, gpu_count, region)
@@ -128,11 +131,19 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
                                gpu_count=gpu_count,
                                region=region,
                                use_spot=use_spot,
-                               template_id=template_id)
+                               template_id=template_id,
+                               max_hourly_price_micro=max_hourly_price_micro,
+                               min_disk_gb=min_disk_gb)
     if offer is None:
+        constraints = ''
+        if max_hourly_price_micro is not None:
+            constraints += (f' at or below '
+                            f'${max_hourly_price_micro / 1e6:.2f}/h')
+        if min_disk_gb is not None:
+            constraints += f' with at least {min_disk_gb} GB of disk'
         raise utils.EverXCloudError(
             f'No available offer for {gpu_model} x{gpu_count} in region '
-            f'{region}.',
+            f'{region}{constraints}.',
             code='no_offer')
     logger.info(f'Launching {gpu_model} x{gpu_count} in {region} at '
                 f'${offer["hourly_price_micro"] / 1e6:.2f}/h.')

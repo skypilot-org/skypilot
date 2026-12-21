@@ -1636,8 +1636,8 @@ Create an API key (with the :code:`instances` and :code:`ssh_keys` scopes) in th
 
 .. code-block:: shell
 
-  mkdir -p ~/.everxcloud
-  echo "<your_api_key_here>" > ~/.everxcloud/api_key
+  mkdir -p -m 700 ~/.everxcloud
+  (umask 077; echo "<your_api_key_here>" > ~/.everxcloud/api_key)
 
 Each instance type is one GPU model and count (for example :code:`RTXPRO6000-MIG-1g-24gb:1`, or :code:`B300:8`), and the regions are the two-letter EverXCloud region codes. At launch time SkyPilot picks the cheapest live offer for the requested type and region.
 

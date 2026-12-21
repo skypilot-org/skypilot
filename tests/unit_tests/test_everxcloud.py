@@ -212,13 +212,14 @@ def test_list_instances_passes_name_prefix_and_filters_client_side():
 
 
 # ------------------------------------------------------------------ provisioner
-def _config(region='sg', template=None, use_spot=False):
+def _config(region='sg', template=None, use_spot=False, **extra):
     from sky.provision import common
     node_config = {
         'InstanceType': evx_utils.make_instance_type(_SLICE, 1),
         'ImageId': template,
         'Preemptible': use_spot,
     }
+    node_config.update(extra)
     return common.ProvisionConfig(provider_config={'region': region},
                                   authentication_config={'ssh_key_id': 'key-1'},
                                   docker_config={},
@@ -562,3 +563,130 @@ def test_catalog_rows():
     assert b8['vCPUs'] == 32 * 8
     assert not any(r['InstanceType'].startswith('rtx-4090') for r in rows)
     assert "'Name': 'B300'" in b8['GpuInfo']
+
+
+# ------------------------------------------------- budget, disk and identity
+def test_select_offer_respects_hourly_budget_and_disk():
+    offers = [
+        _offer('cheap-small', 450000, disk_gb=203),
+        _offer('mid-big', 600000, disk_gb=600),
+        _offer('pricey-big', 900000, disk_gb=1000),
+    ]
+    kwargs = dict(gpu_model=_SLICE,
+                  gpu_count=1,
+                  region='sg',
+                  use_spot=False,
+                  template_id=None)
+    assert evx_utils.select_offer(offers, **kwargs)['id'] == 'cheap-small'
+    assert evx_utils.select_offer(offers, min_disk_gb=500,
+                                  **kwargs)['id'] == 'mid-big'
+    assert evx_utils.select_offer(
+        offers, min_disk_gb=500, max_hourly_price_micro=500000, **
+        kwargs) is None
+    # An offer without a known disk size never satisfies an explicit size.
+    assert evx_utils.select_offer([_offer('x', 1)], min_disk_gb=1, **
+                                  kwargs) is None
+
+
+def test_run_instances_over_budget_raises_no_offer(fake_client):
+    with pytest.raises(evx_utils.EverXCloudError) as e:
+        evx_instance.run_instances('sg', 'x', 'sky-x-1234',
+                                   _config(MaxHourlyPriceMicro=400000))
+    assert e.value.code == 'no_offer'
+    assert '$0.40/h' in str(e.value)
+    fake_client.create_instance.assert_not_called()
+
+
+def test_run_instances_within_budget_and_disk(fake_client):
+    fake_client.list_offers.return_value = [
+        _offer('o-cheap', 450000, disk_gb=100),
+        _offer('o-roomy', 620000, disk_gb=500),
+    ]
+    evx_instance.run_instances(
+        'sg', 'x', 'sky-x-1234',
+        _config(MaxHourlyPriceMicro=650000, MinDiskGB=400))
+    body = fake_client.create_instance.call_args.args[0]
+    assert body['offer_id'] == 'o-roomy'
+    assert body['expected_hourly_price_micro'] == 620000
+
+
+def _deploy_vars(**resource_kwargs):
+    from sky import resources as resources_lib
+    from sky.utils import resources_utils
+    cloud = everxcloud_cloud.EverXCloud()
+    itype = evx_utils.make_instance_type(_SLICE, 1)
+    res = resources_lib.Resources(infra='everxcloud/sg',
+                                  instance_type=itype,
+                                  **resource_kwargs)
+    with mock.patch.object(everxcloud_cloud.EverXCloud,
+                           'get_accelerators_from_instance_type',
+                           return_value={'RTXPRO6000-MIG-1g-24gb': 1}), \
+            mock.patch.object(everxcloud_cloud.EverXCloud,
+                              'instance_type_exists',
+                              return_value=True), \
+            mock.patch.object(everxcloud_cloud.EverXCloud,
+                              'validate_region_zone',
+                              return_value=('sg', None)):
+        return cloud.make_deploy_resources_variables(
+            res, resources_utils.ClusterName('x', 'sky-x-1234'),
+            clouds.Region('sg'), None, 1)
+
+
+def test_deploy_vars_carry_budget_and_explicit_disk():
+    variables = _deploy_vars(disk_size=500)
+    assert variables['min_disk_gb'] == 500
+    assert variables['max_hourly_cost_micro'] is None
+
+
+def test_deploy_vars_ignore_default_disk():
+    variables = _deploy_vars()
+    assert variables['min_disk_gb'] is None
+
+
+def test_user_identity_is_the_organization(monkeypatch):
+    monkeypatch.setenv(evx_utils.API_KEY_ENV_VAR, 'sk_live_x')
+    with mock.patch.object(evx_utils.EverXCloudClient,
+                           '_request',
+                           return_value={'organization_id': 'org-1'}) as req:
+        assert everxcloud_cloud.EverXCloud.get_user_identities() == [['org-1']]
+    assert req.call_args.args == ('GET', '/v1/me')
+
+
+def test_user_identity_without_key(tmp_path, monkeypatch):
+    monkeypatch.setattr(evx_utils, 'API_KEY_PATH', str(tmp_path / 'nope'))
+    monkeypatch.delenv(evx_utils.API_KEY_ENV_VAR, raising=False)
+    assert everxcloud_cloud.EverXCloud.get_user_identities() is None
+
+
+def test_user_identity_error(monkeypatch):
+    from sky import exceptions
+    monkeypatch.setenv(evx_utils.API_KEY_ENV_VAR, 'sk_live_x')
+    err = evx_utils.EverXCloudError('boom', status=500)
+    with mock.patch.object(evx_utils.EverXCloudClient,
+                           '_request',
+                           side_effect=err):
+        with pytest.raises(exceptions.CloudUserIdentityError):
+            everxcloud_cloud.EverXCloud.get_user_identities()
+
+
+def test_api_key_is_forwarded_to_a_local_api_server():
+    from sky.server.requests import payloads
+    assert evx_utils.API_KEY_ENV_VAR in payloads.EXTERNAL_LOCAL_ENV_VARS
+
+
+# --------------------------------------------------- unpublished catalog
+def test_unreachable_catalog_reads_as_empty():
+    import requests
+
+    from sky.catalog import everxcloud_catalog
+    lazy = mock.Mock()
+    lazy._load_df.side_effect = requests.exceptions.HTTPError('404')
+    wrapped = everxcloud_catalog._CatalogOrEmpty(lazy)
+    with mock.patch.object(everxcloud_catalog, '_df', wrapped):
+        assert everxcloud_catalog.list_accelerators(gpus_only=True,
+                                                    name_filter=None,
+                                                    region_filter=None,
+                                                    quantity_filter=None) == {}
+        assert not everxcloud_catalog.instance_type_exists(f'{_SLICE}_1x')
+    # Retried on the next call, not cached as empty.
+    assert lazy._load_df.call_count >= 2

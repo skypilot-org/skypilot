@@ -5,9 +5,11 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 from sky import catalog
 from sky import clouds
+from sky import exceptions
 from sky.provision.everxcloud import utils as everxcloud_utils
 from sky.utils import registry
 from sky.utils import resources_utils
+from sky.utils import ux_utils
 
 if typing.TYPE_CHECKING:
     from sky import resources as resources_lib
@@ -213,11 +215,22 @@ class EverXCloud(clouds.Cloud):
             image_id = resources.image_id.get(resources.region,
                                               resources.image_id.get(None))
 
+        # Offers form a live marketplace, so the catalog price used by the
+        # optimizer can be stale. The provisioner enforces the user's hourly
+        # budget and explicit disk size against the live offer.
+        max_hourly_cost_micro = None
+        if resources.max_hourly_cost is not None:
+            max_hourly_cost_micro = int(resources.max_hourly_cost * 1_000_000)
+        min_disk_gb = (resources.disk_size
+                       if resources.disk_size_specified else None)
+
         return {
             'instance_type': resources.instance_type,
             'custom_resources': custom_resources,
             'region': region.name,
             'image_id': image_id,
+            'max_hourly_cost_micro': max_hourly_cost_micro,
+            'min_disk_gb': min_disk_gb,
             'sudo_shim_install_command': everxcloud_utils.SUDO_SHIM_INSTALL_CMD,
         }
 
@@ -283,8 +296,9 @@ class EverXCloud(clouds.Cloud):
             return False, (
                 'EverXCloud API key not found.\n'
                 '    Create an API key in the EverXCloud portal, then run:\n'
-                '        $ mkdir -p ~/.everxcloud\n'
-                '        $ echo <your_api_key> > ~/.everxcloud/api_key\n'
+                '        $ mkdir -p -m 700 ~/.everxcloud\n'
+                '        $ (umask 077; echo <your_api_key> > '
+                '~/.everxcloud/api_key)\n'
                 '    or set the EVERXCLOUD_API_KEY environment variable.\n'
                 '    For more information, see https://docs.skypilot.co/en/latest/getting-started/installation.html#everxcloud'  # pylint: disable=line-too-long
             )
@@ -300,7 +314,25 @@ class EverXCloud(clouds.Cloud):
 
     @classmethod
     def get_user_identities(cls) -> Optional[List[List[str]]]:
-        return None
+        """Returns the EverXCloud organization id behind the API key.
+
+        The organization id is not secret and is stable across key rotation,
+        so the cluster owner check detects a switch to another account
+        instead of treating the empty instance list as a termination.
+        """
+        api_key = everxcloud_utils.read_api_key()
+        if not api_key:
+            return None
+        try:
+            organization_id = everxcloud_utils.EverXCloudClient(
+                api_key).get_organization_id()
+        except everxcloud_utils.EverXCloudError as e:
+            with ux_utils.print_exception_no_traceback():
+                raise exceptions.CloudUserIdentityError(
+                    f'Failed to get the EverXCloud organization: {e}') from None
+        if not organization_id:
+            return None
+        return [[organization_id]]
 
     def instance_type_exists(self, instance_type: str) -> bool:
         return catalog.instance_type_exists(instance_type, 'everxcloud')
