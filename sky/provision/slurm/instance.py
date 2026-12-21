@@ -701,11 +701,80 @@ def _submit_held(slurm_cluster: str) -> bool:
 
 def _submit_job(client: 'slurm.SlurmClient', partition: str, job_name: str,
                 script_path: str, slurm_cluster: str) -> str:
-    """Submits a cluster's job, held unless `slurm.submit_held` is false."""
-    return client.submit_job(partition,
-                             job_name,
-                             script_path,
-                             hold=_submit_held(slurm_cluster))
+    """Submits a cluster's job, held unless `slurm.submit_held` is false.
+
+    If the submission returns no job ID, any job Slurm lists under the
+    cluster's job name is cancelled (_cancel_unconfirmed_submission). The
+    submission can fail after Slurm accepted the job: e.g. a Ctrl-C or an
+    API request cancellation interrupts it before sbatch's reply arrives, or
+    the reply cannot be parsed. Without this, such a job would be left
+    behind, and if it was submitted unheld, it would take nodes unverified.
+    """
+    hold = _submit_held(slurm_cluster)
+    try:
+        return client.submit_job(partition, job_name, script_path, hold=hold)
+    except BaseException:
+        _cancel_unconfirmed_submission(client, job_name)
+        raise
+
+
+def _cancel_unconfirmed_submission(client: 'slurm.SlurmClient',
+                                   job_name: str) -> None:
+    """Cancel the jobs Slurm lists under a cluster's job name.
+
+    Called when a submission returned no job ID. A job is only submitted
+    when Slurm lists none under the cluster's name (the reuse path in
+    _create_virtual_instance takes any that exists), so a job listed now
+    was created by that submission.
+    """
+    try:
+        job_ids = client.query_jobs(job_name,
+                                    ['pending', 'configuring', 'running'])
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(
+            f'The Slurm job submission for {job_name!r} did not complete, '
+            f'and whether Slurm accepted it could not be checked: {e}. Check '
+            f'with `squeue --me --name {job_name}` and cancel any job listed.')
+        return
+    for job_id in job_ids:
+        logger.warning(f'Cancelling Slurm job {job_id}: it was submitted for '
+                       f'{job_name!r}, but its submission did not complete.')
+        _cancel_quietly(client, job_id)
+
+
+def _check_reused_job(client: 'slurm.SlurmClient', job_id: str,
+                      cluster_name: str, partition: str, cpus_per_task: int,
+                      num_nodes: int, memory: Any,
+                      sbatch_options: Dict[str, Any]) -> None:
+    """Check a reused job's shape before it is waited on.
+
+    With `slurm.submit_held: false`, a launch that died between submitting
+    its job and checking it (_release_if_request_kept) leaves a job that is
+    neither held nor checked. Reusing it, e.g. on `sky start`, would accept
+    a shape Slurm changed. So it is checked as a new job is: one whose shape
+    Slurm changed, or whose shape cannot be parsed, is cancelled and the
+    launch refused. Anything else that stops the check, such as a failed
+    read, leaves the job as it is, since it may be a running cluster's, and
+    fails the attempt retryably.
+
+    Raises:
+        exceptions.ProvisionUnsupportedError: As _release_if_request_kept.
+        RuntimeError: The check could not be completed; the job was kept.
+    """
+    try:
+        _verify_and_release(client, job_id, cluster_name, partition,
+                            cpus_per_task, num_nodes, memory, sbatch_options)
+    except _Refusal as refusal:
+        if refusal.error_type is not exceptions.ProvisionUnsupportedError:
+            raise RuntimeError(
+                f'{refusal.message}{refusal.detail} The job was kept; it is '
+                'checked again on the next attempt.') from refusal.__cause__
+        outcome = ''
+        if refusal.known_state is not None:
+            outcome = ' ' + _cancel_and_describe(client, job_id,
+                                                 refusal.known_state)
+        raise refusal.error_type(f'{refusal.message}{outcome}{refusal.detail}'
+                                ) from refusal.__cause__
 
 
 def _is_left_held(client: 'slurm.SlurmClient', job_id: str) -> bool:
@@ -1527,6 +1596,13 @@ def _create_virtual_instance(
         job_id = existing_jobs[0]
         logger.debug(f'Job with name {cluster_name_on_cloud} already exists '
                      f'(JOBID: {job_id})')
+        if not _submit_held(slurm_cluster):
+            # Submitted unheld, it may never have been checked.
+            reused = config.node_config
+            _check_reused_job(client, job_id, cluster_name, partition,
+                              math.ceil(float(reused['cpus'])), num_nodes,
+                              reused['memory'],
+                              reused.get('sbatch_options', {}) or {})
         _record_allocation(cluster_name, slurm_cluster, job_id)
 
         # Wait for nodes to be allocated (job might be in PENDING state)

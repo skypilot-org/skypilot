@@ -3046,6 +3046,11 @@ sites' ``job_submit`` plugins reject any user modification of a pending job,
 including release; on such a cluster set this to ``false``. The job is then
 submitted without ``--hold`` and its shape is checked as soon as it is
 submitted; a job Slurm changed is cancelled (it may have started briefly).
+A job that a later launch reuses, e.g. ``sky start`` after an interrupted
+launch, is checked the same way before it is used.
+
+Set this in the API server's config. It cannot be set from a client's
+config: a client does not send it, and the API server ignores it.
 
 Default: ``true``.
 
