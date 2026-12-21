@@ -2539,7 +2539,8 @@ node's accelerator by its ``skypilot.co/accelerator`` label (a node labeled
 ``skypilot.co/accelerator: accel`` serves ``--gpus accel:1``).
 
 Set it per context with ``context_configs``, so other contexts on the same API
-server keep detecting their GPUs. Only the API server's config is read.
+server keep detecting their GPUs. Only the API server's config is read, and
+not per workspace: the key describes the cluster, not who uses it.
 
 Default: none (the ``CUSTOM_GPU_RESOURCE_KEY`` environment variable of the API
 server, if set, applies to every context).

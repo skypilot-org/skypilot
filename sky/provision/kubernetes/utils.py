@@ -7753,10 +7753,11 @@ def get_custom_gpu_resource_key(context: Optional[str]) -> Optional[str]:
     every request. Use get_gpu_resource_key(context) for the key pods request,
     which also detects it from the nodes when nothing is configured.
 
-    `kubernetes.custom_gpu_resource_key`, resolved like other per-context
-    settings (the active workspace, then `context_configs.<context>`, then the
-    top level), from the API server's config only: which resource key a
-    cluster's accelerators are advertised under is an administrator's setting.
+    `kubernetes.custom_gpu_resource_key`, from `context_configs.<context>`,
+    then the top level, of the API server's config only. Which resource key a
+    cluster's accelerators are advertised under is a property of the cluster
+    set by its administrator, so no workspace or client config changes it,
+    and code that runs outside any workspace reads the same key.
     Falls back to the CUSTOM_GPU_RESOURCE_KEY environment variable, which
     applies to every context.
 
@@ -7767,7 +7768,7 @@ def get_custom_gpu_resource_key(context: Optional[str]) -> Optional[str]:
     if context is None and is_incluster_config_available():
         context = kubernetes.in_cluster_context_name()
     try:
-        configured = skypilot_config.get_server_workspace_region_config(
+        configured = skypilot_config.get_server_region_config(
             'kubernetes', ('custom_gpu_resource_key',), region=context)
     except Exception as e:  # pylint: disable=broad-except
         logger.debug('Could not read kubernetes.custom_gpu_resource_key for '

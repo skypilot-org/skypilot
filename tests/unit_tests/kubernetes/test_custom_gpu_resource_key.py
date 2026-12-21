@@ -6,6 +6,8 @@ import pytest
 
 from sky import skypilot_config
 from sky.provision.kubernetes import utils
+from sky.server import plugins
+from sky.skylet import constants
 from sky.utils import common_utils
 from sky.utils import schemas
 from sky.utils import yaml_utils
@@ -88,7 +90,9 @@ def test_context_setting_overrides_the_top_level(server_config):
         [], _GPU_CTX) == 'example.com/other'
 
 
-def test_workspace_setting(server_config):
+def test_workspace_setting_is_not_read(server_config):
+    # The key describes the cluster, and is read where no workspace is active,
+    # so a workspace cannot set it.
     server_config({
         'workspaces': {
             'default': {
@@ -102,9 +106,27 @@ def test_workspace_setting(server_config):
             }
         }
     })
-    assert utils.get_gpu_resource_key_from_nodes([], _ACCEL_CTX) == _ACCEL_KEY
-    assert utils.get_gpu_resource_key_from_nodes(_GPU_NODES,
-                                                 _GPU_CTX) == 'nvidia.com/gpu'
+    assert utils.get_custom_gpu_resource_key(_ACCEL_CTX) is None
+
+
+@pytest.mark.parametrize('kubernetes', [
+    {
+        'custom_gpu_resource_key': _ACCEL_KEY
+    },
+    {
+        'context_configs': {
+            _ACCEL_CTX: {
+                'custom_gpu_resource_key': _ACCEL_KEY
+            }
+        }
+    },
+])
+def test_schema_rejects_workspace_setting(kubernetes, monkeypatch):
+    monkeypatch.setenv(constants.ENV_VAR_IS_SKYPILOT_SERVER, 'true')
+    monkeypatch.setattr(plugins, 'plugins_loaded', lambda: True)
+    config = {'workspaces': {'team-a': {'kubernetes': kubernetes}}}
+    with pytest.raises(ValueError):
+        common_utils.validate_schema(config, schemas.get_config_schema(), '')
 
 
 def test_setting_takes_precedence_over_the_env_var(server_config, monkeypatch):

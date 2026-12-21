@@ -1816,7 +1816,8 @@ _KAI_SCHEMA = {
 
 # The extended resource a cluster's accelerators are advertised under, when it
 # is not a built-in GPU key, e.g. a chip vendor's own device plugin key. Set at
-# the top level, per context or per workspace.
+# the top level or per context, not per workspace: it describes the cluster,
+# and is read where no workspace is active (e.g. background accounting).
 _CUSTOM_GPU_KEY_SCHEMA_KUBERNETES = {
     'custom_gpu_resource_key': {
         'type': 'string',
@@ -3158,13 +3159,11 @@ def get_config_schema():
                                             },
                                         },
                                     },
-                                    **_CUSTOM_GPU_KEY_SCHEMA_KUBERNETES,
                                     **_extra_kubernetes_properties,
                                     **_REMOTE_IDENTITY_SCHEMA_KUBERNETES,
                                 },
                             },
                         },
-                        **_CUSTOM_GPU_KEY_SCHEMA_KUBERNETES,
                         **_extra_kubernetes_properties,
                         **_REMOTE_IDENTITY_SCHEMA_KUBERNETES,
                     },
