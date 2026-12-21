@@ -2050,8 +2050,8 @@ class JobController:
                         f'{common_utils.format_exception(e)}',
                         exc_info=True)
 
-                if (self._pool is None and cleanup_cluster_on_success and
-                        kueue.targets()):
+                if (cleanup_cluster_on_success and kueue.targets() and
+                        self._pool is None):
                     await asyncio.to_thread(kueue.record_outcome, cluster_name,
                                             self._job_id, task_id,
                                             success_end_time)
@@ -2369,8 +2369,8 @@ class JobController:
                             failure_reason=failure_reason,
                             end_time=end_time,
                             callback_func=callback_func)
-                        if (self._pool is None and
-                                cleanup_cluster_on_success and kueue.targets()):
+                        if (cleanup_cluster_on_success and kueue.targets() and
+                                self._pool is None):
                             await asyncio.to_thread(kueue.record_outcome,
                                                     cluster_name, self._job_id,
                                                     task_id, end_time)
