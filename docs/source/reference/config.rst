@@ -46,6 +46,7 @@ Below is the configuration syntax and some example values. See detailed explanat
       min_elapsed_seconds: 60
       min_retries: 5
       :ref:`network_check <config-yaml-jobs-status-check-network-check>`: true
+    :ref:`kueue_workload_retention <config-yaml-jobs-kueue-workload-retention>`: []
     :ref:`max_launching_jobs_per_user <config-yaml-jobs-max-launching-jobs-per-user>`: 200
     :ref:`allow_event_callback <config-yaml-jobs-allow-event-callback>`: false
     controller:
@@ -551,6 +552,54 @@ Example:
   jobs:
     status_check:
       network_check: false
+
+.. _config-yaml-jobs-kueue-workload-retention:
+
+``jobs.kueue_workload_retention``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A managed task can exit with code 1 while its Kubernetes Pod is still running.
+Kueue can later mark the Pod group ``Finished=True`` with reason ``Succeeded``.
+To expose the task result to collectors, enable retention on the jobs controller
+for a specific Kubernetes context and namespace. The default is an empty list.
+
+.. code-block:: yaml
+
+  jobs:
+    kueue_workload_retention:
+      - context: my-cluster
+        namespace: jobs
+        seconds: 120
+
+Before teardown, the jobs controller adds a condition to the group's
+``kueue.x-k8s.io/v1beta2`` Workload. For the failed task, a collector sees the following entry in ``status.conditions``.
+
+.. code-block:: yaml
+
+  - type: skypilot.co/JobFinished
+    status: "True"
+    reason: Failed
+    message: SkyPilot job 42, task 0
+    lastTransitionTime: "2026-12-01T15:04:05+00:00"
+
+The reason is ``Succeeded`` for success and ``Failed`` for a terminal task or setup failure.
+The transition time is the task's recorded end time. SkyPilot leaves Kueue's own
+``Finished`` condition unchanged. This applies to dedicated managed tasks with
+immediate cleanup. It excludes pools, parallel job groups, retry attempts and cancellations.
+
+The controller adds the ``skypilot.co/retain-job-outcome`` finalizer and a label of
+the same name. Pod cleanup proceeds normally. The controller checks the label
+every five seconds and removes its finalizer once the configured time has
+elapsed since the Workload's deletion request. A restart can delay removal.
+The controller needs permission to list Pods, list and patch Workloads, and patch
+``workloads/status`` in each selected namespace. Publication is best effort.
+
+Set each context and namespace pair once in the server configuration.
+The first matching entry wins. Restart the jobs controller to apply changes.
+Before removing an entry, revoking permissions or uninstalling the controller,
+set ``seconds: 0`` and restart. This stops new writes and releases existing holds.
+Wait until ``kubectl get workloads.kueue.x-k8s.io -n jobs -l skypilot.co/retain-job-outcome=true``
+returns no objects. Otherwise Workloads can remain stuck in deletion.
 
 .. _config-yaml-jobs-max-launching-jobs-per-user:
 

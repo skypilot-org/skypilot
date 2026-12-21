@@ -34,6 +34,7 @@ from sky.jobs import cancel_signal
 from sky.jobs import constants as jobs_constants
 from sky.jobs import file_content_utils
 from sky.jobs import job_group_networking
+from sky.jobs import kueue
 from sky.jobs import log_gc
 from sky.jobs import recovery_strategy
 from sky.jobs import runtime as managed_job_runtime
@@ -2049,6 +2050,11 @@ class JobController:
                         f'{common_utils.format_exception(e)}',
                         exc_info=True)
 
+                if (self._pool is None and cleanup_cluster_on_success and
+                        kueue.targets()):
+                    await asyncio.to_thread(kueue.record_outcome, cluster_name,
+                                            self._job_id, task_id,
+                                            success_end_time)
                 if cleanup_cluster_on_success:
                     # Only clean up the cluster, not the storages, because tasks
                     # may share storages.
@@ -2363,6 +2369,11 @@ class JobController:
                             failure_reason=failure_reason,
                             end_time=end_time,
                             callback_func=callback_func)
+                        if (self._pool is None and
+                                cleanup_cluster_on_success and kueue.targets()):
+                            await asyncio.to_thread(kueue.record_outcome,
+                                                    cluster_name, self._job_id,
+                                                    task_id, end_time)
                         return False
 
                 elif (job_status == job_lib.JobStatus.CANCELLED and
@@ -5143,6 +5154,8 @@ async def main(controller_uuid: str):
     cancel_job_task = asyncio.create_task(controller.cancel_job())
     monitor_loop_task = asyncio.create_task(controller.monitor_loop())
     deadline_loop_task = asyncio.create_task(controller.deadline_loop())
+    # Pin retention to the controller config before restoring any job config.
+    kueue.targets()
     # Run the garbage collector in a dedicated daemon thread to avoid affecting
     # the main event loop.
     gc_thread = threading.Thread(target=log_gc.elect_for_log_gc, daemon=True)

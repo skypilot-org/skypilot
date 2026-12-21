@@ -13,6 +13,7 @@ from sky import sky_logging
 from sky import skypilot_config
 from sky.jobs import cancel_signal
 from sky.jobs import constants as managed_job_constants
+from sky.jobs import kueue
 from sky.jobs import state as managed_job_state
 from sky.jobs import utils as managed_job_utils
 from sky.skylet import runtime_utils
@@ -189,6 +190,8 @@ def run_log_gc():
     # up, however many controller processes there are.
     tasks.append(
         threading.Thread(target=cancel_signal.gc_stale_files, daemon=True))
+    if kueue.targets():
+        tasks.append(threading.Thread(target=kueue.reconcile_loop, daemon=True))
     for task in tasks:
         task.start()
     for task in tasks:
