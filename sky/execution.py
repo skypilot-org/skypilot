@@ -175,7 +175,8 @@ def _resolve_managed_secrets(dag: 'sky.Dag') -> None:
                 raise RuntimeError(
                     f'No value available for secret(s): {names}. A secret '
                     'with no inline value must be provided at launch with '
-                    'the --secret flag (e.g. --secret NAME=value), or '
+                    'the --secret flag (e.g. --secret NAME, which reads '
+                    '$NAME from the local environment), or '
                     'resolved by a managed secrets provider. No managed '
                     'secrets provider is configured.')
 
@@ -904,8 +905,9 @@ def launch(
                 actual launch is attempted.
                 2. Non-empty: iff at least 1 exception from either
                 our pre-checks (e.g., cluster name invalid), a region/zone
-                throwing resource unavailability, or infra that could not be
-                reached while checking feasibility.
+                throwing resource unavailability, a region (or Kubernetes
+                context) refusing the config (InvalidCloudConfigs), or infra
+                that could not be reached while checking feasibility.
         exceptions.CommandError: any ssh command error.
         exceptions.NoCloudAccessError: if all clouds are disabled.
     Other exceptions may be raised depending on the backend.

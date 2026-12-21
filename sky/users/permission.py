@@ -12,8 +12,8 @@ import tempfile
 import threading
 import time
 import typing
-from typing import (ContextManager, Dict, Generator, Iterable, List, Optional,
-                    Set, Tuple)
+from typing import (Any, Callable, ContextManager, Dict, FrozenSet, Generator,
+                    Iterable, List, NamedTuple, Optional, Set, Tuple)
 
 from sky.adaptors import common as adaptors_common
 from sky.utils.db import sqlalchemy_deps
@@ -425,6 +425,15 @@ def _swap_enforcer(synced: casbin.SyncedEnforcer, fresh: casbin.Enforcer,
         state.loaded = version
 
 
+class EndpointAuthorization(NamedTuple):
+    """The RBAC check's decision on one request (`authorize_endpoint`)."""
+    # Whether the request is refused (403).
+    blocked: bool
+    # Whether it skips the workspace check (`may_skip_workspace_check`); None
+    # if that could not be decided.
+    skip_workspace_check: Optional[bool]
+
+
 class PermissionService:
     """Permission service for SkyPilot API Server."""
 
@@ -445,6 +454,24 @@ class PermissionService:
         # every request in the main event loop. Cleared whenever the allowlist
         # is rebuilt (`_build_viewer_allowlist_no_lock`).
         self._read_only_endpoint_cache: Dict[Tuple[str, str], bool] = {}
+        # Per-(path, method) memo for `is_workspace_independent_endpoint`.
+        self._workspace_independent_cache: Dict[Tuple[str, str], bool] = {}
+        # Every declared user-role blocklist rule as (path pattern, method,
+        # the permissions it requires, or None), for workspace
+        # classification. Materialised at boot. See
+        # `_declared_route_permissions`.
+        self._user_block_rules: List[Tuple[str, str,
+                                           Optional[FrozenSet[str]]]] = []
+        # (path pattern, method) -> the permissions it requires, for the
+        # declared rules that name any. Joined to the stored blocklist rows
+        # when deciding whether a blocked request may pass. See
+        # `_stored_route_permissions`.
+        self._rule_permissions: Dict[Tuple[str, str], FrozenSet[str]] = {}
+        # (path pattern, method) of the declared rules that name a permission
+        # and mark their route workspace-independent
+        # (`RBACRule.workspace_independent`). See
+        # `is_workspace_independent_endpoint`.
+        self._workspace_independent_rules: Set[Tuple[str, str]] = set()
         # user_id -> when this worker last reloaded on their behalf. See
         # `_probe_unknown_principal`.
         self._no_role_probe_cache: Dict[str, float] = {}
@@ -498,6 +525,17 @@ class PermissionService:
         with self._lock:
             if self.enforcer is not None:
                 return
+            # The endpoint lists are in-process state (not stored in casbin)
+            # and MUST be populated in every process that handles requests.
+            # Built before `self.enforcer` is published: other threads skip
+            # this lock once it is set, and must not see empty lists. A
+            # failure (malformed operator config) leaves them empty, which
+            # denies viewers and opens nothing, instead of failing every
+            # request in this process.
+            try:
+                self._build_viewer_allowlist_no_lock()
+            except Exception as e:  # pylint: disable=broad-except
+                logger.error(f'Failed to build endpoint allowlists: {e}')
             global _enforcer_instance
             if _enforcer_instance is None:
                 engine = global_user_state.initialize_and_get_db()
@@ -527,10 +565,6 @@ class PermissionService:
                 assert _enforcer_instance is not None
                 self.enforcer = _enforcer_instance.enforcer
                 self._policy_version = _enforcer_instance._policy_version  # pylint: disable=protected-access
-            # The viewer allowlist is in-process state (not stored in
-            # casbin). It MUST be populated in every process that handles
-            # requests.
-            self._build_viewer_allowlist_no_lock()
 
     def _ensure_enforcer(self) -> casbin.SyncedEnforcer:
         """Ensure enforcer is initialized and return it."""
@@ -612,6 +646,78 @@ class PermissionService:
             logger.warning(f'Failed to get plugin viewer allowlist: {e}')
             return []
 
+    def _get_plugin_user_rules(self) -> List[Dict[str, Any]]:
+        """User-role blocklist rules from plugins, with their permissions.
+
+        Same lazy population as `_get_plugin_viewer_allowlist`: uvicorn
+        workers re-import `sky.server.plugins` and start with an empty cache.
+        """
+        try:
+            # Imported here, like the other plugin lookups in this class: the
+            # plugins module exists only on the API server (ImportError
+            # elsewhere).
+            # pylint: disable=import-outside-toplevel
+            from sky.server import plugins as server_plugins
+            cached = server_plugins.get_plugin_user_rules()
+            if cached:
+                return cached
+            server_plugins.load_plugin_rbac_rules()
+            return server_plugins.get_plugin_user_rules()
+        except (ImportError, AttributeError):
+            # No plugins outside the server, or an older plugins module.
+            return []
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f'Failed to get plugin user RBAC rules: {e}')
+            return []
+
+    def _build_user_block_rules(self) -> None:
+        """Collect every user-role blocklist rule with the permissions it
+        requires.
+
+        Built-in and operator-configured rules name no permission. A
+        (path, method) declared more than once keeps its permissions only if
+        every declaration names the same ones, so one rule's permission can
+        never open a route another rule blocks outright. Likewise it is
+        workspace-independent only if every declaration says so.
+        """
+        builtin = rbac.get_role_permissions().get(rbac.RoleName.USER.value, {})
+        declared: Dict[Tuple[str, str], Set[Optional[FrozenSet[str]]]] = {}
+        independent: Dict[Tuple[str, str], bool] = {}
+        for rule in (builtin.get('permissions', {}).get('blocklist') or []):
+            key = (rule['path'], rule['method'])
+            declared.setdefault(key, set()).add(None)
+            independent[key] = False
+        for rule in self._get_plugin_user_rules():
+            key = (str(rule['path']), str(rule['method']))
+            declared.setdefault(key, set()).add(
+                _permission_set(rule.get('permission')))
+            independent[key] = (independent.get(key, True) and
+                                rule.get('workspace_independent') is True)
+        rules: List[Tuple[str, str, Optional[FrozenSet[str]]]] = []
+        for (path, method), names in declared.items():
+            required = next(iter(names)) if len(names) == 1 else None
+            if required is None and None not in names:
+                listed = sorted(sorted(n) for n in names if n is not None)
+                logger.warning(f'RBAC rule {method} {path} is declared with '
+                               f'different permissions {listed}; it stays '
+                               'blocked for the user role.')
+            elif required is None and len(names) > 1:
+                logger.warning(
+                    f'RBAC rule {method} {path} names a permission, but '
+                    'another rule (built-in, configured or from a plugin) '
+                    'blocks it without one; it stays blocked for the user '
+                    'role.')
+            rules.append((path, method, required))
+        self._user_block_rules = rules
+        self._rule_permissions = {(path, method): required
+                                  for path, method, required in rules
+                                  if required is not None}
+        self._workspace_independent_rules = {
+            (path, method)
+            for path, method, required in rules
+            if required is not None and independent.get((path, method))
+        }
+
     def _build_viewer_allowlist_no_lock(self) -> None:
         """Build the endpoint allowlists from defaults + plugin entries.
 
@@ -630,7 +736,9 @@ class PermissionService:
         self._read_only_endpoints = [(rule['path'], rule['method'])
                                      for rule in rbac.get_read_only_endpoints(
                                          plugin_allowlist=plugin_viewer_allow)]
+        self._build_user_block_rules()
         self._read_only_endpoint_cache = {}
+        self._workspace_independent_cache = {}
         logger.debug(f'Viewer allowlist has {len(self._viewer_allowlist)} '
                      f'entries, read-only endpoints '
                      f'{len(self._read_only_endpoints)}')
@@ -1383,8 +1491,8 @@ class PermissionService:
                                   method: str) -> bool:
         """Check permission.
 
-        Return True to BLOCK the request (RBAC middleware turns truthy
-        return into 403). Return False to allow.
+        Return True to BLOCK the request (the RBAC middleware, through
+        `authorize_endpoint`, answers 403). Return False to allow.
 
         Admin / user roles use the Casbin blocklist semantics:
         True iff a `(role, path, method)` policy matches.
@@ -1399,6 +1507,39 @@ class PermissionService:
         at all, which `enforce` reads as permitted everywhere -- so the
         unconfigured case must not be the permissive one.
         """
+        return self._check_endpoint_permission(user_id, path, method, {})[0]
+
+    def authorize_endpoint(self, user_id: str, path: str,
+                           method: str) -> EndpointAuthorization:
+        """`check_endpoint_permission`, and for a request it lets through,
+        `may_skip_workspace_check`, in one pass.
+
+        The two share the caller's roles and the permission authorizer's
+        answers, so the authorizer is asked about each permission at most
+        once per request. The skip is None if it could not be decided (the
+        authorizer failed); the request then keeps the workspace check.
+        """
+        answers: Dict[str, bool] = {}
+        blocked, roles = self._check_endpoint_permission(
+            user_id, path, method, answers)
+        if blocked:
+            return EndpointAuthorization(blocked=True,
+                                         skip_workspace_check=False)
+        skip: Optional[bool]
+        try:
+            skip = self._may_skip_workspace_check(user_id, roles, path, method,
+                                                  answers)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f'Could not decide whether {method} {path} skips '
+                           f'the workspace check: {e}')
+            skip = None
+        return EndpointAuthorization(blocked=False, skip_workspace_check=skip)
+
+    def _check_endpoint_permission(
+            self, user_id: str, path: str, method: str,
+            answers: Dict[str, bool]) -> Tuple[bool, List[str]]:
+        """`check_endpoint_permission`, also returning the roles it judged
+        the caller by. `answers` memoizes the authorizer's answers."""
         # No reload here: this runs on every request. The policy watcher keeps
         # this process within a few seconds of the database
         # (`start_policy_watcher`).
@@ -1410,8 +1551,8 @@ class PermissionService:
             # against the *role* rather than the id: casbin's `g` is reflexive,
             # and this way an operator's blocklist for that role still applies.
             if system_role == rbac.RoleName.VIEWER.value:
-                return not self._is_viewer_allowed(path, method)
-            return enforcer.enforce(system_role, path, method)
+                return not self._is_viewer_allowed(path, method), [system_role]
+            return enforcer.enforce(system_role, path, method), [system_role]
         # Read roles from in-memory enforcer state. Do NOT use
         # self.get_user_roles(...) here — that does a DB roundtrip via
         # _load_policy_no_lock and would put a query on the request hot
@@ -1436,7 +1577,7 @@ class PermissionService:
                     # denial.
                     self.queue_role_repair(user_id)
                 self._log_denied_principal(user_id, path, method)
-                return True
+                return True, roles
         # Recognized, by either route: remember it for the loop-side guard.
         # Without this the memo was only ever written by a repair, so
         # `probably_has_role` answered False for every healthy principal until
@@ -1448,11 +1589,91 @@ class PermissionService:
         # default-deny semantics shouldn't restrict an admin.
         if (rbac.RoleName.VIEWER.value in roles and
                 rbac.RoleName.ADMIN.value not in roles):
-            return not self._is_viewer_allowed(path, method)
+            return not self._is_viewer_allowed(path, method), roles
         # `enforce` resolves the id through casbin's `g`, so a system identity
         # whose row never landed matches nothing -- which under blocklist
         # semantics is "allowed", the same answer its admin role gives.
-        return enforcer.enforce(user_id, path, method)
+        blocked = enforcer.enforce(user_id, path, method)
+        if (blocked and rbac.RoleName.USER.value in roles and
+                rbac.RoleName.ADMIN.value not in roles):
+            return not self._granted_by_permission(user_id, roles, path, method,
+                                                   answers), roles
+        return blocked, roles
+
+    def _declared_route_permissions(self, path: str,
+                                    method: str) -> Optional[Set[str]]:
+        """Permissions that open a route, from the declared rules.
+
+        Returns every permission named by the declared user-role blocklist
+        rules that match (path, method), all required, or None if none match
+        or any of them names no permission. For workspace classification
+        only; whether a request may pass is decided from the stored rows
+        (`_stored_route_permissions`).
+        """
+        names: Set[str] = set()
+        for rule_path, rule_method, required in self._user_block_rules:
+            if rule_method != method or not casbin_util.key_match2(
+                    path, rule_path):
+                continue
+            if required is None:
+                return None
+            names |= required
+        return names or None
+
+    def _stored_route_permissions(self, user_id: str, roles: List[str],
+                                  path: str, method: str) -> Optional[Set[str]]:
+        """Permissions that open a blocked route, from the stored rows.
+
+        Reads the rows the enforcer itself blocked with, not the rules this
+        process declared: a row from a plugin whose rules this process could
+        not load, or one another replica wrote, is untagged here, so it keeps
+        the route blocked. Returns None if a matching row names no permission.
+        """
+        names: Set[str] = set()
+        # The subjects `enforce` matched the request against.
+        subjects = set(roles) | {user_id, '*'}
+        enforcer = self._ensure_enforcer()
+        for row in enforcer.get_policy():
+            if len(row) < 3:
+                continue
+            sub, obj, act = row[0], row[1], row[2]
+            if act != method or sub not in subjects:
+                continue
+            if not casbin_util.key_match2(path, obj):
+                continue
+            required = self._rule_permissions.get((obj, act))
+            if required is None:
+                return None
+            names |= required
+        return names or None
+
+    def _granted_by_permission(self, user_id: str, roles: List[str], path: str,
+                               method: str, answers: Dict[str, bool]) -> bool:
+        """Whether a user holds every permission that opens this route.
+
+        Asks the registered permission authorizer. Without one, or if it
+        fails, the route stays blocked.
+        """
+        authorizer = _permission_authorizer
+        if authorizer is None:
+            return False
+        # Cheap refusal first: most blocked requests hit routes no permission
+        # opens, and the stored rows include one per workspace member.
+        if self._declared_route_permissions(path, method) is None:
+            return False
+        # Some plugin's rules were not read in this process, so a stored row
+        # may belong to a rule whose permission is unknown here.
+        if not self._plugin_rbac_rules_complete():
+            return False
+        names = self._stored_route_permissions(user_id, roles, path, method)
+        if not names:
+            return False
+        try:
+            return _authorizer_grants(authorizer, user_id, names, answers)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f'Permission authorizer failed for {method} {path}; '
+                           f'refusing: {e}')
+            return False
 
     def _is_viewer_allowed(self, path: str, method: str) -> bool:
         """Test (path, method) against the viewer allowlist."""
@@ -1497,6 +1718,85 @@ class PermissionService:
             self._read_only_endpoint_cache = {}
         self._read_only_endpoint_cache[key] = result
         return result
+
+    def _declared_workspace_independent(self, path: str, method: str) -> bool:
+        """Whether every declared user-role blocklist rule matching
+        (path, method) names a permission and marks the route
+        workspace-independent; False if none matches."""
+        matched = False
+        for rule_path, rule_method, _ in self._user_block_rules:
+            if rule_method != method or not casbin_util.key_match2(
+                    path, rule_path):
+                continue
+            if ((rule_path, rule_method)
+                    not in self._workspace_independent_rules):
+                return False
+            matched = True
+        return matched
+
+    def is_workspace_independent_endpoint(self, path: str, method: str) -> bool:
+        """Whether this endpoint is infrastructure work an admin delegated.
+
+        True for an admin-only route whose matching user-role blocklist rules
+        all name a permission and are marked workspace-independent
+        (`RBACRule.workspace_independent`), while a permission authorizer is
+        registered. A route that names a permission but acts inside a
+        workspace keeps the workspace check. Always-write endpoints and
+        viewer-allowlisted routes never qualify. Whether a given request
+        skips the workspace check also depends on the caller
+        (`may_skip_workspace_check`).
+        """
+        if _permission_authorizer is None:
+            return False
+        self._lazy_initialize()
+        key = (path, method)
+        cached = self._workspace_independent_cache.get(key)
+        if cached is not None:
+            return cached
+        result = (not rbac.is_always_write_endpoint(path, method) and
+                  not self._is_viewer_allowed(path, method) and
+                  self._declared_workspace_independent(path, method))
+        if (len(self._workspace_independent_cache) >=
+                _READ_ONLY_ENDPOINT_CACHE_MAX):
+            self._workspace_independent_cache = {}
+        self._workspace_independent_cache[key] = result
+        return result
+
+    def may_skip_workspace_check(self, user_id: str, path: str,
+                                 method: str) -> bool:
+        """Whether this caller's request to this endpoint skips the workspace
+        check: the endpoint is delegated admin work
+        (`is_workspace_independent_endpoint`), and the caller is an admin or
+        a user the authorizer confirms holds every permission naming it.
+
+        Decided from the caller, not only from the endpoint, so a request that
+        reached the route some other way keeps its workspace check. Reads
+        in-memory roles and asks the authorizer; only for delegated routes.
+        For a request the RBAC check let through, `authorize_endpoint` has
+        already decided this. Raises if the authorizer fails; the caller then
+        keeps the workspace check.
+        """
+        return self._may_skip_workspace_check(user_id,
+                                              self.roles_in_memory(user_id),
+                                              path, method, {})
+
+    def _may_skip_workspace_check(self, user_id: str, roles: List[str],
+                                  path: str, method: str,
+                                  answers: Dict[str, bool]) -> bool:
+        """`may_skip_workspace_check` for a caller holding `roles`, reusing
+        the authorizer's `answers` for this request."""
+        if not self.is_workspace_independent_endpoint(path, method):
+            return False
+        if rbac.RoleName.ADMIN.value in roles:
+            return True
+        if (rbac.RoleName.USER.value not in roles or
+                rbac.RoleName.VIEWER.value in roles):
+            return False
+        authorizer = _permission_authorizer
+        names = self._declared_route_permissions(path, method)
+        if authorizer is None or not names:
+            return False
+        return _authorizer_grants(authorizer, user_id, names, answers)
 
     @staticmethod
     def _matches_endpoint(entries: List[tuple], path: str, method: str) -> bool:
@@ -2147,6 +2447,73 @@ def _policy_lock(
             'trying to acquire the casbin policy lock. This '
             'may indicate another SkyPilot process is currently '
             'updating the policy. Please try again.') from e
+
+
+# Decides whether a user holds a named permission; see
+# `register_permission_authorizer`.
+PermissionAuthorizer = Callable[[str, str], bool]
+_permission_authorizer: Optional[PermissionAuthorizer] = None
+
+
+def _authorizer_grants(authorizer: PermissionAuthorizer, user_id: str,
+                       names: Iterable[str], answers: Dict[str, bool]) -> bool:
+    """Whether `authorizer` grants `user_id` every permission in `names`.
+
+    Asks about each name once per `answers` (one request's memo), stopping at
+    the first refusal. Lets an exception from the authorizer propagate.
+    """
+    for name in sorted(names):
+        if name not in answers:
+            answers[name] = authorizer(user_id, name) is True
+        if not answers[name]:
+            return False
+    return True
+
+
+def _permission_set(permission: Any) -> Optional[FrozenSet[str]]:
+    """The permissions a plugin user rule requires, or None if it names none.
+
+    Takes a rule record's `permission`: one name, or a list of names that are
+    all required (`sky.server.plugins.get_plugin_user_rules`).
+    """
+    if isinstance(permission, str):
+        return frozenset({permission}) if permission else None
+    if (isinstance(permission, (list, tuple)) and permission and
+            all(isinstance(n, str) and n for n in permission)):
+        return frozenset(permission)
+    # Anything else names no usable permission, so the route stays blocked.
+    return None
+
+
+def register_permission_authorizer(
+        authorizer: Optional[PermissionAuthorizer]) -> None:
+    """Register the function that decides whether a user holds a permission.
+
+    Used for user-role blocklist rules that name a permission
+    (`sky.server.plugins.RBACRule.permission`): such a route is let through
+    for a user only if `authorizer(user_id, permission)` returns True for
+    every permission named by every blocklist rule matching the request (a
+    rule may name several, all required). Without an authorizer those routes
+    stay blocked, as before.
+
+    The check sees only the route, not the resource a request acts on, so
+    the authorizer answers whether the user holds the permission at all. An
+    endpoint that needs a per-resource answer checks that resource itself.
+
+    The authorizer runs on the request path inside the RBAC check (on the
+    auth thread executor, under its deadline), so it must be thread-safe and
+    fast. It should answer from memory, or bound its own latency well below
+    that deadline: a call that overruns it fails the request with a
+    retryable 503 and keeps an auth executor thread busy until it returns.
+    The RBAC check and the scheduling of the request share its answers.
+    Anything but True, including an exception, refuses the route; an
+    exception while deciding whether a workspace-independent request skips
+    the workspace check keeps that check. Pass None to unregister.
+    """
+    global _permission_authorizer
+    _permission_authorizer = authorizer
+    # Which routes are workspace-independent depends on it.
+    permission_service._workspace_independent_cache = {}  # pylint: disable=protected-access
 
 
 # Singleton instance of PermissionService for other modules to use.

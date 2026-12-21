@@ -961,18 +961,31 @@ spec:
         emptyDir: {}
       {{- end }}
       {{- include "skypilot.apiPodScheduling" . }}
-      {{- if .Values.apiService.topologySpreadTopologyKey }}
+      {{- $spread := list }}
+      {{- if and .Values.apiService.topologySpreadTopologyKey (eq (toString .Values.apiService.topologySpreadTopologyKey) (toString .Values.apiService.topologySpreadPreferredTopologyKey)) }}
+      {{- /* Helm 3 strategic-merge upgrades key these entries by topologyKey alone, so a same-key pair would lose one entry. */}}
+      {{- fail "apiService.topologySpreadTopologyKey and apiService.topologySpreadPreferredTopologyKey must differ. The hard spread already covers the soft one on the same label; unset topologySpreadPreferredTopologyKey." }}
+      {{- end }}
+      {{- with .Values.apiService.topologySpreadTopologyKey }}
+      {{- $spread = append $spread (list . "DoNotSchedule") }}
+      {{- end }}
+      {{- with .Values.apiService.topologySpreadPreferredTopologyKey }}
+      {{- $spread = append $spread (list . "ScheduleAnyway") }}
+      {{- end }}
+      {{- if $spread }}
       topologySpreadConstraints:
+      {{- range $spread }}
         - maxSkew: 1
-          topologyKey: {{ .Values.apiService.topologySpreadTopologyKey }}
-          whenUnsatisfiable: DoNotSchedule
+          topologyKey: {{ index . 0 | quote }}
+          whenUnsatisfiable: {{ index . 1 }}
           labelSelector:
             matchLabels:
               app: {{ $fullName }}-api
-          {{- if semverCompare ">=1.27-0" .Capabilities.KubeVersion.Version }}
+          {{- if semverCompare ">=1.27-0" $.Capabilities.KubeVersion.Version }}
           # Count only pods of the same ReplicaSet so outgoing pods do not skew a rollout.
           # Enabled by default from Kubernetes 1.27; older API servers drop or reject it.
           matchLabelKeys:
             - pod-template-hash
           {{- end }}
+      {{- end }}
       {{- end }}

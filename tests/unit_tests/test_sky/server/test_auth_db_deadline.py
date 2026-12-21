@@ -219,7 +219,7 @@ class TestRBACDeadline:
 
         with mock.patch(
                 'sky.users.permission.permission_service') as perm_service:
-            perm_service.check_endpoint_permission = _slow(False)
+            perm_service.authorize_endpoint = _slow(False)
             response = await middleware.dispatch(mock_request,
                                                  call_next_sentinel)
 

@@ -584,6 +584,159 @@ def test_load_plugin_rbac_rules(monkeypatch, tmp_path):
     assert not installed
 
 
+def test_load_plugin_rbac_rules_keeps_rule_permissions(monkeypatch, tmp_path):
+    """User-role rules keep the permissions they name, as a sorted list of
+    names that are all required; a permission on another role's rule, or one
+    that is not a non-empty string or a non-empty list of them, is ignored
+    and the rule still blocks. `workspace_independent` is kept only on a rule
+    whose permission is kept."""
+    module_name = 'sky_test_rbac_permission_plugin'
+
+    class PermissionPlugin(plugins.BasePlugin):
+
+        @property
+        def rbac_rules(self):
+            return [
+                ('user',
+                 plugins.RBACRule(path='/plugins/api/nodes/:name/cordon',
+                                  method='POST',
+                                  permission='node.cordon',
+                                  workspace_independent=True)),
+                ('user',
+                 plugins.RBACRule(path='/plugins/api/nodes/:name/drain',
+                                  method='POST',
+                                  workspace_independent=True)),
+                ('user',
+                 plugins.RBACRule(path='/plugins/api/nodes/:name/taint',
+                                  method='POST',
+                                  permission='')),
+                ('viewer',
+                 plugins.RBACRule(path='/plugins/api/nodes/*',
+                                  method='GET',
+                                  permission='node.read')),
+                ('user',
+                 plugins.RBACRule(path='/plugins/api/nodes/:name/label',
+                                  method='POST',
+                                  permission=123)),
+                # Several permissions, all required.
+                ('user',
+                 plugins.RBACRule(
+                     path='/plugins/api/nodes/:name/evict',
+                     method='POST',
+                     permission=['node.drain', 'node.cordon', 'node.cordon'],
+                     workspace_independent=True)),
+                ('user',
+                 plugins.RBACRule(path='/plugins/api/nodes/:name/reboot',
+                                  method='POST',
+                                  permission=[])),
+                ('user',
+                 plugins.RBACRule(path='/plugins/api/nodes/:name/reset',
+                                  method='POST',
+                                  permission=['node.reset', ''],
+                                  workspace_independent=True)),
+                # Paths a permission may not open: outside /plugins/, regex
+                # characters, or a wildcard over a whole plugin namespace.
+                ('user',
+                 plugins.RBACRule(path='/users/create',
+                                  method='POST',
+                                  permission='user.manage')),
+                ('user',
+                 plugins.RBACRule(path='/plugins/x|/users/update',
+                                  method='POST',
+                                  permission='user.manage')),
+                ('user',
+                 plugins.RBACRule(path='/plugins/*',
+                                  method='POST',
+                                  permission='any.thing')),
+                ('user',
+                 plugins.RBACRule(path='/plugins/api/*',
+                                  method='POST',
+                                  permission='any.thing')),
+            ]
+
+        def install(self, extension_context):
+            pass
+
+    PermissionPlugin.__module__ = module_name
+    module = types.ModuleType(module_name)
+    module.PermissionPlugin = PermissionPlugin
+    monkeypatch.setitem(sys.modules, module_name, module)
+    config_path = tmp_path / 'plugins.yaml'
+    config_path.write_text(
+        yaml.safe_dump(
+            {'plugins': [{
+                'class': f'{module_name}.PermissionPlugin'
+            }]}))
+    monkeypatch.setenv(plugins._PLUGINS_CONFIG_ENV_VAR, str(config_path))
+    monkeypatch.setattr(plugins, '_PLUGIN_RBAC_RULES', {})
+    monkeypatch.setattr(plugins, '_PLUGIN_USER_RULES', [])
+
+    result = plugins.load_plugin_rbac_rules()
+
+    # The Casbin rules are unchanged: every rule still blocks.
+    assert len(result['user']) == 11
+    assert all(set(rule) == {'path', 'method'} for rule in result['user'])
+    user_rules = plugins.get_plugin_user_rules()
+    assert [r['permission'] for r in user_rules[7:]] == [None] * 4
+    assert user_rules[4:7] == [
+        {
+            'path': '/plugins/api/nodes/:name/evict',
+            'method': 'POST',
+            'permission': ['node.cordon', 'node.drain'],
+            'workspace_independent': True
+        },
+        {
+            'path': '/plugins/api/nodes/:name/reboot',
+            'method': 'POST',
+            'permission': None,
+            'workspace_independent': False
+        },
+        {
+            'path': '/plugins/api/nodes/:name/reset',
+            'method': 'POST',
+            'permission': None,
+            'workspace_independent': False
+        },
+    ]
+    assert user_rules[:4] == [
+        {
+            'path': '/plugins/api/nodes/:name/cordon',
+            'method': 'POST',
+            'permission': ['node.cordon'],
+            'workspace_independent': True
+        },
+        {
+            'path': '/plugins/api/nodes/:name/drain',
+            'method': 'POST',
+            'permission': None,
+            'workspace_independent': False
+        },
+        {
+            'path': '/plugins/api/nodes/:name/taint',
+            'method': 'POST',
+            'permission': None,
+            'workspace_independent': False
+        },
+        {
+            'path': '/plugins/api/nodes/:name/label',
+            'method': 'POST',
+            'permission': None,
+            'workspace_independent': False
+        },
+    ]
+
+
+def test_plugin_user_rules_reset_without_plugin_config(monkeypatch):
+    monkeypatch.setattr(plugins, '_load_plugin_config', lambda: None)
+    monkeypatch.setattr(plugins, '_PLUGIN_USER_RULES', [{
+        'path': '/plugins/api/stale',
+        'method': 'POST',
+        'permission': 'stale.perm'
+    }])
+    plugins.load_plugin_rbac_rules()
+    assert not plugins.get_plugin_user_rules()
+
+
 def test_plugin_rbac_rules_incomplete_when_a_plugin_fails(
         monkeypatch, tmp_path):
     config_path = tmp_path / 'plugins.yaml'

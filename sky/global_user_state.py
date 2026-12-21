@@ -3225,7 +3225,9 @@ def get_allowed_clouds(workspace: str) -> List[str]:
             key=_get_allowed_clouds_key(workspace)).first()
     if row:
         return json.loads(row.value)
-    return []
+    # Nothing recorded yet: return the stale marker (sky.check), which unlike
+    # `[]` matches no config, so the next read refreshes.
+    return ['<stale>']
 
 
 @metrics_lib.time_me
@@ -3250,7 +3252,9 @@ def set_allowed_clouds(allowed_clouds: List[str], workspace: str) -> None:
 
 
 def _get_allowed_clouds_key(workspace: str) -> str:
-    return _ALLOWED_CLOUDS_KEY_PREFIX + workspace
+    # Per user like the enabled clouds rows: one user's refresh must not mark
+    # the config as applied for another user's rows.
+    return _scope_config_key_to_user(_ALLOWED_CLOUDS_KEY_PREFIX + workspace)
 
 
 @metrics_lib.time_me
@@ -3601,20 +3605,32 @@ def get_volume_names(
 def get_volume_owners(
     is_ephemeral: Optional[bool] = None,
     workspaces_filter: Optional[Set[str]] = None,
+    with_handle: bool = False,
 ) -> List[Dict[str, Any]]:
     """Name, workspace and user_hash of each volume the filters allow.
 
-    Like `get_volume_names`, it skips unpickling the handle, so a corrupt
-    handle cannot fail the caller.
+    A corrupt handle cannot fail the caller: without `with_handle` the handle
+    is not read, and with it a handle that fails to unpickle is None.
     """
     columns = [
         volume_table.c.name, volume_table.c.workspace, volume_table.c.user_hash
     ]
-    return [{
-        'name': row.name,
-        'workspace': row.workspace,
-        'user_hash': row.user_hash,
-    } for row in _query_volumes(columns, is_ephemeral, workspaces_filter, None)]
+    if with_handle:
+        columns.append(volume_table.c.handle)
+    owners = []
+    for row in _query_volumes(columns, is_ephemeral, workspaces_filter, None):
+        owner = {
+            'name': row.name,
+            'workspace': row.workspace,
+            'user_hash': row.user_hash,
+        }
+        if with_handle:
+            try:
+                owner['handle'] = pickle.loads(row.handle)
+            except Exception:  # pylint: disable=broad-except
+                owner['handle'] = None
+        owners.append(owner)
+    return owners
 
 
 @metrics_lib.time_me

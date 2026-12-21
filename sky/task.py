@@ -17,6 +17,7 @@ from sky import resources as resources_lib
 from sky import sky_logging
 from sky.data import data_utils
 from sky.data import storage as storage_lib
+from sky.data import storage_utils
 from sky.provision import docker_utils
 from sky.serve import service_spec
 from sky.skylet import constants
@@ -676,11 +677,14 @@ class Task:
                     'Workdir must be a valid directory (or '
                     f'a symlink to a directory). {user_workdir} not found.')
 
+        # Never run git on server-held user content; the client already sent
+        # the workdir's commit in _metadata.
+        if storage_utils.is_server_staged(self.workdir):
+            return
         git_commit = common_utils.get_git_commit(self.workdir)
         # Always prefer the workdir's commit over any previously set value
         # (e.g. from the YAML file's repo). But don't overwrite a valid
-        # value with None, which happens on the server where the uploaded
-        # blob directory is not a git repo.
+        # value with None.
         if git_commit is not None:
             self._metadata['git_commit'] = git_commit
 

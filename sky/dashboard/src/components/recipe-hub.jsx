@@ -65,6 +65,7 @@ import {
   NonCapitalizedTooltip,
 } from '@/components/utils';
 import { showToast } from '@/data/connectors/toast';
+import { getUserRole } from '@/data/connectors/client';
 
 import { trackRecipeAction, trackFilterUsed } from '@/lib/analytics';
 import {
@@ -1189,21 +1190,15 @@ export function RecipeHub() {
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [initialCreateData, setInitialCreateData] = useState(null);
 
-  // Fetch current user ID
+  // Fetch current user ID. Routed through the shared session-cached
+  // getUserRole() in client.js so this page joins the page's single
+  // /users/role request instead of sending its own.
   const fetchCurrentUser = useCallback(async () => {
     try {
-      const response = await fetch(
-        `${window.location.origin}/internal/dashboard/users/role`
-      );
-      if (response.ok) {
-        const data = await response.json();
-        setCurrentUserId(data.id || 'local');
-        // Check if user is authenticated (not 'local')
-        setIsAuthenticated(data.id && data.id !== 'local');
-      } else {
-        setCurrentUserId('local');
-        setIsAuthenticated(false);
-      }
+      const data = await getUserRole();
+      setCurrentUserId(data.id || 'local');
+      // Check if user is authenticated (not 'local')
+      setIsAuthenticated(data.id && data.id !== 'local');
     } catch (error) {
       console.error('Failed to get user info:', error);
       setCurrentUserId('local');

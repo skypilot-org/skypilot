@@ -78,8 +78,12 @@ class User:
         return self.id.lower().startswith('sa-')
 
 
+# parent and fraction are those of an accelerator an AcceleratorSource lists
+# as a part of another accelerator (see NodeAccelerator), or None.
 RealtimeGpuAvailability = collections.namedtuple(
-    'RealtimeGpuAvailability', ['gpu', 'counts', 'capacity', 'available'])
+    'RealtimeGpuAvailability',
+    ['gpu', 'counts', 'capacity', 'available', 'parent', 'fraction'],
+    defaults=(None, None))
 
 
 @dataclasses.dataclass

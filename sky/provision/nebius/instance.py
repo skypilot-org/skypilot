@@ -143,10 +143,17 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
             'This is likely a resource leak. '
             'Use "sky down" to terminate the cluster.')
 
+    platform, preset = config.node_config['InstanceType'].split('_')
+    pricing_rule = config.node_config.get('spot_pricing', 'price_taker')
+    if (to_start_count > len(stopped_instances) and
+            config.node_config['use_spot'] and pricing_rule == 'skip'):
+        raise exceptions.ResourcesUnavailableError(
+            f'Nebius spot pricing is set to skip for {platform} in {region}.')
+
     for stopped_instance_id, _ in stopped_instances.items():
         if to_start_count > 0:
             try:
-                utils.start(stopped_instance_id)
+                utils.start(stopped_instance_id, region)
                 resumed_instance_ids.append(stopped_instance_id)
                 to_start_count -= 1
                 if stopped_instances[stopped_instance_id]['name'].endswith(
@@ -163,7 +170,6 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
     # those calls don't share state, so a thread pool gives us ~N× speedup
     # for multi-node clusters. Mirrors Azure (sky/provision/azure/instance.py)
     # and Kubernetes (sky/provision/kubernetes/instance.py).
-    platform, preset = config.node_config['InstanceType'].split('_')
     new_head_idx = 0 if head_instance_id is None else None
 
     def _launch_one(idx: int) -> str:
@@ -178,6 +184,8 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
             disk_size=config.node_config['DiskSize'],
             user_data=config.node_config['UserData'],
             use_spot=config.node_config['use_spot'],
+            spot_pricing_policy_id=(None if pricing_rule == 'price_taker' else
+                                    pricing_rule),
             associate_public_ip_address=(
                 not config.provider_config['use_internal_ips']),
             disk_tier=config.node_config['disk_tier'],

@@ -258,6 +258,12 @@
                 "tolerations": {
                     "type": "array"
                 },
+                "topologySpreadPreferredTopologyKey": {
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
                 "topologySpreadTopologyKey": {
                     "type": [
                         "string",
@@ -350,6 +356,15 @@
                         },
                         "enabled": {
                             "type": "boolean"
+                        },
+                        "extra-args": {
+                            "type": [
+                                "array",
+                                "null"
+                            ],
+                            "items": {
+                                "type": "string"
+                            }
                         },
                         "oidc-issuer-url": {
                             "type": [

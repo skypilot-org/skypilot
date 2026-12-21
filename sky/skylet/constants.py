@@ -717,6 +717,7 @@ OVERRIDEABLE_CONFIG_KEYS_IN_TASK: List[Tuple[str, ...]] = [
     ('gcp', 'enable_gvnic'),
     ('gcp', 'enable_gpu_direct'),
     ('gcp', 'placement_policy'),
+    ('nebius', 'spot_pricing'),
     ('vast', 'datacenter_only'),
     ('vast', 'create_instance_kwargs'),
     ('slurm', 'sbatch_options'),
@@ -760,6 +761,14 @@ SKIPPED_CLIENT_OVERRIDE_KEYS: List[Tuple[str, ...]] = [
     # Opt-in for the deprecated managed-job `event_callback`; set by the API
     # server's administrator, not by clients.
     ('jobs', 'allow_event_callback'),
+    # Permits specific escalation fields in task-supplied pod_config
+    # (runAsUser: 0, hostPath prefixes, extra capabilities, ...), which the
+    # task-config validation rejects by default. Opting a context in is the
+    # administrator's decision, so a client config must not set it.
+    ('kubernetes', 'allow_task_escalations'),
+    # Whether the jobs controller can reach the public addresses its network
+    # check uses depends on the server's network, so the server sets it.
+    ('jobs', 'status_check', 'network_check'),
     ('jobs', 'controller', 'controller_logs_gc_retention_hours'),
     ('jobs', 'controller', 'task_logs_gc_retention_hours'),
     ('jobs', 'controller', 'stream_task_logs_to_controller_log'),
@@ -784,6 +793,9 @@ REMOTE_SKIPPED_CLIENT_OVERRIDE_KEYS: List[Tuple[str, ...]] = [
 REMOTE_SKIPPED_CLIENT_OVERRIDE_KUBERNETES_CONTEXT_KEYS: List[str] = [
     # The per-context form of ('kubernetes', 'auto_mounts') above.
     'auto_mounts',
+    # The per-context form of ('kubernetes', 'allow_task_escalations') in
+    # SKIPPED_CLIENT_OVERRIDE_KEYS.
+    'allow_task_escalations',
     # A context's label is the same for every user of the API server, and the
     # server resolves it in places that never see the client's config.
     'display_name',
@@ -998,6 +1010,15 @@ ENV_VAR_SERVER_JOBS_CONTROLLERS = (
 # server processes (`executor.set_execution_policy`).
 ENV_VAR_SERVER_UVICORN_WORKER_MEM_GB = (
     f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}UVICORN_WORKER_MEM_GB')
+# Memory one long, short or heavy request executor process is expected to
+# hold, in GB, overriding the built-in estimates in `sky.server.config`. The
+# pool sizes derived from pod memory follow them.
+ENV_VAR_SERVER_LONG_WORKER_MEM_GB = (
+    f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}LONG_WORKER_MEM_GB')
+ENV_VAR_SERVER_SHORT_WORKER_MEM_GB = (
+    f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}SHORT_WORKER_MEM_GB')
+ENV_VAR_SERVER_HEAVY_WORKER_MEM_GB = (
+    f'{SKYPILOT_SERVER_ENV_VAR_PREFIX}HEAVY_WORKER_MEM_GB')
 
 # Growth of a request executor process's RSS, in MB, since its last memory
 # release that makes it release memory again after a request. 0 releases

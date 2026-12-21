@@ -540,15 +540,7 @@ def _get_once(*, context: Optional[str], resource_label: str, path: str,
     start = time.monotonic()
     outcome = 'error'
     try:
-        response = kubernetes.api_client(context).call_api(
-            path,
-            'GET',
-            query_params=list(query),
-            header_params={'Accept': 'application/json'},
-            auth_settings=['BearerToken'],
-            _return_http_data_only=True,
-            _preload_content=False,
-            _request_timeout=timeout)
+        response = _send_get(context, path, query, timeout)
         try:
             if is_list:
                 got = _parse_list(response, convert)
@@ -572,6 +564,47 @@ def _get_once(*, context: Optional[str], resource_label: str, path: str,
     finally:
         metrics_utils.observe_kube_read_api_call(resource_label, outcome,
                                                  time.monotonic() - start)
+
+
+def _send_get(context: Optional[str], path: str,
+              query: Tuple[Tuple[str, str], ...], timeout: Timeout) -> Any:
+    """Sends a GET of path; returns the urllib3 response, unread.
+
+    Raises ApiException if the API server answered with an error status.
+    """
+    client = kubernetes.api_client(context)
+    header_params = {'Accept': 'application/json'}
+    if not hasattr(client, 'param_serialize'):
+        # Clients before v37 send the request and raise on an error status.
+        return client.call_api(path,
+                               'GET',
+                               query_params=list(query),
+                               header_params=header_params,
+                               auth_settings=['BearerToken'],
+                               _return_http_data_only=True,
+                               _preload_content=False,
+                               _request_timeout=timeout)
+    # From v37, call_api() takes the request param_serialize() builds, and
+    # returns the response whatever its status.
+    method, url, headers, _, _ = client.param_serialize(
+        'GET',
+        path,
+        query_params=list(query),
+        header_params=header_params,
+        auth_settings=['BearerToken'])
+    rest_response = client.call_api(method,
+                                    url,
+                                    header_params=headers,
+                                    _request_timeout=timeout)
+    if 200 <= rest_response.status <= 299:
+        return rest_response.response
+    try:
+        body = rest_response.read()
+    finally:
+        rest_response.response.release_conn()
+    raise kubernetes.api_exception()(
+        http_resp=rest_response,
+        body=body.decode('utf-8', 'replace') if body else None)
 
 
 def _object_version(items: List[Dict[str, Any]]) -> str:

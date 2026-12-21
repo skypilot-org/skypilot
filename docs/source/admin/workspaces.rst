@@ -415,15 +415,17 @@ service account by its token name, just like a human user:
 
 .. important::
 
-   A newly created service account is assigned the **default role**, which is
-   ``user`` unless you set :ref:`rbac.default_role
-   <config-yaml-rbac-default-role>`. **Admins can access every workspace**, so
-   adding an admin service account to ``allowed_users`` has no scoping effect.
+   A newly created service account gets the role picked when creating it. If
+   no role is picked, it gets the **default role**, which is ``user`` unless
+   you set :ref:`rbac.default_role <config-yaml-rbac-default-role>`. **Admins
+   can access every workspace**, so adding an admin service account to
+   ``allowed_users`` has no scoping effect.
 
    To restrict an admin service account to specific workspaces, first assign
-   it the ``user`` role (in the dashboard's **Users** page under the service
-   accounts tab, or via the ``/service-account-tokens/update-role`` API), then
-   add it to the ``allowed_users`` of the workspaces it should reach.
+   it the ``user`` or ``viewer`` role (in the dashboard's **Users** page under
+   the service accounts tab, or via the ``/service-account-tokens/update-role``
+   API), then add it to the ``allowed_users`` of the workspaces it should
+   reach.
 
 Who appears in the user list
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~

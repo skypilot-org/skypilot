@@ -37,26 +37,35 @@ describe('getJobGpuCount', () => {
     ).toBe(32);
   });
 
-  // Regression: these transient states reported their requested accelerators
-  // before the GPUs were actually allocated, inflating the total above
-  // cluster capacity.
-  it.each(['STARTING', 'PENDING', 'SUBMITTED'])(
+  // Regression: a job in these states may hold no GPUs right now (not
+  // allocated yet, or lost to preemption while it waits for new capacity), so
+  // counting it can push the total above cluster capacity.
+  it.each(['STARTING', 'PENDING', 'SUBMITTED', 'RECOVERING'])(
     'does not count GPUs for a %s job',
     (status) => {
       expect(getJobGpuCount(makeJob({ status }))).toBe(0);
     }
   );
 
-  // A RECOVERING job is re-acquiring the same resources, and a CANCELLING job
-  // still holds GPUs until its cluster is torn down, so both are counted.
-  it.each(['RECOVERING', 'CANCELLING'])(
-    'counts GPUs for a %s job',
-    (status) => {
-      expect(
-        getJobGpuCount(makeJob({ status, accelerators: { A100: 4 } }))
-      ).toBe(4);
-    }
-  );
+  // A preempted multi-node job waiting for capacity still reports its last
+  // accelerators and node count; it must contribute nothing.
+  it('does not count GPUs for a multi-node RECOVERING job', () => {
+    expect(
+      getJobGpuCount(
+        makeJob({ status: 'RECOVERING', resources_str_full: '16x(H100:8)' })
+      )
+    ).toBe(0);
+  });
+
+  // A CANCELLING job still holds GPUs until its cluster is torn down and it
+  // becomes CANCELLED.
+  it('counts GPUs for a CANCELLING job', () => {
+    expect(
+      getJobGpuCount(
+        makeJob({ status: 'CANCELLING', accelerators: { A100: 4 } })
+      )
+    ).toBe(4);
+  });
 
   it('returns 0 for a RUNNING job with no accelerators (CPU-only)', () => {
     expect(
@@ -126,13 +135,10 @@ describe('USER_FILTER_SCHEMA', () => {
     ).toEqual({ gpu: 'A100,A10G' });
   });
 
-  it('treats infra the same way', () => {
-    expect(
-      filtersToQuery(USER_FILTER_SCHEMA, [
-        chip('Infra', 'AWS'),
-        chip('Infra', 'GCP'),
-      ])
-    ).toEqual({ infra: 'AWS,GCP' });
+  it('drops the Infra filter from an old link', () => {
+    expect(queryToFilters(USER_FILTER_SCHEMA, { infra: 'AWS,GCP' })).toEqual(
+      []
+    );
   });
 
   it('keeps the single-valued properties single', () => {

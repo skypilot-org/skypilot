@@ -123,9 +123,10 @@ def test_authenticated_request_passes(client, monkeypatch, explicit_proxy):
         }, server.models.User(id='sa-123', name='ci-bot')))
     monkeypatch.setattr(server.permission.permission_service, 'get_user_roles',
                         lambda user_id: ['user'])
-    monkeypatch.setattr(server.permission.permission_service,
-                        'check_endpoint_permission',
-                        lambda *args, **kwargs: False)
+    monkeypatch.setattr(
+        server.permission.permission_service, 'authorize_endpoint',
+        lambda *args, **kwargs: server.permission.EndpointAuthorization(
+            blocked=False, skip_workspace_check=False))
     response = _role(client, headers={'Authorization': 'Bearer sky_token'})
     assert response.status_code == 200, response.text
     assert response.json()['id'] == 'sa-123'
