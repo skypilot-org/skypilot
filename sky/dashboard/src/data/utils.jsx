@@ -43,6 +43,39 @@ export function sortData(data, accessor, direction) {
     .map(({ row }) => row);
 }
 
+// The size of a cluster, read from its resources text such as
+// '112x(gpus=GB300:4, cpus=128, mem=768, ...)', as [kind, amount, device]:
+// kind 2 with accelerators (amount = nodes x accelerators per node), 1 for
+// CPUs only (amount = nodes x CPUs), 0 when the text gives no size. A TPU
+// slice counts by the size in its name: tpu-v4-512:1 is 512.
+export function resourcesSize(resourcesStr) {
+  const nodes = Number((/^\s*(\d+)x/.exec(resourcesStr || '') || [])[1]);
+  if (!nodes) return [0, 0, ''];
+  const gpus = /gpus=([^,)]+):(\d+(?:\.\d+)?)/.exec(resourcesStr);
+  if (gpus) {
+    const [, name, count] = gpus;
+    const [, slice = 1] = /^tpu-.*-(\d+)$/.exec(name) || [];
+    return [2, nodes * count * slice, `${name}:${count}`];
+  }
+  const cpus = /cpus=(\d+(?:\.\d+)?)/.exec(resourcesStr);
+  return cpus ? [1, nodes * cpus[1], ''] : [0, 0, ''];
+}
+
+// Orders rows by the size of their resources_str. Clusters with accelerators
+// come first and CPU-only ones after them, in either direction, so the
+// smallest GPU clusters are not buried under CPU boxes. Equal sizes group by
+// accelerator and otherwise keep their order.
+export function sortByResourcesSize(data, direction) {
+  const sign = direction === 'ascending' ? 1 : -1;
+  return data
+    .map((row) => ({ row, size: resourcesSize(row.resources_str) }))
+    .sort(
+      ({ size: a }, { size: b }) =>
+        b[0] - a[0] || sign * (a[1] - b[1]) || (a[2] > b[2]) - (a[2] < b[2])
+    )
+    .map(({ row }) => row);
+}
+
 /**
  * Extracts error message from API response, handling nested JSON parsing
  * @param {Response} fetchedData - The API response object
