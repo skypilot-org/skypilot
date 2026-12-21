@@ -3,10 +3,13 @@ import asyncio
 import concurrent.futures
 import functools
 import gc
+import json
 import os
 import pathlib
 import pickle
 import queue as queue_lib
+import subprocess
+import sys
 import textwrap
 import threading
 import time
@@ -4168,3 +4171,175 @@ def test_worker_releases_user_lock_before_backing_off(pause_harness,
     worker.process_request(pool, queue)
 
     assert events == ['release', 'wait']
+
+
+_NETWORKX_POISON_SCRIPT = textwrap.dedent("""
+    import asyncio
+    import json
+    import logging
+    import multiprocessing
+    import os
+    import sys
+    import time
+
+    logging.disable(logging.CRITICAL)
+
+    db_dir = sys.argv[1]
+    log_dir = os.path.join(db_dir, 'logs')
+    os.makedirs(log_dir, exist_ok=True)
+    db_path = os.path.join(db_dir, 'requests.db')
+    marker_path = os.path.join(db_dir, 'interrupted')
+
+    from sky.server import constants as server_constants
+    from sky.server.requests import executor
+    from sky.server.requests import payloads
+    from sky.server.requests import process
+    from sky.server.requests import requests as requests_lib
+
+    server_constants.API_SERVER_REQUEST_DB_PATH = db_path
+    server_constants.REQUEST_LOG_PATH_PREFIX = log_dir
+    requests_lib._DB = None
+
+    assert 'networkx' not in sys.modules, (
+        'networkx must be lazily imported before any worker starts')
+
+    # Patches inherited by the forked workers, keeping the initializer's
+    # side effects (plugins, metrics) out of the test.
+    executor.plugins.load_plugins = lambda *a, **k: None
+    executor.setproctitle.setproctitle = lambda *a, **k: None
+    executor.metrics_lib.register_multiproc_cleanup_atexit = lambda: None
+    executor.metrics_lib.process_monitor = lambda *a, **k: None
+
+
+    def _worker_init():
+        server_constants.API_SERVER_REQUEST_DB_PATH = db_path
+        server_constants.REQUEST_LOG_PATH_PREFIX = log_dir
+        requests_lib._DB = None
+        executor.executor_initializer('long', None)
+
+
+    def _probe():
+        return os.getpid(), 'networkx' in sys.modules
+
+
+    def _interrupted_import_entrypoint():
+        from sky import dag
+        target = 'networkx/algorithms/bipartite/generators.py'
+
+        def trace(frame, event, arg):
+            if (event == 'line' and
+                    frame.f_code.co_filename.endswith(target) and
+                    frame.f_lineno >= 27):
+                sys.settrace(None)
+                with open(marker_path, 'w', encoding='utf-8') as f:
+                    f.write(str(frame.f_lineno))
+                raise KeyboardInterrupt
+            return trace
+
+        sys.settrace(trace)
+        try:
+            dag.Dag()
+        finally:
+            sys.settrace(None)
+
+
+    def _networkx_entrypoint():
+        from sky import dag
+        return dag.Dag().graph.number_of_nodes()
+
+
+    def _restore_default_sigterm():
+        import signal
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
+    def _make_request(request_id, entrypoint):
+        request = requests_lib.Request(
+            request_id=request_id,
+            name='test',
+            entrypoint=entrypoint,
+            request_body=payloads.RequestBody(),
+            status=requests_lib.RequestStatus.PENDING,
+            created_at=time.time(),
+            user_id='test-user')
+        asyncio.run(requests_lib.create_if_not_exists_async(request))
+
+
+    _make_request('nx-interrupted', _interrupted_import_entrypoint)
+    _make_request('nx-after', _networkx_entrypoint)
+
+    pool = process.PoolExecutor(
+        max_workers=1,
+        name='nx-import-poison-test',
+        mp_context=multiprocessing.get_context('fork'),
+        initializer=_worker_init)
+    try:
+        pid, preloaded = pool.submit(_probe).result(timeout=60)
+        pool.submit(executor._request_execution_wrapper, 'nx-interrupted',
+                    False, 0).result(timeout=60)
+        pool.submit(executor._request_execution_wrapper, 'nx-after', False,
+                    0).result(timeout=60)
+        pool.submit(_restore_default_sigterm).result(timeout=60)
+    finally:
+        pool.shutdown()
+
+    first = requests_lib.get_request('nx-interrupted')
+    second = requests_lib.get_request('nx-after')
+    error = second.get_error()
+    result = {
+        'pid': pid,
+        'preloaded': preloaded,
+        'interrupted': os.path.exists(marker_path),
+        'first_pid': first.pid,
+        'second_pid': second.pid,
+        'second_status': second.status.value,
+        'second_value': (second.get_return_value() if second.status ==
+                         requests_lib.RequestStatus.SUCCEEDED else None),
+        'second_error': error['message'] if error else None,
+    }
+    requests_lib._cleanup()
+    requests_lib._DB = None
+    print('RESULT:' + json.dumps(result))
+""")
+
+
+def test_cancelled_request_does_not_poison_worker_networkx_import(tmp_path):
+    """A cancellation during a request's first `import networkx` must not make
+    later requests in the same executor worker fail.
+
+    The first request imports networkx lazily (via `sky.dag.Dag`, as
+    `sky launch` does) while a trace hook raises KeyboardInterrupt inside
+    networkx/algorithms/bipartite/generators.py after
+    `complete_bipartite_graph` was registered with `@_dispatchable`, the way
+    `_gated_sigterm_handler` interrupts a cancelled request. The second request
+    imports networkx on the same single-worker pool.
+    """
+    repo_root = pathlib.Path(__file__).resolve().parents[5]
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join(
+        [str(repo_root), env.get('PYTHONPATH', '')])
+    proc = subprocess.run(
+        [sys.executable, '-c', _NETWORKX_POISON_SCRIPT,
+         str(tmp_path)],
+        capture_output=True,
+        text=True,
+        cwd=repo_root,
+        env=env,
+        check=False,
+        timeout=120)
+    result_lines = [
+        line for line in proc.stdout.splitlines() if line.startswith('RESULT:')
+    ]
+    assert result_lines, (f'Test script produced no result '
+                          f'(exit {proc.returncode}).\n'
+                          f'stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}')
+    result = json.loads(result_lines[-1].split('RESULT:', 1)[1])
+
+    # The cancellation must have been interrupted as arranged unless networkx
+    # was already imported in the worker before the first request.
+    assert result['interrupted'] == (not result['preloaded']), result
+    assert result['second_pid'] == result['pid'], result
+    assert result['second_status'] == 'SUCCEEDED', (
+        'Request after the interrupted import failed: {} (result: {})'.format(
+            result['second_error'], result))
+    assert result['second_value'] == 0, result

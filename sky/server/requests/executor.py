@@ -420,6 +420,21 @@ def executor_initializer(proc_group: str,
     # request mid-pollution in the main process.
     if clean_env is not None:
         clean_env_module.set_clean_server_env(clean_env)
+    # Preload networkx before the worker serves requests. Request cancellation
+    # raises KeyboardInterrupt at an arbitrary point in the worker (see
+    # _gated_sigterm_handler); if that lands inside a lazy import, Python drops
+    # the half-executed modules from sys.modules while the fully imported ones
+    # keep their process-global state. For networkx, networkx.utils.backends
+    # keeps its dispatch registry, so later imports in this worker re-register
+    # algorithms and fail with "Algorithm already exists in dispatch
+    # namespace". Importing here closes that window: later imports hit the
+    # sys.modules cache. An exception escaping the initializer would break the
+    # pool, so log and fall back to lazy import instead.
+    try:
+        import networkx  # pylint: disable=import-outside-toplevel,unused-import
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(f'Failed to preload networkx in executor worker: '
+                       f'{common_utils.format_exception(e)}')
     # Executor never stops, unless the whole process is killed.
     threading.Thread(target=metrics_lib.process_monitor,
                      args=(f'worker:{proc_group}', threading.Event()),
