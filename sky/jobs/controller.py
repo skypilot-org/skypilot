@@ -18,7 +18,6 @@ import typing
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import dotenv
-import filelock
 
 import sky
 from sky import core
@@ -31,6 +30,7 @@ from sky.backends import backend_utils
 from sky.backends import cloud_vm_ray_backend
 from sky.batch import coordinator as batch_coordinator
 from sky.data import data_utils
+from sky.jobs import cancel_signal
 from sky.jobs import constants as jobs_constants
 from sky.jobs import file_content_utils
 from sky.jobs import job_group_networking
@@ -64,6 +64,7 @@ from sky.utils.plugin_extensions import ExternalFailureSource
 if typing.TYPE_CHECKING:
     import psutil
 
+    from sky import backends
     from sky import task as task_lib
     from sky.schemas.generated import jobsv1_pb2
 else:
@@ -103,6 +104,42 @@ def _status_check_gap_seconds(first_check: bool) -> float:
         return random.uniform(0, gap)
     return gap * random.uniform(1 - _STATUS_CHECK_GAP_JITTER,
                                 1 + _STATUS_CHECK_GAP_JITTER)
+
+
+def _user_teardown_in_progress(cluster_name: str) -> bool:
+    """Whether the user is stopping or tearing down the cluster.
+
+    True when a status event since the cluster's last launch, and inside the
+    window, is the user's down/stop. A flush longer than the window, or a failed
+    down/stop, falls back to cancelling the job when the window ends.
+    """
+    try:
+        record = global_user_state.get_cluster_from_name(
+            cluster_name, include_user_info=False, summary_response=True)
+        if record is None:
+            # Already torn down: the next poll recovers.
+            return True
+        # Not only the latest event: status refreshes write "All nodes up"
+        # after the user's event while the graceful cancel runs.
+        events = global_user_state.get_cluster_events(
+            cluster_name=cluster_name,
+            cluster_hash=None,
+            event_type=global_user_state.ClusterEventType.STATUS_CHANGE,
+            include_timestamps=True,
+            limit=_USER_TEARDOWN_EVENTS_TO_SCAN)
+    except Exception as e:  # pylint: disable=broad-except
+        # E.g. the row went away mid-read. Poll again rather than cancel.
+        logger.warning(f'Failed to read the status events of {cluster_name}: '
+                       f'{e}. Checking again on the next poll.')
+        return True
+    since = max(
+        record.get('launched_at') or 0,
+        time.time() - _USER_TEARDOWN_WINDOW_SECONDS)
+    prefixes = (global_user_state.user_action_event_prefix('terminated'),
+                global_user_state.user_action_event_prefix('stopped'))
+    return any(
+        int(e['transitioned_at']) >= since and
+        str(e['reason']).startswith(prefixes) for e in events)
 
 
 # One network check per controller process per status-check gap. Every
@@ -218,6 +255,164 @@ _DEADLINE_CANCELS_PER_CHECK = controller_utils.LAUNCHES_PER_WORKER
 # credential fetch or network call timing out, clear within seconds.
 _STORAGE_TEARDOWN_ATTEMPTS = 4
 _STORAGE_TEARDOWN_INITIAL_BACKOFF_SECONDS = 15
+# How long cleanup retries cancelling a finished pool job on its worker, counted
+# as the sum of the waits between attempts, and the first of those waits (it
+# grows ~1.6x per attempt, with jitter that compounds). The waits stop once
+# they add up to at least this, so the retries always span a pod's default
+# 30 s termination grace period, during which a worker that is being preempted
+# can still read as UP or INIT.
+_POOL_CANCEL_RETRY_SECONDS = 60
+_POOL_CANCEL_INITIAL_BACKOFF_SECONDS = 5
+
+
+def _pool_worker_may_run_jobs(
+        cluster_name: str, handle: Optional['backends.ResourceHandle']) -> bool:
+    """Returns whether a pool worker that is not UP may still run jobs.
+
+    A worker reads INIT both when it has no running node (e.g. its pod is
+    Pending, or Failed after an eviction) and when a node is running but the
+    SkyPilot runtime health check on it failed. Only the cloud's view of the
+    nodes tells these apart. A job can still run on a running node, and the
+    pool keeps a worker whose next status check passes, so a running node
+    means the job may still be running. If the cloud cannot be queried, a
+    node may be running.
+    """
+    if not isinstance(handle, cloud_vm_ray_backend.CloudVmRayResourceHandle):
+        return True
+    try:
+        node_statuses = backend_utils.query_cluster_node_statuses_from_cloud(
+            handle)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(f'Failed to query the nodes of pool worker '
+                       f'{cluster_name} from the cloud: '
+                       f'{common_utils.format_exception(e)}')
+        return True
+    return any(status == status_lib.ClusterStatus.UP
+               for status, _ in node_statuses.values())
+
+
+def _cancel_pool_submission(cluster_name: str, job_id_on_pool_cluster: int,
+                            job_id: int) -> None:
+    """Cancels a pool job's submission on its worker during cleanup.
+
+    Cancelling is idempotent: a submission already in a terminal state is left
+    as is, so a failed cancel is retried.
+
+    A cancel can fail because the worker is going away while cleanup runs,
+    e.g. its pod is preempted or deleted. After each failed cancel, the
+    worker's status is read from the cloud:
+    - Gone (no record left) or STOPPED: nothing of the job can still be
+      running there, and the pool recycles the worker, so this counts as
+      cleaned up at once.
+    - UP: the job may still be running there, so the cancel is retried.
+    - INIT (or another status that is not UP): the cancel is retried too.
+      INIT can mean the pod is gone or has exited (e.g. evicted, it stays
+      Failed until it is deleted), but also that the pod is running and its
+      runtime health check failed, e.g. on the same Kubernetes API error that
+      failed the cancel. After the last attempt, such a worker counts as
+      cleaned up only if the cloud reports none of its nodes running (see
+      _pool_worker_may_run_jobs); the pool recycles a worker that is not UP.
+    The cleanup fails if, after the last attempt, the worker is still UP, its
+    status cannot be read, or a node of a worker that is not UP may still be
+    running.
+
+    Raises:
+        Exception: the last cancel error, if every attempt failed and, after
+            the last one, the worker was still UP, its status could not be
+            read, or a node of it may still be running.
+    """
+    backoff = common_utils.Backoff(_POOL_CANCEL_INITIAL_BACKOFF_SECONDS)
+    waited_seconds = 0.0
+    attempt = 0
+    while True:
+        attempt += 1
+        last_attempt = waited_seconds >= _POOL_CANCEL_RETRY_SECONDS
+        try:
+            core.cancel(cluster_name=cluster_name,
+                        job_ids=[job_id_on_pool_cluster],
+                        _try_cancel_if_cluster_is_init=True)
+            return
+        except exceptions.ClusterDoesNotExist:
+            # The pool worker's record is already gone: the pool was torn down
+            # while the job was still bound to it, or a status refresh
+            # elsewhere (the pool's probe, the API server's periodic refresh)
+            # found the pod gone and deleted the record, e.g. between two of
+            # our attempts. There is nothing to cancel.
+            logger.info(f'Pool worker {cluster_name} no longer exists; '
+                        'skipping cancellation of the pool submission of '
+                        f'job {job_id}.')
+            return
+        except Exception as e:  # pylint: disable=broad-except
+            cancel_error = e
+
+        # core.cancel() above checked the worker against its cached status.
+        # For a pool worker (not spot, no autostop) that cache is not
+        # refreshed, so it can still say UP after the pod is gone. Force a
+        # refresh from the cloud. If no pod is left, the refresh deletes the
+        # worker's record and returns None, and we return below without
+        # another cancel.
+        worker_status: Optional[status_lib.ClusterStatus] = None
+        worker_handle: Optional['backends.ResourceHandle'] = None
+        status_known = False
+        try:
+            worker_status, worker_handle = (
+                backend_utils.refresh_cluster_status_handle(
+                    cluster_name,
+                    force_refresh_statuses=set(status_lib.ClusterStatus)))
+            status_known = True
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f'Failed to refresh the status of pool worker '
+                           f'{cluster_name}: '
+                           f'{common_utils.format_exception(e)}')
+        if not status_known:
+            status_str = 'unknown'
+        elif worker_status is None:
+            status_str = 'gone'
+        else:
+            status_str = worker_status.value
+        cancel_error_str = common_utils.format_exception(cancel_error)
+        if status_known and worker_status in (None,
+                                              status_lib.ClusterStatus.STOPPED):
+            logger.info(
+                f'Cancelling the pool submission of job {job_id} on worker '
+                f'{cluster_name} failed, but the worker is {status_str}, e.g. '
+                'its pod was preempted or deleted. Nothing of the job is left '
+                'running there, and the pool recycles the worker; treating it '
+                f'as cleaned up. Cancel error: {cancel_error_str}')
+            return
+        worker_up = worker_status in (status_lib.ClusterStatus.UP,
+                                      status_lib.ClusterStatus.AUTOSTOPPING)
+        if last_attempt:
+            if (status_known and not worker_up and
+                    not _pool_worker_may_run_jobs(cluster_name, worker_handle)):
+                logger.warning(
+                    f'Cancelling the pool submission of job {job_id} on '
+                    f'worker {cluster_name} failed on every attempt, and the '
+                    f'worker is still {status_str} with no node running, e.g. '
+                    'its pod was evicted and stays Failed until it is '
+                    'deleted. The pool recycles a worker that is not UP; '
+                    'treating it as cleaned up. Last cancel error: '
+                    f'{cancel_error_str}')
+                return
+            raise cancel_error
+        logger.warning(
+            f'Failed to cancel the pool submission of job {job_id} on worker '
+            f'{cluster_name} (attempt {attempt}, worker status: '
+            f'{status_str}): {cancel_error_str}. Retrying.')
+        delay = backoff.current_backoff()
+        waited_seconds += delay
+        time.sleep(delay)
+
+
+# How long a job group cancel waits for a SUCCEEDED member to finish its event
+# callback and log copy, which have no timeout of their own.
+_SUCCEEDED_MEMBER_WAIT_SECONDS = 60
+
+# `sky down/stop --graceful` cancels the cluster's jobs, then flushes uploads
+# before teardown. A job cancelled within this window after the user's down or
+# stop event is left to it; the cluster then goes away and is recovered.
+_USER_TEARDOWN_WINDOW_SECONDS = 30 * 60
+_USER_TEARDOWN_EVENTS_TO_SCAN = 20
 
 
 async def create_background_task(coro: typing.Coroutine) -> asyncio.Task:
@@ -420,8 +615,7 @@ def _deadline_breach(specs: Dict[str, Any], task_row: Dict[str, Any],
 
 def _has_pending_cancel_signal(job_id: int) -> bool:
     """Whether a user cancel signal awaits ControllerManager.cancel_job()."""
-    return os.path.exists(
-        os.path.join(jobs_constants.CONSOLIDATED_SIGNAL_PATH, str(job_id)))
+    return cancel_signal.exists(job_id)
 
 
 def _download_logs_from_named_cluster(controller: 'JobController',
@@ -653,6 +847,8 @@ class JobController:
         # retry attempt in run() (inside its `try`, so that a task.cancel()
         # during the sleep is handled by the normal cancellation path).
         self._emergency_backoff_seconds: Optional[float] = None
+        # The task running run(); set when run() starts.
+        self._run_task: Optional[asyncio.Task] = None
 
         logger.info('Initializing JobsController for job_id=%s', job_id)
 
@@ -661,6 +857,17 @@ class JobController:
         self._pool = pool
         self._rank = rank
         logger.info(f'Rank for job {self._job_id}: {self._rank}')
+
+    def _cancel_run_task(self) -> None:
+        """Cancel run() the way `sky jobs cancel` does, from a task monitor.
+
+        Only acts for a job-group member, whose monitor is a child task. In
+        run()'s own task a self-cancel would stay pending and interrupt the
+        cleanup awaits in run()'s finally; the caller's raise is enough there.
+        """
+        if (self._run_task is not None and
+                self._run_task is not asyncio.current_task()):
+            self._run_task.cancel()
 
     async def load_dag(self) -> None:
         """Load the job's DAG off the event loop; must run before run()."""
@@ -1784,6 +1991,7 @@ class JobController:
                 elif job_status == job_lib.JobStatus.CANCELLED:
                     logger.info(f'Task {task_id} was cancelled by its runtime. '
                                 'Cleaning up the managed job.')
+                    self._cancel_run_task()
                     raise asyncio.CancelledError()
                 elif phase != managed_job_runtime.RuntimePhase.TERMINATED:
                     if phase == managed_job_runtime.RuntimePhase.UNAVAILABLE:
@@ -2157,9 +2365,34 @@ class JobController:
                             callback_func=callback_func)
                         return False
 
+                elif (job_status == job_lib.JobStatus.CANCELLED and
+                      await asyncio.to_thread(_user_teardown_in_progress,
+                                              cluster_name)):
+                    # `sky down/stop --graceful` is flushing uploads: keep
+                    # watching; the cluster then goes away and is recovered.
+                    logger.info(f'Task {task_id}: the user is stopping or '
+                                f'tearing down {cluster_name}. Waiting.')
+                    continue
+                elif job_status == job_lib.JobStatus.CANCELLED:
+                    # CANCELLED comes from a cancel request on the cluster;
+                    # this controller's own cancels never target this job.
+                    reason = ('The job was cancelled on its cluster, outside '
+                              'the managed jobs controller.')
+                    logger.info(f'Task {task_id}: {reason} Cancelling the '
+                                'managed job.')
+                    try:
+                        await managed_job_state.add_job_event_async(
+                            self._job_id, task_id,
+                            managed_job_state.ManagedJobStatus.CANCELLING,
+                            reason)
+                    except Exception as e:  # pylint: disable=broad-except
+                        # The cancel must not depend on the audit row.
+                        logger.warning(f'Task {task_id}: failed to record the '
+                                       f'cancel event: {e}')
+                    self._cancel_run_task()
+                    raise asyncio.CancelledError()
                 elif job_status is not None:
-                    # Either the job is cancelled (should not happen) or in some
-                    # unknown new state that we do not handle.
+                    # Some unknown new state that we do not handle.
                     logger.error(f'Unknown job status: {job_status}')
                     failure_reason = (
                         f'Unknown job status {job_status}. To see the details, '
@@ -3121,6 +3354,40 @@ class JobController:
                             logger.info('All primary jobs completed')
                             await on_all_primaries_done()
 
+        except asyncio.CancelledError:
+            # The managed job is being cancelled. Stop the member monitors so
+            # none outlives the job and recovers a cluster cleanup tears down.
+            # A SUCCEEDED member may still be copying its logs: give it a
+            # bounded wait. Other statuses can be written while it keeps going.
+            try:
+                statuses = dict(
+                    await managed_job_state.get_all_task_ids_statuses_async(
+                        self._job_id))
+            except asyncio.CancelledError:
+                # A second cancel: stop every monitor.
+                statuses = {}
+            except Exception:  # pylint: disable=broad-except
+                # A DB error: stop every monitor.
+                statuses = {}
+            spared = []
+            for task_id, async_task in monitor_async_tasks.items():
+                if (statuses.get(task_id) ==
+                        managed_job_state.ManagedJobStatus.SUCCEEDED):
+                    spared.append(async_task)
+                else:
+                    async_task.cancel()
+            try:
+                if spared:
+                    await asyncio.wait(spared,
+                                       timeout=_SUCCEEDED_MEMBER_WAIT_SECONDS)
+            finally:
+                # Only the spared ones: a cancelled monitor may still be
+                # cancelling its launch request, which must not be cut.
+                for async_task in spared:
+                    async_task.cancel()
+                await asyncio.gather(*monitor_async_tasks.values(),
+                                     return_exceptions=True)
+            raise
         except Exception as e:
             logger.error(f'Monitoring failed: {e}')
             # Cancel all remaining tasks
@@ -3250,6 +3517,7 @@ class JobController:
         per-job budget with exponential backoff) or fail the job as before.
         """
         logger.info(f'Starting JobsController run for job {self._job_id}')
+        self._run_task = asyncio.current_task()
         task_id = 0
         cancelled = False
 
@@ -4063,20 +4331,9 @@ class ControllerManager:
                     if pool_cluster_name is not None:
                         cluster_name = pool_cluster_name
                         if job_id_on_pool_cluster is not None:
-                            try:
-                                core.cancel(cluster_name=cluster_name,
-                                            job_ids=[job_id_on_pool_cluster],
-                                            _try_cancel_if_cluster_is_init=True)
-                            except exceptions.ClusterDoesNotExist:
-                                # The pool worker is already gone (e.g. the
-                                # pool was torn down while the job was still
-                                # bound to it), so there is nothing to
-                                # cancel. Treat as cleaned up rather than
-                                # failing the job with a cleanup error.
-                                logger.info(
-                                    f'Pool worker {cluster_name} no longer '
-                                    'exists; skipping cancellation of the '
-                                    'pool submission.')
+                            _cancel_pool_submission(cluster_name,
+                                                    job_id_on_pool_cluster,
+                                                    job_id)
             except Exception as e:  # pylint: disable=broad-except
                 error = e
                 logger.warning(
@@ -4539,37 +4796,27 @@ class ControllerManager:
     async def cancel_job(self):
         """Cancel an existing job."""
         while True:
-            cancels = os.listdir(jobs_constants.CONSOLIDATED_SIGNAL_PATH)
+            # The signal directory may be on a network filesystem, where a
+            # call can take seconds. Every call on it runs in a thread of its
+            # own pool (see cancel_signal.in_thread), so it cannot stall the
+            # jobs of this process and does not wait for their blocking calls.
+            cancels = await cancel_signal.in_thread(
+                os.listdir, jobs_constants.CONSOLIDATED_SIGNAL_PATH)
             for cancel in cancels:
                 if not cancel.isdigit():
-                    # There maybe unexpected files that are written to the
-                    # signal directory. We for sure write filelocks to the
-                    # directory, so we need to skip.
-                    if not cancel.endswith('.lock'):
-                        logger.debug('Detected unexpected file in signal '
-                                     f'directory: {cancel}. Skipping...')
+                    # Not a signal: other files live in this directory too.
                     continue
                 async with self._job_tasks_lock:
                     job_id = int(cancel)
                     if job_id in self.job_tasks:
-                        logger.info(f'Cancelling job {job_id}')
-
                         task = self.job_tasks[job_id]
-
-                        signal_path = os.path.join(
-                            jobs_constants.CONSOLIDATED_SIGNAL_PATH, cancel)
-                        with filelock.FileLock(signal_path + '.lock'):
-                            try:
-                                content = pathlib.Path(signal_path).read_text(
-                                    encoding='utf-8').strip()
-                            except Exception as e:  # pylint: disable=broad-except
-                                content = ''
-                                logger.debug(
-                                    'Problem occurred when reading '
-                                    f'{signal_path}: '
-                                    f'{common_utils.format_exception(e)}')
-                            finally:
-                                os.remove(signal_path)
+                        content = await cancel_signal.in_thread(
+                            cancel_signal.take, job_id)
+                        if content is None:
+                            # The signal is gone since the directory was
+                            # listed.
+                            continue
+                        logger.info(f'Cancelling job {job_id}')
 
                         # Parse and store graceful cancel info before
                         # cancelling the task.
@@ -4697,7 +4944,8 @@ class ControllerManager:
                     # A cancel signal arrived meanwhile and already cancelled
                     # the task.
                     return False
-                if _has_pending_cancel_signal(job_id):
+                if await cancel_signal.in_thread(_has_pending_cancel_signal,
+                                                 job_id):
                     # A user cancel arrived while the reason was recorded.
                     # cancel_job() holds _job_tasks_lock while it applies a
                     # signal, so it cannot be halfway through one here.
@@ -4719,7 +4967,8 @@ class ControllerManager:
             async with self._cancel_info_lock:
                 if job_id in self._cancel_info:
                     return False
-            if _has_pending_cancel_signal(job_id):
+            if await cancel_signal.in_thread(_has_pending_cancel_signal,
+                                             job_id):
                 logger.debug(f'Job {job_id} has a pending cancel request; not '
                              'cancelling it for its deadline.')
                 return False
@@ -4844,13 +5093,11 @@ class ControllerManager:
             job_id = waiting_job['job_id']
             pool = waiting_job.get('pool', None)
 
-            cancels = os.listdir(jobs_constants.CONSOLIDATED_SIGNAL_PATH)
-            if str(job_id) in cancels:
+            if await cancel_signal.in_thread(cancel_signal.exists, job_id):
                 status = await managed_job_state.get_status_async(job_id)
                 if status == managed_job_state.ManagedJobStatus.PENDING:
                     logger.info(f'Job {job_id} cancelled')
-                    os.remove(f'{jobs_constants.CONSOLIDATED_SIGNAL_PATH}/'
-                              f'{job_id}')
+                    await cancel_signal.in_thread(cancel_signal.remove, job_id)
                     await managed_job_state.set_cancelling_async(
                         job_id=job_id,
                         callback_func=managed_job_utils.event_callback_func(

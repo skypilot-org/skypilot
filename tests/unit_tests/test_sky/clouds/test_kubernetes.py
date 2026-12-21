@@ -3457,6 +3457,7 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
         mock_check_features.side_effect = check_features_side_effect
 
         resources = mock.MagicMock()
+        resources.image_id = None
         resources.get_required_cloud_features.return_value = {}
 
         regions = kubernetes.Kubernetes.regions_with_offering(
@@ -3690,6 +3691,7 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
         mock_check_instance_fits.side_effect = check_instance_side_effect
 
         resources = mock.MagicMock()
+        resources.image_id = None
         resources.get_required_cloud_features.return_value = {}
 
         regions = kubernetes.Kubernetes.regions_with_offering(
@@ -3796,6 +3798,7 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
             lambda *args, **kwargs: _raise_unreachable(_timed_out()))
 
         resources = mock.MagicMock()
+        resources.image_id = None
         resources.instance_type = '4CPU--8GB'
         resources.region = 'ctx1'
         resources.disk_tier = None
@@ -3808,6 +3811,64 @@ class TestKubernetesRegionsWithOffering(unittest.TestCase):
         self.assertEqual(len(feasible.unreachable_errors), 1)
         self.assertIn("'ctx1' is unreachable",
                       str(feasible.unreachable_errors[0]))
+
+    @patch('sky.clouds.kubernetes.Kubernetes.existing_allowed_contexts')
+    @patch('sky.clouds.kubernetes.Kubernetes.check_features_are_supported')
+    @patch('sky.provision.kubernetes.utils.check_instance_fits')
+    def test_feasible_resources_keep_unreachable_errors_on_a_fit(
+            self, mock_check_instance_fits, mock_check_features,
+            mock_existing_allowed_contexts):
+        """A context that fits does not drop another one that is down: if the
+        fitting one is blocked later, the other may still fit."""
+        del mock_check_features
+        mock_existing_allowed_contexts.return_value = ['ctx1', 'ctx2']
+
+        def check_instance_fits(context, *args, **kwargs):
+            del args, kwargs
+            if context == 'ctx2':
+                _raise_unreachable(_timed_out())
+            return True, None
+
+        mock_check_instance_fits.side_effect = check_instance_fits
+
+        # An image map without ctx2 cannot launch there, so its outage is
+        # no reason to wait; one that names ctx2 or has a default can. One
+        # naming neither context fits nowhere.
+        cases = [(None, 1, 1), ({
+            'ctx1': 'docker:a'
+        }, 1, 0), ({
+            'ctx1': 'docker:a',
+            'ctx2': 'docker:a'
+        }, 1, 1), ({
+            None: 'docker:a'
+        }, 1, 1), ({
+            'ctx3': 'docker:a'
+        }, 0, 0)]
+        for instance_type in ['4CPU--8GB', None]:
+            for image_id, num_fits, num_unreachable in cases:
+                with self.subTest(instance_type=instance_type,
+                                  image_id=image_id):
+                    resources = mock.MagicMock()
+                    resources.instance_type = instance_type
+                    resources.accelerators = None
+                    resources.cpus = '4'
+                    resources.memory = '8'
+                    resources.region = None
+                    resources.zone = None
+                    resources.disk_tier = None
+                    resources.use_spot = False
+                    resources.image_id = image_id
+                    resources.get_required_cloud_features.return_value = set()
+
+                    feasible = (kubernetes.Kubernetes().
+                                _get_feasible_launchable_resources(resources))
+
+                    self.assertEqual(len(feasible.resources_list), num_fits)
+                    self.assertEqual(len(feasible.unreachable_errors),
+                                     num_unreachable)
+                    if num_unreachable:
+                        self.assertIn("'ctx2' is unreachable",
+                                      str(feasible.unreachable_errors[0]))
 
 
 class TestKubernetesDetectNetworkType(unittest.TestCase):
@@ -3887,10 +3948,81 @@ class TestKubernetesDetectNetworkType(unittest.TestCase):
             context='test-context',
             network_tier=resources_utils.NetworkTier.BEST)
 
+        # No node advertises an InfiniBand resource: keep the SR-IOV request.
         self.assertEqual(
             result,
-            (kubernetes_utils.KubernetesHighPerformanceNetworkType.TOGETHER,
-             None))
+            (kubernetes_utils.KubernetesHighPerformanceNetworkType.TOGETHER, {
+                'ib_resource_key': 'nvidia.com/rdma_ib'
+            }))
+
+    def _create_together_node(self, allocatable):
+        mock_node = self._create_mock_node(
+            {'node-role.together.ai/gpu': 'true'})
+        mock_node.status.allocatable = allocatable
+        return mock_node
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_together_sriov_ib_resource(self, mock_get_nodes):
+        """Together nodes on the SR-IOV device plugin: nvidia.com/rdma_ib."""
+        mock_get_nodes.return_value = [
+            self._create_together_node({
+                'nvidia.com/gpu': '8',
+                'nvidia.com/rdma_ib': '8'
+            })
+        ]
+
+        result = kubernetes.Kubernetes._detect_network_type(
+            context='test-context',
+            network_tier=resources_utils.NetworkTier.BEST)
+
+        self.assertEqual(
+            result,
+            (kubernetes_utils.KubernetesHighPerformanceNetworkType.TOGETHER, {
+                'ib_resource_key': 'nvidia.com/rdma_ib'
+            }))
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_together_shared_ib_resource(self, mock_get_nodes):
+        """Together nodes on the RDMA shared device plugin: rdma/infiniband.
+
+        The label match can land on a CPU node first; the resource is still
+        read off the GPU node that advertises it.
+        """
+        mock_get_nodes.return_value = [
+            self._create_together_node({'cpu': '32'}),
+            self._create_together_node({
+                'nvidia.com/gpu': '8',
+                'rdma/infiniband': '63'
+            }),
+        ]
+
+        result = kubernetes.Kubernetes._detect_network_type(
+            context='test-context',
+            network_tier=resources_utils.NetworkTier.BEST)
+
+        self.assertEqual(
+            result,
+            (kubernetes_utils.KubernetesHighPerformanceNetworkType.TOGETHER, {
+                'ib_resource_key': 'rdma/infiniband'
+            }))
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    def test_together_both_ib_resources_prefers_sriov(self, mock_get_nodes):
+        """When both resources exist, keep the existing SR-IOV request."""
+        mock_get_nodes.return_value = [
+            self._create_together_node({'rdma/infiniband': '63'}),
+            self._create_together_node({'nvidia.com/rdma_ib': '8'}),
+        ]
+
+        result = kubernetes.Kubernetes._detect_network_type(
+            context='test-context',
+            network_tier=resources_utils.NetworkTier.BEST)
+
+        self.assertEqual(
+            result,
+            (kubernetes_utils.KubernetesHighPerformanceNetworkType.TOGETHER, {
+                'ib_resource_key': 'nvidia.com/rdma_ib'
+            }))
 
     @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
     def test_oci_oke_rdma_detection(self, mock_get_nodes):
@@ -5883,3 +6015,173 @@ class TestKubernetesSpotLabelContext(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestKubernetesContextDisplayName(unittest.TestCase):
+    """Display names resolve to context names in validate_region_zone."""
+
+    _CONTEXT_CONFIGS = {
+        'ctx-a': {
+            'display_name': 'train'
+        },
+        'ctx-b': {
+            'display_name': 'shared'
+        },
+        'ctx-c': {
+            'display_name': 'shared'
+        },
+        # The display name of ctx-d is the name of another context.
+        'ctx-d': {
+            'display_name': 'ctx-a'
+        },
+        'ctx-not-allowed': {
+            'display_name': 'hidden'
+        },
+        'ctx-e': {},
+    }
+    _ALL = ['ctx-a', 'ctx-b', 'ctx-c', 'ctx-d', 'ctx-e', 'ctx-not-allowed']
+    _ALLOWED = ['ctx-a', 'ctx-b', 'ctx-c', 'ctx-d', 'ctx-e']
+
+    def setUp(self):
+        patchers = [
+            patch('sky.provision.kubernetes.utils.get_all_kube_context_names',
+                  return_value=self._ALL),
+            patch.object(kubernetes.Kubernetes,
+                         'existing_allowed_contexts',
+                         return_value=self._ALLOWED),
+            patch('sky.skypilot_config.get_nested',
+                  side_effect=lambda keys, default_value=None, **kwargs:
+                  (self._CONTEXT_CONFIGS if tuple(keys) ==
+                   ('kubernetes', 'context_configs') else default_value)),
+        ]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.cloud = kubernetes.Kubernetes()
+
+    def test_context_name_is_kept(self):
+        self.assertEqual(self.cloud.validate_region_zone('ctx-e', None),
+                         ('ctx-e', None))
+
+    def test_display_name_resolves_to_context(self):
+        self.assertEqual(self.cloud.validate_region_zone('train', None),
+                         ('ctx-a', None))
+
+    def test_context_name_wins_over_display_name(self):
+        self.assertEqual(self.cloud.validate_region_zone('ctx-a', None),
+                         ('ctx-a', None))
+
+    def test_ambiguous_display_name_errors(self):
+        with self.assertRaises(ValueError) as cm:
+            self.cloud.validate_region_zone('shared', None)
+        message = str(cm.exception)
+        self.assertIn('used by multiple contexts: ctx-b, ctx-c', message)
+        self.assertIn('--infra k8s/ctx-b', message)
+
+    def test_unknown_name_errors_and_lists_display_names(self):
+        with self.assertRaises(ValueError) as cm:
+            self.cloud.validate_region_zone('nope', None)
+        message = str(cm.exception)
+        self.assertIn('Context nope not found in kubeconfig', message)
+        self.assertIn("Available display names: ['ctx-a', 'shared', 'train']",
+                      message)
+
+    def test_display_name_of_not_allowed_context_is_not_resolved(self):
+        with self.assertRaises(ValueError):
+            self.cloud.validate_region_zone('hidden', None)
+
+    def test_resolve_context(self):
+        resolve = kubernetes.Kubernetes.resolve_context
+        self.assertEqual(resolve('train'), 'ctx-a')
+        self.assertEqual(resolve('ctx-b'), 'ctx-b')
+        # Unknown names are returned unchanged for the caller to report.
+        self.assertEqual(resolve('nope'), 'nope')
+        with self.assertRaises(
+                kubernetes_utils.AmbiguousContextDisplayNameError):
+            resolve('shared')
+        # The name of a context that is not allowed is returned unchanged
+        # too, for the caller to reject.
+        self.assertEqual(resolve('ctx-not-allowed'), 'ctx-not-allowed')
+
+    def test_resolve_context_name(self):
+        resolve = kubernetes_utils.resolve_context_name
+        self.assertEqual(resolve('train', self._ALL, self._ALLOWED), 'ctx-a')
+        self.assertIsNone(resolve('hidden', self._ALL, self._ALLOWED))
+        self.assertIsNone(resolve('nope', self._ALL, self._ALLOWED))
+        # The one error, which existing callers catch as a ValueError.
+        with self.assertRaises(ValueError) as cm:
+            resolve('shared', self._ALL, self._ALLOWED)
+        self.assertIsInstance(cm.exception,
+                              kubernetes_utils.AmbiguousContextDisplayNameError)
+        # Candidates given as a callable are listed only for a name that is
+        # not a context name.
+        candidates = mock.MagicMock(return_value=self._ALLOWED)
+        self.assertEqual(resolve('ctx-not-allowed', self._ALL, candidates),
+                         'ctx-not-allowed')
+        candidates.assert_not_called()
+        self.assertEqual(resolve('train', self._ALL, candidates), 'ctx-a')
+        candidates.assert_called_once_with()
+
+    def test_helpers(self):
+        self.assertEqual(
+            kubernetes_utils.get_context_display_names(), {
+                'ctx-a': 'train',
+                'ctx-b': 'shared',
+                'ctx-c': 'shared',
+                'ctx-d': 'ctx-a',
+                'ctx-not-allowed': 'hidden',
+            })
+        self.assertEqual(
+            kubernetes_utils.format_context_with_display_name('ctx-a'),
+            'train (ctx-a)')
+        self.assertEqual(
+            kubernetes_utils.format_context_with_display_name('ctx-e'), 'ctx-e')
+        self.assertEqual(
+            kubernetes_utils.get_region_display_name(self.cloud, 'ctx-a'),
+            'train')
+        self.assertIsNone(
+            kubernetes_utils.get_region_display_name('aws', 'ctx-a'))
+        self.assertIsNone(kubernetes_utils.get_region_display_name(None, None))
+
+    def test_shared_display_name_is_ambiguous(self):
+        names = kubernetes_utils.get_context_display_names()
+        self.assertEqual(names['ctx-b'], names['ctx-c'])
+        for context in ('ctx-b', 'ctx-c'):
+            self.assertTrue(
+                kubernetes_utils.is_region_display_name_ambiguous(
+                    self.cloud, context))
+        # A unique display name, no display name, another cloud.
+        for cloud, context in ((self.cloud, 'ctx-a'), (self.cloud, 'ctx-e'),
+                               ('aws', 'ctx-b'), (None, None)):
+            self.assertFalse(
+                kubernetes_utils.is_region_display_name_ambiguous(
+                    cloud, context))
+
+    def test_display_name_shadowed_by_context_name(self):
+        # ctx-d is labelled 'ctx-a', which is the name of another context.
+        self.assertEqual(
+            kubernetes_utils.get_shadowed_display_name('ctx-d', self._ALL),
+            'ctx-a')
+        # Not the name of a context, or no display name.
+        self.assertIsNone(
+            kubernetes_utils.get_shadowed_display_name('ctx-a', self._ALL))
+        self.assertIsNone(
+            kubernetes_utils.get_shadowed_display_name('ctx-e', self._ALL))
+
+
+class TestKubernetesValidateRegionZoneWithoutDisplayNames(unittest.TestCase):
+    """Without display names, the error message is unchanged."""
+
+    @patch('sky.provision.kubernetes.utils.get_all_kube_context_names',
+           return_value=['ctx-a'])
+    @patch.object(kubernetes.Kubernetes,
+                  'existing_allowed_contexts',
+                  return_value=['ctx-a'])
+    @patch('sky.skypilot_config.get_nested', return_value={})
+    def test_unknown_context_error(self, *_):
+        with self.assertRaises(ValueError) as cm:
+            kubernetes.Kubernetes().validate_region_zone('nope', None)
+        self.assertEqual(
+            str(cm.exception),
+            'Context nope not found in kubeconfig. Kubernetes only supports '
+            "context names as regions. Available contexts: ['ctx-a']")

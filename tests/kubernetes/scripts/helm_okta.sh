@@ -10,6 +10,12 @@
 # 4. Uses localhost with NodePort for accessing the API server
 # 5. Supports automated login for testing (when test credentials are provided)
 #
+# Concurrency: safe to run alongside other instances of this script on the
+# same kind cluster and Docker daemon (e.g., multiple Buildkite agents on one
+# VM). Each run derives a unique run id for its namespace, helm release and
+# image tag, and takes a cluster-wide lock around the shared ingress-nginx
+# controller, NodePorts and localhost hostnames.
+#
 # Prerequisites:
 # - Run 'sky local up' first to create the kind cluster with nginx ingress
 # - Set required environment variables: OKTA_CLIENT_ID, OKTA_CLIENT_SECRET, OKTA_TEST_USERNAME, OKTA_TEST_PASSWORD, OKTA_ISSUER_URL
@@ -21,7 +27,6 @@
 #   OKTA_CLIENT_ID=your_client_id OKTA_CLIENT_SECRET=your_secret \
 #   OKTA_TEST_USERNAME=test@example.com OKTA_TEST_PASSWORD=pass \
 #   OKTA_ISSUER_URL=https://your-org.okta.com \
-#   DOCKER_IMAGE=skypilot:local \
 #   ./helm_okta.sh
 #
 #   All environment variables are required:
@@ -30,12 +35,28 @@
 #   - OKTA_TEST_USERNAME: Test user email/username
 #   - OKTA_TEST_PASSWORD: Test user password
 #   - OKTA_ISSUER_URL: Okta issuer URL (e.g., https://your-org.okta.com)
-#   - DOCKER_IMAGE: Local docker image name and tag to build
+#   - DOCKER_IMAGE (optional): Local docker image name and tag to build
+#     (defaults to skypilot:okta-<run-id>)
 
-NAMESPACE=skypilot
+# Per-run id: several agent containers may share one kind cluster and Docker
+# daemon, so every run gets its own namespace, helm release and image tag.
+RUN_ID=$(echo "${BUILDKITE_JOB_ID:-$(date +%s)-$$}" | tr -cd 'a-z0-9' | tail -c 8)
+NAMESPACE=skypilot-okta-$RUN_ID
 NODEPORT=30082
 HTTPS_NODEPORT=30099
-RELEASE_NAME=skypilot
+RELEASE_NAME=skypilot-okta-$RUN_ID
+
+# Cluster-wide lock. The Okta redirect URI, the ingress hosts (localhost /
+# host.docker.internal) and the NodePorts are fixed, so only one run at a
+# time may use the shared ingress-nginx controller. Held from just before
+# the controller is patched until cleanup.
+LOCK_NAME=helm-okta-lock
+LOCK_NAMESPACE=kube-system
+# A run is capped at 30 minutes by the smoke test, so an older lock is stale.
+LOCK_STALE_AGE=1860
+LOCK_MAX_WAIT=3600 # seconds to wait for the lock before giving up
+LOCK_ACQUIRED=false
+DOCKER_IMAGE_IS_RUN_SCOPED=false
 
 # Uninstall helm release and delete namespace, waiting for full cleanup.
 # Reused by the trap handler, deploy_and_login pre-deploy, and between-tests.
@@ -58,10 +79,111 @@ cleanup_helm_release() {
     fi
 }
 
+# Age in seconds of a k8s creationTimestamp (2024-01-02T03:04:05Z); empty if
+# unparseable.
+timestamp_age() {
+    python3 -c 'import datetime, sys
+try:
+    t = datetime.datetime.strptime(sys.argv[1], "%Y-%m-%dT%H:%M:%SZ")
+    age = datetime.datetime.now(datetime.timezone.utc).timestamp() - t.replace(
+        tzinfo=datetime.timezone.utc).timestamp()
+    print(int(age))
+except ValueError:
+    pass' "$1" 2>/dev/null
+}
+
+# Acquire the cluster-wide lock. kubectl create is atomic, so the first run
+# to create the configmap wins; everyone else waits. A lock older than
+# LOCK_STALE_AGE (holder died without releasing) is deleted and retried.
+# Remove exactly this tag from the kind node. crictl rmi resolves the tag to
+# an image and deletes every tag of it, and two runs of the same checkout can
+# build the same image, so it could delete another run's tag.
+remove_kind_image_tag() {
+    local ref="$1"
+    case "$ref" in
+        */*) case "${ref%%/*}" in *.*|*:*|localhost) ;; *) ref="docker.io/$ref" ;; esac ;;
+        *) ref="docker.io/library/$ref" ;;
+    esac
+    docker exec skypilot-control-plane ctr -n k8s.io images rm "$ref" >/dev/null 2>&1 || true
+}
+
+# Delete what runs that died without cleanup left behind. Only the lock holder
+# deploys, so while we hold it any other skypilot-okta-* namespace is
+# abandoned, and its ingresses would keep claiming the shared hosts.
+remove_abandoned_runs() {
+    local ns
+    for ns in $(kubectl get namespaces -o name 2>/dev/null | sed 's|namespace/||' | grep '^skypilot-okta-' | grep -vx "$NAMESPACE"); do
+        echo "Removing abandoned okta run namespace $ns..."
+        kubectl delete ingress --all -n "$ns" --ignore-not-found=true || return 1
+        # The release is named after its namespace. Uninstall it before the
+        # namespace goes, or its cluster-scoped and skypilot-system RBAC is
+        # left with no release record to remove it.
+        if helm status "$ns" -n "$ns" >/dev/null 2>&1; then
+            helm uninstall "$ns" -n "$ns" --wait || return 1
+        fi
+        kubectl delete namespace "$ns" --ignore-not-found=true --wait=false >/dev/null || return 1
+    done
+}
+
+acquire_lock() {
+    echo "Acquiring cluster lock $LOCK_NAME (owner $RUN_ID)..."
+    local deadline=$(( $(date +%s) + LOCK_MAX_WAIT ))
+    while true; do
+        if kubectl create configmap "$LOCK_NAME" -n "$LOCK_NAMESPACE" \
+            --from-literal=owner="$RUN_ID" >/dev/null 2>&1; then
+            LOCK_ACQUIRED=true
+            echo "✅ Lock $LOCK_NAME acquired"
+            return 0
+        fi
+        local owner created age
+        owner=$(kubectl get configmap "$LOCK_NAME" -n "$LOCK_NAMESPACE" \
+            -o jsonpath='{.data.owner}' 2>/dev/null)
+        created=$(kubectl get configmap "$LOCK_NAME" -n "$LOCK_NAMESPACE" \
+            -o jsonpath='{.metadata.creationTimestamp}' 2>/dev/null)
+        age=$(timestamp_age "$created")
+        if [ -n "$age" ] && [ "$age" -ge "$LOCK_STALE_AGE" ]; then
+            echo "⚠️  Lock $LOCK_NAME held by ${owner:-unknown} for ${age}s (> ${LOCK_STALE_AGE}s), treating as stale and deleting it"
+            kubectl delete configmap "$LOCK_NAME" -n "$LOCK_NAMESPACE" \
+                --ignore-not-found=true >/dev/null 2>&1
+            continue
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            echo "❌ Timed out after $((LOCK_MAX_WAIT / 60)) minutes waiting for lock $LOCK_NAME (held by ${owner:-unknown})"
+            return 1
+        fi
+        echo "Lock $LOCK_NAME is held by ${owner:-unknown}, waiting 30s..."
+        sleep 30
+    done
+}
+
+# Release the lock, but only if this run still owns it.
+release_lock() {
+    if [ "$LOCK_ACQUIRED" = "true" ]; then
+        LOCK_ACQUIRED=false
+        local owner
+        owner=$(kubectl get configmap "$LOCK_NAME" -n "$LOCK_NAMESPACE" \
+            -o jsonpath='{.data.owner}' 2>/dev/null)
+        if [ "$owner" = "$RUN_ID" ]; then
+            kubectl delete configmap "$LOCK_NAME" -n "$LOCK_NAMESPACE" \
+                --ignore-not-found=true >/dev/null 2>&1
+            echo "✅ Lock $LOCK_NAME released"
+        else
+            echo "⚠️  Lock $LOCK_NAME is owned by ${owner:-unknown}, not this run; not releasing"
+        fi
+    fi
+}
+
 # Cleanup function to delete namespace and resources
 cleanup() {
     echo ""
     echo "🧹 Cleaning up resources..."
+    # A cancelled CI job gets SIGTERM and is killed a few seconds later, so
+    # first drop this run's ingresses (the only objects on the shared hosts)
+    # and the lock; the slower namespace teardown below can then be cut off
+    # without blocking the next run.
+    kubectl delete ingress --all -n "$NAMESPACE" --ignore-not-found=true \
+        --wait=false >/dev/null 2>&1 || true
+    release_lock
     cleanup_helm_release
 
     # Restore sky/server/common.py to original state
@@ -92,11 +214,25 @@ cleanup() {
         echo "⚠️  $cookies_file does not exist"
     fi
 
+    # Remove this run's image (exactly $DOCKER_IMAGE, never other runs'
+    # skypilot images) from the kind node and the host Docker daemon
+    if [[ "$DOCKER_IMAGE_IS_RUN_SCOPED" == "true" ]]; then
+        echo "Removing image $DOCKER_IMAGE..."
+        remove_kind_image_tag "$DOCKER_IMAGE"
+        docker image rm "$DOCKER_IMAGE" 2>/dev/null || true
+    fi
+
+    # Release the cluster-wide lock (only if this run still owns it)
+    release_lock
+
     echo "🧹 Cleanup complete"
 }
 
 # Set up trap to call cleanup function on script exit
 trap cleanup EXIT
+# Turn SIGTERM/SIGINT (job cancelled or timed out) into an exit so cleanup runs.
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 # Assert all required environment variables are provided
 if [[ -z "$OKTA_CLIENT_ID" ]]; then
@@ -126,7 +262,8 @@ fi
 
 # Set default DOCKER_IMAGE if not provided
 if [[ -z "$DOCKER_IMAGE" ]]; then
-    DOCKER_IMAGE="skypilot:local"
+    DOCKER_IMAGE="skypilot:okta-$RUN_ID"
+    DOCKER_IMAGE_IS_RUN_SCOPED=true
     echo "ℹ️  DOCKER_IMAGE not provided, using default: $DOCKER_IMAGE"
 fi
 
@@ -158,6 +295,86 @@ if ! kubectl get pods -n ingress-nginx -l app.kubernetes.io/component=controller
     exit 1
 fi
 echo "nginx ingress controller is running ✓"
+
+# Build the Docker image locally
+echo "Building Docker image locally..."
+echo "docker buildx build -t $DOCKER_IMAGE $BUILD_ARGS --load -f Dockerfile ."
+docker buildx build -t $DOCKER_IMAGE $BUILD_ARGS --load -f Dockerfile .
+if [ $? -ne 0 ]; then
+    echo "❌ Failed to build Docker image"
+    exit 1
+fi
+echo "✅ Docker image built successfully"
+
+# Remove this run's previous image (exactly $DOCKER_IMAGE) so the tag cannot
+# point at an older build; never touch other runs' skypilot images.
+echo "Removing old $DOCKER_IMAGE image from kind cluster (if present)..."
+remove_kind_image_tag "$DOCKER_IMAGE"
+echo "✅ Old image removed from kind cluster"
+
+# Load the image into kind cluster
+echo "Loading image $DOCKER_IMAGE into kind cluster..."
+kind load docker-image $DOCKER_IMAGE --name skypilot
+echo "✅ Docker image loaded into kind cluster"
+
+# Compare layer diff IDs, not image IDs: with Docker's containerd image store
+# (the default since Docker 29), `docker images` shows the image index digest
+# while crictl shows the config digest, so the two IDs never match.
+image_layers() {
+    python3 -c 'import json, sys
+d = json.load(sys.stdin)
+if isinstance(d, dict):
+    d = d.get("info", {}).get("imageSpec", {}).get("rootfs", {}).get("diff_ids")
+print(" ".join(d or []))'
+}
+LATEST_IMAGE_LAYERS=$(docker image inspect -f '{{json .RootFS.Layers}}' "$DOCKER_IMAGE" | image_layers)
+KIND_IMAGE_LAYERS=$(docker exec skypilot-control-plane crictl inspecti -o json "$DOCKER_IMAGE" 2>/dev/null | image_layers)
+echo "Latest built image layers: $LATEST_IMAGE_LAYERS"
+
+# Verify the image we just built is the one loaded in the cluster
+echo "Verifying latest image is loaded in Kind cluster..."
+if [ -n "$LATEST_IMAGE_LAYERS" ] && [ "$LATEST_IMAGE_LAYERS" = "$KIND_IMAGE_LAYERS" ]; then
+    echo "✅ Latest image $DOCKER_IMAGE confirmed in Kind cluster"
+else
+    echo "❌ Latest image $DOCKER_IMAGE not found in Kind cluster (layers: ${KIND_IMAGE_LAYERS:-none})"
+    echo "Available skypilot images in cluster:"
+    docker exec skypilot-control-plane crictl images | grep skypilot
+    exit 1
+fi
+
+# Add required Helm repositories for dependencies
+echo "Adding required Helm repositories..."
+helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo add grafana https://grafana.github.io/helm-charts
+helm repo update
+echo "✅ Helm repositories added successfully"
+
+# Build Helm chart dependencies with automatic update fallback
+echo "Building Helm chart dependencies..."
+if ! helm dependency build ./charts/skypilot; then
+    echo "Lock file is likely out of sync. Running 'helm dependency update'..."
+    if ! helm dependency update ./charts/skypilot; then
+        echo "❌ Failed to update Helm chart dependencies"
+        exit 1
+    fi
+    echo "Retrying 'helm dependency build'..."
+    if ! helm dependency build ./charts/skypilot; then
+        echo "❌ Failed to build Helm chart dependencies after update"
+        exit 1
+    fi
+fi
+echo "✅ Helm chart dependencies built successfully"
+
+# Debug: List available images in kind cluster
+echo "Debug: Listing available images in kind cluster..."
+docker exec skypilot-control-plane crictl images | grep -E "(skypilot|local)" || echo "No skypilot images found"
+
+# Take the cluster-wide lock before touching the shared ingress-nginx
+# controller and before deploying. Everything above (image build, load,
+# layer check, helm dependencies) is per-run and safe to do in parallel.
+acquire_lock || exit 1
+remove_abandoned_runs || { echo "❌ Failed to remove an abandoned okta run"; exit 1; }
 
 # Disable nginx ingress admission webhook to allow snippet annotations
 echo "Disabling nginx ingress admission webhook to allow OAuth2 proxy snippet annotations..."
@@ -221,72 +438,6 @@ if [ $? -ne 0 ]; then
 fi
 echo "nginx ingress controller configured for NodePort $NODEPORT ✓"
 
-# Build the Docker image locally
-echo "Building Docker image locally..."
-echo "docker buildx build -t $DOCKER_IMAGE $BUILD_ARGS --load -f Dockerfile ."
-docker buildx build -t $DOCKER_IMAGE $BUILD_ARGS --load -f Dockerfile .
-if [ $? -ne 0 ]; then
-    echo "❌ Failed to build Docker image"
-    exit 1
-fi
-echo "✅ Docker image built successfully"
-
-# Remove old images from kind cluster to avoid tag conflicts
-echo "Removing old $DOCKER_IMAGE images from kind cluster..."
-docker exec skypilot-control-plane crictl images | grep "$(echo $DOCKER_IMAGE | cut -d: -f1)" | awk '{print $3}' | while read img_id; do
-    echo "Removing old image: $img_id"
-    docker exec skypilot-control-plane crictl rmi "$img_id" 2>/dev/null || true
-done
-echo "✅ Old images removed from kind cluster"
-
-# Load the image into kind cluster
-echo "Loading image $DOCKER_IMAGE into kind cluster..."
-kind load docker-image $DOCKER_IMAGE --name skypilot
-echo "✅ Docker image loaded into kind cluster"
-
-# Get the image ID of the image we just built
-LATEST_IMAGE_ID=$(docker images --format "{{.ID}}" $DOCKER_IMAGE | head -1)
-echo "Latest built image ID: $LATEST_IMAGE_ID"
-
-# Verify the specific image ID is loaded in the cluster
-echo "Verifying latest image ID is loaded in Kind cluster..."
-if docker exec skypilot-control-plane crictl images | grep -q "$LATEST_IMAGE_ID"; then
-    echo "✅ Latest image ID $LATEST_IMAGE_ID confirmed in Kind cluster"
-else
-    echo "❌ Latest image ID $LATEST_IMAGE_ID not found in Kind cluster"
-    echo "Available skypilot images in cluster:"
-    docker exec skypilot-control-plane crictl images | grep skypilot
-    exit 1
-fi
-
-# Add required Helm repositories for dependencies
-echo "Adding required Helm repositories..."
-helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
-helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
-helm repo add grafana https://grafana.github.io/helm-charts
-helm repo update
-echo "✅ Helm repositories added successfully"
-
-# Build Helm chart dependencies with automatic update fallback
-echo "Building Helm chart dependencies..."
-if ! helm dependency build ./charts/skypilot; then
-    echo "Lock file is likely out of sync. Running 'helm dependency update'..."
-    if ! helm dependency update ./charts/skypilot; then
-        echo "❌ Failed to update Helm chart dependencies"
-        exit 1
-    fi
-    echo "Retrying 'helm dependency build'..."
-    if ! helm dependency build ./charts/skypilot; then
-        echo "❌ Failed to build Helm chart dependencies after update"
-        exit 1
-    fi
-fi
-echo "✅ Helm chart dependencies built successfully"
-
-# Debug: List available images in kind cluster
-echo "Debug: Listing available images in kind cluster..."
-docker exec skypilot-control-plane crictl images | grep -E "(skypilot|local)" || echo "No skypilot images found"
-
 deploy_and_login() {
     local mode="$1"
     echo "============================================="
@@ -344,15 +495,15 @@ deploy_and_login() {
     # The Helm chart hardcodes imagePullPolicy: Always, but we need Never for local images
     # Patch BOTH the main container and the logrotate sidecar
     echo "Fixing imagePullPolicy for local Docker image..."
-    kubectl patch deployment skypilot-api-server -n $NAMESPACE -p '{"spec":{"template":{"spec":{"containers":[{"name":"skypilot-api","imagePullPolicy":"Never"},{"name":"logrotate","imagePullPolicy":"Never"}]}}}}'
+    kubectl patch deployment $RELEASE_NAME-api-server -n $NAMESPACE -p '{"spec":{"template":{"spec":{"containers":[{"name":"skypilot-api","imagePullPolicy":"Never"},{"name":"logrotate","imagePullPolicy":"Never"}]}}}}'
     echo "✅ imagePullPolicy patched to Never for all containers"
 
     # Wait for deployment rollout to complete after patching
     # This ensures the new pod is created and the PVC is bound
     echo "Waiting for deployment rollout to complete..."
-    if ! kubectl rollout status deployment/skypilot-api-server -n $NAMESPACE --timeout=600s; then
+    if ! kubectl rollout status deployment/$RELEASE_NAME-api-server -n $NAMESPACE --timeout=600s; then
         echo "Warning: Deployment rollout check failed. Checking deployment status..."
-        kubectl describe deployment skypilot-api-server -n $NAMESPACE
+        kubectl describe deployment $RELEASE_NAME-api-server -n $NAMESPACE
         exit 1
     fi
     echo "✅ Deployment rollout completed"
@@ -361,17 +512,18 @@ deploy_and_login() {
     echo "Waiting for pods to be ready..."
 
     # Wait for pods with increased timeout and better error handling
+    # The chart labels pods app=<release name>-api, which is release-specific
     if ! kubectl wait --namespace $NAMESPACE \
         --for=condition=ready pod \
-        --selector=app=skypilot-api \
+        --selector=app=$RELEASE_NAME-api \
         --timeout=600s; then
         echo "Warning: Pod readiness check timed out. Checking pod status and cluster resources for debugging..."
 
         echo "=== Pod Status ==="
-        kubectl describe pods -n $NAMESPACE -l app=skypilot-api
+        kubectl describe pods -n $NAMESPACE -l app=$RELEASE_NAME-api
 
         echo "=== Pod Logs ==="
-        kubectl logs -n $NAMESPACE -l app=skypilot-api
+        kubectl logs -n $NAMESPACE -l app=$RELEASE_NAME-api
 
         echo "=== Cluster Node Resources ==="
         kubectl describe nodes
@@ -386,8 +538,8 @@ deploy_and_login() {
     fi
 
     echo "Patching ingress configuration for kind cluster..."
-    # Base patch for skypilot-ingress rules applicable to both modes
-    kubectl patch ingress skypilot-ingress -n $NAMESPACE --type='merge' -p='{
+    # Base patch for the release's ingress rules applicable to both modes
+    kubectl patch ingress $RELEASE_NAME-ingress -n $NAMESPACE --type='merge' -p='{
       "spec": {
         "rules": [
           {
@@ -399,7 +551,7 @@ deploy_and_login() {
                   "pathType": "Prefix",
                   "backend": {
                     "service": {
-                      "name": "skypilot-api-service",
+                      "name": "'$RELEASE_NAME'-api-service",
                       "port": { "number": 80 }
                     }
                   }
@@ -416,7 +568,7 @@ deploy_and_login() {
                   "pathType": "Prefix",
                   "backend": {
                     "service": {
-                      "name": "skypilot-api-service",
+                      "name": "'$RELEASE_NAME'-api-service",
                       "port": { "number": 80 }
                     }
                   }
@@ -441,29 +593,29 @@ deploy_and_login() {
         # every authenticated request with 401. The auth-snippet declares
         # $x_skypilot_auth_mode, which the configuration-snippet references,
         # so the two must stay paired.
-        kubectl patch ingress skypilot-ingress -n $NAMESPACE --type='merge' -p='{
+        kubectl patch ingress $RELEASE_NAME-ingress -n $NAMESPACE --type='merge' -p='{
           "metadata": {
             "annotations": {
-              "nginx.ingress.kubernetes.io/auth-url": "http://skypilot-oauth2-proxy.'$NAMESPACE'.svc.cluster.local:4180/oauth2/auth",
+              "nginx.ingress.kubernetes.io/auth-url": "http://'$RELEASE_NAME'-oauth2-proxy.'$NAMESPACE'.svc.cluster.local:4180/oauth2/auth",
               "nginx.ingress.kubernetes.io/auth-signin": "http://$host:'$NODEPORT'/oauth2/start?rd=$escaped_request_uri"
             }
           }
         }'
 
         # Patch oauth2-proxy ingress hosts if it exists
-        if kubectl get ingress skypilot-oauth2-proxy -n $NAMESPACE >/dev/null 2>&1; then
-            kubectl patch ingress skypilot-oauth2-proxy -n $NAMESPACE --type='merge' -p='{
+        if kubectl get ingress $RELEASE_NAME-oauth2-proxy -n $NAMESPACE >/dev/null 2>&1; then
+            kubectl patch ingress $RELEASE_NAME-oauth2-proxy -n $NAMESPACE --type='merge' -p='{
               "spec": {
                 "rules": [
-                  {"host": "localhost", "http": {"paths": [{"path": "/oauth2", "pathType": "Prefix", "backend": {"service": {"name": "skypilot-oauth2-proxy", "port": {"number": 4180}}}}]}},
-                  {"host": "host.docker.internal", "http": {"paths": [{"path": "/oauth2", "pathType": "Prefix", "backend": {"service": {"name": "skypilot-oauth2-proxy", "port": {"number": 4180}}}}]}}
+                  {"host": "localhost", "http": {"paths": [{"path": "/oauth2", "pathType": "Prefix", "backend": {"service": {"name": "'$RELEASE_NAME'-oauth2-proxy", "port": {"number": 4180}}}}]}},
+                  {"host": "host.docker.internal", "http": {"paths": [{"path": "/oauth2", "pathType": "Prefix", "backend": {"service": {"name": "'$RELEASE_NAME'-oauth2-proxy", "port": {"number": 4180}}}}]}}
                 ]
               }
             }'
         fi
     else
         # Ensure oauth annotations are removed for new auth mode
-        kubectl patch ingress skypilot-ingress -n $NAMESPACE --type='merge' -p='{
+        kubectl patch ingress $RELEASE_NAME-ingress -n $NAMESPACE --type='merge' -p='{
           "metadata": {
             "annotations": {
               "nginx.ingress.kubernetes.io/auth-url": null,
@@ -581,6 +733,12 @@ fi
 # the parentheses run the exit in a subshell, so a failure here used to be
 # printed but never failed the script (and hid a broken sky api login step).
 python3 "$SCRIPT_DIR/okta_auto_login.py" sky-api --endpoint "$ENDPOINT" --username "$OKTA_TEST_USERNAME" --password "$OKTA_TEST_PASSWORD" || { echo "❌ Failed: sky api login"; exit 1; }
+
+# The deployed API server may only create the skypilot-system namespace it
+# needs for launches if it already exists (its ClusterRole limits namespace
+# access by name, which RBAC cannot apply to create). On a fresh kind cluster
+# no earlier test has created it, so create it here with the admin context.
+kubectl create namespace skypilot-system --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
 # run basic k8s ssh test
 pytest tests/smoke_tests/test_basic.py::test_kubernetes_slurm_ssh_proxy_connection --kubernetes || { echo "❌ Failed: basic k8s ssh test"; exit 1; }

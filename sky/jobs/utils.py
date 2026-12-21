@@ -37,6 +37,7 @@ from sky.backends import backend_utils
 from sky.backends import cloud_vm_ray_backend
 from sky.dag import DagExecution
 from sky.dag import DEFAULT_EXECUTION
+from sky.jobs import cancel_signal
 from sky.jobs import constants as managed_job_constants
 from sky.jobs import runtime as managed_job_runtime
 from sky.jobs import scheduler
@@ -2068,17 +2069,13 @@ def cancel_jobs_by_id(job_ids: Optional[List[int]],
                                'graceful shutdown not supported.')
         else:
             # New controller process.
+            content = ''
+            if graceful:
+                content = _JOBS_GRACEFUL_CANCEL_SIGNAL
+                if graceful_timeout is not None:
+                    content += f':{graceful_timeout}'
             try:
-                signal_file = pathlib.Path(
-                    managed_job_constants.CONSOLIDATED_SIGNAL_PATH, f'{job_id}')
-                with filelock.FileLock(str(signal_file) + '.lock'):
-                    if graceful:
-                        content = _JOBS_GRACEFUL_CANCEL_SIGNAL
-                        if graceful_timeout is not None:
-                            content += f':{graceful_timeout}'
-                        signal_file.write_text(content, encoding='utf-8')
-                    else:
-                        signal_file.touch()
+                cancel_signal.write(job_id, content)
             except OSError as e:
                 logger.error(f'Failed to cancel job {job_id}: {e}')
                 # Don't add it to the to be cancelled job ids
@@ -3705,6 +3702,10 @@ def _format_job_details(
     state_details = None
     if job['schedule_state'] == 'ALIVE_BACKOFF':
         state_details = 'In backoff, waiting for resources'
+        if (job['status'] == managed_job_state.ManagedJobStatus.PENDING.value
+                and pending_reason
+                == exceptions.SpotPriceAboveCapError.WAITING_REASON):
+            state_details = pending_reason
     elif job['schedule_state'] == 'WAITING' and unfinished_dependencies:
         label = ('Dependency'
                  if len(unfinished_dependencies) == 1 else 'Dependencies')
@@ -4841,6 +4842,7 @@ def format_job_table(
                         zone = None
                     infra_str = infra_utils.InfraInfo(cloud, region,
                                                       zone).formatted_str()
+                infra_str = _infra_str_with_region_display_name(task, infra_str)
                 values.extend([
                     task.get('current_cluster_name', '-'),
                     task.get('job_id_on_pool_cluster', '-'),
@@ -4874,6 +4876,29 @@ def format_job_table(
     if return_rows:
         return job_table.rows
     return output
+
+
+def _infra_str_with_region_display_name(task: Dict[str, Any],
+                                        infra_str: str) -> str:
+    """Returns the INFRA cell of a task, with the region's display name.
+
+    The API server sets `region_display_name` for a task on a Kubernetes
+    context that has one configured. The infra string built by the jobs
+    controller, which does not see that config, is then rebuilt with it, the
+    way `sky status` shows it. Without it (e.g. from an older API server),
+    the given infra string is returned as is.
+    """
+    display_name = task.get('region_display_name')
+    cloud = task.get('cloud')
+    region = task.get('region')
+    if not display_name or not cloud or not region or '-' in (cloud, region):
+        return infra_str
+    zone = task.get('zone')
+    if zone == '-':
+        zone = None
+    return infra_utils.InfraInfo(cloud, region, zone).formatted_str(
+        display_name=display_name,
+        display_name_ambiguous=bool(task.get('region_display_name_ambiguous')))
 
 
 def decode_managed_job_protos(

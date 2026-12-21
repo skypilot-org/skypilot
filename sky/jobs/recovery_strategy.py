@@ -179,6 +179,7 @@ _LAUNCH_STREAM_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
 # Kinds for the launch-retry paths that carry no exception to classify. Spelled
 # without a colon so they are exempt from the metric's open-family cap.
 _KIND_RESOURCES_UNAVAILABLE = 'resources_unavailable'
+_KIND_SPOT_PRICE_ABOVE_CAP = 'spot_price_above_cap'
 _KIND_INFRA_UNREACHABLE = 'infra_unreachable'
 _KIND_JOB_SUBMIT_FAILED = 'job_submit_failed'
 _KIND_POOL_NO_CLUSTER = 'pool_no_cluster'
@@ -565,6 +566,10 @@ class StrategyExecutor:
             request, or if it did not bring the job up; this never submits a
             new launch request, and the caller then recovers the task as it
             would without one.
+
+        Raises:
+            exceptions.ProvisionPrechecksError: if a starting task's launch
+                was refused by every candidate's config.
         """
         if self.pool is not None:
             return None
@@ -582,10 +587,13 @@ class StrategyExecutor:
         # max_retry=None: with reattach_only, the loop ends once no launch
         # request is live (a failed attempt with none left live tears the
         # cluster down first), so each retry adopts another live one.
+        # narrowed: a recovering task's live request may be a narrowed
+        # recovery step's; a starting task's is the full first launch.
         return await self._launch(max_retry=None,
                                   raise_on_failure=False,
                                   recovery=recovery,
-                                  reattach_only=True)
+                                  reattach_only=True,
+                                  narrowed=recovery)
 
     async def resume_launch(self, recovery: bool) -> Optional[float]:
         """Continue the launch a resumed task was in, instead of recovering it.
@@ -1295,7 +1303,8 @@ class StrategyExecutor:
                       max_retry: Optional[int] = 3,
                       raise_on_failure: bool = True,
                       recovery: bool = False,
-                      reattach_only: bool = False) -> Optional[float]:
+                      reattach_only: bool = False,
+                      narrowed: bool = False) -> Optional[float]:
         """Implementation of launch().
 
         The function will wait until the job starts running, but will leave the
@@ -1313,6 +1322,10 @@ class StrategyExecutor:
             raise_on_failure: Whether to raise an exception if the launch fails.
             reattach_only: Only re-attach to a live launch request; return
                 None instead of submitting a new one. See reattach_launch().
+            narrowed: Whether the launch searches less than the task's whole
+                search space (a recovery step pinned to, or skipping, the
+                last region). Only a launch that is not narrowed fails the
+                job when every candidate refused the request itself.
 
         Returns:
             The job's submit timestamp, or None if failed to submit the job
@@ -1330,12 +1343,13 @@ class StrategyExecutor:
                 2. Precheck errors: invalid cluster name, failure in getting
                 cloud user identity, or unsupported feature.
                 3. Every attempt for UNREACHABLE_INFRA_TIMEOUT_SECONDS failed
-                only because the infra could not be reached.
+                with no capacity failure other than unreachable infra.
+                4. Every candidate raised InvalidCloudConfigs or
+                ProvisionUnsupportedError, e.g. an invalid Kubernetes
+                pod_config.
                 A TERMINAL_PRECHECK_FAILURES error raises it regardless of
-                raise_on_failure.
-                4. Every candidate raised ProvisionUnsupportedError, e.g. an
-                invalid Kubernetes pod_config. This is terminal even when
-                raise_on_failure is False, since recovery cannot fix it.
+                raise_on_failure, and so does case 4 when the launch is not
+                narrowed, since recovery cannot fix it.
             exceptions.ManagedJobReachedMaxRetriesError: This will be raised
                 when all prechecks passed but the maximum number of retries is
                 reached for `sky.launch`. The failure of `sky.launch` can be
@@ -1390,6 +1404,7 @@ class StrategyExecutor:
             # handler, by which point the exception is long gone, and a value
             # left over from the previous attempt would misreport this one.
             retry_code: Optional[str] = None
+            retry_reason: Optional[str] = None
             # Whether this iteration is resuming from a park, i.e. the
             # top-of-loop block below runs and sets the task back to
             # PENDING. Reset every iteration; distinct from
@@ -1809,20 +1824,34 @@ class StrategyExecutor:
                             logger.error(
                                 'Failure happened before provisioning. '
                                 f'Failover reasons: {reasons_str}')
-                            # Every candidate rejected the request itself, so
-                            # retrying cannot help, even during recovery.
-                            unsupported_only = bool(e.failover_history) and all(
-                                isinstance(err,
-                                           exceptions.ProvisionUnsupportedError)
+                            # Every candidate refused the request itself, so
+                            # no retry can succeed. A narrowed launch returns,
+                            # so that recovery goes on to the full search.
+                            refused = bool(e.failover_history) and all(
+                                isinstance(err, (
+                                    exceptions.InvalidCloudConfigs,
+                                    exceptions.ProvisionUnsupportedError))
                                 for err in e.failover_history)
-                            if raise_on_failure or unsupported_only:
+                            policy_rejected = any(
+                                isinstance(err, exceptions.ProvisionPolicyError)
+                                for err in reasons)
+                            if raise_on_failure or (not narrowed and
+                                                    (refused or
+                                                     policy_rejected)):
                                 raise exceptions.ProvisionPrechecksError(
                                     reasons)
                             return None
+                        # Only the capacity-class entries say whether there
+                        # is anything to wait for: a refused or unsupported
+                        # candidate next to unreachable ones still times out.
+                        capacity_errors = [
+                            err for err in e.failover_history if isinstance(
+                                err, exceptions.ResourcesUnavailableError)
+                        ]
                         if all(
                                 isinstance(err,
                                            exceptions.KubeAPIUnreachableError)
-                                for err in e.failover_history):
+                                for err in capacity_errors):
                             retry_code = _KIND_INFRA_UNREACHABLE
                             if unreachable_since is None:
                                 unreachable_since = time.monotonic()
@@ -1833,11 +1862,22 @@ class StrategyExecutor:
                                     60)
                                 unreachable_str = '; '.join(
                                     dict.fromkeys(
-                                        str(err) for err in e.failover_history))
+                                        str(err) for err in capacity_errors))
+                                message = ('The infra stayed unreachable for '
+                                           f'{timeout_minutes} minutes: '
+                                           f'{unreachable_str}')
+                                others = [
+                                    err for err in e.failover_history
+                                    if err not in capacity_errors
+                                ]
+                                if others:
+                                    message += (
+                                        '. The other candidates cannot '
+                                        'launch: ' + '; '.join(
+                                            common_utils.format_exception(err)
+                                            for err in others))
                                 reason = exceptions.ResourcesUnavailableError(
-                                    'The infra stayed unreachable for '
-                                    f'{timeout_minutes} minutes: '
-                                    f'{unreachable_str}')
+                                    message)
                                 logger.error(
                                     'Giving up the launch: '
                                     f'{common_utils.format_exception(reason)}')
@@ -1846,7 +1886,12 @@ class StrategyExecutor:
                                         [reason])
                                 return None
                         else:
-                            retry_code = _KIND_RESOURCES_UNAVAILABLE
+                            retry_reason = exceptions.spot_price_retry_reason(
+                                e.failover_history)
+                            if retry_reason is not None:
+                                retry_code = _KIND_SPOT_PRICE_ABOVE_CAP
+                            else:
+                                retry_code = _KIND_RESOURCES_UNAVAILABLE
                         logger.info('Failed to launch a cluster with error: '
                                     f'{common_utils.format_exception(e)})')
                     except Exception as e:  # pylint: disable=broad-except
@@ -2025,9 +2070,13 @@ class StrategyExecutor:
                 # than inventing a kind, so that case stays visible.
                 code = (None if retry_code is None else
                         f'{_CODE_LAUNCH_RETRY_PREFIX}{retry_code}')
+                reason_kwargs = ({} if retry_reason is None else {
+                    'reason': retry_reason
+                })
                 await state.set_backoff_pending_async(self.job_id,
                                                       self.task_id,
-                                                      code=code)
+                                                      code=code,
+                                                      **reason_kwargs)
                 if retry_code is not None:
                     metrics_utils.count_launch_retry(retry_code)
                 # Calculate the backoff time and sleep.
@@ -2136,9 +2185,11 @@ class FailoverStrategyExecutor(StrategyExecutor):
                       max_retry: Optional[int] = 3,
                       raise_on_failure: bool = True,
                       recovery: bool = False,
-                      reattach_only: bool = False) -> Optional[float]:
+                      reattach_only: bool = False,
+                      narrowed: bool = False) -> Optional[float]:
         job_submitted_at = await super()._launch(max_retry, raise_on_failure,
-                                                 recovery, reattach_only)
+                                                 recovery, reattach_only,
+                                                 narrowed)
         if job_submitted_at is not None and self.cluster_name is not None:
             # Only record the cloud/region if the launch is successful.
             handle = await asyncio.to_thread(
@@ -2197,7 +2248,8 @@ class FailoverStrategyExecutor(StrategyExecutor):
                 task.set_resources({new_resources})
                 # Not using self.launch to avoid the retry until up logic.
                 job_submitted_at = await self._launch(raise_on_failure=False,
-                                                      recovery=True)
+                                                      recovery=True,
+                                                      narrowed=True)
                 # Restore the original dag, i.e. reset the region constraint.
                 task.set_resources(original_resources)
                 if job_submitted_at is not None:
@@ -2287,7 +2339,8 @@ class EagerFailoverStrategyExecutor(FailoverStrategyExecutor):
                 }
                 # Not using self.launch to avoid the retry until up logic.
                 job_submitted_at = await self._launch(raise_on_failure=False,
-                                                      recovery=True)
+                                                      recovery=True,
+                                                      narrowed=True)
                 task.blocked_resources = None
                 if job_submitted_at is not None:
                     return job_submitted_at

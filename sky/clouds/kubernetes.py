@@ -60,6 +60,16 @@ _SKYPILOT_SYSTEM_NAMESPACE = 'skypilot-system'
 
 AWS_EFA_RESOURCE_KEY = 'vpc.amazonaws.com/efa'
 
+# InfiniBand resources a Together AI node can advertise, depending on which
+# NVIDIA network-operator device plugin the cluster runs:
+# - SR-IOV device plugin (older clusters): one exclusive unit per HCA, so a
+#   pod requests one per GPU.
+# - RDMA shared device plugin (the default for newer clusters): shared units
+#   per node (63), and a pod holding any of them sees all of the node's HCAs.
+# Pods request one unit per GPU either way.
+TOGETHER_SRIOV_IB_RESOURCE_KEY = 'nvidia.com/rdma_ib'
+TOGETHER_SHARED_IB_RESOURCE_KEY = 'rdma/infiniband'
+
 # Cluster-autoscaler caps graceful pod termination at this many
 # seconds by default (--max-graceful-termination-sec=600). Rendering a
 # higher `terminationGracePeriodSeconds` doesn't extend the autoscaler's
@@ -605,8 +615,8 @@ class Kubernetes(clouds.Cloud):
         kubeconfig where the server's config does not.
 
         For managed jobs and services, checked when they are submitted: their
-        cluster launch would be refused anyway, and the controller would retry
-        it forever instead of failing. An alternative that may land elsewhere
+        cluster launch would be refused anyway, and this fails them before
+        they are queued. An alternative that may land elsewhere
         is left to the launch, which fails over to it. The kubeconfig check
         is not: on a controller it is no longer refused at launch.
         """
@@ -615,6 +625,8 @@ class Kubernetes(clouds.Cloud):
                 resources.cluster_config_overrides)
         for resources in task.resources:
             cls.check_resources_no_fixed_service_account(resources)
+        for resources in task.resources:
+            cls._refuse_cross_layer_rw_mounts(resources)
         errors = []
         for resources in task.resources:
             try:
@@ -625,6 +637,27 @@ class Kubernetes(clouds.Cloud):
             return
         if errors:
             raise errors[0]
+
+    @classmethod
+    def _refuse_cross_layer_rw_mounts(
+            cls, resources: 'resources_lib.Resources') -> None:
+        """Raises if the client config and the task override together would
+        mount a read-only allowlist prefix read-write, in any context the
+        resources may land on (pinned to another cloud: none)."""
+        if resources.cloud is not None and not isinstance(
+                resources.cloud, Kubernetes):
+            return
+        if isinstance(resources.cloud, clouds.SSH):
+            return
+        if resources.region is not None:
+            contexts: List[Optional[str]] = [resources.region]
+        else:
+            try:
+                contexts = list(cls.existing_allowed_contexts()) or [None]
+            except Exception:  # pylint: disable=broad-except
+                return
+        kubernetes_utils.check_task_pod_config_no_cross_layer_rw_mounts(
+            resources.cluster_config_overrides, contexts)
 
     @classmethod
     def check_resources_keep_server_none(
@@ -918,6 +951,12 @@ class Kubernetes(clouds.Cloud):
 
         if region is not None:
             regions = [r for r in regions if r.name == region]
+        # An image map with no default launches only in its contexts (see
+        # get_valid_regions_for_launchable). Skip the others before probing
+        # them, so their outages are not reported as reasons to wait.
+        if (resources is not None and resources.image_id is not None and
+                None not in resources.image_id):
+            regions = [r for r in regions if r.name in resources.image_id]
         if resources is not None:
             filtered_regions = []
             resources_required_features = resources.get_required_cloud_features(
@@ -1516,6 +1555,15 @@ class Kubernetes(clouds.Cloud):
                     f'No EFA interfaces detected on AWS nodes with '
                     f'accelerator {k8s_acc_label_key}, skipping enabling EFA.')
 
+        # InfiniBand resource Together AI pods request, one unit per GPU:
+        # nvidia.com/rdma_ib (SR-IOV device plugin) or rdma/infiniband (RDMA
+        # shared device plugin), whichever the nodes advertise.
+        k8s_together_ib_resource_key = None
+        if network_type == KubernetesHighPerformanceNetworkType.TOGETHER:
+            k8s_together_ib_resource_key = ((metadata or
+                                             {}).get('ib_resource_key') or
+                                            TOGETHER_SRIOV_IB_RESOURCE_KEY)
+
         # Multi-node EFA jobs must co-locate every replica in a single AZ: an
         # AWS EFA placement group is single-AZ, so pods that scatter across AZs
         # cannot form the fabric (NCCL degrades or fails to init). SkyPilot
@@ -1901,6 +1949,7 @@ class Kubernetes(clouds.Cloud):
                 (k8s_ha_storage_class_name),
             'k8s_max_run_duration_seconds': max_run_duration_seconds,
             'k8s_network_type': network_type.value,
+            'k8s_together_ib_resource_key': k8s_together_ib_resource_key,
             'k8s_context': context,
             # Uncached: a context can be re-pointed without a kubeconfig change.
             'k8s_cluster_uid':
@@ -2054,8 +2103,13 @@ class Kubernetes(clouds.Cloud):
                 return resources_utils.FeasibleResources(
                     [], [], None, unreachable_errors=unreachable_errors)
             resources = resources.copy(accelerators=None)
-            return resources_utils.FeasibleResources([resources],
-                                                     fuzzy_candidate_list, None)
+            # Unreachable contexts are kept even when another one fits: if
+            # that one is blocked later, they may still fit.
+            return resources_utils.FeasibleResources(
+                [resources],
+                fuzzy_candidate_list,
+                None,
+                unreachable_errors=unreachable_errors)
 
         def _make(instance_list):
             resource_list = []
@@ -2145,8 +2199,10 @@ class Kubernetes(clouds.Cloud):
         # We don't set the resources returned with regions, because the
         # optimizer will further find the valid region (context) for the
         # resources.
-        return resources_utils.FeasibleResources(_make([chosen_instance_type]),
-                                                 [], None)
+        return resources_utils.FeasibleResources(
+            _make([chosen_instance_type]), [],
+            None,
+            unreachable_errors=unreachable_errors)
 
     @classmethod
     def _check_single_context(cls, context: str) -> Tuple[bool, str]:
@@ -2294,21 +2350,56 @@ class Kubernetes(clouds.Cloud):
         return kubernetes_utils.KubernetesInstanceType.is_valid_instance_type(
             instance_type)
 
+    @classmethod
+    def resolve_context(cls, name: str) -> str:
+        """Resolves a context name or a display name to a context name.
+
+        Returns `name` unchanged if it is a context name, or if it is not the
+        display name of an allowed context. A name that is already a context
+        name costs one read of the kubeconfig, so resolving a name twice
+        (e.g. on the API server, then in the request's worker) is harmless.
+
+        Raises:
+            kubernetes_utils.AmbiguousContextDisplayNameError: a ValueError,
+                if `name` is the display name of several allowed contexts.
+        """
+        context = kubernetes_utils.resolve_context_name(
+            name, kubernetes_utils.get_all_kube_context_names(),
+            lambda: Kubernetes.existing_allowed_contexts(silent=True))
+        return name if context is None else context
+
     def validate_region_zone(self, region: Optional[str], zone: Optional[str]):
         if region == kubernetes.in_cluster_context_name():
             # If running incluster, we set region to IN_CLUSTER_REGION
             # since there is no context name available.
             return region, zone
 
-        all_contexts = kubernetes_utils.get_all_kube_context_names()
-
-        if region and region not in all_contexts:
-            # List only the contexts this caller may use, not the whole
-            # kubeconfig.
-            raise ValueError(
-                f'Context {region} not found in kubeconfig. Kubernetes only '
-                'supports context names as regions. Available '
-                f'contexts: {self.existing_allowed_contexts(silent=True)}')
+        if region:
+            # The region may be a display name set with
+            # kubernetes.context_configs.<context>.display_name. Resolve it
+            # here, so that only context names are stored.
+            context = kubernetes_utils.resolve_context_name(
+                region, kubernetes_utils.get_all_kube_context_names(),
+                lambda: self.existing_allowed_contexts(silent=True))
+            if context is None:
+                allowed_contexts = self.existing_allowed_contexts(silent=True)
+                display_names = kubernetes_utils.get_context_display_names()
+                allowed_display_names = sorted({
+                    display_names[ctx]
+                    for ctx in allowed_contexts
+                    if ctx in display_names
+                })
+                display_names_hint = ''
+                if allowed_display_names:
+                    display_names_hint = (
+                        f'. Available display names: {allowed_display_names}')
+                # List only the contexts this caller may use, not the whole
+                # kubeconfig.
+                raise ValueError(
+                    f'Context {region} not found in kubeconfig. Kubernetes '
+                    'only supports context names as regions. Available '
+                    f'contexts: {allowed_contexts}{display_names_hint}')
+            region = context
         if zone is not None:
             raise ValueError('Kubernetes support does not support setting zone.'
                              ' Cluster used is determined by the kubeconfig.')
@@ -2558,6 +2649,30 @@ class Kubernetes(clouds.Cloud):
             # Any catalog miss/parse issue -> degrade to no EFA (today's path).
             return None
 
+    @staticmethod
+    def _detect_together_ib_resource_key(nodes: List[Any]) -> str:
+        """InfiniBand resource the Together AI nodes advertise.
+
+        A Together cluster runs either the SR-IOV device plugin
+        (``nvidia.com/rdma_ib``) or the RDMA shared device plugin
+        (``rdma/infiniband``); clusters created since the shared plugin became
+        the default advertise only the latter, so a hard-coded
+        ``nvidia.com/rdma_ib`` request leaves the pod Pending. Prefers the
+        SR-IOV resource whenever a node advertises it, which keeps today's
+        request on existing clusters, and falls back to it when no node
+        advertises either (e.g. no GPU node is up yet).
+        """
+        saw_shared = False
+        for node in nodes:
+            allocatable = getattr(node.status, 'allocatable', None) or {}
+            if TOGETHER_SRIOV_IB_RESOURCE_KEY in allocatable:
+                return TOGETHER_SRIOV_IB_RESOURCE_KEY
+            if TOGETHER_SHARED_IB_RESOURCE_KEY in allocatable:
+                saw_shared = True
+        if saw_shared:
+            return TOGETHER_SHARED_IB_RESOURCE_KEY
+        return TOGETHER_SRIOV_IB_RESOURCE_KEY
+
     @classmethod
     def _detect_network_type(
         cls,
@@ -2590,7 +2705,8 @@ class Kubernetes(clouds.Cloud):
             A tuple of (network_type, metadata).
             - network_type: The detected high-performance network type
             - metadata: Optional dict with cloud-specific info
-              (e.g., {'instance_type': str, 'efa_count': int})
+              (e.g., {'instance_type': str, 'efa_count': int}, or
+              {'ib_resource_key': str} for Together AI)
         """
         # If network_tier is None or not BEST, return NONE
         if (network_tier is None or
@@ -2619,8 +2735,11 @@ class Kubernetes(clouds.Cloud):
                                 None)
                         if label_key.startswith('node-role.together.ai/'):
                             return (
-                                KubernetesHighPerformanceNetworkType.TOGETHER,
-                                None)
+                                KubernetesHighPerformanceNetworkType.TOGETHER, {
+                                    'ib_resource_key':
+                                        cls._detect_together_ib_resource_key(
+                                            nodes)
+                                })
                         # OCI OKE bare-metal GPU nodes provisioned in a
                         # dedicated RDMA capacity pool. The `rdma.*` label
                         # family is only set on RoCE-capable nodes; matching

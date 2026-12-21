@@ -2265,6 +2265,71 @@ enables it:
 
 See :ref:`use-docker-in-pod` for a full guide.
 
+.. _config-yaml-kubernetes-allow-task-escalations:
+
+``kubernetes.allow_task_escalations``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Admin opt-in (optional, default: all off) that permits *specific*
+privilege-escalating fields in a task's
+:ref:`pod_config <config-yaml-kubernetes-pod-config>`. Without it, those
+fields are rejected in task-supplied ``pod_config`` and may only be set in
+the admin-managed server-global ``pod_config``.
+
+This key is read from the API server's own config only — a task override or
+a client config cannot set it. Every shape defaults to off, and every field
+outside the named shapes (``nodeName``, host namespaces,
+``serviceAccountName``, ``automountServiceAccountToken``, ...) stays
+rejected.
+
+.. code-block:: yaml
+
+   kubernetes:
+     allow_task_escalations:
+       # runAsUser: 0, at the pod level or on any container.
+       run_as_user_zero: true
+       # privileged: true on any container. Also permits
+       # allowPrivilegeEscalation, which Kubernetes treats as always true
+       # for a privileged container.
+       privileged: false
+       # hostPath volumes whose path falls under one of these absolute
+       # path prefixes (matching is on path boundaries: /etc/nccl covers
+       # /etc/nccl/topo.xml but not /etc/nccl2). Such a volume must be
+       # mounted readOnly — see writable_host_path_prefixes.
+       host_path_prefixes:
+         - /etc/nccl
+       # Prefixes whose hostPath volumes may also be mounted read-write.
+       # A writable prefix is equivalent to root on the node: a task with a
+       # writable mount under an allowed prefix can plant a symlink there
+       # for the next task (the PodSecurityPolicy allowedHostPaths
+       # caveat), so read-write access is a separate, deliberate opt-in.
+       writable_host_path_prefixes:
+         - /mnt/data
+       # Capabilities a task may add beyond the Pod Security Standards
+       # baseline allow-list (names are case-insensitive).
+       capabilities:
+         - SYS_PTRACE
+       # Audiences of projected serviceAccountToken volumes a task may
+       # request — outbound identities such as GCP workload identity
+       # federation. A projection with no audience targets the Kubernetes
+       # API and is never permitted.
+       service_account_token_audiences:
+         - iam.googleapis.com/projects/.../providers/...
+
+It can also be scoped to a single context via ``context_configs``. Per the
+established Kubernetes config semantics, list values from a context are
+appended to the global ones, while a boolean set in a context replaces the
+global one.
+
+Two boundaries worth knowing. Prefix matching is by spelling: the API
+server cannot resolve symlinks on the target node (kubelet follows them at
+mount time), so opting a prefix in is the admin vouching for that subtree —
+the same trust the server-global ``pod_config`` hostPath already requires.
+And the key is read from the server's *current* config, so a job whose
+submit-time config predates the opt-in still picks it up on its next
+retry; a jobs controller running on its own cluster cannot read the main
+server's config, so jobs there need a resubmit after the opt-in.
+
 .. _config-yaml-kubernetes-kueue:
 
 ``kubernetes.kueue``
@@ -2664,6 +2729,34 @@ Example:
 
 When a config field is specified for both the ``kubernetes`` and specific context ``kubernetes.context_configs.context-name``,
 the context-specific config overrides the general config according to the :ref:`config-overrides` rules.
+
+.. _config-yaml-kubernetes-context-configs-display-name:
+
+``kubernetes.context_configs.<context>.display_name``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A human-readable name for a Kubernetes context (optional).
+
+The context name stays the identifier of the cluster. The display name is shown next to it in
+``sky check``, ``sky gpus list``, ``sky status`` and the dashboard, and can be used in place of
+the context name in ``--infra k8s/<display_name>``. It can be changed at any time without
+affecting running clusters and jobs. See :ref:`multi-kubernetes-display-name`.
+
+It can only be set per context. It must start with a letter or a digit, contain only letters,
+digits, ``.``, ``_`` and ``-``, and be at most 63 characters long.
+
+The display name is set in the API server's config, so that every user and the dashboard see the
+same name. With a remote API server, a ``display_name`` in a user's own config (``~/.sky/config.yaml``,
+a project config or ``--config``) is ignored with a warning.
+
+Example:
+
+.. code-block:: yaml
+
+  kubernetes:
+    context_configs:
+      cluster-a1b2c3d4:
+        display_name: training-prod
 
 .. _config-yaml-ssh:
 
@@ -3352,6 +3445,55 @@ Pricing tiers and free quotas are ignored in this estimate, and the final cost c
 
 Default: ``true``.
 
+.. _config-yaml-nebius-spot-pricing:
+
+``nebius.spot_pricing``
+~~~~~~~~~~~~~~~~~~~~~~~
+
+For Nebius spot launches, map each region and compute platform to an existing
+`Nebius pricing policy <https://docs.nebius.com/signup-billing/manage-pricing-policy>`_
+ID, ``price_taker`` to accept the market price, or ``skip`` to exclude its spot
+offers. A policy caps the price per GPU-hour across all presets of the platform,
+including multi-GPU presets. A platform entry always overrides the fallback
+in its region.
+
+.. code-block:: yaml
+
+    nebius:
+      spot_pricing:
+        policies:
+          eu-north1:
+            gpu-h100-sxm: pricingpolicy-<id>
+            gpu-l40s-a: price_taker
+        fallback: skip
+
+For an unmapped offer, ``price_taker`` (the default) accepts the current market
+price. With ``skip``, SkyPilot excludes unmapped offers from selection.
+If the task requires Nebius spot VMs and every matching offer is excluded,
+SkyPilot reports that it cannot find matching resources.
+Nebius currently offers spot VMs only on GPU platforms, regardless of the
+fallback setting.
+For an offer mapped to a policy ID, Nebius enforces the policy even
+if its cap is below the market price. Even when the spot price is at or below the
+cap, the launch can still fail if Nebius has no capacity for the requested VM.
+Policy changes apply to new VMs. Restarted VMs retain their Nebius pricing model.
+For example, if you add workers with a capped policy to a price-taker cluster,
+Nebius can preempt those workers when the spot price exceeds the cap while the
+head keeps running.
+
+If the spot price exceeds the cap, SkyPilot can try the selected instance type
+in another region allowed by the task. For a GPU request such as ``H100:1``,
+SkyPilot can exhaust the regions for its chosen instance type without trying
+another matching type. Managed jobs retry an above-cap offer during both
+initial launch and recovery. When price is the only reason to retry,
+``sky jobs queue -v`` shows that the job is waiting for the spot price to drop.
+An invalid policy ID fails the job once no retryable offers remain.
+For a cluster launch, use ``--retry-until-up`` to keep waiting for an
+affordable offer.
+
+In task YAML, place the same block under ``config.nebius``. The task can
+override individual region and platform mappings or the fallback.
+
 .. _config-yaml-nebius-disk-encrypted:
 
 ``nebius.disk_encrypted``
@@ -3617,7 +3759,8 @@ RBAC configuration (optional).
 ``rbac.default_role``
 ~~~~~~~~~~~~~~~~~~~~~
 
-Default role for new users (optional).  Either ``admin`` or ``user``.
+Default role for new users (optional).  One of ``admin``, ``user``, or
+``viewer`` (read-only, see :ref:`SkyPilot RBAC <skypilot-rbac>`).
 
 If not specified:
 

@@ -16,8 +16,8 @@ import subprocess
 import threading
 import time
 import typing
-from typing import (Any, Callable, Dict, Iterable, List, Literal, Optional, Set,
-                    Tuple, Union)
+from typing import (Any, Callable, Dict, FrozenSet, Iterable, List, Literal,
+                    Optional, Set, Tuple, Union)
 
 from sky import clouds
 from sky import exceptions
@@ -5647,15 +5647,223 @@ _TASK_ALLOWED_CAPABILITIES = frozenset({
 })
 
 
+@dataclasses.dataclass(frozen=True)
+class TaskEscalationAllowlist:
+    """The escalation shapes an admin lets task pod_config set.
+
+    All shapes default to off. An admin opts a context in through
+    ``kubernetes.allow_task_escalations`` in the API server's own config
+    (see :func:`get_task_escalation_allowlist`); every field outside these
+    shapes stays rejected.
+    """
+    # runAsUser: 0, at the pod level or on any container.
+    run_as_user_zero: bool = False
+    # privileged: true on any container (which also permits
+    # allowPrivilegeEscalation, implied for a privileged container).
+    privileged: bool = False
+    # hostPath volumes whose path is under one of these absolute prefixes.
+    # Such a volume must be mounted readOnly: a task with a writable mount
+    # under an allowed prefix can plant a symlink there for the next task
+    # (the PodSecurityPolicy allowedHostPaths caveat).
+    host_path_prefixes: Tuple[str, ...] = ()
+    # Prefixes whose hostPath volumes may also be mounted read-write.
+    # A writable prefix is equivalent to root on the node.
+    writable_host_path_prefixes: Tuple[str, ...] = ()
+    # Capabilities a task may add beyond _TASK_ALLOWED_CAPABILITIES.
+    capabilities: FrozenSet[str] = frozenset()
+    # Audiences of projected serviceAccountToken volumes a task may request.
+    # A projection with no audience targets the Kubernetes API and is never
+    # allowed.
+    service_account_token_audiences: Tuple[str, ...] = ()
+
+    @classmethod
+    def from_config(cls, raw: Any) -> 'TaskEscalationAllowlist':
+        """Parses the ``kubernetes.allow_task_escalations`` config value.
+
+        The config schema types the value; this only normalizes (capability
+        names to uppercase, empty strings dropped). ``None``/``{}`` parse to
+        the all-off default.
+        """
+        if raw is None or raw is False or raw == {}:
+            return cls()
+        if not isinstance(raw, dict):
+            raise ValueError(f'Invalid allow_task_escalations value: {raw!r}')
+
+        def _strings(key: str) -> Tuple[str, ...]:
+            # Drop empty/blank entries: an empty audience would match a
+            # projection whose audience Kubernetes defaults to the API
+            # server's, and an empty prefix matches nothing anyway.
+            return tuple(entry for entry in raw.get(key) or []
+                         if isinstance(entry, str) and entry.strip())
+
+        capabilities = _strings('capabilities')
+        return cls(
+            run_as_user_zero=raw.get('run_as_user_zero') is True,
+            privileged=raw.get('privileged') is True,
+            host_path_prefixes=_strings('host_path_prefixes'),
+            writable_host_path_prefixes=_strings('writable_host_path_prefixes'),
+            capabilities=frozenset(str(cap).upper() for cap in capabilities),
+            service_account_token_audiences=_strings(
+                'service_account_token_audiences'))
+
+
+def get_task_escalation_allowlist(
+        cloud_str: str, context: Optional[str]) -> TaskEscalationAllowlist:
+    """The admin's opt-in for escalation fields in task pod_config.
+
+    Read from the API server's own CURRENT config
+    (``get_current_server_region_config``), so neither a task override nor
+    a client config can turn it on — the key is in
+    ``SKIPPED_CLIENT_OVERRIDE_KEYS`` and is not task-overridable — and a
+    job whose submit-time config predates the opt-in still picks it up on
+    its next retry (a consolidated controller replays that older config as
+    its loaded config). The all-off default keeps every escalation field
+    rejected. A controller on its own cluster cannot read the main server's
+    config; jobs there need a resubmit after the opt-in.
+
+    Only Kubernetes has the opt-in. SSH node pools share the pod_config
+    plumbing but keep the default.
+
+    Per the established Kubernetes config semantics, list values from a
+    context are APPENDED to the global ones, while a boolean set in a
+    context REPLACES the global one.
+    """
+    if cloud_str != 'kubernetes':
+        return TaskEscalationAllowlist()
+    raw = skypilot_config.get_current_server_region_config(
+        cloud=cloud_str, keys=('allow_task_escalations',), region=context)
+    return TaskEscalationAllowlist.from_config(raw)
+
+
+def _host_path_access(path: Any, read_only: Tuple[str, ...],
+                      writable: Tuple[str, ...]) -> Optional[str]:
+    """A hostPath ``path``'s access under the admin's prefixes.
+
+    Returns ``'rw'`` when the path falls under a writable prefix, ``'ro'``
+    when under a read-only one, ``None`` otherwise. Fails closed: anything
+    that is not an absolute, ``..``-free path under a prefix gets ``None``
+    (the Kubernetes API server rejects ``..`` in a hostPath; this check
+    does not lean on that). Prefix matching is on path boundaries, so
+    ``/etc/nccl`` covers ``/etc/nccl/topo.xml`` but not ``/etc/nccl2``.
+
+    Spelling only: the API server cannot resolve symlinks on the target
+    node, and kubelet follows them at mount time. Opting a prefix in is the
+    admin vouching for that subtree on the node — the same trust the
+    server-global ``pod_config`` hostPath already requires. A writable
+    prefix goes further: a task can plant a symlink under it for the next
+    task, so a writable prefix is equivalent to root on the node.
+    """
+    if not isinstance(path, str) or not path.startswith('/'):
+        return None
+    if '..' in path.split('/'):
+        return None
+
+    def _under(prefixes: Tuple[str, ...]) -> bool:
+        for prefix in prefixes:
+            if not isinstance(prefix, str) or not prefix.startswith('/'):
+                continue
+            if '..' in prefix.split('/'):
+                continue
+            boundary = prefix.rstrip('/')
+            if path == boundary or path.startswith(boundary + '/'):
+                return True
+        return False
+
+    if _under(writable):
+        return 'rw'
+    if _under(read_only):
+        return 'ro'
+    return None
+
+
+def _projected_service_account_tokens(volume: Dict[str, Any]) -> List[Any]:
+    """The serviceAccountToken projections of a pod_config volume."""
+    sources = (volume.get('projected') or {}).get('sources') or []
+    return [
+        src['serviceAccountToken']
+        for src in sources
+        if isinstance(src, dict) and 'serviceAccountToken' in src
+    ]
+
+
+def _pod_spec_identity_key_conflicts(spec: Dict[str, Any]) -> List[str]:
+    """The pod_config spec fields that hand the pod the API identity itself.
+
+    ``serviceAccountName`` / ``serviceAccount`` (value-qualified: volumes
+    and specs patch-merge by name, so a requester must not redefine an
+    admin's setting) and ``automountServiceAccountToken``.
+    """
+    conflicts = [
+        f'pod_config.spec.{key}={spec[key]!r}' for key in ('serviceAccountName',
+                                                           'serviceAccount')
+        if key in spec
+    ]
+    if spec.get('automountServiceAccountToken') is True:
+        conflicts.append('pod_config.spec.automountServiceAccountToken')
+    return conflicts
+
+
+def _projected_token_volume_conflicts(
+    spec: Dict[str, Any], allowed_audiences: Tuple[str, ...] = ()) -> List[str]:
+    """The projected serviceAccountToken volumes a spec must not keep.
+
+    The violation string carries the token projections, so a requester
+    cannot redefine an admin's volume name with a different projection. A
+    volume is exempt when every one of its projections targets an
+    admin-approved audience — such a token cannot talk to the Kubernetes
+    API (it is an outbound identity, e.g. GCP workload identity
+    federation). A projection with no audience targets the API and is never
+    exempt.
+    """
+    conflicts = []
+    for volume in spec.get('volumes') or []:
+        if not isinstance(volume, dict):
+            continue
+        tokens = _projected_service_account_tokens(volume)
+        if not tokens:
+            continue
+        if all(
+                isinstance(token, dict) and isinstance(token.get(
+                    'audience'), str) and token['audience'] in allowed_audiences
+                for token in tokens):
+            continue
+        conflicts.append(f'pod_config.spec.volumes[{volume.get("name")}]'
+                         f' (projected serviceAccountToken={tokens!r})')
+    return conflicts
+
+
+# Points at the admin opt-in when what got rejected is allowlist-shaped.
+_ESCALATION_ALLOWLIST_HINT = (
+    ' An admin can permit some of these fields in task pod_config by '
+    'setting `kubernetes.allow_task_escalations` in the API server\'s own '
+    'config.')
+
+
+def _escalation_allowlist_hint(violations: List[str]) -> str:
+    joined = ' '.join(violations)
+    if any(marker in joined
+           for marker in ('runAsUser=0', '.privileged', 'hostPath',
+                          'capabilities.add', 'projected serviceAccountToken')):
+        return _ESCALATION_ALLOWLIST_HINT
+    return ''
+
+
 def task_pod_config_escalation_violations(
-        pod_config: Dict[str, Any]) -> List[str]:
+        pod_config: Dict[str, Any],
+        allowed: Optional[TaskEscalationAllowlist] = None) -> List[str]:
     """The privilege-escalation fields present in a ``pod_config``'s spec.
 
     The strings qualify by value or name where two configs could set the same
     field differently (nodeName, serviceAccountName, capabilities), so that
     ``check_client_pod_config_no_escalation`` can tell an admin's own setting
     from one a requester layered on top of it.
+
+    ``allowed`` is the admin's :class:`TaskEscalationAllowlist`; the shapes
+    it names are not reported. ``None`` (the default) rejects everything,
+    the behavior without an opt-in.
     """
+    if allowed is None:
+        allowed = TaskEscalationAllowlist()
     spec = (pod_config or {}).get('spec') or {}
     if not isinstance(spec, dict):
         # Schema validity is checked separately by check_pod_config(); nothing
@@ -5674,16 +5882,57 @@ def task_pod_config_escalation_violations(
     # hostPath mounts arbitrary node paths (e.g. '/') into the pod. The
     # violation carries the whole hostPath dict: volumes patch-merge by
     # name, so a requester must not redefine an admin's volume name with a
-    # different path (GHSA-4p22).
+    # different path. An admin may open specific path prefixes
+    # through allow_task_escalations.host_path_prefixes; a volume under a
+    # read-only prefix must be mounted readOnly, unless the prefix is also
+    # in writable_host_path_prefixes (a writable prefix is equivalent to
+    # root on the node: a task can plant a symlink under it for the next
+    # task).
+    def _volume_mounts(volume_name: str) -> List[Dict[str, Any]]:
+        mounts = []
+        for containers in (spec.get('containers'), spec.get('initContainers'),
+                           spec.get('ephemeralContainers')):
+            for ctr in containers or []:
+                if not isinstance(ctr, dict):
+                    continue
+                for mount in ctr.get('volumeMounts') or []:
+                    if (isinstance(mount, dict) and
+                            mount.get('name') == volume_name):
+                        mounts.append(mount)
+        return mounts
+
     for volume in spec.get('volumes') or []:
         if isinstance(volume, dict) and volume.get('hostPath'):
+            host_path = volume.get('hostPath')
+            path = host_path.get('path') if isinstance(host_path,
+                                                       dict) else None
             name = volume.get('name', '<unnamed>')
-            violations.append(f'pod_config.spec.volumes[{name}].hostPath='
-                              f'{volume["hostPath"]!r}')
+            access = _host_path_access(path, allowed.host_path_prefixes,
+                                       allowed.writable_host_path_prefixes)
+            if access is None:
+                violations.append(f'pod_config.spec.volumes[{name}].hostPath='
+                                  f'{volume["hostPath"]!r}')
+            elif access == 'ro':
+                # A mount this layer writes for a read-only-prefix volume
+                # must say readOnly: true -- a read-write one would let a
+                # task plant a symlink under the prefix for the next task.
+                # Omission is refused too: the provenance of this layer is
+                # lost once a managed job reaches a dedicated controller
+                # (its shipped config is read as server config there), so
+                # the rendered check cannot be relied on to catch it. Mounts
+                # from other layers (the template, the server's pod_config)
+                # are not this layer's and are judged on the rendered pod.
+                if any(
+                        mount.get('readOnly') is not True
+                        for mount in _volume_mounts(name)):
+                    violations.append(
+                        f'pod_config.spec.volumes[{name}].hostPath'
+                        ' (read-write mount of a read-only prefix)')
 
     # Pod-level securityContext running as root.
     pod_sc = spec.get('securityContext') or {}
-    if isinstance(pod_sc, dict) and pod_sc.get('runAsUser') == 0:
+    if (isinstance(pod_sc, dict) and pod_sc.get('runAsUser') == 0 and
+            not allowed.run_as_user_zero):
         violations.append('pod_config.spec.securityContext.runAsUser=0')
 
     # Per-container escalation, across every container kind.
@@ -5696,21 +5945,25 @@ def task_pod_config_escalation_violations(
             if not isinstance(sc, dict):
                 continue
             base = f'pod_config.spec.{kind}[{name}].securityContext'
-            if sc.get('privileged') is True:
+            if sc.get('privileged') is True and not allowed.privileged:
                 violations.append(f'{base}.privileged')
-            if sc.get('allowPrivilegeEscalation') is True:
+            # Kubernetes treats allowPrivilegeEscalation as always true for
+            # a privileged container, so the privileged opt-in covers it.
+            if (sc.get('allowPrivilegeEscalation') is True and
+                    not allowed.privileged):
                 violations.append(f'{base}.allowPrivilegeEscalation')
             caps = sc.get('capabilities') or {}
             if isinstance(caps, dict) and caps.get('add'):
                 added = [
                     str(cap)
                     for cap in caps['add']
-                    if str(cap).upper() not in _TASK_ALLOWED_CAPABILITIES
+                    if str(cap).upper() not in _TASK_ALLOWED_CAPABILITIES and
+                    str(cap).upper() not in allowed.capabilities
                 ]
                 if added:
                     violations.append(
                         f'{base}.capabilities.add[{",".join(added)}]')
-            if sc.get('runAsUser') == 0:
+            if sc.get('runAsUser') == 0 and not allowed.run_as_user_zero:
                 violations.append(f'{base}.runAsUser=0')
 
     _check_containers(spec.get('containers'), 'containers')
@@ -5723,11 +5976,23 @@ def task_pod_config_escalation_violations(
     # (GHSA-4p22 Sink B). These are the same fields `remote_identity: NONE`
     # refuses, so reuse that list. `remote_identity` itself is guarded
     # separately (Kubernetes._refuse_task_fixed_service_account).
-    violations.extend(pod_spec_identity_conflicts(spec))
+    # serviceAccountName / serviceAccount / automountServiceAccountToken
+    # hand the pod the API identity itself; they have no allowlist shape.
+    violations.extend(_pod_spec_identity_key_conflicts(spec))
+    # A projected serviceAccountToken volume is exempt when every one of its
+    # projections targets an admin-approved audience: such a token cannot
+    # talk to the Kubernetes API (it is an outbound identity, e.g. GCP
+    # workload identity federation). A projection with no audience targets
+    # the API and is never exempt.
+    violations.extend(
+        _projected_token_volume_conflicts(
+            spec, allowed.service_account_token_audiences))
     return violations
 
 
-def check_task_pod_config_no_escalation(pod_config: Dict[str, Any]) -> None:
+def check_task_pod_config_no_escalation(
+        pod_config: Dict[str, Any],
+        allowed: Optional[TaskEscalationAllowlist] = None) -> None:
     """Rejects privilege-escalating fields in a *task-supplied* pod_config.
 
     A task's ``config.kubernetes.pod_config`` is untrusted input: the API
@@ -5744,10 +6009,14 @@ def check_task_pod_config_no_escalation(pod_config: Dict[str, Any]) -> None:
     (tolerations, nodeSelector, resources, imagePullSecrets, ...) are not
     listed and pass through untouched.
 
+    ``allowed`` is the admin's ``kubernetes.allow_task_escalations`` (see
+    :func:`get_task_escalation_allowlist`); the shapes it names are
+    permitted, everything else stays rejected.
+
     Raises:
         exceptions.InvalidSkyPilotConfigError: if any escalation field is set.
     """
-    violations = task_pod_config_escalation_violations(pod_config)
+    violations = task_pod_config_escalation_violations(pod_config, allowed)
     if violations:
         raise exceptions.InvalidSkyPilotConfigError(
             'The task config.kubernetes.pod_config contains fields that '
@@ -5756,12 +6025,14 @@ def check_task_pod_config_no_escalation(pod_config: Dict[str, Any]) -> None:
             'overrides: ' + ', '.join(violations) +
             '. These fields are only permitted in the admin-managed '
             'server-global kubernetes.pod_config. Remove them, or use the '
-            'dedicated features (e.g. volumes) instead.')
+            'dedicated features (e.g. volumes) instead.' +
+            _escalation_allowlist_hint(violations))
 
 
 def check_client_pod_config_no_escalation(
         effective_pod_config: Dict[str, Any],
-        server_pod_config: Dict[str, Any]) -> None:
+        server_pod_config: Dict[str, Any],
+        allowed: Optional[TaskEscalationAllowlist] = None) -> None:
     """Rejects escalation fields a requester's config layered over the
     server's own pod_config.
 
@@ -5774,15 +6045,18 @@ def check_client_pod_config_no_escalation(
     the requester introduced or changed. A field the admin's own config
     already sets, with the same value, is left alone.
 
+    ``allowed`` is the admin's ``kubernetes.allow_task_escalations``; the
+    shapes it names are exempt on both sides of the diff.
+
     Raises:
         exceptions.InvalidSkyPilotConfigError: if the requester's layer
             introduced or changed an escalation field.
     """
     server_violations = set(
-        task_pod_config_escalation_violations(server_pod_config))
+        task_pod_config_escalation_violations(server_pod_config, allowed))
     extra = [
         violation for violation in task_pod_config_escalation_violations(
-            effective_pod_config) if violation not in server_violations
+            effective_pod_config, allowed) if violation not in server_violations
     ]
     if extra:
         raise exceptions.InvalidSkyPilotConfigError(
@@ -5791,7 +6065,8 @@ def check_client_pod_config_no_escalation(
             'under another identity: ' + ', '.join(extra) +
             '. These fields can only be set by an admin, in the API server\'s '
             'config. Remove them from your ~/.sky/config.yaml, or use the '
-            'dedicated features (e.g. volumes) instead.')
+            'dedicated features (e.g. volumes) instead.' +
+            _escalation_allowlist_hint(extra))
 
 
 def check_request_pod_config_no_escalation(context: Optional[str]) -> None:
@@ -5810,7 +6085,8 @@ def check_request_pod_config_no_escalation(context: Optional[str]) -> None:
         default_value={})
     server = skypilot_config.get_server_region_config(
         cloud='kubernetes', keys=('pod_config',), region=context) or {}
-    check_client_pod_config_no_escalation(effective, server)
+    check_client_pod_config_no_escalation(
+        effective, server, get_task_escalation_allowlist('kubernetes', context))
 
 
 def resolve_effective_pod_config(
@@ -5843,10 +6119,14 @@ def resolve_effective_pod_config(
     # kubernetes_config is not fully trusted either. Diff it against the
     # server's own pod_config and reject escalation fields the requester
     # introduced or changed (GHSA-4p22). Off-server the two reads come from
-    # the same config, so this is a no-op for local use.
+    # the same config, so this is a no-op for local use. The admin's
+    # escalation allowlist is read from the server's own config too, so a
+    # task or client config can never widen it.
     server_pod_config = skypilot_config.get_server_region_config(
         cloud=cloud_str, keys=('pod_config',), region=context_str) or {}
-    check_client_pod_config_no_escalation(kubernetes_config, server_pod_config)
+    allowlist = get_task_escalation_allowlist(cloud_str, context_str)
+    check_client_pod_config_no_escalation(kubernetes_config, server_pod_config,
+                                          allowlist)
     override_pod_config = config_utils.get_cloud_config_value_from_dict(
         dict_config=cluster_config_overrides,
         cloud=cloud_str,
@@ -5856,7 +6136,7 @@ def resolve_effective_pod_config(
     # The task override is untrusted: reject privilege-escalating fields
     # before folding it into the pod the API server creates with its own
     # credentials (GHSA-4p22).
-    check_task_pod_config_no_escalation(override_pod_config)
+    check_task_pod_config_no_escalation(override_pod_config, allowlist)
     config_utils.merge_k8s_configs(kubernetes_config, override_pod_config)
     return kubernetes_config
 
@@ -5867,27 +6147,8 @@ def pod_spec_identity_conflicts(spec: Dict[str, Any]) -> List[str]:
     ``remote_identity: NONE`` refuses any of them, so callers that decide
     whether NONE can apply share this one list.
     """
-    conflicts = [
-        f'pod_config.spec.{key}={spec[key]!r}' for key in ('serviceAccountName',
-                                                           'serviceAccount')
-        if key in spec
-    ]
-    if spec.get('automountServiceAccountToken') is True:
-        conflicts.append('pod_config.spec.automountServiceAccountToken')
-    for volume in spec.get('volumes') or []:
-        sources = (volume.get('projected') or {}).get('sources') or []
-        # The token projection is part of the violation string: volumes
-        # patch-merge by name, so a requester must not redefine an admin's
-        # volume name with a different projection (e.g. audience).
-        tokens = [
-            src['serviceAccountToken']
-            for src in sources
-            if 'serviceAccountToken' in src
-        ]
-        if tokens:
-            conflicts.append(f'pod_config.spec.volumes[{volume.get("name")}]'
-                             f' (projected serviceAccountToken={tokens!r})')
-    return conflicts
+    return (_pod_spec_identity_key_conflicts(spec) +
+            _projected_token_volume_conflicts(spec))
 
 
 def combine_pod_fields(cluster_yaml_obj: Dict[str, Any],
@@ -5924,6 +6185,197 @@ def register_pod_config_hook(hook: PodConfigHook) -> None:
     """
     if hook not in _POD_CONFIG_HOOKS:
         _POD_CONFIG_HOOKS.append(hook)
+
+
+def _spec_volume_mounts(spec: Dict[str, Any]) -> List[Dict[str, Any]]:
+    mounts: List[Dict[str, Any]] = []
+    for key in ('containers', 'initContainers'):
+        for container in spec.get(key) or []:
+            if isinstance(container, dict):
+                mounts.extend(m for m in container.get('volumeMounts') or []
+                              if isinstance(m, dict))
+    return mounts
+
+
+def cross_layer_read_write_mount_violations(
+        server_pod_config: Dict[str, Any], untrusted_pod_config: Dict[str, Any],
+        allowed: TaskEscalationAllowlist) -> List[str]:
+    """Read-write mounts of read-only-prefix volumes across untrusted layers.
+
+    The per-layer check sees a volume and its mount only when one layer has
+    both. A requester can split them: the hostPath volume in its client
+    config, a mount of it without ``readOnly`` in the task. This checks the
+    MERGED untrusted pod_config (server + client config + task override):
+    a hostPath volume under a read-only allowlist prefix that the server does
+    not define with that same hostPath, mounted by a mount the server does
+    not define verbatim, must be mounted ``readOnly: true``. Mounts the
+    server defines verbatim are the admin's (e.g. a subPath patch relying on
+    the template's readOnly) and are left to the rendered check.
+    """
+    if not allowed.host_path_prefixes:
+        return []
+    server_spec = (server_pod_config or {}).get('spec') or {}
+    spec = (untrusted_pod_config or {}).get('spec') or {}
+    if not isinstance(spec, dict):
+        return []
+    if not isinstance(server_spec, dict):
+        server_spec = {}
+    server_host_paths = {
+        v.get('name'): v.get('hostPath')
+        for v in server_spec.get('volumes') or []
+        if isinstance(v, dict)
+    }
+    read_only_names = set()
+    for volume in spec.get('volumes') or []:
+        if not (isinstance(volume, dict) and volume.get('hostPath')):
+            continue
+        name = volume.get('name')
+        if (name in server_host_paths and
+                server_host_paths[name] == volume.get('hostPath')):
+            continue
+        host_path = volume.get('hostPath')
+        path = host_path.get('path') if isinstance(host_path, dict) else None
+        if _host_path_access(path, allowed.host_path_prefixes,
+                             allowed.writable_host_path_prefixes) == 'ro':
+            read_only_names.add(name)
+    if not read_only_names:
+        return []
+    server_mounts = _spec_volume_mounts(server_spec)
+    violations = []
+    for mount in _spec_volume_mounts(spec):
+        if mount.get('name') not in read_only_names or mount in server_mounts:
+            continue
+        if mount.get('readOnly') is not True:
+            violations.append(f'pod_config.spec.volumes[{mount.get("name")}]'
+                              '.hostPath (read-write mount of a read-only '
+                              'prefix)')
+    return sorted(set(violations))
+
+
+def check_task_pod_config_no_cross_layer_rw_mounts(
+        cluster_config_overrides: Dict[str, Any],
+        contexts: List[Optional[str]]) -> None:
+    """Submit-time check of the client config and the task override together.
+
+    For managed jobs and services, the controller reads the submit-time
+    config snapshot as its server config, so it cannot tell a client-config
+    volume from an admin's. This runs on the main API server, where the
+    layers are still distinct, for every context the task may land on.
+
+    Raises:
+        exceptions.InvalidSkyPilotConfigError: on a violation.
+    """
+    for context in contexts:
+        allowed = get_task_escalation_allowlist('kubernetes', context)
+        if not allowed.host_path_prefixes:
+            continue
+        merged = copy.deepcopy(
+            skypilot_config.get_effective_region_config(cloud='kubernetes',
+                                                        region=context,
+                                                        keys=('pod_config',),
+                                                        default_value={}) or {})
+        override = config_utils.get_cloud_config_value_from_dict(
+            dict_config=cluster_config_overrides or {},
+            cloud='kubernetes',
+            region=context,
+            keys=('pod_config',),
+            default_value={}) or {}
+        config_utils.merge_k8s_configs(merged, copy.deepcopy(override))
+        server = skypilot_config.get_server_region_config(
+            cloud='kubernetes', keys=('pod_config',), region=context) or {}
+        violations = cross_layer_read_write_mount_violations(
+            server, merged, allowed)
+        if violations:
+            raise exceptions.InvalidSkyPilotConfigError(
+                'The task config and your SkyPilot config together mount a '
+                'hostPath volume under a read-only allowlist prefix '
+                'read-write: ' + ', '.join(violations) + '. Set '
+                '`readOnly: true` on the mount; read-write mounts need the '
+                'prefix in '
+                '`kubernetes.allow_task_escalations.writable_host_path_prefixes`.'
+            )
+
+
+def _refuse_rendered_rw_mounts(rendered_node_config: Dict[str, Any],
+                               combined_pod_config: Dict[str, Any],
+                               context: Optional[str]) -> None:
+    """Raises if a read-only-prefix volume renders with a read-write mount.
+
+    A hostPath volume under a ``host_path_prefixes`` prefix that an
+    untrusted layer (task override or client config) introduced must be
+    mounted ``readOnly`` in the final, rendered pod: a read-write mount
+    would let a task plant a symlink under the prefix for the next task.
+    Only the rendered pod can decide this -- a patch mount that omits
+    ``readOnly`` inherits it from the rendered template, and a mount from a
+    layer the patch alone cannot see pairs with the volume only after the
+    merge -- so this runs in ``combine_pod_config_fields``, after every
+    layer has merged. Volumes the server's own config defines are the
+    admin's and are not checked.
+
+    Raises:
+        exceptions.InvalidSkyPilotConfigError: if such a volume is mounted
+            read-write in the rendered pod.
+    """
+    allowlist = get_task_escalation_allowlist('kubernetes', context)
+    if not allowlist.host_path_prefixes:
+        return
+    # The server's CURRENT pod_config: on a consolidated controller the loaded
+    # config is the job's submit-time snapshot, which already carries the
+    # requester's client config, so a client volume would pass as the admin's.
+    # (A dedicated controller only has that snapshot; the submit-time
+    # check_task_pod_config_no_cross_layer_rw_mounts covers it.)
+    server_pod_config = skypilot_config.get_current_server_region_config(
+        cloud='kubernetes', keys=('pod_config',), region=context) or {}
+    server_spec = (server_pod_config or {}).get('spec') or {}
+    # A volume is the admin's only if the server's pod_config defines it
+    # with this very hostPath: a task can reuse the NAME of an admin volume
+    # (whose mount is read-write) and repoint it at a read-only prefix.
+    server_host_paths = {
+        volume.get('name'): volume.get('hostPath')
+        for volume in (server_spec.get('volumes') or [] if isinstance(
+            server_spec, dict) else [])
+        if isinstance(volume, dict)
+    }
+    combined_spec = (combined_pod_config or {}).get('spec') or {}
+    if not isinstance(combined_spec, dict):
+        return
+    read_only_names = set()
+    for volume in combined_spec.get('volumes') or []:
+        if not (isinstance(volume, dict) and volume.get('hostPath')):
+            continue
+        name = volume.get('name')
+        if not isinstance(name, str):
+            continue
+        if (name in server_host_paths and
+                server_host_paths[name] == volume.get('hostPath')):
+            continue
+        host_path = volume.get('hostPath')
+        path = host_path.get('path') if isinstance(host_path, dict) else None
+        if _host_path_access(path, allowlist.host_path_prefixes,
+                             allowlist.writable_host_path_prefixes) == 'ro':
+            read_only_names.add(name)
+    if not read_only_names:
+        return
+    rendered_spec = (rendered_node_config or {}).get('spec') or {}
+    if not isinstance(rendered_spec, dict):
+        return
+    for containers in (rendered_spec.get('containers'),
+                       rendered_spec.get('initContainers'),
+                       rendered_spec.get('ephemeralContainers')):
+        for ctr in containers or []:
+            if not isinstance(ctr, dict):
+                continue
+            for mount in ctr.get('volumeMounts') or []:
+                if (isinstance(mount, dict) and
+                        mount.get('name') in read_only_names and
+                        mount.get('readOnly') is not True):
+                    raise exceptions.InvalidSkyPilotConfigError(
+                        'The task config.kubernetes.pod_config introduces '
+                        f'the hostPath volume {mount.get("name")!r} under a '
+                        'read-only allowlist prefix, and the rendered pod '
+                        'mounts it read-write. Read-write mounts need the '
+                        'prefix in `kubernetes.allow_task_escalations.'
+                        'writable_host_path_prefixes`.')
 
 
 def combine_pod_config_fields(
@@ -5980,6 +6432,18 @@ def combine_pod_config_fields(
     config_utils.merge_k8s_configs(
         merged_cluster_yaml_obj['available_node_types']['ray_head_default']
         ['node_config'], kubernetes_config)
+    # Whether a mount is read-write can only be decided on the RENDERED pod:
+    # merge_k8s_configs preserves fields a patch omits, so a mount that omits
+    # readOnly inherits it from the rendered template (e.g. GPUDirect TCPX's
+    # read-only libraries mounts). Volumes under a read-only allowlist prefix
+    # that an untrusted layer introduced are re-checked here, after every
+    # layer has merged.
+    # Kubernetes only: SSH node pools have no opt-in, and reading the
+    # Kubernetes policy for them would refuse admin-set SSH mounts.
+    if not isinstance(cloud, clouds.SSH):
+        _refuse_rendered_rw_mounts(
+            merged_cluster_yaml_obj['available_node_types']['ray_head_default']
+            ['node_config'], kubernetes_config, context)
     for hook in _POD_CONFIG_HOOKS:
         hook(merged_cluster_yaml_obj, cluster_config_overrides, context)
     return merged_cluster_yaml_obj
@@ -6174,6 +6638,141 @@ def get_custom_config_k8s_contexts() -> List[str]:
         keys=('context_configs',),
         default_value={})
     return [*contexts] or []
+
+
+def get_context_display_names() -> Dict[str, str]:
+    """Returns the configured display names, keyed by context name.
+
+    Display names are set with `kubernetes.context_configs.<ctx>.display_name`.
+    Contexts without a display name are not included.
+    """
+    context_configs = skypilot_config.get_nested(
+        ('kubernetes', 'context_configs'), {})
+    if not isinstance(context_configs, dict):
+        return {}
+    display_names = {}
+    for context, context_config in context_configs.items():
+        if not isinstance(context_config, dict):
+            continue
+        display_name = context_config.get('display_name')
+        if isinstance(display_name, str) and display_name:
+            display_names[context] = display_name
+    return display_names
+
+
+def get_context_display_name(context: Optional[str]) -> Optional[str]:
+    """Returns the configured display name of a context, if any."""
+    if context is None:
+        return None
+    return get_context_display_names().get(context)
+
+
+def get_region_display_name(cloud: Any, region: Optional[str]) -> Optional[str]:
+    """Returns the display name of a region, if it is a Kubernetes context.
+
+    Args:
+        cloud: A cloud object or cloud name. Display names only apply to
+            Kubernetes; for any other cloud, None is returned.
+        region: The region, which is the context name for Kubernetes.
+    """
+    if cloud is None or str(cloud).lower() != 'kubernetes':
+        return None
+    return get_context_display_name(region)
+
+
+def is_region_display_name_ambiguous(cloud: Any, region: Optional[str]) -> bool:
+    """Returns whether another context has the display name of this region.
+
+    A display name shared by several contexts does not tell them apart, so
+    it is shown together with the context name. All configured display names
+    are compared, which only reads the config.
+    """
+    display_name = get_region_display_name(cloud, region)
+    if display_name is None:
+        return False
+    return any(
+        other_display_name == display_name and context != region
+        for context, other_display_name in get_context_display_names().items())
+
+
+def get_shadowed_display_name(
+        context: str, shadowing_contexts: Iterable[str]) -> Optional[str]:
+    """Returns the display name of a context if a context name shadows it.
+
+    A context name takes precedence over a display name, so a display name
+    that is also the name of another context selects that context instead,
+    e.g. in `--infra k8s/<name>`.
+
+    Args:
+        context: The context whose display name is checked.
+        shadowing_contexts: The context names the display name is compared
+            with. A result tells that one of them exists, so pass only the
+            contexts that whoever gets the result may see.
+    """
+    display_name = get_context_display_name(context)
+    if (display_name is None or display_name == context or
+            display_name not in shadowing_contexts):
+        return None
+    return display_name
+
+
+def format_context_with_display_name(context: str) -> str:
+    """Formats a context for people: `<display name> (<context>)`."""
+    display_name = get_context_display_name(context)
+    if display_name is None:
+        return context
+    return f'{display_name} ({context})'
+
+
+class AmbiguousContextDisplayNameError(ValueError):
+    """A display name that several candidate contexts have."""
+
+
+def resolve_context_name(
+    name: str, all_contexts: Iterable[str],
+    candidate_contexts: Union[Iterable[str], Callable[[], Iterable[str]]]
+) -> Optional[str]:
+    """Resolves a context name or a display name to a context name.
+
+    This is the only place a display name is matched: callers differ in the
+    contexts they pass and in how they report a name that does not resolve.
+
+    A context name always takes precedence over a display name, including
+    the name of a context that is not a candidate: it is returned as is, for
+    the caller to allow or reject, and never resolved to another context that
+    has it as its display name.
+
+    Args:
+        name: A context name or a display name.
+        all_contexts: All context names that exist.
+        candidate_contexts: The contexts whose display names can be used,
+            i.e. the ones the caller may use or read. Only these are named
+            in the error. A callable is called only if `name` is not a
+            context name, for candidates that are costly to list.
+
+    Returns:
+        The context name, or None if `name` is neither a context name nor
+        the display name of a candidate context.
+
+    Raises:
+        AmbiguousContextDisplayNameError: if `name` is the display name of
+            several candidates. It is a ValueError, and the only error.
+    """
+    if name in all_contexts:
+        return name
+    if callable(candidate_contexts):
+        candidate_contexts = candidate_contexts()
+    display_names = get_context_display_names()
+    matches = sorted(context for context in candidate_contexts
+                     if display_names.get(context) == name)
+    if len(matches) > 1:
+        raise AmbiguousContextDisplayNameError(
+            f'Display name {name!r} is used by multiple contexts: '
+            f'{", ".join(matches)}. Specify the context name instead, '
+            f'e.g. --infra k8s/{matches[0]}')
+    if matches:
+        return matches[0]
+    return None
 
 
 # Mapping of known spot label keys and values for different cluster types
@@ -6411,6 +7010,10 @@ def get_kubernetes_node_info(
     never affects what this function returns.
     """
     nodes_info = _get_kubernetes_node_info(context)
+    display_name = get_context_display_name(context)
+    if display_name is not None:
+        # Copy instead of mutating: the result may be shared with a provider.
+        nodes_info = dataclasses.replace(nodes_info, display_name=display_name)
     try:
         # usage_lib's capacity collector calls this module; defer the import
         # until both modules have finished initializing.

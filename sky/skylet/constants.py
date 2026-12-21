@@ -717,6 +717,7 @@ OVERRIDEABLE_CONFIG_KEYS_IN_TASK: List[Tuple[str, ...]] = [
     ('gcp', 'enable_gvnic'),
     ('gcp', 'enable_gpu_direct'),
     ('gcp', 'placement_policy'),
+    ('nebius', 'spot_pricing'),
     ('vast', 'datacenter_only'),
     ('vast', 'create_instance_kwargs'),
     ('slurm', 'sbatch_options'),
@@ -760,6 +761,11 @@ SKIPPED_CLIENT_OVERRIDE_KEYS: List[Tuple[str, ...]] = [
     # Opt-in for the deprecated managed-job `event_callback`; set by the API
     # server's administrator, not by clients.
     ('jobs', 'allow_event_callback'),
+    # Permits specific escalation fields in task-supplied pod_config
+    # (runAsUser: 0, hostPath prefixes, extra capabilities, ...), which the
+    # task-config validation rejects by default. Opting a context in is the
+    # administrator's decision, so a client config must not set it.
+    ('kubernetes', 'allow_task_escalations'),
     # Whether the jobs controller can reach the public addresses its network
     # check uses depends on the server's network, so the server sets it.
     ('jobs', 'status_check', 'network_check'),
@@ -778,11 +784,21 @@ SKIPPED_CLIENT_OVERRIDE_KEYS: List[Tuple[str, ...]] = [
 REMOTE_SKIPPED_CLIENT_OVERRIDE_KEYS: List[Tuple[str, ...]] = [
     ('kubernetes', 'allowed_contexts'),
     # Auto-mounts attach volumes without checking who may use them, so only
-    # the server's own entries count. Per-context entries are stripped in
-    # `override_skypilot_config`.
+    # the server's own entries count.
     ('kubernetes', 'auto_mounts'),
     ('ssh', 'allowed_node_pools'),
     ('slurm', 'allowed_clusters'),
+]
+# The same, for keys under each `kubernetes.context_configs.<context>`.
+REMOTE_SKIPPED_CLIENT_OVERRIDE_KUBERNETES_CONTEXT_KEYS: List[str] = [
+    # The per-context form of ('kubernetes', 'auto_mounts') above.
+    'auto_mounts',
+    # The per-context form of ('kubernetes', 'allow_task_escalations') in
+    # SKIPPED_CLIENT_OVERRIDE_KEYS.
+    'allow_task_escalations',
+    # A context's label is the same for every user of the API server, and the
+    # server resolves it in places that never see the client's config.
+    'display_name',
 ]
 
 # Constants for Azure blob storage

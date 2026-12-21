@@ -905,8 +905,9 @@ def launch(
                 actual launch is attempted.
                 2. Non-empty: iff at least 1 exception from either
                 our pre-checks (e.g., cluster name invalid), a region/zone
-                throwing resource unavailability, or infra that could not be
-                reached while checking feasibility.
+                throwing resource unavailability, a region (or Kubernetes
+                context) refusing the config (InvalidCloudConfigs), or infra
+                that could not be reached while checking feasibility.
         exceptions.CommandError: any ssh command error.
         exceptions.NoCloudAccessError: if all clouds are disabled.
     Other exceptions may be raised depending on the backend.

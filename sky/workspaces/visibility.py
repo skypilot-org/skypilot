@@ -171,6 +171,20 @@ def current_kubernetes_context() -> Optional[str]:
     return context
 
 
+def kubernetes_contexts_for_caller() -> Optional[Set[str]]:
+    """The Kubernetes and SSH contexts the current user can read.
+
+    None means all of them: the user is an admin, or this is not an API
+    server. Runs in the executor, under the request's user.
+    """
+    if permission.caller_is_admin():
+        return None
+    user = common_utils.get_current_user()
+    workspaces = list(workspaces_core.workspaces_for_user(user.id))
+    return (visible_for_workspaces(workspaces, 'kubernetes') |
+            visible_for_workspaces(workspaces, 'ssh'))
+
+
 def slurm_cluster_names() -> List[str]:
     """The Slurm clusters of every workspace the current user can read.
 
