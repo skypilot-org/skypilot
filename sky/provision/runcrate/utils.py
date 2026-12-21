@@ -7,6 +7,7 @@ environment.
 import base64
 import hashlib
 import os
+import re
 import time
 import typing
 from typing import Any, Dict, List, Optional, Tuple
@@ -51,10 +52,12 @@ GPU_TYPES: Dict[str, Tuple[str, int, str]] = {
     'H100': ('H100', 80, 'NVIDIA'),
     'H100_nvl': ('H100-NVL', 94, 'NVIDIA'),
     'H200': ('H200', 141, 'NVIDIA'),
+    'H200_nvl': ('H200-NVL', 141, 'NVIDIA'),
     'L4': ('L4', 24, 'NVIDIA'),
     'L40': ('L40', 48, 'NVIDIA'),
     'L40S': ('L40S', 48, 'NVIDIA'),
     'MI300X': ('MI300X', 192, 'AMD'),
+    'MI350X': ('MI350X', 288, 'AMD'),
     'RTX3090': ('RTX3090', 24, 'NVIDIA'),
     'RTX4000Ada': ('RTX4000-Ada', 20, 'NVIDIA'),
     'RTX4090': ('RTX4090', 24, 'NVIDIA'),
@@ -64,6 +67,12 @@ GPU_TYPES: Dict[str, Tuple[str, int, str]] = {
     'V100': ('V100', 16, 'NVIDIA'),
     'V100_32G': ('V100-32GB', 32, 'NVIDIA'),
 }
+
+_GPU_NAME_SET = frozenset(spec[0] for spec in GPU_TYPES.values())
+_CPU_INSTANCE_RE = re.compile(r'^cpu_(\d+(?:\.\d+)?)c_(\d+(?:\.\d+)?)g$')
+_GPU_INSTANCE_RE = re.compile(
+    r'^(\d+)x_([A-Za-z0-9-]+)_(\d+(?:\.\d+)?)c_(\d+(?:\.\d+)?)g$')
+_ENV_ID_CACHE: Dict[str, str] = {}
 
 
 class RuncrateError(Exception):
@@ -178,14 +187,55 @@ def instance_type_name(offer: Dict[str, Any]) -> Optional[str]:
     return f'{offer["gpu_count"]}x_{gpu[0]}_{vcpus:g}c_{memory:g}g'
 
 
+def cluster_provider_name(display_name: str,
+                          cluster_name_on_cloud: str,
+                          max_length: int = 120) -> str:
+    """Returns a collision-free Runcrate cluster prefix for a SkyPilot cluster.
+
+    SkyPilot's make_cluster_name_on_cloud maps distinct display names like
+    `train_a` and `train-a` to the same normalized name. Appending a short hash
+    of the original display name keeps their Runcrate VMs distinct.
+    """
+    suffix = hashlib.sha256(display_name.encode('utf-8')).hexdigest()[:8]
+    prefix_limit = max_length - len(suffix) - 1
+    prefix = cluster_name_on_cloud[:prefix_limit].rstrip('-')
+    return f'{prefix}-{suffix}'
+
+
+def parse_instance_type_name(
+        instance_type: str
+) -> Optional[Tuple[Optional[str], int, float, float]]:
+    """Parses a Runcrate instance type shape name back into its specs.
+
+    Returns (accelerator_name, accelerator_count, vcpus, memory_gb) or None if
+    the name does not match a known Runcrate shape format. Used as a fallback
+    when an existing cluster's shape has rotated out of the live catalog.
+    """
+    cpu_match = _CPU_INSTANCE_RE.match(instance_type)
+    if cpu_match is not None:
+        return None, 0, float(cpu_match.group(1)), float(cpu_match.group(2))
+    gpu_match = _GPU_INSTANCE_RE.match(instance_type)
+    if gpu_match is not None:
+        count = int(gpu_match.group(1))
+        acc_name = gpu_match.group(2)
+        if count > 0 and acc_name in _GPU_NAME_SET:
+            return (acc_name, count, float(gpu_match.group(3)),
+                    float(gpu_match.group(4)))
+    return None
+
+
 def is_supported_offer(offer: Dict[str, Any]) -> bool:
     """Whether SkyPilot can use an offer.
 
-    Only datacenter machines with their own address: a port-mapped machine
-    sits behind its host's shared address, where SSH is not on port 22.
+    Only datacenter on-demand machines with their own address and immediate
+    teardown: port-mapped machines sit behind a shared host address where SSH
+    is not on port 22, and prepaid term / minimum-billing-window offers cannot
+    be terminated immediately by `sky down`.
     """
     return (offer.get('host_tier', 'datacenter') == 'datacenter' and
             not offer.get('port_mapped', False) and
+            not offer.get('term_only', False) and
+            not offer.get('minimum_billed_minutes') and
             instance_type_name(offer) is not None)
 
 
@@ -244,10 +294,19 @@ def get_instance_status(instance_id: str) -> Dict[str, Any]:
 
 def delete_instance(instance_id: str) -> None:
     try:
-        _request('DELETE', f'/instances/{instance_id}')
+        result = _request('DELETE', f'/instances/{instance_id}')
     except RuncrateError as e:
         if e.status_code != 404:
             raise
+        return
+    if isinstance(result, dict) and result.get('ended') is False:
+        ends_at = result.get('ends_at') or result.get('paid_until')
+        detail = result.get('message') or (
+            f'Runcrate instance {instance_id} is inside its minimum billing '
+            'window and remains running.')
+        if ends_at and str(ends_at) not in detail:
+            detail = f'{detail} (ends_at: {ends_at})'
+        raise RuncrateError(detail, status_code=202, code=result.get('code'))
 
 
 # --------------------------------------------------------------- SSH keys
@@ -291,22 +350,40 @@ def get_or_add_ssh_key(public_key: str, name: str) -> str:
     return key['id']
 
 
-# --------------------------------------------------------------- firewall
+# ---------------------------------------------------------- environments
 
 
-def list_firewall_rules() -> List[Dict[str, Any]]:
-    """The firewall rules of the API key's environment."""
-    rules = _request('GET', '/environments/current/firewall') or {}
-    return rules.get('rules', [])
+def get_current_environment_id() -> str:
+    """Returns the stable Runcrate environment ID for the configured API key.
 
+    Cached by a SHA-256 digest of the key (never exposing the key itself) so
+    rotating keys within one environment returns the same environment ID while
+    switching to another environment's key resolves the new environment ID.
+    """
+    api_key = read_api_key()
+    cache_key = hashlib.sha256(api_key.encode('utf-8')).hexdigest()
+    cached = _ENV_ID_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
 
-def add_firewall_rule(port_from: int, port_to: int, description: str) -> None:
-    _request('POST',
-             '/environments/current/firewall',
-             body={
-                 'protocol': 'tcp',
-                 'port_from': port_from,
-                 'port_to': port_to,
-                 'sources': ['anywhere'],
-                 'description': description,
-             })
+    environments = _request('GET', '/environments') or []
+    env_ids = [env['id'] for env in environments if env.get('id')]
+    if len(env_ids) == 1:
+        _ENV_ID_CACHE[cache_key] = env_ids[0]
+        return env_ids[0]
+
+    for env_id in env_ids:
+        try:
+            detail = _request('GET', f'/environments/{env_id}')
+        except RuncrateError as e:
+            if e.status_code == 404:
+                continue
+            raise
+        resolved_id = (detail.get('id')
+                       if isinstance(detail, dict) else None) or env_id
+        _ENV_ID_CACHE[cache_key] = resolved_id
+        return resolved_id
+
+    raise RuncrateError(
+        'Could not determine the active Runcrate environment for the '
+        'configured API key.')

@@ -35,6 +35,7 @@ _COLUMNS = [
     'Region',
     'GpuInfo',
     'SpotPrice',
+    'StorageGiB',
 ]
 
 
@@ -76,6 +77,7 @@ def make_gpu_info(gpu_type: str, gpu_count: int) -> str:
 def make_rows(offers: List[Dict[str, Any]]) -> List[List[Any]]:
     """One row per instance type and region, at its cheapest offer."""
     cheapest: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    max_storage: Dict[Tuple[str, str], float] = {}
     for offer in offers:
         if not utils.is_supported_offer(offer):
             if (offer.get('gpu_count') and
@@ -86,6 +88,9 @@ def make_rows(offers: List[Dict[str, Any]]) -> List[List[Any]]:
         instance_type = utils.instance_type_name(offer)
         assert instance_type is not None, offer
         key = (instance_type, utils.region_name(offer['region']))
+        storage_gb = float(offer.get('storage_gb') or 0)
+        if storage_gb > max_storage.get(key, 0.0):
+            max_storage[key] = storage_gb
         if (key not in cheapest or
                 offer['hourly_rate'] < cheapest[key]['hourly_rate']):
             cheapest[key] = offer
@@ -108,6 +113,7 @@ def make_rows(offers: List[Dict[str, Any]]) -> List[List[Any]]:
             region,
             gpu_info,
             '',
+            max_storage.get((instance_type, region), 0.0),
         ])
     return rows
 

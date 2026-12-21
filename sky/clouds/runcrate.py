@@ -5,22 +5,30 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 from sky import catalog
 from sky import clouds
+from sky import exceptions
+from sky.adaptors import common as adaptors_common
 from sky.provision.runcrate import utils as runcrate_utils
+from sky.utils import common_utils
 from sky.utils import registry
 from sky.utils import resources_utils
+from sky.utils import ux_utils
 
 if typing.TYPE_CHECKING:
     from sky import resources as resources_lib
+    from sky.catalog import runcrate_catalog
     from sky.utils import volume as volume_lib
+else:
+    runcrate_catalog = adaptors_common.LazyImport(
+        'sky.catalog.runcrate_catalog')
 
 _CLOUD = 'runcrate'
 
 
 @registry.CLOUD_REGISTRY.register
 class Runcrate(clouds.Cloud):
-    """Runcrate GPU Cloud (https://www.runcrate.ai).
+    """Runcrate AI Cloud (https://www.runcrate.ai).
 
-    Runcrate rents GPU and CPU virtual machines by the hour across many
+    Runcrate provides on-demand GPU and CPU virtual machines across multiple
     regions. Each machine is created through Runcrate's public API and reached
     over SSH as root.
     """
@@ -34,8 +42,11 @@ class Runcrate(clouds.Cloud):
         clouds.CloudImplementationFeatures.STOP:
             (f'Stopping instances is not supported on {_REPR} yet.'),
         clouds.CloudImplementationFeatures.AUTOSTOP:
-            (f'Auto-stop is not supported on {_REPR} yet. Use autodown '
-             '(`sky autostop --down` or `-i <minutes> --down`) instead.'),
+            (f'Auto-stop is not supported on {_REPR} yet; terminate clusters '
+             'with `sky down`.'),
+        clouds.CloudImplementationFeatures.AUTODOWN:
+            (f'Auto-down is not supported on {_REPR} yet; terminate clusters '
+             'with `sky down`.'),
         clouds.CloudImplementationFeatures.MULTI_NODE:
             (f'Multi-node clusters are not supported on {_REPR} yet, as its '
              'instances have no private network between them.'),
@@ -62,6 +73,11 @@ class Runcrate(clouds.Cloud):
              f'{_REPR} yet.'),
         clouds.CloudImplementationFeatures.LOCAL_DISK:
             (f'Specifying local disks is not supported on {_REPR} yet.'),
+        clouds.CloudImplementationFeatures.OPEN_PORTS:
+            (f'Opening ports per cluster is not supported on {_REPR} because '
+             f'{_REPR} firewall rules apply to the entire environment. '
+             'Configure environment firewall rules or per-instance HTTPS '
+             f'links in {_REPR} directly.'),
     }
 
     PROVISIONER_VERSION = clouds.ProvisionerVersion.SKYPILOT
@@ -91,11 +107,14 @@ class Runcrate(clouds.Cloud):
         resources: Optional['resources_lib.Resources'] = None,
     ) -> List[clouds.Region]:
         assert zone is None, 'Runcrate does not support zones.'
-        del accelerators, zone, resources  # unused
+        del accelerators, zone  # unused
         if use_spot:
             return []
-        regions = catalog.get_region_zones_for_instance_type(
-            instance_type, use_spot, _CLOUD)
+        min_disk_gb = (resources.disk_size if
+                       (resources is not None and
+                        resources.disk_size_specified) else None)
+        regions = runcrate_catalog.get_region_zones_for_instance_type(
+            instance_type, use_spot, min_disk_gb=min_disk_gb)
         if region is not None:
             regions = [r for r in regions if r.name == region]
         return regions
@@ -175,16 +194,30 @@ class Runcrate(clouds.Cloud):
         cls,
         instance_type: str,
     ) -> Optional[Dict[str, Union[int, float]]]:
-        return catalog.get_accelerators_from_instance_type(instance_type,
-                                                           clouds=_CLOUD)
+        try:
+            return catalog.get_accelerators_from_instance_type(instance_type,
+                                                               clouds=_CLOUD)
+        except ValueError:
+            parsed = runcrate_utils.parse_instance_type_name(instance_type)
+            if parsed is None:
+                raise
+            acc_name, acc_count, _, _ = parsed
+            return {acc_name: acc_count} if acc_name is not None else None
 
     @classmethod
     def get_vcpus_mem_from_instance_type(
         cls,
         instance_type: str,
     ) -> Tuple[Optional[float], Optional[float]]:
-        return catalog.get_vcpus_mem_from_instance_type(instance_type,
-                                                        clouds=_CLOUD)
+        try:
+            return catalog.get_vcpus_mem_from_instance_type(instance_type,
+                                                            clouds=_CLOUD)
+        except ValueError:
+            parsed = runcrate_utils.parse_instance_type_name(instance_type)
+            if parsed is None:
+                raise
+            _, _, vcpus, mem = parsed
+            return vcpus, mem
 
     @classmethod
     def get_zone_shell_cmd(cls) -> Optional[str]:
@@ -200,16 +233,22 @@ class Runcrate(clouds.Cloud):
         dryrun: bool = False,
         volume_mounts: Optional[List['volume_lib.VolumeMount']] = None,
     ) -> Dict[str, Any]:
-        del cluster_name, zones, num_nodes, dryrun, volume_mounts  # unused
+        del zones, num_nodes, dryrun, volume_mounts  # unused
         resources = resources.assert_launchable()
         acc_dict = self.get_accelerators_from_instance_type(
             resources.instance_type)
         custom_resources = resources_utils.make_ray_custom_resources_str(
             acc_dict)
+        runcrate_cluster_name = (runcrate_utils.cluster_provider_name(
+            cluster_name.display_name,
+            cluster_name.name_on_cloud,
+            self._MAX_CLUSTER_NAME_LEN_LIMIT,
+        ) if cluster_name is not None else None)
         return {
             'instance_type': resources.instance_type,
             'custom_resources': custom_resources,
             'region': region.name,
+            'runcrate_cluster_name': runcrate_cluster_name,
             # The live offer is picked at launch, so the provisioner checks
             # its price and disk against these again.
             'max_hourly_cost': resources.max_hourly_cost,
@@ -243,9 +282,11 @@ class Runcrate(clouds.Cloud):
                 resource_list.append(r)
             return resource_list
 
+        min_disk_gb = (resources.disk_size
+                       if resources.disk_size_specified else None)
         accelerators = resources.accelerators
         if accelerators is None:
-            default_instance_type = Runcrate.get_default_instance_type(
+            default_instance_type = runcrate_catalog.get_default_instance_type(
                 cpus=resources.cpus,
                 memory=resources.memory,
                 disk_tier=resources.disk_tier,
@@ -253,7 +294,8 @@ class Runcrate(clouds.Cloud):
                 region=resources.region,
                 zone=resources.zone,
                 use_spot=resources.use_spot,
-                max_hourly_cost=resources.max_hourly_cost)
+                max_hourly_cost=resources.max_hourly_cost,
+                min_disk_gb=min_disk_gb)
             if default_instance_type is None:
                 return resources_utils.FeasibleResources([], [], None)
             return resources_utils.FeasibleResources(
@@ -261,18 +303,18 @@ class Runcrate(clouds.Cloud):
 
         assert len(accelerators) == 1, resources
         acc, acc_count = list(accelerators.items())[0]
-        (instance_list,
-         fuzzy_candidate_list) = catalog.get_instance_type_for_accelerator(
-             acc,
-             acc_count,
-             use_spot=resources.use_spot,
-             cpus=resources.cpus,
-             memory=resources.memory,
-             local_disk=resources.local_disk,
-             region=resources.region,
-             zone=resources.zone,
-             max_hourly_cost=resources.max_hourly_cost,
-             clouds=_CLOUD)
+        (instance_list, fuzzy_candidate_list) = (
+            runcrate_catalog.get_instance_type_for_accelerator(
+                acc,
+                acc_count,
+                use_spot=resources.use_spot,
+                cpus=resources.cpus,
+                memory=resources.memory,
+                local_disk=resources.local_disk,
+                region=resources.region,
+                zone=resources.zone,
+                max_hourly_cost=resources.max_hourly_cost,
+                min_disk_gb=min_disk_gb))
         if instance_list is None:
             return resources_utils.FeasibleResources([], fuzzy_candidate_list,
                                                      None)
@@ -285,8 +327,9 @@ class Runcrate(clouds.Cloud):
         """Checks if the user has access credentials to Runcrate."""
         hint = (f'Create an API key at {runcrate_utils.API_KEY_URL} and save '
                 'it:\n    '
-                f'  mkdir -p ~/.runcrate && echo "<your API key>" > '
-                f'{runcrate_utils.CREDENTIALS_PATH}')
+                '  mkdir -p -m 700 ~/.runcrate && '
+                '(umask 077 && printf \'%s\\n\' "<your API key>" > '
+                f'{runcrate_utils.CREDENTIALS_PATH})')
         if not os.path.exists(
                 os.path.expanduser(runcrate_utils.CREDENTIALS_PATH)):
             return False, (f'Runcrate API key not found at '
@@ -298,13 +341,23 @@ class Runcrate(clouds.Cloud):
         return True, None
 
     def get_credential_file_mounts(self) -> Dict[str, str]:
-        return {
-            runcrate_utils.CREDENTIALS_PATH: runcrate_utils.CREDENTIALS_PATH
-        }
+        # Do not upload the environment-wide Runcrate API key onto remote
+        # clusters (including clusters launched on other clouds). Provisioning
+        # runs from the SkyPilot API server/client.
+        return {}
 
     @classmethod
     def get_user_identities(cls) -> Optional[List[List[str]]]:
-        return None
+        try:
+            env_id = runcrate_utils.get_current_environment_id()
+        except runcrate_utils.RuncrateError as e:
+            with ux_utils.print_exception_no_traceback():
+                raise exceptions.CloudUserIdentityError(
+                    'Failed to get Runcrate environment identity.\n'
+                    '  Reason: '
+                    f'{common_utils.format_exception(e, use_bracket=True)}'
+                ) from e
+        return [[f'runcrate-env:{env_id}']]
 
     def instance_type_exists(self, instance_type: str) -> bool:
         return catalog.instance_type_exists(instance_type, _CLOUD)

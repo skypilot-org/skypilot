@@ -2183,21 +2183,21 @@ Verda |community-badge|
 Runcrate |community-badge|
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-`Runcrate <https://www.runcrate.ai/?utm_source=skypilot&utm_medium=directory&utm_campaign=gpu_pricing>`__ is a GPU cloud that rents GPU and CPU virtual machines by the hour in many regions. To use Runcrate with SkyPilot:
+`Runcrate <https://www.runcrate.ai>`__ is an AI cloud providing on-demand GPU and CPU virtual machines across multiple regions. To use Runcrate with SkyPilot:
 
 1. Create an API key on the `API keys <https://www.runcrate.ai/dashboard/api-keys>`__ page of the Runcrate dashboard. A key acts in one environment of your workspace.
-2. Save the key to :code:`~/.runcrate/api_key`:
+2. Save the key to :code:`~/.runcrate/api_key` with owner-only permissions:
 
 .. code-block:: shell
 
-  mkdir -p ~/.runcrate
-  echo "<your_api_key_here>" > ~/.runcrate/api_key
+  mkdir -p -m 700 ~/.runcrate
+  (umask 077 && printf '%s\n' "<your_api_key_here>" > ~/.runcrate/api_key)
 
 3. You are all set! Runcrate does not require any additional dependencies.
 
 .. note::
 
-  Runcrate clusters are single-node, and they can be terminated or auto-terminated (``--down``) but not stopped. Ports requested with ``ports:`` are opened in the environment's firewall, which applies to every instance in that environment.
+  Runcrate clusters are single-node, and they can be terminated with ``sky down`` (stop and auto-stop/auto-down are not supported). Per-cluster ``ports:`` is not supported because Runcrate firewall rules apply to the entire environment; configure environment firewall rules or per-instance HTTPS links in the Runcrate dashboard or API instead.
 
 
 .. _docker-image:

@@ -1,11 +1,10 @@
 """Runcrate instance provisioning."""
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from sky import sky_logging
 from sky.provision import common
 from sky.provision.runcrate import utils
-from sky.utils import resources_utils
 from sky.utils import status_lib
 
 PROVIDER_NAME = 'runcrate'
@@ -27,23 +26,37 @@ _STATUS_MAP = {
 logger = sky_logging.init_logger(__name__)
 
 
-def _node_name(cluster_name_on_cloud: str, node_type: str) -> str:
-    return f'{cluster_name_on_cloud}-{node_type}'
+def _provider_cluster_name(
+    cluster_name_on_cloud: str,
+    provider_config: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Returns the persisted collision-free Runcrate cluster prefix."""
+    if provider_config and provider_config.get('cluster_name'):
+        return provider_config['cluster_name']
+    return cluster_name_on_cloud
 
 
-def _filter_instances(cluster_name_on_cloud: str) -> Dict[str, Dict[str, Any]]:
+def _node_name(provider_cluster_name: str, node_type: str) -> str:
+    return f'{provider_cluster_name}-{node_type}'
+
+
+def _filter_instances(
+    cluster_name_on_cloud: str,
+    provider_config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Dict[str, Any]]:
     """Starting and running instances of a cluster, by instance id.
 
     The API matches `search` as a substring, so names are compared exactly
     here: another cluster's name may start with this one.
     """
+    prefix = _provider_cluster_name(cluster_name_on_cloud, provider_config)
     names = {
-        _node_name(cluster_name_on_cloud, _HEAD),
-        _node_name(cluster_name_on_cloud, _WORKER),
+        _node_name(prefix, _HEAD),
+        _node_name(prefix, _WORKER),
     }
     return {
         instance['id']: instance
-        for instance in utils.list_instances(cluster_name_on_cloud)
+        for instance in utils.list_instances(prefix)
         if instance.get('name') in names
     }
 
@@ -86,7 +99,9 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
                   config: common.ProvisionConfig) -> common.ProvisionRecord:
     """See sky/provision/__init__.py"""
     del cluster_name  # unused
-    instances = _filter_instances(cluster_name_on_cloud)
+    provider_name = _provider_cluster_name(cluster_name_on_cloud,
+                                           config.provider_config)
+    instances = _filter_instances(cluster_name_on_cloud, config.provider_config)
     head_instance_id = next(
         (i for i, instance in instances.items() if _is_head(instance)), None)
 
@@ -116,8 +131,7 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
         for _ in range(to_start_count):
             node_type = _HEAD if head_instance_id is None else _WORKER
             instance = utils.create_instance(
-                _node_name(cluster_name_on_cloud, node_type), offer['id'],
-                ssh_key_id)
+                _node_name(provider_name, node_type), offer['id'], ssh_key_id)
             logger.debug(f'Created Runcrate instance {instance["id"]} '
                          f'({node_type}) from offer {offer["id"]}.')
             created_instance_ids.append(instance['id'])
@@ -160,9 +174,8 @@ def terminate_instances(
     worker_only: bool = False,
 ) -> None:
     """See sky/provision/__init__.py"""
-    del provider_config  # unused
-    for instance_id, instance in _filter_instances(
-            cluster_name_on_cloud).items():
+    for instance_id, instance in _filter_instances(cluster_name_on_cloud,
+                                                   provider_config).items():
         if worker_only and _is_head(instance):
             continue
         logger.debug(f'Terminating Runcrate instance {instance_id}.')
@@ -178,8 +191,8 @@ def get_cluster_info(
     del region  # unused
     instances: Dict[str, List[common.InstanceInfo]] = {}
     head_instance_id = None
-    for instance_id, instance in _filter_instances(
-            cluster_name_on_cloud).items():
+    for instance_id, instance in _filter_instances(cluster_name_on_cloud,
+                                                   provider_config).items():
         if instance.get('status') != 'running' or not instance.get('ip'):
             continue
         instances[instance_id] = [
@@ -214,11 +227,11 @@ def query_instances(
     retry_if_missing: bool = False,
 ) -> Dict[str, Tuple[Optional['status_lib.ClusterStatus'], Optional[str]]]:
     """See sky/provision/__init__.py"""
-    del cluster_name, provider_config, retry_if_missing  # unused
+    del cluster_name, retry_if_missing  # unused
     statuses: Dict[str, Tuple[Optional['status_lib.ClusterStatus'],
                               Optional[str]]] = {}
-    for instance_id, instance in _filter_instances(
-            cluster_name_on_cloud).items():
+    for instance_id, instance in _filter_instances(cluster_name_on_cloud,
+                                                   provider_config).items():
         status = _STATUS_MAP.get(instance.get('status', ''),
                                  status_lib.ClusterStatus.INIT)
         if non_terminated_only and status is None:
@@ -232,27 +245,13 @@ def open_ports(
     ports: List[str],
     provider_config: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Opens TCP ports to anywhere in the API key's environment.
-
-    Runcrate firewall rules belong to an environment and apply to all of its
-    instances; running instances pick up a new rule within about a minute.
-    """
-    del provider_config  # unused
-    already_open: Set[int] = set()
-    for rule in utils.list_firewall_rules():
-        if (rule.get('protocol') == 'tcp' and
-                '0.0.0.0/0' in rule.get('sources', [])):
-            already_open.update(
-                range(rule['port_from'],
-                      (rule.get('port_to') or rule['port_from']) + 1))
-    to_open = resources_utils.port_ranges_to_set(ports) - already_open
-    for port_range in resources_utils.port_set_to_ranges(to_open):
-        start, _, end = port_range.partition('-')
-        port_from = int(start)
-        port_to = int(end) if end else port_from
-        logger.debug(f'Opening TCP {port_range} for {cluster_name_on_cloud}.')
-        utils.add_firewall_rule(port_from, port_to,
-                                f'SkyPilot {cluster_name_on_cloud}'[:100])
+    """Per-cluster port rules are unsupported (firewall is environment-wide)."""
+    del cluster_name_on_cloud, ports, provider_config  # unused
+    raise NotImplementedError(
+        'Opening ports per cluster is not supported on Runcrate because '
+        'Runcrate firewall rules apply to the entire environment. Configure '
+        'environment firewall rules or per-instance HTTPS links in Runcrate '
+        'directly.')
 
 
 def cleanup_ports(
@@ -260,11 +259,5 @@ def cleanup_ports(
     ports: List[str],
     provider_config: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Keeps the firewall rules.
-
-    Rules apply to the whole environment, so other clusters and instances in
-    it may rely on them.
-    """
+    """No-op: per-cluster port opening is unsupported on Runcrate."""
     del cluster_name_on_cloud, ports, provider_config  # unused
-    logger.debug('Keeping Runcrate firewall rules: they apply to the whole '
-                 'environment.')

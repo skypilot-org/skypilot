@@ -9,6 +9,9 @@ provider:
   type: external
   module: sky.provision.runcrate
   region: "{{region}}"
+{%- if runcrate_cluster_name %}
+  cluster_name: "{{runcrate_cluster_name}}"
+{%- endif %}
   # Disable launch config check for worker nodes as it can cause resource
   # leakage. SkyPilot's run_instances() already makes sure the right nodes
   # exist.

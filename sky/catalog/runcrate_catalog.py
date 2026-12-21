@@ -8,6 +8,7 @@ import typing
 from typing import Dict, List, Optional, Tuple, Union
 
 from sky.catalog import common
+from sky.utils import resources_utils
 from sky.utils import ux_utils
 
 if typing.TYPE_CHECKING:
@@ -20,6 +21,12 @@ _DEFAULT_NUM_VCPUS = 8
 
 _df = common.read_catalog('runcrate/vms.csv',
                           pull_frequency_hours=_PULL_FREQUENCY_HOURS)
+
+
+def _filter_by_disk_size(df, min_disk_gb: Optional[int]):
+    if min_disk_gb is not None and 'StorageGiB' in df.columns:
+        return df[df['StorageGiB'].fillna(0) >= min_disk_gb]
+    return df
 
 
 def instance_type_exists(instance_type: str) -> bool:
@@ -52,17 +59,19 @@ def get_vcpus_mem_from_instance_type(
 def get_default_instance_type(
         cpus: Optional[str] = None,
         memory: Optional[str] = None,
-        disk_tier: Optional[str] = None,
+        disk_tier: Optional[resources_utils.DiskTier] = None,
         local_disk: Optional[str] = None,
         region: Optional[str] = None,
         zone: Optional[str] = None,
         use_spot: bool = False,
-        max_hourly_cost: Optional[float] = None) -> Optional[str]:
+        max_hourly_cost: Optional[float] = None,
+        min_disk_gb: Optional[int] = None) -> Optional[str]:
     del disk_tier, local_disk  # Unused.
     if cpus is None and memory is None:
         cpus = f'{_DEFAULT_NUM_VCPUS}+'
+    df = _filter_by_disk_size(_df, min_disk_gb)
     return common.get_instance_type_for_cpus_mem_impl(
-        _df,
+        df,
         cpus,
         memory,
         region=region,
@@ -85,12 +94,14 @@ def get_instance_type_for_accelerator(
     local_disk: Optional[str] = None,
     region: Optional[str] = None,
     zone: Optional[str] = None,
-    max_hourly_cost: Optional[float] = None
+    max_hourly_cost: Optional[float] = None,
+    min_disk_gb: Optional[int] = None,
 ) -> Tuple[Optional[List[str]], List[str]]:
     """Returns a list of instance types that have the given accelerator."""
     del local_disk  # unused
+    df = _filter_by_disk_size(_df, min_disk_gb)
     return common.get_instance_type_for_accelerator_impl(
-        df=_df,
+        df=df,
         acc_name=acc_name,
         acc_count=acc_count,
         cpus=cpus,
@@ -105,9 +116,12 @@ def regions() -> List['cloud.Region']:
     return common.get_region_zones(_df, use_spot=False)
 
 
-def get_region_zones_for_instance_type(instance_type: str,
-                                       use_spot: bool) -> List['cloud.Region']:
-    df = _df[_df['InstanceType'] == instance_type]
+def get_region_zones_for_instance_type(
+        instance_type: str,
+        use_spot: bool,
+        min_disk_gb: Optional[int] = None) -> List['cloud.Region']:
+    df = _filter_by_disk_size(_df[_df['InstanceType'] == instance_type],
+                              min_disk_gb)
     return common.get_region_zones(df, use_spot)
 
 

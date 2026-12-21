@@ -6,11 +6,14 @@ from unittest import mock
 import pytest
 
 from sky import clouds
+from sky import exceptions
+from sky.catalog import runcrate_catalog
 from sky.catalog.data_fetchers import fetch_runcrate
 from sky.clouds import runcrate
 from sky.provision import common
 from sky.provision.runcrate import instance
 from sky.provision.runcrate import utils
+from sky.utils import resources_utils
 
 _PUBLIC_KEY = ('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID3bgGcXo6G9ASrOhrVAFnwNk'
                'xnl6tj49O31h85HRqut test')
@@ -69,6 +72,25 @@ class TestOffers:
             _offer(deployment_type='container', port_mapped=True))
         assert not utils.is_supported_offer(_offer(host_tier='community'))
         assert not utils.is_supported_offer(_offer(gpu_type='NEWGPU'))
+        assert not utils.is_supported_offer(_offer(term_only=True))
+        assert not utils.is_supported_offer(_offer(minimum_billed_minutes=60))
+
+    def test_parse_instance_type_name_recovers_evicted_shapes(self):
+        assert utils.parse_instance_type_name('1x_A6000_6c_48g') == ('A6000', 1,
+                                                                     6.0, 48.0)
+        assert utils.parse_instance_type_name('8x_H200-NVL_120c_1024g') == (
+            'H200-NVL', 8, 120.0, 1024.0)
+        assert utils.parse_instance_type_name('cpu_8c_32g') == (None, 0, 8.0,
+                                                                32.0)
+        assert utils.parse_instance_type_name('1x_UNKNOWN_6c_48g') is None
+
+    def test_cluster_provider_name_disambiguates_colliding_names(self):
+        n1 = utils.cluster_provider_name('train_a', 'train-a-1234')
+        n2 = utils.cluster_provider_name('train-a', 'train-a-1234')
+        assert n1 != n2
+        assert len(n1) <= 120
+        assert len(n2) <= 120
+        assert n1 == utils.cluster_provider_name('train_a', 'train-a-1234')
 
     def test_region_codes_never_contain_a_slash(self):
         assert utils.region_name('us/midwest') == 'us-midwest'
@@ -115,9 +137,9 @@ class TestCatalogFetcher:
 
     def test_one_row_per_type_and_region_at_cheapest_price(self):
         rows = fetch_runcrate.make_rows([
-            _offer(hourly_rate=0.78),
-            _offer(hourly_rate=0.66),
-            _offer(region='kansascity-usa-1', hourly_rate=0.74),
+            _offer(hourly_rate=0.78, storage_gb=500),
+            _offer(hourly_rate=0.66, storage_gb=256),
+            _offer(region='kansascity-usa-1', hourly_rate=0.74, storage_gb=256),
             _offer(deployment_type='container',
                    port_mapped=True,
                    hourly_rate=0.1),
@@ -125,6 +147,7 @@ class TestCatalogFetcher:
                    gpu_count=0,
                    cpu_cores=8,
                    memory_gb=32,
+                   storage_gb=128,
                    hourly_rate=0.16),
         ])
         by_key = {(row[0], row[6]): row for row in rows}
@@ -136,8 +159,10 @@ class TestCatalogFetcher:
         gpu_row = by_key[('1x_A6000_6c_48g', 'us-midwest')]
         assert gpu_row[1:6] == ['A6000', 1, 6.0, 48.0, 0.66]
         assert 'SizeInMiB' in gpu_row[7]
+        assert gpu_row[9] == 500.0
         cpu_row = by_key[('cpu_8c_32g', 'us-midwest')]
         assert cpu_row[1:3] == ['', '']
+        assert cpu_row[9] == 128.0
 
 
 class TestRequests:
@@ -181,6 +206,31 @@ class TestRequests:
         monkeypatch.setattr(utils.requests, 'request',
                             lambda *a, **k: calls.pop(0))
         assert utils._request('POST', '/instances', body={}) == {'id': 'i-1'}
+
+    def test_delete_instance_raises_on_paid_window_202(self, monkeypatch):
+        resp = self._response(
+            202, {
+                'id': 'i-1',
+                'ended': False,
+                'code': 'PAID_WINDOW',
+                'paid_until': '2026-12-21T12:00:00Z',
+                'ends_at': '2026-12-21T12:00:00Z',
+                'message': 'Instance stays up until minimum window ends',
+            })
+        monkeypatch.setattr(utils.requests, 'request', lambda *a, **k: resp)
+        with pytest.raises(utils.RuncrateError,
+                           match='2026-12-21T12:00:00Z') as e:
+            utils.delete_instance('i-1')
+        assert e.value.status_code == 202
+        assert e.value.code == 'PAID_WINDOW'
+
+    def test_delete_instance_succeeds_on_204_and_404(self, monkeypatch):
+        resp_204 = mock.Mock(status_code=204, content=b'', headers={})
+        monkeypatch.setattr(utils.requests, 'request', lambda *a, **k: resp_204)
+        utils.delete_instance('i-1')
+        monkeypatch.setattr(utils.requests, 'request',
+                            lambda *a, **k: self._response(404))
+        utils.delete_instance('i-1')
 
 
 class TestSshKeys:
@@ -309,27 +359,129 @@ class TestProvisioner:
         assert record.head_instance_id == 'i-1'
         assert record.created_instance_ids == ['i-1']
 
-    def test_open_ports_adds_only_missing_ports(self, monkeypatch):
+    def test_open_ports_is_unsupported(self):
+        assert (clouds.CloudImplementationFeatures.OPEN_PORTS
+                in runcrate.Runcrate._CLOUD_UNSUPPORTED_FEATURES)
+        with pytest.raises(NotImplementedError):
+            instance.open_ports('c-1234', ['8080'])
+
+    def test_colliding_display_names_use_distinct_vms(self, monkeypatch):
+        created: Dict[str, Dict[str, Any]] = {}
+
+        def list_instances(prefix: str):
+            return [inst for inst in created.values() if prefix in inst['name']]
+
+        def create_instance(name: str, offer_id: str, ssh_key_id: str):
+            del offer_id, ssh_key_id
+            inst_id = f'id-{len(created) + 1}'
+            created[inst_id] = {
+                'id': inst_id,
+                'name': name,
+                'status': 'running',
+                'ip': '1.2.3.4',
+            }
+            return created[inst_id]
+
+        def delete_instance(inst_id: str):
+            created.pop(inst_id, None)
+
+        monkeypatch.setattr(utils, 'list_instances', list_instances)
+        monkeypatch.setattr(utils, 'find_offer', lambda *_: _offer())
+        monkeypatch.setattr(utils, 'create_instance', create_instance)
+        monkeypatch.setattr(utils, 'get_instance_status', lambda i: created[i])
+        monkeypatch.setattr(utils, 'delete_instance', delete_instance)
+
+        name_a = utils.cluster_provider_name('train_a', 'train-a-1234')
+        name_b = utils.cluster_provider_name('train-a', 'train-a-1234')
+        cfg_a = _provision_config()
+        cfg_a.provider_config['cluster_name'] = name_a
+        cfg_b = _provision_config()
+        cfg_b.provider_config['cluster_name'] = name_b
+
+        rec_a = instance.run_instances('us-midwest', 'train_a', 'train-a-1234',
+                                       cfg_a)
+        rec_b = instance.run_instances('us-midwest', 'train-a', 'train-a-1234',
+                                       cfg_b)
+        assert rec_a.head_instance_id != rec_b.head_instance_id
+        assert len(created) == 2
+
+        instance.terminate_instances('train-a-1234', cfg_b.provider_config)
+        assert rec_b.head_instance_id not in created
+        assert rec_a.head_instance_id in created
+
+    def test_evicted_shape_resolves_accelerators_and_vcpus(self, monkeypatch):
         monkeypatch.setattr(
-            utils, 'list_firewall_rules', lambda: [
-                {
-                    'protocol': 'tcp',
-                    'port_from': 22,
-                    'port_to': 22,
-                    'sources': ['0.0.0.0/0', '::/0']
-                },
-                {
-                    'protocol': 'tcp',
-                    'port_from': 8080,
-                    'port_to': 8080,
-                    'sources': ['203.0.113.7/32']
-                },
-            ])
-        added = []
-        monkeypatch.setattr(utils, 'add_firewall_rule',
-                            lambda *args: added.append(args[:2]))
-        instance.open_ports('c-1234', ['22', '8080-8081'])
-        assert added == [(8080, 8081)]
+            runcrate.catalog,
+            'get_accelerators_from_instance_type',
+            mock.Mock(side_effect=ValueError('evicted')),
+        )
+        monkeypatch.setattr(
+            runcrate.catalog,
+            'get_vcpus_mem_from_instance_type',
+            mock.Mock(side_effect=ValueError('evicted')),
+        )
+        assert runcrate.Runcrate.get_accelerators_from_instance_type(
+            '1x_A6000_6c_48g') == {
+                'A6000': 1
+            }
+        assert runcrate.Runcrate.get_accelerators_from_instance_type(
+            'cpu_8c_32g') is None
+        assert runcrate.Runcrate.get_vcpus_mem_from_instance_type(
+            '1x_A6000_6c_48g') == (6.0, 48.0)
+
+    def test_disk_size_filters_shapes_before_ranking(self, monkeypatch):
+        import pandas as pd  # pylint: disable=import-outside-toplevel
+
+        df = pd.DataFrame([
+            {
+                'InstanceType': 'cpu_8c_32g',
+                'AcceleratorName': '',
+                'AcceleratorCount': float('nan'),
+                'vCPUs': 8.0,
+                'MemoryGiB': 32.0,
+                'Price': 0.10,
+                'Region': 'us-midwest',
+                'GpuInfo': '',
+                'SpotPrice': float('nan'),
+                'StorageGiB': 100.0,
+            },
+            {
+                'InstanceType': 'cpu_8c_64g',
+                'AcceleratorName': '',
+                'AcceleratorCount': float('nan'),
+                'vCPUs': 8.0,
+                'MemoryGiB': 64.0,
+                'Price': 0.25,
+                'Region': 'us-midwest',
+                'GpuInfo': '',
+                'SpotPrice': float('nan'),
+                'StorageGiB': 500.0,
+            },
+        ])
+        monkeypatch.setattr(runcrate_catalog, '_df', df)
+        assert runcrate_catalog.get_default_instance_type(
+            cpus='8', min_disk_gb=500) == 'cpu_8c_64g'
+        assert runcrate_catalog.get_default_instance_type(
+            cpus='8', min_disk_gb=None) == 'cpu_8c_32g'
+        assert runcrate_catalog.get_default_instance_type(
+            cpus='8', min_disk_gb=1000) is None
+
+    def test_make_deploy_variables_includes_provider_cluster_name(self):
+        cloud = runcrate.Runcrate()
+        resources = mock.Mock(unsafe=True,
+                              instance_type='1x_A6000_6c_48g',
+                              max_hourly_cost=None,
+                              disk_size=256,
+                              disk_size_specified=False)
+        resources.assert_launchable.return_value = resources
+        cname = resources_utils.ClusterName('train_a', 'train-a-1234')
+        with mock.patch.object(cloud,
+                               'get_accelerators_from_instance_type',
+                               return_value={'A6000': 1}):
+            variables = cloud.make_deploy_resources_variables(
+                resources, cname, clouds.Region('us-midwest'), None, 1)
+        assert variables['runcrate_cluster_name'] == (
+            utils.cluster_provider_name('train_a', 'train-a-1234'))
 
 
 class TestCredentials:
@@ -355,3 +507,47 @@ class TestCredentials:
             clouds.CloudCapability.COMPUTE)
         assert not valid
         assert 'Invalid API key' in hint
+
+    def test_credential_file_mounts_is_empty(self):
+        assert runcrate.Runcrate().get_credential_file_mounts() == {}
+        assert (clouds.CloudImplementationFeatures.AUTODOWN
+                in runcrate.Runcrate._CLOUD_UNSUPPORTED_FEATURES)
+
+    def test_user_identities_tracks_environment_across_key_rotations(
+            self, monkeypatch):
+        monkeypatch.setattr(utils, '_ENV_ID_CACHE', {})
+        active_key = {'val': 'rc_live_dev_key_1'}
+        monkeypatch.setattr(utils, 'read_api_key', lambda: active_key['val'])
+
+        def fake_request(method, path, params=None, body=None):
+            del method, params, body
+            if path == '/environments':
+                return [{'id': 'env-dev'}, {'id': 'env-staging'}]
+            if active_key['val'].startswith('rc_live_dev'):
+                if path == '/environments/env-dev':
+                    return {'id': 'env-dev'}
+                raise utils.RuncrateError('Not found', status_code=404)
+            if path == '/environments/env-staging':
+                return {'id': 'env-staging'}
+            raise utils.RuncrateError('Not found', status_code=404)
+
+        monkeypatch.setattr(utils, '_request', fake_request)
+        id_dev_1 = runcrate.Runcrate.get_user_identities()
+        assert id_dev_1 == [['runcrate-env:env-dev']]
+        # Rotating keys in the same environment preserves the identity.
+        active_key['val'] = 'rc_live_dev_key_2'
+        assert runcrate.Runcrate.get_user_identities() == id_dev_1
+        # Switching to another environment produces a different identity.
+        active_key['val'] = 'rc_live_staging_key_1'
+        assert runcrate.Runcrate.get_user_identities() == [[
+            'runcrate-env:env-staging'
+        ]]
+
+    def test_user_identities_raises_cloud_user_identity_error(
+            self, monkeypatch):
+        monkeypatch.setattr(utils, '_ENV_ID_CACHE', {})
+        monkeypatch.setattr(
+            utils, 'read_api_key',
+            mock.Mock(side_effect=utils.RuncrateError('missing key')))
+        with pytest.raises(exceptions.CloudUserIdentityError):
+            runcrate.Runcrate.get_user_identities()
