@@ -220,7 +220,11 @@ class EverXCloud(clouds.Cloud):
         # budget and explicit disk size against the live offer.
         max_hourly_cost_micro = None
         if resources.max_hourly_cost is not None:
-            max_hourly_cost_micro = int(resources.max_hourly_cost * 1_000_000)
+            # Round instead of truncating: float error would otherwise put
+            # the inclusive limit one microdollar below an exact price
+            # (2.01 * 1e6 == 2009999.9999999998).
+            max_hourly_cost_micro = round(resources.max_hourly_cost *
+                                          1_000_000)
         min_disk_gb = (resources.disk_size
                        if resources.disk_size_specified else None)
 

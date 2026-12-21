@@ -638,6 +638,18 @@ def test_deploy_vars_carry_budget_and_explicit_disk():
     assert variables['max_hourly_cost_micro'] is None
 
 
+def test_deploy_vars_budget_keeps_exact_price():
+    # 2.01 * 1e6 is 2009999.99... in floating point: truncating it would
+    # reject an offer priced exactly at the inclusive $2.01 limit.
+    variables = _deploy_vars(max_hourly_cost=2.01)
+    assert variables['max_hourly_cost_micro'] == 2_010_000
+
+
+def test_debug_dump_redacts_api_key():
+    from sky.utils import debug_dump_helpers
+    assert 'EVERXCLOUD_API_KEY' in debug_dump_helpers.SENSITIVE_ENV_VARS
+
+
 def test_deploy_vars_ignore_default_disk():
     variables = _deploy_vars()
     assert variables['min_disk_gb'] is None
