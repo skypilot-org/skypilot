@@ -3377,7 +3377,7 @@ def test_unauthenticated_request_upserts_user(counted_user_upsert):
     _run_override_as_user(authenticated=False)
     # The client chose the id, so a new name for it is a rename, allowed.
     assert counted_user_upsert == [('user-1', True)]
-    executor._seed_role_if_missing.assert_called_once_with('user-1')
+    executor._seed_role_if_missing.assert_called_once_with('user-1', actor='alice')
 
 
 def test_authenticated_request_reads_user_for_resolver(counted_user_upsert,
