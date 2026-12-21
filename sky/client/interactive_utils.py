@@ -51,7 +51,7 @@ async def _handle_interactive_auth_websocket(session_id: str) -> None:
 
     headers = {}
     # Add service account auth if available
-    headers.update(service_account_auth.get_service_account_headers())
+    headers.update(service_account_auth.get_service_account_headers(ws_url))
     # Add cookie auth with URL-aware filtering
     headers.update(server_common.get_cookie_header_for_url(ws_url))
 

@@ -15,6 +15,19 @@ provider:
   cluster: "{{slurm_cluster}}"
   partition: "{{slurm_partition}}"
   provision_timeout: {{provision_timeout}}
+  sky_base_dir: {{sky_base_dir | tojson}}
+  # Persisted across stop/start; separates snapshots of same-name clusters.
+  snapshot_id: {{snapshot_id | tojson}}
+{% if image_id is not none %}
+  # Container-ness is read from this persisted field (see
+  # provision/slurm/instance.py::get_command_runners); it must not be probed
+  # over the shared filesystem, where NFS caching can hide the file.
+  # It renders from the same deploy variable as node_config.image_id below
+  # (docker: prefix already stripped by extract_docker_image); snapshot
+  # restore validates the manifest's image_id against node_config.image_id,
+  # so the two must stay identical.
+  container_image: {{image_id | tojson}}
+{% endif %}
 {% if slurm_user is defined and slurm_user is not none %}
   slurm_user: {{slurm_user | tojson}}
 {% endif %}
@@ -54,6 +67,9 @@ available_node_types:
 {% endif %}
 {% if sbatch_options is defined and sbatch_options %}
       sbatch_options: {{sbatch_options | tojson}}
+{% endif %}
+{% if slurm_volume_mounts is defined and slurm_volume_mounts %}
+      volume_mounts: {{slurm_volume_mounts | tojson}}
 {% endif %}
 
       # TODO: more configs that is required by the provisioner to create new
@@ -138,7 +154,9 @@ setup_commands:
     # TODO(kevin): Host the binary somewhere, so we don't have to build it every time.
     if [ "$(id -u)" = "0" ]; then
       set -e
-      DROPBEAR_VERSION=2025.89
+      DROPBEAR_VERSION=2026.95
+      # Only reuse builds with the bundled libtomcrypt fix for CVE-2026-146431.
+      DROPBEAR_BUILD="${DROPBEAR_VERSION}+bundled"
       PACKAGES="socat iproute2 ccache"
       export CCACHE_DIR=/var/cache/ccache
       # Only Debian-based images are supported for now.
@@ -167,14 +185,16 @@ setup_commands:
         set -e
         return 1
       }
-      if ! /usr/local/bin/dropbear -V 2>&1 | grep -q "$DROPBEAR_VERSION"; then
+      if ! /usr/local/bin/dropbear -V 2>&1 | grep -Fxq "Dropbear v$DROPBEAR_BUILD"; then
         cd /tmp
         apt_install_with_retries build-essential $PACKAGES
         curl -sfL https://matt.ucc.asn.au/dropbear/releases/dropbear-$DROPBEAR_VERSION.tar.bz2 -o /tmp/dropbear.tar.bz2 || \
           curl -sfL https://dropbear.nl/mirror/releases/dropbear-$DROPBEAR_VERSION.tar.bz2 -o /tmp/dropbear.tar.bz2
         tar xjf /tmp/dropbear.tar.bz2 && rm -f /tmp/dropbear.tar.bz2
         cd dropbear-$DROPBEAR_VERSION
-        ./configure --disable-zlib --disable-syslog --disable-wtmp --disable-lastlog >/dev/null
+        printf '#define DROPBEAR_VERSION "%s"\n' "$DROPBEAR_BUILD" > localoptions.h
+        ./configure --enable-bundled-libtom --disable-zlib --disable-syslog \
+          --disable-wtmp --disable-lastlog >/dev/null
         BUILD_START=$SECONDS
         make CC="ccache gcc" -j$(nproc) PROGRAMS="dropbear" >/dev/null
         echo "[dropbear] Build took $((SECONDS - BUILD_START))s"

@@ -1,5 +1,7 @@
 """Test exception serialization and deserialization."""
 
+import pickle
+
 from sky import exceptions
 from sky.utils import status_lib
 
@@ -32,6 +34,64 @@ def test_resources_unavailable_error():
     assert str(deserialized.failover_history[0]) == 'test1'
     assert str(deserialized.failover_history[1]) == 'test2'
     assert deserialized.stacktrace == 'test_stacktrace'
+
+
+def test_provision_unsupported_error_is_not_a_capacity_failure():
+    """An unsupportable request must not read as unavailable resources.
+
+    Callers that decide whether to keep waiting for capacity test the
+    failover history for ResourcesUnavailableError -- see
+    sky/jobs/recovery_strategy.py, which fails a job directly when none of
+    the failures were capacity failures, rather than retrying forever.
+    Making ProvisionUnsupportedError a subclass of ResourcesUnavailableError
+    would silently turn every such failure back into "wait for room", so the
+    separation is load-bearing rather than stylistic.
+    """
+    assert not issubclass(exceptions.ProvisionUnsupportedError,
+                          exceptions.ResourcesUnavailableError)
+
+    def has_capacity_failure(history):
+        return any(
+            isinstance(err, exceptions.ResourcesUnavailableError)
+            for err in history)
+
+    assert not has_capacity_failure(
+        [exceptions.ProvisionUnsupportedError('no way to render this')])
+    # Mixed history: something might still free up, so the caller should keep
+    # its retry behaviour.
+    assert has_capacity_failure([
+        exceptions.ProvisionUnsupportedError('no way to render this'),
+        exceptions.ResourcesUnavailableError('out of room'),
+    ])
+
+
+def test_provision_unsupported_error_wrapped_for_an_existing_cluster():
+    """The failover tail is only reachable for a new or INIT cluster.
+
+    An UP/STOPPED cluster never falls through to it -- _yield_zones marks
+    those no_failover, and the tail asserts as much -- so a provisioning
+    failure there has to be wrapped and raised instead of continuing. The
+    wrapper is a ResourcesUnavailableError because that is what callers
+    catch; what tells them this was not a capacity failure is the history it
+    carries, which holds no ResourcesUnavailableError.
+    """
+    original = exceptions.ProvisionUnsupportedError('no way to render this')
+    wrapped = exceptions.ResourcesUnavailableError('no way to render this',
+                                                   no_failover=True,
+                                                   failover_history=[original])
+
+    assert wrapped.no_failover
+    assert not any(
+        isinstance(err, exceptions.ResourcesUnavailableError)
+        for err in wrapped.failover_history)
+
+
+def test_provision_unsupported_error_round_trips():
+    """It crosses the client/server boundary like any other launch error."""
+    e = exceptions.ProvisionUnsupportedError('no way to render this')
+    deserialized = _serialize_deserialize(e)
+    assert isinstance(deserialized, exceptions.ProvisionUnsupportedError)
+    assert str(deserialized) == 'no way to render this'
 
 
 def test_invalid_cloud_configs():
@@ -223,3 +283,23 @@ def test_wrap_unsafe_exceptions():
     sky_safe = _serialize_deserialize(sky_error)
     assert isinstance(sky_safe, exceptions.ClusterNotUpError)
     assert str(sky_safe) == 'test cluster'
+
+
+def test_refused_by_config():
+    refusal = exceptions.InvalidCloudConfigs('bad pod_config')
+    cases = [
+        ([], False),
+        ([refusal], True),
+        ([refusal, refusal], True),
+        ([refusal, exceptions.ResourcesUnavailableError('no room')], False),
+        ([refusal, exceptions.NotSupportedError('no')], False),
+    ]
+    for history, expected in cases:
+        error = exceptions.ResourcesUnavailableError('x',
+                                                     failover_history=history)
+        assert error.refused_by_config() is expected, history
+        # As the controller reads it back from the launch request.
+        stored = pickle.loads(
+            pickle.dumps(exceptions.serialize_exception(error)))
+        assert exceptions.deserialize_exception(
+            stored).refused_by_config() is expected, history

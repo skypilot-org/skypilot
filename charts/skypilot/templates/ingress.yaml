@@ -5,22 +5,45 @@
 {{- $enableBasicAuthInAPIServer := include "skypilot.enableBasicAuthInAPIServer" . | trim | eq "true" -}}
 {{- $fullName := include "skypilot.fullname" . -}}
 {{- $unifiedIngress := .Values.ingress.unified | default false -}}
+{{- $upstreamAuth := include "skypilot.upstreamAuthEnabled" . | trim | eq "true" -}}
+{{- $oauth2AtIngress := include "skypilot.oauth2AtIngress" . | trim | eq "true" -}}
+{{- $basicAuthAtIngress := include "skypilot.basicAuthAtIngress" . | trim | eq "true" -}}
+{{- /* A user-supplied configuration-snippet is merged into the chart's own
+       snippet below instead of being emitted as a duplicate key, which would
+       silently drop one of them. */ -}}
+{{- $snippetKey := "nginx.ingress.kubernetes.io/configuration-snippet" -}}
+{{- $userAnnotations := deepCopy (.Values.ingress.annotations | default dict) -}}
+{{- $userSnippet := index $userAnnotations $snippetKey | default "" -}}
+{{- $_ := unset $userAnnotations $snippetKey -}}
 
+{{- /* In unified mode Grafana and oauth2-proxy are served from the same host.
+       They live in a second Ingress object ("-aux") with the same auth and
+       controller annotations but without the chart's upstream-secret snippet:
+       ingress-nginx applies a configuration-snippet to every path of the
+       Ingress object that carries it, so one shared object would send the
+       API server's admin-equivalent secret to those backends. */ -}}
+{{- $variants := list "main" -}}
+{{- if and $unifiedIngress (or .Values.grafana.enabled (index .Values.ingress "oauth2-proxy" "enabled")) -}}
+{{- $variants = append $variants "aux" -}}
+{{- end -}}
+{{- range $variant := $variants }}
+{{- $isAux := eq $variant "aux" }}
+---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: {{ $fullName }}-ingress
-  namespace: {{ .Release.Namespace }}
+  name: {{ $fullName }}-ingress{{ if $isAux }}-aux{{ end }}
+  namespace: {{ $.Release.Namespace }}
   annotations:
     {{- if not $useNewIngressClass }}
-    kubernetes.io/ingress.class: {{ .Values.ingress.ingressClassName }}
+    kubernetes.io/ingress.class: {{ $.Values.ingress.ingressClassName }}
     {{- end }}
-    {{- if eq .Values.apiService.upgradeStrategy "RollingUpdate" }}
+    {{- if eq $.Values.apiService.upgradeStrategy "RollingUpdate" }}
     # Retry on 502 during RollingUpdate so requests hitting a terminating pod are
     # transparently re-dispatched to a ready pod (zero-downtime upgrades).
     nginx.ingress.kubernetes.io/proxy-next-upstream: "http_502 non_idempotent"
     nginx.ingress.kubernetes.io/proxy-next-upstream-tries: "3"
-    {{- if .Values.ingress.sessionAffinity }}
+    {{- if $.Values.ingress.sessionAffinity }}
     # Cookie-based session affinity keeps a client pinned to the same pod across
     # requests during a rolling upgrade. Disable via ingress.sessionAffinity=false
     # when stickiness is managed externally (e.g., upstream load balancer) or the
@@ -31,13 +54,14 @@ metadata:
     nginx.ingress.kubernetes.io/session-cookie-change-on-failure: "true"
     {{- end }}
     {{- end }}
-    {{/* If oauth authentication is enabled on the API server, disable the oauth2-proxy at ingress to avoid conflicts */}}
-    {{- if and (index .Values.ingress "oauth2-proxy" "enabled") (not .Values.auth.oauth.enabled) }}
+    {{- if $oauth2AtIngress }}
     # OAuth2 Proxy authentication for browser-based access
     # Bearer token requests bypass OAuth2 proxy and go directly to the application
-    nginx.ingress.kubernetes.io/auth-signin: {{ if index .Values.ingress "oauth2-proxy" "use-https" | default false }}https{{ else }}http{{ end }}://$host/oauth2/start?rd=$escaped_request_uri
-    nginx.ingress.kubernetes.io/auth-url: {{ if index .Values.ingress "oauth2-proxy" "use-https" | default false }}https{{ else }}http{{ end }}://$host/oauth2/auth
-    nginx.ingress.kubernetes.io/auth-response-headers: X-Auth-Request-Email, X-Skypilot-Auth
+    nginx.ingress.kubernetes.io/auth-signin: {{ if index $.Values.ingress "oauth2-proxy" "use-https" | default false }}https{{ else }}http{{ end }}://$host/oauth2/start?rd=$escaped_request_uri
+    nginx.ingress.kubernetes.io/auth-url: {{ if index $.Values.ingress "oauth2-proxy" "use-https" | default false }}https{{ else }}http{{ end }}://$host/oauth2/auth
+    {{- /* A custom identity header is taken from the oauth2-proxy auth
+           response too, so nginx overwrites any client-supplied value. */}}
+    nginx.ingress.kubernetes.io/auth-response-headers: X-Auth-Request-Email, X-Skypilot-Auth{{ if and $.Values.apiService.authUserHeaderName (ne (lower $.Values.apiService.authUserHeaderName) "x-auth-request-email") }}, {{ $.Values.apiService.authUserHeaderName }}{{ end }}
     # Skip OAuth2 authentication for requests with Authorization header (Bearer tokens)
     nginx.ingress.kubernetes.io/auth-snippet: |
       if ($http_authorization ~ "^Bearer sky_.+") {
@@ -45,52 +69,90 @@ metadata:
         set $x_skypilot_auth_mode "token";
         return 200;
       }
-    nginx.ingress.kubernetes.io/configuration-snippet: |
-      # Set X-Skypilot-Auth-Mode header to the value from the auth request.
-      proxy_set_header X-Skypilot-Auth-Mode $x_skypilot_auth_mode;
-    {{- else if and (not .Values.auth.oauth.enabled) (not $enableBasicAuthInAPIServer) (or .Values.ingress.authSecret .Values.ingress.authCredentials) }}
+    {{- else if $basicAuthAtIngress }}
     # Basic authentication
     nginx.ingress.kubernetes.io/auth-type: basic
     nginx.ingress.kubernetes.io/auth-realm: "SkyPilot API Server"
-    nginx.ingress.kubernetes.io/auth-secret: {{ .Values.ingress.authSecret | default (printf "%s-basic-auth" $fullName) }}
+    nginx.ingress.kubernetes.io/auth-secret: {{ $.Values.ingress.authSecret | default (printf "%s-basic-auth" $fullName) }}
+    {{- end }}
+    {{- /* The chart-injected snippet lines (the upstream secret, the auth mode)
+           belong to the API server only. Other backends in a unified ingress
+           (Grafana, oauth2-proxy) get their own Ingress object below, whose
+           snippet carries nothing but the user's own, so the secret is never
+           sent to them. */}}
+    {{- if or (and (not $isAux) (or $oauth2AtIngress $upstreamAuth)) $userSnippet }}
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      {{- if $userSnippet }}
+      {{- $userSnippet | trim | nindent 6 }}
+      {{- end }}
+      {{- if and (not $isAux) $oauth2AtIngress }}
+      # Set X-Skypilot-Auth-Mode header to the value from the auth request.
+      proxy_set_header X-Skypilot-Auth-Mode $x_skypilot_auth_mode;
+      {{- end }}
+      {{- if and (not $isAux) $upstreamAuth }}
+      # Prove to the API server this request passed the authenticated ingress.
+      # Overrides any client-supplied value of the same header.
+      proxy_set_header X-SkyPilot-Proxy-Auth "{{ include "skypilot.ingressUpstreamSecretValue" $ }}";
+      {{- if and $basicAuthAtIngress (eq (include "skypilot.disableIdentityHeader" $ | trim) "true") }}
+      # Basic auth carries no identity header: drop any client-supplied one so
+      # a basic-auth user cannot impersonate another user.
+      proxy_set_header X-Auth-Request-Email "";
+      {{- if and $.Values.apiService.authUserHeaderName (ne (lower $.Values.apiService.authUserHeaderName) "x-auth-request-email") }}
+      proxy_set_header {{ $.Values.apiService.authUserHeaderName }} "";
+      {{- end }}
+      {{- end }}
+      {{- end }}
     {{- end }}
     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-body-size: "1000m"
-    {{- if ne .Values.ingress.path "/" }}
+    {{- if ne $.Values.ingress.path "/" }}
     nginx.ingress.kubernetes.io/rewrite-target: /$2
-    skypilot.co/ingress-path: {{ .Values.ingress.path }}
+    skypilot.co/ingress-path: {{ $.Values.ingress.path }}
     {{- end }}
-    {{- if .Values.ingress.annotations }}
-    {{- toYaml .Values.ingress.annotations | nindent 4 }}
+    {{- /* cert-manager annotations stay on the main Ingress: two Ingresses
+           asking cert-manager for the same TLS secret would fight over it. */}}
+    {{- $annotations := $userAnnotations }}
+    {{- if $isAux }}
+    {{- $annotations = dict }}
+    {{- range $k, $v := $userAnnotations }}
+    {{- if not (or (hasPrefix "cert-manager.io/" $k) (hasPrefix "acme.cert-manager.io/" $k)) }}
+    {{- $_ := set $annotations $k $v }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+    {{- if $annotations }}
+    {{- toYaml $annotations | nindent 4 }}
     {{- end }}
 
 spec:
   {{- if $useNewIngressClass }}
-  ingressClassName: {{ .Values.ingress.ingressClassName }}
+  ingressClassName: {{ $.Values.ingress.ingressClassName }}
   {{- end }}
-  {{- $tls := .Values.ingress.tls | default dict }}
+  {{- $tls := $.Values.ingress.tls | default dict }}
   {{- if $tls.enabled | default false }}
   tls:
   - hosts:
-    - {{ .Values.ingress.host }}
+    - {{ $.Values.ingress.host }}
     # cert-manager will manage this secret if enabled by annotations
     # otherwise, user needs to create this secret manually
     secretName: {{ $fullName }}-tls-secrets
   {{- end }}
   rules:
-  - host: {{ .Values.ingress.host }}
+  - host: {{ $.Values.ingress.host }}
     http:
       paths:
       {{- /* TODO(aylei): check whether this works for ingress-controllers other than nginx */}}
-      - pathType: {{ if eq .Values.ingress.path "/" }}Prefix{{ else }}ImplementationSpecific{{ end }}
-        path: {{ .Values.ingress.path }}{{ if ne .Values.ingress.path "/" }}(/|$)(.*){{ end }}
+      {{- if not $isAux }}
+      - pathType: {{ if eq $.Values.ingress.path "/" }}Prefix{{ else }}ImplementationSpecific{{ end }}
+        path: {{ $.Values.ingress.path }}{{ if ne $.Values.ingress.path "/" }}(/|$)(.*){{ end }}
         backend:
           service:
             name: {{ $fullName }}-api-service
             port:
               number: 80
-      {{- if and $unifiedIngress .Values.grafana.enabled }}
+      {{- end }}
+      {{- if and $isAux $.Values.grafana.enabled }}
       - pathType: Prefix
         path: /grafana
         backend:
@@ -99,7 +161,7 @@ spec:
             port:
               number: 80
       {{- end }}
-      {{- if and $unifiedIngress (index .Values.ingress "oauth2-proxy" "enabled") }}
+      {{- if and $isAux (index $.Values.ingress "oauth2-proxy" "enabled") }}
       - pathType: Prefix
         path: /oauth2
         backend:
@@ -108,4 +170,5 @@ spec:
             port:
               number: 4180
       {{- end }}
+{{- end }}
 {{- end }}

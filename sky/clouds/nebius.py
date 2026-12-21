@@ -5,7 +5,7 @@ import json
 import os
 import tempfile
 import typing
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 from sky import catalog
 from sky import clouds
@@ -13,6 +13,7 @@ from sky import exceptions
 from sky import sky_logging
 from sky import skypilot_config
 from sky.adaptors import nebius
+from sky.adaptors.common import LazyImport
 from sky.provision.nebius import constants as nebius_constants
 from sky.provision.nebius import utils
 from sky.utils import annotations
@@ -24,9 +25,77 @@ if typing.TYPE_CHECKING:
     from sky import resources as resources_lib
     from sky.utils import volume as volume_lib
 
+# The catalog imports the Nebius cloud class.
+nebius_catalog = LazyImport('sky.catalog.nebius_catalog')
+
 _INDENT_PREFIX = '    '
 
+_SERVICE_ACCOUNT_DOCS = ('https://docs.skypilot.co/en/latest/cloud-setup/'
+                         'cloud-permissions/nebius.html')
+
 logger = sky_logging.init_logger(__name__)
+
+_SPOT_POLICY_HINT = ('Check nebius.spot_pricing for the region and platform '
+                     'you want to use. To allow spot VMs there, set a pricing '
+                     'policy ID or use price_taker to accept the market price.')
+
+
+def _get_spot_pricing(
+    resources: Optional['resources_lib.Resources'],) -> Dict[str, Any]:
+    if resources is None or not resources.use_spot:
+        return {}
+    return skypilot_config.get_nested(
+        ('nebius', 'spot_pricing'),
+        default_value={},
+        override_configs=resources.cluster_config_overrides)
+
+
+def _spot_pricing_rule(pricing: Dict[str, Any], region: str,
+                       platform: str) -> str:
+    fallback = pricing.get('fallback', 'price_taker')
+    return pricing.get('policies', {}).get(region, {}).get(platform, fallback)
+
+
+def _get_spot_offer_filter(
+    resources: Optional['resources_lib.Resources'],
+) -> Optional[Callable[[str, str], bool]]:
+    pricing = _get_spot_pricing(resources)
+    if pricing.get('fallback') == 'skip' or any(
+            'skip' in entries.values()
+            for entries in pricing.get('policies', {}).values()):
+        return lambda region, platform: _spot_pricing_rule(
+            pricing, region, platform) != 'skip'
+    return None
+
+
+def _describe_credentials_load_error(e: Exception) -> str:
+    """One line for an error raised while the SDK loads the credentials file.
+
+    The SDK raises plain JSON/key/value errors here, which would otherwise be
+    shown as a full traceback.
+    """
+    if isinstance(e, json.JSONDecodeError):
+        return f'not valid JSON ({e})'
+    if isinstance(e, KeyError):
+        return f'missing field {e}'
+    return str(e) or type(e).__name__
+
+
+def _describe_request_error(e: Exception) -> Tuple[str, str]:
+    """Returns (status code name, one-line message) for a Nebius RequestError.
+
+    The SDK's own rendering also appends the trace ID and every nested
+    service error, which makes the reason hard to read.
+    """
+    status = getattr(e, 'status', None)
+    code = getattr(status, 'code', None)
+    code_name = getattr(code, 'name', str(code))
+    message = getattr(status, 'message', None)
+    text = f'{code_name}: {message}' if message else code_name
+    request_id = getattr(status, 'request_id', '')
+    if request_id:
+        text += f' (request ID: {request_id})'
+    return code_name, text
 
 
 def nebius_profile_in_aws_cred_and_config() -> bool:
@@ -96,7 +165,7 @@ class Nebius(clouds.Cloud):
             (f'Migrating disk is currently not supported on {_REPR}.'),
         clouds.CloudImplementationFeatures.CUSTOM_NETWORK_TIER:
             ('Custom network tier is currently only supported for '
-             'H100:8 and H200:8 on Nebius.'),
+             'H100:8, H200:8, B200:8 and B300:8 on Nebius.'),
         clouds.CloudImplementationFeatures.HIGH_AVAILABILITY_CONTROLLERS:
             ('High availability controllers are not supported on Nebius.'),
         clouds.CloudImplementationFeatures.CUSTOM_MULTI_NETWORK:
@@ -133,10 +202,11 @@ class Nebius(clouds.Cloud):
     ) -> Dict[clouds.CloudImplementationFeatures, str]:
         unsupported = cls._CLOUD_UNSUPPORTED_FEATURES.copy()
 
-        # Check if the accelerators support InfiniBand (H100 or H200) and 8 GPUs
+        # Check if the accelerators support InfiniBand and come as 8 GPUs
         if resources.accelerators is not None:
             for acc_name, acc_count in resources.accelerators.items():
-                if acc_name.lower() in ('h100', 'h200') and acc_count == 8:
+                if (acc_name.lower() in nebius_constants.INFINIBAND_ACCELERATORS
+                        and acc_count == nebius_constants.INFINIBAND_GPU_COUNT):
                     # Remove CUSTOM_NETWORK_TIER from unsupported features for
                     # InfiniBand-capable accelerators. Refer to:
                     # https://docs.nebius.com/compute/clusters/gpu#fabrics
@@ -151,6 +221,29 @@ class Nebius(clouds.Cloud):
     def _max_cluster_name_length(cls) -> Optional[int]:
         return cls._MAX_CLUSTER_NAME_LEN_LIMIT
 
+    @staticmethod
+    def spot_resources_for_resize(
+        launched: 'resources_lib.LaunchableResources',
+        requested: 'resources_lib.Resources',
+        needs_new_vms: bool,
+    ) -> 'resources_lib.LaunchableResources':
+        overrides = requested.cluster_config_overrides.get('nebius', {})
+        if 'spot_pricing' in overrides:
+            launched = launched.copy(_cluster_config_overrides={
+                'nebius': {
+                    'spot_pricing': overrides['spot_pricing']
+                }
+            })
+        if needs_new_vms:
+            assert launched.region is not None, launched
+            platform = launched.instance_type.split('_', 1)[0]
+            if _spot_pricing_rule(_get_spot_pricing(launched), launched.region,
+                                  platform) == 'skip':
+                raise exceptions.ResourcesMismatchError(
+                    f'Cannot resize: Nebius spot pricing is set to skip for '
+                    f'{platform} in {launched.region}.')
+        return launched
+
     @classmethod
     def regions_with_offering(
         cls,
@@ -163,9 +256,8 @@ class Nebius(clouds.Cloud):
     ) -> List[clouds.Region]:
         assert zone is None, 'Nebius does not support zones.'
         del accelerators, zone  # unused
-        regions = catalog.get_region_zones_for_instance_type(
-            instance_type, use_spot, 'nebius')
-
+        regions = nebius_catalog.get_region_zones_for_instance_type(
+            instance_type, use_spot, _get_spot_offer_filter(resources))
         if region is not None:
             regions = [r for r in regions if r.name == region]
         return regions
@@ -340,6 +432,11 @@ class Nebius(clouds.Cloud):
 
         use_static_ip_address = skypilot_config.get_nested(
             ('nebius', 'use_static_ip_address'), default_value=False)
+        disk_encrypted = skypilot_config.get_effective_region_config(
+            cloud='nebius',
+            region=region.name,
+            keys=('disk_encrypted',),
+            default_value=False)
 
         def _get_disk_tier() -> resources_utils.DiskTier:
             logger.debug(f'Getting disk tier for Nebius {resources.disk_tier}.')
@@ -393,9 +490,12 @@ class Nebius(clouds.Cloud):
             # Nebius does not support specific zones.
             'zones': None,
             'use_spot': resources.use_spot,
+            'spot_pricing': _spot_pricing_rule(_get_spot_pricing(resources),
+                                               region.name, platform),
             'filesystems': resources_vars_fs,
             'network_tier': resources.network_tier,
             'disk_tier': _get_disk_tier(),
+            'disk_encrypted': disk_encrypted,
             'security_group': security_group,
             'security_group_managed_by_skypilot':
                 str(security_group_managed_by_skypilot).lower(),
@@ -439,12 +539,18 @@ class Nebius(clouds.Cloud):
         self, resources: 'resources_lib.Resources'
     ) -> 'resources_utils.FeasibleResources':
         """Returns a list of feasible resources for the given resources."""
+        spot_offer_filter = _get_spot_offer_filter(resources)
+        hint = _SPOT_POLICY_HINT if spot_offer_filter is not None else None
         if resources.instance_type is not None:
             assert resources.is_launchable(), resources
             ok, msg = Nebius.check_disk_tier(resources.instance_type,
                                              resources.disk_tier)
             if not ok:
                 return resources_utils.FeasibleResources([], [], msg)
+            if spot_offer_filter is not None and not self.regions_with_offering(
+                    resources.instance_type, None, True, resources.region,
+                    resources.zone, resources):
+                return resources_utils.FeasibleResources([], [], hint)
             return resources_utils.FeasibleResources([resources], [], None)
 
         def _make(instance_list):
@@ -463,7 +569,8 @@ class Nebius(clouds.Cloud):
         accelerators = resources.accelerators
         if accelerators is None:
             # Return a default instance type
-            default_instance_type = Nebius.get_default_instance_type(
+            default_instance_type = nebius_catalog.get_default_instance_type(
+                spot_offer_filter=spot_offer_filter,
                 cpus=resources.cpus,
                 memory=resources.memory,
                 disk_tier=resources.disk_tier,
@@ -475,28 +582,28 @@ class Nebius(clouds.Cloud):
             if default_instance_type is None:
                 # TODO: Add hints to all return values in this method to help
                 #  users understand why the resources are not launchable.
-                return resources_utils.FeasibleResources([], [], None)
+                return resources_utils.FeasibleResources([], [], hint)
             else:
                 return resources_utils.FeasibleResources(
                     _make([default_instance_type]), [], None)
 
         assert len(accelerators) == 1, resources
         acc, acc_count = list(accelerators.items())[0]
-        (instance_list,
-         fuzzy_candidate_list) = catalog.get_instance_type_for_accelerator(
-             acc,
-             acc_count,
-             use_spot=resources.use_spot,
-             cpus=resources.cpus,
-             memory=resources.memory,
-             local_disk=resources.local_disk,
-             region=resources.region,
-             zone=resources.zone,
-             max_hourly_cost=resources.max_hourly_cost,
-             clouds='nebius')
-        if instance_list is None:
+        (instance_list, fuzzy_candidate_list
+        ) = nebius_catalog.get_instance_type_for_accelerator(
+            acc,
+            acc_count,
+            use_spot=resources.use_spot,
+            cpus=resources.cpus,
+            memory=resources.memory,
+            local_disk=resources.local_disk,
+            region=resources.region,
+            zone=resources.zone,
+            max_hourly_cost=resources.max_hourly_cost,
+            spot_offer_filter=spot_offer_filter)
+        if not instance_list:
             return resources_utils.FeasibleResources([], fuzzy_candidate_list,
-                                                     None)
+                                                     hint)
         return resources_utils.FeasibleResources(_make(instance_list),
                                                  fuzzy_candidate_list, None)
 
@@ -505,31 +612,52 @@ class Nebius(clouds.Cloud):
             cls) -> Tuple[bool, Optional[Union[str, Dict[str, str]]]]:
         """Checks if the user has access credentials to
         Nebius's compute service."""
-        token_cred_msg = (
-            f'{_INDENT_PREFIX}Credentials can be set up by running: \n'
-            f'{_INDENT_PREFIX}  $ nebius iam get-access-token > {nebius.iam_token_path()} \n'  # pylint: disable=line-too-long
-            f'{_INDENT_PREFIX} or generate  {nebius.credentials_path()} \n')
-
+        credentials_msg = (
+            f'{_INDENT_PREFIX}Set up a service account key at '
+            f'{nebius.credentials_path()} (see {_SERVICE_ACCOUNT_DOCS}), or '
+            'save an access token:\n'
+            f'{_INDENT_PREFIX}  $ nebius iam get-access-token > '
+            f'{nebius.iam_token_path()}')
         tenant_msg = (
-            f'{_INDENT_PREFIX} Copy your tenant ID from the web console and save it to file \n'  # pylint: disable=line-too-long
-            f'{_INDENT_PREFIX}  $ echo $NEBIUS_TENANT_ID_PATH > {nebius.tenant_id_path()} \n'  # pylint: disable=line-too-long
-            f'{_INDENT_PREFIX} Or if you have 1 tenant you can run:\n'  # pylint: disable=line-too-long
-            f'{_INDENT_PREFIX}  $ nebius --format json iam whoami|jq -r \'.user_profile.tenants[0].tenant_id\' > {nebius.tenant_id_path()} \n')  # pylint: disable=line-too-long
+            f'{_INDENT_PREFIX}Save your tenant ID (from the web console, or '
+            '`nebius iam tenant list`):\n'
+            f'{_INDENT_PREFIX}  $ echo $NEBIUS_TENANT_ID > '
+            f'{nebius.tenant_id_path()}')
         if not nebius.is_token_or_cred_file_exist():
-            return False, f'{token_cred_msg}'
+            return False, f'Nebius credentials not found.\n{credentials_msg}'
         tenant_id = nebius.get_tenant_id()
         if tenant_id is None:
-            return False, f'{tenant_msg}'
-        sdk = nebius.sdk()
+            return False, f'Nebius tenant ID not found.\n{tenant_msg}'
+        try:
+            # Parses the credentials file, so a malformed one fails here.
+            sdk = nebius.sdk()
+        except Exception as e:  # pylint: disable=broad-except
+            return False, (
+                f'Failed to load Nebius credentials from '
+                f'{nebius.credentials_path()}: '
+                f'{_describe_credentials_load_error(e)}\n{credentials_msg}')
         try:
             service = nebius.iam().ProjectServiceClient(sdk)
-            service.list(
-                nebius.iam().ListProjectsRequest(parent_id=tenant_id)).wait()
+            # Without these, a key Nebius rejects keeps `sky check` waiting
+            # for 15 minutes and then reports DEADLINE_EXCEEDED.
+            service.list(nebius.iam().ListProjectsRequest(parent_id=tenant_id),
+                         auth_timeout=nebius.CREDENTIAL_CHECK_TIMEOUT,
+                         auth_options=nebius.fail_fast_auth_options()).wait()
         except nebius.request_error() as e:
-            return False, (
-                f'{e.status} \n'  # First line is indented by 4 spaces
-                f'{token_cred_msg} \n'
-                f'{tenant_msg}')
+            code_name, error = _describe_request_error(e)
+            if code_name == 'PERMISSION_DENIED':
+                hint = (f'{_INDENT_PREFIX}The service account needs the editor '
+                        f'role in tenant {tenant_id}: add it to the tenant\'s '
+                        f'editors group (see {_SERVICE_ACCOUNT_DOCS}).')
+            elif code_name == 'NOT_FOUND':
+                hint = (f'{_INDENT_PREFIX}Check the tenant ID in '
+                        f'{nebius.tenant_id_path()}.\n{tenant_msg}')
+            elif code_name in ('UNAUTHENTICATED', 'INVALID_ARGUMENT'):
+                hint = (f'{_INDENT_PREFIX}Nebius rejected the credentials.\n'
+                        f'{credentials_msg}')
+            else:
+                hint = f'{credentials_msg}\n{tenant_msg}'
+            return False, f'{error}\n{hint}'
         return True, None
 
     @classmethod
@@ -544,21 +672,26 @@ class Nebius(clouds.Cloud):
             It is False when either of those are not set, which would hint
             with a string on unset credential.
         """
-        hints = None
-        if not nebius_profile_in_aws_cred_and_config():
-            hints = (f'[{nebius.NEBIUS_PROFILE_NAME}] profile '
-                     'is not set in ~/.aws/credentials.')
-        if hints:
-            hints += ' Run the following commands:'
-            if not nebius_profile_in_aws_cred_and_config():
-                hints += (
-                    f'\n{_INDENT_PREFIX}  $ pip install boto3'
-                    f'\n{_INDENT_PREFIX}  $ aws configure --profile nebius')
-            hints += (
-                f'\n{_INDENT_PREFIX}For more info: '
-                'https://docs.skypilot.co/en/latest/getting-started/installation.html#nebius'  # pylint: disable=line-too-long
-            )
-        return (False, hints) if hints else (True, hints)
+        if (nebius.storage_credential_files() is not None or
+                nebius_profile_in_aws_cred_and_config()):
+            return True, None
+        profile = nebius.NEBIUS_PROFILE_NAME
+        env = (f'AWS_SHARED_CREDENTIALS_FILE={nebius.STORAGE_CREDENTIALS_PATH} '
+               f'AWS_CONFIG_FILE={nebius.STORAGE_CONFIG_PATH}')
+        hints = (
+            f'[{profile}] profile is not set in '
+            f'{nebius.STORAGE_CREDENTIALS_PATH} and '
+            f'{nebius.STORAGE_CONFIG_PATH} (or, as before, in '
+            '~/.aws/credentials and ~/.aws/config). Run the following '
+            'commands:'
+            f'\n{_INDENT_PREFIX}  $ pip install boto3'
+            f'\n{_INDENT_PREFIX}  $ {env} aws configure --profile {profile}'
+            f'\n{_INDENT_PREFIX}  $ {env} aws configure set endpoint_url '
+            f'https://storage.<REGION>.nebius.cloud:443 --profile {profile}'
+            f'\n{_INDENT_PREFIX}For more info: '
+            'https://docs.skypilot.co/en/latest/getting-started/installation.html#nebius'  # pylint: disable=line-too-long
+        )
+        return False, hints
 
     def get_credential_file_mounts(self) -> Dict[str, str]:
         credential_file_mounts = {}
@@ -576,7 +709,11 @@ class Nebius(clouds.Cloud):
             if filepath == tenant_id_path:
                 continue
             credential_file_mounts[filepath] = filepath
-        if nebius_profile_in_aws_cred_and_config():
+        storage_files = nebius.storage_credential_files()
+        if storage_files is not None:
+            for path in storage_files:
+                credential_file_mounts[path] = path
+        elif nebius_profile_in_aws_cred_and_config():
             credential_file_mounts['~/.aws/credentials'] = '~/.aws/credentials'
             credential_file_mounts['~/.aws/config'] = '~/.aws/config'
         return credential_file_mounts

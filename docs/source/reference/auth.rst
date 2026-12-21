@@ -1,7 +1,7 @@
 .. _api-server-auth:
 
-Authentication and RBAC
-=========================
+Authentication (SSO) and RBAC
+=============================
 
 SkyPilot API server supports two authentication methods:
 
@@ -395,9 +395,9 @@ Creating service accounts
 
    * **Token Name**: Descriptive name (e.g., "pipeline")
    * **Expiration**: Optional (defaults to 30 days)
+   * **Role**: Admin, User, or Viewer (defaults to :ref:`config-yaml-rbac-default-role`)
 
 3. **Save the token immediately** - it won't be shown again
-4. Assign appropriate role (admin/user)
 
 .. image:: ../images/client-server/service-account.png
     :alt: Service account
@@ -419,6 +419,8 @@ Or, use the ``SKYPILOT_SERVICE_ACCOUNT_TOKEN`` environment variable:
 
     $ export SKYPILOT_SERVICE_ACCOUNT_TOKEN=<SERVICE_ACCOUNT_TOKEN>
     $ sky api info
+
+To call the API server over HTTP without the CLI or the SDK, send the token as a bearer token; see :ref:`rest-api`.
 
 Example: GitHub actions (CI/CD)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -504,16 +506,16 @@ Step 1: Create policies
   * **Policy 1: allow-<yourorg>**
 
     * **Action**: ``Allow``
-    * **Include**: 
-       
+    * **Include**:
+
       * **Selector**: ``Emails ending in``
       * **Value**: ``@<yourorg>.com``
 
   * **Policy 2: bypass-warp**
 
     * **Action**: ``Bypass``
-    * **Include**: 
-       
+    * **Include**:
+
       * **Selector**: ``Warp``
       * **Value**: ``Warp``
 
@@ -533,7 +535,7 @@ Step 2: Configure your SSO provider as an identity provider
    * **Redirect URIs**: ``https://<your-team-name>.cloudflareaccess.com/cdn-cgi/access/callback``
 
 .. note::
-    
+
     You can find your team name under **Zero Trust → Settings → Custom Pages → Team Domain**.
     It will be listed as ``<your-team-name>.cloudflareaccess.com``.
 
@@ -548,7 +550,7 @@ Step 3: Create a Cloudflare access application
    * **Application name**: ``SkyPilot API``
    * **Session duration**: ``24 hours``
    * **Public hostname**:
-   
+
      * **Subdomain**: ``DNS_RECORD_NAME`` (e.g. ``zerotrust``)
      * **Domain**: ``DNS_RECORD_DOMAIN`` (e.g. ``skypilot.org``)
    * **Access policies → Select existing policies**:
@@ -608,19 +610,24 @@ Test that the configuration is working:
     # Should complete login without browser redirect
 
 
+.. _skypilot-rbac:
+
 SkyPilot RBAC
 -------------
 
-SkyPilot provides basic RBAC (role-based access control) support. Two roles are supported:
+SkyPilot provides basic RBAC (role-based access control) support. Three roles are supported:
 
-- **User**: Use SkyPilot as usual to launch and manage resources (clusters, jobs, etc.).
 - **Admin**: Manage SkyPilot API server settings, users, and workspaces.
+- **User**: Use SkyPilot as usual to launch and manage resources (clusters, jobs, etc.).
+- **Viewer**: Read-only access. View clusters, jobs, logs, and users in the workspaces the viewer can access, but cannot launch, cancel, or delete resources, or change any settings.
 
 RBAC support is enabled only when :ref:`SSO authentication <api-server-oauth>` is used (not when using :ref:`basic auth <api-server-basic-auth>`).
 
 Config :ref:`config-yaml-rbac-default-role` determines whether a new
-SkyPilot user is created with the ``user`` or ``admin`` role. By default, it is
-set to ``admin`` to ease first-time setup.
+SkyPilot user is created with the ``admin``, ``user``, or ``viewer`` role. If
+it is unset, new users get ``user``, except that while no user or service
+account that can still log in holds ``admin``, the first new user who logs in
+through an auth proxy or OAuth2 proxy gets ``admin``.
 
 User management
 ~~~~~~~~~~~~~~~
@@ -636,4 +643,4 @@ Admins can click on the **Users** tab in the SkyPilot dashboard to manage users 
 Supported operations:
 
 * ``Admin`` role can update the role for all users, and delete users.
-* ``User`` role can view all users and their roles.
+* ``User`` and ``Viewer`` roles can view all users and their roles.

@@ -125,6 +125,15 @@ class TestGFDLabelFormatter:
                 input_value)
             assert result == expected, f'Failed for {input_value}'
 
+    def test_rtx_pro_6000(self):
+        """Test RTX PRO 6000 maps to RTXPRO6000, the GCP catalog name."""
+        for value in [
+                'NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition',
+                'NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition-MIG-2g.48gb',
+        ]:
+            assert GFDLabelFormatter.get_accelerator_from_label_value(
+                value) == 'RTXPRO6000'
+
     def test_a100_variants(self):
         """Test A100 variant detection including 80GB models."""
         test_cases = [
@@ -348,6 +357,16 @@ class TestAcceleratorNameMatches:
         assert not _accelerator_name_matches('L40', ['l4'])
         # A10 should not match A100
         assert not _accelerator_name_matches('A10', ['a100'])
+
+    def test_rtx_pro_6000_aliases(self):
+        """Test RTXPRO6000 (GCP catalog) matches RTX-PRO-6000 (GKE label)."""
+        gke_viable = ['nvidia-rtx-pro-6000', 'rtx-pro-6000']
+        assert _accelerator_name_matches('RTXPRO6000', gke_viable)
+        assert _accelerator_name_matches('rtxpro6000', gke_viable)
+        assert _accelerator_name_matches('RTX-PRO-6000', gke_viable)
+        assert _accelerator_name_matches('RTX-PRO-6000', ['rtxpro6000'])
+        assert not _accelerator_name_matches('RTX6000', gke_viable)
+        assert not _accelerator_name_matches('RTXPRO6000', ['rtx6000'])
 
     def test_case_insensitive(self):
         """Test case-insensitive matching."""

@@ -4,8 +4,9 @@ import dataclasses
 import enum
 import importlib
 import os
+import re
 import typing
-from typing import Any, ClassVar, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, ClassVar, Dict, FrozenSet, List, Optional, Tuple, Union
 
 from fastapi import FastAPI
 
@@ -16,6 +17,7 @@ from sky.utils import config_utils
 from sky.utils import yaml_utils
 
 if typing.TYPE_CHECKING:
+    from sky.server.auth import impersonation as impersonation_mod
     from sky.server.blob import blob_storage as blob_storage_mod
     from sky.server.requests import log_provider as log_provider_mod
     from sky.server.requests import storage as storage_mod
@@ -75,7 +77,7 @@ class ManagedSecretsProvider(abc.ABC):
         user_hash: str,
         workspace: str,
     ) -> 'ResolvedSecrets':
-        """Resolve secret references to env vars and file mounts.
+        """Resolve secret references to env vars, secrets and file mounts.
 
         Args:
             secret_refs: List of ManagedSecretRef from the task YAML.
@@ -83,9 +85,37 @@ class ManagedSecretsProvider(abc.ABC):
             workspace: The workspace name for scoping.
 
         Returns:
-            ResolvedSecrets with env_vars and file_mounts populated.
+            ResolvedSecrets with env_vars, secrets and file_mounts populated.
         """
         raise NotImplementedError
+
+    async def resolve_image_login(
+        self,
+        images: List[str],
+        user_hash: str,
+        workspace: str,
+    ) -> 'ResolvedSecrets':
+        """Resolve a registry login for a task's container images.
+
+        Called for a task that runs in a container image and brings no
+        docker login of its own, so that a provider holding registry
+        credentials can supply the one for the image's registry. Optional:
+        by default no login is supplied.
+
+        Args:
+            images: The distinct container images the task may run in, as
+                written in ``image_id`` without the ``docker:`` prefix. More
+                than one when the task lists several candidate resources.
+            user_hash: The user hash for scoping.
+            workspace: The workspace name for scoping.
+
+        Returns:
+            ResolvedSecrets whose ``secrets`` hold the docker login variables
+            (SKYPILOT_DOCKER_USERNAME, SKYPILOT_DOCKER_PASSWORD and
+            SKYPILOT_DOCKER_SERVER), or an empty one to leave the task as is.
+        """
+        del images, user_hash, workspace  # Unused.
+        return ResolvedSecrets()
 
 
 @dataclasses.dataclass
@@ -101,6 +131,9 @@ class ResolvedSecrets:
     env_vars: Dict[str, str] = dataclasses.field(default_factory=dict)
     file_mounts: List[ResolvedFileMount] = dataclasses.field(
         default_factory=list)
+    # Like env_vars, but applied as task secrets: redacted wherever the task
+    # is shown or stored. Last, so positional construction keeps its meaning.
+    secrets: Dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 class ExtensionContext:
@@ -108,12 +141,9 @@ class ExtensionContext:
 
     Attributes:
         app: The FastAPI application instance.
-        rbac_rules: List of RBAC rules registered by the plugin.
-        Example:
-        [
-            ('user', RBACRule(path='/plugins/api/xx/*', method='POST')),
-            ('user', RBACRule(path='/plugins/api/xx/*', method='DELETE'))
-        ]
+
+    RBAC rules are declared through ``BasePlugin.rbac_rules``, not here: the
+    server collects them before any plugin is installed.
     """
 
     def __init__(
@@ -124,7 +154,6 @@ class ExtensionContext:
     ):
         self.context = context
         self.app = app
-        self.rbac_rules: List[Tuple[str, RBACRule]] = []
         self._managed_secrets_provider: Optional[ManagedSecretsProvider] = None
 
     def register_managed_secrets_provider(
@@ -174,39 +203,26 @@ class ExtensionContext:
         from sky.server.requests import log_provider as lp
         lp.set_log_provider(log_provider)
 
-    def register_rbac_rule(self,
-                           path: str,
-                           method: str,
-                           description: Optional[str] = None,
-                           role: str = 'user') -> None:
-        """Register an RBAC rule for this plugin.
+    def register_impersonation_policy(
+        self,
+        policy: 'impersonation_mod.ImpersonationPolicy',
+    ) -> None:
+        """Register who may act as whom through the impersonation header.
 
-        This method allows plugins to declare which endpoints should be
-        restricted to admin users during the install phase.
-
-        Args:
-            path: The path pattern to restrict (supports wildcards with
-                  keyMatch2).
-                  Example: '/plugins/api/credentials/*'
-            method: The HTTP method to restrict. Example: 'POST', 'DELETE'
-            description: Optional description of what this rule protects.
-            role: The role to add this rule to (default: 'user').
-                  Rules added to 'user' role block regular users but allow
-                  admins.
-
-        Example:
-            def install(self, ctx: ExtensionContext):
-                # Only admin can upload credentials
-                ctx.register_rbac_rule(
-                    path='/plugins/api/credentials/*',
-                    method='POST',
-                    description='Only admin can upload credentials'
-                )
+        Replaces the default policy (admin service accounts, when
+        `rbac.allow_impersonation` is on). The policy is called on a worker
+        thread with the authenticated caller and the resolved target user, and
+        returns None to allow or the reason for refusing. The server still
+        refuses callers that are not service accounts, service accounts and
+        built-in users as targets, targets whose role outranks the caller's,
+        endpoints the caller's own role denies, and changes to users or
+        service account tokens. A plugin endpoint that issues a session or
+        token for the authenticated user must refuse when
+        `request.state.impersonator` is set.
         """
-        rule = RBACRule(path=path, method=method, description=description)
-        self.rbac_rules.append((role, rule))
-        logger.debug(f'Registered RBAC rule for {role}: {method} {path}'
-                     f'{f" - {description}" if description else ""}')
+        # pylint: disable=import-outside-toplevel
+        from sky.server.auth import impersonation
+        impersonation.set_policy(policy)
 
 
 @dataclasses.dataclass
@@ -218,10 +234,31 @@ class RBACRule:
               Example: '/plugins/api/credentials/*'
         method: The HTTP method to restrict. Example: 'POST', 'DELETE'
         description: Optional description of what this rule protects.
+        permission: Optional permission, or list of permissions, that lets
+            a user through this rule (`user`-role blocklist rules only). The
+            request passes when the registered permission authorizer
+            (`sky.users.permission.register_permission_authorizer`) says the
+            caller holds every permission named by every blocklist rule
+            matching it; a list means all of them are required. Only honored
+            on plain plugin paths: under `/plugins/`, the first two segments
+            after it literal, and only letters, digits, `_`, `-`, `:param`
+            and `*`.
+        workspace_independent: Whether the route acts on infrastructure
+            rather than inside a workspace (cordoning a node, changing a
+            queue's quota), on a rule that names a `permission`. A request
+            from an admin, or from a user the authorizer lets through, is then
+            not checked against the caller's active workspace; it runs in the
+            workspace passed as `active_workspace` when it is scheduled, or the
+            default. A route is workspace-independent only if every user-role
+            blocklist rule matching it sets this. Leave it unset for a route
+            that acts inside a workspace: the workspace check then applies to
+            holders and admins as before.
     """
     path: str
     method: str
     description: Optional[str] = None
+    permission: Optional[Union[str, List[str]]] = None
+    workspace_independent: bool = False
 
 
 class BasePlugin(abc.ABC):
@@ -345,6 +382,35 @@ class BasePlugin(abc.ABC):
     def install(self, extension_context: ExtensionContext):
         """Hook called by API server to let the plugin install itself."""
         raise NotImplementedError
+
+    def install_late(self, extension_context: ExtensionContext):
+        """Second install pass, run after every plugin's `install`.
+
+        For middleware that must sit *inside* the middleware other plugins
+        register — anything that reads state an earlier middleware populates,
+        `request.state.auth_user` above all.
+
+        Middleware order is install order: `add_middleware_last` appends to
+        `app.user_middleware`, and the stack is built by wrapping that list in
+        reverse, so an entry appended earlier ends up further out. A plugin
+        registering an authorization middleware in `install` therefore runs
+        outside the authentication middleware of any plugin that happens to be
+        listed after it in the server config, sees no identity, and — since
+        "no identity" conventionally means "local caller, allow" — fails open.
+        Registering it here instead makes it innermost regardless of the
+        configured plugin order.
+
+        Only for that ordering need. Everything else belongs in `install`.
+
+        A middleware that sets `request.state.auth_user` must first ensure the
+        user's row in the users table and its role: requests from an
+        authenticated user run without upserting either.
+
+        Raising here aborts the load, exactly as raising from `install` does:
+        plugins are infrastructure, and a half-installed one is not something
+        to serve requests with. "Second pass" does not mean optional.
+        """
+        del extension_context  # Unused by the default no-op.
 
     def shutdown(self):
         """Hook called by API server to let the plugin shutdown."""
@@ -552,6 +618,7 @@ def load_plugins(extension_context: ExtensionContext):
         _plugins_loaded = True
         return
 
+    installed_now: List[Tuple[str, BasePlugin]] = []
     for plugin_config in config.get('plugins', []):
         class_path = plugin_config['class']
         logger.debug(f'Loading plugins: {class_path}')
@@ -580,6 +647,26 @@ def load_plugins(extension_context: ExtensionContext):
         plugin = plugin_cls(**parameters)
         plugin.install(extension_context)
         _PLUGINS[class_path] = plugin
+        installed_now.append((class_path, plugin))
+
+    # Second pass, after every plugin has installed: see
+    # `BasePlugin.install_late`. A plugin whose middleware must be innermost
+    # (because it reads what another plugin's middleware sets) cannot get
+    # there from `install`, where its position depends on where it happens to
+    # sit in the configured plugin list.
+    #
+    # Over what this call installed, not over `_PLUGINS`: that dict is
+    # module-global and never cleared, so in a process that loads plugins more
+    # than once (MAIN, then UVICORN in-process) it still holds instances from
+    # the earlier load — including ones whose `load_contexts` excludes the
+    # context we are in now. Those must not get a late install here.
+    for class_path, plugin in installed_now:
+        try:
+            plugin.install_late(extension_context)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.error(f'Plugin {class_path} failed its late install pass: '
+                         f'{common_utils.format_exception(e)}')
+            raise
 
     _plugins_loaded = True
 
@@ -590,6 +677,12 @@ def get_plugins() -> List[BasePlugin]:
 
 
 _PLUGIN_RBAC_RULES: Dict[str, List[Dict[str, str]]] = {}
+# User-role blocklist rules with the permissions each names (or None). See
+# `get_plugin_user_rules`.
+_PLUGIN_USER_RULES: List[Dict[str, Any]] = []
+# True once a load has read the rules of every configured plugin. Until then
+# the collected rules may be missing some.
+_PLUGIN_RBAC_RULES_COMPLETE = False
 
 
 def load_plugin_rbac_rules() -> Dict[str, List[Dict[str, str]]]:
@@ -603,13 +696,17 @@ def load_plugin_rbac_rules() -> Dict[str, List[Dict[str, str]]]:
     Returns:
         Dictionary mapping role names to lists of blocklist rules.
     """
-    global _PLUGIN_RBAC_RULES
+    global _PLUGIN_RBAC_RULES, _PLUGIN_USER_RULES, _PLUGIN_RBAC_RULES_COMPLETE
 
     config = _load_plugin_config()
     if not config:
+        _PLUGIN_USER_RULES = []
+        _PLUGIN_RBAC_RULES_COMPLETE = True
         return {}
 
     rules_by_role: Dict[str, List[Dict[str, str]]] = {}
+    user_rules: List[Dict[str, Any]] = []
+    complete = True
 
     for plugin_config in config.get('plugins', []):
         class_path = plugin_config['class']
@@ -633,13 +730,101 @@ def load_plugin_rbac_rules() -> Dict[str, List[Dict[str, str]]]:
                     'path': rule.path,
                     'method': rule.method,
                 })
+                rule_permission = _rule_permission(class_path, role, rule)
+                if role == 'user':
+                    user_rules.append({
+                        'path': rule.path,
+                        'method': rule.method,
+                        'permission': rule_permission,
+                        'workspace_independent': _rule_workspace_independent(
+                            class_path, rule, rule_permission),
+                    })
                 logger.debug(f'Collected RBAC rule from {class_path}: '
                              f'{role} {rule.method} {rule.path}')
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f'Failed to load RBAC rules from {class_path}: {e}')
+            complete = False
 
     _PLUGIN_RBAC_RULES = rules_by_role
+    _PLUGIN_USER_RULES = user_rules
+    _PLUGIN_RBAC_RULES_COMPLETE = complete
     return rules_by_role
+
+
+# Paths a permission may open. Casbin `keyMatch2` turns a pattern into a regex
+# without escaping it, so only plain path characters are accepted (`|`, `(` or
+# `.` would match routes outside the plugin). The first two segments after
+# `/plugins/` are literal, so one rule cannot open every plugin's routes.
+_PERMISSION_RULE_PATH = re.compile(
+    r'/plugins/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+(/[A-Za-z0-9_:*-]*)*)?')
+
+
+def _permission_names(rule_permission: Any) -> Optional[List[str]]:
+    """The names in a rule's `permission`, sorted and without repeats, or
+    None unless it is a non-empty string or a non-empty list or tuple of
+    non-empty strings."""
+    if isinstance(rule_permission, str):
+        return [rule_permission] if rule_permission else None
+    if not isinstance(rule_permission, (list, tuple)) or not rule_permission:
+        return None
+    if not all(isinstance(n, str) and n for n in rule_permission):
+        return None
+    return sorted(set(rule_permission))
+
+
+def _rule_permission(class_path: str, role: str,
+                     rule: RBACRule) -> Optional[List[str]]:
+    """The permissions the rule names, all required, or None if it names
+    none or misuses them.
+
+    A misused permission is ignored with a warning, so the rule still blocks.
+    """
+    rule_permission = getattr(rule, 'permission', None)
+    if rule_permission is None:
+        return None
+    names = _permission_names(rule_permission)
+    if (role != 'user' or names is None or not isinstance(rule.path, str) or
+            not _PERMISSION_RULE_PATH.fullmatch(rule.path)):
+        logger.warning(f'Ignoring permission {rule_permission!r} on RBAC rule '
+                       f'{role} {rule.method} {rule.path} from {class_path}: '
+                       'only user-role rules on plain plugin paths '
+                       '(/plugins/<name>/...) may name a permission, and it '
+                       'must be a non-empty string or a non-empty list of '
+                       'them.')
+        return None
+    return names
+
+
+def _rule_workspace_independent(class_path: str, rule: RBACRule,
+                                rule_permission: Optional[List[str]]) -> bool:
+    """Whether the rule marks its route workspace-independent. Only a rule
+    whose permission is honored can; otherwise it is ignored with a warning.
+    """
+    if getattr(rule, 'workspace_independent', False) is not True:
+        return False
+    if rule_permission is None:
+        logger.warning(f'Ignoring workspace_independent on RBAC rule '
+                       f'{rule.method} {rule.path} from {class_path}: only a '
+                       'rule that names a permission can set it.')
+        return False
+    return True
+
+
+def get_plugin_user_rules() -> List[Dict[str, Any]]:
+    """User-role blocklist rules from plugins, each with its permission.
+
+    Collected by `load_plugin_rbac_rules`. Each record is
+    `{path, method, permission, workspace_independent}`, where `permission`
+    is the sorted list of permissions the rule requires (all of them), or
+    None for a rule that names none, and `workspace_independent` is True
+    only for a rule that names a permission and sets it.
+    """
+    return _PLUGIN_USER_RULES
+
+
+def plugin_rbac_rules_complete() -> bool:
+    """Whether the last load read the rules of every configured plugin."""
+    return _PLUGIN_RBAC_RULES_COMPLETE
 
 
 def get_plugin_rbac_rules() -> Dict[str, List[Dict[str, str]]]:

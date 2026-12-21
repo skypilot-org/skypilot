@@ -1,11 +1,30 @@
 """Utility functions for handling infrastructure specifications."""
 import dataclasses
-from typing import Optional
+from typing import Optional, Tuple
 
 from sky.utils import common_utils
 from sky.utils import ux_utils
 
 _REGION_OR_ZONE_TRUNCATION_LENGTH = 25
+
+# SSH node pools are served by the Kubernetes code paths, but are configured
+# under their own cloud and are named without this prefix in the config.
+_SSH_CONTEXT_PREFIX = 'ssh-'
+
+
+def get_cleaned_context_and_cloud_str(
+        context: Optional[str]) -> Tuple[Optional[str], str]:
+    """Return the cleaned context and relevant cloud string from a context.
+
+    A Kubernetes context named ``ssh-<pool>`` is an SSH node pool, whose config
+    lives under ``ssh.context_configs.<pool>`` -- so both the cloud to read and
+    the name to look it up under differ from the raw context.
+    """
+    cloud_str = 'kubernetes'
+    if context is not None and context.startswith(_SSH_CONTEXT_PREFIX):
+        cloud_str = 'ssh'
+        context = common_utils.removeprefix(context, _SSH_CONTEXT_PREFIX)
+    return context, cloud_str
 
 
 @dataclasses.dataclass
@@ -160,11 +179,20 @@ class InfraInfo:
         # Join the parts with '/'
         return '/'.join(parts)
 
-    def formatted_str(self, truncate: bool = True) -> str:
+    def formatted_str(self,
+                      truncate: bool = True,
+                      display_name: Optional[str] = None,
+                      display_name_ambiguous: bool = False) -> str:
         """Formats cloud, region, and zone into an infra string.
 
         Args:
             truncate: Whether to truncate the region or zone
+            display_name: The display name configured for the region (a
+                Kubernetes context), if any. When truncating, it is shown
+                instead of the region; otherwise both are shown.
+            display_name_ambiguous: Whether another region has the same
+                display name. If so, both are shown even when truncating,
+                to tell the regions apart.
 
         Returns:
             A formatted infra string, or None if cloud is None or '*'
@@ -185,6 +213,11 @@ class InfraInfo:
             # TODO(romilb): This is a workaround while we use the global
             # kubeconfig to store the ssh contexts.
             region_or_zone = common_utils.removeprefix(self.region, 'ssh-')
+            if display_name:
+                if truncate and not display_name_ambiguous:
+                    region_or_zone = display_name
+                else:
+                    region_or_zone = f'{display_name}, {region_or_zone}'
 
         if region_or_zone is not None and truncate:
             region_or_zone = common_utils.truncate_long_string(
