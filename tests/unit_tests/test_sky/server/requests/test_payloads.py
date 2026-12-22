@@ -173,12 +173,15 @@ class _BodyWithResumeState(_BodyBeforeResumeState):
     set_resume_state = payloads.RequestBody.set_resume_state
 
 
+# Both versions pickle the body under the same class path.
+_BodyBeforeResumeState.__qualname__ = '_Body'
+_BodyWithResumeState.__qualname__ = '_Body'
+
+
 def test_resume_state_across_server_versions(monkeypatch):
     """Servers with and without the attribute read each other's bodies."""
 
     def run_as(cls, func, *args):
-        # Both versions pickle the body under the same class path.
-        monkeypatch.setattr(cls, '__qualname__', '_Body')
         monkeypatch.setitem(globals(), '_Body', cls)
         return func(*args)
 

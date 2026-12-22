@@ -1045,18 +1045,22 @@ class TestProvisionExistingClusterError:
 
     @pytest.mark.parametrize('error,message', _ERRORS)
     def test_init_cluster_still_fails_over(self, error, message):
-        del message
         unreachable = exceptions.KubeAPIUnreachableError('context unreachable')
         with patch.object(cloud_vm_ray_backend.optimizer.Optimizer,
                           'optimize',
                           side_effect=exceptions.ResourcesUnavailableError(
                               'nothing left',
-                              failover_history=[unreachable])) as optimize:
+                              failover_history=[unreachable])) as optimize, \
+                patch.object(cloud_vm_ray_backend,
+                             '_format_provision_failure_blocks',
+                             side_effect=lambda failures: '\n'.join(
+                                 str(e) for e in failures.values())):
             with pytest.raises(exceptions.ResourcesUnavailableError) as e:
                 self._provision(status_lib.ClusterStatus.INIT, **error)
         optimize.assert_called_once()
         assert not e.value.no_failover
         assert e.value.failover_history == [*error.values(), unreachable]
+        assert message in str(e.value)
 
 
 class _PinnedResources:

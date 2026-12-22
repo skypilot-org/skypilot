@@ -1198,7 +1198,7 @@ def override_request_env_and_config(
             user=user,
             request_id=request_id,
             sync_refresh=sync_refresh,
-            resume_state=request_body.resume_state)
+            resume_state=getattr(request_body, 'resume_state', None))
         logger.debug(
             f'override path: {request_body.override_skypilot_config_path}')
         # A new request: forget any workspace left on this (reused) thread.
