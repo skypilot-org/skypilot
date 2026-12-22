@@ -602,10 +602,9 @@ def preload_plugin_modules() -> None:
         module_path = class_path.rsplit('.', 1)[0]
         try:
             importlib.import_module(module_path)
-        except Exception:  # pylint: disable=broad-except
-            logger.debug('Forkserver preload: skipping module %s',
-                         module_path,
-                         exc_info=True)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f'Forkserver preload: skipping module {module_path}:'
+                           f' {common_utils.format_exception(e)}')
 
 
 def load_plugins(extension_context: ExtensionContext):

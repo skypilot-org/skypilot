@@ -8,15 +8,13 @@ and plugin modules copy-on-write instead of re-importing them on each start.
 This turns worker startup from several CPU-seconds into a near-free fork and
 lets many workers share the imported pages in memory.
 
-IMPORTANT — this module must stay free of process-global side effects, in
-particular it must NOT open any database connection or socket, or start any
-thread. The fork server is forked into every worker, so anything created here
-(e.g. a SQLAlchemy engine with live connections, or a daemon thread holding a
-lock) would be shared across / inherited by all workers and corrupt their
-state. Two consequences:
-- ``sky``'s database engines are created lazily on first query
-  (``sky.utils.db.db_utils.get_engine``), so importing the package here is
-  safe; do not trigger a query from this module.
+IMPORTANT — this module must not open a socket or start a thread of its own.
+The fork server is forked into every worker, so such state would be inherited
+by all workers and corrupt their state. Two consequences:
+- Importing ``sky`` in the API server reads the server config from the
+  database when one is configured, and a pooled engine keeps that connection.
+  ``sky.utils.db.db_utils`` gives every forked child fresh pools, so workers
+  never share it.
 - We only *import* plugin modules here; we do NOT call ``load_plugins`` (which
   also instantiates and installs plugins, and may start daemon threads / grab
   locks). Installation still happens per worker in ``executor_initializer``.
