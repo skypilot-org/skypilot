@@ -8,6 +8,7 @@ unhandled RuntimeError traceback) when cluster validation fails.
 import ast
 import asyncio
 import contextlib
+import contextvars
 import gc
 import inspect
 import logging
@@ -16,6 +17,7 @@ import shlex
 import subprocess
 import sys
 import textwrap
+import threading
 from unittest import mock
 
 import fastapi
@@ -625,3 +627,53 @@ def test_slurm_ssh_proxy_teardown_does_not_await():
                 'found `await` at line(s) '
                 f'{sorted(node.lineno for node in awaits)} of the function, '
                 'inside the `finally` of slurm_job_ssh_proxy')
+
+
+@pytest.mark.asyncio
+async def test_k8s_ssh_proxy_builds_port_forward_command_off_event_loop():
+    """`get_command_runners` / `port_forward_command` must not block the loop."""
+    loop_thread_id = threading.get_ident()
+    test_var = contextvars.ContextVar('test_ssh_proxy_ctx', default=None)
+    token = test_var.set('preserved-ctx')
+
+    observed = {}
+
+    class _StopAfterBuild(RuntimeError):
+        pass
+
+    class _FakeRunner:
+
+        def port_forward_command(self, port_forward):
+            del port_forward
+            observed['runner_thread_id'] = threading.get_ident()
+            observed['ctx_val'] = test_var.get()
+            return ['kubectl', 'port-forward', 'pod/x', ':22']
+
+    class _FakeHandle:
+        head_ssh_port = 22
+
+        def get_command_runners(self):
+            observed['get_runners_thread_id'] = threading.get_ident()
+            return [_FakeRunner()]
+
+    websocket = _make_websocket()
+    websocket.accept = mock.AsyncMock()
+    websocket.state.auth_user = None
+
+    try:
+        with mock.patch.object(
+                server,
+                '_validate_cluster_for_ssh_proxy_ws',
+                new=mock.AsyncMock(return_value=_FakeHandle())), \
+                mock.patch.object(
+                    server.asyncio_utils,
+                    'spawn_without_fork',
+                    new=mock.AsyncMock(side_effect=_StopAfterBuild())):
+            with pytest.raises(_StopAfterBuild):
+                await server.kubernetes_pod_ssh_proxy(websocket, 'my-cluster')
+    finally:
+        test_var.reset(token)
+
+    assert observed['get_runners_thread_id'] != loop_thread_id
+    assert observed['runner_thread_id'] != loop_thread_id
+    assert observed['ctx_val'] == 'preserved-ctx'

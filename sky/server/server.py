@@ -4274,6 +4274,21 @@ async def _validate_cluster_for_ssh_proxy_ws(
         return None
 
 
+def _build_k8s_port_forward_command(
+        handle: 'backends.CloudVmRayResourceHandle') -> List[str]:
+    """Build kubectl port-forward argv off the event loop.
+
+    ``handle.get_command_runners()`` lazily imports ``kubernetes`` (hundreds
+    of submodules), which would otherwise stall the asyncio event loop.
+    """
+    # Under hostNetwork the pod's sshd binds a probed port (not 22,
+    # which is owned by the K8s node's own sshd). head_ssh_port flows
+    # from InstanceInfo.ssh_port through cached_external_ssh_ports.
+    head_ssh_port = handle.head_ssh_port or 22
+    return handle.get_command_runners()[0].port_forward_command(
+        port_forward=[(None, head_ssh_port)])
+
+
 @app.websocket('/kubernetes-pod-ssh-proxy')
 async def kubernetes_pod_ssh_proxy(websocket: fastapi.WebSocket,
                                    cluster_name: str,
@@ -4318,12 +4333,8 @@ async def kubernetes_pod_ssh_proxy(websocket: fastapi.WebSocket,
     if handle is None:
         return
 
-    # Under hostNetwork the pod's sshd binds a probed port (not 22,
-    # which is owned by the K8s node's own sshd). head_ssh_port flows
-    # from InstanceInfo.ssh_port through cached_external_ssh_ports.
-    head_ssh_port = handle.head_ssh_port or 22
-    kubectl_cmd = handle.get_command_runners()[0].port_forward_command(
-        port_forward=[(None, head_ssh_port)])
+    kubectl_cmd = await context_utils.to_thread_with_executor(
+        None, _build_k8s_port_forward_command, handle)
     # Must not fork. Beyond the stall `spawn_without_fork` documents, a child
     # forked from this process runs `PyOS_AfterFork_Child`, which tears down
     # inherited Python objects; if any sqlite3 statement is among them, its
