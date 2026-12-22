@@ -5140,6 +5140,9 @@ if __name__ == '__main__':
                           server_constants.WEBSOCKETS_MAX_HEADER_LINE_LENGTH)
     os.environ.setdefault('WEBSOCKETS_MAX_NUM_HEADERS',
                           server_constants.WEBSOCKETS_MAX_NUM_HEADERS)
+    # Cap BLAS/OpenMP/NumExpr thread pools before importing uvicorn or spawning
+    # any workers, plugins, or controllers.
+    server_constants.set_default_blas_thread_env_vars(os.environ)
 
     import uvicorn
 

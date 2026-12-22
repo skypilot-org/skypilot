@@ -22,6 +22,7 @@ from sky.server import constants as server_constants
 from sky.server.common import ApiServerInfo
 from sky.server.common import ApiServerStatus
 from sky.skylet import constants
+from sky.utils import context
 
 
 def _create_test_cookie(name: str = 'test-cookie', value: str = 'test-value'):
@@ -1658,3 +1659,271 @@ def test_reload_for_new_request_passes_sync_refresh(mock_all_dependencies,
         )
     mock_clear.assert_called_once_with(sync_refresh=sync_refresh)
     assert mock_all_dependencies['reload_logger'].called is not sync_refresh
+
+
+_BLAS_THREAD_ENV_VARS = (
+    'OPENBLAS_NUM_THREADS',
+    'OMP_NUM_THREADS',
+    'MKL_NUM_THREADS',
+    'NUMEXPR_NUM_THREADS',
+    'NUMEXPR_MAX_THREADS',
+)
+
+
+def test_set_default_blas_thread_env_vars_defaults():
+    """Unset BLAS/OpenMP/NumExpr env vars all default to '1'."""
+    env = {}
+    server_constants.set_default_blas_thread_env_vars(env)
+    assert server_constants.SERVER_BLAS_THREAD_ENV_VARS == _BLAS_THREAD_ENV_VARS
+    assert server_constants.DEFAULT_SERVER_BLAS_NUM_THREADS == '1'
+    assert env == {var: '1' for var in _BLAS_THREAD_ENV_VARS}
+
+
+@pytest.mark.parametrize(
+    'initial_env,expected_env',
+    [
+        pytest.param(
+            {'OPENBLAS_NUM_THREADS': '4'},
+            {
+                'OPENBLAS_NUM_THREADS': '4',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='openblas-override',
+        ),
+        pytest.param(
+            {'OMP_NUM_THREADS': '4'},
+            {
+                'OPENBLAS_NUM_THREADS': '1',
+                'OMP_NUM_THREADS': '4',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='omp-override',
+        ),
+        pytest.param(
+            {'MKL_NUM_THREADS': '4'},
+            {
+                'OPENBLAS_NUM_THREADS': '1',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '4',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='mkl-override',
+        ),
+        pytest.param(
+            {'NUMEXPR_NUM_THREADS': '4'},
+            {
+                'OPENBLAS_NUM_THREADS': '1',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '4',
+                'NUMEXPR_MAX_THREADS': '4',
+            },
+            id='numexpr-num-only-propagates-to-max',
+        ),
+        pytest.param(
+            {'NUMEXPR_MAX_THREADS': '8'},
+            {
+                'OPENBLAS_NUM_THREADS': '1',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '8',
+            },
+            id='numexpr-max-only',
+        ),
+        pytest.param(
+            {
+                'NUMEXPR_NUM_THREADS': '4',
+                'NUMEXPR_MAX_THREADS': '8',
+            },
+            {
+                'OPENBLAS_NUM_THREADS': '1',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '4',
+                'NUMEXPR_MAX_THREADS': '8',
+            },
+            id='numexpr-both-preserved',
+        ),
+        pytest.param(
+            {'OPENBLAS_NUM_THREADS': ''},
+            {
+                'OPENBLAS_NUM_THREADS': '',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='openblas-empty-preserved',
+        ),
+        pytest.param(
+            {'NUMEXPR_NUM_THREADS': ''},
+            {
+                'OPENBLAS_NUM_THREADS': '1',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='numexpr-empty-falls-back-max-to-default',
+        ),
+        pytest.param(
+            {'NUMEXPR_NUM_THREADS': '   '},
+            {
+                'OPENBLAS_NUM_THREADS': '1',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '   ',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='numexpr-whitespace-falls-back-max-to-default',
+        ),
+    ],
+)
+def test_set_default_blas_thread_env_vars_preserves_overrides(
+        initial_env, expected_env):
+    """Explicit overrides are preserved and NumExpr ceiling follows num."""
+    env = dict(initial_env)
+    server_constants.set_default_blas_thread_env_vars(env)
+    assert env == expected_env
+
+
+def test_set_default_blas_thread_env_vars_contextual_environ():
+    """Works with ContextualEnviron (MutableMapping[str, str])."""
+    env = context.ContextualEnviron({})
+    server_constants.set_default_blas_thread_env_vars(env)
+    assert dict(env) == {var: '1' for var in _BLAS_THREAD_ENV_VARS}
+
+
+@pytest.mark.parametrize(
+    'initial_env,expected_env',
+    [
+        pytest.param(
+            {},
+            {var: '1' for var in _BLAS_THREAD_ENV_VARS},
+            id='defaults',
+        ),
+        pytest.param(
+            {
+                'OPENBLAS_NUM_THREADS': '4',
+                'NUMEXPR_NUM_THREADS': '3',
+            },
+            {
+                'OPENBLAS_NUM_THREADS': '4',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '3',
+                'NUMEXPR_MAX_THREADS': '3',
+            },
+            id='overrides',
+        ),
+    ],
+)
+def test_start_api_server_sets_blas_thread_defaults_background(
+        monkeypatch, initial_env, expected_env):
+    """Background _start_api_server caps server_env without mutating caller."""
+    _isolate_server_url(monkeypatch)
+    monkeypatch.delenv('SKYPILOT_DISABLE_LOCAL_API_SERVER', raising=False)
+    for var in _BLAS_THREAD_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    for var, value in initial_env.items():
+        monkeypatch.setenv(var, value)
+    expected_caller_env = {
+        var: os.environ.get(var) for var in _BLAS_THREAD_ENV_VARS
+    }
+
+    proc = mock.Mock()
+    proc.poll.return_value = None
+    status_info = mock.Mock(version='1.0.0')
+    captured_popen_env = {}
+
+    def _fake_popen(*args, **kwargs):
+        del args
+        captured_popen_env.update(kwargs['env'])
+        return proc
+
+    monkeypatch.setattr(common, 'is_api_server_local', lambda *a, **k: True)
+    monkeypatch.setattr(common.subprocess, 'Popen', _fake_popen)
+    monkeypatch.setattr(common.os, 'makedirs', lambda *a, **k: None)
+    monkeypatch.setattr(common.common_utils, 'get_mem_size_gb', lambda: 16.0)
+    monkeypatch.setattr(common, 'get_api_server_status',
+                        lambda url: status_info)
+    monkeypatch.setattr(
+        common, 'check_server_healthy',
+        mock.Mock(return_value=(ApiServerStatus.HEALTHY, status_info)))
+
+    with mock.patch('builtins.open', mock.mock_open()):
+        common._start_api_server(deploy=False,
+                                 host='127.0.0.1',
+                                 foreground=False)
+
+    assert {var: captured_popen_env.get(var) for var in _BLAS_THREAD_ENV_VARS
+           } == expected_env
+    # The caller's (CLI/SDK) os.environ must remain untouched.
+    assert {var: os.environ.get(var) for var in _BLAS_THREAD_ENV_VARS
+           } == expected_caller_env
+
+
+@pytest.mark.parametrize(
+    'initial_env,expected_env',
+    [
+        pytest.param(
+            {},
+            {var: '1' for var in _BLAS_THREAD_ENV_VARS},
+            id='defaults',
+        ),
+        pytest.param(
+            {
+                'OPENBLAS_NUM_THREADS': '4',
+                'NUMEXPR_NUM_THREADS': '3',
+            },
+            {
+                'OPENBLAS_NUM_THREADS': '4',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '3',
+                'NUMEXPR_MAX_THREADS': '3',
+            },
+            id='overrides',
+        ),
+    ],
+)
+def test_start_api_server_sets_blas_thread_defaults_foreground(
+        monkeypatch, initial_env, expected_env):
+    """Foreground _start_api_server caps os.environ before os.execvp."""
+    _isolate_server_url(monkeypatch)
+    monkeypatch.delenv('SKYPILOT_DISABLE_LOCAL_API_SERVER', raising=False)
+    for var in _BLAS_THREAD_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    for var, value in initial_env.items():
+        monkeypatch.setenv(var, value)
+
+    monkeypatch.setattr(common, 'is_api_server_local', lambda *a, **k: True)
+    monkeypatch.setattr(common.common_utils, 'get_mem_size_gb', lambda: 16.0)
+
+    class _Exec(Exception):
+        pass
+
+    captured_exec_env = {}
+
+    def _execvp(*args):
+        del args
+        captured_exec_env.update(os.environ)
+        raise _Exec()
+
+    monkeypatch.setattr(common.os, 'execvp', _execvp)
+
+    with mock.patch.dict(os.environ):
+        with pytest.raises(_Exec):
+            common._start_api_server(deploy=False,
+                                     host='127.0.0.1',
+                                     foreground=True)
+
+    assert {var: captured_exec_env.get(var) for var in _BLAS_THREAD_ENV_VARS
+           } == expected_env

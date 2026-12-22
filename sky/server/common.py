@@ -1419,6 +1419,7 @@ def _start_api_server(deploy: bool = False,
                 server_constants.WEBSOCKETS_MAX_HEADER_LINE_LENGTH)
             os.environ.setdefault('WEBSOCKETS_MAX_NUM_HEADERS',
                                   server_constants.WEBSOCKETS_MAX_NUM_HEADERS)
+            server_constants.set_default_blas_thread_env_vars(os.environ)
             os.execvp(args[0], args)
 
         log_path = runtime_utils.expanduser(constants.API_SERVER_LOGS)
@@ -1434,6 +1435,7 @@ def _start_api_server(deploy: bool = False,
             server_constants.WEBSOCKETS_MAX_HEADER_LINE_LENGTH)
         server_env.setdefault('WEBSOCKETS_MAX_NUM_HEADERS',
                               server_constants.WEBSOCKETS_MAX_NUM_HEADERS)
+        server_constants.set_default_blas_thread_env_vars(server_env)
         # Start the API server process in the background and don't wait for it.
         # If this is called from a CLI invocation, we need
         # start_new_session=True so that SIGINT on the CLI will not also kill

@@ -1,6 +1,7 @@
 """Constants for the API servers."""
 
 import os
+from typing import MutableMapping, Tuple
 
 from sky.skylet import constants
 from sky.skylet import runtime_utils
@@ -234,6 +235,41 @@ EXTERNAL_PROXY_ALLOW_ANONYMOUS_ENV_VAR = (
 # The env vars are read by websockets at import time.
 WEBSOCKETS_MAX_HEADER_LINE_LENGTH = '65536'
 WEBSOCKETS_MAX_NUM_HEADERS = '256'
+
+# Cap BLAS/OpenMP/NumExpr thread pools for API server and executor worker
+# processes. Importing numpy/OpenBLAS/MKL/NumExpr otherwise spawns a thread
+# pool per worker proportional to host vCPUs (e.g., 64+ threads per worker
+# on large hosts), multiplying thread count and memory overhead across the
+# uvicorn and executor worker pools. These env vars are read at library
+# import time, so defaults must be applied before spawning workers or
+# importing numpy. Any explicit operator overrides are preserved.
+DEFAULT_SERVER_BLAS_NUM_THREADS = '1'
+_SERVER_BLAS_BASE_THREAD_ENV_VARS: Tuple[str, ...] = (
+    'OPENBLAS_NUM_THREADS',
+    'OMP_NUM_THREADS',
+    'MKL_NUM_THREADS',
+    'NUMEXPR_NUM_THREADS',
+)
+SERVER_BLAS_THREAD_ENV_VARS: Tuple[str, ...] = (
+    *_SERVER_BLAS_BASE_THREAD_ENV_VARS,
+    'NUMEXPR_MAX_THREADS',
+)
+
+
+def set_default_blas_thread_env_vars(env: MutableMapping[str, str]) -> None:
+    """Sets default single-threaded BLAS/OpenMP/NumExpr env vars in ``env``.
+
+    Explicit operator values already present in ``env`` are preserved.
+    When ``NUMEXPR_NUM_THREADS`` is set to a non-empty value and
+    ``NUMEXPR_MAX_THREADS`` is unset, ``NUMEXPR_MAX_THREADS`` defaults to
+    that value so NumExpr does not clamp or error against a lower ceiling.
+    """
+    for var in _SERVER_BLAS_BASE_THREAD_ENV_VARS:
+        env.setdefault(var, DEFAULT_SERVER_BLAS_NUM_THREADS)
+    numexpr_threads = env.get('NUMEXPR_NUM_THREADS', '').strip()
+    env.setdefault('NUMEXPR_MAX_THREADS', numexpr_threads or
+                   DEFAULT_SERVER_BLAS_NUM_THREADS)
+
 
 # Request ID for the on-boot sky check request.
 ON_BOOT_CHECK_REQUEST_ID = 'skypilot-server-on-boot-check'
