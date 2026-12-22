@@ -242,16 +242,13 @@ WEBSOCKETS_MAX_NUM_HEADERS = '256'
 # on large hosts), multiplying thread count and memory overhead across the
 # uvicorn and executor worker pools. These env vars are read at library
 # import time, so defaults must be applied before spawning workers or
-# importing numpy. Any explicit operator overrides are preserved.
+# importing numpy. Any explicit or fallback operator overrides are preserved.
 DEFAULT_SERVER_BLAS_NUM_THREADS = '1'
-_SERVER_BLAS_BASE_THREAD_ENV_VARS: Tuple[str, ...] = (
+SERVER_BLAS_THREAD_ENV_VARS: Tuple[str, ...] = (
     'OPENBLAS_NUM_THREADS',
     'OMP_NUM_THREADS',
     'MKL_NUM_THREADS',
     'NUMEXPR_NUM_THREADS',
-)
-SERVER_BLAS_THREAD_ENV_VARS: Tuple[str, ...] = (
-    *_SERVER_BLAS_BASE_THREAD_ENV_VARS,
     'NUMEXPR_MAX_THREADS',
 )
 
@@ -259,16 +256,36 @@ SERVER_BLAS_THREAD_ENV_VARS: Tuple[str, ...] = (
 def set_default_blas_thread_env_vars(env: MutableMapping[str, str]) -> None:
     """Sets default single-threaded BLAS/OpenMP/NumExpr env vars in ``env``.
 
-    Explicit operator values already present in ``env`` are preserved.
-    When ``NUMEXPR_NUM_THREADS`` is set to a non-empty value and
-    ``NUMEXPR_MAX_THREADS`` is unset, ``NUMEXPR_MAX_THREADS`` defaults to
-    that value so NumExpr does not clamp or error against a lower ceiling.
+    Explicit operator values already present in ``env`` are preserved, and
+    higher-priority library-specific defaults are not injected when they would
+    shadow an operator's fallback override:
+    - OpenBLAS reads ``OPENBLAS_NUM_THREADS`` > ``GOTO_NUM_THREADS`` >
+      ``OMP_NUM_THREADS``, so ``OPENBLAS_NUM_THREADS`` is only defaulted when
+      neither ``GOTO_NUM_THREADS`` nor ``OMP_NUM_THREADS`` is set to a
+      non-empty value.
+    - MKL and NumExpr fall back to ``OMP_NUM_THREADS`` when their own thread
+      env vars are unset, so ``MKL_NUM_THREADS`` and ``NUMEXPR_NUM_THREADS``
+      (along with ``NUMEXPR_MAX_THREADS`` when ``NUMEXPR_NUM_THREADS`` is
+      unset) are only defaulted when ``OMP_NUM_THREADS`` is not set to a
+      non-empty value.
+    - When ``NUMEXPR_NUM_THREADS`` is set to a non-empty value and
+      ``NUMEXPR_MAX_THREADS`` is unset, ``NUMEXPR_MAX_THREADS`` defaults to
+      that value so NumExpr does not clamp or error against a lower ceiling.
     """
-    for var in _SERVER_BLAS_BASE_THREAD_ENV_VARS:
-        env.setdefault(var, DEFAULT_SERVER_BLAS_NUM_THREADS)
+    omp_threads = env.get('OMP_NUM_THREADS', '').strip()
+    goto_threads = env.get('GOTO_NUM_THREADS', '').strip()
+
+    if not goto_threads and not omp_threads:
+        env.setdefault('OPENBLAS_NUM_THREADS', DEFAULT_SERVER_BLAS_NUM_THREADS)
+    if not omp_threads:
+        env.setdefault('MKL_NUM_THREADS', DEFAULT_SERVER_BLAS_NUM_THREADS)
+        env.setdefault('NUMEXPR_NUM_THREADS', DEFAULT_SERVER_BLAS_NUM_THREADS)
+    env.setdefault('OMP_NUM_THREADS', DEFAULT_SERVER_BLAS_NUM_THREADS)
+
     numexpr_threads = env.get('NUMEXPR_NUM_THREADS', '').strip()
-    env.setdefault('NUMEXPR_MAX_THREADS', numexpr_threads or
-                   DEFAULT_SERVER_BLAS_NUM_THREADS)
+    if numexpr_threads or not omp_threads:
+        env.setdefault('NUMEXPR_MAX_THREADS', numexpr_threads or
+                       DEFAULT_SERVER_BLAS_NUM_THREADS)
 
 
 # Request ID for the on-boot sky check request.

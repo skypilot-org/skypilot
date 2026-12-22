@@ -4180,6 +4180,7 @@ _BLAS_THREAD_ENV_VARS = (
     'NUMEXPR_NUM_THREADS',
     'NUMEXPR_MAX_THREADS',
 )
+_ALL_BLAS_THREAD_ENV_VARS = (*_BLAS_THREAD_ENV_VARS, 'GOTO_NUM_THREADS')
 
 
 @pytest.mark.parametrize(
@@ -4187,7 +4188,10 @@ _BLAS_THREAD_ENV_VARS = (
     [
         pytest.param(
             {},
-            {var: '1' for var in _BLAS_THREAD_ENV_VARS},
+            {
+                **{var: '1' for var in _BLAS_THREAD_ENV_VARS},
+                'GOTO_NUM_THREADS': None,
+            },
             id='defaults',
         ),
         pytest.param(
@@ -4201,8 +4205,33 @@ _BLAS_THREAD_ENV_VARS = (
                 'MKL_NUM_THREADS': '1',
                 'NUMEXPR_NUM_THREADS': '3',
                 'NUMEXPR_MAX_THREADS': '3',
+                'GOTO_NUM_THREADS': None,
             },
             id='overrides',
+        ),
+        pytest.param(
+            {'OMP_NUM_THREADS': '2'},
+            {
+                'OPENBLAS_NUM_THREADS': None,
+                'OMP_NUM_THREADS': '2',
+                'MKL_NUM_THREADS': None,
+                'NUMEXPR_NUM_THREADS': None,
+                'NUMEXPR_MAX_THREADS': None,
+                'GOTO_NUM_THREADS': None,
+            },
+            id='omp-fallback-override',
+        ),
+        pytest.param(
+            {'GOTO_NUM_THREADS': '2'},
+            {
+                'OPENBLAS_NUM_THREADS': None,
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '1',
+                'GOTO_NUM_THREADS': '2',
+            },
+            id='goto-fallback-override',
         ),
     ],
 )
@@ -4229,6 +4258,7 @@ def test_executor_start_caps_blas_threads_before_numpy_import_in_spawned_worker(
             'MKL_NUM_THREADS',
             'NUMEXPR_NUM_THREADS',
             'NUMEXPR_MAX_THREADS',
+            'GOTO_NUM_THREADS',
         )
 
 
@@ -4261,7 +4291,7 @@ def test_executor_start_caps_blas_threads_before_numpy_import_in_spawned_worker(
         from sky.server.requests import process
         from sky.server.requests.queues import base as queue_base
 
-        _VARS = {_BLAS_THREAD_ENV_VARS!r}
+        _VARS = {_ALL_BLAS_THREAD_ENV_VARS!r}
 
         def main():
             after_import = {{k: os.environ.get(k) for k in _VARS}}
@@ -4317,7 +4347,7 @@ def test_executor_start_caps_blas_threads_before_numpy_import_in_spawned_worker(
     driver_file.write_text(driver_code, encoding='utf-8')
 
     clean_env = os.environ.copy()
-    for var in _BLAS_THREAD_ENV_VARS:
+    for var in _ALL_BLAS_THREAD_ENV_VARS:
         clean_env.pop(var, None)
     clean_env.pop('_SKY_TEST_PARENT_PID', None)
     clean_env.update(initial_env)
@@ -4336,7 +4366,7 @@ def test_executor_start_caps_blas_threads_before_numpy_import_in_spawned_worker(
 
     result = json.loads(result_file.read_text(encoding='utf-8'))
     assert result['after_import'] == {
-        var: initial_env.get(var) for var in _BLAS_THREAD_ENV_VARS
+        var: initial_env.get(var) for var in _ALL_BLAS_THREAD_ENV_VARS
     }
 
     assert capture_file.exists(), (
@@ -4345,4 +4375,5 @@ def test_executor_start_caps_blas_threads_before_numpy_import_in_spawned_worker(
     captured = json.loads(capture_file.read_text(encoding='utf-8'))
     assert captured['pid'] == result['worker_pid']
     assert captured['pid'] != result['parent_pid']
-    assert {var: captured[var] for var in _BLAS_THREAD_ENV_VARS} == expected_env
+    assert {var: captured[var] for var in _ALL_BLAS_THREAD_ENV_VARS
+           } == expected_env
