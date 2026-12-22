@@ -616,8 +616,8 @@ def test_big_file_upload_memory_usage(generic_cloud: str):
             """Per-key threshold checker for RSS metrics."""
             failures = []
             # A 1 GB upload buffered in memory would exceed this cap.
-            if diff.actual > 400:
-                failures.append(f"exceeded 400 MB: {diff.actual:.1f} MB")
+            if diff.actual > 350:
+                failures.append(f"exceeded 350 MB: {diff.actual:.1f} MB")
             if diff.increase_pct > 50 and diff.increase_pct != float('inf'):
                 failures.append(
                     f"increased by {diff.increase_pct:.1f}% (limit: 50%)")
