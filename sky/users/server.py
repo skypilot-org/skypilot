@@ -1228,6 +1228,13 @@ def update_service_account_role(
                                         'update roles for', 'service accounts',
                                         auth_user.id, token_info))
 
+    # A managed job's token acts as its creator: its role is the user's own.
+    if token_info['service_account_user_id'] == token_info['creator_user_hash']:
+        raise fastapi.HTTPException(
+            status_code=400,
+            detail='This token acts as the user who created it. Change that '
+            'user\'s role on the Users page.')
+
     # Owning a service account does not entitle the caller to raise its role
     # above their own. Kept outside the try below so the 400/403 is not
     # swallowed into a 500 by the broad handler.

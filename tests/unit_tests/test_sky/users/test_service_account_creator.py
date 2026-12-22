@@ -311,3 +311,19 @@ def test_deleting_a_job_token_keeps_its_owner(client, owner):
     assert global_user_state.get_service_account_token(job_token_id) is None
     assert global_user_state.get_user(owner_id) is not None
     assert _admin_call(client, sa['token']) == 200
+
+
+@pytest.mark.parametrize('caller', [(ROOT, ROOT_PW), (ALICE, ALICE_PW)])
+def test_job_token_role_update_keeps_its_owners_role(client, caller):
+    _create_alice(client)
+    _, job_token_id = jobs_core._create_job_api_token(_alice_id(), 'train',
+                                                      'dag-uuid-7')
+    r = client.post('/users/service-account-tokens/update-role',
+                    json={
+                        'token_id': job_token_id,
+                        'role': 'user'
+                    },
+                    headers=_basic(*caller))
+    assert r.status_code == 400, r.text
+    assert permission.permission_service.get_user_roles(
+        _alice_id()) == ['admin']
