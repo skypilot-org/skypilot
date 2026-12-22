@@ -306,6 +306,47 @@ class Kubernetes(clouds.Cloud):
         return _match_remote_identity(value, context)
 
     @classmethod
+    def server_assigned_service_account(
+            cls, context: Optional[str]) -> Optional[str]:
+        """The account a task pod's ``serviceAccountName`` already gets.
+
+        The name ``make_deploy_resources_variables`` renders into the pod
+        template for a task (never a controller) pod, read from the server's
+        CURRENT config -- the same source
+        ``kubernetes_utils.get_task_escalation_allowlist`` uses -- so neither
+        a task override nor a client config can change it. A task restating
+        exactly this name in ``pod_config.spec.serviceAccountName`` gains
+        nothing the rendered pod would not already have.
+
+        A fixed ``remote_identity`` (global, per-context or a dict pattern)
+        names the account. The enum identities (SERVICE_ACCOUNT, the default
+        when unset; LOCAL_CREDENTIALS; NO_UPLOAD) render SkyPilot's default
+        account. ``None`` when no name can be resolved -- ``remote_identity:
+        NONE`` means no API identity at all (every identity key stays
+        refused), and a dict none of whose patterns match the context fails
+        the launch anyway -- so the caller matches nothing and keeps refusing.
+        """
+        raw = skypilot_config.get_current_server_region_config(
+            cloud='kubernetes', keys=('remote_identity',), region=context)
+        if raw is None:
+            raw = schemas.get_default_remote_identity('kubernetes')
+        resolved = _match_remote_identity(raw, context)
+        if resolved is None:
+            # A dict remote_identity with no pattern matching the context:
+            # the launch itself fails to resolve an identity.
+            return None
+        if resolved in {opt.value for opt in schemas.RemoteIdentityOptions}:
+            if resolved == schemas.RemoteIdentityOptions.NONE.value:
+                return None
+            # Every non-NONE enum renders the default account for a task
+            # pod; NONE (no API identity at all) matches nothing.
+            return kubernetes_utils.DEFAULT_SERVICE_ACCOUNT_NAME
+        # A fixed account the admin pinned in the server's own config;
+        # _refuse_task_fixed_service_account guarantees an untrusted layer
+        # did not introduce or change it.
+        return resolved
+
+    @classmethod
     def task_requests_none(
             cls, context: Optional[str],
             cluster_config_overrides: Optional[Dict[str, Any]]) -> bool:

@@ -2280,7 +2280,9 @@ This key is read from the API server's own config only — a task override or
 a client config cannot set it. Every shape defaults to off, and every field
 outside the named shapes (``nodeName``, host namespaces,
 ``serviceAccountName``, ``automountServiceAccountToken``, ...) stays
-rejected.
+rejected. One ``serviceAccountName`` value is accepted without an opt-in:
+the exact account the context's ``remote_identity`` already assigns the pod
+(restating it changes nothing the rendered pod would not already have).
 
 .. code-block:: yaml
 

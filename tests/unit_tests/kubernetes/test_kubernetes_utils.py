@@ -8391,6 +8391,310 @@ def test_resolve_effective_pod_config_with_allowlist(allowlist_server_config):
 
 
 # ---------------------------------------------------------------------------
+# serviceAccountName restating the server-assigned account: the pod template
+# already renders serviceAccountName from the context's remote_identity, so
+# a task (or client-config) pod_config naming exactly that account changes
+# nothing and is accepted; every other value stays refused. The value the
+# check compares against is resolved from the server's own config only --
+# the same source get_task_escalation_allowlist reads -- so no task or
+# client layer can make its own account name "match".
+# ---------------------------------------------------------------------------
+
+
+def _sa_task(service_account: str, key: str = 'serviceAccountName') -> dict:
+    """A cluster_config_overrides restating `service_account` in pod_config."""
+    return {'kubernetes': {'pod_config': {'spec': {key: service_account}}}}
+
+
+@pytest.mark.parametrize(
+    'kubernetes_config,context,expected',
+    [
+        # A fixed account, at the cloud level and per-context.
+        ({
+            'remote_identity': 'skypilot-agent'
+        }, 'ctx-a', 'skypilot-agent'),
+        ({
+            'remote_identity': 'skypilot-agent'
+        }, None, 'skypilot-agent'),
+        # Per-context overrides the cloud-level value for that context.
+        ({
+            'remote_identity': 'other-sa',
+            'context_configs': {
+                'ctx-a': {
+                    'remote_identity': 'ctx-sa'
+                }
+            }
+        }, 'ctx-a', 'ctx-sa'),
+        # A context the per-context config does not cover: cloud level.
+        ({
+            'remote_identity': 'other-sa',
+            'context_configs': {
+                'ctx-b': {
+                    'remote_identity': 'ctx-sa'
+                }
+            }
+        }, 'ctx-a', 'other-sa'),
+        # A dict remote_identity matches context patterns (fnmatch).
+        ({
+            'remote_identity': {
+                'ctx-*': 'glob-sa'
+            }
+        }, 'ctx-a', 'glob-sa'),
+        # No pattern matches: the launch itself resolves no identity.
+        ({
+            'remote_identity': {
+                'zzz-*': 'glob-sa'
+            }
+        }, 'ctx-a', None),
+        # Every non-NONE enum (and unset, the SERVICE_ACCOUNT default)
+        # renders the default SkyPilot account for a task pod.
+        ({
+            'remote_identity': 'SERVICE_ACCOUNT'
+        }, 'ctx-a', utils.DEFAULT_SERVICE_ACCOUNT_NAME),
+        ({
+            'remote_identity': 'LOCAL_CREDENTIALS'
+        }, 'ctx-a', utils.DEFAULT_SERVICE_ACCOUNT_NAME),
+        ({
+            'remote_identity': 'NO_UPLOAD'
+        }, 'ctx-a', utils.DEFAULT_SERVICE_ACCOUNT_NAME),
+        ({}, 'ctx-a', utils.DEFAULT_SERVICE_ACCOUNT_NAME),
+        # NONE means no API identity at all: nothing to match.
+        ({
+            'remote_identity': 'NONE'
+        }, 'ctx-a', None),
+    ])
+def test_server_assigned_service_account_resolution(kubernetes_config, context,
+                                                    expected,
+                                                    allowlist_server_config):
+    """Kubernetes.server_assigned_service_account mirrors what the pod
+    template renders for a task pod, from the server's config only."""
+    allowlist_server_config({'kubernetes': kubernetes_config})
+    assert (kubernetes_cloud.Kubernetes.server_assigned_service_account(context)
+            == expected)
+
+
+def test_task_pod_config_sa_matching_remote_identity_is_allowed(
+        allowlist_server_config):
+    """A task restating the exact account the context's remote_identity
+    renders -- the deployment shape where task YAMLs repeat the
+    server-assigned serviceAccountName -- passes the chokepoint; a different
+    account name is still refused."""
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            'remote_identity': 'skypilot-agent',
+            'context_configs': {
+                'ctx-b': {
+                    'remote_identity': 'ctx-b-sa'
+                },
+            },
+        },
+    })
+    # Global remote_identity, matching restatement.
+    merged = utils.resolve_effective_pod_config(_sa_task('skypilot-agent'),
+                                                context='ctx-a')
+    assert merged['spec']['serviceAccountName'] == 'skypilot-agent'
+    # Per-context remote_identity, matching restatement.
+    merged = utils.resolve_effective_pod_config(_sa_task('ctx-b-sa'),
+                                                context='ctx-b')
+    assert merged['spec']['serviceAccountName'] == 'ctx-b-sa'
+    # The deprecated serviceAccount alias is treated the same way.
+    merged = utils.resolve_effective_pod_config(_sa_task('skypilot-agent',
+                                                         key='serviceAccount'),
+                                                context='ctx-a')
+    assert merged['spec']['serviceAccount'] == 'skypilot-agent'
+    # A different account name is refused on both keys, both contexts.
+    for context in ('ctx-a', 'ctx-b'):
+        for key in ('serviceAccountName', 'serviceAccount'):
+            with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                               match=key):
+                utils.resolve_effective_pod_config(_sa_task('attacker-sa',
+                                                            key=key),
+                                                   context=context)
+    # The account another context renders does not transfer.
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='serviceAccountName'):
+        utils.resolve_effective_pod_config(_sa_task('ctx-b-sa'),
+                                           context='ctx-a')
+
+
+@pytest.mark.parametrize('remote_identity', [
+    'SERVICE_ACCOUNT',
+    'LOCAL_CREDENTIALS',
+    'NO_UPLOAD',
+])
+def test_task_pod_config_sa_matching_default_sa_is_allowed(
+        remote_identity, allowlist_server_config):
+    """For an enum remote_identity the template renders SkyPilot's default
+    account, so restating that name is allowed and any other is refused."""
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            'remote_identity': remote_identity,
+        },
+    })
+    merged = utils.resolve_effective_pod_config(_sa_task(
+        utils.DEFAULT_SERVICE_ACCOUNT_NAME),
+                                                context='ctx-a')
+    assert (merged['spec']['serviceAccountName'] ==
+            utils.DEFAULT_SERVICE_ACCOUNT_NAME)
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='serviceAccountName'):
+        utils.resolve_effective_pod_config(_sa_task('skypilot-agent'),
+                                           context='ctx-a')
+
+
+def test_task_pod_config_sa_with_remote_identity_none_stays_refused(
+        allowlist_server_config):
+    """`remote_identity: NONE` means no API identity at all: every identity
+    key stays refused, including restating the default account name."""
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            'remote_identity': 'NONE',
+        },
+    })
+    for name in (utils.DEFAULT_SERVICE_ACCOUNT_NAME, 'skypilot-agent'):
+        with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                           match='serviceAccountName'):
+            utils.resolve_effective_pod_config(_sa_task(name), context='ctx-a')
+
+
+def test_task_cannot_set_remote_identity_to_make_sa_match(
+        allowlist_server_config):
+    """The compared value comes from the server's config only: a task that
+    names a fixed account in its own remote_identity and then restates that
+    name in pod_config is still refused (the launch-time
+    _refuse_task_fixed_service_account refuses the remote_identity itself)."""
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+        },
+    })
+    task = {
+        'kubernetes': {
+            'remote_identity': 'attacker-sa',
+            'pod_config': {
+                'spec': {
+                    'serviceAccountName': 'attacker-sa'
+                },
+            },
+        },
+    }
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='serviceAccountName'):
+        utils.resolve_effective_pod_config(task, context='ctx-a')
+
+
+def test_client_config_cannot_set_remote_identity_to_make_sa_match(
+        allowlist_server_config):
+    """Same for the client-config layer: a requester's remote_identity (or
+    pod_config) naming its own account cannot create a match."""
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+        },
+    })
+    client = {
+        'kubernetes': {
+            'remote_identity': 'attacker-sa',
+            'pod_config': {
+                'spec': {
+                    'serviceAccountName': 'attacker-sa'
+                },
+            },
+        },
+    }
+    with skypilot_config.override_skypilot_config(client, from_loopback=False):
+        with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                           match='serviceAccountName'):
+            utils.resolve_effective_pod_config({}, context='ctx-a')
+        # The submit-time client-config check refuses the same layer.
+        with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                           match='serviceAccountName'):
+            utils.check_request_pod_config_no_escalation('ctx-a')
+
+
+def test_client_config_sa_matching_remote_identity_is_allowed(
+        allowlist_server_config):
+    """A requester's client config restating the server-assigned account in
+    its pod_config passes the client-config diff; a different name refuses."""
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            'remote_identity': 'skypilot-agent',
+        },
+    })
+    client = {
+        'kubernetes': {
+            'pod_config': {
+                'spec': {
+                    'serviceAccountName': 'skypilot-agent'
+                },
+            },
+        },
+    }
+    with skypilot_config.override_skypilot_config(client, from_loopback=False):
+        # Must not raise, both through the launch-time chokepoint...
+        utils.resolve_effective_pod_config({}, context='ctx-a')
+        # ...and the submit-time client-config check.
+        utils.check_request_pod_config_no_escalation('ctx-a')
+    client['kubernetes']['pod_config']['spec']['serviceAccountName'] = (
+        'attacker-sa')
+    with skypilot_config.override_skypilot_config(client, from_loopback=False):
+        with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                           match='serviceAccountName'):
+            utils.resolve_effective_pod_config({}, context='ctx-a')
+
+
+def test_sa_match_does_not_exempt_automount_or_none_guard(
+        allowlist_server_config):
+    """Restating the server-assigned account exempts only the name keys:
+    automountServiceAccountToken stays refused, and the remote_identity:
+    NONE guard (pod_spec_identity_conflicts) still lists every identity key."""
+    spec = {
+        'serviceAccountName': 'skypilot-agent',
+        'automountServiceAccountToken': True,
+    }
+    # automountServiceAccountToken is refused even with a matching name.
+    assert utils.task_pod_config_escalation_violations(
+        {'spec': spec}, None,
+        'skypilot-agent') == ['pod_config.spec.automountServiceAccountToken']
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='automountServiceAccountToken'):
+        utils.check_task_pod_config_no_escalation({'spec': spec}, None,
+                                                  'skypilot-agent')
+    # The NONE guard shares _pod_spec_identity_key_conflicts without the
+    # exemption: every identity key still conflicts there.
+    assert utils.pod_spec_identity_conflicts(spec) == [
+        "pod_config.spec.serviceAccountName='skypilot-agent'",
+        'pod_config.spec.automountServiceAccountToken',
+    ]
+
+
+def test_sa_match_reads_server_config_after_submit_time_change(
+        allowlist_server_config):
+    """The compared value comes from the server's CURRENT config: removing
+    the remote_identity turns a previously-matching restatement back into a
+    refusal (a revocation reaches retrying jobs)."""
+    config = {
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            'remote_identity': 'skypilot-agent',
+        },
+    }
+    allowlist_server_config(config)
+    utils.resolve_effective_pod_config(_sa_task('skypilot-agent'),
+                                       context='ctx-a')
+    del config['kubernetes']['remote_identity']
+    allowlist_server_config(config)
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='serviceAccountName'):
+        utils.resolve_effective_pod_config(_sa_task('skypilot-agent'),
+                                           context='ctx-a')
+
+
+# ---------------------------------------------------------------------------
 # GHSA-4p22 Sink B (remote_identity): a task-supplied
 # kubernetes.remote_identity must not name an arbitrary ServiceAccount (e.g.
 # the API server's own skypilot-api-sa) and run the pod under that identity.
