@@ -3,6 +3,7 @@ import pathlib
 import textwrap
 
 import pytest
+import yaml
 
 from sky.exceptions import InvalidSkyPilotConfigError
 from sky.task import Task
@@ -309,15 +310,18 @@ def test_duplicate_nested_key_rejected(tmp_path):
     assert 'duplicate' in str(e.value).lower()
 
 
-def test_job_group_duplicate_accelerators_rejected(tmp_path):
+@pytest.mark.parametrize('separator', [' ', '\t'])
+def test_job_group_duplicate_accelerators_rejected(tmp_path, separator):
+    if separator == '\t' and not hasattr(yaml, 'CSafeLoader'):
+        pytest.skip('Only the C loader accepts tabs after a colon.')
     config_path = _create_config_file(
-        textwrap.dedent("""\
+        textwrap.dedent(f"""\
             name: training
             execution: parallel
             ---
             name: trainer
             resources:
-              accelerators: H100:1
+              accelerators:{separator}H100:1
               accelerators: H100:8
             run: python train.py
             """), tmp_path)
