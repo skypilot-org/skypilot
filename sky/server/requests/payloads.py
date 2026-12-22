@@ -267,6 +267,10 @@ class RequestBody(BasePayload):
             return None
 
     def set_resume_state(self, resume_state: Optional[str]) -> None:
+        if self.__pydantic_private__ is None:
+            # The body was pickled by a server without private attributes, and
+            # pydantic 2.11.0 and 2.11.1 cannot set one on it.
+            object.__setattr__(self, '__pydantic_private__', {})
         self._resume_state = resume_state
 
 
