@@ -545,6 +545,7 @@ def user_update(request: fastapi.Request,
                    target_user_roles[0] == rbac.RoleName.ADMIN.value and
                    role != rbac.RoleName.ADMIN.value)
     if is_demotion:
+        assert role is not None  # need_update_role implies a role.
         try:
             resource_checker.check_user_role_demotion(user_info)
         except ValueError as e:
