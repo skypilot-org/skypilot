@@ -55,7 +55,7 @@ export function resourcesSize(resourcesStr) {
   if (gpus) {
     const [, name, count] = gpus;
     const [, slice = 1] = /^tpu-.*-(\d+)$/.exec(name) || [];
-    return [2, nodes * count * slice, `${name}:${count}`];
+    return [2, nodes * count * slice, name];
   }
   const cpus = /cpus=(\d+(?:\.\d+)?)/.exec(resourcesStr);
   return cpus ? [1, nodes * cpus[1], ''] : [0, 0, ''];
