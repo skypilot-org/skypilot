@@ -150,6 +150,92 @@ def test_create_pods_raises_on_more_pods_than_requested(monkeypatch):
         instance._create_pods('us', cluster_on_cloud, cluster_on_cloud, config)
 
 
+def _fake_stale_pod(name, phase, launch_request_id):
+    pod = _fake_pod(name)
+    pod.status.phase = phase
+    pod.metadata.annotations = {
+        instance._LAUNCH_REQUEST_ID_ANNOTATION: launch_request_id
+    }
+    return pod
+
+
+def _patch_create_pods_with_stale_pod(monkeypatch, cluster_on_cloud, stale_pod,
+                                      *, in_request_context):
+    """_create_pods against an existing head and worker plus one stale pod."""
+    head_name = f'{cluster_on_cloud}-head'
+    existing = {
+        head_name: _fake_pod(head_name),
+        f'{cluster_on_cloud}-worker1': _fake_pod(f'{cluster_on_cloud}-worker1'),
+    }
+    _patch_create_pods_k8s_boundary(monkeypatch, existing, head_name)
+
+    def fake_filter_pods(namespace, context, tags, phases):
+        del namespace, context, tags  # unused
+        if 'Pending' in phases:
+            return dict(existing)
+        if 'Failed' in phases:
+            return {stale_pod.metadata.name: stale_pod}
+        return {}
+
+    monkeypatch.setattr(kubernetes_utils, 'filter_pods', fake_filter_pods)
+    monkeypatch.setattr(instance.common_utils, 'is_in_request_context',
+                        lambda: in_request_context)
+    monkeypatch.setattr(instance.common_utils, 'get_current_request_id',
+                        lambda: 'req-1')
+    monkeypatch.setattr(instance, '_get_pod_termination_reason',
+                        lambda pod, cluster_name: 'Evicted')
+    monkeypatch.setattr(instance, '_condensed_pod_reason',
+                        lambda pod: 'Evicted: low on ephemeral-storage')
+    delete = mock.MagicMock()
+    monkeypatch.setattr(kubernetes_utils, 'delete_k8s_resource_with_retry',
+                        delete)
+    monkeypatch.setattr(subprocess_utils, 'run_in_parallel',
+                        lambda fn, items, *a, **k: [fn(i) for i in items])
+    return delete
+
+
+def test_create_pods_raises_for_a_pod_that_failed_while_parked(monkeypatch):
+    """A parked launch resumes when one of its pods fails; the re-run must
+    raise that failure instead of replacing the pod, or a pod that fails the
+    same way every time loops the launch forever."""
+    cluster_on_cloud = 'test-cluster-parked'
+    stale = _fake_stale_pod(f'{cluster_on_cloud}-worker2', 'Failed', 'req-1')
+    delete = _patch_create_pods_with_stale_pod(monkeypatch,
+                                               cluster_on_cloud,
+                                               stale,
+                                               in_request_context=True)
+
+    with pytest.raises(config_lib.KubernetesError,
+                       match=(f'Pod {cluster_on_cloud}-worker2 failed: '
+                              'Evicted: low on ephemeral-storage')):
+        instance._create_pods('us', cluster_on_cloud, cluster_on_cloud,
+                              _make_provision_config(count=2))
+    delete.assert_not_called()
+
+
+@pytest.mark.parametrize('phase,launch_request_id,in_request_context', [
+    pytest.param('Failed', 'req-0', True, id='failed-in-an-earlier-launch'),
+    pytest.param('Succeeded', 'req-1', True, id='succeeded'),
+    pytest.param('Failed', 'req-1', False, id='no-request-context'),
+])
+def test_create_pods_replaces_a_stale_pod_from_elsewhere(
+        monkeypatch, phase, launch_request_id, in_request_context):
+    """Only a Failed pod this request parked on is its failure; any other
+    stale pod is cleaned up as before."""
+    cluster_on_cloud = 'test-cluster-stale'
+    stale = _fake_stale_pod(f'{cluster_on_cloud}-worker2', phase,
+                            launch_request_id)
+    delete = _patch_create_pods_with_stale_pod(
+        monkeypatch,
+        cluster_on_cloud,
+        stale,
+        in_request_context=in_request_context)
+
+    instance._create_pods('us', cluster_on_cloud, cluster_on_cloud,
+                          _make_provision_config(count=2))
+    delete.assert_called_once()
+
+
 @pytest.fixture
 def real_client(monkeypatch):
     """Use real generated APIs with mocked transport and provisioning boundaries."""
@@ -8097,6 +8183,7 @@ def _make_startup_pod(*,
     pod.metadata.labels = {
         prov_constants.TAG_SKYPILOT_CLUSTER_NAME: cluster_name_on_cloud,
     }
+    pod.metadata.annotations = {}
     pod.status.phase = phase
     cs = mock.MagicMock()
     cs.ready = running
@@ -8132,7 +8219,8 @@ class TestSlowPodStartupPark:
                   healthy_after=None,
                   in_request_context=True,
                   request_kubeconfig=None,
-                  server_env=_SERVER_ENV_WITHOUT_KUBECONFIG):
+                  server_env=_SERVER_ENV_WITHOUT_KUBECONFIG,
+                  core_api=None):
         """Drive _wait_for_pods_to_run with a scripted pending reason per
         iteration (the last entry repeats), on a fake clock that advances by
         `clock_step` at every sleep. If `healthy_after` is set, that iteration
@@ -8142,7 +8230,8 @@ class TestSlowPodStartupPark:
         healthy_pod = _make_startup_pod(phase='Running', running=True)
         iteration = {'n': -1}
 
-        core_api = mock.MagicMock()
+        if core_api is None:
+            core_api = mock.MagicMock()
 
         def _list_pods(*args, **kwargs):
             iteration['n'] += 1
@@ -8170,6 +8259,8 @@ class TestSlowPodStartupPark:
             monkeypatch.setenv('KUBECONFIG', request_kubeconfig)
         monkeypatch.setattr(instance.common_utils, 'is_in_request_context',
                             lambda: in_request_context)
+        monkeypatch.setattr(instance.common_utils, 'get_current_request_id',
+                            lambda: 'req-1')
 
         clock = {'t': 1000.0}
         monkeypatch.setattr(instance.time, 'time', lambda: clock['t'])
@@ -8269,6 +8360,39 @@ class TestSlowPodStartupPark:
                        pending_reasons=['Pulling'],
                        server_env=None,
                        healthy_after=5)
+
+    def test_marks_the_pods_with_the_launch_request_before_parking(
+            self, monkeypatch):
+        """The re-run tells a pod that failed while parked from a stale one
+        by this mark."""
+        core_api = mock.MagicMock()
+        with pytest.raises(sky_exceptions.ExecutionPausedError):
+            self._run_wait(monkeypatch,
+                           pending_reasons=['Pulling'],
+                           core_api=core_api)
+        core_api.patch_namespaced_pod.assert_called_once()
+        args, _ = core_api.patch_namespaced_pod.call_args
+        assert args[:2] == ('pod-0', 'ns')
+        assert args[2] == {
+            'metadata': {
+                'annotations': {
+                    instance._LAUNCH_REQUEST_ID_ANNOTATION: 'req-1'
+                }
+            }
+        }
+
+    def test_does_not_park_when_the_pods_cannot_be_marked(self, monkeypatch):
+        """Unmarked, a pod that fails while parked would be replaced by the
+        re-run, so the launch keeps waiting in-process; the mark is tried once
+        per wait, not on every poll."""
+        core_api = mock.MagicMock()
+        core_api.patch_namespaced_pod.side_effect = k8s_client.ApiException(
+            status=403, reason='Forbidden')
+        self._run_wait(monkeypatch,
+                       pending_reasons=['Pulling'],
+                       core_api=core_api,
+                       healthy_after=5)
+        core_api.patch_namespaced_pod.assert_called_once()
 
 
 class TestPodsRunningCondition:
