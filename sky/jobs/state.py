@@ -2307,7 +2307,7 @@ def _sort_field_map(
 
 
 _RESOURCES_STR_RE = re.compile(r'\s*(\d+)x\s*\[([^\]]*)\]')
-_DEVICE_RE = re.compile(r'([^:]+):(\d+(?:\.\d+)?)\+?')
+_DEVICE_RE = re.compile(r'([^:]+):(\d+\.?\d*|\.\d+)\+?')
 # The slice size is in the name: 'tpu-v4-512:1' is one slice of 512.
 _TPU_SLICE_RE = re.compile(r'tpu-.*-(\d+)')
 

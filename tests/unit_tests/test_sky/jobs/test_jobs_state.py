@@ -2587,6 +2587,8 @@ class TestSortByResources:
         ('1x[tpu-v4-512:1]', (2, 512, 'tpu-v4-512:1')),
         ('2x[tpu-v6e-slice:4]', (2, 8, 'tpu-v6e-slice:4')),
         ('2x[CPU:4+]', (1, 8, 'CPU:4+')),
+        ('2x[CPU:.5+]', (1, 1, 'CPU:.5+')),
+        ('1x[CPU:5.]', (1, 5, 'CPU:5.')),
         ('-', (0, 0, '')),
         (None, (0, 0, '')),
     ])

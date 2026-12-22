@@ -239,7 +239,7 @@ function requestSize(request) {
     /^\s*(\d+)x\s*\[([^\]]*)\]/.exec(request) || [];
   const sizes = devices.split(',').map((device) => {
     const [, name, count] =
-      /^([^:]+):(\d+(?:\.\d+)?)\+?$/.exec(device.trim()) || [];
+      /^([^:]+):(\d+\.?\d*|\.\d+)\+?$/.exec(device.trim()) || [];
     if (!name) return 0;
     const [, slice = 1] = /^tpu-.*-(\d+)$/.exec(name) || [];
     return nodes * count * slice + (name === 'CPU' ? 0 : 1e9);

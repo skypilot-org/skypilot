@@ -660,6 +660,8 @@ describe('managed jobs Resources sort', () => {
       task(3, 0, '64x[B200:8]', { root_job_id: 2, dynamic_task_index: 2 }),
       task(1, 0, '8x[B200:8]'),
       task(4, 0, '1x[tpu-v4-16:1]'),
+      task(5, 0, '1x[CPU:0.25+]'),
+      task(5, 1, '1x[CPU:.5+]'),
     ]);
     renderTable();
     fireEvent.click(await screen.findByText(/^Resources/));
@@ -671,7 +673,12 @@ describe('managed jobs Resources sort', () => {
     );
     const shown = () =>
       screen.getAllByText(/^\d+x\[/).map((cell) => cell.textContent);
-    const order = ['64x[B200:8] (+2 more)', '8x[B200:8]', '1x[tpu-v4-16:1]'];
+    const order = [
+      '64x[B200:8] (+2 more)',
+      '8x[B200:8]',
+      '1x[tpu-v4-16:1]',
+      '1x[CPU:.5+] (+1 more)',
+    ];
     await waitFor(() => expect(shown()).toEqual(order));
 
     fireEvent.click(screen.getByText('Resources ↓'));
