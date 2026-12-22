@@ -210,14 +210,16 @@ class AccessChangeContext:
     caller-provided label for a non-HTTP path (e.g. a login seed or a repair
     worker), or ``'internal'`` when unset. ``actor``/``actor_id`` name the
     acting user: the current request's user unless the caller set one with
-    :func:`access_change_context`. ``request_id`` and ``request_name`` are
-    set when the change happens in a request context.
+    :func:`access_change_context`. ``request_id``, ``request_name`` and
+    ``request_path`` (the HTTP route, when known) are set when the change
+    happens in a request context.
     """
     source: str
     actor: Optional[str] = None
     actor_id: Optional[str] = None
     request_id: Optional[str] = None
     request_name: Optional[str] = None
+    request_path: Optional[str] = None
     success: bool = True
     error: Optional[str] = None
 
@@ -303,11 +305,14 @@ def _access_change_context(success: bool,
     request_id = common_utils.get_current_request_id() if in_request else None
     request_name = (common_utils.get_current_request_name()
                     if in_request else None)
+    request_path = (common_utils.get_current_request_path()
+                    if in_request else None)
     return AccessChangeContext(source=source,
                                actor=actor,
                                actor_id=actor_id,
                                request_id=request_id,
                                request_name=request_name,
+                               request_path=request_path,
                                success=success,
                                error=error)
 

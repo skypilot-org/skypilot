@@ -392,6 +392,7 @@ _USER_KEY = 'user'
 _REQUEST_ID_KEY = 'request_id'
 _REQUEST_NAME_KEY = 'request_name'
 _CLIENT_VERSION_KEY = 'client_version'
+_REQUEST_PATH_KEY = 'request_path'
 
 # The HTTP request the current code runs on behalf of, set by the server's
 # request-ID middleware. Unlike the request-context vars above it is set for
@@ -414,7 +415,8 @@ def set_request_context(client_entrypoint: Optional[str],
                         user: Optional['models.User'],
                         request_id: str,
                         request_name: Optional[str] = None,
-                        client_version: Optional[str] = None) -> None:
+                        client_version: Optional[str] = None,
+                        request_path: Optional[str] = None) -> None:
     """Override the current client entrypoint and command.
 
     This is useful when we are on the SkyPilot API server side and we have a
@@ -430,6 +432,21 @@ def set_request_context(client_entrypoint: Optional[str],
     context.set_context_var(_REQUEST_ID_KEY, request_id)
     context.set_context_var(_REQUEST_NAME_KEY, request_name)
     context.set_context_var(_CLIENT_VERSION_KEY, client_version)
+    context.set_context_var(_REQUEST_PATH_KEY, request_path)
+
+
+def clear_request_identity() -> None:
+    """Forget the request id, name, route and client version set by
+    ``set_request_context``, once the request has finished.
+
+    In a worker process reused across requests with no SkyPilot context, the
+    values live in process scope; clearing them keeps a later caller in the
+    process (e.g. a thread the finished request started) from being taken
+    as part of it.
+    """
+    for key in (_REQUEST_ID_KEY, _REQUEST_NAME_KEY, _REQUEST_PATH_KEY,
+                _CLIENT_VERSION_KEY):
+        context.set_context_var(key, None)
 
 
 def set_http_request_id(request_id: Optional[str]) -> None:
@@ -456,6 +473,21 @@ def get_current_request_id() -> str:
 def get_current_request_name() -> Optional[str]:
     """Returns the name of the request being executed, if known."""
     return context.get_context_var(_REQUEST_NAME_KEY)
+
+
+def get_current_request_path() -> Optional[str]:
+    """Returns the HTTP route of the current request (e.g. '/status'), if
+    known: the route a request running on an executor worker was submitted
+    through, else the route of the HTTP request being served."""
+    value = context.get_context_var(_REQUEST_PATH_KEY)
+    if value is not None:
+        return value
+    if _HTTP_REQUEST_ID.get() is None:
+        return None
+    # pylint: disable=import-outside-toplevel
+    from sky.server.requests import workspace_access
+    endpoint = workspace_access.get_request_endpoint()
+    return endpoint[0] if endpoint is not None else None
 
 
 def get_current_client_version() -> Optional[str]:

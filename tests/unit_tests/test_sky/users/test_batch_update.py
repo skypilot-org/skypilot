@@ -450,3 +450,39 @@ def test_batch_demotion_rejection_reports_one_failure(monkeypatch,
     assert [c.subject_name for c in changes] == ['alice']
     assert ctx.success is False
     assert ctx.error == reason
+
+
+def test_batch_internal_user_failure_reports_held_role(monkeypatch,
+                                                       admin_request):
+    """A rejected role change of an internal user reports the role it holds
+    as the before value."""
+    system_id = constants.SKYPILOT_SYSTEM_USER_ID
+    monkeypatch.setattr(server.global_user_state, 'get_all_users',
+                        lambda: [_mk_user(system_id, name='skypilot-system')])
+    monkeypatch.setattr(server.permission.permission_service,
+                        'get_users_for_role', lambda role: [system_id]
+                        if role == 'admin' else [])
+    monkeypatch.setattr(server.resource_checker, 'load_fresh_workspaces',
+                        lambda: {})
+    monkeypatch.setattr(server.resource_checker.ResourceSnapshot,
+                        'fetch_for_users', lambda user_ids: mock.MagicMock())
+    update_roles = mock.Mock()
+    monkeypatch.setattr(server.permission.permission_service, 'update_roles',
+                        update_roles)
+    events = []
+    monkeypatch.setattr(
+        plugin_hooks, '_ACCESS_CHANGE_HOOKS',
+        {'test': lambda changes, ctx: events.append((changes, ctx))})
+
+    body = payloads.UserBatchUpdateBody(user_ids=[system_id], role='user')
+    result = server.user_batch_update(admin_request, body)
+
+    assert result['succeeded'] == []
+    assert [f['user_id'] for f in result['failed']] == [system_id]
+    update_roles.assert_not_called()
+    assert len(events) == 1
+    changes, ctx = events[0]
+    assert [(c.subject_id, c.kind, c.before, c.after) for c in changes
+           ] == [(system_id, 'role', ['admin'], ['user'])]
+    assert [c.subject_name for c in changes] == ['skypilot-system']
+    assert ctx.success is False

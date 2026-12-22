@@ -184,6 +184,11 @@ class RequestBody(BasePayload):
     # dispatch-context ContextVar). Overwritten server-side; clients do not
     # populate it.
     client_version: Optional[str] = None
+    # The HTTP route the request was submitted through (e.g. '/status'),
+    # captured server-side in `prepare_request_async` for the same reason as
+    # `client_version` above. Overwritten server-side; clients do not
+    # populate it. None for requests with no route (e.g. internal daemons).
+    request_path: Optional[str] = None
     # The access level this request needs on the caller's *active* workspace
     # ('read' or 'write', or 'none' for delegated admin work that skips the
     # workspace check), classified server-side in `prepare_request_async`
@@ -250,6 +255,7 @@ class RequestBody(BasePayload):
         kwargs.pop('file_mounts_blob_id')
         kwargs.pop('client_api_version', None)
         kwargs.pop('client_version', None)
+        kwargs.pop('request_path', None)
         kwargs.pop('workspace_access', None)
         kwargs.pop('from_loopback', None)
         kwargs.pop('authenticated', None)

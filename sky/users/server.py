@@ -675,8 +675,10 @@ def user_batch_update(request: fastapi.Request,
                 error = (f'Cannot update role for internal API server '
                          f'user {user_info.name}')
                 failed.append({'user_id': user_id, 'error': error})
+                held_role = users_to_role.get(user_id)
                 precheck_failures.setdefault(error, []).append(
-                    _role_change_failure(user_id, [],
+                    _role_change_failure(user_id,
+                                         [held_role] if held_role else [],
                                          role,
                                          subject_name=user_info.name))
                 continue

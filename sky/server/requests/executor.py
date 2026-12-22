@@ -1201,7 +1201,8 @@ def override_request_env_and_config(
             request_id=request_id,
             sync_refresh=sync_refresh,
             request_name=request_name,
-            client_version=getattr(request_body, 'client_version', None))
+            client_version=getattr(request_body, 'client_version', None),
+            request_path=getattr(request_body, 'request_path', None))
         if need_role_seed:
             # After the request context is installed, so the emitted
             # access-change context carries this request's id and name rather
@@ -1326,6 +1327,10 @@ def override_request_env_and_config(
                                  f'{request_name} request')
                     yield
     finally:
+        # The request is over: forget its identity, so that code running
+        # later in this (reused) process or thread, e.g. a background thread
+        # the request started, is not attributed to it.
+        common_utils.clear_request_identity()
         # We need to call the save_timeline() since atexit will not be
         # triggered as multiple requests can be sharing the same process.
         timeline.save_timeline()
@@ -1928,6 +1933,11 @@ def stamp_request_body(request_body: payloads.RequestBody,
     # Likewise carry the client version string across the process boundary so
     # the worker can tell which client surface sent the request.
     request_body.client_version = versions.get_remote_version()
+    # Likewise carry the route the request came in through, so code running in
+    # the worker (e.g. audit observers) can name it. None when no endpoint was
+    # dispatched (e.g. an internal caller).
+    endpoint = workspace_access.get_request_endpoint()
+    request_body.request_path = endpoint[0] if endpoint is not None else None
     # Same reason as above: classify the access level this request needs on the
     # caller's active workspace here, while the dispatched endpoint is still
     # visible, and stamp it so the worker can enforce it. Overwrite

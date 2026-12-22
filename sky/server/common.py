@@ -1961,7 +1961,8 @@ def reload_for_new_request(client_entrypoint: Optional[str],
                            request_id: str,
                            sync_refresh: bool = False,
                            request_name: Optional[str] = None,
-                           client_version: Optional[str] = None) -> None:
+                           client_version: Optional[str] = None,
+                           request_path: Optional[str] = None) -> None:
     """Reload modules, global variables, and usage message for a new request.
 
     Must be called within the request's context.
@@ -1991,6 +1992,7 @@ def reload_for_new_request(client_entrypoint: Optional[str],
         request_id=request_id,
         request_name=request_name,
         client_version=client_version,
+        request_path=request_path,
     )
 
     # Clear cache should be called before reload_logger and usage reset,

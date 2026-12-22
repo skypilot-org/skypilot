@@ -1,6 +1,7 @@
 """Unit tests for sky.server.requests.executor module."""
 import asyncio
 import concurrent.futures
+import contextvars
 import functools
 import gc
 import os
@@ -38,6 +39,7 @@ from sky.server.requests import preconditions
 from sky.server.requests import process
 from sky.server.requests import requests as requests_lib
 from sky.server.requests import threads
+from sky.server.requests import workspace_access
 from sky.skylet import constants
 from sky.usage import constants as usage_constants
 from sky.utils import common_utils
@@ -4232,3 +4234,73 @@ def test_worker_releases_user_lock_before_backing_off(pause_harness,
     worker.process_request(pool, queue)
 
     assert events == ['release', 'wait']
+
+
+def test_stamp_records_the_request_path():
+    """The dispatched route is stamped on the body, overwriting any
+    client-supplied value; with no dispatched route it is None."""
+    body = payloads.RequestBody(env_vars={
+        constants.USER_ID_ENV_VAR: 'abcd1234',
+        constants.USER_ENV_VAR: 'client-user',
+    },
+                                request_path='/client-claimed')
+
+    def stamp_in_request():
+        workspace_access.set_request_endpoint('/status', 'POST')
+        executor.stamp_request_body(body, auth_user=None)
+
+    contextvars.copy_context().run(stamp_in_request)
+    assert body.request_path == '/status'
+    assert 'request_path' not in body.to_kwargs()
+
+    contextvars.copy_context().run(executor.stamp_request_body, body, None)
+    assert body.request_path is None
+
+
+_REAL_RELOAD_FOR_NEW_REQUEST = server_common.reload_for_new_request
+
+
+def test_worker_request_identity_is_installed_then_cleared(
+        stub_override_request_env_deps, monkeypatch):
+    """A reused worker process (no SkyPilot context, so request vars live in
+    process scope) sees each request's id, name and route only while that
+    request runs: an access change fired between two requests, or in a
+    request with no route, is not attributed to the previous one."""
+    monkeypatch.setattr('sky.server.common.reload_for_new_request',
+                        _REAL_RELOAD_FOR_NEW_REQUEST)
+    monkeypatch.setattr(context, '_PROCESS_GLOBAL_VARS', {})
+    events = []
+    monkeypatch.setattr(plugin_hooks, '_ACCESS_CHANGE_HOOKS',
+                        {'test': lambda changes, ctx: events.append(ctx)})
+    change = plugin_hooks.AccessChange(subject_id='u1',
+                                       kind='role',
+                                       before=[],
+                                       after=['user'])
+
+    def body(request_path):
+        result = payloads.RequestBody(
+            env_vars={
+                constants.USER_ID_ENV_VAR: 'client-user-id',
+                constants.USER_ENV_VAR: 'client-user',
+            })
+        result.request_path = request_path
+        return result
+
+    def run():
+        assert context.get() is None
+        with executor.override_request_env_and_config(
+                body('/status'), request_id='req-a', request_name='sky.status'):
+            assert common_utils.get_current_request_path() == '/status'
+            plugin_hooks.fire_access_changes([change])
+        # Between requests, e.g. a thread the first request started.
+        assert not common_utils.is_in_request_context()
+        assert common_utils.get_current_request_path() is None
+        plugin_hooks.fire_access_changes([change])
+        with executor.override_request_env_and_config(
+                body(None), request_id='req-b', request_name='sky.daemon'):
+            plugin_hooks.fire_access_changes([change])
+
+    contextvars.copy_context().run(run)
+    assert [(e.request_id, e.request_name, e.request_path) for e in events
+           ] == [('req-a', 'sky.status', '/status'), (None, None, None),
+                 ('req-b', 'sky.daemon', None)]
