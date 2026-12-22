@@ -1653,6 +1653,36 @@ class TestDownloadLogsForCancelledJob:
             0, handle, 42 if pool is not None else None, force_download=True)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('force_download', [True, False])
+    async def test_pool_download_without_pool_job_id(self, force_download):
+        """A forced download must not take another job's logs on a worker."""
+        manager = self._make_manager()
+        controller = MagicMock()
+        dag = MagicMock()
+        handle = MagicMock()
+
+        with patch('sky.jobs.controller.managed_job_state'
+                   '.get_pool_submit_info_async',
+                   return_value=('pool-cluster', None)), \
+             patch('sky.jobs.controller.global_user_state'
+                   '.get_cluster_from_name',
+                   return_value={'handle': handle}) as get_cluster:
+            await manager._download_logs_for_cancelled_job(
+                controller,
+                1, [0],
+                dag,
+                'my-pool',
+                force_download=force_download)
+
+        if force_download:
+            get_cluster.assert_not_called()
+            controller.download_log_and_stream.assert_not_called()
+        else:
+            # A user cancel keeps its existing behavior.
+            controller.download_log_and_stream.assert_called_once_with(
+                0, handle, None, force_download=False)
+
+    @pytest.mark.asyncio
     async def test_non_pool_job_cluster_found(self):
         """Happy path: non-pool job finds cluster and downloads logs."""
         manager = self._make_manager()
@@ -4830,6 +4860,10 @@ class TestRunJobLoopTransientDbErrors:
                 return_value=managed_job_state.ManagedJobStatus.SUCCEEDED))
         monkeypatch.setattr(managed_job_state, 'finalize_job_done_async',
                             AsyncMock())
+        monkeypatch.setattr(managed_job_state, 'get_job_info_row',
+                            MagicMock(return_value=MagicMock(root_job_id=None)))
+        monkeypatch.setattr(managed_job_utils, 'cancel_descendant_jobs',
+                            MagicMock(return_value='No job to cancel.'))
         return manager
 
     @pytest.mark.asyncio
@@ -5049,6 +5083,77 @@ class TestRunJobLoopTransientDbErrors:
         assert not sleeps
 
     @pytest.mark.asyncio
+    async def test_config_failure_cancels_jobs_launched_from_root(
+            self, manager, sleeps):
+        controller_module.file_content_utils.get_job_env_content.return_value = (
+            'SKYPILOT_CONFIG=/tmp/job.config_yaml\n')
+        error = ValueError('Internal job config is not readable')
+        stages = []
+        managed_job_state.finalize_job_done_async.side_effect = (
+            lambda *args, **kwargs: stages.append('finalize'))
+        managed_job_utils.cancel_descendant_jobs.side_effect = (
+            lambda *args: stages.append('sweep') or 'Cancelled job 2.')
+        with patch.object(controller_module.file_content_utils,
+                          'restore_job_config_file'), patch.object(
+                              controller_module.skypilot_config,
+                              'reload_config',
+                              side_effect=error):
+            with pytest.raises(ValueError) as raised:
+                await manager.run_job_loop(1, 'job.log')
+
+        assert raised.value is error
+        # The root is terminal before the sweep, so no new child can attach
+        # between the two.
+        assert stages == ['finalize', 'sweep']
+        managed_job_state.get_job_info_row.assert_called_once_with(1)
+        managed_job_utils.cancel_descendant_jobs.assert_called_once_with(
+            1, 'with job 1: its launch state failed to load')
+        assert not sleeps
+
+    @pytest.mark.asyncio
+    async def test_config_failure_of_dynamic_member_leaves_children_to_root(
+            self, manager, sleeps):
+        controller_module.file_content_utils.get_job_env_content.return_value = (
+            'SKYPILOT_CONFIG=/tmp/job.config_yaml\n')
+        managed_job_state.get_job_info_row.return_value = MagicMock(
+            root_job_id=7)
+        with patch.object(controller_module.file_content_utils,
+                          'restore_job_config_file'), patch.object(
+                              controller_module.skypilot_config,
+                              'reload_config',
+                              side_effect=ValueError('unreadable')):
+            with pytest.raises(ValueError):
+                await manager.run_job_loop(1, 'job.log')
+
+        managed_job_utils.cancel_descendant_jobs.assert_not_called()
+        managed_job_state.finalize_job_done_async.assert_awaited_once_with(
+            1, cancelling=False, callback_func=None)
+        assert not sleeps
+
+    @pytest.mark.asyncio
+    async def test_config_failure_sweep_error_does_not_mask_original(
+            self, manager, sleeps):
+        controller_module.file_content_utils.get_job_env_content.return_value = (
+            'SKYPILOT_CONFIG=/tmp/job.config_yaml\n')
+        error = ValueError('Internal job config is not readable')
+        managed_job_utils.cancel_descendant_jobs.side_effect = RuntimeError(
+            'db down')
+        with patch.object(controller_module.file_content_utils,
+                          'restore_job_config_file'), patch.object(
+                              controller_module.skypilot_config,
+                              'reload_config',
+                              side_effect=error):
+            with pytest.raises(ValueError) as raised:
+                await manager.run_job_loop(1, 'job.log')
+
+        assert raised.value is error
+        managed_job_state.finalize_job_done_async.assert_awaited_once_with(
+            1, cancelling=False, callback_func=None)
+        assert 1 not in manager.starting
+        assert not manager.job_tasks
+        assert not sleeps
+
+    @pytest.mark.asyncio
     async def test_valid_config_is_loaded_before_launch(self, manager, sleeps):
         controller_module.file_content_utils.get_job_env_content.return_value = (
             'SKYPILOT_CONFIG=/tmp/job.config_yaml\n')
@@ -5076,6 +5181,8 @@ class TestRunJobLoopTransientDbErrors:
         assert stages == ['construct', 'restore', 'reload', 'load_dag', 'run']
         restore.assert_called_once_with(1)
         reload.assert_called_once_with()
+        # run() owns the sweep of a job that started.
+        managed_job_utils.cancel_descendant_jobs.assert_not_called()
         job_controller.load_dag.assert_awaited_once_with()
         job_controller.run.assert_awaited_once_with()
         manager._cleanup.assert_awaited_once()

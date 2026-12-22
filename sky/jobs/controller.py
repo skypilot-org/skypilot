@@ -654,6 +654,26 @@ def _download_logs_from_named_cluster(controller: 'JobController',
     return True
 
 
+def _cancel_jobs_launched_from_failed_root(job_id: int) -> None:
+    """Cancels the jobs launched under a tree root that failed to start.
+
+    run() sweeps a root's dynamic members when it ends. A recovered root
+    whose launch state failed to load never reaches run(), so its members
+    would keep running. The caller runs this after the root's final status
+    is written: from then on the insert guard
+    (state._check_parent_accepts_attachment) refuses a new child, so the
+    sweep cannot miss one. A dynamic member leaves its children to the root,
+    as in JobController._cancel_dynamic_members.
+    """
+    own_row = managed_job_state.get_job_info_row(job_id)
+    if own_row is None or own_row.root_job_id is not None:
+        return
+    msg = managed_job_utils.cancel_descendant_jobs(
+        job_id, f'with job {job_id}: its launch state failed to load')
+    if msg != 'No job to cancel.':
+        logger.info(f'Cancelling jobs launched from job {job_id}: {msg}')
+
+
 def _stream_task_logs_to_controller_log() -> bool:
     """Whether finished task logs are copied into the controller log."""
     return skypilot_config.get_nested(
@@ -4520,6 +4540,13 @@ class ControllerManager:
                 logger.info(f'No cluster found for job {job_id}. '
                             'Skipping log download.')
                 return
+            if job_id_on_pool_cluster is None and force_download:
+                # Without its ID on the worker, the download takes the
+                # worker's latest job, which on a shared pool can be another
+                # job's. Pool cleanup keeps the worker, so the logs stay there.
+                logger.info(f'Job {job_id} has no job ID on pool cluster '
+                            f'{cluster_name}. Skipping log download.')
+                return
 
             await self._download_log_from_cluster(controller,
                                                   job_id,
@@ -4813,6 +4840,15 @@ class ControllerManager:
             await finalize_step(
                 lambda _: managed_job_state.finalize_job_done_async(
                     job_id, cancelling=cancelling, callback_func=callback_func))
+            if not job_config_loaded and not cancelling:
+                try:
+                    await asyncio.to_thread(
+                        _cancel_jobs_launched_from_failed_root, job_id)
+                except Exception as e:  # pylint: disable=broad-except
+                    # Best-effort: the job's own final state is written.
+                    logger.warning(
+                        f'Failed to cancel jobs launched from job {job_id}: '
+                        f'{common_utils.format_exception(e)}')
 
             async with self._job_tasks_lock:
                 try:
