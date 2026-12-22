@@ -27,8 +27,9 @@ _INFO_NODES_CMD = (f'sinfo -h --Node -o '
 _ALL_NODE_DETAILS_CMD = 'scontrol show node'
 # Node state flags (scontrol show node, e.g. State=ALLOCATED+CLOUD+POWERING_UP)
 # of a power-saving node that is not up yet: POWERED_DOWN until Slurm wakes
-# it, POWERING_UP while it boots.
-_NODE_NOT_UP_FLAGS = frozenset({'POWERED_DOWN', 'POWERING_UP'})
+# it, POWERING_UP while it boots. Slurm < 21.08 shows them as POWER and as a
+# '#' suffix on the base state (State=ALLOCATED#+CLOUD).
+_NODE_NOT_UP_FLAGS = frozenset({'POWERED_DOWN', 'POWERING_UP', 'POWER'})
 # Node fields holding free text with spaces, each printed on its own line.
 _NODE_FREE_TEXT_ATTRS = frozenset({'Reason', 'Comment', 'Extra', 'OS'})
 _ALL_JOBS_INFO_CMD = (f'squeue -h --states=running,completing '
@@ -155,6 +156,12 @@ def _parse_default_time(line: str) -> Optional[str]:
     if raw in ('NONE', 'UNLIMITED'):
         return None
     return raw
+
+
+def _node_not_up(state: str) -> bool:
+    """Whether a node State (scontrol show node) is powered down or booting."""
+    return any(flag in _NODE_NOT_UP_FLAGS or flag.endswith('#')
+               for flag in state.split('+'))
 
 
 def _parse_scontrol_node_output(output: str) -> Dict[str, str]:
@@ -1295,9 +1302,8 @@ class SlurmClient:
             job_id: The Slurm job ID.
 
         Returns:
-            Names of the job's nodes whose state has a POWERED_DOWN or
-            POWERING_UP flag. Empty when all of them are up, or when the job
-            has no nodes.
+            Names of the job's nodes that are powered down or booting.
+            Empty when all of them are up, or when the job has no nodes.
         """
         query = self._command_as_user(
             ['squeue', '-h', '--jobs', job_id, '-o', '%N'])
@@ -1313,8 +1319,7 @@ class SlurmClient:
         return [
             name
             for name, info in _parse_all_node_details_output(stdout).items()
-            if _NODE_NOT_UP_FLAGS.intersection(
-                info.get('State', '').split('+'))
+            if _node_not_up(info.get('State', ''))
         ]
 
     def check_pyxis_enabled(self) -> bool:

@@ -791,6 +791,7 @@ def _wait_for_job_nodes_booted(
     job_id: str,
     poll_interval: float = slurm_utils.DEFAULT_POLL_INTERVAL_SECONDS,
     max_poll_interval: float = slurm_utils.DEFAULT_MAX_POLL_INTERVAL_SECONDS,
+    wait_for_running: bool = False,
 ) -> None:
     """Wait until none of a job's allocated nodes is still powering up.
 
@@ -802,6 +803,10 @@ def _wait_for_job_nodes_booted(
     Returns at once when the nodes are already up, whatever the job state: a
     job is also CONFIGURING while a PrologSlurmctld runs on nodes that are up,
     and the later readiness wait covers that.
+
+    With wait_for_running, also wait until the job is RUNNING. For a job
+    reused from an earlier, interrupted launch: that path has no later
+    readiness wait, and get_cluster_info() only finds RUNNING jobs.
 
     There is no deadline here. Slurm enforces ResumeTimeout per node, with
     partition overrides and ResumeRate staggering taken into account; a node
@@ -819,10 +824,13 @@ def _wait_for_job_nodes_booted(
             raise RuntimeError(f'Job {job_id} is {state} while its nodes were '
                                'booting; a node may have failed to boot.')
         booting = client.get_job_nodes_powering_up(job_id)
-        if not booting:
+        if booting:
+            logger.debug(f'Job {job_id} is {state}; waiting for nodes to '
+                         f'boot: {", ".join(booting)}.')
+        elif state == 'RUNNING' or not wait_for_running:
             return
-        logger.debug(f'Job {job_id} is {state}; waiting for nodes to boot: '
-                     f'{", ".join(booting)}.')
+        else:
+            logger.debug(f'Job {job_id} is {state}; waiting for it to run.')
         time.sleep(interval)
         interval = min(interval * 2, max_poll_interval)
 
@@ -1552,8 +1560,13 @@ def _create_virtual_instance(
         _wait_for_job_nodes(client, job_id, provision_timeout, partition,
                             on_pending, poll_interval, max_poll_interval)
         _record_nodes_allocated(cluster_name, slurm_cluster, job_id)
-        _wait_for_job_nodes_booted(client, job_id, poll_interval,
-                                   max_poll_interval)
+        # A job left by an earlier, interrupted launch may still be
+        # CONFIGURING (nodes booting, or a PrologSlurmctld running).
+        _wait_for_job_nodes_booted(client,
+                                   job_id,
+                                   poll_interval,
+                                   max_poll_interval,
+                                   wait_for_running=True)
         nodes, _ = client.get_job_nodes(job_id)
         # Reset spinner since nodes are now allocated
         rich_utils.force_update_status(

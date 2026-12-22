@@ -723,7 +723,7 @@ class TestWaitForJobNodesBooted:
     """_wait_for_job_nodes_booted(): allocated nodes still powering up."""
 
     @staticmethod
-    def _wait(states, booting):
+    def _wait(states, booting, wait_for_running=False):
         """Runs the wait with a fake sleep; returns (sleeps, client).
 
         states: job state at each poll; booting: nodes not up at each poll.
@@ -735,10 +735,12 @@ class TestWaitForJobNodesBooted:
         with mock.patch.object(instance.time,
                                'sleep',
                                side_effect=sleeps.append):
-            instance._wait_for_job_nodes_booted(client,
-                                                '1',
-                                                poll_interval=2,
-                                                max_poll_interval=10)
+            instance._wait_for_job_nodes_booted(
+                client,
+                '1',
+                poll_interval=2,
+                max_poll_interval=10,
+                wait_for_running=wait_for_running)
         return sleeps, client
 
     def test_nodes_up_returns_at_once(self):
@@ -764,6 +766,17 @@ class TestWaitForJobNodesBooted:
         sleeps, _ = self._wait(['CONFIGURING'] * len(booting), booting)
         assert len(sleeps) == len(booting) - 1
         assert sum(sleeps) > 120
+
+    def test_reused_job_waits_until_running(self):
+        # Job from an interrupted launch: nodes up, PrologSlurmctld still
+        # running. The reuse path has no later readiness wait.
+        sleeps, _ = self._wait(['CONFIGURING'] * 3 + ['RUNNING'], [[]] * 4,
+                               wait_for_running=True)
+        assert sleeps == [2, 4, 8]
+
+    def test_reused_running_job_returns_at_once(self):
+        sleeps, _ = self._wait(['RUNNING'], [[]], wait_for_running=True)
+        assert not sleeps
 
     @pytest.mark.parametrize(
         'state',

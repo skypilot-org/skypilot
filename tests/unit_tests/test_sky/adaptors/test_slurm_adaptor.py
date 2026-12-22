@@ -234,6 +234,24 @@ class TestJobNodesPoweringUp:
             assert client.get_job_nodes_powering_up('7') == expected
         assert '--jobs 7' in run.call_args[0][0]
 
+    @pytest.mark.parametrize(
+        'state,not_up',
+        [
+            # Slurm < 21.08: +POWER when powered down, '#' while booting.
+            ('IDLE+CLOUD+POWER', True),
+            ('ALLOCATED#+CLOUD', True),
+            ('MIXED#', True),
+            # Powering down is not "not up yet": Slurm schedules no job on it.
+            ('IDLE+CLOUD+POWERING_DOWN', False),
+        ])
+    def test_other_state_names(self, state, not_up):
+        client = self._client()
+        with mock.patch.object(client,
+                               '_run_slurm_cmd',
+                               return_value=(0, self._node('n1', state), '')):
+            assert client.get_job_nodes_powering_up('7') == (['n1']
+                                                             if not_up else [])
+
     def test_no_nodes(self):
         client = self._client()
         with mock.patch.object(client,
