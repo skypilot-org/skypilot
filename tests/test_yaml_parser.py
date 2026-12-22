@@ -309,6 +309,24 @@ def test_duplicate_nested_key_rejected(tmp_path):
     assert 'duplicate' in str(e.value).lower()
 
 
+def test_job_group_duplicate_accelerators_rejected(tmp_path):
+    config_path = _create_config_file(
+        textwrap.dedent("""\
+            name: training
+            execution: parallel
+            ---
+            name: trainer
+            resources:
+              accelerators: H100:1
+              accelerators: H100:8
+            run: python train.py
+            """), tmp_path)
+    with pytest.raises(ValueError, match="Duplicate key 'accelerators'") as e:
+        dag_utils.load_dag_from_yaml(str(config_path))
+    assert 'line 7' in str(e.value)
+    assert 'line 6' in str(e.value)
+
+
 def test_binary_entrypoint_raises_friendly_error(tmp_path):
     """A non-UTF-8 file passed as an entrypoint used to leak a raw
     UnicodeDecodeError traceback from deep inside PyYAML. Users should
