@@ -625,6 +625,15 @@ To submit the pipeline, the same command :code:`sky jobs launch` is used. The pi
   For example, the :code:`$SKYPILOT_TASK_ID` for the :code:`eval` task above is:
   "sky-managed-2022-10-06-05-17-09-750781_pipeline_eval_8-1".
 
+To launch part of a pipeline, for example to re-run a task or continue after a failed one, pass a task name to :code:`--task` (only that task) or :code:`--from` (that task and the tasks after it):
+
+.. code-block:: console
+
+  $ sky jobs launch --task eval pipeline.yaml   # Only the eval task.
+  $ sky jobs launch --from train pipeline.yaml  # train, then eval.
+
+This submits a new managed job that contains only the selected tasks, numbered from 0. A task without a :code:`name` is named :code:`<pipeline>-<index>`, e.g., :code:`pipeline-1` for the second task of :code:`pipeline`.
+
 
 File uploads for managed jobs
 -----------------------------

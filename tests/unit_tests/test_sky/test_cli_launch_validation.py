@@ -200,3 +200,87 @@ def test_cancel_on_a_malformed_controller_name_shows_the_hint():
     assert not isinstance(result.exception, AssertionError), result.exception
     assert isinstance(result.exception, SystemExit), result.exception
     assert result.exit_code == 2  # click.UsageError
+
+
+_PIPELINE_YAML = """\
+name: pipeline
+---
+name: prep
+run: echo prep
+---
+name: train
+run: echo train
+---
+run: echo eval
+"""
+
+
+def _launch_pipeline(tmp_path, *flags):
+    """Runs `sky jobs launch -y -d <flags> pipeline.yaml`; returns the DAG."""
+    yaml_path = tmp_path / 'pipeline.yaml'
+    yaml_path.write_text(_PIPELINE_YAML)
+    runner = cli_testing.CliRunner()
+    with mock.patch.object(command.managed_jobs, 'launch') as mock_launch, \
+            mock.patch.object(command, '_async_call_or_wait') as mock_wait:
+        mock_wait.return_value = (1, None)
+        result = runner.invoke(
+            command.jobs_launch,
+            ['-y', '-d', *flags, str(yaml_path)])
+    dag = mock_launch.call_args[0][0] if mock_launch.called else None
+    return result, dag
+
+
+def test_jobs_launch_pipeline_launches_every_task_by_default(tmp_path):
+    result, dag = _launch_pipeline(tmp_path)
+    assert result.exit_code == 0, result.output
+    assert [task.name for task in dag.tasks] == ['prep', 'train', 'pipeline-2']
+
+
+def test_jobs_launch_pipeline_task_launches_only_that_task(tmp_path):
+    result, dag = _launch_pipeline(tmp_path, '--task', 'train')
+    assert result.exit_code == 0, result.output
+    assert [task.name for task in dag.tasks] == ['train']
+    assert dag.name == 'pipeline'
+    assert dag.is_chain()
+    assert 'Launching task \'train\' of pipeline \'pipeline\'.' in result.output
+
+
+def test_jobs_launch_pipeline_from_launches_task_and_the_rest(tmp_path):
+    result, dag = _launch_pipeline(tmp_path, '--from', 'train')
+    assert result.exit_code == 0, result.output
+    assert [task.name for task in dag.tasks] == ['train', 'pipeline-2']
+    assert dag.is_chain()
+    assert [(u.name, v.name) for u, v in dag.get_graph().edges
+           ] == [('train', 'pipeline-2')]
+
+
+def test_jobs_launch_pipeline_unnamed_task_by_inferred_name(tmp_path):
+    result, dag = _launch_pipeline(tmp_path, '--task', 'pipeline-2')
+    assert result.exit_code == 0, result.output
+    assert [task.name for task in dag.tasks] == ['pipeline-2']
+
+
+def test_jobs_launch_pipeline_unknown_task(tmp_path):
+    result, dag = _launch_pipeline(tmp_path, '--from', 'tran')
+    assert result.exit_code != 0
+    assert dag is None
+    assert 'has no task named \'tran\'' in result.output
+    assert '\'prep\', \'train\', \'pipeline-2\'' in result.output
+
+
+def test_jobs_launch_pipeline_task_and_from_are_exclusive(tmp_path):
+    result, dag = _launch_pipeline(tmp_path, '--task', 'train', '--from',
+                                   'prep')
+    assert result.exit_code != 0
+    assert dag is None
+    assert 'mutually exclusive' in result.output
+
+
+def test_jobs_launch_task_needs_a_pipeline():
+    runner = cli_testing.CliRunner()
+    with mock.patch.object(command.managed_jobs, 'launch') as mock_launch:
+        result = runner.invoke(command.jobs_launch,
+                               ['-y', '--task', 'train', 'echo', 'hi'])
+    assert result.exit_code != 0
+    assert not mock_launch.called
+    assert 'needs a pipeline YAML' in result.output
