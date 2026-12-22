@@ -6,6 +6,7 @@ import json
 import math
 import os
 import pathlib
+import pickle
 import random
 import re
 import shlex
@@ -60,6 +61,8 @@ from sky.provision.slurm import utils as slurm_utils
 from sky.serve import constants as serve_constants
 from sky.server import common as server_common
 from sky.server.requests import requests as requests_lib
+from sky.server.requests.serializers import decoders
+from sky.server.requests.serializers import encoders
 from sky.skylet import autostop_lib
 from sky.skylet import constants
 from sky.skylet import job_lib
@@ -404,6 +407,16 @@ def _add_to_blocked_resources(blocked_resources: Set['resources_lib.Resources'],
         if resources.should_be_blocked_by(r):
             return
     blocked_resources.add(resources)
+
+
+def _to_picklable_exception(e: Exception) -> Exception:
+    """Returns e, or a plain copy of its message if e cannot be pickled."""
+    try:
+        pickle.loads(pickle.dumps(e))
+        return e
+    except Exception:  # pylint: disable=broad-except
+        return exceptions.ResourcesUnavailableError(
+            common_utils.format_exception(e))
 
 
 class FailoverCloudErrorHandlerV1:
@@ -842,6 +855,8 @@ class RetryingVmProvisioner(object):
         if blocked_resources:
             # blocked_resources is not None and not empty.
             self._blocked_resources.update(blocked_resources)
+        self._failover_history: List[Exception] = []
+        self._resource_exceptions: Dict[resources_lib.Resources, Exception] = {}
 
         self.log_dir = os.path.expanduser(log_dir)
         self._dag = dag
@@ -852,6 +867,52 @@ class RetryingVmProvisioner(object):
         self._is_managed = is_managed
         self._extra_launch_context: Dict[str, Any] = extra_launch_context
         self._is_launched_by_jobs_controller = is_launched_by_jobs_controller
+
+    def load_failures(self, cluster_name: str, encoded: Optional[str]) -> None:
+        """Continues the round of failover that a paused launch was in."""
+        if encoded is None:
+            return
+        try:
+            failures = decoders.decode_and_unpickle(encoded)
+            # A request may launch more than one cluster.
+            if failures['cluster_name'] != cluster_name:
+                return
+            blocked_resources = set(failures['blocked_resources'])
+            failover_history = list(failures['failover_history'])
+            resource_exceptions = dict(failures['resource_exceptions'])
+        except Exception as e:  # pylint: disable=broad-except
+            # E.g. saved by another version of the API server.
+            logger.warning('Failed to load the failed resources of the paused '
+                           'launch, so they may be tried again: '
+                           f'{common_utils.format_exception(e)}')
+            return
+        self._blocked_resources.update(blocked_resources)
+        self._failover_history = failover_history
+        self._resource_exceptions = resource_exceptions
+
+    def dump_failures(self, cluster_name: str) -> Optional[str]:
+        """Encodes the failures of this round for the re-run of a paused launch.
+
+        Returns None if there is nothing to carry over.
+        """
+        if not self._blocked_resources:
+            return None
+        try:
+            return encoders.pickle_and_encode({
+                'cluster_name': cluster_name,
+                'blocked_resources': list(self._blocked_resources),
+                'failover_history': [
+                    _to_picklable_exception(e) for e in self._failover_history
+                ],
+                'resource_exceptions': [
+                    (r, _to_picklable_exception(e))
+                    for r, e in self._resource_exceptions.items()
+                ],
+            })
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning('Failed to save the failed resources of the paused '
+                           f'launch: {common_utils.format_exception(e)}')
+            return None
 
     def _yield_zones(
             self, to_provision: resources_lib.Resources, num_nodes: int,
@@ -1824,8 +1885,8 @@ class RetryingVmProvisioner(object):
         skip_if_config_hash_matches = (to_provision_config.prev_config_hash if
                                        skip_unnecessary_provisioning else None)
 
-        failover_history: List[Exception] = list()
-        resource_exceptions: Dict[resources_lib.Resources, Exception] = dict()
+        failover_history = self._failover_history
+        resource_exceptions = self._resource_exceptions
         # If the user is using local credentials which may expire, the
         # controller may leak resources if the credentials expire while a job
         # is running. Here we check the enabled clouds and expiring credentials
@@ -1962,12 +2023,12 @@ class RetryingVmProvisioner(object):
                 # Provisioning succeeded.
                 break
 
+            assert len(failover_history) > 0
+            resource_exceptions[to_provision] = failover_history[-1]
             if prev_cluster_status is None:
                 # Add failed resources to the blocklist, only when it
                 # is in fallback mode.
                 _add_to_blocked_resources(self._blocked_resources, to_provision)
-                assert len(failover_history) > 0
-                resource_exceptions[to_provision] = failover_history[-1]
             else:
                 if prev_cluster_status != status_lib.ClusterStatus.INIT:
                     # An UP or STOPPED cluster is never failed over for (see
@@ -3672,6 +3733,8 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                         extra_launch_context=self._extra_launch_context,
                         is_launched_by_jobs_controller=(
                             self._is_launched_by_jobs_controller))
+                    retry_provisioner.load_failures(
+                        cluster_name, common_utils.get_resume_state())
                     log_path = os.path.join(self.log_dir, 'provision.log')
                     rich_utils.force_update_status(
                         ux_utils.spinner_message('Launching',
@@ -3681,6 +3744,10 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                         task, to_provision_config, dryrun, stream_logs,
                         skip_unnecessary_provisioning)
                     break
+                except exceptions.ExecutionPausedError as e:
+                    e.resume_state = retry_provisioner.dump_failures(
+                        cluster_name)
+                    raise
                 except exceptions.ResourcesUnavailableError as e:
                     log_path = retry_provisioner.log_dir + '/provision.log'
 

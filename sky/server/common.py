@@ -1959,7 +1959,8 @@ def reload_for_new_request(client_entrypoint: Optional[str],
                            using_remote_api_server: bool,
                            user: 'models.User',
                            request_id: str,
-                           sync_refresh: bool = False) -> None:
+                           sync_refresh: bool = False,
+                           resume_state: Optional[str] = None) -> None:
     """Reload modules, global variables, and usage message for a new request.
 
     Must be called within the request's context.
@@ -1967,6 +1968,7 @@ def reload_for_new_request(client_entrypoint: Optional[str],
     Args:
         sync_refresh: Passed to annotations.clear_request_level_cache; True
             when the request shares its process with concurrent requests.
+        resume_state: The state a paused run of this request left, if any.
     """
     # This should be called first to make sure the logger is up-to-date. A
     # process shared with concurrent requests keeps its one handler, whose
@@ -1987,6 +1989,7 @@ def reload_for_new_request(client_entrypoint: Optional[str],
         using_remote_api_server=using_remote_api_server,
         user=user,
         request_id=request_id,
+        resume_state=resume_state,
     )
 
     # Clear cache should be called before reload_logger and usage reset,

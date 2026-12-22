@@ -18,6 +18,7 @@ from sky.backends import cloud_vm_ray_backend
 from sky.backends.cloud_vm_ray_backend import CloudVmRayResourceHandle
 from sky.backends.cloud_vm_ray_backend import SSHTunnelInfo
 from sky.provision import common as provision_common
+from sky.server.requests.serializers import encoders
 from sky.skylet import constants as skylet_constants
 from sky.utils import locks
 from sky.utils import status_lib
@@ -985,6 +986,8 @@ class TestProvisionExistingClusterError:
     @staticmethod
     def _provision(prev_status, retry_zones_error=None, features_error=None):
         provisioner = object.__new__(cloud_vm_ray_backend.RetryingVmProvisioner)
+        provisioner._failover_history = []  # pylint: disable=protected-access
+        provisioner._resource_exceptions = {}  # pylint: disable=protected-access
         provisioner._dag = MagicMock()  # pylint: disable=protected-access
         provisioner._optimize_target = MagicMock()  # pylint: disable=protected-access
         provisioner._requested_features = set()  # pylint: disable=protected-access
@@ -1092,6 +1095,8 @@ class TestSlurmRefusalOnRelaunch:
     @staticmethod
     def _launch(tmp_path, prev_status, attempts):
         provisioner = object.__new__(cloud_vm_ray_backend.RetryingVmProvisioner)
+        provisioner._failover_history = []  # pylint: disable=protected-access
+        provisioner._resource_exceptions = {}  # pylint: disable=protected-access
         provisioner._blocked_resources = set()  # pylint: disable=protected-access
         provisioner._extra_launch_context = None  # pylint: disable=protected-access
         provisioner._is_launched_by_jobs_controller = False  # pylint: disable=protected-access
@@ -1273,6 +1278,8 @@ class TestConfigRefusalFailover:
                 unreachable=(),
                 cloud_cls=clouds.Kubernetes):
         provisioner = object.__new__(cloud_vm_ray_backend.RetryingVmProvisioner)
+        provisioner._failover_history = []  # pylint: disable=protected-access
+        provisioner._resource_exceptions = {}  # pylint: disable=protected-access
         provisioner._blocked_resources = set()  # pylint: disable=protected-access
         provisioner._extra_launch_context = None  # pylint: disable=protected-access
         provisioner._is_launched_by_jobs_controller = False  # pylint: disable=protected-access
@@ -1523,3 +1530,73 @@ class TestRetryUntilUpOnConfigRefusal:
             ])
         with pytest.raises(exceptions.ExecutionRetryableError):
             self._provision(unavailable)
+
+
+class TestPausedLaunchFailures:
+    """The failures a paused launch hands to its re-run."""
+
+    @staticmethod
+    def _provisioner():
+        return cloud_vm_ray_backend.RetryingVmProvisioner(
+            '/tmp',
+            MagicMock(),
+            MagicMock(),
+            set(),
+            MagicMock(),
+            'hash',
+            extra_launch_context={})
+
+    @staticmethod
+    def _launchable(context):
+        return resources.Resources(cloud=clouds.Kubernetes(),
+                                   region=context,
+                                   instance_type='1CPU--1GB')
+
+    def _dump(self, error):
+        provisioner = self._provisioner()
+        failed = self._launchable('ctx-a')
+        provisioner._blocked_resources.add(failed)  # pylint: disable=protected-access
+        provisioner._failover_history.append(error)  # pylint: disable=protected-access
+        provisioner._resource_exceptions[failed] = error  # pylint: disable=protected-access
+        return provisioner.dump_failures('c')
+
+    def test_round_trip(self):
+        dumped = self._dump(exceptions.InvalidCloudConfigs('bad field'))
+        provisioner = self._provisioner()
+        provisioner.load_failures('c', dumped)
+        blocked, = provisioner._blocked_resources  # pylint: disable=protected-access
+        assert self._launchable('ctx-a').should_be_blocked_by(blocked)
+        assert not self._launchable('ctx-b').should_be_blocked_by(blocked)
+        error, = provisioner._failover_history  # pylint: disable=protected-access
+        assert isinstance(error, exceptions.InvalidCloudConfigs)
+        (failed, reason), = provisioner._resource_exceptions.items()  # pylint: disable=protected-access
+        assert failed.region == 'ctx-a'
+        assert str(reason) == 'bad field'
+
+    def test_nothing_failed(self):
+        assert self._provisioner().dump_failures('c') is None
+
+    def test_unpicklable_error_keeps_its_message(self):
+
+        class LocalError(Exception):
+            pass
+
+        provisioner = self._provisioner()
+        provisioner.load_failures('c', self._dump(LocalError('no capacity')))
+        assert len(provisioner._blocked_resources) == 1  # pylint: disable=protected-access
+        assert 'no capacity' in str(provisioner._failover_history[0])  # pylint: disable=protected-access
+
+    @pytest.mark.parametrize('cluster_name,encoded', [
+        pytest.param('c', None, id='missing'),
+        pytest.param('c', 'not-a-pickle', id='unreadable'),
+        pytest.param('c', encoders.pickle_and_encode({}), id='other_format'),
+        pytest.param('other', 'dump', id='other_cluster'),
+    ])
+    def test_unusable_failures_start_empty(self, cluster_name, encoded):
+        if encoded == 'dump':
+            encoded = self._dump(ValueError('failed'))
+        provisioner = self._provisioner()
+        provisioner.load_failures(cluster_name, encoded)
+        assert not provisioner._blocked_resources  # pylint: disable=protected-access
+        assert not provisioner._failover_history  # pylint: disable=protected-access
+        assert not provisioner._resource_exceptions  # pylint: disable=protected-access
