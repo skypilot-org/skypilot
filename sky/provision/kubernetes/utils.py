@@ -7767,6 +7767,15 @@ def get_pod_primary_container(
     return containers[0]
 
 
+def _status_resource_request(
+        value: Union[int, float]) -> Optional[Union[int, float]]:
+    """Resources requires positive values. Leave absent or zero requests unset."""
+    if value == 0:
+        return None
+    whole = int(value)
+    return whole if value == whole else value
+
+
 def process_skypilot_pods(
     pods: List[Any],
     context: Optional[str] = None
@@ -7808,8 +7817,8 @@ def process_skypilot_pods(
             resources = getattr(primary_container, 'resources', None)
             requests = getattr(resources, 'requests',
                                None) if resources else None
-            cpu_request = parse_cpu_or_gpu_resource(
-                (requests.get('cpu', '0') if requests is not None else '0'))
+            cpu_request = parse_cpu_or_gpu_resource_to_float(
+                str(requests.get('cpu', '0')) if requests is not None else '0')
             memory_request = parse_memory_resource(
                 (requests.get('memory', '0') if requests is not None else '0'),
                 unit='G')
@@ -7841,8 +7850,8 @@ def process_skypilot_pods(
 
             resources = resources_lib.Resources(
                 cloud=clouds.Kubernetes(),
-                cpus=int(cpu_request),
-                memory=int(memory_request),
+                cpus=_status_resource_request(cpu_request),
+                memory=_status_resource_request(memory_request),
                 accelerators=(f'{gpu_name}:{gpu_count}'
                               if gpu_count > 0 else None))
             if pod.status.phase == 'Pending':
