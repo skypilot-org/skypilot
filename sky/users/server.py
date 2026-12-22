@@ -467,13 +467,17 @@ def user_create(user_create_body: payloads.UserCreateBody) -> None:
             user_hash)
 
 
-def _role_change_failure(user_id: str, held_roles: List[str],
-                         role: str) -> plugin_hooks.AccessChange:
+def _role_change_failure(
+        user_id: str,
+        held_roles: List[str],
+        role: str,
+        subject_name: Optional[str] = None) -> plugin_hooks.AccessChange:
     """The role change a rejected update would have made."""
     return plugin_hooks.AccessChange(subject_id=user_id,
                                      kind='role',
                                      before=list(held_roles),
-                                     after=[role])
+                                     after=[role],
+                                     subject_name=subject_name)
 
 
 def _fire_precheck_failures(
@@ -551,7 +555,10 @@ def user_update(request: fastapi.Request,
         except ValueError as e:
             _fire_precheck_failures({
                 str(e): [
-                    _role_change_failure(user_info.id, target_user_roles, role)
+                    _role_change_failure(user_info.id,
+                                         target_user_roles,
+                                         role,
+                                         subject_name=user_info.name)
                 ]
             })
             raise fastapi.HTTPException(status_code=400, detail=str(e))
@@ -669,7 +676,9 @@ def user_batch_update(request: fastapi.Request,
                          f'user {user_info.name}')
                 failed.append({'user_id': user_id, 'error': error})
                 precheck_failures.setdefault(error, []).append(
-                    _role_change_failure(user_id, [], role))
+                    _role_change_failure(user_id, [],
+                                         role,
+                                         subject_name=user_info.name))
                 continue
             current_role = users_to_role.get(user_id)
             target_user_roles = [current_role] if current_role else []
@@ -696,7 +705,10 @@ def user_batch_update(request: fastapi.Request,
             except ValueError as e:
                 failed.append({'user_id': user_id, 'error': str(e)})
                 precheck_failures.setdefault(str(e), []).append(
-                    _role_change_failure(user_id, target_user_roles, role))
+                    _role_change_failure(user_id,
+                                         target_user_roles,
+                                         role,
+                                         subject_name=user_info.name))
                 continue
             to_update.append(user_info.id)
         except ValueError as e:

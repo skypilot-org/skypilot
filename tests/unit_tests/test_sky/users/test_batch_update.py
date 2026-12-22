@@ -447,5 +447,6 @@ def test_batch_demotion_rejection_reports_one_failure(monkeypatch,
     changes, ctx = events[0]
     assert [(c.subject_id, c.kind, c.before, c.after) for c in changes
            ] == [('u1', 'role', ['admin'], ['user'])]
+    assert [c.subject_name for c in changes] == ['alice']
     assert ctx.success is False
     assert ctx.error == reason

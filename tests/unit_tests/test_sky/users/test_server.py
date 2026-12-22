@@ -1801,5 +1801,6 @@ def test_user_update_rejected_demotion_reports_one_failure(monkeypatch):
     changes, ctx = events[0]
     assert [(c.subject_id, c.kind, c.before, c.after) for c in changes
            ] == [('u1', 'role', ['admin'], ['viewer'])]
+    assert [c.subject_name for c in changes] == ['alice']
     assert ctx.success is False
     assert ctx.error == reason
