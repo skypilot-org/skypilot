@@ -3,6 +3,7 @@ import {
   canManageServiceAccountToken,
   grantableServiceAccountRoles,
   getJobGpuCount,
+  tokenActsAsCreator,
   USER_FILTER_SCHEMA,
 } from '@/components/users';
 import {
@@ -187,6 +188,33 @@ describe('canManageServiceAccountToken', () => {
     expect(
       canManageServiceAccountToken({ role: 'admin', id: 'alice' }, adminAccount)
     ).toBe(true);
+  });
+});
+
+// The edit dialog shows no role picker for these: the server refuses to
+// update their role, which is the creator's own.
+describe('tokenActsAsCreator', () => {
+  it('is true for a token whose service account is its creator', () => {
+    expect(
+      tokenActsAsCreator({
+        creator_user_hash: 'alice',
+        service_account_user_id: 'alice',
+      })
+    ).toBe(true);
+  });
+
+  it('is false for a service account of its own', () => {
+    expect(
+      tokenActsAsCreator({
+        creator_user_hash: 'alice',
+        service_account_user_id: 'sa-alice-ci',
+      })
+    ).toBe(false);
+  });
+
+  it('is false when the ids are missing', () => {
+    expect(tokenActsAsCreator({})).toBe(false);
+    expect(tokenActsAsCreator(null)).toBe(false);
   });
 });
 

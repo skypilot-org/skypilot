@@ -358,6 +358,15 @@ export function canManageServiceAccountToken(roleData, token) {
   );
 }
 
+// A token that acts as its creator (a managed job's, for one) has the
+// creator's own role. The server refuses to update it (update-role answers 400).
+export function tokenActsAsCreator(token) {
+  return (
+    Boolean(token?.service_account_user_id) &&
+    token.service_account_user_id === token.creator_user_hash
+  );
+}
+
 const SERVICE_ACCOUNT_ABOVE_YOU =
   "This service account's role is higher than yours. Ask an admin.";
 
@@ -4006,26 +4015,38 @@ function ServiceAccountTokensView({
           <div className="flex flex-col gap-4 py-2">
             <div className="grid gap-2">
               <label
-                htmlFor="edit-sa-role-select"
+                htmlFor={
+                  tokenActsAsCreator(editingToken)
+                    ? undefined
+                    : 'edit-sa-role-select'
+                }
                 className="text-sm font-medium text-content"
               >
                 Role
               </label>
-              <Select value={draftRole} onValueChange={setDraftRole}>
-                <SelectTrigger
-                  id="edit-sa-role-select"
-                  className="w-full focus:ring-0 focus:ring-offset-0"
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {editableRoles.map((role) => (
-                    <SelectItem key={role} value={role}>
-                      {SERVICE_ACCOUNT_ROLE_LABELS[role]}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              {tokenActsAsCreator(editingToken) ? (
+                <p className="text-sm text-content-secondary">
+                  <span className="capitalize">{editingToken.primaryRole}</span>
+                  . This token acts as {editingToken.creator_name}. Change their
+                  role on the Users tab.
+                </p>
+              ) : (
+                <Select value={draftRole} onValueChange={setDraftRole}>
+                  <SelectTrigger
+                    id="edit-sa-role-select"
+                    className="w-full focus:ring-0 focus:ring-offset-0"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {editableRoles.map((role) => (
+                      <SelectItem key={role} value={role}>
+                        {SERVICE_ACCOUNT_ROLE_LABELS[role]}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
             </div>
             {editingToken && (
               <PluginSlot
