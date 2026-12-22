@@ -870,6 +870,7 @@ class RetryingVmProvisioner(object):
 
     def load_failures(self, cluster_name: str, encoded: Optional[str]) -> None:
         """Continues the round of failover that a paused launch was in."""
+        encoded = None  # TEMP: the re-run forgets the failures.
         if encoded is None:
             return
         try:
