@@ -1934,7 +1934,7 @@ def stamp_request_body(request_body: payloads.RequestBody,
     # the worker can tell which client surface sent the request.
     request_body.client_version = versions.get_remote_version()
     # Likewise carry the route the request came in through, so code running in
-    # the worker (e.g. audit observers) can name it. None when no endpoint was
+    # the worker (e.g. access-change observers) can name it. None when no endpoint was
     # dispatched (e.g. an internal caller).
     endpoint = workspace_access.get_request_endpoint()
     request_body.request_path = endpoint[0] if endpoint is not None else None
