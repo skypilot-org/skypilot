@@ -8493,16 +8493,17 @@ def test_task_pod_config_sa_matching_remote_identity_is_allowed(
     # Global remote_identity, matching restatement.
     merged = utils.resolve_effective_pod_config(_sa_task('skypilot-agent'),
                                                 context='ctx-a')
-    assert merged['spec']['serviceAccountName'] == 'skypilot-agent'
+    # A restatement is a no-op: dropped, so the rendered account applies.
+    assert 'serviceAccountName' not in merged.get('spec', {})
     # Per-context remote_identity, matching restatement.
     merged = utils.resolve_effective_pod_config(_sa_task('ctx-b-sa'),
                                                 context='ctx-b')
-    assert merged['spec']['serviceAccountName'] == 'ctx-b-sa'
+    assert 'serviceAccountName' not in merged.get('spec', {})
     # The deprecated serviceAccount alias is treated the same way.
     merged = utils.resolve_effective_pod_config(_sa_task('skypilot-agent',
                                                          key='serviceAccount'),
                                                 context='ctx-a')
-    assert merged['spec']['serviceAccount'] == 'skypilot-agent'
+    assert 'serviceAccount' not in merged.get('spec', {})
     # A different account name is refused on both keys, both contexts.
     for context in ('ctx-a', 'ctx-b'):
         for key in ('serviceAccountName', 'serviceAccount'):
@@ -8516,6 +8517,47 @@ def test_task_pod_config_sa_matching_remote_identity_is_allowed(
                        match='serviceAccountName'):
         utils.resolve_effective_pod_config(_sa_task('ctx-b-sa'),
                                            context='ctx-a')
+
+
+def test_task_pod_config_sa_with_workspace_remote_identity(
+        allowlist_server_config):
+    """A workspace can set its own remote_identity, which is what pods
+    launched from it get. A task in that workspace must not get through by
+    restating the cloud-level account (assigned to other workspaces); only a
+    name every server layer agrees on is exempt."""
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            'remote_identity': 'global-sa',
+        },
+        'workspaces': {
+            'team-a': {
+                'kubernetes': {
+                    'remote_identity': 'team-a-sa'
+                }
+            },
+            'team-b': {
+                'kubernetes': {
+                    'remote_identity': 'global-sa'
+                }
+            },
+        },
+    })
+    with skypilot_config.local_active_workspace_ctx('team-a'):
+        assert kubernetes_cloud.Kubernetes.server_assigned_service_account(
+            'ctx-a') is None
+        for account in ('global-sa', 'team-a-sa'):
+            with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                               match='serviceAccountName'):
+                utils.resolve_effective_pod_config(_sa_task(account),
+                                                   context='ctx-a')
+    # A workspace that agrees with the cloud-level account keeps the
+    # exemption, as does the default workspace.
+    for workspace in ('team-b', 'default'):
+        with skypilot_config.local_active_workspace_ctx(workspace):
+            merged = utils.resolve_effective_pod_config(_sa_task('global-sa'),
+                                                        context='ctx-a')
+            assert 'serviceAccountName' not in merged.get('spec', {})
 
 
 @pytest.mark.parametrize('remote_identity', [
@@ -8536,8 +8578,7 @@ def test_task_pod_config_sa_matching_default_sa_is_allowed(
     merged = utils.resolve_effective_pod_config(_sa_task(
         utils.DEFAULT_SERVICE_ACCOUNT_NAME),
                                                 context='ctx-a')
-    assert (merged['spec']['serviceAccountName'] ==
-            utils.DEFAULT_SERVICE_ACCOUNT_NAME)
+    assert 'serviceAccountName' not in merged.get('spec', {})
     with pytest.raises(exceptions.InvalidSkyPilotConfigError,
                        match='serviceAccountName'):
         utils.resolve_effective_pod_config(_sa_task('skypilot-agent'),
@@ -8635,8 +8676,10 @@ def test_client_config_sa_matching_remote_identity_is_allowed(
         },
     }
     with skypilot_config.override_skypilot_config(client, from_loopback=False):
-        # Must not raise, both through the launch-time chokepoint...
-        utils.resolve_effective_pod_config({}, context='ctx-a')
+        # Must not raise, both through the launch-time chokepoint (where
+        # the restatement is dropped as a no-op)...
+        merged = utils.resolve_effective_pod_config({}, context='ctx-a')
+        assert 'serviceAccountName' not in merged.get('spec', {})
         # ...and the submit-time client-config check.
         utils.check_request_pod_config_no_escalation('ctx-a')
     client['kubernetes']['pod_config']['spec']['serviceAccountName'] = (
@@ -8645,6 +8688,89 @@ def test_client_config_sa_matching_remote_identity_is_allowed(
         with pytest.raises(exceptions.InvalidSkyPilotConfigError,
                            match='serviceAccountName'):
             utils.resolve_effective_pod_config({}, context='ctx-a')
+
+
+def test_sa_restatement_keeps_rendered_controller_account(
+        allowlist_server_config):
+    """A restatement never overrides the account the template renders: a
+    controller pod (rendered with the controller account) keeps it when a
+    client config restates the workload account."""
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+        },
+    })
+    cluster_yaml_obj = {
+        'available_node_types': {
+            'ray_head_default': {
+                'node_config': {
+                    'spec': {
+                        'serviceAccountName':
+                            utils.CONTROLLER_SERVICE_ACCOUNT_NAME,
+                        'containers': [{
+                            'name': 'ray'
+                        }],
+                    }
+                }
+            }
+        }
+    }
+    client = {
+        'kubernetes': {
+            'pod_config': {
+                'spec': {
+                    'serviceAccountName': utils.DEFAULT_SERVICE_ACCOUNT_NAME
+                },
+            },
+        },
+    }
+    with skypilot_config.override_skypilot_config(client, from_loopback=False):
+        result = utils.combine_pod_config_fields(
+            cluster_yaml_obj,
+            _sa_task(utils.DEFAULT_SERVICE_ACCOUNT_NAME),
+            cloud=kubernetes_cloud.Kubernetes(),
+            context='ctx-a')
+    spec = result['available_node_types']['ray_head_default']['node_config'][
+        'spec']
+    assert spec['serviceAccountName'] == utils.CONTROLLER_SERVICE_ACCOUNT_NAME
+
+
+def test_sa_restatement_with_admin_pod_config_account(allowlist_server_config):
+    """The server's own pod_config can pick the pod's account. Restating the
+    remote_identity account is then refused when it differs (it would
+    replace the admin's choice), and is a no-op when it is the same."""
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            'remote_identity': 'skypilot-agent',
+            'pod_config': {
+                'spec': {
+                    'serviceAccountName': 'restricted-sa'
+                }
+            },
+        },
+    })
+    assert kubernetes_cloud.Kubernetes.server_assigned_service_account(
+        'ctx-a') is None
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='serviceAccountName'):
+        utils.resolve_effective_pod_config(_sa_task('skypilot-agent'),
+                                           context='ctx-a')
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+            'remote_identity': 'skypilot-agent',
+            'pod_config': {
+                'spec': {
+                    'serviceAccountName': 'skypilot-agent'
+                }
+            },
+        },
+    })
+    merged = utils.resolve_effective_pod_config(_sa_task('skypilot-agent'),
+                                                context='ctx-a')
+    # The admin's own value stays.
+    assert merged['spec']['serviceAccountName'] == 'skypilot-agent'
 
 
 def test_sa_match_does_not_exempt_automount_or_none_guard(

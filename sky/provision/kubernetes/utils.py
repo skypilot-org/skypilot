@@ -6174,8 +6174,33 @@ def resolve_effective_pod_config(
     # credentials (GHSA-4p22).
     check_task_pod_config_no_escalation(override_pod_config, allowlist,
                                         allowed_service_account)
+    if allowed_service_account is not None:
+        # A restatement is a no-op, not an identity override: drop it, so the
+        # pod keeps the account the template renders for it (a controller
+        # pod's own account included) and any admin-set value stays.
+        server_spec = server_pod_config.get('spec') or {}
+        _drop_restated_service_account(kubernetes_config,
+                                       allowed_service_account, server_spec)
+        override_pod_config = copy.deepcopy(override_pod_config)
+        _drop_restated_service_account(override_pod_config,
+                                       allowed_service_account, {})
     config_utils.merge_k8s_configs(kubernetes_config, override_pod_config)
     return kubernetes_config
+
+
+def _drop_restated_service_account(pod_config: Dict[str, Any], account: str,
+                                   keep_spec: Dict[str, Any]) -> None:
+    """Removes ``serviceAccountName``/``serviceAccount`` equal to ``account``.
+
+    A key whose value ``keep_spec`` (the server's own pod_config spec) also
+    sets is left alone: the admin set it, not a requester.
+    """
+    spec = pod_config.get('spec') if isinstance(pod_config, dict) else None
+    if not isinstance(spec, dict):
+        return
+    for key in ('serviceAccountName', 'serviceAccount'):
+        if spec.get(key) == account and keep_spec.get(key) != account:
+            del spec[key]
 
 
 def pod_spec_identity_conflicts(spec: Dict[str, Any]) -> List[str]:

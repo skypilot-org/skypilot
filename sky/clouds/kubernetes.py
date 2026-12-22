@@ -325,12 +325,22 @@ class Kubernetes(clouds.Cloud):
         NONE`` means no API identity at all (every identity key stays
         refused), and a dict none of whose patterns match the context fails
         the launch anyway -- so the caller matches nothing and keeps refusing.
+
+        A workspace can set its own ``remote_identity``, which is what the
+        template renders for pods launched from that workspace. The name is
+        returned only when the server's current config and the server layers
+        for the active workspace resolve to the same identity; otherwise a
+        task could restate an account the server assigns somewhere else.
         """
         raw = skypilot_config.get_current_server_region_config(
             cloud='kubernetes', keys=('remote_identity',), region=context)
         if raw is None:
             raw = schemas.get_default_remote_identity('kubernetes')
         resolved = _match_remote_identity(raw, context)
+        if resolved != cls._server_remote_identity(context):
+            # The active workspace assigns a different identity (or none
+            # resolves); exempt nothing.
+            return None
         if resolved is None:
             # A dict remote_identity with no pattern matching the context:
             # the launch itself fails to resolve an identity.
@@ -340,11 +350,21 @@ class Kubernetes(clouds.Cloud):
                 return None
             # Every non-NONE enum renders the default account for a task
             # pod; NONE (no API identity at all) matches nothing.
-            return kubernetes_utils.DEFAULT_SERVICE_ACCOUNT_NAME
-        # A fixed account the admin pinned in the server's own config;
-        # _refuse_task_fixed_service_account guarantees an untrusted layer
-        # did not introduce or change it.
-        return resolved
+            account = kubernetes_utils.DEFAULT_SERVICE_ACCOUNT_NAME
+        else:
+            # A fixed account the admin pinned in the server's own config;
+            # _refuse_task_fixed_service_account guarantees an untrusted
+            # layer did not introduce or change it.
+            account = resolved
+        server_spec = (skypilot_config.get_current_server_region_config(
+            cloud='kubernetes', keys=('pod_config',), region=context) or
+                       {}).get('spec') or {}
+        for key in ('serviceAccountName', 'serviceAccount'):
+            if key in server_spec and server_spec[key] != account:
+                # The server's own pod_config picks another account for the
+                # pod, which is what the pod runs as; exempt nothing.
+                return None
+        return account
 
     @classmethod
     def task_requests_none(
