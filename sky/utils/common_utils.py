@@ -32,7 +32,6 @@ from sky import exceptions
 from sky import models
 from sky import sky_logging
 from sky.adaptors import common as adaptors_common
-from sky.server import versions
 from sky.skylet import constants
 from sky.utils import context
 from sky.utils import ux_utils
@@ -468,6 +467,8 @@ def get_current_client_version() -> Optional[str]:
     # Synchronous HTTP handlers run without an executor request context; the
     # server's APIVersionMiddleware records the header's value for the HTTP
     # request in `sky.server.versions`.
+    # pylint: disable=import-outside-toplevel
+    from sky.server import versions
     http_value = versions.get_remote_version()
     if http_value == 'unknown':
         return None
