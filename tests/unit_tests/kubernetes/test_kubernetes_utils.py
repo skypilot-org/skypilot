@@ -8690,6 +8690,40 @@ def test_client_config_sa_matching_remote_identity_is_allowed(
             utils.resolve_effective_pod_config({}, context='ctx-a')
 
 
+@pytest.mark.parametrize('workspace_identity,allowed', [
+    ('NO_UPLOAD', True),
+    ('LOCAL_CREDENTIALS', True),
+    ('SERVICE_ACCOUNT', True),
+    ('NONE', False),
+])
+def test_sa_restatement_compares_rendered_accounts_across_workspace(
+        allowlist_server_config, workspace_identity, allowed):
+    """The server and workspace identities are compared as the accounts a
+    task pod renders: every non-NONE mode renders the default account, so a
+    workspace in another credential mode still accepts restating it."""
+    allowlist_server_config({
+        'kubernetes': {
+            'allowed_contexts': ['ctx-a'],
+        },
+        'workspaces': {
+            'team-a': {
+                'kubernetes': {
+                    'remote_identity': workspace_identity
+                }
+            },
+        },
+    })
+    with skypilot_config.local_active_workspace_ctx('team-a'):
+        task = _sa_task(utils.DEFAULT_SERVICE_ACCOUNT_NAME)
+        if allowed:
+            merged = utils.resolve_effective_pod_config(task, context='ctx-a')
+            assert 'serviceAccountName' not in merged.get('spec', {})
+        else:
+            with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                               match='serviceAccountName'):
+                utils.resolve_effective_pod_config(task, context='ctx-a')
+
+
 def test_sa_restatement_keeps_rendered_controller_account(
         allowlist_server_config):
     """A restatement never overrides the account the template renders: a
