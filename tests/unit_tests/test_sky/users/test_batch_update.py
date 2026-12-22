@@ -59,7 +59,8 @@ class TestUserBatchUpdate:
             'u1': 'admin',
             'u2': 'admin'
         },
-                                                  existing_users_only=True)
+                                                  existing_users_only=True,
+                                                  keep_an_admin=True)
         # Promotions never trigger the demotion check.
         mock_demotion_check.assert_not_called()
 
@@ -106,7 +107,8 @@ class TestUserBatchUpdate:
         ])
         # Only the good user's role is written.
         mock_update_roles.assert_called_once_with({'good': 'admin'},
-                                                  existing_users_only=True)
+                                                  existing_users_only=True,
+                                                  keep_an_admin=True)
 
     @mock.patch('sky.users.permission.permission_service.get_user_roles')
     def test_non_admin_caller_is_forbidden(self, mock_get_user_roles):
@@ -172,7 +174,8 @@ class TestUserBatchUpdate:
             'u1': 'user',
             'u3': 'user'
         },
-                                                  existing_users_only=True)
+                                                  existing_users_only=True,
+                                                  keep_an_admin=True)
 
     @mock.patch('sky.utils.resource_checker.ResourceSnapshot.fetch_for_users',
                 return_value=mock.MagicMock())
@@ -199,7 +202,8 @@ class TestUserBatchUpdate:
         assert result == {'succeeded': ['u1'], 'failed': []}
         mock_demotion_check.assert_called_once()
         mock_update_roles.assert_called_once_with({'u1': 'viewer'},
-                                                  existing_users_only=True)
+                                                  existing_users_only=True,
+                                                  keep_an_admin=True)
 
     @mock.patch('sky.users.permission.permission_service.update_roles')
     @mock.patch('sky.users.permission.permission_service.get_user_roles')
@@ -341,7 +345,7 @@ def _promote(monkeypatch, admin_request, user_ids):
                         if r == 'user' else [])
     writes = []
 
-    def update_roles(roles, existing_users_only=False):
+    def update_roles(roles, existing_users_only=False, keep_an_admin=False):
         assert existing_users_only
         writes.append(sorted(roles))
         return []
@@ -368,7 +372,7 @@ def test_a_batch_takes_no_user_lock_and_writes_once(monkeypatch, admin_request,
 
 def test_a_failed_write_fails_every_user_in_it(monkeypatch, admin_request):
 
-    def fail(roles, existing_users_only=False):  # pylint: disable=unused-argument
+    def fail(roles, existing_users_only=False, keep_an_admin=False):  # pylint: disable=unused-argument
         raise RuntimeError('database is locked')
 
     monkeypatch.setattr(server.global_user_state, 'get_users',
@@ -393,9 +397,10 @@ def test_a_user_deleted_after_the_checks_is_reported_failed(
     monkeypatch.setattr(server.permission.permission_service,
                         'get_users_for_role', lambda r: ['u1', 'u2']
                         if r == 'user' else [])
-    monkeypatch.setattr(server.permission.permission_service,
-                        'update_roles',
-                        lambda roles, existing_users_only=False: ['u2'])
+    monkeypatch.setattr(
+        server.permission.permission_service,
+        'update_roles',
+        lambda roles, existing_users_only=False, keep_an_admin=False: ['u2'])
     body = payloads.UserBatchUpdateBody(user_ids=['u1', 'u2'], role='admin')
     result = server.user_batch_update(admin_request, body)
     assert result['succeeded'] == ['u1']

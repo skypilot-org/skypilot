@@ -281,6 +281,14 @@ def _chunks(ids: List[str]) -> Iterable[List[str]]:
         yield ids[start:start + _IDS_PER_STATEMENT]
 
 
+class LastAdminError(Exception):
+    """A change would leave no admin who can log in."""
+
+    def __init__(self) -> None:
+        super().__init__('This would leave no admin who can log in. '
+                         'Make another user an admin first.')
+
+
 class _PolicyRows:
     """Reads and writes policy rows on one connection, inside its transaction.
 
@@ -927,22 +935,51 @@ class PermissionService:
             return True
         return False
 
+    def _admin_ids(self) -> Set[str]:
+        return set(self._ensure_enforcer().get_users_for_role(
+            rbac.RoleName.ADMIN.value))
+
     def _human_admin_exists_no_lock(self) -> bool:
-        """Whether a person or service account that can still log in is admin.
+        return self._any_can_log_in(self._admin_ids())
+
+    @staticmethod
+    def _any_can_log_in(admin_ids: Set[str]) -> bool:
+        """Whether any of these is a person or service account that can log in.
 
         System users (the server's own identities) hold admin by design, and
         untyped rows without a password were never authenticated, so neither
         counts. Nor does an admin that can no longer authenticate (basic auth
         turned off, every token expired), or no one could manage roles.
         """
-        admin_ids = set(self._ensure_enforcer().get_users_for_role(
-            rbac.RoleName.ADMIN.value))
         admins = global_user_state.get_users(admin_ids).values()
         if any(_can_log_in_without_token(user) for user in admins):
             return True
         sa_admins = {user.id for user in admins if _is_service_account(user)}
         return bool(sa_admins and
                     sa_admins & _service_accounts_with_live_tokens())
+
+    def _check_admin_remains_no_lock(self, removed: Set[str],
+                                     added: Set[str]) -> None:
+        """Raise `LastAdminError` if the change takes away the last admin.
+
+        A deployment that has no admin who can log in is left alone: there is
+        none to keep. Caller holds `_policy_lock()`.
+        """
+        self._load_policy_no_lock()
+        enforcer = self._ensure_enforcer()
+        # Admin must be the only role: a user who also holds another one is
+        # refused the admin endpoints.
+        admins = {
+            user_id for user_id in self._admin_ids()
+            if set(enforcer.get_roles_for_user(user_id)) ==
+            {rbac.RoleName.ADMIN.value}
+        }
+        if not admins & removed:
+            return
+        if self._any_can_log_in((admins - removed) | added):
+            return
+        if self._any_can_log_in(admins):
+            raise LastAdminError()
 
     def delete_user(self, user_id: str) -> None:
         """Remove every policy naming a user: their role and workspace grants.
@@ -955,14 +992,21 @@ class PermissionService:
             with self._policy_transaction() as rows:
                 self._delete_user_policy(rows, user_id)
 
-    def delete_user_and_record(self, user_id: str) -> None:
+    def delete_user_and_record(self,
+                               user_id: str,
+                               keep_an_admin: bool = False) -> None:
         """Like `delete_user`, and deletes the user record in the same write.
 
         The record lives in the policy's database, so a failure leaves neither
         a user without a policy nor a policy without its user.
+
+        With `keep_an_admin`, raises `LastAdminError` instead of deleting the
+        last admin who can log in.
         """
         users = global_user_state.user_table
         with _policy_lock():
+            if keep_an_admin:
+                self._check_admin_remains_no_lock({user_id}, set())
             with self._policy_transaction() as rows:
                 rows.conn.execute(
                     sqlalchemy.delete(users).where(users.c.id == user_id))
@@ -983,17 +1027,23 @@ class PermissionService:
                     user_id: str,
                     new_role: str,
                     existing_user_only: bool = False,
-                    lock_timeout: Optional[float] = None) -> bool:
+                    lock_timeout: Optional[float] = None,
+                    keep_an_admin: bool = False,
+                    password_hash: Optional[str] = None) -> bool:
         """Replace every role held by a user with `new_role`. Returns False if
         skipped for `existing_user_only` (see `update_roles`)."""
         return not self.update_roles({user_id: new_role},
                                      existing_users_only=existing_user_only,
-                                     lock_timeout=lock_timeout)
+                                     lock_timeout=lock_timeout,
+                                     keep_an_admin=keep_an_admin,
+                                     password_hash=password_hash)
 
     def update_roles(self,
                      roles: Dict[str, str],
                      existing_users_only: bool = False,
-                     lock_timeout: Optional[float] = None) -> List[str]:
+                     lock_timeout: Optional[float] = None,
+                     keep_an_admin: bool = False,
+                     password_hash: Optional[str] = None) -> List[str]:
         """Give each user exactly the role mapped to it, in one write.
 
         With `existing_users_only`, users without a record are skipped and
@@ -1002,10 +1052,22 @@ class PermissionService:
         caller's own check is not given a role a recreated user would inherit.
 
         `lock_timeout` bounds the policy lock wait (see `_policy_lock`).
+
+        With `keep_an_admin`, raises `LastAdminError` and writes nothing if
+        the change would leave no admin who can log in.
+
+        `password_hash` is set on the users in the same write.
         """
         if not roles:
             return []
         with _policy_lock(lock_timeout):
+            if keep_an_admin:
+                promoted = {
+                    user_id for user_id, role in roles.items()
+                    if role == rbac.RoleName.ADMIN.value
+                }
+                self._check_admin_remains_no_lock(
+                    set(roles) - promoted, promoted)
             with self._policy_transaction() as rows:
                 ids = sorted(roles)
                 missing: List[str] = []
@@ -1021,6 +1083,14 @@ class PermissionService:
                         user_id for user_id in ids if user_id not in found
                     ]
                     ids = [user_id for user_id in ids if user_id in found]
+                if password_hash is not None:
+                    # Before the policy rows, as in `delete_user_and_record`.
+                    users = global_user_state.user_table
+                    for chunk in _chunks(ids):
+                        rows.conn.execute(
+                            sqlalchemy.update(users).where(
+                                users.c.id.in_(chunk)).values(
+                                    password=password_hash))
                 held: Dict[str, List[str]] = {}
                 for chunk in _chunks(ids):
                     for user_id, role in rows.select('g', rows.c.v0.in_(chunk)):
