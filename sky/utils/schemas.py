@@ -1821,6 +1821,15 @@ _KAI_SCHEMA = {
 _CUSTOM_GPU_KEY_SCHEMA_KUBERNETES = {
     'custom_gpu_resource_key': {
         'type': 'string',
+        # A DNS subdomain prefix of at most 253 characters, '/', and a name.
+        'maxLength': 317,
+        # Keys SkyPilot already counts as GPUs, TPUs or Neuron devices.
+        'not': {
+            'enum': [
+                'nvidia.com/gpu', 'amd.com/gpu', 'google.com/tpu',
+                'aws.amazon.com/neuron'
+            ]
+        },
         # An extended resource name: a DNS subdomain prefix, '/', and a name
         # of at most 63 characters.
         'pattern': (r'^[a-z0-9]([-a-z0-9]*[a-z0-9])?'

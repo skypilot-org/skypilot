@@ -214,6 +214,26 @@ def test_handled_taint_keys_include_the_context_key(server_config):
     assert 'nvidia.com/gpu' in utils.get_handled_taint_keys(_ACCEL_CTX)
 
 
+def test_ssh_node_pools_do_not_read_kubernetes_config(server_config):
+    """An SSH node pool (`ssh-<pool>` context) is not a Kubernetes cluster in
+    config, so neither the top-level nor a same-named context setting applies
+    to it."""
+    server_config({
+        'kubernetes': {
+            'custom_gpu_resource_key': _ACCEL_KEY,
+            'context_configs': {
+                'ssh-pool': {
+                    'custom_gpu_resource_key': _ACCEL_KEY
+                }
+            },
+        }
+    })
+    assert utils.get_custom_gpu_resource_key('ssh-pool') is None
+    assert utils.get_gpu_resource_key_from_nodes(_GPU_NODES,
+                                                 'ssh-pool') == 'nvidia.com/gpu'
+    assert utils.get_custom_gpu_resource_key(_GPU_CTX) == _ACCEL_KEY
+
+
 def test_without_the_setting_nothing_changes(server_config):
     server_config({})
     assert utils.get_gpu_resource_key_from_nodes(_GPU_NODES,
@@ -230,6 +250,11 @@ def test_without_the_setting_nothing_changes(server_config):
     ('no-slash', False),
     ('Example.com/accel', False),
     ('example.com/', False),
+    ('nvidia.com/gpu', False),
+    ('amd.com/gpu', False),
+    ('google.com/tpu', False),
+    ('aws.amazon.com/neuron', False),
+    ('a.' * 160 + 'com/chip', False),
 ])
 def test_schema(value, valid):
     config = {

@@ -7754,7 +7754,8 @@ def get_custom_gpu_resource_key(context: Optional[str]) -> Optional[str]:
     which also detects it from the nodes when nothing is configured.
 
     `kubernetes.custom_gpu_resource_key`, from `context_configs.<context>`,
-    then the top level, of the API server's config only. Which resource key a
+    then the top level, of the API server's config only. SSH node pools are
+    not Kubernetes clusters in config and don't read it. Which resource key a
     cluster's accelerators are advertised under is a property of the cluster
     set by its administrator, so no workspace or client config changes it,
     and code that runs outside any workspace reads the same key.
@@ -7768,8 +7769,11 @@ def get_custom_gpu_resource_key(context: Optional[str]) -> Optional[str]:
     if context is None and is_incluster_config_available():
         context = kubernetes.in_cluster_context_name()
     try:
+        # An SSH node pool (`ssh-<pool>`) reads its own `ssh` config, which
+        # has no such setting, so `kubernetes` config never applies to it.
+        name, cloud_str = get_cleaned_context_and_cloud_str(context)
         configured = skypilot_config.get_server_region_config(
-            'kubernetes', ('custom_gpu_resource_key',), region=context)
+            cloud_str, ('custom_gpu_resource_key',), region=name)
     except Exception as e:  # pylint: disable=broad-except
         logger.debug('Could not read kubernetes.custom_gpu_resource_key for '
                      f'context {context!r}: {e}')
