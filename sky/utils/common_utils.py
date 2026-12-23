@@ -389,12 +389,15 @@ _CLIENT_ENTRYPOINT_KEY = 'client_entrypoint'
 _USING_REMOTE_API_SERVER_KEY = 'using_remote_api_server'
 _USER_KEY = 'user'
 _REQUEST_ID_KEY = 'request_id'
+_RESUME_STATE_KEY = 'resume_state'
 
 
 def set_request_context(client_entrypoint: Optional[str],
                         client_command: Optional[str],
                         using_remote_api_server: bool,
-                        user: Optional['models.User'], request_id: str) -> None:
+                        user: Optional['models.User'],
+                        request_id: str,
+                        resume_state: Optional[str] = None) -> None:
     """Override the current client entrypoint and command.
 
     This is useful when we are on the SkyPilot API server side and we have a
@@ -408,6 +411,7 @@ def set_request_context(client_entrypoint: Optional[str],
                             using_remote_api_server)
     context.set_context_var(_USER_KEY, user)
     context.set_context_var(_REQUEST_ID_KEY, request_id)
+    context.set_context_var(_RESUME_STATE_KEY, resume_state)
 
 
 def get_current_request_id() -> str:
@@ -430,6 +434,14 @@ def is_in_request_context() -> bool:
     propagating to a caller that cannot reschedule it.
     """
     return context.get_context_var(_REQUEST_ID_KEY) is not None
+
+
+def get_resume_state() -> Optional[str]:
+    """Returns the state a paused run of the current request left, if any.
+
+    See ``resume_state`` of ``exceptions.ExecutionPausedError``.
+    """
+    return context.get_context_var(_RESUME_STATE_KEY)
 
 
 def get_current_request_actor() -> Optional[str]:
