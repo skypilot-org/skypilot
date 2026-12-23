@@ -1823,12 +1823,11 @@ _CUSTOM_GPU_KEY_SCHEMA_KUBERNETES = {
         'type': 'string',
         # A DNS subdomain prefix of at most 253 characters, '/', and a name.
         'maxLength': 317,
-        # Keys SkyPilot already counts as GPUs, TPUs or Neuron devices.
+        # TPU and Neuron keys are handled separately and are not GPU keys.
+        # `nvidia.com/gpu` and `amd.com/gpu` are allowed, so a context can
+        # override a top-level custom key with its own GPU key.
         'not': {
-            'enum': [
-                'nvidia.com/gpu', 'amd.com/gpu', 'google.com/tpu',
-                'aws.amazon.com/neuron'
-            ]
+            'enum': ['google.com/tpu', 'aws.amazon.com/neuron']
         },
         # An extended resource name: a DNS subdomain prefix, '/', and a name
         # of at most 63 characters.

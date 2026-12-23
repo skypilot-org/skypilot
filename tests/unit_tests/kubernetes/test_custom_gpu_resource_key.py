@@ -234,6 +234,28 @@ def test_ssh_node_pools_do_not_read_kubernetes_config(server_config):
     assert utils.get_custom_gpu_resource_key(_GPU_CTX) == _ACCEL_KEY
 
 
+def test_builtin_key_overrides_top_level_and_env_var(server_config,
+                                                     monkeypatch):
+    """An NVIDIA cluster on a server whose top-level key is custom sets
+    `nvidia.com/gpu` for its context, which wins over both the top-level key
+    and the environment variable."""
+    server_config({
+        'kubernetes': {
+            'custom_gpu_resource_key': _ACCEL_KEY,
+            'context_configs': {
+                _GPU_CTX: {
+                    'custom_gpu_resource_key': 'nvidia.com/gpu'
+                }
+            },
+        }
+    })
+    monkeypatch.setenv('CUSTOM_GPU_RESOURCE_KEY', 'example.com/env')
+    assert utils.get_gpu_resource_key_from_nodes(_GPU_NODES,
+                                                 _GPU_CTX) == 'nvidia.com/gpu'
+    assert utils.get_gpu_resource_key_from_nodes(_ACCEL_NODES,
+                                                 _ACCEL_CTX) == _ACCEL_KEY
+
+
 def test_without_the_setting_nothing_changes(server_config):
     server_config({})
     assert utils.get_gpu_resource_key_from_nodes(_GPU_NODES,
@@ -250,8 +272,8 @@ def test_without_the_setting_nothing_changes(server_config):
     ('no-slash', False),
     ('Example.com/accel', False),
     ('example.com/', False),
-    ('nvidia.com/gpu', False),
-    ('amd.com/gpu', False),
+    ('nvidia.com/gpu', True),
+    ('amd.com/gpu', True),
     ('google.com/tpu', False),
     ('aws.amazon.com/neuron', False),
     ('a.' * 160 + 'com/chip', False),

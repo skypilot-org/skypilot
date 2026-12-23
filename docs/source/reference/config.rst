@@ -2542,6 +2542,10 @@ Set it per context with ``context_configs``, so other contexts on the same API
 server keep detecting their GPUs. Only the API server's config is read, and
 not per workspace: the key describes the cluster, not who uses it.
 
+If it is set at the top level, a GPU cluster can set ``nvidia.com/gpu`` or
+``amd.com/gpu`` for its own context to keep its GPUs. ``google.com/tpu`` and
+``aws.amazon.com/neuron`` are not allowed.
+
 Default: none (the ``CUSTOM_GPU_RESOURCE_KEY`` environment variable of the API
 server, if set, applies to every context).
 
