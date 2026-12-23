@@ -587,11 +587,13 @@ class DisposableExecutor:
     TODO(aylei): use the official `max_tasks_per_child` when upgrade to 3.11
     """
 
-    def __init__(self,
-                 max_workers: Optional[int] = None,
-                 initializer: Optional[Callable] = None,
-                 initargs: Tuple = (),
-                 name: str = 'burst'):
+    def __init__(
+            self,
+            max_workers: Optional[int] = None,
+            initializer: Optional[Callable] = None,
+            initargs: Tuple = (),
+            name: str = 'burst',
+            mp_context: Optional[multiprocessing.context.BaseContext] = None):
         # Name used as a metric label, e.g. the request schedule type.
         self.name = name
         self.max_workers: Optional[int] = max_workers
@@ -600,6 +602,12 @@ class DisposableExecutor:
         self._lock: threading.Lock = threading.Lock()
         self._initializer: Optional[Callable] = initializer
         self._initargs: Tuple = initargs
+        # Context used to create worker processes and their result queues.
+        # Falls back to the module-level default (the process-wide start
+        # method) when not provided.
+        self._mp_context: multiprocessing.context.BaseContext = (
+            mp_context
+            if mp_context is not None else multiprocessing.get_context())
 
     def _monitor_worker(self, process: multiprocessing.Process,
                         future: concurrent.futures.Future,
@@ -666,12 +674,14 @@ class DisposableExecutor:
                 raise exceptions.ExecutionPoolFullError(
                     'Maximum workers reached')
 
-        result_queue: multiprocessing.Queue = multiprocessing.Queue()
-        ready_reader, ready_writer = multiprocessing.Pipe(duplex=False)
-        process = multiprocessing.Process(target=_disposable_worker,
-                                          args=(fn, self._initializer,
-                                                self._initargs, result_queue,
-                                                args, kwargs, ready_writer))
+        result_queue: multiprocessing.Queue = self._mp_context.Queue()
+        ready_reader, ready_writer = self._mp_context.Pipe(duplex=False)
+        # BaseContext.Process is provided by every concrete context but the
+        # typeshed stub only declares it on the subclasses.
+        process = self._mp_context.Process(  # type: ignore[attr-defined]
+            target=_disposable_worker,
+            args=(fn, self._initializer, self._initargs, result_queue, args,
+                  kwargs, ready_writer))
         process.daemon = True
         process.start()
         ready_writer.close()
@@ -717,15 +727,18 @@ class BurstableExecutor:
     # requests.
     _burst_executor: Optional[DisposableExecutor] = None
 
-    def __init__(self,
-                 garanteed_workers: int,
-                 burst_workers: int = 0,
-                 warm_start: bool = False,
-                 name: str = 'guaranteed',
-                 sigterm_handler: Optional[Callable] = None,
-                 **kwargs):
+    def __init__(
+            self,
+            garanteed_workers: int,
+            burst_workers: int = 0,
+            warm_start: bool = False,
+            name: str = 'guaranteed',
+            sigterm_handler: Optional[Callable] = None,
+            mp_context: Optional[multiprocessing.context.BaseContext] = None,
+            **kwargs):
         # Name used as a metric label, e.g. the request schedule type.
         self._name = name
+        self._mp_context = mp_context
         if garanteed_workers > 0:
             self._guaranteed_workers = garanteed_workers
             self._guaranteed_pool_kwargs = dict(kwargs,
@@ -737,6 +750,7 @@ class BurstableExecutor:
             # start all workers again while the old pool's workers are still
             # exiting. Burst workers are always one-off.
             self._executor = PoolExecutor(max_workers=garanteed_workers,
+                                          mp_context=mp_context,
                                           warm_start=warm_start,
                                           **self._guaranteed_pool_kwargs)
         if burst_workers > 0:
@@ -744,6 +758,7 @@ class BurstableExecutor:
             # pool too.
             burst_name = f'{name}-burst' if garanteed_workers > 0 else name
             self._burst_executor = DisposableExecutor(max_workers=burst_workers,
+                                                      mp_context=mp_context,
                                                       name=burst_name,
                                                       **kwargs)
 
@@ -820,6 +835,7 @@ class BurstableExecutor:
                                  daemon=True).start()
                 self._executor = PoolExecutor(
                     max_workers=self._guaranteed_workers,
+                    mp_context=self._mp_context,
                     **self._guaranteed_pool_kwargs)
         return self._submit_to_guaranteed_pool(fn, *args, **kwargs)
 
