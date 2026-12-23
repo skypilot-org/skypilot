@@ -1,5 +1,4 @@
 """The client's version string reaches the executor request context."""
-import contextlib
 import contextvars
 
 import fastapi
@@ -15,7 +14,6 @@ from sky.server import server as api_server
 from sky.server import versions
 from sky.server.requests import executor
 from sky.server.requests import payloads
-from sky.users import server as users_server
 from sky.utils import common_utils
 from sky.utils import context
 
@@ -88,55 +86,27 @@ def test_get_current_client_version_falls_back_to_http_value(monkeypatch):
     assert common_utils.get_current_client_version() is None
 
 
-class _NoAuthUser:
-    """Sets `request.state.auth_user` as the auth middlewares do."""
-
-    def __init__(self, app):
-        self.app = app
-
-    async def __call__(self, scope, receive, send):
-        if scope['type'] == 'http':
-            scope.setdefault('state', {})['auth_user'] = None
-        await self.app(scope, receive, send)
-
-
-def test_sync_role_update_reports_dashboard_client_version(monkeypatch):
-    """A callback fired by a synchronous role update sees the request's
-    client version, recorded by APIVersionMiddleware for the HTTP request."""
+def test_sync_handler_hook_reports_dashboard_client_version(monkeypatch):
+    """A callback fired from a synchronous HTTP handler (such as a role
+    update) sees the client version APIVersionMiddleware recorded for the
+    request, and none when the request sent no version headers."""
     monkeypatch.setattr(context, '_CONTEXT',
                         contextvars.ContextVar('sky_context', default=None))
     monkeypatch.setattr(context, '_PROCESS_GLOBAL_VARS', {})
 
     app = fastapi.FastAPI()
-    app.include_router(users_server.router, prefix='/users')
-    app.add_middleware(api_server.APIVersionMiddleware)
-    app.add_middleware(_NoAuthUser)
 
-    monkeypatch.setattr(users_server.rbac, 'get_supported_roles',
-                        lambda: ['admin', 'user', 'viewer'])
-    user = models.User(id='u1', name='alice')
-    monkeypatch.setattr(users_server.global_user_state, 'get_user',
-                        lambda user_id: user)
-    monkeypatch.setattr(users_server.permission.permission_service,
-                        'get_user_roles', lambda user_id: ['admin'])
-    monkeypatch.setattr(users_server.resource_checker,
-                        'check_user_role_demotion',
-                        lambda *args, **kwargs: None)
-    monkeypatch.setattr(users_server, '_user_lock',
-                        lambda user_id: contextlib.nullcontext())
-
-    def fake_update_role(user_id, role, existing_user_only=False):
-        del existing_user_only
+    @app.post('/change')
+    def change() -> None:
+        # Synchronous, so it runs on the threadpool like the role handlers.
         plugin_hooks.fire_access_changes([
-            plugin_hooks.AccessChange(subject_id=user_id,
+            plugin_hooks.AccessChange(subject_id='u1',
                                       kind='role',
                                       before=['admin'],
-                                      after=[role])
+                                      after=['user'])
         ])
-        return True
 
-    monkeypatch.setattr(users_server.permission.permission_service,
-                        'update_role', fake_update_role)
+    app.add_middleware(api_server.APIVersionMiddleware)
 
     seen = []
     monkeypatch.setattr(
@@ -146,11 +116,7 @@ def test_sync_role_update_reports_dashboard_client_version(monkeypatch):
         })
 
     client = fastapi.testclient.TestClient(app)
-    response = client.post('/users/update',
-                           json={
-                               'user_id': 'u1',
-                               'role': 'user'
-                           },
+    response = client.post('/change',
                            headers={
                                server_constants.API_VERSION_HEADER: str(
                                    server_constants.API_VERSION),
@@ -161,10 +127,53 @@ def test_sync_role_update_reports_dashboard_client_version(monkeypatch):
 
     # A request without the version headers reports no client version.
     seen.clear()
-    response = client.post('/users/update',
-                           json={
-                               'user_id': 'u1',
-                               'role': 'user'
-                           })
+    response = client.post('/change')
     assert response.status_code == 200, response.text
     assert seen == [None]
+
+
+class _SeedsRoleBeforeDispatch:
+    """Fires an access change before the endpoint is dispatched, as the auth
+    proxy middlewares do when they seed a new user's first role."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] == 'http':
+            plugin_hooks.fire_access_changes([
+                plugin_hooks.AccessChange(subject_id='new-user',
+                                          kind='role',
+                                          before=[],
+                                          after=['user'])
+            ])
+        await self.app(scope, receive, send)
+
+
+def test_hook_before_dispatch_sees_the_request_path(monkeypatch):
+    """A change fired by a middleware before the endpoint is dispatched still
+    names the path the request arrived on."""
+    monkeypatch.setattr(context, '_CONTEXT',
+                        contextvars.ContextVar('sky_context', default=None))
+    monkeypatch.setattr(context, '_PROCESS_GLOBAL_VARS', {})
+
+    app = fastapi.FastAPI()
+
+    @app.get('/api/health')
+    async def health() -> dict:
+        return {}
+
+    app.add_middleware(_SeedsRoleBeforeDispatch)
+    # Outermost, as in the server.
+    app.add_middleware(api_server.RequestIDMiddleware)
+
+    seen = []
+    monkeypatch.setattr(
+        plugin_hooks, '_ACCESS_CHANGE_HOOKS', {
+            'test': lambda changes, ctx: seen.append(
+                (ctx.request_id is not None, ctx.request_path))
+        })
+
+    response = fastapi.testclient.TestClient(app).get('/api/health')
+    assert response.status_code == 200, response.text
+    assert seen == [(True, '/api/health')]

@@ -401,6 +401,9 @@ _REQUEST_PATH_KEY = 'request_path'
 # isolated per request task and thread.
 _HTTP_REQUEST_ID: contextvars.ContextVar[
     Optional[str]] = contextvars.ContextVar('http_request_id', default=None)
+# The path the HTTP request being served arrived on, recorded with its id.
+_HTTP_REQUEST_PATH: contextvars.ContextVar[
+    Optional[str]] = contextvars.ContextVar('http_request_path', default=None)
 
 # The authenticated user of the request being served, for code (such as a
 # synchronous handler) that runs without a request context. A plain ContextVar
@@ -449,9 +452,12 @@ def clear_request_identity() -> None:
         context.set_context_var(key, None)
 
 
-def set_http_request_id(request_id: Optional[str]) -> None:
-    """Records the id of the HTTP request being served."""
+def set_http_request_id(request_id: Optional[str],
+                        path: Optional[str] = None) -> None:
+    """Records the id (and the path it arrived on) of the HTTP request being
+    served."""
     _HTTP_REQUEST_ID.set(request_id)
+    _HTTP_REQUEST_PATH.set(path)
 
 
 def set_current_auth_user(user: Optional['models.User']) -> None:
@@ -487,7 +493,11 @@ def get_current_request_path() -> Optional[str]:
     # pylint: disable=import-outside-toplevel
     from sky.server.requests import workspace_access
     endpoint = workspace_access.get_request_endpoint()
-    return endpoint[0] if endpoint is not None else None
+    if endpoint is not None:
+        return endpoint[0]
+    # Before the endpoint is dispatched (e.g. a role seeded by an auth
+    # middleware on a user's first request), the path the request arrived on.
+    return _HTTP_REQUEST_PATH.get()
 
 
 def get_current_client_version() -> Optional[str]:

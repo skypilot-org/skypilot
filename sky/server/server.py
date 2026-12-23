@@ -375,7 +375,8 @@ class RequestIDMiddleware(middleware_utils.ASGIMiddleware):
         request.state.request_id = requests_lib.get_new_request_id()
         # Let code running inside the request (including synchronous handlers)
         # see the id through common_utils.
-        common_utils.set_http_request_id(request.state.request_id)
+        common_utils.set_http_request_id(request.state.request_id,
+                                         request.url.path)
         return None
 
     def on_response(self, request: fastapi.Request, status_code: int,
