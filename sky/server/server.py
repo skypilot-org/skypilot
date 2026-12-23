@@ -322,19 +322,22 @@ class RBACMiddleware(middleware_utils.ASGIMiddleware):
     """Middleware to handle RBAC."""
 
     async def on_request(self, request: fastapi.Request):
+        auth_user = getattr(request.state, 'auth_user', None)
+        # Synchronous handlers run without a request context; record the
+        # authenticated user so `common_utils.get_current_user()` names them
+        # instead of falling back to the server's OS user. Recorded before
+        # the RBAC exemptions below, which also cover handlers (e.g. under
+        # `/api/`) that act on behalf of the user.
+        if auth_user is not None:
+            common_utils.set_current_auth_user(auth_user)
         # TODO(hailong): should have a list of paths
         # that are not checked for RBAC
         if (request.url.path.startswith('/dashboard/') or
                 request.url.path.startswith('/api/')):
             return None
 
-        auth_user = request.state.auth_user
         if auth_user is None:
             return None
-        # Synchronous handlers run without a request context; record the
-        # authenticated user so `common_utils.get_current_user()` names them
-        # instead of falling back to the server's OS user.
-        common_utils.set_current_auth_user(auth_user)
 
         permission_service = permission.permission_service
         # Check the role permission. Offload to the bounded auth thread

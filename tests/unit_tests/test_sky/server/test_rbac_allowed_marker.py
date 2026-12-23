@@ -68,3 +68,27 @@ async def test_allow_does_not_carry_over_to_another_path_or_method():
 
 def test_nothing_recorded_by_default():
     assert not middleware_utils.rbac_allowed(_request(), 'u-1')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['/users', '/api/v1/example', '/dashboard/x'])
+async def test_authenticated_user_is_current_user_on_every_path(path):
+    """Synchronous handlers on RBAC-exempt paths also see the caller."""
+    from sky.utils import common_utils  # pylint: disable=import-outside-toplevel
+    seen = {}
+
+    async def call_next(request):
+        del request
+        seen['user'] = common_utils.get_current_user()
+        return fastapi.responses.JSONResponse({'message': 'success'})
+
+    request = _request(path=path)
+    request.state.auth_user = models.User(id='u-1', name='tester')
+    middleware = server.RBACMiddleware(app=mock.Mock())
+    with mock.patch('sky.users.permission.permission_service') as perm:
+        perm.authorize_endpoint.return_value = (
+            permission.EndpointAuthorization(blocked=False,
+                                             skip_workspace_check=False))
+        response = await middleware.dispatch(request, call_next)
+    assert response.status_code == 200
+    assert seen['user'].id == 'u-1'
