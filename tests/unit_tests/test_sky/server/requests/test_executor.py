@@ -18,10 +18,13 @@ import weakref
 import prometheus_client as prom
 import pytest
 
+from sky import clouds
 from sky import exceptions
 from sky import global_user_state
 from sky import models
+from sky import resources
 from sky import skypilot_config
+from sky.backends import cloud_vm_ray_backend
 from sky.metrics import utils as metrics_utils
 from sky.server import caller_usage
 from sky.server import config as server_config
@@ -40,6 +43,7 @@ from sky.usage import constants as usage_constants
 from sky.utils import common_utils
 from sky.utils import context
 from sky.utils import context_utils
+from sky.utils import status_lib
 from sky.utils import timeline
 from sky.utils.db import db_utils
 from sky.workspaces import constants as workspace_constants
@@ -4223,3 +4227,240 @@ def test_forkserver_ready_preload_blocked(monkeypatch, cancelled):
         assert not executor._forkserver_ready(ctx, cancel_event)
     finally:
         unblock.set()
+
+
+# What each run of _scripted_entrypoint raises, and the resume state it saw.
+_SCRIPT: List[Exception] = []
+_SEEN_RESUME_STATES: List[Optional[str]] = []
+
+
+def _scripted_entrypoint():
+    _SEEN_RESUME_STATES.append(common_utils.get_resume_state())
+    raise _SCRIPT.pop(0)
+
+
+def _pause(resume_state=None):
+    return exceptions.ExecutionPausedError('waiting',
+                                           hint='',
+                                           retry_wait_seconds=0,
+                                           resume_state=resume_state)
+
+
+def test_resume_state_reaches_the_rerun(pause_harness, mock_fd_operations,
+                                        mock_global_user_state,
+                                        mock_skypilot_config):
+    """A pause's state lasts through later pauses, until a plain retry."""
+    del mock_fd_operations, mock_global_user_state, mock_skypilot_config
+    _SEEN_RESUME_STATES.clear()
+    _SCRIPT[:] = [
+        _pause('first'),
+        # E.g. the cluster lock: raised before there is anything to carry.
+        _pause(),
+        _pause('second'),
+        exceptions.ExecutionRetryableError('retry',
+                                           hint='',
+                                           retry_wait_seconds=0),
+        ValueError('failed'),
+    ]
+    _run_request(pause_harness, _scripted_entrypoint, max_runs=5)
+    assert _SEEN_RESUME_STATES == [None, 'first', 'first', 'second', None]
+
+
+def _run_request(harness, entrypoint, max_runs):
+    """Runs a request as the scheduler does, until it ends or max_runs."""
+    request_id = f'request-{uuid.uuid4()}'
+    asyncio.run(
+        requests_lib.create_if_not_exists_async(
+            requests_lib.Request(request_id=request_id,
+                                 name='test',
+                                 entrypoint=entrypoint,
+                                 request_body=payloads.RequestBody(),
+                                 status=requests_lib.RequestStatus.PENDING,
+                                 created_at=0.0,
+                                 user_id='test-user')))
+    for _ in range(max_runs):
+        fut = concurrent.futures.Future()
+        try:
+            executor._request_execution_wrapper(request_id,
+                                                ignore_return_value=False)
+            break
+        except exceptions.ExecutionRetryableError as e:
+            # The error reaches the scheduler from another process.
+            fut.set_exception(pickle.loads(pickle.dumps(e)))
+        harness.worker.handle_task_result(fut, (request_id, False, True))
+    request = requests_lib.get_request(request_id)
+    assert request is not None
+    return request
+
+
+class _SlowThenFailingContexts:
+    """Kubernetes contexts where a launch pauses, then fails when resumed.
+
+    Only the cloud is faked: the executor, the request table and the failover
+    loop are real.
+    """
+
+    CONTEXTS = ['ctx-a', 'ctx-b']
+
+    def __init__(self, retry_until_up=False, refused_on_resume=()):
+        self.retry_until_up = retry_until_up
+        # Contexts whose config is refused on resume, instead of failing.
+        self.refused_on_resume = refused_on_resume
+        # The contexts the launch created pods in.
+        self.tried: List[str] = []
+        # The context the paused launch has pods in.
+        self.paused_on: Optional[str] = None
+
+    @staticmethod
+    def _launchable(context_name):
+        return resources.Resources(cloud=clouds.Kubernetes(),
+                                   region=context_name,
+                                   instance_type='1CPU--1GB')
+
+    def _check_existing_cluster(self, *args, **kwargs):
+        del args, kwargs
+        return cloud_vm_ray_backend.RetryingVmProvisioner.ToProvisionConfig(
+            'c',
+            self._launchable(self.paused_on or self.CONTEXTS[0]),
+            1,
+            status_lib.ClusterStatus.INIT if self.paused_on else None,
+            None,
+            prev_cluster_ever_up=False,
+            prev_config_hash=None)
+
+    def _retry_zones(self, provisioner, to_provision, *args, **kwargs):
+        del args, kwargs
+        name = to_provision.region
+        if self.paused_on != name:
+            self.tried.append(name)
+            self.paused_on = name
+            raise _pause()
+        if name in self.refused_on_resume:
+            raise exceptions.InvalidCloudConfigs(f'{name} refused')
+        self.paused_on = None
+        error = RuntimeError(f'{name} failed')
+        cloud_vm_ray_backend.FailoverCloudErrorHandlerV2.\
+            update_blocklist_on_error(provisioner._blocked_resources,
+                                      to_provision, clouds.Region(name), None,
+                                      error)
+        raise exceptions.ResourcesUnavailableError(str(error))
+
+    def _optimize(self, dag, minimize, blocked_resources):
+        del minimize
+        candidates = cloud_vm_ray_backend.optimizer.\
+            _filter_out_blocked_launchable_resources(
+                [self._launchable(c) for c in self.CONTEXTS],
+                blocked_resources)
+        if not candidates:
+            raise exceptions.ResourcesUnavailableError('nothing left')
+        dag.tasks[0].best_resources = candidates[0]
+        return dag
+
+    def launch(self):
+        task = mock.MagicMock(num_nodes=1,
+                              resources={'1x Kubernetes'},
+                              blocked_resources=None)
+        task.is_controller_task.return_value = False
+        backend = object.__new__(cloud_vm_ray_backend.CloudVmRayBackend)
+        backend._dag = mock.MagicMock(tasks=[task])
+        backend._optimize_target = mock.MagicMock()
+        backend._requested_features = set()
+        backend._is_managed = False
+        backend._extra_launch_context = {}
+        backend._is_launched_by_jobs_controller = False
+        backend.log_dir = '/tmp'
+        backend._check_existing_cluster = self._check_existing_cluster
+        backend._maybe_clear_external_cluster_failures = mock.MagicMock()
+        provisioner_cls = cloud_vm_ray_backend.RetryingVmProvisioner
+        with mock.patch.object(provisioner_cls, '_retry_zones',
+                               autospec=True,
+                               side_effect=self._retry_zones), \
+                mock.patch.object(cloud_vm_ray_backend.optimizer.Optimizer,
+                                  'optimize', side_effect=self._optimize), \
+                mock.patch.object(clouds.Kubernetes,
+                                  'get_identity_from_context_name',
+                                  return_value=None), \
+                mock.patch.object(clouds.Kubernetes,
+                                  'check_features_are_supported'), \
+                mock.patch.object(cloud_vm_ray_backend,
+                                  '_format_provision_failure_blocks',
+                                  side_effect=lambda failures: '\n'.join(
+                                      str(e) for e in failures.values())), \
+                mock.patch.object(cloud_vm_ray_backend.lock_events,
+                                  'DistributedLockEvent'), \
+                mock.patch.object(cloud_vm_ray_backend.wheel_utils,
+                                  'build_sky_wheel',
+                                  return_value=(pathlib.Path('w'), 'h')), \
+                mock.patch.object(cloud_vm_ray_backend, 'global_user_state'), \
+                mock.patch.object(cloud_vm_ray_backend, 'usage_lib'):
+            backend._locked_provision('lock',
+                                      task,
+                                      None,
+                                      dryrun=False,
+                                      stream_logs=False,
+                                      cluster_name='c',
+                                      retry_until_up=self.retry_until_up)
+
+
+_PAUSING_CONTEXTS: Optional[_SlowThenFailingContexts] = None
+
+
+def _pausing_launch_entrypoint():
+    assert _PAUSING_CONTEXTS is not None
+    _PAUSING_CONTEXTS.launch()
+
+
+def _launch_on_pausing_contexts(harness, monkeypatch, max_runs, **kwargs):
+    contexts = _SlowThenFailingContexts(**kwargs)
+    monkeypatch.setitem(globals(), '_PAUSING_CONTEXTS', contexts)
+    request = _run_request(harness, _pausing_launch_entrypoint, max_runs)
+    return contexts, request
+
+
+def test_paused_launch_tries_each_context_once(pause_harness, monkeypatch,
+                                               mock_fd_operations,
+                                               mock_global_user_state,
+                                               mock_skypilot_config):
+    """A launch that pauses and then fails in every context ends."""
+    del mock_fd_operations, mock_global_user_state, mock_skypilot_config
+    contexts, request = _launch_on_pausing_contexts(pause_harness,
+                                                    monkeypatch,
+                                                    max_runs=10)
+    assert contexts.tried == ['ctx-a', 'ctx-b']
+    assert request.status == requests_lib.RequestStatus.FAILED
+    error = request.get_error()['object']
+    assert isinstance(error, exceptions.ResourcesUnavailableError)
+    # The error covers the failures of every run, not only of the last one.
+    assert 'ctx-a failed' in str(error)
+    assert 'ctx-b failed' in str(error)
+    assert len(error.failover_history) == 2
+
+
+def test_retry_until_up_starts_a_new_round(pause_harness, monkeypatch,
+                                           mock_fd_operations,
+                                           mock_global_user_state,
+                                           mock_skypilot_config):
+    """--retry-until-up tries every context again after a full round."""
+    del mock_fd_operations, mock_global_user_state, mock_skypilot_config
+    # A round is three runs: pause on a; fail a, pause on b; fail b.
+    contexts, request = _launch_on_pausing_contexts(pause_harness,
+                                                    monkeypatch,
+                                                    max_runs=6,
+                                                    retry_until_up=True)
+    assert contexts.tried == ['ctx-a', 'ctx-b'] * 2
+    assert request.status == requests_lib.RequestStatus.WAITING
+
+
+def test_config_refusal_after_a_pause_counts_earlier_failures(
+        pause_harness, monkeypatch, mock_fd_operations, mock_global_user_state,
+        mock_skypilot_config):
+    """--retry-until-up stops only if every context refused the config."""
+    del mock_fd_operations, mock_global_user_state, mock_skypilot_config
+    # ctx-a failed for another reason before the pause, so a retry may work.
+    contexts, request = _launch_on_pausing_contexts(pause_harness,
+                                                    monkeypatch,
+                                                    max_runs=3,
+                                                    retry_until_up=True,
+                                                    refused_on_resume=['ctx-b'])
+    assert contexts.tried == ['ctx-a', 'ctx-b']
+    assert request.status == requests_lib.RequestStatus.WAITING

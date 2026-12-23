@@ -1296,7 +1296,8 @@ def override_request_env_and_config(
             using_remote_api_server=using_remote_api_server,
             user=user,
             request_id=request_id,
-            sync_refresh=sync_refresh)
+            sync_refresh=sync_refresh,
+            resume_state=getattr(request_body, 'resume_state', None))
         logger.debug(
             f'override path: {request_body.override_skypilot_config_path}')
         # A new request: forget any workspace left on this (reused) thread.
@@ -1642,6 +1643,11 @@ def _request_execution_wrapper(request_id: str,
             # Retried request will undergo rescheduling and a new execution,
             # clear the pid of the request.
             request_task.pid = None
+            if not isinstance(e, exceptions.ExecutionPausedError):
+                # A retry is a new attempt, not the rest of a paused one.
+                request_task.request_body.set_resume_state(None)
+            elif e.resume_state is not None:
+                request_task.request_body.set_resume_state(e.resume_state)
         # Yield control to the scheduler for uniform handling of retries.
         _restore_output()
         raise

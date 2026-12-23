@@ -2152,6 +2152,81 @@ def test_launch_create_container_config_error():
 
 
 @pytest.mark.kubernetes
+@pytest.mark.no_remote_server
+@pytest.mark.no_dependency  # Restarts the API server.
+def test_kubernetes_paused_launch_tries_each_context_once():
+    """A launch that pauses and then fails in every context ends.
+
+    The init container outlasts the 60s after which a launch pauses for pods
+    that are slow to start. The main image cannot be pulled, so the launch
+    fails once it resumes, and fails over to the other context.
+    """
+    name = smoke_tests_utils.get_cluster_name()
+    contexts = [f'{name}-ctx-a', f'{name}-ctx-b']
+    # Two names for the current context.
+    kubeconfig = json.loads(
+        subprocess.check_output(
+            'kubectl config view --raw --flatten --minify -o json', shell=True))
+    context = kubeconfig['contexts'][0]['context']
+    kubeconfig['contexts'] = [{'name': c, 'context': context} for c in contexts]
+    kubeconfig['current-context'] = contexts[0]
+    task_yaml = textwrap.dedent("""\
+        resources:
+          infra: kubernetes
+          cpus: 1
+          image_id: docker:nonexistent-registry.invalid/sky/missing:bad-tag
+        config:
+          kubernetes:
+            pod_config:
+              spec:
+                initContainers:
+                  - name: slow-init
+                    image: busybox:1.36
+                    command: ['sleep', '90']
+        run: echo hi
+        """)
+    original_kubeconfig = os.environ.get('KUBECONFIG')
+    restore_kubeconfig = ('unset KUBECONFIG' if original_kubeconfig is None else
+                          f'export KUBECONFIG={original_kubeconfig}')
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        kubeconfig_path = os.path.join(tmp_dir, 'kubeconfig')
+        with open(kubeconfig_path, 'w', encoding='utf-8') as f:
+            json.dump(kubeconfig, f)
+        os.chmod(kubeconfig_path, 0o600)
+        yaml_path = os.path.join(tmp_dir, 'task.yaml')
+        with open(yaml_path, 'w', encoding='utf-8') as f:
+            f.write(task_yaml)
+        log_path = os.path.join(tmp_dir, 'launch.log')
+        test = smoke_tests_utils.Test(
+            'kubernetes-paused-launch-tries-each-context-once',
+            [
+                f'{smoke_tests_utils.SKY_API_RESTART} && sky check kubernetes',
+                # `timeout` exits with 124 if the launch does not end.
+                f'timeout 900 sky launch -y -c {name} {yaml_path} '
+                f'> {log_path} 2>&1; rc=$?; cat {log_path}; '
+                'echo "exit code: $rc"; [ $rc -ne 0 ] && [ $rc -ne 124 ]',
+                # One pause per context.
+                f'n=$(grep -c "Pods are scheduled and starting" {log_path}); '
+                'echo "pauses: $n"; [ "$n" -eq 2 ]',
+                # The error covers both contexts.
+                f'grep "tried 2 infra" {log_path}',
+            ],
+            # The steps share a shell, so the restarted API server gets the
+            # original kubeconfig.
+            smoke_tests_utils.chain_teardown(
+                f'sky down -y {name}', restore_kubeconfig,
+                smoke_tests_utils.RESTORE_API_SERVER_CONFIG,
+                'sky check kubernetes'),
+            env={'KUBECONFIG': kubeconfig_path},
+            config_dict={'kubernetes': {
+                'allowed_contexts': contexts
+            }},
+            timeout=20 * 60,
+        )
+        smoke_tests_utils.run_one_test(test)
+
+
+@pytest.mark.kubernetes
 @pytest.mark.no_dependency
 def test_kubernetes_get_nodes():
     """Test the correctness of get_kubernetes_nodes,
