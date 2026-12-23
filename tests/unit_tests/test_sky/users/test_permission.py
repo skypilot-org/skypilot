@@ -221,7 +221,7 @@ class TestPermissionService:
         ] + mock_users[1:]
 
         service = _service_over(policy_engine)
-        service._maybe_initialize_policies()
+        service._maybe_initialize_policies([])
 
         mock_get_plugin_rules.assert_called_once()
         # The user role's blocklist and the workspace grants.
@@ -280,7 +280,7 @@ class TestPermissionService:
         mock_get_users.return_value = mock_users
 
         service = _service_over(policy_engine)
-        service._maybe_initialize_policies()
+        service._maybe_initialize_policies([])
 
         # Nothing added twice, nothing dropped.
         assert _stored(policy_engine, 'p') == sorted(existing_policies)
@@ -744,7 +744,7 @@ class TestPermissionService:
         service = permission.PermissionService()
         service.enforcer = mock_enforcer
 
-        service._maybe_initialize_basic_auth_user()
+        service._maybe_initialize_basic_auth_user([])
 
         # Verify user was created
         assert mock_add_user.called
@@ -776,7 +776,7 @@ class TestPermissionService:
         service = permission.PermissionService()
         service.enforcer = mock_enforcer
 
-        service._maybe_initialize_basic_auth_user()
+        service._maybe_initialize_basic_auth_user([])
 
         # Verify no new user was created and no role was assigned
         mock_enforcer.add_grouping_policy.assert_not_called()
@@ -797,7 +797,7 @@ class TestPermissionService:
         service = permission.PermissionService()
         service.enforcer = mock_enforcer
 
-        service._maybe_initialize_basic_auth_user()
+        service._maybe_initialize_basic_auth_user([])
 
         # Verify nothing was called
         mock_enforcer.add_grouping_policy.assert_not_called()
@@ -841,7 +841,7 @@ class TestPermissionService:
         mock_get_users.return_value = mock_users
 
         service = _service_over(policy_engine)
-        service._maybe_initialize_policies()
+        service._maybe_initialize_policies([])
 
         mock_get_plugin_rules.assert_called_once()
         stored = _stored(policy_engine, 'p')
@@ -875,7 +875,7 @@ class TestPermissionService:
 
         service = _service_over(policy_engine)
         # Should not raise an exception, should handle gracefully
-        service._maybe_initialize_policies()
+        service._maybe_initialize_policies([])
 
         mock_get_plugin_rules.assert_called_once()
         # Verify policies were still initialized correctly
@@ -913,7 +913,7 @@ class TestPermissionService:
 
         service = _service_over(policy_engine)
         with _PolicyWrites(policy_engine) as writes:
-            service._maybe_initialize_policies()
+            service._maybe_initialize_policies([])
 
         assert writes.count == 0
 
@@ -944,7 +944,7 @@ class TestPermissionService:
         mock_get_users.return_value = mock_users
 
         service = _service_over(policy_engine)
-        service._maybe_initialize_policies()
+        service._maybe_initialize_policies([])
 
         assert _stored(policy_engine, 'p') == sorted([
             ('user', '/workspaces/config', 'POST'),
@@ -1044,7 +1044,7 @@ class TestPermissionServiceMultiProcess:
             try:
                 service = _service_over(policy_engine)
                 with permission._policy_lock():
-                    service._maybe_initialize_policies()
+                    service._maybe_initialize_policies([])
             except Exception as e:  # pylint: disable=broad-except
                 errors.append(e)
 
@@ -1098,9 +1098,9 @@ class TestPermissionServiceMultiProcess:
         service = _service_over(policy_engine)
 
         # Initialize policies multiple times
-        service._maybe_initialize_policies()
-        service._maybe_initialize_policies()
-        service._maybe_initialize_policies()
+        service._maybe_initialize_policies([])
+        service._maybe_initialize_policies([])
+        service._maybe_initialize_policies([])
 
         # Each user holds exactly one role (3 mock users + 3 system users).
         # The fixture users have no type: the unauthenticated default.
@@ -1986,7 +1986,7 @@ class TestStalePolicyWrites:
         worker_b.enforcer.load_policy()
         worker_a.update_role('early', 'admin')
 
-        worker_b._maybe_initialize_policies()
+        worker_b._maybe_initialize_policies([])
 
         # Role assignments are not derived from config, so this method has no
         # basis for dropping one -- it only does so by rewriting the table from
@@ -2006,7 +2006,7 @@ class TestStalePolicyWrites:
         worker_b.enforcer.load_policy()
         worker_a.update_role('early', 'viewer')
 
-        worker_b._maybe_initialize_basic_auth_user()
+        worker_b._maybe_initialize_basic_auth_user([])
 
         assert _grouping_rows(worker_a, 'early') == ['viewer']
 
