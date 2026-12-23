@@ -133,6 +133,16 @@ class TestDefaultSerializer:
         result = return_value_serializers.default_serializer(data)
         assert json.loads(result) == data
 
+    def test_serialize_non_finite_floats_as_null(self):
+        """NaN and Infinity must serialize as RFC 8259 null."""
+        data = {
+            'nan': float('nan'),
+            'inf': float('inf'),
+            'ninf': float('-inf'),
+        }
+        result = return_value_serializers.default_serializer(data)
+        assert result == '{"nan":null,"inf":null,"ninf":null}'
+
 
 class TestSerializeKubernetesNodeInfo:
     """Tests for the serialize_kubernetes_node_info function."""
