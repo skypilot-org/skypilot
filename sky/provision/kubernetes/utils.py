@@ -7940,6 +7940,10 @@ def _select_gpu_resource_key(capacity_keys: Set[str],
 
 def _gpu_resource_key_helper(context: Optional[str]) -> str:
     """Helper function to get the GPU resource key."""
+    # A configured key wins over detection, so don't list the nodes for it.
+    custom_key = get_custom_gpu_resource_key(context)
+    if custom_key:
+        return custom_key
     try:
         return get_gpu_resource_key_from_nodes(_get_unfiltered_kubernetes_nodes(
             context=context, consistency=reads.CACHED),

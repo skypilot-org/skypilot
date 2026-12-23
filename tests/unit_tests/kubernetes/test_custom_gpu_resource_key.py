@@ -8,6 +8,7 @@ from sky import skypilot_config
 from sky.provision.kubernetes import utils
 from sky.server import plugins
 from sky.skylet import constants
+from sky.utils import annotations
 from sky.utils import common_utils
 from sky.utils import schemas
 from sky.utils import yaml_utils
@@ -195,6 +196,28 @@ def test_get_gpu_resource_key_reads_the_context(server_config):
                            '_get_unfiltered_kubernetes_nodes',
                            side_effect=RuntimeError('unreachable')):
         assert utils._gpu_resource_key_helper(_ACCEL_CTX) == _ACCEL_KEY
+
+
+def test_configured_key_does_not_list_nodes(server_config):
+    """With the key configured, get_gpu_resource_key returns it without
+    reading the cluster's nodes."""
+    server_config({
+        'kubernetes': {
+            'context_configs': {
+                _ACCEL_CTX: {
+                    'custom_gpu_resource_key': _ACCEL_KEY
+                }
+            }
+        }
+    })
+    annotations.clear_request_level_cache()
+    try:
+        with mock.patch.object(
+                utils, '_get_unfiltered_kubernetes_nodes') as list_nodes:
+            assert utils.get_gpu_resource_key(_ACCEL_CTX) == _ACCEL_KEY
+        list_nodes.assert_not_called()
+    finally:
+        annotations.clear_request_level_cache()
 
 
 def test_handled_taint_keys_include_the_context_key(server_config):
