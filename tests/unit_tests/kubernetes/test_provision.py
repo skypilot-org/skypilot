@@ -8383,8 +8383,8 @@ class TestSlowPodStartupPark:
 
     def test_does_not_park_when_the_pods_cannot_be_marked(self, monkeypatch):
         """Unmarked, a pod that fails while parked would be replaced by the
-        re-run, so the launch keeps waiting in-process; the mark is tried once
-        per wait, not on every poll."""
+        re-run, so the launch keeps waiting in-process; a mark the API server
+        refuses is tried once per wait, not on every poll."""
         core_api = mock.MagicMock()
         core_api.patch_namespaced_pod.side_effect = k8s_client.ApiException(
             status=403, reason='Forbidden')
@@ -8393,6 +8393,20 @@ class TestSlowPodStartupPark:
                        core_api=core_api,
                        healthy_after=5)
         core_api.patch_namespaced_pod.assert_called_once()
+
+    def test_parks_on_a_later_poll_after_a_transport_error(self, monkeypatch):
+        """One timed-out mark must not hold the worker for the whole pull."""
+        core_api = mock.MagicMock()
+        core_api.patch_namespaced_pod.side_effect = [
+            urllib3.exceptions.ReadTimeoutError(None, '/api', 'timed out'),
+            None,
+        ]
+        with pytest.raises(sky_exceptions.ExecutionPausedError):
+            self._run_wait(monkeypatch,
+                           pending_reasons=['Pulling'],
+                           core_api=core_api,
+                           healthy_after=10)
+        assert core_api.patch_namespaced_pod.call_count == 2
 
 
 class TestPodsRunningCondition:

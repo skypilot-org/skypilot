@@ -1715,34 +1715,23 @@ def _raise_pod_terminated(pod, cluster_name: str) -> NoReturn:
 
 
 def _mark_pods_with_launch_request(pods: List[Any], namespace: str,
-                                   context: Optional[str]) -> bool:
-    """Annotates pods with the current launch request id before it parks.
-
-    Returns False if any pod could not be annotated.
-    """
+                                   context: Optional[str]) -> None:
+    """Annotates pods with the current launch request id before it parks."""
     request_id = common_utils.get_current_request_id()
     for pod in pods:
         annotations = pod.metadata.annotations or {}
         if annotations.get(_LAUNCH_REQUEST_ID_ANNOTATION) == request_id:
             continue
-        try:
-            kubernetes.core_api(context).patch_namespaced_pod(
-                pod.metadata.name,
-                namespace, {
-                    'metadata': {
-                        'annotations': {
-                            _LAUNCH_REQUEST_ID_ANNOTATION: request_id
-                        }
+        kubernetes.core_api(context).patch_namespaced_pod(
+            pod.metadata.name,
+            namespace, {
+                'metadata': {
+                    'annotations': {
+                        _LAUNCH_REQUEST_ID_ANNOTATION: request_id
                     }
-                },
-                _request_timeout=kubernetes.API_TIMEOUT)
-        except (kubernetes.api_exception(),
-                kubernetes.urllib3_http_error()) as e:
-            logger.warning(f'Failed to annotate pod {pod.metadata.name} with '
-                           f'the launch request id; not pausing the launch: '
-                           f'{common_utils.format_exception(e)}')
-            return False
-    return True
+                }
+            },
+            _request_timeout=kubernetes.API_TIMEOUT)
 
 
 def _raise_if_failed_in_this_launch(stale_pods: Mapping[str, Any],
@@ -2124,8 +2113,8 @@ def _wait_for_pods_to_run(namespace, context, cluster_name, new_pods):
     # changes (progress) or the pod starts running, so a deadline is always
     # measured from the most recent onset of a single reason.
     stalled_since: Dict[str, Tuple[Optional[str], float]] = {}
-    # Set once the pods cannot be marked for a park; this wait then stays
-    # in-process rather than retrying the marks on every poll.
+    # Set once the API server refuses to mark the pods for a park; this wait
+    # then stays in-process rather than retrying the marks on every poll.
     park_marking_failed = False
 
     def _raise_stalled(pod_name: str, reason: Optional[str]) -> None:
@@ -2181,10 +2170,17 @@ def _wait_for_pods_to_run(namespace, context, cluster_name, new_pods):
         nonlocal park_marking_failed
         if park_marking_failed:
             return
-        if not _mark_pods_with_launch_request(pods, namespace, context):
+        try:
+            _mark_pods_with_launch_request(pods, namespace, context)
+        except (kubernetes.api_exception(),
+                kubernetes.urllib3_http_error()) as e:
             # Without the mark, the re-run could not tell a pod that fails
-            # while parked from a stale one, and would replace it.
-            park_marking_failed = True
+            # while parked from a stale one, and would replace it. A transport
+            # error may be gone by the next poll, which tries again.
+            park_marking_failed = not _is_transport_error(e)
+            logger.warning(f'Not pausing the launch of {cluster_name}: failed '
+                           'to annotate its pods with the launch request id: '
+                           f'{common_utils.format_exception(e)}')
             return
         summary = _pending_reasons_summary(pending_reasons_count)
         reason = _parked_launch_reason(pending_reasons_count)
