@@ -856,20 +856,27 @@ class ExecutionPausedError(ExecutionRetryableError):
     (see ``continue_condition.py``); it must be picklable, as the error crosses
     the worker/scheduler process boundary. ``retry_wait_seconds`` is the
     fallback wait when it is absent.
+
+    ``resume_state`` is an opaque string for the re-run. The executor stores it
+    with the request, and the re-run reads it with
+    ``common_utils.get_resume_state()``. A pause that leaves it None keeps the
+    state of the previous pause.
     """
 
     def __init__(self,
                  message: str,
                  hint: str,
                  retry_wait_seconds: int,
-                 continue_condition: Optional[Any] = None) -> None:
+                 continue_condition: Optional[Any] = None,
+                 resume_state: Optional[str] = None) -> None:
         super().__init__(message, hint, retry_wait_seconds)
         self.continue_condition = continue_condition
+        self.resume_state = resume_state
 
     def __reduce__(self):
         # Make sure the exception is picklable
         return (self.__class__, (str(self), self.hint, self.retry_wait_seconds,
-                                 self.continue_condition))
+                                 self.continue_condition, self.resume_state))
 
 
 class ExecutionPoolFullError(Exception):
