@@ -37,6 +37,7 @@ def _set_server_yaml(monkeypatch, external_proxy):
     }
     monkeypatch.setattr(server_config, 'load_server_config',
                         lambda: config_utils.Config.from_dict(data))
+    server_config.external_proxy_explicitly_enabled.cache_clear()
     server_config.rejects_anonymous_requests.cache_clear()
 
 
@@ -47,6 +48,7 @@ def _reset(monkeypatch):
     monkeypatch.delenv(server_constants.TRUSTED_PROXY_SECRET_ENV_VAR,
                        raising=False)
     yield
+    server_config.external_proxy_explicitly_enabled.cache_clear()
     server_config.rejects_anonymous_requests.cache_clear()
 
 
@@ -101,6 +103,37 @@ def test_env_other_value_still_rejects(client, monkeypatch, explicit_proxy):
     monkeypatch.setenv(server_constants.EXTERNAL_PROXY_ALLOW_ANONYMOUS_ENV_VAR,
                        'false')
     assert _role(client).status_code == 401
+
+
+def _gate_request(unusable_header, path='/users/role'):
+    return types.SimpleNamespace(state=types.SimpleNamespace(
+        auth_user=None, auth_proxy_header_unusable=unusable_header),
+                                 url=types.SimpleNamespace(path=path),
+                                 client=types.SimpleNamespace(host='10.0.0.1'),
+                                 headers={})
+
+
+@pytest.mark.asyncio
+async def test_env_opt_out_does_not_cover_unusable_header(
+        monkeypatch, explicit_proxy):
+    monkeypatch.setenv(server_constants.EXTERNAL_PROXY_ALLOW_ANONYMOUS_ENV_VAR,
+                       'true')
+    middleware = server.AnonymousRequestMiddleware(app=None).middleware
+    response = await middleware.on_request(_gate_request(unusable_header=True))
+    assert response.status_code == 401
+    assert await middleware.on_request(_gate_request(unusable_header=False)
+                                      ) is None
+    assert await middleware.on_request(
+        _gate_request(unusable_header=True, path='/api/health')) is None
+
+
+@pytest.mark.asyncio
+async def test_unusable_header_passes_without_explicit_external_proxy(
+        monkeypatch):
+    _set_server_yaml(monkeypatch, None)
+    middleware = server.AnonymousRequestMiddleware(app=None).middleware
+    assert await middleware.on_request(_gate_request(unusable_header=True)
+                                      ) is None
 
 
 def test_authenticated_request_passes(client, monkeypatch, explicit_proxy):

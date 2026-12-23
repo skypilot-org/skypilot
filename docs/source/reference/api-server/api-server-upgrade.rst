@@ -293,7 +293,7 @@ For deployments with Helm, chart version 0.15.0 also refuses to install or upgra
 
   **Breaking change in 0.15.0: requests without an identity are rejected with an external proxy.** When the API server's ``server.yaml`` sets ``auth.external_proxy.enabled: true`` (e.g., :ref:`auth.externalProxy <helm-values-auth-externalProxy>` or OAuth2 Proxy on the ingress), a request that carries no identity header, service account token or other credentials now gets ``401``. Previously it was treated as an administrator. Health checks and the server's own internal requests are unaffected.
 
-  If clients or automation reach the API server without an identity, move them to :ref:`service account tokens <service-accounts>` before upgrading. To keep the old behavior and accept the risk until then, set ``SKYPILOT_SERVER_EXTERNAL_PROXY_ALLOW_ANONYMOUS=true`` in the API server's environment (e.g., with :ref:`apiService.extraEnvs <helm-values-apiService-extraEnvs>`) before upgrading; older versions ignore it. Remove it once every client sends an identity.
+  If clients or automation reach the API server without an identity, move them to :ref:`service account tokens <service-accounts>` before upgrading. To keep the old behavior and accept the risk until then, set ``SKYPILOT_SERVER_EXTERNAL_PROXY_ALLOW_ANONYMOUS=true`` in the API server's environment (e.g., with :ref:`apiService.extraEnvs <helm-values-apiService-extraEnvs>`) before upgrading; older versions ignore it. It does not cover a request whose identity header is present but cannot be read (e.g., a JWT that cannot be decoded or lacks the configured claim), which always gets ``401``. Remove it once every client sends an identity.
 
 .. warning::
 

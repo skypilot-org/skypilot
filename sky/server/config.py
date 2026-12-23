@@ -571,17 +571,25 @@ def load_server_config() -> config_utils.Config:
 
 
 @functools.lru_cache(maxsize=1)
+def external_proxy_explicitly_enabled() -> bool:
+    """Whether server.yaml sets `auth.external_proxy.enabled: true`.
+
+    Not `load_external_proxy_config().enabled`, which also defaults to True on
+    servers deployed without any auth.
+    """
+    return load_server_config().get_nested(
+        ('auth', 'external_proxy', 'enabled'), None) is True
+
+
+@functools.lru_cache(maxsize=1)
 def rejects_anonymous_requests() -> bool:
     """Whether a request without an identity gets 401.
 
     Only with server.yaml `auth.external_proxy.enabled: true`, where every user
-    is meant to come through the proxy with an identity header. Not
-    `load_external_proxy_config().enabled`, which also defaults to True on
-    servers deployed without any auth. The opt-out env var keeps the legacy
-    behavior.
+    is meant to come through the proxy with an identity header. The opt-out env
+    var keeps the legacy behavior.
     """
-    if load_server_config().get_nested(('auth', 'external_proxy', 'enabled'),
-                                       None) is not True:
+    if not external_proxy_explicitly_enabled():
         return False
     allow = os.environ.get(
         server_constants.EXTERNAL_PROXY_ALLOW_ANONYMOUS_ENV_VAR, '')
