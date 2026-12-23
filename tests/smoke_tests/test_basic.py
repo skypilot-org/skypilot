@@ -2202,7 +2202,9 @@ def test_kubernetes_paused_launch_tries_each_context_once():
             [
                 f'{smoke_tests_utils.SKY_API_RESTART} && sky check kubernetes',
                 # `timeout` exits with 124 if the launch does not end.
-                f'timeout 900 sky launch -y -c {name} {yaml_path} '
+                # A launch pauses only if its KUBECONFIG is the server's own.
+                f'timeout 900 env -u KUBECONFIG sky launch -y -c {name} '
+                f'{yaml_path} '
                 f'> {log_path} 2>&1; rc=$?; cat {log_path}; '
                 'echo "exit code: $rc"; [ $rc -ne 0 ] && [ $rc -ne 124 ]',
                 # One pause per context.
