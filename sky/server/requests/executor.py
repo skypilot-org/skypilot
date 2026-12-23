@@ -1202,7 +1202,8 @@ def override_request_env_and_config(
             sync_refresh=sync_refresh,
             request_name=request_name,
             client_version=getattr(request_body, 'client_version', None),
-            request_path=getattr(request_body, 'request_path', None))
+            request_path=getattr(request_body, 'request_path', None),
+            resume_state=getattr(request_body, 'resume_state', None))
         if need_role_seed:
             # After the request context is installed, so the emitted
             # access-change context carries this request's id and name rather
@@ -1560,6 +1561,11 @@ def _request_execution_wrapper(request_id: str,
             # Retried request will undergo rescheduling and a new execution,
             # clear the pid of the request.
             request_task.pid = None
+            if not isinstance(e, exceptions.ExecutionPausedError):
+                # A retry is a new attempt, not the rest of a paused one.
+                request_task.request_body.set_resume_state(None)
+            elif e.resume_state is not None:
+                request_task.request_body.set_resume_state(e.resume_state)
         # Yield control to the scheduler for uniform handling of retries.
         _restore_output()
         raise

@@ -393,6 +393,7 @@ _REQUEST_ID_KEY = 'request_id'
 _REQUEST_NAME_KEY = 'request_name'
 _CLIENT_VERSION_KEY = 'client_version'
 _REQUEST_PATH_KEY = 'request_path'
+_RESUME_STATE_KEY = 'resume_state'
 
 # The HTTP request the current code runs on behalf of, set by the server's
 # request-ID middleware. Unlike the request-context vars above it is set for
@@ -419,7 +420,8 @@ def set_request_context(client_entrypoint: Optional[str],
                         request_id: str,
                         request_name: Optional[str] = None,
                         client_version: Optional[str] = None,
-                        request_path: Optional[str] = None) -> None:
+                        request_path: Optional[str] = None,
+                        resume_state: Optional[str] = None) -> None:
     """Override the current client entrypoint and command.
 
     This is useful when we are on the SkyPilot API server side and we have a
@@ -436,6 +438,7 @@ def set_request_context(client_entrypoint: Optional[str],
     context.set_context_var(_REQUEST_NAME_KEY, request_name)
     context.set_context_var(_CLIENT_VERSION_KEY, client_version)
     context.set_context_var(_REQUEST_PATH_KEY, request_path)
+    context.set_context_var(_RESUME_STATE_KEY, resume_state)
 
 
 def clear_request_identity() -> None:
@@ -534,6 +537,14 @@ def is_in_request_context() -> bool:
     propagating to a caller that cannot reschedule it.
     """
     return context.get_context_var(_REQUEST_ID_KEY) is not None
+
+
+def get_resume_state() -> Optional[str]:
+    """Returns the state a paused run of the current request left, if any.
+
+    See ``resume_state`` of ``exceptions.ExecutionPausedError``.
+    """
+    return context.get_context_var(_RESUME_STATE_KEY)
 
 
 def get_current_request_actor() -> Optional[str]:
