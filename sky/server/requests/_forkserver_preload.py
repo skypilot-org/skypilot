@@ -21,6 +21,9 @@ by all workers and corrupt their state. Two consequences:
 """
 import gc
 
+# sky imports networkx lazily, on the first DAG a worker builds.
+import networkx  # noqa: F401  pylint: disable=unused-import
+
 # Heavy import shared by every executor worker. This is the dominant cost we
 # want the fork server to pay once on behalf of all workers.
 import sky  # noqa: F401  pylint: disable=unused-import

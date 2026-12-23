@@ -117,16 +117,75 @@ multiprocessing.set_start_method('spawn', force=True)
 EXECUTOR_START_METHOD_ENV = 'SKYPILOT_API_SERVER_EXECUTOR_START_METHOD'
 # Module preloaded into the forkserver; see _forkserver_preload.py.
 _FORKSERVER_PRELOAD = ['sky.server.requests._forkserver_preload']
+# 'fork' is not allowed: the API server is multithreaded, so a forked worker
+# could inherit a lock whose owner thread does not exist in the worker.
+_EXECUTOR_START_METHODS = ('spawn', 'forkserver')
+# How long to wait for the fork server to finish its preload.
+_FORKSERVER_READY_TIMEOUT_SECONDS = 30
+_FORKSERVER_READY_POLL_SECONDS = 0.2
 
 
-def _get_executor_mp_context() -> multiprocessing.context.BaseContext:
+def _noop() -> None:
+    pass
+
+
+def _forkserver_ready(ctx: Any, cancel_event: threading.Event) -> bool:
+    """Wait until the fork server can fork workers, by forking one process.
+
+    ``Process.start()`` blocks with no timeout until the preload is done, and
+    a worker pool calls it with the pool lock held. So call this before the
+    pool exists. Returns False if the fork server fails, is not ready in
+    _FORKSERVER_READY_TIMEOUT_SECONDS, or cancel_event is set.
+    """
+    finished = threading.Event()
+    errors: List[Exception] = []
+
+    def _probe() -> None:
+        try:
+            proc = ctx.Process(target=_noop, daemon=True)
+            proc.start()
+        except Exception as e:  # pylint: disable=broad-except
+            errors.append(e)
+            return
+        finally:
+            finished.set()
+        # The fork is all that is needed; skip the rest of the child's startup.
+        proc.kill()
+        proc.join()
+
+    threading.Thread(target=_probe, name='forkserver-probe',
+                     daemon=True).start()
+    deadline = time.monotonic() + _FORKSERVER_READY_TIMEOUT_SECONDS
+    while not finished.wait(_FORKSERVER_READY_POLL_SECONDS):
+        if cancel_event.is_set():
+            return False
+        if time.monotonic() > deadline:
+            logger.warning('The fork server was not ready in '
+                           f'{_FORKSERVER_READY_TIMEOUT_SECONDS}s; falling '
+                           'back to \'spawn\' for executor workers.')
+            return False
+    if errors:
+        logger.warning('The fork server failed to start; falling back to '
+                       '\'spawn\' for executor workers: '
+                       f'{common_utils.format_exception(errors[0])}')
+        return False
+    return True
+
+
+def _get_executor_mp_context(
+        cancel_event: threading.Event) -> multiprocessing.context.BaseContext:
     """Build the multiprocessing context for executor worker pools.
 
     Honors EXECUTOR_START_METHOD_ENV; falls back to the process-wide default
-    ('spawn') so the behavior is unchanged unless explicitly opted in.
+    ('spawn') so the behavior is unchanged unless explicitly opted in. With
+    'forkserver', blocks until the fork server is ready; setting cancel_event
+    ends the wait.
     """
     method = os.environ.get(EXECUTOR_START_METHOD_ENV, 'spawn').strip().lower()
-    supported = multiprocessing.get_all_start_methods()
+    supported = [
+        m for m in _EXECUTOR_START_METHODS
+        if m in multiprocessing.get_all_start_methods()
+    ]
     if method not in supported:
         logger.warning(
             'Unsupported executor start method %r (supported on this '
@@ -137,6 +196,8 @@ def _get_executor_mp_context() -> multiprocessing.context.BaseContext:
         # Preload sky (and plugins) into the fork server so forked workers
         # inherit them instead of re-importing on every start.
         ctx.set_forkserver_preload(_FORKSERVER_PRELOAD)
+        if not _forkserver_ready(ctx, cancel_event):
+            ctx = multiprocessing.get_context('spawn')
     return ctx
 
 
@@ -917,7 +978,7 @@ class RequestWorker:
             executor = process.BurstableExecutor(
                 garanteed_workers=self.garanteed_parallelism,
                 burst_workers=self.burstable_parallelism,
-                mp_context=_get_executor_mp_context(),
+                mp_context=_get_executor_mp_context(self._cancel_event),
                 warm_start=eager_workers_enabled(),
                 name=proc_group,
                 sigterm_handler=_gated_sigterm_handler,

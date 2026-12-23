@@ -4168,3 +4168,58 @@ def test_worker_releases_user_lock_before_backing_off(pause_harness,
     worker.process_request(pool, queue)
 
     assert events == ['release', 'wait']
+
+
+@pytest.mark.parametrize('configured,expected', [
+    (None, 'spawn'),
+    ('spawn', 'spawn'),
+    ('forkserver', 'forkserver'),
+    ('fork', 'spawn'),
+    ('bogus', 'spawn'),
+])
+def test_executor_start_method(monkeypatch, configured, expected):
+    """Only spawn and forkserver are accepted; others fall back to spawn."""
+    monkeypatch.delenv(executor.EXECUTOR_START_METHOD_ENV, raising=False)
+    if configured is not None:
+        monkeypatch.setenv(executor.EXECUTOR_START_METHOD_ENV, configured)
+    monkeypatch.setattr(executor, '_forkserver_ready',
+                        lambda ctx, cancel_event: True)
+    ctx = executor._get_executor_mp_context(threading.Event())
+    assert ctx.get_start_method() == expected
+
+
+def test_executor_start_method_forkserver_not_ready(monkeypatch):
+    monkeypatch.setenv(executor.EXECUTOR_START_METHOD_ENV, 'forkserver')
+    monkeypatch.setattr(executor, '_forkserver_ready',
+                        lambda ctx, cancel_event: False)
+    ctx = executor._get_executor_mp_context(threading.Event())
+    assert ctx.get_start_method() == 'spawn'
+
+
+def test_forkserver_ready():
+    ctx = mock.Mock()
+    assert executor._forkserver_ready(ctx, threading.Event())
+
+
+def test_forkserver_ready_start_fails():
+    ctx = mock.Mock()
+    ctx.Process.return_value.start.side_effect = EOFError('died')
+    assert not executor._forkserver_ready(ctx, threading.Event())
+
+
+@pytest.mark.parametrize('cancelled', [False, True])
+def test_forkserver_ready_preload_blocked(monkeypatch, cancelled):
+    """A blocked preload ends the wait on timeout or on cancellation."""
+    monkeypatch.setattr(executor, '_FORKSERVER_READY_POLL_SECONDS', 0.01)
+    monkeypatch.setattr(executor, '_FORKSERVER_READY_TIMEOUT_SECONDS',
+                        600 if cancelled else 0.05)
+    unblock = threading.Event()
+    ctx = mock.Mock()
+    ctx.Process.return_value.start.side_effect = unblock.wait
+    cancel_event = threading.Event()
+    if cancelled:
+        cancel_event.set()
+    try:
+        assert not executor._forkserver_ready(ctx, cancel_event)
+    finally:
+        unblock.set()
