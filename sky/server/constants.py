@@ -1,7 +1,7 @@
 """Constants for the API servers."""
 
 import os
-from typing import MutableMapping, Tuple
+from typing import MutableMapping, Optional, Tuple
 
 from sky.skylet import constants
 from sky.skylet import runtime_utils
@@ -253,6 +253,16 @@ SERVER_BLAS_THREAD_ENV_VARS: Tuple[str, ...] = (
 )
 
 
+def _parse_positive_int(value: str) -> Optional[int]:
+    """Parses a positive ASCII base-10 integer string, or returns None."""
+    stripped = value.strip()
+    if stripped.isascii() and stripped.isdigit():
+        parsed = int(stripped)
+        if parsed > 0:
+            return parsed
+    return None
+
+
 def set_default_blas_thread_env_vars(env: MutableMapping[str, str]) -> None:
     """Sets default single-threaded BLAS/OpenMP/NumExpr env vars in ``env``.
 
@@ -268,6 +278,13 @@ def set_default_blas_thread_env_vars(env: MutableMapping[str, str]) -> None:
       (along with ``NUMEXPR_MAX_THREADS`` when ``NUMEXPR_NUM_THREADS`` is
       unset) are only defaulted when ``OMP_NUM_THREADS`` is not set to a
       non-empty value.
+    - When ``OMP_NUM_THREADS`` uses OpenMP's comma-separated nesting list
+      syntax (e.g., ``'4,2'``) and ``NUMEXPR_NUM_THREADS`` is unset, NumExpr's
+      integer-only fallback would raise ``ValueError`` on import. Leaving
+      ``OMP_NUM_THREADS`` untouched, ``NUMEXPR_NUM_THREADS`` (and
+      ``NUMEXPR_MAX_THREADS`` if unset) defaults to the positive integer from
+      the first nesting level, clamped to ``NUMEXPR_MAX_THREADS`` if that
+      ceiling is already set to a positive integer.
     - When ``NUMEXPR_NUM_THREADS`` is set to a non-empty value and
       ``NUMEXPR_MAX_THREADS`` is unset, ``NUMEXPR_MAX_THREADS`` defaults to
       that value so NumExpr does not clamp or error against a lower ceiling.
@@ -280,6 +297,16 @@ def set_default_blas_thread_env_vars(env: MutableMapping[str, str]) -> None:
     if not omp_threads:
         env.setdefault('MKL_NUM_THREADS', DEFAULT_SERVER_BLAS_NUM_THREADS)
         env.setdefault('NUMEXPR_NUM_THREADS', DEFAULT_SERVER_BLAS_NUM_THREADS)
+    elif ',' in omp_threads and 'NUMEXPR_NUM_THREADS' not in env:
+        omp_first = _parse_positive_int(omp_threads.split(',', 1)[0])
+        if omp_first is not None:
+            numexpr_max = _parse_positive_int(env.get('NUMEXPR_MAX_THREADS',
+                                                      ''))
+            numexpr_default = str(
+                min(omp_first, numexpr_max
+                   ) if numexpr_max is not None else omp_first)
+            env.setdefault('NUMEXPR_NUM_THREADS', numexpr_default)
+            env.setdefault('NUMEXPR_MAX_THREADS', numexpr_default)
     env.setdefault('OMP_NUM_THREADS', DEFAULT_SERVER_BLAS_NUM_THREADS)
 
     numexpr_threads = env.get('NUMEXPR_NUM_THREADS', '').strip()
