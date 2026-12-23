@@ -2598,7 +2598,7 @@ class Resources:
                 # Update the labels with the override labels.
                 labels = new_resource_config.get('labels', None)
                 if labels is not None and override_labels is not None:
-                    labels.update(override_labels)
+                    labels = {**labels, **override_labels}
                 elif override_labels is not None:
                     labels = override_labels
                 new_resource_config['labels'] = labels
