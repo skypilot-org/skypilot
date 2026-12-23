@@ -4102,6 +4102,50 @@ def test_kubernetes_pod_failed_mount_escalation():
         smoke_tests_utils.run_one_test(test)
 
 
+@pytest.mark.kubernetes
+def test_kubernetes_pod_failure_while_launch_paused():
+    """A pod that fails while its launch is paused must fail the launch.
+
+    A launch pauses once a scheduled pod has been starting for a minute, and
+    resumes when the pod fails. The resumed launch must report that failure.
+    If it replaces the pod instead, the new pod pauses and fails the same way
+    and the launch never ends.
+    """
+    name = smoke_tests_utils.get_cluster_name()
+    task_yaml = 'tests/test_yamls/test_k8s_pod_config_failing_init_container.yaml'
+    test = smoke_tests_utils.Test(
+        'kubernetes_pod_failure_while_launch_paused',
+        [
+            # Pin the launch to a single context: the pod fails on every
+            # context, so an unpinned launch on a multi-context API server
+            # would fail over instead of ending. All three steps are no-ops on
+            # a local single-context server.
+            smoke_tests_utils.launch_cluster_for_cloud_cmd('kubernetes', name),
+            smoke_tests_utils.run_cloud_cmd_on_cluster(name, 'true'),
+            smoke_tests_utils.resolve_cloud_cmd_k8s_context_cmd(name),
+            # One attempt takes about 3 minutes. 124 is the exit code of
+            # `timeout`: the launch was still going.
+            f's=$(timeout 600 sky launch -y -c {name} '
+            f'--infra {smoke_tests_utils.cloud_cmd_landed_k8s_infra(name)} '
+            f'{smoke_tests_utils.LOW_RESOURCE_ARG} {task_yaml} 2>&1); ret=$?; '
+            f'echo "$s"; echo "launch exit code: $ret"; '
+            f'[ $ret -ne 124 ] || {{ echo "FAIL: the launch did not end"; exit 1; }}; '
+            f'[ $ret -ne 0 ] || {{ echo "FAIL: the launch succeeded"; exit 1; }}; '
+            # The launch paused, so the failure went through the resume path.
+            f'echo "$s" | grep "Pods are scheduled and starting" || '
+            f'{{ echo "FAIL: the launch never paused"; exit 1; }}',
+            # The error names the pod that failed.
+            f's=$(sky logs --provision {name} --no-follow 2>&1); echo "$s"; '
+            f'echo "$s" | grep -E "Pod .*-head failed|Failed to run init container for pod"',
+        ],
+        smoke_tests_utils.chain_teardown(
+            f'sky down -y {name}',
+            smoke_tests_utils.down_cluster_for_cloud_cmd(name)),
+        timeout=20 * 60,
+    )
+    smoke_tests_utils.run_one_test(test)
+
+
 def _remove_image_from_kind_nodes_cmd(image: str) -> str:
     """Best-effort removal of `image` from the current kind cluster's nodes.
 
