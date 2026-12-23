@@ -415,8 +415,11 @@ def _to_picklable_exception(e: Exception) -> Exception:
         pickle.loads(pickle.dumps(e))
         return e
     except Exception:  # pylint: disable=broad-except
-        return exceptions.ResourcesUnavailableError(
-            common_utils.format_exception(e))
+        message = common_utils.format_exception(e)
+        # spot_price_retry_reason() tells these errors from the others.
+        if isinstance(e, exceptions.ResourcesUnavailableError):
+            return exceptions.ResourcesUnavailableError(message)
+        return RuntimeError(message)
 
 
 class FailoverCloudErrorHandlerV1:
@@ -895,7 +898,8 @@ class RetryingVmProvisioner(object):
 
         Returns None if there is nothing to carry over.
         """
-        if not self._blocked_resources:
+        # A resumed launch can fail without blocking the resources it was on.
+        if not self._blocked_resources and not self._failover_history:
             return None
         try:
             return encoders.pickle_and_encode({

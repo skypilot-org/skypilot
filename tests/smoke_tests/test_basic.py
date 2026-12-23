@@ -2152,8 +2152,8 @@ def test_launch_create_container_config_error():
 
 
 @pytest.mark.kubernetes
-# Restarts the API server with a kubeconfig of its own.
 @pytest.mark.no_remote_server
+@pytest.mark.no_dependency  # Restarts the API server.
 def test_kubernetes_paused_launch_tries_each_context_once():
     """A launch that pauses and then fails in every context ends.
 
@@ -2211,9 +2211,12 @@ def test_kubernetes_paused_launch_tries_each_context_once():
                 # The error covers both contexts.
                 f'grep "tried 2 infra" {log_path}',
             ],
-            f'sky down -y {name}; {restore_kubeconfig}; '
-            f'export {skypilot_config.ENV_VAR_GLOBAL_CONFIG}=; '
-            f'{smoke_tests_utils.SKY_API_RESTART} && sky check kubernetes',
+            # The steps share a shell, so the restarted API server gets the
+            # original kubeconfig.
+            smoke_tests_utils.chain_teardown(
+                f'sky down -y {name}', restore_kubeconfig,
+                smoke_tests_utils.RESTORE_API_SERVER_CONFIG,
+                'sky check kubernetes'),
             env={'KUBECONFIG': kubeconfig_path},
             config_dict={'kubernetes': {
                 'allowed_contexts': contexts

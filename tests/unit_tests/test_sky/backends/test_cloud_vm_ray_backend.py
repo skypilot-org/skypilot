@@ -1580,15 +1580,41 @@ class TestPausedLaunchFailures:
     def test_nothing_failed(self):
         assert self._provisioner().dump_failures('c') is None
 
-    def test_unpicklable_error_keeps_its_message(self):
+    def test_failure_that_blocks_nothing(self):
+        """E.g. a resumed launch that fails before it provisions."""
+        provisioner = self._provisioner()
+        error = exceptions.ResourcesUnavailableError('no quota')
+        provisioner._failover_history.append(error)  # pylint: disable=protected-access
+        provisioner._resource_exceptions[self._launchable('ctx-a')] = error  # pylint: disable=protected-access
+        resumed = self._provisioner()
+        resumed.load_failures('c', provisioner.dump_failures('c'))
+        assert not resumed._blocked_resources  # pylint: disable=protected-access
+        assert [str(e) for e in resumed._failover_history] == ['no quota']  # pylint: disable=protected-access
+        (failed, reason), = resumed._resource_exceptions.items()  # pylint: disable=protected-access
+        assert failed.region == 'ctx-a'
+        assert str(reason) == 'no quota'
 
-        class LocalError(Exception):
+    @pytest.mark.parametrize('base', [
+        ValueError,
+        exceptions.ResourcesUnavailableError,
+    ])
+    def test_unpicklable_error(self, base):
+        """The copy has the message, and explains a wait like the original."""
+
+        class LocalError(base):
             pass
 
         provisioner = self._provisioner()
         provisioner.load_failures('c', self._dump(LocalError('no capacity')))
         assert len(provisioner._blocked_resources) == 1  # pylint: disable=protected-access
-        assert 'no capacity' in str(provisioner._failover_history[0])  # pylint: disable=protected-access
+        error, = provisioner._failover_history  # pylint: disable=protected-access
+        assert 'no capacity' in str(error)
+        above_cap = exceptions.SpotPriceAboveCapError('price above cap')
+        reason = exceptions.spot_price_retry_reason([above_cap, error])
+        assert reason == exceptions.spot_price_retry_reason(
+            [above_cap, LocalError('no capacity')])
+        assert (reason is None) == (base is
+                                    exceptions.ResourcesUnavailableError)
 
     @pytest.mark.parametrize('cluster_name,encoded', [
         pytest.param('c', None, id='missing'),
