@@ -147,6 +147,9 @@ def retry_transient_errors(max_retries: int = 3,
     """
 
     def is_transient_error(e: Exception) -> bool:
+        # A closed stdout (e.g. piped to `head`) is not a network error.
+        if isinstance(e, BrokenPipeError):
+            return False
         if isinstance(e, requests.exceptions.HTTPError):
             # Only server error is considered as transient.
             return e.response.status_code >= 500
