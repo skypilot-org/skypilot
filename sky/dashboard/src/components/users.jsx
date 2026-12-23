@@ -3283,11 +3283,15 @@ function ServiceAccountTokensView({
 
   // Edit dialog: the role, plus whatever sections plugins add.
   const openAccessDialog = async (token) => {
-    await checkPermissionAndAct('cannot edit service account role', () => {
-      setEditingToken(token);
-      setDraftRole(token.primaryRole);
-      setAccessError(null);
-    });
+    await checkPermissionAndAct(
+      'cannot edit service account role',
+      () => {
+        setEditingToken(token);
+        setDraftRole(token.primaryRole);
+        setAccessError(null);
+      },
+      (roleData) => canManageServiceAccountToken(roleData, token)
+    );
   };
 
   const closeAccessDialog = () => {
