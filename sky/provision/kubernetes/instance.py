@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from typing import (Any, Callable, Dict, Iterable, List, Mapping, NamedTuple,
-                    Optional, Set, Tuple, Type, TYPE_CHECKING, Union)
+                    NoReturn, Optional, Set, Tuple, Type, TYPE_CHECKING, Union)
 
 import pydantic
 
@@ -207,6 +207,11 @@ _POD_RUN_PARK_GRACE_SECONDS = 60
 # than the once-a-second in-process poll it replaces: nothing acts on the
 # result except the decision to resume.
 _POD_RUN_PARK_POLL_INTERVAL_SECONDS = 20
+# Pod annotation holding the id of the launch request that parked on the pod.
+# A parked launch resumes when one of its pods fails, and the re-run (same
+# request id) uses this to tell that failure apart from a Failed pod left by
+# an earlier launch, which it may clean up and replace.
+_LAUNCH_REQUEST_ID_ANNOTATION = 'skypilot.co/launch-request-id'
 
 # How long to wait before first probing the volumes of a pod that is not up
 # yet, and how long between probes after that. A probe costs one GET per claim,
@@ -1698,6 +1703,61 @@ def _check_init_containers(pod) -> Optional[_InitContainerProgress]:
     return running_info if running_info is not None else starting_info
 
 
+def _raise_pod_terminated(pod, cluster_name: str) -> NoReturn:
+    """Raises the provisioning error for a failed or terminating pod."""
+    # Get the reason and write to cluster events before
+    # the pod gets completely deleted from the API.
+    termination_reason = _get_pod_termination_reason(pod, cluster_name)
+    logger.warning(f'Pod {pod.metadata.name} terminated: {termination_reason}')
+    condensed = _condensed_pod_reason(pod)
+    raise config_lib.KubernetesError(
+        f'Pod {pod.metadata.name} failed: {condensed}')
+
+
+def _mark_pods_with_launch_request(pods: List[Any], namespace: str,
+                                   context: Optional[str]) -> None:
+    """Annotates pods with the current launch request id before it parks."""
+    request_id = common_utils.get_current_request_id()
+    for pod in pods:
+        annotations = pod.metadata.annotations or {}
+        if annotations.get(_LAUNCH_REQUEST_ID_ANNOTATION) == request_id:
+            continue
+        kubernetes.core_api(context).patch_namespaced_pod(
+            pod.metadata.name,
+            namespace, {
+                'metadata': {
+                    'annotations': {
+                        _LAUNCH_REQUEST_ID_ANNOTATION: request_id
+                    }
+                }
+            },
+            _request_timeout=kubernetes.API_TIMEOUT)
+
+
+def _raise_if_failed_in_this_launch(stale_pods: Mapping[str, Any],
+                                    cluster_name: str) -> None:
+    """Raises for a Failed pod that this launch request parked on.
+
+    A parked launch resumes when one of its pods fails, so that the re-run
+    raises the failure through the provisioner's teardown and failover. The
+    re-run would otherwise delete that pod as stale and create a fresh one,
+    losing the failure; if the new pod also parks before failing, the launch
+    never ends.
+
+    A Failed pod from an earlier launch request is not this launch's failure,
+    and the caller still replaces it.
+    """
+    if not common_utils.is_in_request_context():
+        # Only a launch inside a request parks and marks its pods.
+        return
+    request_id = common_utils.get_current_request_id()
+    for pod in stale_pods.values():
+        annotations = pod.metadata.annotations or {}
+        if (pod.status.phase == 'Failed' and
+                annotations.get(_LAUNCH_REQUEST_ID_ANNOTATION) == request_id):
+            _raise_pod_terminated(pod, cluster_name)
+
+
 def _inspect_pod_status(pod, context: Optional[str], namespace: str,
                         cluster_name: str) -> Tuple[bool, Optional[str]]:
     """Whether a pod is up, and if not, the reason it is still pending.
@@ -1710,19 +1770,13 @@ def _inspect_pod_status(pod, context: Optional[str], namespace: str,
     Raises:
         config_lib.KubernetesError: the pod, one of its containers, or one of
             its init containers has failed. ``PodsRunningCondition`` treats
-            this as a resume signal and lets the re-run surface it.
+            this as a resume signal and lets the re-run surface it (see
+            ``_raise_if_failed_in_this_launch``).
     """
     # Check if pod is terminated/preempted/failed (unchanged).
     if (pod.metadata.deletion_timestamp is not None or
             pod.status.phase == 'Failed'):
-        # Get the reason and write to cluster events before
-        # the pod gets completely deleted from the API.
-        termination_reason = _get_pod_termination_reason(pod, cluster_name)
-        logger.warning(
-            f'Pod {pod.metadata.name} terminated: {termination_reason}')
-        condensed = _condensed_pod_reason(pod)
-        raise config_lib.KubernetesError(
-            f'Pod {pod.metadata.name} failed: {condensed}')
+        _raise_pod_terminated(pod, cluster_name)
 
     container_statuses = pod.status.container_statuses
     # Happy path: pod Running and every container Running (unchanged).
@@ -2059,6 +2113,9 @@ def _wait_for_pods_to_run(namespace, context, cluster_name, new_pods):
     # changes (progress) or the pod starts running, so a deadline is always
     # measured from the most recent onset of a single reason.
     stalled_since: Dict[str, Tuple[Optional[str], float]] = {}
+    # Set once the API server refuses to mark the pods for a park; this wait
+    # then stays in-process rather than retrying the marks on every poll.
+    park_marking_failed = False
 
     def _raise_stalled(pod_name: str, reason: Optional[str]) -> None:
         # Re-fetch the newest event for the full kubelet message — the wait
@@ -2083,7 +2140,8 @@ def _wait_for_pods_to_run(namespace, context, cluster_name, new_pods):
             f'{minutes} minutes: {reason}{detail}. Run '
             f'`sky logs --provision {cluster_name}` for more details.')
 
-    def _maybe_park(pending_reasons_count: Dict[str, int]) -> None:
+    def _maybe_park(pods: List[Any], pending_reasons_count: Dict[str,
+                                                                 int]) -> None:
         """Release the executor worker while the pods finish starting.
 
         Every pod here is already bound to a node, so cross-context failover
@@ -2108,6 +2166,21 @@ def _wait_for_pods_to_run(namespace, context, cluster_name, new_pods):
                 os.environ.get('KUBECONFIG') != server_env.get('KUBECONFIG')):
             # The parked wait polls with the server's KUBECONFIG, not this
             # request's, so it could not see these pods.
+            return
+        nonlocal park_marking_failed
+        if park_marking_failed:
+            return
+        try:
+            _mark_pods_with_launch_request(pods, namespace, context)
+        except (kubernetes.api_exception(),
+                kubernetes.urllib3_http_error()) as e:
+            # Without the mark, the re-run could not tell a pod that fails
+            # while parked from a stale one, and would replace it. A transport
+            # error may be gone by the next poll, which tries again.
+            park_marking_failed = not _is_transport_error(e)
+            logger.warning(f'Not pausing the launch of {cluster_name}: failed '
+                           'to annotate its pods with the launch request id: '
+                           f'{common_utils.format_exception(e)}')
             return
         summary = _pending_reasons_summary(pending_reasons_count)
         reason = _parked_launch_reason(pending_reasons_count)
@@ -2265,7 +2338,7 @@ def _wait_for_pods_to_run(namespace, context, cluster_name, new_pods):
             if exempt_since is None:
                 exempt_since = now
             elif now - exempt_since >= _POD_RUN_PARK_GRACE_SECONDS:
-                _maybe_park(pending_reasons_count)
+                _maybe_park(pods_to_check, pending_reasons_count)
         else:
             exempt_since = None
 
@@ -2991,6 +3064,7 @@ def _create_pods(region: str, cluster_name: str, cluster_name_on_cloud: str,
     # block pod creation with the same name (409 AlreadyExists).
     stale_pods = kubernetes_utils.filter_pods(namespace, context, tags,
                                               ['Failed', 'Succeeded'])
+    _raise_if_failed_in_this_launch(stale_pods, cluster_name)
     if stale_pods:
         logger.info(f'Found {len(stale_pods)} pods in Failed/Succeeded '
                     f'phase: {list(stale_pods.keys())}. Deleting them.')
