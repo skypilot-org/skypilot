@@ -3621,7 +3621,8 @@ def test_cancel_logs_request(generic_cloud: str):
     name = smoke_tests_utils.get_cluster_name()
     proxy_command_pattern = '[s]sh -tt'
     if generic_cloud == 'kubernetes':
-        proxy_command_pattern = '[k]ubectl exec'
+        # The server's periodic status refresh also runs `kubectl exec`.
+        proxy_command_pattern = '[k]ubectl exec.*tail_logs'
     test = smoke_tests_utils.Test(
         'cancel_logs_request',
         [
@@ -3631,7 +3632,7 @@ def test_cancel_logs_request(generic_cloud: str):
                 cluster_status=[sky.ClusterStatus.UP],
                 timeout=smoke_tests_utils.get_timeout(generic_cloud)),
             f'sky logs {name} & pid=$!; sleep 30; kill -s TERM $pid || true; wait $pid || true',
-            # After cancelling the logs request, all the exec proxy process should be killed
+            # After cancelling the logs request, its exec proxy process should be killed
             f'sleep 10; ps aux | grep "{proxy_command_pattern}"; ! pgrep -f "{proxy_command_pattern}"'
         ],
         f'sky down -y {name} || true',
