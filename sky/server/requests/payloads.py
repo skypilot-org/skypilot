@@ -209,6 +209,10 @@ class RequestBody(BasePayload):
     # `stamp_request_body`; a client-sent value is overwritten. Relies on every
     # middleware that sets `request.state.auth_user` ensuring both first.
     authenticated: bool = False
+    # The state a paused run left for the re-run of the request; see
+    # `exceptions.ExecutionPausedError`. The re-run may unpickle it, so it is a
+    # private attribute: pydantic never fills it from client input.
+    _resume_state: Optional[str] = pydantic.PrivateAttr(default=None)
 
     def __init__(self, **data):
         data['env_vars'] = data.get('env_vars', request_body_env_vars())
@@ -253,6 +257,21 @@ class RequestBody(BasePayload):
     @property
     def user_hash(self) -> Optional[str]:
         return self.env_vars.get(constants.USER_ID_ENV_VAR)
+
+    @property
+    def resume_state(self) -> Optional[str]:
+        try:
+            return self._resume_state
+        except (AttributeError, TypeError):
+            # The body was pickled by a server without this attribute.
+            return None
+
+    def set_resume_state(self, resume_state: Optional[str]) -> None:
+        if self.__pydantic_private__ is None:
+            # The body was pickled by a server without private attributes, and
+            # pydantic 2.11.0 and 2.11.1 cannot set one on it.
+            object.__setattr__(self, '__pydantic_private__', {})
+        self._resume_state = resume_state
 
 
 class CheckBody(RequestBody):

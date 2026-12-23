@@ -13,6 +13,7 @@ from sky.client.cli import command
 from sky.clouds import cloud as sky_cloud
 from sky.clouds.cloud import CloudCapability
 from sky.utils import config_utils
+from sky.workspaces import visibility
 
 
 def strip_ansi(s: str) -> str:
@@ -620,6 +621,109 @@ class TestCheckWorkspacePermission:
     def test_skips_check_when_workspace_is_none(self, mock_check, _):
         sky_check.check(workspace=None)
         mock_check.assert_not_called()
+
+
+def test_context_details_show_display_name(monkeypatch):
+    """A configured display name is shown together with the context name."""
+    monkeypatch.setattr(sky_clouds.Kubernetes, 'existing_allowed_contexts',
+                        staticmethod(lambda: ['ctx-a', 'ctx-b']))
+    monkeypatch.setattr(sky_check.kubernetes_utils, 'get_context_display_names',
+                        lambda: {'ctx-a': 'training-prod'})
+    details = strip_ansi(
+        sky_check._format_context_details(sky_clouds.Kubernetes(),
+                                          show_details=True,
+                                          ctx2text={
+                                              'ctx-a': 'enabled.',
+                                              'ctx-b': 'enabled.'
+                                          }))
+    assert '├── training-prod (ctx-a): enabled.' in details
+    assert '└── ctx-b: enabled.' in details
+
+
+def _shadowed_context_details(monkeypatch, readable):
+    """`sky check` lines for ctx-a, labelled with the name of a context.
+
+    `readable` is the contexts the caller can read, None for all of them.
+    """
+    monkeypatch.setattr(sky_clouds.Kubernetes, 'existing_allowed_contexts',
+                        staticmethod(lambda: ['ctx-a', 'ctx-b']))
+    monkeypatch.setattr(sky_check.kubernetes_utils,
+                        'get_all_kube_context_names',
+                        lambda: ['ctx-a', 'ctx-b', 'training-prod'])
+    monkeypatch.setattr(sky_check.kubernetes_utils, 'get_context_display_names',
+                        lambda: {
+                            'ctx-a': 'training-prod',
+                            'ctx-b': 'dev'
+                        })
+    monkeypatch.setattr(visibility, 'kubernetes_contexts_for_caller',
+                        lambda: readable)
+    return strip_ansi(
+        sky_check._format_context_details(sky_clouds.Kubernetes(),
+                                          show_details=True,
+                                          ctx2text={
+                                              'ctx-a': 'enabled.',
+                                              'ctx-b': 'enabled.'
+                                          })).splitlines()
+
+
+@pytest.mark.parametrize('readable', [
+    None,
+    {'ctx-a', 'ctx-b', 'training-prod'},
+])
+def test_context_details_warn_on_shadowed_display_name(monkeypatch, readable):
+    """A display name that is another context's name gets a warning.
+
+    The caller reads that context: as an admin or off the API server
+    (None), or through a workspace.
+    """
+    lines = _shadowed_context_details(monkeypatch, readable)
+    shadowed = next(line for line in lines if '(ctx-a)' in line)
+    assert "Warning: display name 'training-prod' is also the name" in shadowed
+    assert '`--infra k8s/ctx-a`' in shadowed
+    assert 'Warning' not in next(line for line in lines if '(ctx-b)' in line)
+
+
+@pytest.mark.parametrize('readable', [{'ctx-a', 'ctx-b'}, set()])
+def test_context_details_do_not_reveal_a_hidden_shadowing_context(
+        monkeypatch, readable):
+    """No warning tells the caller of a context they cannot read."""
+    lines = _shadowed_context_details(monkeypatch, readable)
+    assert any('training-prod (ctx-a): enabled.' in line for line in lines)
+    assert not any('Warning' in line for line in lines)
+
+
+def test_context_details_without_display_names_skip_the_callers_contexts(
+        monkeypatch):
+    monkeypatch.setattr(sky_clouds.Kubernetes, 'existing_allowed_contexts',
+                        staticmethod(lambda: ['ctx-a']))
+    monkeypatch.setattr(sky_check.kubernetes_utils, 'get_context_display_names',
+                        lambda: {'ctx-other': 'dev'})
+    monkeypatch.setattr(
+        visibility, 'kubernetes_contexts_for_caller',
+        mock.Mock(side_effect=AssertionError('contexts listed')))
+    details = sky_check._format_context_details(sky_clouds.Kubernetes(),
+                                                show_details=True,
+                                                ctx2text={'ctx-a': 'enabled.'})
+    assert 'ctx-a: enabled.' in strip_ansi(details)
+
+
+@pytest.mark.parametrize('is_admin,expected', [
+    (True, None),
+    (False, {'ctx-a', 'ssh-pool'}),
+])
+def test_kubernetes_contexts_for_caller(monkeypatch, is_admin, expected):
+    monkeypatch.setattr(visibility.permission, 'caller_is_admin',
+                        lambda: is_admin)
+    monkeypatch.setattr(visibility.common_utils, 'get_current_user',
+                        lambda: models.User(id='alice', name='alice'))
+    monkeypatch.setattr(visibility.workspaces_core, 'workspaces_for_user',
+                        lambda user_id: {'ws-' + user_id: {}})
+    targets = {'kubernetes': {'ctx-a'}, 'ssh': {'ssh-pool'}}
+    monkeypatch.setattr(
+        visibility, 'visible_for_workspaces',
+        lambda workspaces, cloud: targets[cloud]
+        if workspaces == ['ws-alice'] else set())
+    assert visibility.kubernetes_contexts_for_caller() == expected
 
 
 def test_ssh_details_list_only_allowed_pools():

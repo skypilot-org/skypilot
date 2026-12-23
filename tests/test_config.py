@@ -17,6 +17,7 @@ from sqlalchemy.dialects import sqlite
 import sky
 from sky import skypilot_config
 import sky.exceptions
+from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.server import common as server_common
 from sky.server import config_db
 from sky.server import plugins
@@ -3032,6 +3033,99 @@ def test_remote_override_ignores_auto_mounts(monkeypatch, tmp_path,
                 'mount_paths': ['/s']
             }], server_mounts
         ]
+
+
+@pytest.mark.parametrize('from_loopback', [True, False])
+def test_remote_override_ignores_context_display_name(monkeypatch, tmp_path,
+                                                      from_loopback) -> None:
+    """A context's display name is the same for every user, so a remote client
+    cannot set, change or shadow one; a loopback client still can."""
+    config_path = tmp_path / 'config.yaml'
+    config_path.write_text(
+        textwrap.dedent("""\
+            kubernetes:
+              context_configs:
+                ctx1:
+                  display_name: server-label
+                ctx3:
+                  display_name: shared-label
+            """))
+    monkeypatch.setattr(skypilot_config, '_GLOBAL_CONFIG_PATH', config_path)
+    skypilot_config.reload_config()
+
+    warn = mock.patch.object(skypilot_config.logger, 'warning')
+    with warn as mock_warning, skypilot_config.override_skypilot_config(
+        {
+            'kubernetes': {
+                'context_configs': {
+                    'ctx1': {
+                        'display_name': 'their-label'
+                    },
+                    'ctx2': {
+                        'display_name': 'their-label',
+                        'provision_timeout': 456
+                    },
+                    # Same as the server's: nothing to warn about.
+                    'ctx3': {
+                        'display_name': 'shared-label'
+                    },
+                },
+            }
+        },
+            from_loopback=from_loopback):
+        got = kubernetes_utils.get_context_display_names()
+        assert skypilot_config.get_effective_region_config(
+            cloud='kubernetes', region='ctx2',
+            keys=('provision_timeout',)) == 456
+    warned = ' '.join(str(c) for c in mock_warning.call_args_list)
+    if from_loopback:
+        assert got == {
+            'ctx1': 'their-label',
+            'ctx2': 'their-label',
+            'ctx3': 'shared-label'
+        }
+        assert 'display_name' not in warned
+    else:
+        assert got == {'ctx1': 'server-label', 'ctx3': 'shared-label'}
+        # The user is told their labels were ignored.
+        assert 'kubernetes.context_configs.ctx1.display_name' in warned
+        assert 'kubernetes.context_configs.ctx2.display_name' in warned
+        assert 'ctx3' not in warned
+
+
+def test_task_config_cannot_set_context_display_name(monkeypatch,
+                                                     tmp_path) -> None:
+    """A task's `config:` overrides do not reach the display names."""
+    config_path = tmp_path / 'config.yaml'
+    config_path.write_text(
+        textwrap.dedent("""\
+            kubernetes:
+              context_configs:
+                ctx1:
+                  display_name: server-label
+            """))
+    monkeypatch.setattr(skypilot_config, '_GLOBAL_CONFIG_PATH', config_path)
+    skypilot_config.reload_config()
+
+    assert ('kubernetes',
+            'context_configs') not in constants.OVERRIDEABLE_CONFIG_KEYS_IN_TASK
+    overrides = {
+        'kubernetes': {
+            'context_configs': {
+                'ctx1': {
+                    'display_name': 'their-label'
+                }
+            }
+        }
+    }
+    # Reading a key with task overrides is refused unless it is overrideable.
+    with pytest.raises(ValueError):
+        skypilot_config.get_nested(('kubernetes', 'context_configs'), {},
+                                   override_configs=overrides)
+    resources = sky.Resources(infra='k8s/ctx1',
+                              _cluster_config_overrides=overrides)
+    assert kubernetes_utils.get_region_display_name(
+        resources.cloud, resources.region) == 'server-label'
 
 
 @pytest.mark.parametrize(

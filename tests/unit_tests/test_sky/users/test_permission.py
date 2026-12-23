@@ -958,7 +958,7 @@ class TestPermissionService:
 
         # Viewer attempting to delete a token they own:
         assert service.check_service_account_token_permission(
-            'viewer-bob', 'viewer-bob', 'delete') is False
+            'viewer-bob', 'viewer-bob', 'delete', 'sa-1') is False
 
     def test_sa_token_permission_user_can_manage_own(self):
         """Regular user can still manage their own SA tokens."""
@@ -966,7 +966,7 @@ class TestPermissionService:
         service.get_user_roles = mock.Mock(return_value=['user'])
 
         assert service.check_service_account_token_permission(
-            'alice', 'alice', 'delete') is True
+            'alice', 'alice', 'delete', 'sa-1') is True
 
     def test_sa_token_permission_admin_can_manage_others(self):
         """Admins can manage anyone's tokens."""
@@ -974,7 +974,7 @@ class TestPermissionService:
         service.get_user_roles = mock.Mock(return_value=['admin'])
 
         assert service.check_service_account_token_permission(
-            'eve', 'someone-else', 'delete') is True
+            'eve', 'someone-else', 'delete', 'sa-1') is True
 
     def test_sa_token_permission_admin_wins_over_viewer(self):
         """A user holding both admin and viewer can manage any token."""
@@ -983,7 +983,26 @@ class TestPermissionService:
 
         # Without admin precedence, the viewer rule would deny this.
         assert service.check_service_account_token_permission(
-            'dual', 'someone-else', 'delete') is True
+            'dual', 'someone-else', 'delete', 'sa-1') is True
+
+    @pytest.mark.parametrize('account_roles,allowed', [
+        (['admin'], False),
+        (['admin', 'viewer'], False),
+        (['user'], True),
+        (['viewer'], True),
+    ])
+    def test_sa_token_permission_owner_outranked_by_account(
+            self, account_roles, allowed):
+        """An owner cannot manage their account once it outranks them."""
+        service = permission.PermissionService()
+        roles = {'alice': ['user'], 'sa-1': account_roles}
+        service.get_user_roles = mock.Mock(side_effect=roles.get)
+
+        for action in ('delete', 'update'):
+            assert service.check_service_account_token_permission(
+                'alice', 'alice', action, 'sa-1') is allowed
+        assert service.check_service_account_token_permission(
+            'alice', 'alice', 'view', 'sa-1') is True
 
 
 @pytest.mark.usefixtures("reset_permission_singleton", "cleanup_env_vars")

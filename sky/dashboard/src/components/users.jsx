@@ -26,6 +26,11 @@ import {
   getServiceAccountTokens,
   getServiceAccountTokensPaginated,
   isServiceAccountTokensPaginationAvailable,
+  deleteServiceAccountToken,
+  effectiveRole,
+  roleOutranks,
+  serviceAccountsCreatedBy,
+  serviceAccountsAboveRole,
 } from '@/data/connectors/users';
 import { getClusters } from '@/data/connectors/clusters';
 import { getManagedJobs } from '@/data/connectors/jobs';
@@ -86,6 +91,7 @@ import {
   BatchRoleDialog,
   BatchAddToWorkspacesDialog,
   BatchRemoveFromWorkspacesDialog,
+  ServiceAccountsAboveRoleNotice,
 } from '@/components/users-batch-dialogs';
 import { PluginSlot } from '@/plugins/PluginSlot';
 import { PluginWrapperSlot } from '@/plugins/PluginWrapperSlot';
@@ -343,12 +349,29 @@ const SuccessDisplay = ({ message, onDismiss }) => {
 };
 
 // Mirrors check_service_account_token_permission on the server: admins can
-// manage any token, other users only their own, and viewers none.
+// manage any token, other users only their own that do not outrank them, and
+// viewers none.
 export function canManageServiceAccountToken(roleData, token) {
   if (!roleData || !token) return false;
   if (roleData.role === 'admin') return true;
-  return roleData.role !== 'viewer' && token.creator_user_hash === roleData.id;
+  return (
+    roleData.role !== 'viewer' &&
+    token.creator_user_hash === roleData.id &&
+    !roleOutranks(effectiveRole(token.service_account_roles), roleData.role)
+  );
 }
+
+// A token that acts as its creator (a managed job's, for one) has the
+// creator's own role. The server refuses to update it (update-role answers 400).
+export function tokenActsAsCreator(token) {
+  return (
+    Boolean(token?.service_account_user_id) &&
+    token.service_account_user_id === token.creator_user_hash
+  );
+}
+
+const SERVICE_ACCOUNT_ABOVE_YOU =
+  "This service account's role is higher than yours. Ask an admin.";
 
 // The server lets any non-viewer create a service account, but only admins
 // can grant the admin role (see _check_role_grantable).
@@ -401,6 +424,14 @@ export function Users() {
   const [userToDelete, setUserToDelete] = useState(null);
   const [deleteError, setDeleteError] = useState(null);
   const [deleteLoading, setDeleteLoading] = useState(false);
+  // Service accounts the user to delete created (null while loading), and
+  // the token ids checked for deletion with them.
+  const [deleteServiceAccounts, setDeleteServiceAccounts] = useState([]);
+  const [checkedServiceAccounts, setCheckedServiceAccounts] = useState(
+    new Set()
+  );
+  const deletingSelf =
+    Boolean(userToDelete) && userToDelete.userId === userRoleCache?.id;
   const [createSuccess, setCreateSuccess] = useState(null);
   const [createError, setCreateError] = useState(null);
   const [basicAuthEnabled, setBasicAuthEnabled] = useState(undefined);
@@ -711,7 +742,20 @@ export function Users() {
     trackUserAction('delete');
     checkPermissionAndAct('cannot delete users', () => {
       setUserToDelete(user);
+      setCheckedServiceAccounts(new Set());
       setShowDeleteConfirmDialog(true);
+      if (!serviceAccountTokenEnabled) {
+        setDeleteServiceAccounts([]);
+        return;
+      }
+      setDeleteServiceAccounts(null);
+      getServiceAccountTokens()
+        .then((tokens) =>
+          setDeleteServiceAccounts(
+            serviceAccountsCreatedBy(tokens, [user.userId])
+          )
+        )
+        .catch(() => setDeleteServiceAccounts([]));
     });
   };
 
@@ -727,9 +771,28 @@ export function Users() {
         const errorData = await response.json();
         throw new Error(errorData.detail || 'Failed to delete user');
       }
+      // The user is gone either way; a service account that cannot be
+      // deleted (e.g. it owns active resources) is reported on its own.
+      const notDeleted = [];
+      for (const sa of deleteServiceAccounts || []) {
+        if (!checkedServiceAccounts.has(sa.token_id)) continue;
+        try {
+          await deleteServiceAccountToken(sa.token_id);
+        } catch (e) {
+          notDeleted.push(`${sa.service_account_name}: ${e.message}`);
+        }
+      }
       setCreateSuccess(
         `User "${userToDelete.usernameDisplay}" deleted successfully!`
       );
+      if (notDeleted.length > 0) {
+        setCreateError(
+          new Error(
+            `These service accounts of "${userToDelete.usernameDisplay}" ` +
+              `were not deleted:\n${notDeleted.join('\n')}`
+          )
+        );
+      }
       setShowDeleteConfirmDialog(false);
       setUserToDelete(null);
       handleRefresh();
@@ -1455,6 +1518,60 @@ export function Users() {
             </DialogDescription>
           </DialogHeader>
 
+          {deleteServiceAccounts?.length !== 0 && (
+            <div className="flex flex-col gap-4 py-4">
+              {deleteServiceAccounts === null && (
+                <div className="text-sm text-content-tertiary">
+                  Loading service accounts...
+                </div>
+              )}
+              {deleteServiceAccounts?.length > 0 && (
+                <div
+                  className="border border-amber-line rounded-md text-sm"
+                  data-testid="delete-user-service-accounts"
+                >
+                  <div className="px-3 py-2 text-amber-fg-stronger border-b border-amber-line bg-amber-tint">
+                    Service accounts this user created keep working after the
+                    user is deleted.{' '}
+                    {deletingSelf
+                      ? 'You cannot delete them here, since you are deleting ' +
+                        'yourself: delete them under Service Accounts first, or ' +
+                        'ask another admin.'
+                      : 'Check the ones to delete too.'}
+                  </div>
+                  <div className="max-h-40 overflow-y-auto divide-y divide-line-subtle">
+                    {deleteServiceAccounts.map((sa) => (
+                      <label
+                        key={sa.token_id}
+                        className="flex items-center gap-2 px-3 py-1.5 cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checkedServiceAccounts.has(sa.token_id)}
+                          // Deleting yourself ends your login before these run.
+                          disabled={deleteLoading || deletingSelf}
+                          onChange={(e) => {
+                            const next = new Set(checkedServiceAccounts);
+                            if (e.target.checked) next.add(sa.token_id);
+                            else next.delete(sa.token_id);
+                            setCheckedServiceAccounts(next);
+                          }}
+                        />
+                        <span className="truncate">
+                          {sa.service_account_name}
+                          <span className="text-content-faint">
+                            {' '}
+                            ({effectiveRole(sa.service_account_roles)})
+                          </span>
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           <DialogFooter>
             <Button
               variant="outline"
@@ -1466,7 +1583,7 @@ export function Users() {
             <Button
               variant="destructive"
               onClick={handleDeleteUserConfirm}
-              disabled={deleteLoading}
+              disabled={deleteLoading || deleteServiceAccounts === null}
             >
               {deleteLoading ? 'Deleting...' : 'Delete'}
             </Button>
@@ -1505,6 +1622,8 @@ function UsersTable({
   });
   const [editingUserId, setEditingUserId] = useState(null);
   const [currentEditingRole, setCurrentEditingRole] = useState('');
+  // A role change waiting for confirmation: { userId, role, accounts, resolve }.
+  const [roleChangeConfirm, setRoleChangeConfirm] = useState(null);
 
   // Multi-select state for batch operations on users.
   // Only enabled when the current user is an admin (the checkbox column is
@@ -2163,9 +2282,34 @@ function UsersTable({
       setCreateError(new Error('User ID or role is missing.'));
       return;
     }
+    if (await confirmRoleChange(userId, currentEditingRole)) {
+      await saveRole(userId, currentEditingRole);
+    } else {
+      handleCancelEdit();
+    }
+  };
+
+  // Service accounts above the new role keep it: let the admin review them.
+  // Resolves true to go ahead, false if cancelled. Plugin role cells go
+  // through this too.
+  const confirmRoleChange = async (userId, role) => {
+    const tokens = await getServiceAccountTokens().catch(() => []);
+    const accounts = serviceAccountsAboveRole(tokens, [userId], role);
+    if (accounts.length === 0) return true;
+    return new Promise((resolve) =>
+      setRoleChangeConfirm({ userId, role, accounts, resolve })
+    );
+  };
+
+  const closeRoleChangeConfirm = (confirmed) => {
+    roleChangeConfirm?.resolve(confirmed);
+    setRoleChangeConfirm(null);
+  };
+
+  const saveRole = async (userId, role) => {
     setIsLoading(true); // Or use parent setLoading
     try {
-      await updateUserRole(userId, currentEditingRole);
+      await updateUserRole(userId, role);
       handleCancelEdit(); // Exit edit mode
     } catch (error) {
       console.error('Failed to update user role:', error);
@@ -2596,8 +2740,11 @@ function UsersTable({
                             user,
                             canEdit:
                               currentUserRole === 'admin' && !isSystemUser,
-                            setBaseRole: (role) =>
-                              updateUserRole(user.userId, role),
+                            setBaseRole: async (role) => {
+                              if (await confirmRoleChange(user.userId, role)) {
+                                await updateUserRole(user.userId, role);
+                              }
+                            },
                           }}
                         >
                           <div className="flex items-center gap-2">
@@ -2813,6 +2960,44 @@ function UsersTable({
           </Table>
         </div>
       </Card>
+      <Dialog
+        open={roleChangeConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open) closeRoleChangeConfirm(false);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Change role</DialogTitle>
+            <DialogDescription>
+              Change this user&apos;s role to &quot;{roleChangeConfirm?.role}
+              &quot;?
+            </DialogDescription>
+          </DialogHeader>
+          {roleChangeConfirm?.accounts?.length > 0 && (
+            <div className="flex flex-col gap-4 py-4">
+              <ServiceAccountsAboveRoleNotice
+                accounts={roleChangeConfirm.accounts}
+                role={roleChangeConfirm.role || ''}
+              />
+            </div>
+          )}
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => closeRoleChangeConfirm(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              onClick={() => closeRoleChangeConfirm(true)}
+              className="bg-sky-solid text-white hover:bg-sky-solid-hover"
+            >
+              Change role
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       {bulkDialog === 'role' && (
         <BatchRoleDialog
           open={bulkDialog === 'role'}
@@ -2964,6 +3149,10 @@ function ServiceAccountTokensView({
     };
   }, [showCreateDialog, userRoleCache?.role]);
 
+  // Viewers manage no tokens, so they get no action buttons at all.
+  const showServiceAccountActions =
+    Boolean(userRoleCache) && userRoleCache.role !== 'viewer';
+
   // Fetch tokens and related data
   const fetchTokensAndCounts = useCallback(
     async (forceRefresh = false) => {
@@ -3094,11 +3283,15 @@ function ServiceAccountTokensView({
 
   // Edit dialog: the role, plus whatever sections plugins add.
   const openAccessDialog = async (token) => {
-    await checkPermissionAndAct('cannot edit service account role', () => {
-      setEditingToken(token);
-      setDraftRole(token.primaryRole);
-      setAccessError(null);
-    });
+    await checkPermissionAndAct(
+      'cannot edit service account role',
+      () => {
+        setEditingToken(token);
+        setDraftRole(token.primaryRole);
+        setAccessError(null);
+      },
+      (roleData) => canManageServiceAccountToken(roleData, token)
+    );
   };
 
   const closeAccessDialog = () => {
@@ -3393,9 +3586,7 @@ function ServiceAccountTokensView({
                     <TableCell className="truncate">
                       <div className="flex items-center gap-2">
                         <span className="capitalize">{token.primaryRole}</span>
-                        {/* Only show the edit button to admins and the owner */}
-                        {(userRoleCache?.role === 'admin' ||
-                          token.creator_user_hash === userRoleCache?.id) && (
+                        {canManageServiceAccountToken(userRoleCache, token) ? (
                           <button
                             onClick={() => openAccessDialog(token)}
                             className="text-blue-fg hover:text-blue-fg-strong p-1"
@@ -3403,6 +3594,16 @@ function ServiceAccountTokensView({
                           >
                             <PenIcon className="h-3 w-3" />
                           </button>
+                        ) : (
+                          showServiceAccountActions && (
+                            <button
+                              disabled
+                              className="text-content-faintest cursor-not-allowed p-1"
+                              title={SERVICE_ACCOUNT_ABOVE_YOU}
+                            >
+                              <PenIcon className="h-3 w-3" />
+                            </button>
+                          )
                         )}
                       </div>
                       <PluginSlot
@@ -3506,8 +3707,8 @@ function ServiceAccountTokensView({
                     </TableCell>
                     <TableCell>
                       <div className="flex items-center space-x-2">
-                        {/* Show rotate button only if the user can manage this token */}
-                        {canManageServiceAccountToken(userRoleCache, token) && (
+                        {/* Greyed out when the account outranks a non-admin creator */}
+                        {canManageServiceAccountToken(userRoleCache, token) ? (
                           <CustomTooltip
                             content={`Rotate token`}
                             className="capitalize text-sm text-muted-foreground"
@@ -3532,9 +3733,18 @@ function ServiceAccountTokensView({
                               <RotateCwIcon className="h-4 w-4" />
                             </button>
                           </CustomTooltip>
+                        ) : (
+                          showServiceAccountActions && (
+                            <button
+                              disabled
+                              className="text-content-faintest cursor-not-allowed inline-flex items-center"
+                              title={SERVICE_ACCOUNT_ABOVE_YOU}
+                            >
+                              <RotateCwIcon className="h-4 w-4" />
+                            </button>
+                          )
                         )}
-                        {/* Show delete button only if the user can manage this token */}
-                        {canManageServiceAccountToken(userRoleCache, token) && (
+                        {canManageServiceAccountToken(userRoleCache, token) ? (
                           <Tooltip
                             content={`Delete ${token.token_name}`}
                             className="capitalize text-sm text-muted-foreground"
@@ -3559,6 +3769,16 @@ function ServiceAccountTokensView({
                               <Trash2Icon className="h-4 w-4" />
                             </button>
                           </Tooltip>
+                        ) : (
+                          showServiceAccountActions && (
+                            <button
+                              disabled
+                              className="text-content-faintest cursor-not-allowed inline-flex items-center"
+                              title={SERVICE_ACCOUNT_ABOVE_YOU}
+                            >
+                              <Trash2Icon className="h-4 w-4" />
+                            </button>
+                          )
                         )}
                       </div>
                     </TableCell>
@@ -3802,26 +4022,38 @@ function ServiceAccountTokensView({
           <div className="flex flex-col gap-4 py-2">
             <div className="grid gap-2">
               <label
-                htmlFor="edit-sa-role-select"
+                htmlFor={
+                  tokenActsAsCreator(editingToken)
+                    ? undefined
+                    : 'edit-sa-role-select'
+                }
                 className="text-sm font-medium text-content"
               >
                 Role
               </label>
-              <Select value={draftRole} onValueChange={setDraftRole}>
-                <SelectTrigger
-                  id="edit-sa-role-select"
-                  className="w-full focus:ring-0 focus:ring-offset-0"
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {editableRoles.map((role) => (
-                    <SelectItem key={role} value={role}>
-                      {SERVICE_ACCOUNT_ROLE_LABELS[role]}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              {tokenActsAsCreator(editingToken) ? (
+                <p className="text-sm text-content-secondary">
+                  <span className="capitalize">{editingToken.primaryRole}</span>
+                  . This token acts as {editingToken.creator_name}. Change their
+                  role on the Users tab.
+                </p>
+              ) : (
+                <Select value={draftRole} onValueChange={setDraftRole}>
+                  <SelectTrigger
+                    id="edit-sa-role-select"
+                    className="w-full focus:ring-0 focus:ring-offset-0"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {editableRoles.map((role) => (
+                      <SelectItem key={role} value={role}>
+                        {SERVICE_ACCOUNT_ROLE_LABELS[role]}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
             </div>
             {editingToken && (
               <PluginSlot

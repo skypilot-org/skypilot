@@ -1,15 +1,17 @@
 """Kubernetes instance provisioning."""
+import asyncio
 import contextvars
 import copy
 import datetime
 import functools
 import json
+import os
 import re
 import sys
 import threading
 import time
 from typing import (Any, Callable, Dict, Iterable, List, Mapping, NamedTuple,
-                    Optional, Set, Tuple, Type, TYPE_CHECKING, Union)
+                    NoReturn, Optional, Set, Tuple, Type, TYPE_CHECKING, Union)
 
 import pydantic
 
@@ -31,6 +33,7 @@ from sky.provision.kubernetes import reads
 from sky.provision.kubernetes import registry_secret
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.provision.kubernetes import volume
+from sky.server import clean_env as clean_env_module
 from sky.utils import command_runner
 from sky.utils import common_utils
 from sky.utils import config_utils
@@ -191,6 +194,24 @@ _STALL_EXEMPT_PENDING_REASONS = frozenset(
 # not going to resolve. Without this deadline such a pod hangs the launch
 # forever behind a 'Launching' spinner, with no error, ever.
 _POD_RUN_STALL_TIMEOUT_SECONDS = 600
+
+# How long every expected pod must have been continuously scheduled, not
+# running, and pending only on a stall-exempt reason before the launch parks
+# itself (see _maybe_park in _wait_for_pods_to_run). Short, because the
+# whole point is to stop holding an executor worker through a multi-minute
+# image pull; long enough that an ordinary fast start never pays the cost
+# of a park/resume round trip.
+_POD_RUN_PARK_GRACE_SECONDS = 60
+# How often the parked launch re-checks its pods from the scheduler's monitor
+# thread, and the fallback wait if that check cannot run at all. Far slower
+# than the once-a-second in-process poll it replaces: nothing acts on the
+# result except the decision to resume.
+_POD_RUN_PARK_POLL_INTERVAL_SECONDS = 20
+# Pod annotation holding the id of the launch request that parked on the pod.
+# A parked launch resumes when one of its pods fails, and the re-run (same
+# request id) uses this to tell that failure apart from a Failed pod left by
+# an earlier launch, which it may clean up and replace.
+_LAUNCH_REQUEST_ID_ANNOTATION = 'skypilot.co/launch-request-id'
 
 # How long to wait before first probing the volumes of a pod that is not up
 # yet, and how long between probes after that. A probe costs one GET per claim,
@@ -1620,6 +1641,458 @@ def _stall_timeout_seconds(reason: Optional[str]) -> int:
     return _POD_RUN_STALL_TIMEOUT_SECONDS
 
 
+def _pending_reasons_summary(pending_reasons_count: Dict[str, int]) -> str:
+    """E.g. '1 pod(s) pending due to Pulling, 2 pod(s) pending due to X'."""
+    return ', '.join(f'{count} pod(s) pending due to {reason}'
+                     for reason, count in sorted(pending_reasons_count.items()))
+
+
+def _parked_launch_reason(pending_reasons_count: Dict[str, int]) -> str:
+    """Why a launch parked by ``_wait_for_pods_to_run`` is still waiting."""
+    return ('Pods are scheduled and starting '
+            f'({_pending_reasons_summary(pending_reasons_count)}).')
+
+
+def _check_init_containers(pod) -> Optional[_InitContainerProgress]:
+    """Check init containers for errors and return the one holding up pod
+    initialization.
+
+    Returns the first init container that is running, else the first one
+    the kubelet is still creating (pulling its image), else None -- no
+    init container accounts for the pod being uninitialized.
+    Raises KubernetesError if any init container failed.
+    """
+    init_statuses = pod.status.init_container_statuses
+    total = len(init_statuses)
+    running_info: Optional[_InitContainerProgress] = None
+    starting_info: Optional[_InitContainerProgress] = None
+    for idx, init_status in enumerate(init_statuses):
+        init_terminated = init_status.state.terminated
+        if init_terminated:
+            if init_terminated.exit_code != 0:
+                msg = init_terminated.message if (
+                    init_terminated.message) else str(init_terminated)
+                raise config_lib.KubernetesError(
+                    'Failed to run init container for pod '
+                    f'{pod.metadata.name}. Error details: {msg}.')
+            continue
+        if (init_status.state.running is not None and running_info is None):
+            running_info = _InitContainerProgress(init_status.name, idx + 1,
+                                                  total, True)
+        init_waiting = init_status.state.waiting
+        if init_waiting is not None:
+            if init_waiting.reason in ('ContainerCreating', 'PodInitializing'):
+                # The kubelet is creating it -- most often pulling its
+                # image, which is legitimately slow. Recorded so the
+                # no-progress deadline does not mistake it for a stall.
+                if starting_info is None:
+                    starting_info = _InitContainerProgress(
+                        init_status.name, idx + 1, total, False)
+            else:
+                # TODO(romilb): There may be more states to check for. Add
+                #  them as needed.
+                msg = init_waiting.message if (
+                    init_waiting.message) else str(init_waiting)
+                unmasked = _unmask_crashloopbackoff_reason(init_status)
+                reason_text = (unmasked if unmasked is not None else
+                               (init_waiting.reason or 'Unknown'))
+                raise config_lib.KubernetesError(
+                    f'Failed to create init container for pod '
+                    f'{pod.metadata.name}. Error details: '
+                    f'{reason_text}: {msg}.')
+    return running_info if running_info is not None else starting_info
+
+
+def _raise_pod_terminated(pod, cluster_name: str) -> NoReturn:
+    """Raises the provisioning error for a failed or terminating pod."""
+    # Get the reason and write to cluster events before
+    # the pod gets completely deleted from the API.
+    termination_reason = _get_pod_termination_reason(pod, cluster_name)
+    logger.warning(f'Pod {pod.metadata.name} terminated: {termination_reason}')
+    condensed = _condensed_pod_reason(pod)
+    raise config_lib.KubernetesError(
+        f'Pod {pod.metadata.name} failed: {condensed}')
+
+
+def _mark_pods_with_launch_request(pods: List[Any], namespace: str,
+                                   context: Optional[str]) -> None:
+    """Annotates pods with the current launch request id before it parks."""
+    request_id = common_utils.get_current_request_id()
+    for pod in pods:
+        annotations = pod.metadata.annotations or {}
+        if annotations.get(_LAUNCH_REQUEST_ID_ANNOTATION) == request_id:
+            continue
+        kubernetes.core_api(context).patch_namespaced_pod(
+            pod.metadata.name,
+            namespace, {
+                'metadata': {
+                    'annotations': {
+                        _LAUNCH_REQUEST_ID_ANNOTATION: request_id
+                    }
+                }
+            },
+            _request_timeout=kubernetes.API_TIMEOUT)
+
+
+def _raise_if_failed_in_this_launch(stale_pods: Mapping[str, Any],
+                                    cluster_name: str) -> None:
+    """Raises for a Failed pod that this launch request parked on.
+
+    A parked launch resumes when one of its pods fails, so that the re-run
+    raises the failure through the provisioner's teardown and failover. The
+    re-run would otherwise delete that pod as stale and create a fresh one,
+    losing the failure; if the new pod also parks before failing, the launch
+    never ends.
+
+    A Failed pod from an earlier launch request is not this launch's failure,
+    and the caller still replaces it.
+    """
+    if not common_utils.is_in_request_context():
+        # Only a launch inside a request parks and marks its pods.
+        return
+    request_id = common_utils.get_current_request_id()
+    for pod in stale_pods.values():
+        annotations = pod.metadata.annotations or {}
+        if (pod.status.phase == 'Failed' and
+                annotations.get(_LAUNCH_REQUEST_ID_ANNOTATION) == request_id):
+            _raise_pod_terminated(pod, cluster_name)
+
+
+def _inspect_pod_status(pod, context: Optional[str], namespace: str,
+                        cluster_name: str) -> Tuple[bool, Optional[str]]:
+    """Whether a pod is up, and if not, the reason it is still pending.
+
+    Module-level rather than a closure of ``_wait_for_pods_to_run`` because
+    ``PodsRunningCondition`` re-uses it while the launch is parked: the
+    decision to stay parked is the same "is this pod still doing legitimately
+    slow work" judgement the wait loop makes, and two copies of it would drift.
+
+    Raises:
+        config_lib.KubernetesError: the pod, one of its containers, or one of
+            its init containers has failed. ``PodsRunningCondition`` treats
+            this as a resume signal and lets the re-run surface it (see
+            ``_raise_if_failed_in_this_launch``).
+    """
+    # Check if pod is terminated/preempted/failed (unchanged).
+    if (pod.metadata.deletion_timestamp is not None or
+            pod.status.phase == 'Failed'):
+        _raise_pod_terminated(pod, cluster_name)
+
+    container_statuses = pod.status.container_statuses
+    # Happy path: pod Running and every container Running (unchanged).
+    if (pod.status.phase == 'Running' and container_statuses is not None and
+            all(container.state.running for container in container_statuses)):
+        return True, None
+
+    # Tier 1: container-status sweep. Computed once, consumed in both
+    # branches below.
+    container_reason = _get_pod_pending_reason_from_container_status(pod)
+
+    if pod.status.phase == 'Pending':
+        # Today's raise block -- control flow preserved, message enriched
+        # via _unmask_crashloopbackoff_reason when the waiting state is
+        # CrashLoopBackOff. msg body (waiting.message) is always preserved.
+        init_reason: Optional[str] = None
+        # Whether init_reason is an assumption about what the kubelet is
+        # doing rather than something it reported -- see below.
+        init_reason_is_assumed = False
+        if container_statuses is not None:
+            for container_status in container_statuses:
+                if not container_status.state:
+                    continue
+                waiting = container_status.state.waiting
+                if waiting is not None:
+                    if waiting.reason == 'PodInitializing':
+                        # PodInitializing with no init container running or
+                        # being created means they have all terminated
+                        # successfully and the kubelet is on to the main
+                        # containers. That is not a stuck pod: whenever a pod
+                        # has init containers, the kubelet reports its main
+                        # containers as 'PodInitializing' instead of
+                        # 'ContainerCreating' for the whole of their own image
+                        # pull, and only moves off it once the container is
+                        # created. So it is the same state a pod without init
+                        # containers shows as 'ContainerCreating', and gets the
+                        # same handling by leaving init_reason unset: the
+                        # events tier below reports a live 'Pulling', or a live
+                        # Warning that the no-progress deadline bounds, and
+                        # 'container creation' is the exempt fallback.
+                        init_progress = _check_init_containers(pod)
+                        if init_progress is not None:
+                            verb = ('running'
+                                    if init_progress.running else 'starting')
+                            init_reason = (f'{_INIT_CONTAINER_REASON_PREFIX}'
+                                           f'{init_progress.name!r} {verb} '
+                                           f'({init_progress.position}/'
+                                           f'{init_progress.total})')
+                            init_reason_is_assumed = (not init_progress.running)
+                    elif waiting.reason != 'ContainerCreating':
+                        msg = waiting.message if (
+                            waiting.message) else str(waiting)
+                        unmasked = _unmask_crashloopbackoff_reason(
+                            container_status)
+                        reason_text = (unmasked if unmasked is not None else
+                                       (waiting.reason or 'Unknown'))
+                        raise config_lib.KubernetesError(
+                            f'{reason_text}: {msg}')
+                terminated = container_status.state.terminated
+                if terminated is not None and terminated.exit_code != 0:
+                    reason_str = (terminated.reason if terminated.reason else
+                                  f'exit({terminated.exit_code})')
+                    raise config_lib.KubernetesError(
+                        f'Container in pod {pod.metadata.name} '
+                        f'terminated with error while pod is still '
+                        f'pending: {reason_str}. Run '
+                        f'`sky logs --provision {cluster_name}` '
+                        'for more details.')
+
+        # Init container reason wins over all event-based reasons,
+        # since events can retain stale "Pulling image" entries long
+        # after the pull completed.  Otherwise, Tier 1 (container
+        # status) wins; fall back to Tier 2/3 events.
+        reason: Optional[str] = init_reason or container_reason
+        event_message: Optional[str] = None
+        if reason is None:
+            pending_reason = _get_pod_pending_reason(context, namespace,
+                                                     pod.metadata.name)
+            if pending_reason is not None:
+                reason, event_message = pending_reason
+        elif init_reason_is_assumed:
+            # 'init container ... starting' says only that the kubelet has
+            # not started the container yet; that this is legitimately slow
+            # work (an image pull of its own) is an assumption, and it is
+            # the assumption that makes the reason stall-exempt. The same
+            # state is what a pod shows when the kubelet cannot get as far
+            # as starting the container at all -- a sandbox it cannot
+            # create, a volume it cannot mount -- which is reported only
+            # through events. So let a live Warning, one the pod has not
+            # already moved past, replace the assumption: it is both the
+            # truer reason and, unlike the init label, bounded by the
+            # no-progress deadline. An allow-listed Normal is not consulted
+            # -- it is exempt either way, and the init label names which
+            # container the pod is waiting on.
+            pending_reason = _get_pod_pending_reason(context,
+                                                     namespace,
+                                                     pod.metadata.name,
+                                                     warnings_only=True)
+            if pending_reason is not None:
+                reason, event_message = pending_reason
+        if reason is None and _pod_is_scheduled(pod):
+            # A freshly-bound pod that the kubelet has not picked up yet
+            # (and the uninformative 'ContainerCreating' state) has no
+            # container-status reason and no event yet. Default to
+            # 'container creation' so the launch spinner shows useful
+            # detail (e.g. 'Launching (1 pod(s) pending due to container
+            # creation)') instead of a bare 'Launching'. Gate on
+            # _pod_is_scheduled so an unbound pod still waiting for
+            # capacity is not mislabeled as creating a container.
+            reason = _CONTAINER_CREATION_REASON
+        if reason is not None:
+            log_msg = f'Pod {pod.metadata.name} is pending: {reason}'
+            if event_message:
+                log_msg += f': {event_message}'
+            logger.debug(log_msg)
+        return False, reason
+
+    # phase == 'Running' but not all containers running (e.g. one is in
+    # CrashLoopBackOff). Surface tier-1's pending reason -- previously this
+    # returned (False, None) silently, masking OOMKilled etc.
+    return False, container_reason
+
+
+class PodsRunningCondition:
+    """Resume a parked launch once its already-scheduled pods have started.
+
+    Implements the ``wait()`` continue-condition contract the request
+    scheduler calls for ``exceptions.ExecutionPausedError`` (duck-typed via
+    that error's ``continue_condition`` field, like
+    ``locks.LockAcquirableCondition``, so the provision layer does not import
+    the server layer). Instances are pickled onto the exception, so state is
+    plain identifiers and already-resolved values only.
+    ``__setstate__`` defaults anything a pickle from an older server is
+    missing, since a rolling restart can leave a request parked by one version
+    to be resumed by the next.
+
+    Resumes on anything the parked launch cannot judge from here: all pods
+    running, a pod failed or gone, or a pending reason that is no longer
+    legitimately slow (the re-run's same-reason stall deadline takes over).
+    The decision to stay parked runs ``_inspect_pod_status``, the same
+    judgement the wait loop makes, so the two cannot disagree about what
+    "still starting" means.
+
+    While parked, the pods can move between stall-exempt reasons (an image
+    pull, then an init container, then the main containers' pull) without
+    resuming, so each change is reported through ``update_status_msg``.
+    ``reason`` is the one the launch parked with, already shown.
+    """
+
+    def __init__(self,
+                 context: Optional[str],
+                 namespace: str,
+                 cluster_name: str,
+                 cluster_name_on_cloud: str,
+                 pod_names: List[str],
+                 poll_interval_seconds: float = (
+                     _POD_RUN_PARK_POLL_INTERVAL_SECONDS),
+                 reason: Optional[str] = None):
+        self.context = context
+        self.namespace = namespace
+        self.cluster_name = cluster_name
+        self.cluster_name_on_cloud = cluster_name_on_cloud
+        self.pod_names = list(pod_names)
+        self.poll_interval_seconds = poll_interval_seconds
+        self.reason = reason
+
+    def __setstate__(self, state):
+        self.poll_interval_seconds = _POD_RUN_PARK_POLL_INTERVAL_SECONDS
+        self.reason = None
+        self.__dict__.update(state)
+
+    def _should_resume(self) -> Tuple[bool, Optional[str]]:
+        """One poll: (resume, reason).
+
+        resume is True to re-run the launch, False to stay parked; reason is
+        why the launch is still waiting, set only when it stays parked.
+        """
+        pods = reads.core_api(
+            self.context, consistency=reads.FRESH).list_namespaced_pod(
+                self.namespace,
+                label_selector=(f'{constants.TAG_SKYPILOT_CLUSTER_NAME}='
+                                f'{self.cluster_name_on_cloud}'),
+                _request_timeout=_POD_POLL_REQUEST_TIMEOUT).items
+        expected = set(self.pod_names)
+        found = {pod.metadata.name: pod for pod in pods}
+        if not expected.issubset(found):
+            # Gone, evicted, or deleted by another controller. Only the re-run
+            # can say which, and it already knows how.
+            return True, None
+        pending_reasons_count: Dict[str, int] = {}
+        for pod_name in self.pod_names:
+            pod = found[pod_name]
+            try:
+                is_running, reason = _inspect_pod_status(
+                    pod,
+                    context=self.context,
+                    namespace=self.namespace,
+                    cluster_name=self.cluster_name)
+            except config_lib.KubernetesError:
+                # The pod or one of its containers failed. Resume so the
+                # re-run raises it through the normal teardown/failover path.
+                return True, None
+            if is_running:
+                continue
+            if not _reason_is_exempt_from_stall(reason):
+                # No longer legitimately slow work. Hand the pod back to the
+                # in-process loop, whose same-reason stall deadline is what
+                # bounds this state -- and which cannot run while parked.
+                return True, None
+            assert reason is not None  # None is never stall-exempt.
+            pending_reasons_count[reason] = (
+                pending_reasons_count.get(reason, 0) + 1)
+        if not pending_reasons_count:
+            return True, None
+        return False, _parked_launch_reason(pending_reasons_count)
+
+    def _poll_once(
+        self, transport_error_since: Optional[float]
+    ) -> Tuple[bool, Optional[str], Optional[float]]:
+        """One poll. Returns (resume, reason, transport_error_since).
+
+        reason is set only when the poll succeeded and the launch stays
+        parked. Holds the whole retry policy, so the thread and coroutine
+        drivers below cannot drift apart.
+        """
+        try:
+            resume, reason = self._should_resume()
+            return resume, reason, None
+        except (kubernetes.api_exception(), kubernetes.urllib3_http_error(),
+                exceptions.KubeAPIUnreachableError) as e:
+            # Same missed-poll treatment as the in-process wait loop: a blip
+            # must not end the park (that would re-run the launch for
+            # nothing), but an API server that stays unreachable has to
+            # surface -- so hand the launch back and let the re-run's own
+            # transport-error budget fail it.
+            if not _is_transport_error(e):
+                raise
+            now = time.time()
+            if transport_error_since is None:
+                return False, None, now
+            if (now - transport_error_since >=
+                    _POD_POLL_TRANSPORT_ERROR_GRACE_SECONDS):
+                logger.warning(
+                    f'Resuming parked launch for {self.cluster_name}: the '
+                    'Kubernetes API has been unreachable for over '
+                    f'{_POD_POLL_TRANSPORT_ERROR_GRACE_SECONDS}s.')
+                return True, None, transport_error_since
+            return False, None, transport_error_since
+
+    def wait(self,
+             *,
+             is_cancelled: Callable[[], bool],
+             fallback_wait_seconds: float,
+             update_status_msg: Optional[Callable[[str], None]] = None) -> bool:
+        """Block until the launch should resume; False if cancelled."""
+        del fallback_wait_seconds  # The poll interval is the only signal.
+        transport_error_since: Optional[float] = None
+        reported = self.reason
+        while True:
+            if is_cancelled():
+                return False
+            resume, reason, transport_error_since = self._poll_once(
+                transport_error_since)
+            if resume:
+                return True
+            if (update_status_msg is not None and reason is not None and
+                    reason != reported):
+                try:
+                    update_status_msg(reason)
+                    reported = reason
+                except Exception as e:  # pylint: disable=broad-except
+                    logger.debug('Failed to update the status message of '
+                                 f'the parked launch of {self.cluster_name}: '
+                                 f'{e}')
+            time.sleep(self.poll_interval_seconds)
+
+    async def wait_async(
+            self,
+            *,
+            is_cancelled: Callable[[], Any],
+            fallback_wait_seconds: float,
+            update_status_msg: Optional[Callable[[str], Any]] = None) -> bool:
+        """Await the resume signal on the scheduler's shared waiter loop.
+
+        Preferred over ``wait()`` by the scheduler, and the reason this
+        condition defines both: the thread driver holds a monitor thread for
+        the entire park, which on a server with many launches parked at once
+        -- the case this park exists for -- grows threads in step with them.
+
+        Every poll is a blocking Kubernetes read, so it runs in the loop's
+        thread pool; awaiting it directly would stall the shared loop for far
+        longer than holding one thread ever cost.
+        """
+        del fallback_wait_seconds  # The poll interval is the only signal.
+        loop = asyncio.get_running_loop()
+        transport_error_since: Optional[float] = None
+        reported = self.reason
+        while True:
+            if await is_cancelled():
+                return False
+            resume, reason, transport_error_since = await loop.run_in_executor(
+                None, self._poll_once, transport_error_since)
+            if resume:
+                return True
+            if (update_status_msg is not None and reason is not None and
+                    reason != reported):
+                try:
+                    await update_status_msg(reason)
+                    reported = reason
+                except Exception as e:  # pylint: disable=broad-except
+                    logger.debug('Failed to update the status message of '
+                                 f'the parked launch of {self.cluster_name}: '
+                                 f'{e}')
+            await asyncio.sleep(self.poll_interval_seconds)
+
+
 @timeline.event
 def _wait_for_pods_to_run(namespace, context, cluster_name, new_pods):
     """Wait for pods and their containers to be ready.
@@ -1632,200 +2105,17 @@ def _wait_for_pods_to_run(namespace, context, cluster_name, new_pods):
 
     # Create a set of pod names we're waiting for
     expected_pod_names = {pod.metadata.name for pod in new_pods}
-
-    def _check_init_containers(pod) -> Optional[_InitContainerProgress]:
-        """Check init containers for errors and return the one holding up pod
-        initialization.
-
-        Returns the first init container that is running, else the first one
-        the kubelet is still creating (pulling its image), else None -- no
-        init container accounts for the pod being uninitialized.
-        Raises KubernetesError if any init container failed.
-        """
-        init_statuses = pod.status.init_container_statuses
-        total = len(init_statuses)
-        running_info: Optional[_InitContainerProgress] = None
-        starting_info: Optional[_InitContainerProgress] = None
-        for idx, init_status in enumerate(init_statuses):
-            init_terminated = init_status.state.terminated
-            if init_terminated:
-                if init_terminated.exit_code != 0:
-                    msg = init_terminated.message if (
-                        init_terminated.message) else str(init_terminated)
-                    raise config_lib.KubernetesError(
-                        'Failed to run init container for pod '
-                        f'{pod.metadata.name}. Error details: {msg}.')
-                continue
-            if (init_status.state.running is not None and running_info is None):
-                running_info = _InitContainerProgress(init_status.name, idx + 1,
-                                                      total, True)
-            init_waiting = init_status.state.waiting
-            if init_waiting is not None:
-                if init_waiting.reason in ('ContainerCreating',
-                                           'PodInitializing'):
-                    # The kubelet is creating it -- most often pulling its
-                    # image, which is legitimately slow. Recorded so the
-                    # no-progress deadline does not mistake it for a stall.
-                    if starting_info is None:
-                        starting_info = _InitContainerProgress(
-                            init_status.name, idx + 1, total, False)
-                else:
-                    # TODO(romilb): There may be more states to check for. Add
-                    #  them as needed.
-                    msg = init_waiting.message if (
-                        init_waiting.message) else str(init_waiting)
-                    unmasked = _unmask_crashloopbackoff_reason(init_status)
-                    reason_text = (unmasked if unmasked is not None else
-                                   (init_waiting.reason or 'Unknown'))
-                    raise config_lib.KubernetesError(
-                        f'Failed to create init container for pod '
-                        f'{pod.metadata.name}. Error details: '
-                        f'{reason_text}: {msg}.')
-        return running_info if running_info is not None else starting_info
-
-    def _inspect_pod_status(pod):
-        # Check if pod is terminated/preempted/failed (unchanged).
-        if (pod.metadata.deletion_timestamp is not None or
-                pod.status.phase == 'Failed'):
-            # Get the reason and write to cluster events before
-            # the pod gets completely deleted from the API.
-            termination_reason = _get_pod_termination_reason(pod, cluster_name)
-            logger.warning(
-                f'Pod {pod.metadata.name} terminated: {termination_reason}')
-            condensed = _condensed_pod_reason(pod)
-            raise config_lib.KubernetesError(
-                f'Pod {pod.metadata.name} failed: {condensed}')
-
-        container_statuses = pod.status.container_statuses
-        # Happy path: pod Running and every container Running (unchanged).
-        if (pod.status.phase == 'Running' and container_statuses is not None and
-                all(container.state.running
-                    for container in container_statuses)):
-            return True, None
-
-        # Tier 1: container-status sweep. Computed once, consumed in both
-        # branches below.
-        container_reason = _get_pod_pending_reason_from_container_status(pod)
-
-        if pod.status.phase == 'Pending':
-            # Today's raise block -- control flow preserved, message enriched
-            # via _unmask_crashloopbackoff_reason when the waiting state is
-            # CrashLoopBackOff. msg body (waiting.message) is always preserved.
-            init_reason: Optional[str] = None
-            # Whether init_reason is an assumption about what the kubelet is
-            # doing rather than something it reported -- see below.
-            init_reason_is_assumed = False
-            if container_statuses is not None:
-                for container_status in container_statuses:
-                    if not container_status.state:
-                        continue
-                    waiting = container_status.state.waiting
-                    if waiting is not None:
-                        if waiting.reason == 'PodInitializing':
-                            # PodInitializing with no init container running
-                            # or being created means they have all terminated
-                            # successfully and the kubelet is on to the main
-                            # containers. That is not a stuck pod: whenever a
-                            # pod has init containers, the kubelet reports its
-                            # main containers as 'PodInitializing' instead of
-                            # 'ContainerCreating' for the whole of their own
-                            # image pull, and only moves off it once the
-                            # container is created. So it is the same state a
-                            # pod without init containers shows as
-                            # 'ContainerCreating', and gets the same handling
-                            # by leaving init_reason unset: the events tier
-                            # below reports a live 'Pulling', or a live
-                            # Warning that the no-progress deadline bounds,
-                            # and 'container creation' is the exempt fallback.
-                            init_progress = _check_init_containers(pod)
-                            if init_progress is not None:
-                                verb = ('running' if init_progress.running else
-                                        'starting')
-                                init_reason = (
-                                    f'{_INIT_CONTAINER_REASON_PREFIX}'
-                                    f'{init_progress.name!r} {verb} '
-                                    f'({init_progress.position}/'
-                                    f'{init_progress.total})')
-                                init_reason_is_assumed = (
-                                    not init_progress.running)
-                        elif waiting.reason != 'ContainerCreating':
-                            msg = waiting.message if (
-                                waiting.message) else str(waiting)
-                            unmasked = _unmask_crashloopbackoff_reason(
-                                container_status)
-                            reason_text = (unmasked if unmasked is not None else
-                                           (waiting.reason or 'Unknown'))
-                            raise config_lib.KubernetesError(
-                                f'{reason_text}: {msg}')
-                    terminated = container_status.state.terminated
-                    if terminated is not None and terminated.exit_code != 0:
-                        reason_str = (terminated.reason if terminated.reason
-                                      else f'exit({terminated.exit_code})')
-                        raise config_lib.KubernetesError(
-                            f'Container in pod {pod.metadata.name} '
-                            f'terminated with error while pod is still '
-                            f'pending: {reason_str}. Run '
-                            f'`sky logs --provision {cluster_name}` '
-                            'for more details.')
-
-            # Init container reason wins over all event-based reasons,
-            # since events can retain stale "Pulling image" entries long
-            # after the pull completed.  Otherwise, Tier 1 (container
-            # status) wins; fall back to Tier 2/3 events.
-            reason: Optional[str] = init_reason or container_reason
-            event_message: Optional[str] = None
-            if reason is None:
-                pending_reason = _get_pod_pending_reason(
-                    context, namespace, pod.metadata.name)
-                if pending_reason is not None:
-                    reason, event_message = pending_reason
-            elif init_reason_is_assumed:
-                # 'init container ... starting' says only that the kubelet has
-                # not started the container yet; that this is legitimately slow
-                # work (an image pull of its own) is an assumption, and it is
-                # the assumption that makes the reason stall-exempt. The same
-                # state is what a pod shows when the kubelet cannot get as far
-                # as starting the container at all -- a sandbox it cannot
-                # create, a volume it cannot mount -- which is reported only
-                # through events. So let a live Warning, one the pod has not
-                # already moved past, replace the assumption: it is both the
-                # truer reason and, unlike the init label, bounded by the
-                # no-progress deadline. An allow-listed Normal is not consulted
-                # -- it is exempt either way, and the init label names which
-                # container the pod is waiting on.
-                pending_reason = _get_pod_pending_reason(context,
-                                                         namespace,
-                                                         pod.metadata.name,
-                                                         warnings_only=True)
-                if pending_reason is not None:
-                    reason, event_message = pending_reason
-            if reason is None and _pod_is_scheduled(pod):
-                # A freshly-bound pod that the kubelet has not picked up yet
-                # (and the uninformative 'ContainerCreating' state) has no
-                # container-status reason and no event yet. Default to
-                # 'container creation' so the launch spinner shows useful
-                # detail (e.g. 'Launching (1 pod(s) pending due to container
-                # creation)') instead of a bare 'Launching'. Gate on
-                # _pod_is_scheduled so an unbound pod still waiting for
-                # capacity is not mislabeled as creating a container.
-                reason = _CONTAINER_CREATION_REASON
-            if reason is not None:
-                log_msg = f'Pod {pod.metadata.name} is pending: {reason}'
-                if event_message:
-                    log_msg += f': {event_message}'
-                logger.debug(log_msg)
-            return False, reason
-
-        # phase == 'Running' but not all containers running (e.g. one is in
-        # CrashLoopBackOff). Surface tier-1's pending reason -- previously this
-        # returned (False, None) silently, masking OOMKilled etc.
-        return False, container_reason
+    cluster_name_on_cloud = new_pods[0].metadata.labels[
+        constants.TAG_SKYPILOT_CLUSTER_NAME]
 
     # The pending reason each pod is currently being timed against, and when
     # that reason was first seen, keyed by pod name. Reset whenever the reason
     # changes (progress) or the pod starts running, so a deadline is always
     # measured from the most recent onset of a single reason.
     stalled_since: Dict[str, Tuple[Optional[str], float]] = {}
+    # Set once the API server refuses to mark the pods for a park; this wait
+    # then stays in-process rather than retrying the marks on every poll.
+    park_marking_failed = False
 
     def _raise_stalled(pod_name: str, reason: Optional[str]) -> None:
         # Re-fetch the newest event for the full kubelet message — the wait
@@ -1850,13 +2140,78 @@ def _wait_for_pods_to_run(namespace, context, cluster_name, new_pods):
             f'{minutes} minutes: {reason}{detail}. Run '
             f'`sky logs --provision {cluster_name}` for more details.')
 
+    def _maybe_park(pods: List[Any], pending_reasons_count: Dict[str,
+                                                                 int]) -> None:
+        """Release the executor worker while the pods finish starting.
+
+        Every pod here is already bound to a node, so cross-context failover
+        for this attempt is over: releasing the worker cannot change where the
+        cluster lands, and the pods are kept for the re-run to reuse. What it
+        does change is who waits -- the scheduler's monitor thread instead of
+        one of a small pool of executor workers, which is the difference
+        between an image pull costing one launch its latency and costing the
+        whole server its launch throughput.
+
+        Only stall-exempt reasons reach here, and that is load-bearing: the
+        same-reason stall deadline is in-memory and restarts on every re-run,
+        so parking on a non-exempt reason before it expires would reset it
+        forever. Those stay in-process and are bounded by that deadline.
+        """
+        if not common_utils.is_in_request_context():
+            # No scheduler to hand the pause to (e.g. a client, or an
+            # in-process launch): blocking here is the only option.
+            return
+        server_env = clean_env_module.get_clean_server_env()
+        if (server_env is None or
+                os.environ.get('KUBECONFIG') != server_env.get('KUBECONFIG')):
+            # The parked wait polls with the server's KUBECONFIG, not this
+            # request's, so it could not see these pods.
+            return
+        nonlocal park_marking_failed
+        if park_marking_failed:
+            return
+        try:
+            _mark_pods_with_launch_request(pods, namespace, context)
+        except (kubernetes.api_exception(),
+                kubernetes.urllib3_http_error()) as e:
+            # Without the mark, the re-run could not tell a pod that fails
+            # while parked from a stale one, and would replace it. A transport
+            # error may be gone by the next poll, which tries again.
+            park_marking_failed = not _is_transport_error(e)
+            logger.warning(f'Not pausing the launch of {cluster_name}: failed '
+                           'to annotate its pods with the launch request id: '
+                           f'{common_utils.format_exception(e)}')
+            return
+        summary = _pending_reasons_summary(pending_reasons_count)
+        reason = _parked_launch_reason(pending_reasons_count)
+        logger.info(
+            f'Pausing launch of {cluster_name}: pods are scheduled and '
+            f'starting ({summary}); releasing the executor worker until they '
+            'are running.')
+        raise exceptions.ExecutionPausedError(
+            reason,
+            hint=('Waiting for the pods to start; will resume once they are '
+                  'running. Follow the wait with `sky api logs`, or drop it '
+                  'with `sky api cancel`.'),
+            # Fallback wait used only if the condition's own wait() bails out.
+            retry_wait_seconds=_POD_RUN_PARK_POLL_INTERVAL_SECONDS,
+            continue_condition=PodsRunningCondition(
+                context=context,
+                namespace=namespace,
+                cluster_name=cluster_name,
+                cluster_name_on_cloud=cluster_name_on_cloud,
+                pod_names=sorted(expected_pod_names),
+                reason=reason))
+
     missing_pods_retry = 0
     transport_error_since: Optional[float] = None
     last_status_msg: Optional[str] = None
+    # When every not-yet-running pod most recently became stall-exempt, or
+    # None when at least one is not. Reset on any lapse so the grace window
+    # always measures an unbroken stretch.
+    exempt_since: Optional[float] = None
     while True:
         # Get all pods in a single API call
-        cluster_name_on_cloud = new_pods[0].metadata.labels[
-            constants.TAG_SKYPILOT_CLUSTER_NAME]
         try:
             all_pods = reads.core_api(
                 context, consistency=reads.FRESH).list_namespaced_pod(
@@ -1929,17 +2284,27 @@ def _wait_for_pods_to_run(namespace, context, cluster_name, new_pods):
             pod for pod in all_pods if pod.metadata.name in expected_pod_names
         ]
         num_threads = max(1, min(_NUM_THREADS, len(pods_to_check)))
-        pod_statuses = subprocess_utils.run_in_parallel(_inspect_pod_status,
-                                                        pods_to_check,
-                                                        num_threads)
+        pod_statuses = subprocess_utils.run_in_parallel(
+            functools.partial(_inspect_pod_status,
+                              context=context,
+                              namespace=namespace,
+                              cluster_name=cluster_name), pods_to_check,
+            num_threads)
 
         all_pods_running = True
+        # Whether every pod that is not up is merely doing work that is
+        # legitimately slow -- the precondition for parking, see
+        # _POD_RUN_PARK_GRACE_SECONDS.
+        all_waits_are_exempt = True
         pending_reasons_count: Dict[str, int] = {}
         now = time.time()
         for pod, (is_running, pending_reason) in zip(pods_to_check,
                                                      pod_statuses):
             if not is_running:
                 all_pods_running = False
+                if not (_pod_is_scheduled(pod) and
+                        _reason_is_exempt_from_stall(pending_reason)):
+                    all_waits_are_exempt = False
             if pending_reason is not None:
                 pending_reasons_count[pending_reason] = (
                     pending_reasons_count.get(pending_reason, 0) + 1)
@@ -1969,12 +2334,18 @@ def _wait_for_pods_to_run(namespace, context, cluster_name, new_pods):
         if all_pods_running:
             break
 
+        if all_waits_are_exempt:
+            if exempt_since is None:
+                exempt_since = now
+            elif now - exempt_since >= _POD_RUN_PARK_GRACE_SECONDS:
+                _maybe_park(pods_to_check, pending_reasons_count)
+        else:
+            exempt_since = None
+
         if pending_reasons_count:
-            msg = ', '.join([
-                f'{count} pod(s) pending due to {reason}'
-                for reason, count in sorted(pending_reasons_count.items())
-            ])
-            status_text = f'Launching ({msg})'
+            status_text = (
+                f'Launching ({_pending_reasons_summary(pending_reasons_count)})'
+            )
         else:
             status_text = 'Launching'
         new_status_msg = ux_utils.spinner_message(status_text,
@@ -2693,6 +3064,7 @@ def _create_pods(region: str, cluster_name: str, cluster_name_on_cloud: str,
     # block pod creation with the same name (409 AlreadyExists).
     stale_pods = kubernetes_utils.filter_pods(namespace, context, tags,
                                               ['Failed', 'Succeeded'])
+    _raise_if_failed_in_this_launch(stale_pods, cluster_name)
     if stale_pods:
         logger.info(f'Found {len(stale_pods)} pods in Failed/Succeeded '
                     f'phase: {list(stale_pods.keys())}. Deleting them.')
