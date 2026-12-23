@@ -7893,11 +7893,12 @@ def get_custom_gpu_resource_key(context: Optional[str]) -> Optional[str]:
     which also detects it from the nodes when nothing is configured.
 
     `kubernetes.custom_gpu_resource_key`, from `context_configs.<context>`,
-    then the top level, of the API server's config only. SSH node pools are
-    not Kubernetes clusters in config and don't read it. Which resource key a
-    cluster's accelerators are advertised under is a property of the cluster
-    set by its administrator, so no workspace or client config changes it,
-    and code that runs outside any workspace reads the same key.
+    then the top level, read with get_server_region_config (no workspace
+    override). SSH node pools are not Kubernetes clusters in config and don't
+    read it. Which resource key a cluster's accelerators are advertised under
+    is a property of the cluster set by its administrator, so workspace
+    config doesn't change it, and code that runs outside any workspace reads
+    the same key.
     Falls back to the CUSTOM_GPU_RESOURCE_KEY environment variable, which
     applies to every context.
 
