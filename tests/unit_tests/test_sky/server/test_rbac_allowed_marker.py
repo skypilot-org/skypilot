@@ -9,6 +9,7 @@ from sky import models
 from sky.server import middleware_utils
 from sky.server import server
 from sky.users import permission
+from sky.utils import common_utils
 
 
 def _request(path='/users', method='GET', state=None):
@@ -74,7 +75,6 @@ def test_nothing_recorded_by_default():
 @pytest.mark.parametrize('path', ['/users', '/api/v1/example', '/dashboard/x'])
 async def test_authenticated_user_is_current_user_on_every_path(path):
     """Synchronous handlers on RBAC-exempt paths also see the caller."""
-    from sky.utils import common_utils  # pylint: disable=import-outside-toplevel
     seen = {}
 
     async def call_next(request):
