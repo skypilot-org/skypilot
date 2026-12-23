@@ -1823,11 +1823,20 @@ _CUSTOM_GPU_KEY_SCHEMA_KUBERNETES = {
         'type': 'string',
         # A DNS subdomain prefix of at most 253 characters, '/', and a name.
         'maxLength': 317,
-        # TPU and Neuron keys are handled separately and are not GPU keys.
+        # TPU and Neuron keys are handled separately and are not GPU keys,
+        # and an NVIDIA MIG profile (`nvidia.com/mig-<profile>`) is a slice of
+        # a GPU, not the key a cluster's whole GPUs are advertised under.
         # `nvidia.com/gpu` and `amd.com/gpu` are allowed, so a context can
         # override a top-level custom key with its own GPU key.
         'not': {
-            'enum': ['google.com/tpu', 'aws.amazon.com/neuron']
+            'anyOf': [
+                {
+                    'enum': ['google.com/tpu', 'aws.amazon.com/neuron']
+                },
+                {
+                    'pattern': r'^nvidia\.com/mig-'
+                },
+            ]
         },
         # An extended resource name: a DNS subdomain prefix, '/', and a name
         # of at most 63 characters.

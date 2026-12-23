@@ -276,6 +276,9 @@ def test_without_the_setting_nothing_changes(server_config):
     ('amd.com/gpu', True),
     ('google.com/tpu', False),
     ('aws.amazon.com/neuron', False),
+    ('nvidia.com/mig-1g.10gb', False),
+    ('nvidia.com/mig-3g.40gb', False),
+    ('nvidia.com/migrate', True),
     ('a.' * 160 + 'com/chip', False),
 ])
 def test_schema(value, valid):
