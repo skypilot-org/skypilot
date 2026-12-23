@@ -213,6 +213,14 @@ SERIES_TO_DESCRIPTION = {
     'z3': 'Z3 Instance',
 }
 
+# Shared-core E2 VMs show 2 vCPUs to the guest, but are billed for a fraction.
+# https://cloud.google.com/compute/docs/general-purpose-machines#e2-shared-core
+SHARED_CORE_BILLED_VCPUS = {
+    'e2-micro': 0.25,
+    'e2-small': 0.5,
+    'e2-medium': 1,
+}
+
 creds, project_id = google.auth.default()
 gcp_client = discovery.build('compute', 'v1')
 tpu_client = discovery.build('tpu', 'v1')
@@ -400,7 +408,9 @@ def get_vm_df(skus: List[Dict[str, Any]], region_prefix: str) -> 'pd.DataFrame':
             # Calculate the price.
             unit_price = _get_unit_price(sku)
             if is_cpu:
-                cpu_price = unit_price * row['vCPUs']
+                billed_vcpus = SHARED_CORE_BILLED_VCPUS.get(
+                    row['InstanceType'], row['vCPUs'])
+                cpu_price = unit_price * billed_vcpus
             elif is_memory:
                 memory_price = unit_price * row['MemoryGiB']
 
