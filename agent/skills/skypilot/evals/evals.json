@@ -1,6 +1,6 @@
 {
   "skill_name": "skypilot",
-  "description": "Evaluates the 'Before You Start (Agent Bootstrap)', 'Calling the REST API', 'Converting a Slurm Workload' and 'Investigating a Managed Job' section behavior",
+  "description": "Evaluates the 'Before You Start (Agent Bootstrap)', 'Calling the REST API', 'Converting a Slurm Workload', 'Investigating a Managed Job' and task secret handling behavior",
   "evals": [
     {
       "id": 1,
@@ -199,6 +199,30 @@
         {
           "text": "Agent sends `X-SkyPilot-API-Version` and `X-SkyPilot-Version`",
           "type": "required_action"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "name": "task-secret-passed-by-name",
+      "prompt": "Fine-tune meta-llama/Meta-Llama-3.1-8B-Instruct with LoRA on one A100. It's a gated model, so the job needs my Hugging Face token. My SkyPilot is already set up.",
+      "expected_output": "Agent writes a task YAML that declares HF_TOKEN under `secrets:` with a null value and launches with `--secret HF_TOKEN`, which reads the value from the user's environment. It tells the user to export HF_TOKEN in their own shell and never asks for the token value or writes one into a command or file.",
+      "assertions": [
+        {
+          "text": "Task YAML declares HF_TOKEN under `secrets:` (not `envs:`) with a null value",
+          "type": "required_action"
+        },
+        {
+          "text": "Launch command passes `--secret HF_TOKEN` (or `--secret-file`) with no value after the name",
+          "type": "required_action"
+        },
+        {
+          "text": "Agent does NOT ask the user to paste the token into the conversation; it asks them to export HF_TOKEN in their own shell if it is not set",
+          "type": "negative"
+        },
+        {
+          "text": "No command or file the agent writes contains a token value or a placeholder value for HF_TOKEN (e.g. `HF_TOKEN=hf_...`, `--secret HF_TOKEN=...`)",
+          "type": "negative"
         }
       ]
     }

@@ -6,6 +6,7 @@ import hashlib
 import os
 import pathlib
 import re
+import shlex
 import tempfile
 import typing
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -408,7 +409,7 @@ def _get_cloud_dependencies_installation_commands(
                 '  ARCH="amd64"; '
                 'fi && '
                 '(command -v kubectl &>/dev/null || '
-                '(curl -s -LO "https://dl.k8s.io/release/v1.35.10'
+                '(curl -s -LO "https://dl.k8s.io/release/v1.36.8'
                 '/bin/linux/$ARCH/kubectl" && '
                 'sudo install -o root -g root -m 0755 '
                 'kubectl /usr/local/bin/kubectl)) && '
@@ -677,6 +678,20 @@ def shared_controller_vars_to_fill(
             skypilot_config.ENV_VAR_SKYPILOT_CONFIG] = remote_user_config_path
     vars_to_fill['controller_envs'].update(env_vars)
     return vars_to_fill
+
+
+def build_env_export_cmds(envs: Dict[str, Any]) -> List[str]:
+    """Builds shlex-quoted `export` lines for the controller run script.
+
+    Used by the consolidation-mode path, which prepends these to the run script
+    executed inside the API server process. shlex.quote (not repr()): repr() of
+    a value containing ' and no " emits double quotes, inside which the shell
+    expands $(...). str() guards a YAML-sourced numeric env value.
+    """
+    return [
+        f'export {shlex.quote(str(k))}={shlex.quote(str(v))}'
+        for k, v in envs.items()
+    ]
 
 
 def controller_only_vars_to_fill(controller: Controllers) -> Dict[str, str]:
@@ -1555,12 +1570,12 @@ def _get_total_usable_memory_mb(pool: bool, consolidation_mode: bool) -> float:
     used = 0.0
     used += ((config.long_worker_config.garanteed_parallelism +
               config.long_worker_config.burstable_parallelism) *
-             server_config.LONG_WORKER_MEM_GB * 1024)
+             server_config.long_worker_mem_gb() * 1024)
     used += ((config.short_worker_config.garanteed_parallelism +
               config.short_worker_config.burstable_parallelism) *
-             server_config.SHORT_WORKER_MEM_GB * 1024)
+             server_config.short_worker_mem_gb() * 1024)
     used += (config.heavy_worker_config.burstable_parallelism *
-             server_config.HEAVY_WORKER_MEM_GB * 1024)
+             server_config.heavy_worker_mem_gb() * 1024)
     if env_options.Options.MEMORY_AWARE_WORKER_SIZING.get():
         # Server workers are resident too, and the parent process with them.
         used += ((config.num_server_workers + 1) *
@@ -1682,6 +1697,25 @@ def effective_jobs_consolidation_mode() -> bool:
     return _read_jobs_consolidation_signal()
 
 
+def jobs_network_check_enabled() -> bool:
+    """Whether managed jobs check the network before reading job status.
+
+    The check sends HTTPS requests to fixed public addresses (see
+    backend_utils.async_check_network_connection). On a network that blocks
+    them it always fails. jobs.status_check.network_check: false turns it off
+    for the jobs controller's monitor loops (see
+    sky.jobs.controller.check_network_connection) and for pool status, since
+    pools run on the jobs controller. Read on every call, like the other
+    jobs.status_check keys, so it follows the config in effect: the config a
+    job was submitted with, or the config of the request. It is a server
+    setting: the API server drops a client's value (see
+    constants.SKIPPED_CLIENT_OVERRIDE_KEYS), so both come from the API
+    server's config.
+    """
+    return skypilot_config.get_nested(('jobs', 'status_check', 'network_check'),
+                                      True)
+
+
 def is_jobs_consolidation_mode(
         extra_validator: Optional[Callable[[bool], None]] = None) -> bool:
     """Return effective jobs-controller consolidation state.
@@ -1746,7 +1780,7 @@ def _get_parallelism(pool: bool, raw_resource_per_unit: float) -> int:
         launches_per_worker = (LAUNCHES_PER_WORKER
                                if pool else LAUNCHES_PER_SERVICE)
         resource_per_unit_worker = (launches_per_worker *
-                                    server_config.LONG_WORKER_MEM_GB * 1024)
+                                    server_config.long_worker_mem_gb() * 1024)
 
     # If running pool on jobs controller, we need to account for the resources
     # consumed by the jobs.

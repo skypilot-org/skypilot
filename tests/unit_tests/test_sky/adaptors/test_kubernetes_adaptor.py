@@ -370,7 +370,11 @@ def test_api_client_keeps_at_most_pool_maxsize_idle_connections(monkeypatch):
         assert (client.configuration.connection_pool_maxsize ==
                 kubernetes.CONNECTION_POOL_MAXSIZE)
         with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
-            list(executor.map(lambda _: client.rest_client.GET(url), range(16)))
+            # Through urllib3: RESTClientObject.GET() is gone in v37.
+            pool_manager = client.rest_client.pool_manager
+            list(
+                executor.map(lambda _: pool_manager.request('GET', url),
+                             range(16)))
         assert _SlowKeepAliveHandler.peak > kubernetes.CONNECTION_POOL_MAXSIZE
         pool = client.rest_client.pool_manager.connection_from_url(url)
         kept = [conn for conn in list(pool.pool.queue) if conn is not None]

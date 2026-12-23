@@ -326,6 +326,32 @@ async def test_set_request_failed_if_active(conditional_backend, status):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('recreated', [False, True])
+async def test_set_request_failed_if_active_checks_created_at(
+        conditional_backend, recreated):
+    """Only the row the caller started from is failed.
+
+    A row deleted and created again under the same id is a different run,
+    e.g. a daemon another API server restarted, and must be left alone.
+    """
+    await _create_request(RequestStatus.RUNNING)
+    started = await requests.get_request_async('cond-request',
+                                               fields=['created_at'])
+    assert started is not None
+    created_at = started.created_at
+    if recreated:
+        created_at -= 60
+
+    failed = await asyncio.to_thread(requests.set_request_failed_if_active,
+                                     'cond-request', ValueError('Boom'),
+                                     created_at)
+
+    assert failed == (not recreated)
+    expected = RequestStatus.RUNNING if recreated else RequestStatus.FAILED
+    assert await _status() == expected
+
+
+@pytest.mark.asyncio
 async def test_noop_update_is_logged(conditional_backend, monkeypatch):
     monkeypatch.setattr(requests.sky_logging, 'logging_enabled',
                         lambda *_: True)
@@ -2858,6 +2884,28 @@ async def test_listing_does_not_load_stored_results(isolated_database,
             requests.list_requests_json(
                 requests.RequestTaskFilter(fields=requests.DISPLAY_COLUMNS)))
     assert [item['request_id'] for item in listing] == ['list-req']
+
+
+@pytest.mark.asyncio
+async def test_listing_does_not_read_request_bodies(isolated_database,
+                                                    monkeypatch):
+    request = _make_request('list-body-req', _launch_body_with_secrets())
+    await requests.create_if_not_exists_async(request)
+    stored_body = request.encode().request_body
+    unpickled = []
+    decode_and_unpickle = decoders.decode_and_unpickle
+    monkeypatch.setattr(
+        decoders, 'decode_and_unpickle', lambda encoded: unpickled.append(
+            encoded) or decode_and_unpickle(encoded))
+
+    listing = orjson.loads(
+        requests.list_requests_json(
+            requests.RequestTaskFilter(fields=requests.DISPLAY_COLUMNS)))
+
+    assert [item['request_id'] for item in listing] == ['list-body-req']
+    assert listing[0]['request_body'] == json.dumps(None)
+    assert unpickled
+    assert stored_body not in unpickled
 
 
 @pytest.mark.asyncio

@@ -9,6 +9,7 @@ import ipaddress
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -132,6 +133,8 @@ API_SERVER_CMD = '-m sky.server.server'
 API_SERVER_CLIENT_DIR = pathlib.Path(
     runtime_utils.runtime_tilde_path('~/.sky/api_server/clients'))
 RETRY_COUNT_ON_TIMEOUT = 3
+# Longest error text taken from a failed health check's response body.
+_HEALTH_CHECK_MAX_REASON_LENGTH = 200
 
 # The maximum time to wait for the API server to start, set to a conservative
 # value that unlikely to reach since the server might be just starting slowly
@@ -392,7 +395,7 @@ def _prepare_authenticated_request_params(
         server_url = get_server_url()
 
     # Prepare headers and URL for service account authentication
-    headers = service_account_auth.get_service_account_headers()
+    headers = service_account_auth.get_service_account_headers(server_url)
     if server_constants.IMPERSONATE_USER_HEADER in headers:
         _check_impersonation_supported(path, server_url)
 
@@ -783,9 +786,10 @@ def redact_url_password(url: str) -> str:
         # when it is read, so keep that read inside the guard too.
         port = parsed.port
     except ValueError:
-        # Not something urlsplit can make sense of; leave it untouched rather
-        # than risk mangling it.
-        return url
+        # Not something urlsplit can make sense of (e.g. a bad port); still
+        # mask a password found between '://' and the last '@' of the
+        # authority.
+        return _hide_url_password(url, url)
 
     # urlsplit strips the brackets off an IPv6 literal, so add them back when
     # rebuilding the authority or the ':port' becomes ambiguous.
@@ -797,6 +801,57 @@ def redact_url_password(url: str) -> str:
         netloc += f':{port}'
     return urllib.parse.urlunsplit(
         (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def _split_userinfo(url: str) -> Optional[Tuple[str, str, str]]:
+    """Splits a URL into (text before, userinfo, text after the '@').
+
+    Uses plain string operations so that it also works on URLs urlsplit
+    rejects. Returns None if the URL has no userinfo.
+    """
+    scheme, sep, after_scheme = url.partition('://')
+    if not sep:
+        return None
+    end = len(after_scheme)
+    for char in '/?#':
+        index = after_scheme.find(char)
+        if index != -1:
+            end = min(end, index)
+    userinfo, at, host = after_scheme[:end].rpartition('@')
+    if not at:
+        return None
+    return f'{scheme}://', userinfo, f'{host}{after_scheme[end:]}'
+
+
+def _hide_url_password(text: str, url: str) -> str:
+    """Masks the basic-auth password of `url` wherever it appears in `text`,
+    e.g. in an error message that quotes the URL."""
+    parts = _split_userinfo(url)
+    if parts is None:
+        return text
+    password = parts[1].partition(':')[2]
+    if not password:
+        return text
+    for secret in (password, urllib.parse.unquote(password)):
+        text = text.replace(f':{secret}@', f':{_REDACTED_PASSWORD}@')
+    return text
+
+
+def _health_check_command(url: str) -> str:
+    """Returns a curl command that checks the server's health.
+
+    A basic-auth password in the URL is left out: `curl -u` prompts for it.
+    A username that curl would misread or that has control characters is
+    left out too.
+    """
+    parts = _split_userinfo(url)
+    if parts is None or ':' not in parts[1]:
+        return f'curl {url}/api/health'
+    before, userinfo, after = parts
+    user = urllib.parse.unquote(userinfo.partition(':')[0])
+    if ':' in user or not user.isprintable():
+        return f'curl {before}{after}/api/health'
+    return f'curl -u {shlex.quote(user)} {before}{after}/api/health'
 
 
 # Wildcard bind addresses (0.0.0.0 / ::) are valid to *bind* but are not
@@ -859,7 +914,117 @@ def _handle_non_200_server_status(
                                      error=body.get('message', ''))
         except requests.JSONDecodeError:
             pass
-    return ApiServerInfo(status=ApiServerStatus.UNHEALTHY)
+    return ApiServerInfo(status=ApiServerStatus.UNHEALTHY,
+                         error=_http_error_reason(response))
+
+
+def _printable_reason(text: str) -> str:
+    """Returns the text if it is one short line with no control characters."""
+    text = text.strip()
+    if (not text.isprintable() or text.startswith('<') or
+            len(text) > _HEALTH_CHECK_MAX_REASON_LENGTH):
+        return ''
+    return text
+
+
+def _http_error_reason(response: 'requests.Response') -> str:
+    """Returns the status code and, if short, the reason the server gave."""
+    reason = ''
+    try:
+        body = response.json()
+        if isinstance(body, dict) and isinstance(body.get('detail'), str):
+            reason = body['detail']
+    except ValueError:
+        reason = rest.handle_response_text(response)
+    reason = (_printable_reason(reason) or
+              _printable_reason(response.reason or ''))
+    if not reason:
+        return f'HTTP {response.status_code}'
+    return f'HTTP {response.status_code}: {reason}'
+
+
+def _request_error_reason(e: Exception) -> str:
+    # requests wraps urllib3's MaxRetryError, whose `reason` is the error that
+    # actually happened, e.g. a refused connection or a connect timeout. The
+    # last argument of that error is its message.
+    cause = e.args[0] if e.args else None
+    reason = getattr(cause, 'reason', None)
+    if (isinstance(reason, Exception) and reason.args and
+            isinstance(reason.args[-1], str)):
+        return reason.args[-1]
+    # A cut-off response wraps urllib3's ProtocolError, whose first argument
+    # is its message.
+    if (isinstance(e, (requests.exceptions.ChunkedEncodingError,
+                       requests.exceptions.ContentDecodingError)) and
+            reason is None and isinstance(cause, Exception) and cause.args and
+            isinstance(cause.args[0], str)):
+        return cause.args[0]
+    return str(reason or e)
+
+
+class HealthCheckRequestError(RuntimeError):
+    """A health check request that retrying cannot fix, e.g. a malformed
+    header or URL. It is not a RequestException, so it is not retried."""
+
+
+def _send_health_check(server_url: str) -> 'requests.Response':
+    """Sends one health check.
+
+    Raises HTTPError for a 4xx or 5xx response, and HealthCheckRequestError
+    for a request that failed for a reason a retry cannot fix. A 503 is
+    retried by rest.request first, and raises
+    ServerTemporarilyUnavailableError if the server stays unavailable.
+
+    Error messages carry neither the URL password nor the API token, since
+    the retry loop logs them.
+    """
+    try:
+        response = make_authenticated_request('GET',
+                                              '/api/health',
+                                              server_url=server_url,
+                                              timeout=2.5)
+    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
+            requests.exceptions.ChunkedEncodingError,
+            requests.exceptions.ContentDecodingError) as e:
+        # The server could not be reached, did not answer in time, or its
+        # response was cut off: a later request may succeed.
+        message = _hide_url_password(str(e), server_url)
+        if message != str(e):
+            raise type(e)(message) from None
+        raise
+    except requests.exceptions.InvalidHeader:
+        # requests puts the header value, e.g. the API token, in the message.
+        raise HealthCheckRequestError(
+            'invalid request header (check the API token)') from None
+    except requests.exceptions.RequestException as e:
+        # Some errors quote the whole URL, password included.
+        raise HealthCheckRequestError(_hide_url_password(str(e),
+                                                         server_url)) from None
+    try:
+        response.raise_for_status()
+    except requests.exceptions.HTTPError:
+        # requests' message has the URL and the server's reason phrase.
+        raise requests.exceptions.HTTPError(f'HTTP {response.status_code}',
+                                            response=response) from None
+    return response
+
+
+@rest.retry_transient_errors()
+def _send_remote_health_check(server_url: str) -> 'requests.Response':
+    return _send_health_check(server_url)
+
+
+def _send_local_health_check(server_url: str) -> 'requests.Response':
+    # Only timeouts are retried: a local server that refuses the connection or
+    # returns an error is reported at once, so the caller can start it.
+    attempt = 1
+    while True:
+        try:
+            return _send_health_check(server_url)
+        except requests.exceptions.Timeout:
+            if attempt >= RETRY_COUNT_ON_TIMEOUT:
+                raise
+            attempt += 1
 
 
 @cachetools.cached(cache=cachetools.TTLCache(maxsize=10,
@@ -867,33 +1032,54 @@ def _handle_non_200_server_status(
                                              timer=time.time),
                    lock=threading.RLock())
 def get_api_server_status_response(
-        endpoint: Optional[str] = None) -> Optional['requests.Response']:
+        endpoint: Optional[str] = None) -> Union['requests.Response', str]:
+    """Sends the health check request to the API server.
+
+    For a remote server, connection errors, timeouts, cut-off responses and
+    5xx responses are retried as transient errors (see
+    rest.retry_transient_errors). For a local server, only timeouts are
+    retried.
+
+    Returns:
+        The response, or a string describing why no response was received.
+
+    Raises:
+        HealthCheckRequestError, ChunkedEncodingError, ContentDecodingError:
+            for a local server, if the request failed for a reason that does
+            not mean the server is down.
+    """
     # Cache the response to set the api version across multiple threads.
     # Refer to https://github.com/skypilot-org/skypilot/issues/8879
-    time_out_try_count = 1
     server_url = endpoint if endpoint is not None else get_server_url()
-    while time_out_try_count <= RETRY_COUNT_ON_TIMEOUT:
-        try:
-            return make_authenticated_request('GET',
-                                              '/api/health',
-                                              server_url=server_url,
-                                              timeout=2.5)
-        except requests.exceptions.Timeout:
-            if time_out_try_count == RETRY_COUNT_ON_TIMEOUT:
-                return None
-            time_out_try_count += 1
-            continue
-        except requests.exceptions.ConnectionError:
-            return None
-    return None
+    if is_api_server_local(server_url):
+        send = _send_local_health_check
+    else:
+        send = _send_remote_health_check
+    try:
+        return send(server_url)
+    except requests.exceptions.HTTPError as e:
+        if e.response is None:
+            raise
+        return e.response
+    except requests.exceptions.Timeout as e:
+        return f'health check timed out: {_request_error_reason(e)}'
+    except requests.exceptions.ConnectionError as e:
+        return _request_error_reason(e)
+    except (HealthCheckRequestError, requests.exceptions.ChunkedEncodingError,
+            requests.exceptions.ContentDecodingError) as e:
+        # A local server is started when it looks down, so an error that does
+        # not say the server is down is raised instead.
+        if send is _send_local_health_check:
+            raise
+        return _request_error_reason(e)
 
 
 def get_api_server_status(endpoint: Optional[str] = None) -> ApiServerInfo:
     """Retrieve the status of the API server.
 
     This function checks the health of the API server by sending a request
-    to the server's health endpoint. It retries the connection a specified
-    number of times in case of a timeout.
+    to the server's health endpoint, retrying transient errors (see
+    get_api_server_status_response).
 
     As a side effect, this function will set the remote api version and
     remote version to this thread's context vars (will not set to the
@@ -909,8 +1095,9 @@ def get_api_server_status(endpoint: Optional[str] = None) -> ApiServerInfo:
         or VERSION_MISMATCH.
     """
     response = get_api_server_status_response(endpoint)
-    if response is None:
-        return ApiServerInfo(status=ApiServerStatus.UNHEALTHY)
+    if isinstance(response, str):
+        logger.debug(f'Health check failed: {response}')
+        return ApiServerInfo(status=ApiServerStatus.UNHEALTHY, error=response)
 
     logger.debug(f'Health check status: {response.status_code}')
 
@@ -980,13 +1167,26 @@ def get_api_server_status(endpoint: Optional[str] = None) -> ApiServerInfo:
         set_api_cookie_jar(cookies, create_if_not_exists=True)
         return server_info
     except (requests.JSONDecodeError, AttributeError) as e:
-        # Try to check if we got redirected to a login page.
-        for prev_response in response.history:
-            logger.debug(f'Previous response: {prev_response.url}')
+        # Try to check if we got redirected to a login page. The final URL
+        # counts too: an auth proxy that redirects straight to its login page
+        # (e.g. Cloudflare Access) only shows the login URL there.
+        def _without_query(url: str) -> str:
+            return url.split('?', 1)[0].split('#', 1)[0]
+
+        redirect_chain = [r.url for r in response.history]
+        if redirect_chain:
+            # Only the host and path of the final URL: unlike a hop, it is an
+            # arbitrary page whose query says nothing about auth.
+            redirect_chain.append(_without_query(response.url))
+        for url in redirect_chain:
+            # Queries, fragments and userinfo may carry credentials; keep them
+            # out of the logs.
+            safe_url = redact_url_password(_without_query(url))
+            logger.debug(f'Redirect chain URL: {safe_url}')
             # Heuristic: check if the url looks like a login page or
             # oauth flow.
-            if any(key in prev_response.url for key in ['login', 'oauth2']):
-                logger.debug(f'URL {prev_response.url} looks like '
+            if any(key in url for key in ['login', 'oauth2']):
+                logger.debug(f'URL {safe_url} looks like '
                              'a login page or oauth flow, so try to '
                              'get the cookie.')
                 return ApiServerInfo(status=ApiServerStatus.NEEDS_AUTH)
@@ -1214,6 +1414,11 @@ def _start_api_server(deploy: bool = False,
         if metrics_port is not None:
             args += [f'--metrics-port={metrics_port}']
 
+        warn_env = dict(os.environ)
+        if enable_basic_auth:
+            warn_env[constants.ENV_VAR_ENABLE_BASIC_AUTH] = 'true'
+        warn_if_auth_on_local_only(deploy, host, warn_env)
+
         if foreground:
             # Replaces the current process with the API server
             os.environ[constants.ENV_VAR_IS_SKYPILOT_SERVER] = 'true'
@@ -1367,7 +1572,9 @@ def check_server_healthy(
             raise exceptions.APIVersionMismatchError(msg)
     elif api_server_status == ApiServerStatus.UNHEALTHY:
         with ux_utils.print_exception_no_traceback():
-            raise exceptions.ApiServerConnectionError(endpoint)
+            raise exceptions.ApiServerConnectionError(
+                redact_url_password(endpoint), api_server_info.error,
+                _health_check_command(endpoint))
 
     # If the user ran pip upgrade, but the server wasn't restarted, warn them.
     # We check this using the info from /api/health, rather than in the
@@ -1428,7 +1635,7 @@ def check_server_healthy_or_start_fn(deploy: bool = False,
         if api_server_status == ApiServerStatus.NEEDS_AUTH:
             with ux_utils.print_exception_no_traceback():
                 raise exceptions.ApiServerAuthenticationError(endpoint)
-    except exceptions.ApiServerConnectionError as exc:
+    except exceptions.ApiServerConnectionError:
         # Surface the error instead of starting a local server when the
         # endpoint is remote, or when running inside the API server
         # (consolidation-mode jobs/serve controllers, request handlers,
@@ -1443,7 +1650,7 @@ def check_server_healthy_or_start_fn(deploy: bool = False,
         # and not on consolidation mode.
         if not is_api_server_local(endpoint) or is_running_in_api_server():
             with ux_utils.print_exception_no_traceback():
-                raise exceptions.ApiServerConnectionError(endpoint) from exc
+                raise
         # Fail early (before taking the creation lock) if silently starting
         # a local API server is disabled on this machine.
         check_local_api_server_enabled_or_raise()
@@ -1510,6 +1717,26 @@ def mount_containment_enforced(deploy: bool, host: str) -> bool:
         return True
 
 
+def warn_if_auth_on_local_only(deploy: bool, host: str, env: Dict[str,
+                                                                  str]) -> None:
+    """Warn that a local-only server skips the auth it was started with.
+
+    Such a server trusts loopback callers (see `is_trusted_local_request`).
+    """
+    # Auth plugins that replace the basic auth middleware keep this env var on
+    # and also trust loopback callers.
+    basic_auth = env.get(constants.ENV_VAR_ENABLE_BASIC_AUTH,
+                         'false').lower() == 'true'
+    oauth2 = env.get(server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR,
+                     'false') == 'true'
+    if (basic_auth or oauth2) and not mount_containment_enforced(deploy, host):
+        logger.warning(
+            'Authentication is enabled, but this API server runs without '
+            '--deploy on a loopback address, so connections from this host '
+            'skip authentication. Start the API server with --deploy to '
+            'require authentication for them.')
+
+
 def set_mount_containment_enforced(enforced: bool) -> None:
     """Record the enforce decision in the process env for workers to inherit."""
     os.environ[constants.ENV_VAR_ENFORCE_MOUNT_CONTAINMENT] = ('1' if enforced
@@ -1536,6 +1763,7 @@ def should_enforce_mount_containment() -> bool:
     Reads the server-set flag (see ``set_mount_containment_enforced``). Unset
     defaults to enforce (fail closed).
     """
+    # sky.data.storage_utils.is_server_staged() reads the same flag.
     return os.environ.get(constants.ENV_VAR_ENFORCE_MOUNT_CONTAINMENT,
                           '1') != '0'
 
@@ -1744,7 +1972,8 @@ def reload_for_new_request(client_entrypoint: Optional[str],
                            using_remote_api_server: bool,
                            user: 'models.User',
                            request_id: str,
-                           sync_refresh: bool = False) -> None:
+                           sync_refresh: bool = False,
+                           resume_state: Optional[str] = None) -> None:
     """Reload modules, global variables, and usage message for a new request.
 
     Must be called within the request's context.
@@ -1752,6 +1981,7 @@ def reload_for_new_request(client_entrypoint: Optional[str],
     Args:
         sync_refresh: Passed to annotations.clear_request_level_cache; True
             when the request shares its process with concurrent requests.
+        resume_state: The state a paused run of this request left, if any.
     """
     # This should be called first to make sure the logger is up-to-date. A
     # process shared with concurrent requests keeps its one handler, whose
@@ -1772,6 +2002,7 @@ def reload_for_new_request(client_entrypoint: Optional[str],
         using_remote_api_server=using_remote_api_server,
         user=user,
         request_id=request_id,
+        resume_state=resume_state,
     )
 
     # Clear cache should be called before reload_logger and usage reset,

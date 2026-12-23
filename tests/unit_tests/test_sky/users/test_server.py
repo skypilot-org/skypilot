@@ -303,6 +303,17 @@ class TestUsersEndpoints:
         }
         mock_get_user_roles.assert_called_once_with('test_user')
 
+    @pytest.mark.parametrize(
+        'roles', [['admin', 'user'], ['user', 'admin'], ['viewer', 'admin']])
+    @mock.patch('sky.users.permission.permission_service.get_user_roles')
+    def test_get_current_user_role_multiple_roles_least_privileged(
+            self, mock_get_user_roles, mock_request, roles):
+        """With several roles, report the least privileged, whatever the order."""
+        mock_request.state.auth_user = models.User(id='u', name='U')
+        mock_get_user_roles.return_value = roles
+        expected = 'viewer' if 'viewer' in roles else 'user'
+        assert server.get_current_user_role(mock_request)['role'] == expected
+
     @mock.patch('sky.users.permission.permission_service.get_user_roles')
     @pytest.mark.asyncio
     async def test_get_current_user_role_authenticated_user_no_roles(
@@ -577,11 +588,11 @@ class TestUsersEndpoints:
         # Execute
         result = server.get_current_user_role(mock_request)
 
-        # Verify - should return the first role in the list
+        # Verify - should return the least privileged role, not the first
         assert result == {
             'id': 'test_user',
             'name': 'Test User',
-            'role': 'admin'
+            'role': 'viewer'
         }
         mock_get_user_roles.assert_called_once_with('test_user')
 

@@ -58,6 +58,11 @@ describe('dashboard cloud infrastructure connectors', () => {
 
     const result = await getEnabledCloudsList();
 
+    // Same cache key as the preloader and the Workspaces page.
+    expect(dashboardCache.get).toHaveBeenCalledWith(getEnabledCloudsBatch, [
+      false,
+    ]);
+
     expect(result.clouds).toEqual([
       { name: 'Modal', enabled: true },
       { name: 'RunPod', enabled: true },
@@ -86,6 +91,10 @@ describe('dashboard cloud infrastructure connectors', () => {
     });
 
     const result = await getCloudInfrastructure();
+
+    expect(dashboardCache.get).toHaveBeenCalledWith(getEnabledCloudsBatch, [
+      false,
+    ]);
 
     expect(result.clouds).toEqual([
       { name: 'Modal', clusters: 1, jobs: 1, enabled: true },

@@ -15,6 +15,7 @@ from unittest import mock
 import casbin
 import fastapi
 import pytest
+from sqlalchemy import orm
 import sqlalchemy_adapter
 
 from sky import check as sky_check
@@ -589,7 +590,10 @@ class TestReadOnlyWorkspaceColdCache:
         # Answered for bob, but nothing was stored for the workspace.
         assert not global_user_state.get_cached_enabled_clouds(
             sky_cloud.CloudCapability.COMPUTE, 'ws-ro')
-        assert not global_user_state.get_allowed_clouds('ws-ro')
+        with orm.Session(global_user_state._db_manager.get_engine()) as s:  # pylint: disable=protected-access
+            assert s.query(global_user_state.config_table).filter_by(
+                key=global_user_state._get_allowed_clouds_key(  # pylint: disable=protected-access
+                    'ws-ro')).first() is None
         assert not global_user_state.get_cached_check_results('ws-ro')
 
 

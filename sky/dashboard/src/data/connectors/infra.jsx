@@ -54,7 +54,6 @@ export async function getEnabledCloudsList() {
 
     // Fetch enabled clouds for all workspaces in a single batch call
     const batchResult = await dashboardCache.get(getEnabledCloudsBatch, [
-      workspaceNames,
       false,
     ]);
 
@@ -128,7 +127,7 @@ export async function getCloudInfrastructure(forceRefresh = false) {
     } else {
       // Fetch enabled clouds for all workspaces in a single batch call
       const batchResult = await dashboardCache
-        .get(getEnabledCloudsBatch, [workspaceNames, false])
+        .get(getEnabledCloudsBatch, [false])
         .catch(() => ({}));
 
       const enabledCloudsSet = new Set();
@@ -274,9 +273,8 @@ export async function getWorkspaceInfrastructure() {
     const { getEnabledCloudsBatch } = await import(
       '@/data/connectors/workspaces'
     );
-    const workspaceNames = Object.keys(workspacesData);
     const batchResult = await dashboardCache
-      .get(getEnabledCloudsBatch, [workspaceNames, true])
+      .get(getEnabledCloudsBatch, [true])
       .catch(() => ({}));
 
     const workspaceInfraData = {};
@@ -399,9 +397,8 @@ export async function getWorkspaceContexts() {
     const { getEnabledCloudsBatch } = await import(
       '@/data/connectors/workspaces'
     );
-    const workspaceNames = Object.keys(workspacesData);
     const batchResult = await dashboardCache
-      .get(getEnabledCloudsBatch, [workspaceNames, true])
+      .get(getEnabledCloudsBatch, [true])
       .catch(() => ({}));
 
     const workspaceInfraData = {};

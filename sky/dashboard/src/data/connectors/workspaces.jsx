@@ -448,16 +448,11 @@ async function readTaskResult(resultResponse, taskName) {
   return data;
 }
 
-// Update workspace configuration
-export async function getEnabledCloudsBatch(
-  workspaceNames = [],
-  expand = false
-) {
+// Enabled clouds of every workspace the caller can see. The server picks the
+// workspaces, so the URL does not grow with their number.
+export async function getEnabledCloudsBatch(expand = false) {
   try {
     const params = new URLSearchParams();
-    if (workspaceNames.length > 0) {
-      params.append('workspaces', workspaceNames.join(','));
-    }
     if (expand) {
       params.append('expand', 'true');
     }

@@ -5,7 +5,7 @@ import json
 import os
 import tempfile
 import typing
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 from sky import catalog
 from sky import clouds
@@ -13,6 +13,7 @@ from sky import exceptions
 from sky import sky_logging
 from sky import skypilot_config
 from sky.adaptors import nebius
+from sky.adaptors.common import LazyImport
 from sky.provision.nebius import constants as nebius_constants
 from sky.provision.nebius import utils
 from sky.utils import annotations
@@ -24,12 +25,47 @@ if typing.TYPE_CHECKING:
     from sky import resources as resources_lib
     from sky.utils import volume as volume_lib
 
+# The catalog imports the Nebius cloud class.
+nebius_catalog = LazyImport('sky.catalog.nebius_catalog')
+
 _INDENT_PREFIX = '    '
 
 _SERVICE_ACCOUNT_DOCS = ('https://docs.skypilot.co/en/latest/cloud-setup/'
                          'cloud-permissions/nebius.html')
 
 logger = sky_logging.init_logger(__name__)
+
+_SPOT_POLICY_HINT = ('Check nebius.spot_pricing for the region and platform '
+                     'you want to use. To allow spot VMs there, set a pricing '
+                     'policy ID or use price_taker to accept the market price.')
+
+
+def _get_spot_pricing(
+    resources: Optional['resources_lib.Resources'],) -> Dict[str, Any]:
+    if resources is None or not resources.use_spot:
+        return {}
+    return skypilot_config.get_nested(
+        ('nebius', 'spot_pricing'),
+        default_value={},
+        override_configs=resources.cluster_config_overrides)
+
+
+def _spot_pricing_rule(pricing: Dict[str, Any], region: str,
+                       platform: str) -> str:
+    fallback = pricing.get('fallback', 'price_taker')
+    return pricing.get('policies', {}).get(region, {}).get(platform, fallback)
+
+
+def _get_spot_offer_filter(
+    resources: Optional['resources_lib.Resources'],
+) -> Optional[Callable[[str, str], bool]]:
+    pricing = _get_spot_pricing(resources)
+    if pricing.get('fallback') == 'skip' or any(
+            'skip' in entries.values()
+            for entries in pricing.get('policies', {}).values()):
+        return lambda region, platform: _spot_pricing_rule(
+            pricing, region, platform) != 'skip'
+    return None
 
 
 def _describe_credentials_load_error(e: Exception) -> str:
@@ -185,6 +221,29 @@ class Nebius(clouds.Cloud):
     def _max_cluster_name_length(cls) -> Optional[int]:
         return cls._MAX_CLUSTER_NAME_LEN_LIMIT
 
+    @staticmethod
+    def spot_resources_for_resize(
+        launched: 'resources_lib.LaunchableResources',
+        requested: 'resources_lib.Resources',
+        needs_new_vms: bool,
+    ) -> 'resources_lib.LaunchableResources':
+        overrides = requested.cluster_config_overrides.get('nebius', {})
+        if 'spot_pricing' in overrides:
+            launched = launched.copy(_cluster_config_overrides={
+                'nebius': {
+                    'spot_pricing': overrides['spot_pricing']
+                }
+            })
+        if needs_new_vms:
+            assert launched.region is not None, launched
+            platform = launched.instance_type.split('_', 1)[0]
+            if _spot_pricing_rule(_get_spot_pricing(launched), launched.region,
+                                  platform) == 'skip':
+                raise exceptions.ResourcesMismatchError(
+                    f'Cannot resize: Nebius spot pricing is set to skip for '
+                    f'{platform} in {launched.region}.')
+        return launched
+
     @classmethod
     def regions_with_offering(
         cls,
@@ -197,9 +256,8 @@ class Nebius(clouds.Cloud):
     ) -> List[clouds.Region]:
         assert zone is None, 'Nebius does not support zones.'
         del accelerators, zone  # unused
-        regions = catalog.get_region_zones_for_instance_type(
-            instance_type, use_spot, 'nebius')
-
+        regions = nebius_catalog.get_region_zones_for_instance_type(
+            instance_type, use_spot, _get_spot_offer_filter(resources))
         if region is not None:
             regions = [r for r in regions if r.name == region]
         return regions
@@ -432,6 +490,8 @@ class Nebius(clouds.Cloud):
             # Nebius does not support specific zones.
             'zones': None,
             'use_spot': resources.use_spot,
+            'spot_pricing': _spot_pricing_rule(_get_spot_pricing(resources),
+                                               region.name, platform),
             'filesystems': resources_vars_fs,
             'network_tier': resources.network_tier,
             'disk_tier': _get_disk_tier(),
@@ -479,12 +539,18 @@ class Nebius(clouds.Cloud):
         self, resources: 'resources_lib.Resources'
     ) -> 'resources_utils.FeasibleResources':
         """Returns a list of feasible resources for the given resources."""
+        spot_offer_filter = _get_spot_offer_filter(resources)
+        hint = _SPOT_POLICY_HINT if spot_offer_filter is not None else None
         if resources.instance_type is not None:
             assert resources.is_launchable(), resources
             ok, msg = Nebius.check_disk_tier(resources.instance_type,
                                              resources.disk_tier)
             if not ok:
                 return resources_utils.FeasibleResources([], [], msg)
+            if spot_offer_filter is not None and not self.regions_with_offering(
+                    resources.instance_type, None, True, resources.region,
+                    resources.zone, resources):
+                return resources_utils.FeasibleResources([], [], hint)
             return resources_utils.FeasibleResources([resources], [], None)
 
         def _make(instance_list):
@@ -503,7 +569,8 @@ class Nebius(clouds.Cloud):
         accelerators = resources.accelerators
         if accelerators is None:
             # Return a default instance type
-            default_instance_type = Nebius.get_default_instance_type(
+            default_instance_type = nebius_catalog.get_default_instance_type(
+                spot_offer_filter=spot_offer_filter,
                 cpus=resources.cpus,
                 memory=resources.memory,
                 disk_tier=resources.disk_tier,
@@ -515,28 +582,28 @@ class Nebius(clouds.Cloud):
             if default_instance_type is None:
                 # TODO: Add hints to all return values in this method to help
                 #  users understand why the resources are not launchable.
-                return resources_utils.FeasibleResources([], [], None)
+                return resources_utils.FeasibleResources([], [], hint)
             else:
                 return resources_utils.FeasibleResources(
                     _make([default_instance_type]), [], None)
 
         assert len(accelerators) == 1, resources
         acc, acc_count = list(accelerators.items())[0]
-        (instance_list,
-         fuzzy_candidate_list) = catalog.get_instance_type_for_accelerator(
-             acc,
-             acc_count,
-             use_spot=resources.use_spot,
-             cpus=resources.cpus,
-             memory=resources.memory,
-             local_disk=resources.local_disk,
-             region=resources.region,
-             zone=resources.zone,
-             max_hourly_cost=resources.max_hourly_cost,
-             clouds='nebius')
-        if instance_list is None:
+        (instance_list, fuzzy_candidate_list
+        ) = nebius_catalog.get_instance_type_for_accelerator(
+            acc,
+            acc_count,
+            use_spot=resources.use_spot,
+            cpus=resources.cpus,
+            memory=resources.memory,
+            local_disk=resources.local_disk,
+            region=resources.region,
+            zone=resources.zone,
+            max_hourly_cost=resources.max_hourly_cost,
+            spot_offer_filter=spot_offer_filter)
+        if not instance_list:
             return resources_utils.FeasibleResources([], fuzzy_candidate_list,
-                                                     None)
+                                                     hint)
         return resources_utils.FeasibleResources(_make(instance_list),
                                                  fuzzy_candidate_list, None)
 
@@ -605,21 +672,26 @@ class Nebius(clouds.Cloud):
             It is False when either of those are not set, which would hint
             with a string on unset credential.
         """
-        hints = None
-        if not nebius_profile_in_aws_cred_and_config():
-            hints = (f'[{nebius.NEBIUS_PROFILE_NAME}] profile '
-                     'is not set in ~/.aws/credentials.')
-        if hints:
-            hints += ' Run the following commands:'
-            if not nebius_profile_in_aws_cred_and_config():
-                hints += (
-                    f'\n{_INDENT_PREFIX}  $ pip install boto3'
-                    f'\n{_INDENT_PREFIX}  $ aws configure --profile nebius')
-            hints += (
-                f'\n{_INDENT_PREFIX}For more info: '
-                'https://docs.skypilot.co/en/latest/getting-started/installation.html#nebius'  # pylint: disable=line-too-long
-            )
-        return (False, hints) if hints else (True, hints)
+        if (nebius.storage_credential_files() is not None or
+                nebius_profile_in_aws_cred_and_config()):
+            return True, None
+        profile = nebius.NEBIUS_PROFILE_NAME
+        env = (f'AWS_SHARED_CREDENTIALS_FILE={nebius.STORAGE_CREDENTIALS_PATH} '
+               f'AWS_CONFIG_FILE={nebius.STORAGE_CONFIG_PATH}')
+        hints = (
+            f'[{profile}] profile is not set in '
+            f'{nebius.STORAGE_CREDENTIALS_PATH} and '
+            f'{nebius.STORAGE_CONFIG_PATH} (or, as before, in '
+            '~/.aws/credentials and ~/.aws/config). Run the following '
+            'commands:'
+            f'\n{_INDENT_PREFIX}  $ pip install boto3'
+            f'\n{_INDENT_PREFIX}  $ {env} aws configure --profile {profile}'
+            f'\n{_INDENT_PREFIX}  $ {env} aws configure set endpoint_url '
+            f'https://storage.<REGION>.nebius.cloud:443 --profile {profile}'
+            f'\n{_INDENT_PREFIX}For more info: '
+            'https://docs.skypilot.co/en/latest/getting-started/installation.html#nebius'  # pylint: disable=line-too-long
+        )
+        return False, hints
 
     def get_credential_file_mounts(self) -> Dict[str, str]:
         credential_file_mounts = {}
@@ -637,7 +709,11 @@ class Nebius(clouds.Cloud):
             if filepath == tenant_id_path:
                 continue
             credential_file_mounts[filepath] = filepath
-        if nebius_profile_in_aws_cred_and_config():
+        storage_files = nebius.storage_credential_files()
+        if storage_files is not None:
+            for path in storage_files:
+                credential_file_mounts[path] = path
+        elif nebius_profile_in_aws_cred_and_config():
             credential_file_mounts['~/.aws/credentials'] = '~/.aws/credentials'
             credential_file_mounts['~/.aws/config'] = '~/.aws/config'
         return credential_file_mounts

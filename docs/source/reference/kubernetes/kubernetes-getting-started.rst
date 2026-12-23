@@ -213,7 +213,23 @@ Your image must satisfy the following requirements:
 
 Using images from private repositories
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-To use images from private repositories (e.g., Private DockerHub, Amazon ECR, Google Artifact Registry), create a `secret <https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/#create-a-secret-by-providing-credentials-on-the-command-line>`_ in your Kubernetes cluster and edit your :ref:`SkyPilot config <config-yaml>` to specify the secret like so:
+There are two ways to use images from private repositories (e.g., Private DockerHub, Amazon ECR, Google Artifact Registry, NVIDIA NGC).
+
+**Per task.** Set the registry login in the task, as on other clouds:
+
+.. code-block:: yaml
+
+    resources:
+      image_id: docker:<registry>/<repo>/<image>:<tag>
+
+    secrets:
+      SKYPILOT_DOCKER_USERNAME: <user>
+      SKYPILOT_DOCKER_PASSWORD: <password>
+      SKYPILOT_DOCKER_SERVER: <registry>
+
+SkyPilot creates an image pull secret named ``<cluster name>-registry-cred`` in the cluster's namespace, adds it to the pods' ``imagePullSecrets`` alongside any configured in ``pod_config``, and deletes it when the cluster is terminated. Anyone who can read Secrets in that namespace can read the credential. See :ref:`Private registries <docker-containers-private-registries>` for the values to use with each registry.
+
+**For everyone on a cluster.** Create a `secret <https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/#create-a-secret-by-providing-credentials-on-the-command-line>`_ in your Kubernetes cluster and edit your :ref:`SkyPilot config <config-yaml>` to specify the secret like so:
 
 .. code-block:: yaml
 

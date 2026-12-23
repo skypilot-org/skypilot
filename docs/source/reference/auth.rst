@@ -395,9 +395,9 @@ Creating service accounts
 
    * **Token Name**: Descriptive name (e.g., "pipeline")
    * **Expiration**: Optional (defaults to 30 days)
+   * **Role**: Admin, User, or Viewer (defaults to :ref:`config-yaml-rbac-default-role`)
 
 3. **Save the token immediately** - it won't be shown again
-4. Assign appropriate role (admin/user)
 
 .. image:: ../images/client-server/service-account.png
     :alt: Service account
@@ -421,6 +421,20 @@ Or, use the ``SKYPILOT_SERVICE_ACCOUNT_TOKEN`` environment variable:
     $ sky api info
 
 To call the API server over HTTP without the CLI or the SDK, send the token as a bearer token; see :ref:`rest-api`.
+
+Service accounts and their creators
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A service account does not depend on the user who created it. Its token keeps working, with the service account's own role, after its creator's role is lowered or its creator is deleted.
+
+- **Deleting a user keeps their service accounts.** When an admin deletes a user in the dashboard, the confirmation lists the service accounts that user created, so the admin can delete them too. Deleting a user does revoke tokens that act as the user, such as the tokens of their managed jobs.
+- **A creator cannot manage a service account with a higher role than their own.** Rotating its token, changing its role and deleting it then need an admin. Otherwise a user whose role was lowered could rotate an ``admin`` service account they created and get a fresh ``admin`` token. When an admin lowers a user's role in the dashboard, the confirmation lists the service accounts above the new role, so the admin can lower their role or delete them. Rotating a service account's token is not enough: the account's running managed jobs hold their own tokens, which act as the account until their role is lowered or the account is deleted.
+
+.. note::
+
+  User IDs are derived from the username. A user recreated with the same name as a deleted user is treated as the creator of the deleted user's remaining service accounts, within the rule above. Before recreating a deleted username, an admin should review or delete that user's old service accounts in **Users > Service Accounts**.
+
+For automation that must keep working when people change roles or leave, have an admin create the service account.
 
 Example: GitHub actions (CI/CD)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -610,21 +624,24 @@ Test that the configuration is working:
     # Should complete login without browser redirect
 
 
+.. _skypilot-rbac:
+
 SkyPilot RBAC
 -------------
 
-SkyPilot provides basic RBAC (role-based access control) support. Two roles are supported:
+SkyPilot provides basic RBAC (role-based access control) support. Three roles are supported:
 
-- **User**: Use SkyPilot as usual to launch and manage resources (clusters, jobs, etc.).
 - **Admin**: Manage SkyPilot API server settings, users, and workspaces.
+- **User**: Use SkyPilot as usual to launch and manage resources (clusters, jobs, etc.).
+- **Viewer**: Read-only access. View clusters, jobs, logs, and users in the workspaces the viewer can access, but cannot launch, cancel, or delete resources, or change any settings.
 
 RBAC support is enabled only when :ref:`SSO authentication <api-server-oauth>` is used (not when using :ref:`basic auth <api-server-basic-auth>`).
 
 Config :ref:`config-yaml-rbac-default-role` determines whether a new
-SkyPilot user is created with the ``user`` or ``admin`` role. If it is unset,
-new users get ``user``, except that while no user or service account that can
-still log in holds ``admin``, the first new user who logs in through an auth
-proxy or OAuth2 proxy gets ``admin``.
+SkyPilot user is created with the ``admin``, ``user``, or ``viewer`` role. If
+it is unset, new users get ``user``, except that while no user or service
+account that can still log in holds ``admin``, the first new user who logs in
+through an auth proxy or OAuth2 proxy gets ``admin``.
 
 User management
 ~~~~~~~~~~~~~~~
@@ -640,4 +657,4 @@ Admins can click on the **Users** tab in the SkyPilot dashboard to manage users 
 Supported operations:
 
 * ``Admin`` role can update the role for all users, and delete users.
-* ``User`` role can view all users and their roles.
+* ``User`` and ``Viewer`` roles can view all users and their roles.

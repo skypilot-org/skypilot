@@ -71,7 +71,7 @@ setup: |
   # Install Verl and its dependencies (skip Megatron for this example)
   USE_MEGATRON=0 bash scripts/install_vllm_sglang_mcore.sh
   uv pip install --no-deps -e .
-  uv pip install "ray[default]"  # For Ray dashboard
+  uv pip install "ray[default]<2.61"  # For Ray dashboard
 
   # Pin uvloop to 0.21.0 to work around asyncio event loop bug
   # See: https://github.com/volcengine/verl/issues/3806

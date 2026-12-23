@@ -12,8 +12,10 @@ from starlette.datastructures import Headers
 
 from sky import exceptions
 from sky import models
+from sky.server import constants as server_constants
 from sky.server.auth import db_lookup
 from sky.server.auth.oauth2_proxy import OAuth2ProxyMiddleware
+from sky.skylet import constants
 
 
 class TestOAuth2ProxyMiddleware:
@@ -480,19 +482,56 @@ class TestOriginalOAuth2ProxyMiddlewareLoopback:
         return request
 
     @pytest.mark.asyncio
-    async def test_loopback_bypass_enabled(self, middleware_enabled,
-                                           loopback_request):
-        """Test that loopback requests bypass OAuth2 when consolidation mode is enabled."""
-        with mock.patch('sky.jobs.utils.is_consolidation_mode',
-                        return_value=True):
-            response = await middleware_enabled.authenticate(loopback_request)
+    async def test_internal_request_bypasses(self, middleware_enabled,
+                                             loopback_request, monkeypatch):
+        """A request carrying the server's internal token skips OAuth2."""
+        monkeypatch.setenv(constants.ENV_VAR_INTERNAL_AUTH_TOKEN, 'tok')
+        loopback_request.headers = Headers(
+            {server_constants.INTERNAL_AUTH_HEADER: 'tok'})
+        response = await middleware_enabled.authenticate(loopback_request)
 
         assert response is None
 
     @pytest.mark.asyncio
+    async def test_loopback_bypasses_on_local_only_server(
+            self, middleware_enabled, loopback_request, monkeypatch):
+        """A laptop `sky api start` keeps serving its own CLI."""
+        monkeypatch.setenv(constants.ENV_VAR_SERVER_LOCAL_ONLY, '1')
+        response = await middleware_enabled.authenticate(loopback_request)
+
+        assert response is None
+
+    @pytest.mark.asyncio
+    async def test_loopback_without_token_does_not_bypass(
+            self, middleware_enabled, loopback_request, monkeypatch):
+        """A loopback peer alone (port-forward, same-host proxy, sidecar) goes
+        through the OAuth2 flow on a deployed server."""
+        monkeypatch.setenv(constants.ENV_VAR_INTERNAL_AUTH_TOKEN, 'tok')
+        monkeypatch.setenv(constants.ENV_VAR_SERVER_LOCAL_ONLY, '0')
+        loopback_request.url.path = '/api/status'
+        mock_response = mock.Mock()
+        mock_response.status = http.HTTPStatus.UNAUTHORIZED
+        mock_response_ctx = mock.AsyncMock()
+        mock_response_ctx.__aenter__.return_value = mock_response
+        mock_response_ctx.__aexit__.return_value = None
+
+        with mock.patch('aiohttp.ClientSession') as mock_session_class:
+            mock_session = mock.Mock()
+            mock_session.request.return_value = mock_response_ctx
+            mock_session_class.return_value.__aenter__.return_value = mock_session
+            mock_session_class.return_value.__aexit__.return_value = None
+
+            response = await middleware_enabled.authenticate(loopback_request)
+
+        assert response.status_code == http.HTTPStatus.TEMPORARY_REDIRECT.value
+
+    @pytest.mark.asyncio
     async def test_loopback_bypass_with_proxy_headers(self, middleware_enabled,
-                                                      loopback_request):
+                                                      loopback_request,
+                                                      monkeypatch):
         """Test that loopback requests with proxy headers do NOT bypass (security)."""
+        # Even on a local-only server, a proxy header means a forwarded caller.
+        monkeypatch.setenv(constants.ENV_VAR_SERVER_LOCAL_ONLY, '1')
         request = loopback_request
         request.url.path = '/api/status'
         request.headers = Headers({'X-Forwarded-For': '203.0.113.1'})

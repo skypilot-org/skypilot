@@ -25,7 +25,7 @@ Ask the user for the API server endpoint. A local server (`sky api start`) liste
 
 ## Authenticate
 
-On a server with authentication, send a service account token: `Authorization: Bearer sky_...`. An admin creates one in the dashboard under **Users → Service Accounts**. Ask the user for it, keep it in an environment variable, and never print or log it.
+On a server with authentication, send a service account token: `Authorization: Bearer sky_...`. An admin creates one in the dashboard under **Users → Service Accounts**. Ask the user to provide it as the `TOKEN` environment variable where you run commands (for example `read -rs TOKEN && export TOKEN` before starting the session, which keeps it out of shell history) instead of pasting it into the conversation, read it only from that variable, and never print or log it.
 
 ## The request pattern
 

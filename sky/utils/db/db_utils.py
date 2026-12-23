@@ -522,6 +522,22 @@ _sqlite_engine_cache: Dict[str, sqlalchemy.engine.Engine] = {}
 _db_creation_lock = threading.Lock()
 
 
+def _drop_inherited_connections() -> None:
+    """Make a forked child open its own DB connections.
+
+    Pooled connections a child inherits are sockets its parent, and every
+    other child forked from that parent, may still use. ``close=False``
+    leaves them open for the parent and gives each engine a fresh pool.
+    """
+    for engine in (list(_postgres_engine_cache.values()) +
+                   list(_sqlite_engine_cache.values())):
+        engine.dispose(close=False)
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_drop_inherited_connections)
+
+
 def set_max_connections(max_connections: int):
     global _max_connections
     _max_connections = max_connections
@@ -713,7 +729,7 @@ def _resolve_conn_string(direct: bool) -> Optional[str]:
     return base
 
 
-def _pooler_configured() -> bool:
+def pooler_configured() -> bool:
     """Whether a connection pooler is configured for non-direct engines."""
     return bool(
         os.environ.get(constants.ENV_VAR_DB_POOL_CONNECTION_URI) or
@@ -964,8 +980,8 @@ def get_engine(
                             'postgresql+asyncpg://',
                             poolclass=sqlalchemy.NullPool,
                             async_creator=_make_asyncpg_creator(conn_string)))
-                elif pool_size == 0 or (direct and _pooler_configured()):
-                    if direct and _pooler_configured():
+                elif pool_size == 0 or (direct and pooler_configured()):
+                    if direct and pooler_configured():
                         role = sql_metrics.DB_STATE_DIRECT
                     # NullPool: no persistent connections. Used when no pool
                     # size is configured, and — crucially — for the direct

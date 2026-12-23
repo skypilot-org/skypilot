@@ -2,6 +2,7 @@
 import functools
 import io
 import json
+import re
 from typing import Any, Callable, Dict, List, Optional
 
 import pytest
@@ -104,8 +105,9 @@ class _ApiClient:
             items = self.nodes
         else:
             assert path == _PODS_PATH, path
-            field_selector = dict(query_params)['fieldSelector']
-            excluded = {f.split('!=')[1] for f in field_selector.split(',')}
+            field_selector = dict(query_params).get('fieldSelector')
+            excluded = ({f.split('!=')[1] for f in field_selector.split(',')}
+                        if field_selector else set())
             items = [
                 p for p in self.pods if p['status']['phase'] not in excluded
             ]
@@ -293,8 +295,7 @@ def cluster_env(monkeypatch):
     return configure
 
 
-_Provider = Callable[[str, List[str]],
-                     Optional[plugin_extensions.KubernetesNodeSnapshot]]
+_Provider = Callable[..., Optional[plugin_extensions.KubernetesNodeSnapshot]]
 
 
 def _serve(monkeypatch, api: _ApiClient, provider: Optional[_Provider]) -> None:
@@ -333,7 +334,7 @@ def _assert_snapshot_matches_api(monkeypatch, cluster: str, **list_kwargs):
 
     requested_keys: List[str] = []
 
-    def provider(context, label_keys):
+    def provider(context, label_keys, label_key_prefixes=()):
         # Keeps only the requested labels and the Ready condition, as a cache
         # serving the snapshot may.
         if context != _CONTEXT:
@@ -346,7 +347,8 @@ def _assert_snapshot_matches_api(monkeypatch, cluster: str, **list_kwargs):
                      'labels': {
                          k: v
                          for k, v in node['metadata']['labels'].items()
-                         if k in label_keys
+                         if k in label_keys or
+                         k.startswith(tuple(label_key_prefixes))
                      },
                  },
                  status=dict(node['status'],
@@ -499,3 +501,83 @@ def test_busy_slice_does_not_hide_an_idle_slice(monkeypatch, cluster_env):
     assert counts['tpu7x'] == [8]
     assert capacity['tpu7x'] == 16
     assert available['tpu7x'] == 8
+
+
+_PART_PRODUCT_LABEL_RE = re.compile(
+    r'^example\.com/part-(?P<part>\w+)\.product$')
+
+
+def _list_example_parts(context, labels, capacity, allocatable):
+    del context
+    if labels.get('example.com/part.strategy') != 'mixed':
+        return None
+    accelerators = []
+    for key, value in labels.items():
+        match = _PART_PRODUCT_LABEL_RE.match(key)
+        if match is None:
+            continue
+        resource_key = f'example.com/part-{match["part"]}'
+        accelerators.append(
+            plugin_extensions.NodeAccelerator(
+                name=value,
+                resource_key=resource_key,
+                capacity=int(capacity.get(resource_key, '0')),
+                allocatable=int(allocatable.get(resource_key, '0')),
+                label_key=key,
+                label_value=value,
+                parent='H100-80GB',
+                fraction=0.5))
+    return accelerators
+
+
+def _part_cluster(monkeypatch):
+    nodes = [
+        _node('part-node',
+              labels={
+                  'nvidia.com/gpu.product': 'NVIDIA-H100-80GB-HBM3',
+                  'example.com/part.strategy': 'mixed',
+                  'example.com/part-half.product': 'H100-80GB-half',
+              },
+              capacity={'example.com/part-half': '2'}),
+    ]
+    pods = [_pod('half', 'part-node', {'example.com/part-half': '1'})]
+    monkeypatch.setitem(_CLUSTERS, 'parts', (nodes, pods))
+    return nodes, pods
+
+
+def test_snapshot_keeps_labels_of_source_prefixes(monkeypatch, cluster_env):
+    _part_cluster(monkeypatch)
+    plugin_extensions.AcceleratorSource.register(
+        _list_example_parts, label_key_prefixes=['example.com/part'])
+    try:
+        counts, capacity, available = _assert_snapshot_matches_api(
+            monkeypatch, 'parts')
+    finally:
+        plugin_extensions.AcceleratorSource.unregister()
+    assert counts == {'H100-80GB-half': [1, 2]}
+    assert capacity == {'H100-80GB-half': 2}
+    assert available == {'H100-80GB-half': 1}
+
+
+def test_provider_without_prefixes_param(monkeypatch, cluster_env):
+    """A provider that takes no label_key_prefixes serves when no source
+    declares prefixes, and is skipped when one does."""
+    nodes, pods = _part_cluster(monkeypatch)
+
+    def provider(context, label_keys):
+        del context, label_keys
+        return plugin_extensions.KubernetesNodeSnapshot(nodes=nodes, pods=pods)
+
+    api = _ApiClient(nodes, pods)
+    _list_realtime(monkeypatch, api, provider=provider)
+    assert api.calls == []
+
+    plugin_extensions.AcceleratorSource.register(
+        _list_example_parts, label_key_prefixes=['example.com/part'])
+    try:
+        expected = _list_realtime(monkeypatch, _ApiClient(nodes, pods))
+        api = _ApiClient(nodes, pods)
+        assert _list_realtime(monkeypatch, api, provider=provider) == expected
+    finally:
+        plugin_extensions.AcceleratorSource.unregister()
+    assert _NODES_PATH in api.calls

@@ -1,5 +1,5 @@
 # SkyServe YAML to run a simple rayserve endpoint.
-# 
+#
 # Usage:
 #   sky serve up examples/serve/ray_serve/ray_serve.yaml
 
@@ -13,6 +13,6 @@ resources:
 
 workdir: examples/serve/ray_serve
 
-setup: pip install "ray[serve]"
+setup: pip install "ray[serve]<2.61"
 
 run: serve run serve:app --host 0.0.0.0

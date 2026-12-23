@@ -251,8 +251,9 @@ def _launch_naming(user_id,
     with _as(user_id), skypilot_config.local_active_workspace_ctx(workspace), \
          mock.patch('sky.data.storage.common_utils.is_in_request_context',
                     return_value=True), \
-         mock.patch('sky.jobs.server.core.clouds.Kubernetes.'
-                    'check_request_keeps_server_identity', side_effect=_Proceeded):
+         mock.patch('sky.jobs.server.core.backend_utils.'
+                    'check_request_keeps_server_credentials',
+                    side_effect=_Proceeded):
         jobs_core._launch(task,
                           dag_utils.convert_entrypoint_to_dag(task), {},
                           name=None,

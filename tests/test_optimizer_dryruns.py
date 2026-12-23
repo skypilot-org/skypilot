@@ -1,4 +1,5 @@
 import io
+import re
 import sys
 import tempfile
 import textwrap
@@ -14,6 +15,7 @@ from sky import clouds
 from sky import exceptions
 from sky import optimizer
 from sky import skypilot_config
+from sky.catalog import common as catalog_common
 from sky.client.cli import command
 from sky.utils import registry
 from sky.utils import resources_utils
@@ -279,6 +281,39 @@ def test_instance_type_matches_memory(enable_all_clouds):
     _test_resources_launch(sky.AWS(), instance_type='g4dn.2xlarge', memory=32)
 
 
+def _cheapest_lambda_instance_types(min_cpus: float,
+                                    min_memory_gb: float) -> Set[str]:
+    """Cheapest Lambda instance types with >= min_cpus and >= min_memory_gb.
+
+    Lambda's hosted catalog only lists instance types Lambda currently
+    offers, so it gains and loses whole families from day to day (e.g. all
+    A6000 types disappeared on 2026-11-30). Deriving the expectation from the
+    catalog keeps the test checking that the optimizer picks the cheapest
+    feasible Lambda instance without pinning a name that can vanish.
+    """
+    df = catalog_common.read_catalog('lambda/vms.csv')
+    df = df[(df['vCPUs'] >= min_cpus) & (df['MemoryGiB'] >= min_memory_gb)]
+    df = df.dropna(subset=['Price'])
+    if df.empty:
+        return set()
+    return set(df[df['Price'] == df['Price'].min()]['InstanceType'])
+
+
+def _assert_lambda_choice(stdout: str, min_cpus: float,
+                          min_memory_gb: float) -> None:
+    expected = _cheapest_lambda_instance_types(min_cpus, min_memory_gb)
+    if not expected:
+        # Nothing in the current Lambda catalog satisfies the request.
+        return
+    # Match whole instance names so e.g. 'gpu_1x_a100' does not match
+    # 'gpu_1x_a100_sxm4'.
+    assert any(
+        re.search(rf'(?<![\w.-]){re.escape(instance_type)}(?![\w.-])', stdout)
+        for instance_type in expected
+    ), (f'Expected one of the cheapest Lambda instance types {expected} with '
+        f'>= {min_cpus} vCPUs and >= {min_memory_gb} GB memory in:\n{stdout}')
+
+
 def test_instance_type_from_cpu_memory(enable_all_clouds, capfd):
     _test_resources_launch(cpus=8)
     stdout, _ = capfd.readouterr()
@@ -301,7 +336,7 @@ def test_instance_type_from_cpu_memory(enable_all_clouds, capfd):
     assert 'r6i.2xlarge' in stdout  # AWS, 8 vCPUs, 64 GB memory
     assert 'Standard_E8s_v5' in stdout  # Azure, 8 vCPUs, 64 GB memory
     assert 'n4-highmem-8' in stdout  # GCP, 8 vCPUs, 64 GB memory
-    assert 'gpu_1x_a6000' in stdout  # Lambda, 14 vCPUs, 100 GB memory
+    _assert_lambda_choice(stdout, min_cpus=0, min_memory_gb=64)
 
     _test_resources_launch(cpus='4+', memory='4+')
     stdout, _ = capfd.readouterr()
@@ -311,7 +346,7 @@ def test_instance_type_from_cpu_memory(enable_all_clouds, capfd):
     assert 'n2-highcpu-4' in stdout  # GCP, 4 vCPUs, 4 GB memory
     assert 'c6i.xlarge' in stdout  # AWS, 4 vCPUs, 8 GB memory
     assert 'Standard_F4s_v2' in stdout  # Azure, 4 vCPUs, 8 GB memory
-    assert 'cpu_4x_general' in stdout  # Lambda, 4 vCPUs, 16 GB memory
+    _assert_lambda_choice(stdout, min_cpus=4, min_memory_gb=4)
 
     _test_resources_launch(accelerators='T4')
     stdout, _ = capfd.readouterr()

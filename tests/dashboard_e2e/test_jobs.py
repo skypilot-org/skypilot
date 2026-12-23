@@ -52,6 +52,11 @@ TASK_LOG = [
 ]
 CONTROLLER_LOG = ['e2e controller line one', 'e2e controller line two']
 
+# Two frames: whatever the render in progress started — a query, or the state
+# an answered query sets — has happened by the time this resolves.
+_TWO_FRAMES = ('() => new Promise(r => requestAnimationFrame('
+               '() => requestAnimationFrame(r)))')
+
 # --- request helpers ---------------------------------------------------------
 
 
@@ -98,6 +103,28 @@ def _wait_table_body(page: Page, since: int, pred: Callable[[Dict[str, Any]],
     page.recorder.wait_for_result(JOBS_QUEUE, since, match,
                                   f'{message}: the server must answer it')
     return body
+
+
+def _wait_table_page(page: Page, since: int, page_no: int,
+                     message: str) -> None:
+    """Wait for the answer to the query a page change starts, if it starts one.
+
+    `_wait_table_body` is for actions that always re-query the table. Changing
+    page is not one of them: the dashboard also reads the whole listing in the
+    background and caches every page of it, so a click can render page
+    `page_no` from that cache and send no request at all. When a request is
+    sent, the rows are its answer, and a busy server can take longer than an
+    assertion's timeout to answer it — so wait for the answer here, and leave
+    the assertions to check only what the page renders from it.
+    """
+    match = lambda b: _is_jobs_page(b) and b.get('page') == page_no  # pylint: disable=unnecessary-lambda-assignment
+    # The query goes out in the render that wrote the page number into the URL,
+    # which the caller has waited for. Two frames later a query that was on its
+    # way has been recorded, so nothing recorded means the table rendered from
+    # the cached listing and there is no answer to wait for.
+    page.evaluate(_TWO_FRAMES)
+    if any(match(b) for b in page.recorder.posts(JOBS_QUEUE, since)):
+        page.recorder.wait_for_result(JOBS_QUEUE, since, match, message)
 
 
 # --- twist helpers -----------------------------------------------------------
@@ -649,11 +676,14 @@ def test_pagination_and_page_size(make_user, seed_job, open_as, uid, twist):
     expect(_job_link(page, names[1]),
            'page 1 must not list my second-oldest job').to_have_count(0)
 
+    since = page.recorder.mark()
     page.locator('button:has(path[d="M9 18l6-6-6-6"])').first.click()
     expect(_footer(page, 11, 12, 12),
            'the next page must read "11 – 12 of 12"').to_be_visible()
     expect(page, 'the next page must put page=2 in the URL').to_have_url(
         re.compile(r'[?&]page=2(&|$)'))
+    _wait_table_page(page, since, 2,
+                     'the next page must be answered by the server')
     for name in names[:2]:
         expect(_job_link(page, name),
                f'page 2 must list my oldest jobs: {name}').to_be_visible()

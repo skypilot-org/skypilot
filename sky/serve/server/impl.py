@@ -14,7 +14,6 @@ import colorama
 import filelock
 
 from sky import backends
-from sky import clouds
 from sky import exceptions
 from sky import execution
 from sky import global_user_state
@@ -25,6 +24,7 @@ from sky.adaptors import common as adaptors_common
 from sky.backends import backend_utils
 from sky.catalog import common as service_catalog_common
 from sky.data import storage as storage_lib
+from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.serve import constants as serve_constants
 from sky.serve import runner as serve_runner
 from sky.serve import serve_rpc_utils
@@ -646,8 +646,9 @@ def _up(
 ) -> Tuple[str, str]:
     """``up`` after the admin policy is applied."""
     noun = 'pool' if pool else 'service'
-    clouds.Kubernetes.check_request_keeps_server_identity()
-    clouds.Kubernetes.check_task_keeps_server_identity(dag.tasks[0])
+    backend_utils.check_request_keeps_server_credentials(dag.tasks[:1],
+                                                         mutated_user_config,
+                                                         any_cloud=True)
     dag.resolve_and_validate_volumes()
     dag.pre_mount_volumes()
     task = dag.tasks[0]
@@ -733,6 +734,18 @@ def _up(
             rid = common_utils.get_current_request_id()
             controller_job_id = hash(uuid.UUID(rid).int) & 0x7FFFFFFF
 
+        # The entrypoint is interpolated into a `run: |` shell line of the
+        # controller task YAML. shlex.quote makes it shell-safe, but a raw
+        # newline (or other YAML line break) in it would still dedent out of
+        # the block scalar and inject sibling task keys (secrets, workdir, ...).
+        # A real launch command never carries a control character.
+        entrypoint_cmd = common_utils.get_current_command()
+        if common_utils.contains_control_or_line_break(entrypoint_cmd):
+            with ux_utils.print_exception_no_traceback():
+                raise ValueError(
+                    'The launch command contains a control character and '
+                    'cannot be used to start a service.')
+
         vars_to_fill = {
             'remote_task_yaml_path': remote_tmp_task_yaml_path,
             'local_task_yaml_path': service_file.name,
@@ -743,7 +756,7 @@ def _up(
             'modified_catalogs':
                 service_catalog_common.get_modified_catalog_file_mounts(),
             'consolidation_mode_job_id': controller_job_id,
-            'entrypoint': shlex.quote(common_utils.get_current_command()),
+            'entrypoint': shlex.quote(entrypoint_cmd),
             # The controller may be shared among users, so the creator's user
             # hash has to be passed in explicitly rather than read from the
             # controller's own environment.
@@ -824,9 +837,8 @@ def _up(
             # Manually add the env variables to the run script. Originally
             # this is done in ray jobs submission but now we have to do it
             # manually because there is no ray runtime on the API server.
-            env_cmds = [
-                f'export {k}={v!r}' for k, v in controller_task.envs.items()
-            ]
+            env_cmds = controller_utils.build_env_export_cmds(
+                controller_task.envs)
             run_script = '\n'.join(env_cmds + [run_script])
             # Dump script for high availability recovery.
             serve_state.set_ha_recovery_script(service_name, run_script)
@@ -1073,7 +1085,8 @@ def update(
     # in the CLI. This is to ensure that we apply the policy to the final DAG
     # and get the mutated config.
     # TODO(cblmemo,zhwu): If a user sets a new skypilot_config, the update
-    # will not apply the config.
+    # will not apply the config. If it does, check that config here with
+    # `any_cloud=True`, as `_up` does.
     dag, mutated_user_config = admin_policy_utils.apply(
         task,
         request_name=request_names.AdminPolicyRequestName.SERVE_UPDATE,
@@ -1115,8 +1128,8 @@ def _update(
     """``update`` after the admin policy is applied."""
     noun = 'pool' if pool else 'service'
     capnoun = noun.capitalize()
-    clouds.Kubernetes.check_request_keeps_server_identity()
-    clouds.Kubernetes.check_task_keeps_server_identity(task)
+    # An update keeps the service's config (the policy's output is not sent).
+    backend_utils.check_request_keeps_server_credentials([task])
     if pool:
         _maybe_display_run_warning(task)
         # Use dummy run script for pool.
@@ -1564,12 +1577,15 @@ def status(
         if isinstance(service_names, str):
             service_names = [service_names]
 
-    try:
-        backend_utils.check_network_connection()
-    except exceptions.NetworkError as e:
-        with ux_utils.print_exception_no_traceback():
-            raise RuntimeError(f'Failed to refresh {noun}s status '
-                               'due to network error.') from e
+    # Pools run on the jobs controller, so pool status follows the jobs
+    # controller's network check setting. Services always check.
+    if not pool or controller_utils.jobs_network_check_enabled():
+        try:
+            backend_utils.check_network_connection()
+        except exceptions.NetworkError as e:
+            with ux_utils.print_exception_no_traceback():
+                raise RuntimeError(f'Failed to refresh {noun}s status '
+                                   'due to network error.') from e
 
     controller_type = controller_utils.get_controller_for_pool(pool)
     handle = backend_utils.is_controller_accessible(
@@ -1609,9 +1625,43 @@ def status(
                 service_record['endpoint'] = f'{protocol}://{endpoint}'
 
     _resolve_user_names(service_records)
+    _add_region_display_names(service_records)
     _withhold_details_of_others(service_records)
 
     return service_records
+
+
+def _add_region_display_names(service_records: List[Dict[str, Any]]) -> None:
+    """Adds the display name of the Kubernetes context of each replica.
+
+    Display names come from the config of the API server, which the
+    controller does not need to see. A replica gets `region_display_name`
+    (and `region_display_name_ambiguous`) only if its context has one, like
+    cluster records do.
+    """
+    for record in service_records:
+        for replica in record.get('replica_info') or []:
+            if not isinstance(replica, dict):
+                continue
+            cloud = replica.get('cloud')
+            region = replica.get('region')
+            if cloud is None:
+                # A controller that does not send the cloud and region sends
+                # the handle they are read from.
+                launched_resources = getattr(replica.get('handle'),
+                                             'launched_resources', None)
+                if launched_resources is None:
+                    continue
+                cloud = launched_resources.cloud
+                region = launched_resources.region
+            display_name = kubernetes_utils.get_region_display_name(
+                cloud, region)
+            if display_name is None:
+                continue
+            replica['region_display_name'] = display_name
+            replica['region_display_name_ambiguous'] = (
+                kubernetes_utils.is_region_display_name_ambiguous(
+                    cloud, region))
 
 
 def _readable_only(

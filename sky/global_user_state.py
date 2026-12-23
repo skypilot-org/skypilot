@@ -824,8 +824,12 @@ def add_or_update_cluster(cluster_name: str,
                 # pylint: disable-next=import-outside-toplevel
                 from sky.utils import instance_links as instance_links_utils
                 try:
+                    # Instances are tagged with the name on the cloud, which
+                    # differs from the display name when it is truncated.
                     generated = instance_links_utils.generate_instance_links(
-                        ci, cluster_name)
+                        ci,
+                        getattr(cluster_handle, 'cluster_name_on_cloud',
+                                cluster_name))
                     if generated:
                         instance_links = generated
                 except Exception as e:  # pylint: disable=broad-except
@@ -3012,9 +3016,32 @@ def get_cached_enabled_clouds(cloud_capability: 'cloud.CloudCapability',
     with orm.Session(engine) as session:
         row = session.query(config_table).filter_by(
             key=_get_enabled_clouds_key(cloud_capability, workspace)).first()
-    ret = []
-    if row:
-        ret = json.loads(row.value)
+    return _parse_enabled_clouds(row.value if row else None)
+
+
+@metrics_lib.time_me
+def get_cached_enabled_clouds_batch(
+        cloud_capability: 'cloud.CloudCapability',
+        workspaces: List[str]) -> Dict[str, List['clouds.Cloud']]:
+    """Same as `get_cached_enabled_clouds`, for many workspaces in one query."""
+    # Resolve the per-user key suffix once: it reads the whole config.
+    suffix = _config_key_user_suffix()
+    key_to_workspace = {
+        _ENABLED_CLOUDS_KEY_PREFIX + ws + '_' + cloud_capability.value + suffix:
+        ws for ws in workspaces
+    }
+    values: Dict[str, Optional[str]] = {}
+    if key_to_workspace:
+        engine = _db_manager.get_engine()
+        with orm.Session(engine) as session:
+            rows = session.query(config_table).filter(
+                config_table.c.key.in_(list(key_to_workspace))).all()
+        values = {key_to_workspace[row.key]: row.value for row in rows}
+    return {ws: _parse_enabled_clouds(values.get(ws)) for ws in workspaces}
+
+
+def _parse_enabled_clouds(value: Optional[str]) -> List['clouds.Cloud']:
+    ret = json.loads(value) if value else []
     enabled_clouds: List['clouds.Cloud'] = []
     for c in ret:
         try:
@@ -3063,11 +3090,14 @@ def _slurm_submit_as_user_enabled() -> bool:
         for config in cluster_configs.values())
 
 
-def _scope_config_key_to_user(key: str) -> str:
+def _config_key_user_suffix() -> str:
     if not _slurm_submit_as_user_enabled():
-        return key
-    user_id = common_utils.get_current_user().id
-    return f'{key}_{user_id}'
+        return ''
+    return f'_{common_utils.get_current_user().id}'
+
+
+def _scope_config_key_to_user(key: str) -> str:
+    return key + _config_key_user_suffix()
 
 
 def _get_enabled_clouds_key(cloud_capability: 'cloud.CloudCapability',
@@ -3195,7 +3225,9 @@ def get_allowed_clouds(workspace: str) -> List[str]:
             key=_get_allowed_clouds_key(workspace)).first()
     if row:
         return json.loads(row.value)
-    return []
+    # Nothing recorded yet: return the stale marker (sky.check), which unlike
+    # `[]` matches no config, so the next read refreshes.
+    return ['<stale>']
 
 
 @metrics_lib.time_me
@@ -3220,7 +3252,9 @@ def set_allowed_clouds(allowed_clouds: List[str], workspace: str) -> None:
 
 
 def _get_allowed_clouds_key(workspace: str) -> str:
-    return _ALLOWED_CLOUDS_KEY_PREFIX + workspace
+    # Per user like the enabled clouds rows: one user's refresh must not mark
+    # the config as applied for another user's rows.
+    return _scope_config_key_to_user(_ALLOWED_CLOUDS_KEY_PREFIX + workspace)
 
 
 @metrics_lib.time_me
@@ -3571,20 +3605,32 @@ def get_volume_names(
 def get_volume_owners(
     is_ephemeral: Optional[bool] = None,
     workspaces_filter: Optional[Set[str]] = None,
+    with_handle: bool = False,
 ) -> List[Dict[str, Any]]:
     """Name, workspace and user_hash of each volume the filters allow.
 
-    Like `get_volume_names`, it skips unpickling the handle, so a corrupt
-    handle cannot fail the caller.
+    A corrupt handle cannot fail the caller: without `with_handle` the handle
+    is not read, and with it a handle that fails to unpickle is None.
     """
     columns = [
         volume_table.c.name, volume_table.c.workspace, volume_table.c.user_hash
     ]
-    return [{
-        'name': row.name,
-        'workspace': row.workspace,
-        'user_hash': row.user_hash,
-    } for row in _query_volumes(columns, is_ephemeral, workspaces_filter, None)]
+    if with_handle:
+        columns.append(volume_table.c.handle)
+    owners = []
+    for row in _query_volumes(columns, is_ephemeral, workspaces_filter, None):
+        owner = {
+            'name': row.name,
+            'workspace': row.workspace,
+            'user_hash': row.user_hash,
+        }
+        if with_handle:
+            try:
+                owner['handle'] = pickle.loads(row.handle)
+            except Exception:  # pylint: disable=broad-except
+                owner['handle'] = None
+        owners.append(owner)
+    return owners
 
 
 @metrics_lib.time_me
@@ -3882,18 +3928,43 @@ def add_service_account_token(token_id: str,
 
 
 @metrics_lib.time_me
+def get_defining_service_account_token(
+        service_account_user_id: str) -> Optional[Dict[str, Any]]:
+    """The token row that created a service account, if it still exists.
+
+    Other rows can carry the same service account id: the tokens of managed
+    jobs the service account launched, whose creator is the account itself.
+    """
+    engine = _db_manager.get_engine()
+    with orm.Session(engine) as session:
+        row = session.query(service_account_token_table).filter(
+            service_account_token_table.c.service_account_user_id ==
+            service_account_user_id,
+            service_account_token_table.c.creator_user_hash !=
+            service_account_user_id).order_by(
+                service_account_token_table.c.created_at).first()
+    if row is None:
+        return None
+    return {
+        'token_id': row.token_id,
+        'token_name': row.token_name,
+        'token_hash': row.token_hash,
+        'created_at': row.created_at,
+        'last_used_at': row.last_used_at,
+        'expires_at': row.expires_at,
+        'creator_user_hash': row.creator_user_hash,
+        'service_account_user_id': row.service_account_user_id,
+    }
+
+
+@metrics_lib.time_me
 def get_service_account_creator(
         service_account_user_id: str) -> Optional[models.User]:
     """Return the creator of a service account, if the creator still exists."""
-    engine = _db_manager.get_engine()
-    with orm.Session(engine) as session:
-        query = session.query(
-            service_account_token_table.c.creator_user_hash).filter_by(
-                service_account_user_id=service_account_user_id)
-        row = query.distinct().one_or_none()
-    if row is None:
+    token_row = get_defining_service_account_token(service_account_user_id)
+    if token_row is None:
         return None
-    return get_user(row.creator_user_hash)
+    return get_user(token_row['creator_user_hash'])
 
 
 @metrics_lib.time_me
@@ -4013,6 +4084,19 @@ def delete_service_account_token(token_id: str) -> bool:
             token_id=token_id).delete()
         session.commit()
     return result > 0
+
+
+@db_retries.retry
+@metrics_lib.time_me
+def delete_service_account_tokens_of_principal(
+        service_account_user_id: str) -> int:
+    """Delete every token that acts as `service_account_user_id`."""
+    engine = _db_manager.get_engine()
+    with orm.Session(engine) as session:
+        result = session.query(service_account_token_table).filter_by(
+            service_account_user_id=service_account_user_id).delete()
+        session.commit()
+    return result
 
 
 @metrics_lib.time_me

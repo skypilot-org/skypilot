@@ -183,6 +183,12 @@ class ResourcesUnavailableError(Exception):
         self.failover_history = list(failover_history)
         return self
 
+    def refused_by_config(self) -> bool:
+        """Whether every failover candidate was refused by its config, so no
+        retry can succeed."""
+        return bool(self.failover_history) and all(
+            isinstance(e, InvalidCloudConfigs) for e in self.failover_history)
+
 
 class KubernetesResourceNotServedError(Exception):
     """The Kubernetes API server does not serve a resource type.
@@ -214,7 +220,13 @@ class KubernetesValidationError(Exception):
 
 
 class InvalidCloudConfigs(Exception):
-    """Raised when invalid configurations are provided for a given cloud."""
+    """Raised when invalid configurations are provided for a given cloud.
+
+    Raise it only before provisioning: its handlers assume nothing was
+    provisioned. During a launch, the launchable it refuses is blocked in
+    every region, except on Kubernetes and SSH, where only its context is
+    (see RetryingVmProvisioner._retry_zones).
+    """
     pass
 
 
@@ -295,6 +307,37 @@ class ProvisionUnsupportedError(Exception):
     for a condition that will never change.
     """
     pass
+
+
+class ProvisionPolicyError(Exception):
+    """A provisioning policy rejected this launch.
+
+    Other requested offers may still succeed.
+    """
+
+    def __reduce__(self):
+        # Older clients can still read the message when this error is pickled
+        # inside a launch's failover history.
+        return deserialize_exception, (serialize_exception(self),)
+
+
+class SpotPriceAboveCapError(ProvisionPolicyError, ResourcesUnavailableError):
+    """The policy rejected this offer at the current spot price."""
+
+    WAITING_REASON = ('Waiting for the spot price to fall to or below '
+                      'the policy cap.')
+
+
+def spot_price_retry_reason(
+        failover_history: Sequence[Exception]) -> Optional[str]:
+    """Explain the wait if price blocked every offer that could be retried."""
+    retryable = [
+        e for e in failover_history if isinstance(e, ResourcesUnavailableError)
+    ]
+    if retryable and all(
+            isinstance(e, SpotPriceAboveCapError) for e in retryable):
+        return SpotPriceAboveCapError.WAITING_REASON
+    return None
 
 
 class SkyPilotExcludeArgsBaseException(Exception):
@@ -677,11 +720,17 @@ class RequestCancelled(Exception):
 class ApiServerConnectionError(RuntimeError):
     """Raised when the API server cannot be connected."""
 
-    def __init__(self, server_url: str):
+    def __init__(self,
+                 server_url: str,
+                 reason: Optional[str] = None,
+                 health_check_command: Optional[str] = None):
+        reason_str = f' ({reason})' if reason else ''
+        if health_check_command is None:
+            health_check_command = f'curl {server_url}/api/health'
         super().__init__(
-            f'Could not connect to SkyPilot API server at {server_url}. '
-            f'Please ensure that the server is running. '
-            f'Try: curl {server_url}/api/health')
+            f'Could not connect to SkyPilot API server at {server_url}'
+            f'{reason_str}. Please ensure that the server is running. '
+            f'Try: {health_check_command}')
 
 
 class ApiServerAuthenticationError(RuntimeError):
@@ -807,20 +856,27 @@ class ExecutionPausedError(ExecutionRetryableError):
     (see ``continue_condition.py``); it must be picklable, as the error crosses
     the worker/scheduler process boundary. ``retry_wait_seconds`` is the
     fallback wait when it is absent.
+
+    ``resume_state`` is an opaque string for the re-run. The executor stores it
+    with the request, and the re-run reads it with
+    ``common_utils.get_resume_state()``. A pause that leaves it None keeps the
+    state of the previous pause.
     """
 
     def __init__(self,
                  message: str,
                  hint: str,
                  retry_wait_seconds: int,
-                 continue_condition: Optional[Any] = None) -> None:
+                 continue_condition: Optional[Any] = None,
+                 resume_state: Optional[str] = None) -> None:
         super().__init__(message, hint, retry_wait_seconds)
         self.continue_condition = continue_condition
+        self.resume_state = resume_state
 
     def __reduce__(self):
         # Make sure the exception is picklable
         return (self.__class__, (str(self), self.hint, self.retry_wait_seconds,
-                                 self.continue_condition))
+                                 self.continue_condition, self.resume_state))
 
 
 class ExecutionPoolFullError(Exception):
@@ -976,4 +1032,13 @@ class ClientError(Exception):
 
 class ConcurrentWorkerExhaustedError(Exception):
     """Raised when the concurrent worker is exhausted."""
+    pass
+
+
+class PolicyLockTimeoutError(RuntimeError):
+    """The casbin policy lock was not acquired in time.
+
+    A `RuntimeError` so existing handlers keep catching it; not a
+    `LockTimeout`, whose handlers expect a different lock.
+    """
     pass

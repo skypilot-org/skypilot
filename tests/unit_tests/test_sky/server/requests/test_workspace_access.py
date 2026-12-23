@@ -173,7 +173,6 @@ _EXPECTED: Dict[Tuple[str, str], str] = {
     # allowlist entry (e.g. a `/serve/*` wildcard) would otherwise match.
     ('POST', '/launch'): WRITE,
     ('POST', '/jobs/launch'): WRITE,
-    ('POST', '/jobs/restart'): WRITE,
     ('POST', '/volumes/apply'): WRITE,
     ('POST', '/serve/up'): WRITE,
     ('POST', '/serve/update'): WRITE,
@@ -358,7 +357,6 @@ class TestForCurrentRequest:
     @pytest.mark.parametrize('method,path', [
         ('POST', '/launch'),
         ('POST', '/jobs/launch'),
-        ('POST', '/jobs/restart'),
         ('POST', '/volumes/apply'),
         ('POST', '/serve/up'),
         ('POST', '/serve/update'),
@@ -488,7 +486,6 @@ class TestReadOnlyEndpointDeclaration:
             ('/serve/up', 'POST', False),
             ('/launch', 'POST', False),
             ('/jobs/launch', 'POST', False),
-            ('/jobs/restart', 'POST', False),
             ('/jobs/pool_apply', 'POST', False),
             ('/volumes/apply', 'POST', False),
             # A sibling read under the same wildcard is still read.
@@ -503,7 +500,6 @@ class TestReadOnlyEndpointDeclaration:
             ('/serve/*', 'POST'),
             ('/launch', 'POST'),
             ('/jobs/launch', 'POST'),
-            ('/jobs/restart', 'POST'),
             ('/jobs/pool_apply', 'POST'),
             ('/volumes/apply', 'POST'),
         ]
@@ -560,3 +556,28 @@ class TestEveryExecutorEndpointIsClassified:
         assert not wrong, ('workspace access level changed for '
                            f'(method, path, request, expected, actual): '
                            f'{wrong}')
+
+
+class TestWorkspaceIndependentEndpoints:
+    """`none` is given only when the caller decided, off the event loop, that
+    this request may skip the workspace check."""
+
+    @pytest.fixture
+    def delegated_route(self, monkeypatch):
+        monkeypatch.setattr(permission.permission_service,
+                            'is_read_only_endpoint', lambda path, method: False)
+        workspace_access.set_request_endpoint('/plugins/api/x/op', 'POST')
+
+    def test_skip_decided_is_stamped_none(self, delegated_route):
+        del delegated_route
+        assert (workspace_access.for_current_request(True) ==
+                workspace_constants.WORKSPACE_ACTION_NONE)
+
+    def test_otherwise_the_usual_classification(self, delegated_route):
+        del delegated_route
+        assert workspace_access.for_current_request(False) == WRITE
+        assert workspace_access.for_current_request() == WRITE
+
+    def test_never_none_outside_an_endpoint(self):
+        workspace_access._request_endpoint.set(None)  # pylint: disable=protected-access
+        assert workspace_access.for_current_request(True) == WRITE

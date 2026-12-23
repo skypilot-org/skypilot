@@ -8,8 +8,8 @@ whenever authentication is enforced at the ingress), the API server must:
 - ignore identity headers (X-Auth-Request-Email) on those requests, so they
   cannot mint an identity;
 - keep every other path unchanged: anonymous requests presenting the shared
-  secret (they passed the ingress, which authenticated them), loopback
-  requests from the same pod, /api/health, and deployments without the env
+  secret (they passed the ingress, which authenticated them), the server's
+  own internal requests, /api/health, and deployments without the env
   var (local servers, built-in auth).
 """
 
@@ -21,14 +21,31 @@ import starlette.websockets
 
 from sky.server import constants as server_constants
 from sky.server import server
+from sky.skylet import constants as skylet_constants
+from sky.users import permission
 
 _SECRET = 'a' * 32
+_INTERNAL_TOKEN = 'b' * 32
 
 
 def _async_return(value):
 
     async def _call(*args, **kwargs):
         del args, kwargs
+        return value
+
+    return _call
+
+
+def _deadline_returning(value):
+    """A `call_with_deadline` stub: `value` for every lookup, and an allow for
+    the RBAC check."""
+
+    async def _call(fn, *args, **kwargs):
+        del args, kwargs
+        if getattr(fn, '__name__', None) == 'authorize_endpoint':
+            return permission.EndpointAuthorization(blocked=False,
+                                                    skip_workspace_check=False)
         return value
 
     return _call
@@ -92,14 +109,35 @@ class TestTrustedProxyAuth:
         response = client.get('/api/health')
         assert response.status_code == 200
 
-    def test_loopback_requests_allowed(self, client, monkeypatch):
-        """Same-pod callers (sidecars, local client) keep legacy behavior."""
+    @staticmethod
+    def _loopback_client(monkeypatch):
+        monkeypatch.setenv(skylet_constants.ENV_VAR_INTERNAL_AUTH_TOKEN,
+                           _INTERNAL_TOKEN)
+        monkeypatch.delenv(skylet_constants.ENV_VAR_SERVER_LOCAL_ONLY,
+                           raising=False)
+        return fastapi.testclient.TestClient(server.app,
+                                             client=('127.0.0.1', 50000))
+
+    def test_internal_requests_allowed(self, monkeypatch):
+        """The server's own internal requests keep legacy behavior."""
         self._enable_trusted_proxy(monkeypatch)
-        monkeypatch.setattr(server.loopback, 'is_loopback_request',
-                            lambda request: True)
-        response = self._role(client)
+        client = self._loopback_client(monkeypatch)
+        response = self._role(
+            client,
+            headers={server_constants.INTERNAL_AUTH_HEADER: _INTERNAL_TOKEN})
         assert response.status_code == 200
         assert response.json()['role'] == 'admin'
+
+    def test_loopback_without_internal_token_rejected(self, monkeypatch):
+        """A loopback peer without the internal token (kubectl port-forward,
+        a sidecar) is not trusted: no anonymous access, and its identity
+        header does not mint a user."""
+        self._enable_trusted_proxy(monkeypatch)
+        client = self._loopback_client(monkeypatch)
+        assert self._role(client).status_code == 401
+        response = self._role(client,
+                              headers={'X-Auth-Request-Email': 'bob@x.test'})
+        assert response.status_code == 401
 
     def test_proxy_verified_identity_header_mints_user(self, client,
                                                        monkeypatch):
@@ -115,7 +153,7 @@ class TestTrustedProxyAuth:
         # AuthProxyMiddleware offloads the user upsert through db_lookup;
         # newly_added=False means the role was seeded before.
         monkeypatch.setattr(server.db_lookup, 'call_with_deadline',
-                            _async_return(False))
+                            _deadline_returning(False))
         monkeypatch.setattr(server.db_lookup,
                             'ensure_role_for_authenticated_user',
                             _async_return(None))
@@ -140,7 +178,7 @@ class TestTrustedProxyAuth:
         monkeypatch.delenv(server_constants.TRUSTED_PROXY_SECRET_ENV_VAR,
                            raising=False)
         monkeypatch.setattr(server.db_lookup, 'call_with_deadline',
-                            _async_return(False))
+                            _deadline_returning(False))
         monkeypatch.setattr(server.db_lookup,
                             'ensure_role_for_authenticated_user',
                             _async_return(None))
@@ -181,9 +219,10 @@ class TestTrustedProxyAuth:
             }, server.models.User(id='sa-123', name='ci-bot')))
         monkeypatch.setattr(server.permission.permission_service,
                             'get_user_roles', lambda user_id: ['user'])
-        monkeypatch.setattr(server.permission.permission_service,
-                            'check_endpoint_permission',
-                            lambda *args, **kwargs: False)
+        monkeypatch.setattr(
+            server.permission.permission_service, 'authorize_endpoint',
+            lambda *args, **kwargs: permission.EndpointAuthorization(
+                blocked=False, skip_workspace_check=False))
         response = self._role(client,
                               headers={'Authorization': 'Bearer sky_token'})
         assert response.status_code == 200, response.text
