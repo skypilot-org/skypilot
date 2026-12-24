@@ -1795,7 +1795,8 @@ def fake_session(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
     """Replaces the HTTP session, and skips the waits between attempts."""
     session = mock.Mock()
     monkeypatch.setattr(server_rest, '_session', session)
-    monkeypatch.setattr(common_utils.Backoff, 'current_backoff', lambda _: 0)
+    monkeypatch.setattr('sky.utils.common_utils.Backoff.current_backoff',
+                        lambda _: 0)
     monkeypatch.setattr(server_common, 'check_server_healthy_or_start_fn',
                         mock.Mock())
     return session
