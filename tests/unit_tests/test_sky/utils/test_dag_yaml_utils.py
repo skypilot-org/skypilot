@@ -335,6 +335,25 @@ run: echo world
         assert len(dag2.tasks) == 2
 
 
+@pytest.mark.parametrize(('yaml_str', 'document', 'value_type'), [
+    ('- run: echo hello\n', 1, 'list'),
+    ('- run: echo hello\n---\nrun: echo world\n', 1, 'list'),
+    ('name: pipeline\n---\nfalse\n', 2, 'bool'),
+    ('name: group\nexecution: parallel\n---\nnot-a-mapping\n', 2, 'str'),
+    ('0\n', 1, 'int'),
+])
+def test_load_dag_rejects_non_mapping_yaml_documents(tmp_path, yaml_str,
+                                                     document, value_type):
+    path = tmp_path / 'dag.yaml'
+    path.write_text(yaml_str, encoding='utf-8')
+    message = rf'YAML document {document} must be a mapping, got {value_type}'
+
+    with pytest.raises(ValueError, match=message):
+        dag_utils.load_dag_from_yaml_str(yaml_str)
+    with pytest.raises(ValueError, match=message):
+        dag_utils.load_dag_from_yaml(str(path))
+
+
 def test_load_chain_dag_does_not_reject_legacy_names():
     """The shared chain-dag loader also reloads already-stored dags for job
     recovery (jobs/controller.py, recovery_strategy.py). It must not reject a
