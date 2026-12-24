@@ -191,6 +191,14 @@ false
 {{- end -}}
 {{- end -}}
 
+{{- define "skypilot.ingressOAuthGroupsEnabled" -}}
+{{- if and (eq (include "skypilot.oauth2AtIngress" . | trim) "true") (regexMatch "(^|[[:space:]])groups([[:space:]]|$)" ((index .Values.ingress "oauth2-proxy" "scope") | default "")) -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
+
 {{/* Basic auth enforced on the ingress this chart renders. */}}
 {{- define "skypilot.basicAuthAtIngress" -}}
 {{- if and .Values.ingress.enabled (ne (include "skypilot.oauth2AtIngress" . | trim) "true") (not .Values.auth.oauth.enabled) (ne (include "skypilot.enableBasicAuthInAPIServer" . | trim) "true") (or .Values.ingress.authSecret .Values.ingress.authCredentials) -}}

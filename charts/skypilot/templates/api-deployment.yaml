@@ -38,6 +38,9 @@ spec:
   template:
     metadata:
       annotations:
+        {{- if include "skypilot.serverConfigEnabled" . | trim | eq "true" }}
+        checksum/server-config: {{ dict "externalProxy" .Values.auth.externalProxy "ingressOAuthGroupsEnabled" (include "skypilot.ingressOAuthGroupsEnabled" . | trim) "disableIdentityHeader" (include "skypilot.disableIdentityHeader" . | trim) | toJson | sha256sum }}
+        {{- end }}
         {{- if include "skypilot.upstreamAuthEnabled" . | trim | eq "true" }}
         # Roll the pods when the ingress shared secret changes, so the API
         # server picks up the value the ingress now sends.
