@@ -135,6 +135,19 @@
           "legendFormat": "{{hostname}} - {{card_series}} GPU {{gpu_id}}",
           "range": true,
           "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "(((DCGM_FI_PROF_GR_ENGINE_ACTIVE{node=~\"$node\", gpu=~\"$gpu\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100) or ((DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO{node=~\"$node\", gpu=~\"$gpu\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100)) * on(pod, namespace) group_left(label_skypilot_cluster_name) group by (pod, namespace, label_skypilot_cluster_name) (kube_pod_labels{label_skypilot_cluster_name=~\"$cluster\"})",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "{{node}} - {{modelName}} GPU {{gpu}} ({{GPU_I_PROFILE}} #{{GPU_I_ID}})",
+          "range": true,
+          "refId": "C"
         }
       ],
       "title": "GPU Utilization",
