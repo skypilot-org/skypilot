@@ -547,6 +547,25 @@ def _deadline_specs(task: 'sky.Task') -> Dict[str, Optional[int]]:
     return {'wait_for_scheduling_timeout_seconds': wait_seconds}
 
 
+def _keep_minutes_after_error(task: 'sky.Task') -> int:
+    """Minutes to keep a failed task's cluster alive (0 = terminate now).
+
+    Reads ``job.keep_minutes_after_error`` from the task's ``job:`` section.
+    The value is validated at submission (see ``Task.validate_job``); an
+    invalid value here (e.g. from a job submitted by an older client) is
+    treated as unset rather than failing the job at cleanup time.
+    """
+    keep_minutes = task.job.get('keep_minutes_after_error')
+    if (isinstance(keep_minutes, bool) or
+            not isinstance(keep_minutes, int) or keep_minutes < 0):
+        if keep_minutes is not None:
+            logger.warning(
+                'Ignoring invalid job.keep_minutes_after_error '
+                f'{keep_minutes!r}; terminating the cluster immediately.')
+        return 0
+    return keep_minutes
+
+
 def _build_task_specs(
     executor: 'recovery_strategy.StrategyExecutor',) -> Dict[str, Any]:
     """Merge base and strategy-specific task specs with collision detection."""
@@ -1142,6 +1161,39 @@ class JobController:
         if self._pool is None:
             await asyncio.to_thread(managed_job_utils.terminate_cluster,
                                     cluster_name)
+
+    async def _keep_cluster_after_error(self, task_id: int,
+                                        task: 'sky.Task',
+                                        cluster_name: str) -> None:
+        """Keep a failed task's cluster alive for debugging, if configured.
+
+        With ``job.keep_minutes_after_error`` set, wait that long before
+        returning, so the caller's cleanup terminates the cluster only
+        after the window. The task is already marked FAILED, so the job
+        shows its final state while the cluster is still reachable over
+        SSH. Pool jobs share their cluster with other jobs and never
+        terminate it, so there is nothing to keep. Cancelling the wait
+        (e.g. the controller shutting down) ends it early and cleanup
+        proceeds as usual; a user who is done debugging can also run
+        ``sky down <cluster>`` at any time, after which the eventual
+        termination is a no-op.
+        """
+        keep_minutes = _keep_minutes_after_error(task)
+        if keep_minutes <= 0 or self._pool is not None:
+            return
+        logger.info(
+            f'Keeping cluster {cluster_name} alive for {keep_minutes} '
+            f'minute(s) after the failure of job {self._job_id} '
+            f'(task: {task_id}) for debugging '
+            '(job.keep_minutes_after_error). SSH into it with '
+            f'`sky ssh {cluster_name}`; it will be terminated afterwards. '
+            'Run `sky down '
+            f'{cluster_name}` to terminate it sooner.')
+        await asyncio.sleep(keep_minutes * 60)
+        logger.info(
+            f'job.keep_minutes_after_error window elapsed for job '
+            f'{self._job_id} (task: {task_id}); terminating cluster '
+            f'{cluster_name}.')
 
     async def _get_cluster_job_exit_codes(
         self, job_id: Optional[int],
@@ -2363,6 +2415,11 @@ class JobController:
                             failure_reason=failure_reason,
                             end_time=end_time,
                             callback_func=callback_func)
+                        # The cluster is still UP here; keep it for the
+                        # configured debugging window before the caller's
+                        # cleanup terminates it.
+                        await self._keep_cluster_after_error(
+                            task_id, task, cluster_name)
                         return False
 
                 elif (job_status == job_lib.JobStatus.CANCELLED and

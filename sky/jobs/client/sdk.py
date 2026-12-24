@@ -164,6 +164,13 @@ def _uses_wait_for_scheduling_timeout(dag: 'sky.Dag') -> bool:
         for task_ in dag.tasks)
 
 
+def _uses_keep_minutes_after_error(dag: 'sky.Dag') -> bool:
+    """Whether any task of the DAG sets job.keep_minutes_after_error."""
+    return any(
+        task_.job.get('keep_minutes_after_error') is not None
+        for task_ in dag.tasks)
+
+
 @context.contextual
 @usage_lib.entrypoint
 @server_common.check_server_healthy_or_start
@@ -234,6 +241,13 @@ def launch(
         with ux_utils.print_exception_no_traceback():
             raise exceptions.NotSupportedError(
                 'job.wait_for_scheduling_timeout is not supported by your API '
+                'server. Please upgrade the API server.')
+    if (_uses_keep_minutes_after_error(dag) and
+        (remote_api_version is None or remote_api_version <
+         server_constants.MIN_JOBS_KEEP_MINUTES_AFTER_ERROR_API_VERSION)):
+        with ux_utils.print_exception_no_traceback():
+            raise exceptions.NotSupportedError(
+                'job.keep_minutes_after_error is not supported by your API '
                 'server. Please upgrade the API server.')
 
     if name is not None:
