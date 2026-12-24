@@ -1006,6 +1006,14 @@ def get_service_account_tokens(
     return result
 
 
+# Shapes of server-assigned user ids: the 8-hex user hash and `sa-` ids
+# (16 hex, 32 in older versions).
+# allowed_users falls back to a name lookup for an id whose user is gone, so
+# an account named like an id would take over that entry.
+_USER_ID_SHAPED_NAME = re.compile(
+    r'[0-9a-f]{8}|sa-(?:[0-9a-f]{16}|[0-9a-f]{32})')
+
+
 def _generate_service_account_user_id() -> str:
     """Generate a unique user ID for a service account."""
     random_suffix = secrets.token_hex(8)  # 16 character hex string
@@ -1034,6 +1042,14 @@ def create_service_account_token(
             detail='Token name must contain only letters, numbers, and '
             'underscores. Please use a different name.')
 
+    if (_USER_ID_SHAPED_NAME.fullmatch(token_name) or
+            token_name in (constants.SKYPILOT_SYSTEM_USER_ID,
+                           constants.SKYPILOT_SYSTEM_VIEWER_USER_ID)):
+        raise fastapi.HTTPException(
+            status_code=400,
+            detail=f'Name {token_name!r} looks like a user ID and cannot be '
+            'used for a service account. Choose a different name.')
+
     # Validate expiration (allow 0 as special value for "never expire")
     if (token_body.expires_in_days is not None and
             token_body.expires_in_days < 0):
@@ -1053,6 +1069,21 @@ def create_service_account_token(
     else:
         seed_role = _clamped_default_role(auth_user.id)
 
+    # allowed_users is resolved by name, so a name listed there is a grant
+    # waiting for its holder. Only an admin may claim one; otherwise any user
+    # could join a private workspace by picking a listed (or deleted) name.
+    name_taken_detail = (
+        f'Name {token_name!r} is not available. Choose a different name. '
+        '(A name already listed in a workspace\'s allowed_users can only be '
+        'used by an admin.)')
+    if not _caller_is_admin(auth_user.id):
+        workspaces = skypilot_config.get_nested(
+            ('workspaces',), default_value={}) or {}
+        if any(token_name in ((ws or {}).get('allowed_users') or [])
+               for ws in workspaces.values()):
+            raise fastapi.HTTPException(status_code=400,
+                                        detail=name_taken_detail)
+
     try:
         # Generate a unique service account user ID
         service_account_user_id = _generate_service_account_user_id()
@@ -1065,11 +1096,8 @@ def create_service_account_token(
             service_account_user, allow_duplicate_name=False)
 
         if not is_new_user:
-            raise fastapi.HTTPException(
-                status_code=400,
-                detail=f'Service account with name {token_name!r} '
-                f'already exists ({service_account_user_id}). '
-                'Please use a different name.')
+            raise fastapi.HTTPException(status_code=400,
+                                        detail=name_taken_detail)
 
         # Seed the resolved role directly, so the account is never briefly
         # more privileged than it ends up.
@@ -1107,6 +1135,8 @@ def create_service_account_token(
             'message': 'Please save this token - it will not be shown again!'
         }
 
+    except fastapi.HTTPException:
+        raise
     except Exception as e:  # pylint: disable=broad-except
         logger.error(f'Failed to create service account token: {e}')
         raise fastapi.HTTPException(
