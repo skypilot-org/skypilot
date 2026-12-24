@@ -136,6 +136,8 @@ Below is the configuration syntax and some example values. See detailed explanat
           cpu: 0.08
       context2:
         remote_identity: my-k8s-service-account
+      my-accel-cluster:
+        :ref:`custom_gpu_resource_key <config-yaml-kubernetes-custom-gpu-resource-key>`: example.com/accel
 
   :ref:`ssh <config-yaml-ssh>`:
     # See :ref:`kubernetes.pod_config <config-yaml-kubernetes-pod-config>` for more details.
@@ -2523,6 +2525,41 @@ This can also be configured per-context using ``context_configs``:
     context_configs:
       prod-cluster:
         set_pod_resource_limits: 2.0
+
+.. _config-yaml-kubernetes-custom-gpu-resource-key:
+
+``kubernetes.custom_gpu_resource_key``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The extended resource a cluster's accelerators are advertised under, when it is
+not one SkyPilot detects (``nvidia.com/gpu``, ``amd.com/gpu``) (optional).
+
+Use it for accelerators whose device plugin advertises its own resource, e.g.
+``example.com/accel: 2`` in a node's capacity. SkyPilot then counts, requests
+and tolerates that resource instead of the detected GPU key, and names each
+node's accelerator by its ``skypilot.co/accelerator`` label (a node labeled
+``skypilot.co/accelerator: accel`` serves ``--gpus accel:1``).
+
+Set it per context with ``context_configs``, so other contexts on the same API
+server keep detecting their GPUs. Set it in the API server's config, not per
+workspace: the key describes the cluster, not who uses it.
+
+If it is set at the top level, a GPU cluster can set ``nvidia.com/gpu`` or
+``amd.com/gpu`` for its own context to keep its GPUs. ``google.com/tpu``,
+``aws.amazon.com/neuron`` and NVIDIA MIG profiles (``nvidia.com/mig-*``) are
+not allowed.
+
+Default: none (the ``CUSTOM_GPU_RESOURCE_KEY`` environment variable of the API
+server, if set, applies to every context).
+
+Example:
+
+.. code-block:: yaml
+
+  kubernetes:
+    context_configs:
+      my-accel-cluster:
+        custom_gpu_resource_key: example.com/accel
 
 .. _config-yaml-kubernetes-pricing:
 
