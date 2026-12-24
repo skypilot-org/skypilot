@@ -157,6 +157,32 @@ _DAG_NOT_SUPPORTED_MESSAGE = ('YAML specifies a DAG which is only supported by '
 T = TypeVar('T')
 
 
+def _format_node_gpu_utilization(
+    node_info: 'models.KubernetesNodeInfo',
+    no_permissions_str: str = '<no permissions>',
+) -> str:
+    """Format per-node GPU availability, including MIG slice profiles."""
+    mig_prefix = 'nvidia.com/mig-'
+    mig_keys = sorted(k for k, v in node_info.total.items()
+                      if k.startswith(mig_prefix) and v > 0)
+    available = (node_info.free['accelerators_available']
+                 if node_info.free['accelerators_available'] != -1 else
+                 no_permissions_str)
+    if not mig_keys:
+        return f'{available} of {node_info.total["accelerator_count"]} free'
+
+    parts: List[str] = []
+    whole_total = node_info.total.get('accelerator_allocatable', 0)
+    if whole_total > 0:
+        parts.append(f'{available}/{whole_total} whole')
+    for key in mig_keys:
+        profile = key[len(mig_prefix):]
+        mig_free = node_info.free.get(key, 0)
+        free_str = no_permissions_str if mig_free == -1 else str(mig_free)
+        parts.append(f'{free_str}/{node_info.total[key]} {profile}')
+    return ', '.join(parts) + ' free'
+
+
 def _get_ws_proxy_command() -> str:
     """Returns the ws-proxy command string.
 
@@ -4931,9 +4957,6 @@ def _show_gpus_impl(
                 hints.append(f'{context_name}: {nodes_info.hint}')
 
             for node_name, node_info in nodes_info.node_info_dict.items():
-                available = node_info.free[
-                    'accelerators_available'] if node_info.free[
-                        'accelerators_available'] != -1 else no_permissions_str
                 acc_type = node_info.accelerator_type
                 if acc_type is None:
                     acc_type = '-'
@@ -4975,9 +4998,8 @@ def _show_gpus_impl(
                     else:
                         memory_str = memory_total_str
 
-                utilization_str = (
-                    f'{available} of '
-                    f'{node_info.total["accelerator_count"]} free')
+                utilization_str = _format_node_gpu_utilization(
+                    node_info, no_permissions_str)
 
                 # Build node status string
                 status_info = []
