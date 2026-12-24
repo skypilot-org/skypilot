@@ -85,7 +85,7 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "avg(avg by (cluster, Hostname, gpu) ((DCGM_FI_DEV_GPU_UTIL{cluster=~\"$cluster\"} >= 0 <= 100) or ((DCGM_FI_PROF_GR_ENGINE_ACTIVE{cluster=~\"$cluster\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100) or ((DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO{cluster=~\"$cluster\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100)))",
+          "expr": "avg(avg by (cluster, Hostname, gpu) ((DCGM_FI_DEV_GPU_UTIL{cluster=~\"$cluster\"} >= 0 <= 100) or ((DCGM_FI_PROF_SM_ACTIVE{cluster=~\"$cluster\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100) or ((DCGM_FI_PROF_SM_UTIL_RATIO{cluster=~\"$cluster\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100) or ((DCGM_FI_PROF_GR_ENGINE_ACTIVE{cluster=~\"$cluster\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100) or ((DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO{cluster=~\"$cluster\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100)))",
           "instant": false,
           "legendFormat": "",
           "range": true,
@@ -375,7 +375,7 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "avg(avg by (cluster, Hostname, gpu) ((DCGM_FI_DEV_GPU_UTIL{cluster=~\"$cluster\"} >= 0 <= 100) or ((DCGM_FI_PROF_GR_ENGINE_ACTIVE{cluster=~\"$cluster\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100) or ((DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO{cluster=~\"$cluster\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100)))",
+          "expr": "avg(avg by (cluster, Hostname, gpu) ((DCGM_FI_DEV_GPU_UTIL{cluster=~\"$cluster\"} >= 0 <= 100) or ((DCGM_FI_PROF_SM_ACTIVE{cluster=~\"$cluster\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100) or ((DCGM_FI_PROF_SM_UTIL_RATIO{cluster=~\"$cluster\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100) or ((DCGM_FI_PROF_GR_ENGINE_ACTIVE{cluster=~\"$cluster\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100) or ((DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO{cluster=~\"$cluster\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100)))",
           "instant": false,
           "legendFormat": "GPU Utilization",
           "range": true,

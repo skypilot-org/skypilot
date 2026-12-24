@@ -799,7 +799,7 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "(avg by (node, gpu, GPU_I_PROFILE, GPU_I_ID, cluster) (DCGM_FI_PROF_GR_ENGINE_ACTIVE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100) or (avg by (node, gpu, GPU_I_PROFILE, GPU_I_ID, cluster) (DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100)",
+          "expr": "(avg by (node, gpu, GPU_I_PROFILE, GPU_I_ID, cluster) (DCGM_FI_PROF_SM_ACTIVE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100) or (avg by (node, gpu, GPU_I_PROFILE, GPU_I_ID, cluster) (DCGM_FI_PROF_SM_UTIL_RATIO{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100) or (avg by (node, gpu, GPU_I_PROFILE, GPU_I_ID, cluster) (DCGM_FI_PROF_GR_ENGINE_ACTIVE{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100) or (avg by (node, gpu, GPU_I_PROFILE, GPU_I_ID, cluster) (DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO{node=~\"$host\", gpu=~\"$gpu\", cluster=~\"$cluster\", GPU_I_PROFILE!=\"\", GPU_I_ID!=\"\"} >= 0 <= 1) * 100)",
           "interval": "",
           "legendFormat": "{{node}} - GPU {{gpu}} ({{GPU_I_PROFILE}} #{{GPU_I_ID}})",
           "range": true,
