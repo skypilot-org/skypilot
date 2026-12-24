@@ -1953,6 +1953,58 @@ class TestStreamLogsByIdJobFinishedBetweenChecks:
         assert 'job output' in capsys.readouterr().out
         assert code == exceptions.JobExitCode.SUCCEEDED
 
+    @pytest.mark.parametrize('interval', [1, 2.5, 15])
+    def test_waiting_status_uses_configured_interval(self, monkeypatch,
+                                                     interval):
+        self._patch_job(monkeypatch,
+                        managed_job_state.ManagedJobStatus.SUCCEEDED, [None],
+                        submitted=False)
+        # Record this module's waits without capturing the watchdog thread.
+        clock = MagicMock(wraps=time)
+        clock.sleep = MagicMock()
+        monkeypatch.setattr(jobs_utils, 'time', clock)
+        monkeypatch.setattr(jobs_utils.log_lib, 'start_orphan_watchdog',
+                            lambda: None)
+        monkeypatch.setattr(jobs_utils, '_wait_for_persisted_task_logs',
+                            lambda _: False)
+        config = {'jobs': {'status_check': {'interval_seconds': interval}}}
+        with jobs_utils.skypilot_config.override_skypilot_config(config):
+            jobs_utils.stream_logs_by_id(5, follow=True)
+        sleeps = [call.args[0] for call in clock.sleep.call_args_list]
+        assert sum(sleeps) == pytest.approx(interval)
+        assert all(0 < gap <= 1 for gap in sleeps)
+
+    @pytest.mark.parametrize('interval', [1, 2.5, 15])
+    def test_failed_tail_waits_three_configured_intervals(
+            self, monkeypatch, interval):
+        succeeded = managed_job_state.ManagedJobStatus.SUCCEEDED
+        running = managed_job_state.ManagedJobStatus.RUNNING
+        mock_state = self._patch_job(monkeypatch, succeeded, [None])
+        statuses = iter([running, running])
+        mock_state.get_status.side_effect = lambda _: next(statuses, succeeded)
+        mock_state.get_latest_task_id_status.side_effect = None
+        mock_state.get_latest_task_id_status.return_value = (0, running)
+        handle = MagicMock(spec=jobs_utils.backends.CloudVmRayResourceHandle)
+        monkeypatch.setattr(jobs_utils.global_user_state,
+                            'get_handle_from_cluster_name', lambda _: handle)
+        backend = MagicMock()
+        backend.tail_logs.return_value = 255  # Transport failure.
+        monkeypatch.setattr(jobs_utils.backends, 'CloudVmRayBackend',
+                            lambda: backend)
+        monkeypatch.setattr(jobs_utils, '_follow_from_log_store',
+                            lambda *args: None)
+        monkeypatch.setattr(jobs_utils.log_lib, 'start_orphan_watchdog',
+                            lambda: None)
+        clock = MagicMock(wraps=time)
+        clock.sleep = MagicMock()
+        monkeypatch.setattr(jobs_utils, 'time', clock)
+        config = {'jobs': {'status_check': {'interval_seconds': interval}}}
+
+        with jobs_utils.skypilot_config.override_skypilot_config(config):
+            jobs_utils.stream_logs_by_id(5, follow=True)
+
+        clock.sleep.assert_called_once_with(3 * interval)
+
     def test_waits_for_a_local_copy_with_a_reader_registered(
             self, monkeypatch, tmp_path, capsys):
         # A registered reader does not mean the controller keeps no copy: in

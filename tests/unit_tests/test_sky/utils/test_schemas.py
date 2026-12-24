@@ -10,6 +10,40 @@ from sky.skylet import constants
 from sky.utils import schemas
 
 
+class TestJobStatusCheckSchema(unittest.TestCase):
+    """Validate the optional managed-job polling interval."""
+
+    def test_valid_intervals(self):
+        schema = schemas.get_config_schema()
+        for status_check in ({}, {
+                'interval_seconds': 1
+        }, {
+                'interval_seconds': 1.5
+        }, {
+                'interval_seconds': 15
+        }, {
+                'interval_seconds': 120
+        }):
+            with self.subTest(status_check=status_check):
+                jsonschema.validate({'jobs': {
+                    'status_check': status_check
+                }}, schema)
+
+    def test_invalid_intervals(self):
+        schema = schemas.get_config_schema()
+        for interval in (0, -1, 0.5, '5', True, None):
+            with self.subTest(interval=interval):
+                with self.assertRaises(jsonschema.ValidationError):
+                    jsonschema.validate(
+                        {
+                            'jobs': {
+                                'status_check': {
+                                    'interval_seconds': interval
+                                }
+                            }
+                        }, schema)
+
+
 class TestResourcesSchema(unittest.TestCase):
     """Tests for the resources schema in schemas.py"""
 
