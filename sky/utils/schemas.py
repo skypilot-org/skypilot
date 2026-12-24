@@ -3533,6 +3533,28 @@ def get_config_schema():
             'jobs': _get_controller_schema(
                 extra_properties={
                     'status_check': jobs_status_check_schema,
+                    'kueue_workload_retention': {
+                        'type': 'array',
+                        'items': {
+                            'type': 'object',
+                            'additionalProperties': False,
+                            'required': ['context', 'namespace', 'seconds'],
+                            'properties': {
+                                'context': {
+                                    'type': 'string',
+                                    'minLength': 1
+                                },
+                                'namespace': {
+                                    'type': 'string',
+                                    'minLength': 1
+                                },
+                                'seconds': {
+                                    'type': 'integer',
+                                    'minimum': 0
+                                },
+                            },
+                        },
+                    },
                     # Most claimed, not yet running jobs one user may hold; see
                     # sky.jobs.state.get_waiting_job_async.
                     'max_launching_jobs_per_user': {
