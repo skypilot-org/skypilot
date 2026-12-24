@@ -2,12 +2,14 @@
 
 Only with server.yaml `auth.external_proxy.enabled: true`. The opt-out env
 var, servers without that setting, authenticated requests, internal requests,
-/api/health and the CLI login poll keep the legacy behavior.
+/api/health and the CLI login poll keep the legacy behavior. A header that
+cannot be read gets 401 in all of these but the exempt paths.
 """
 
 import types
 
 import fastapi.testclient
+import jwt
 import pytest
 import starlette.websockets
 
@@ -37,8 +39,8 @@ def _set_server_yaml(monkeypatch, external_proxy):
     }
     monkeypatch.setattr(server_config, 'load_server_config',
                         lambda: config_utils.Config.from_dict(data))
-    server_config.external_proxy_explicitly_enabled.cache_clear()
     server_config.rejects_anonymous_requests.cache_clear()
+    server_config.load_external_proxy_config.cache_clear()
 
 
 @pytest.fixture(autouse=True)
@@ -48,8 +50,8 @@ def _reset(monkeypatch):
     monkeypatch.delenv(server_constants.TRUSTED_PROXY_SECRET_ENV_VAR,
                        raising=False)
     yield
-    server_config.external_proxy_explicitly_enabled.cache_clear()
     server_config.rejects_anonymous_requests.cache_clear()
+    server_config.load_external_proxy_config.cache_clear()
 
 
 @pytest.fixture
@@ -105,35 +107,64 @@ def test_env_other_value_still_rejects(client, monkeypatch, explicit_proxy):
     assert _role(client).status_code == 401
 
 
-def _gate_request(unusable_header, path='/users/role'):
-    return types.SimpleNamespace(state=types.SimpleNamespace(
-        auth_user=None, auth_proxy_header_unusable=unusable_header),
-                                 url=types.SimpleNamespace(path=path),
-                                 client=types.SimpleNamespace(host='10.0.0.1'),
-                                 headers={})
+_JWT_HEADER = 'x-amzn-oidc-data'
+_JWT_CONFIG = {
+    'header_name': _JWT_HEADER,
+    'header_format': 'jwt',
+    'jwt_identity_claim': 'email',
+}
+
+
+async def _gate(headers, path='/users/role'):
+    """The gate's verdict after the proxy header middleware's extraction."""
+    request = fastapi.Request({
+        'type': 'http',
+        'method': 'GET',
+        'path': path,
+        'root_path': '',
+        'headers': [(k.encode(), v.encode()) for k, v in headers.items()],
+        'query_string': b'',
+        'scheme': 'http',
+        'server': ('testserver', 80),
+        'client': ('10.0.0.1', 5678),
+        'state': {},
+    })
+    request.state.auth_user = server._extract_user_from_header(
+        request,
+        server_config.load_external_proxy_config(),
+        count_unusable=True)
+    middleware = server.AnonymousRequestMiddleware(app=None).middleware
+    response = await middleware.on_request(request)
+    return None if response is None else response.status_code
 
 
 @pytest.mark.asyncio
-async def test_env_opt_out_does_not_cover_unusable_header(
-        monkeypatch, explicit_proxy):
-    monkeypatch.setenv(server_constants.EXTERNAL_PROXY_ALLOW_ANONYMOUS_ENV_VAR,
-                       'true')
-    middleware = server.AnonymousRequestMiddleware(app=None).middleware
-    response = await middleware.on_request(_gate_request(unusable_header=True))
-    assert response.status_code == 401
-    assert await middleware.on_request(_gate_request(unusable_header=False)
-                                      ) is None
-    assert await middleware.on_request(
-        _gate_request(unusable_header=True, path='/api/health')) is None
-
-
-@pytest.mark.asyncio
-async def test_unusable_header_passes_without_explicit_external_proxy(
-        monkeypatch):
-    _set_server_yaml(monkeypatch, None)
-    middleware = server.AnonymousRequestMiddleware(app=None).middleware
-    assert await middleware.on_request(_gate_request(unusable_header=True)
-                                      ) is None
+@pytest.mark.parametrize('external_proxy,opt_out', [
+    ({
+        'enabled': True,
+        **_JWT_CONFIG
+    }, True),
+    (_JWT_CONFIG, False),
+],
+                         ids=['opt-out', 'enabled-not-set'])
+async def test_unreadable_jwt_rejected_where_anonymous_is_allowed(
+        monkeypatch, external_proxy, opt_out):
+    _set_server_yaml(monkeypatch, external_proxy)
+    if opt_out:
+        monkeypatch.setenv(
+            server_constants.EXTERNAL_PROXY_ALLOW_ANONYMOUS_ENV_VAR, 'true')
+    for claims in ({'email': 5}, {'sub': 'no-email-claim'}):
+        token = jwt.encode(claims, 'k' * 32, algorithm='HS256')
+        assert await _gate({_JWT_HEADER: token}) == 401
+    assert await _gate({_JWT_HEADER: 'not-a-jwt'}) == 401
+    assert await _gate({_JWT_HEADER: 'not-a-jwt'}, path='/api/health') is None
+    # No identity header, or an empty one, stays anonymous.
+    assert await _gate({}) is None
+    assert await _gate({_JWT_HEADER: ''}) is None
+    token = jwt.encode({'email': 'alice@example.com'},
+                       'k' * 32,
+                       algorithm='HS256')
+    assert await _gate({_JWT_HEADER: token}) is None
 
 
 def test_authenticated_request_passes(client, monkeypatch, explicit_proxy):

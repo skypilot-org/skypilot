@@ -938,11 +938,12 @@ _ANONYMOUS_ALLOWED_PATHS = ('/api/health', '/api/v1/auth/token')
 class AnonymousRequestMiddleware(middleware_utils.ASGIMiddleware):
     """Reject requests without an identity on an external proxy server.
 
-    See `server_config.rejects_anonymous_requests`. Its opt-out covers requests
-    without an identity header, not ones whose header cannot be read. Innermost,
-    so every core and plugin authentication middleware has had its chance to set
-    auth_user. Unaffected: the server's own internal requests, and paths an auth
-    middleware marked as allowed anonymously (`anonymous_user`).
+    See `server_config.rejects_anonymous_requests`. A request whose identity
+    header cannot be read is always rejected: only a server configured for JWT
+    headers can get one. Innermost, so every core and plugin authentication
+    middleware has had its chance to set auth_user. Unaffected: the server's own
+    internal requests, and paths an auth middleware marked as allowed
+    anonymously (`anonymous_user`).
     """
 
     async def on_request(self, request: fastapi.Request):
@@ -950,10 +951,8 @@ class AnonymousRequestMiddleware(middleware_utils.ASGIMiddleware):
                 getattr(request.state, 'anonymous_user', False) or
                 loopback.is_trusted_local_request(request)):
             return None
-        unusable_header = (getattr(request.state, 'auth_proxy_header_unusable',
-                                   False) and
-                           server_config.external_proxy_explicitly_enabled())
-        if not (unusable_header or server_config.rejects_anonymous_requests()):
+        if not (getattr(request.state, 'auth_proxy_header_unusable', False) or
+                server_config.rejects_anonymous_requests()):
             return None
         if request.url.path in _ANONYMOUS_ALLOWED_PATHS:
             return None
