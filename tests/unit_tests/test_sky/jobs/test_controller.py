@@ -3549,7 +3549,7 @@ class TestStatusCheckGapJitter:
     class _StopLoop(Exception):
         pass
 
-    @pytest.mark.parametrize('interval', [1, 1.5, 5, 120])
+    @pytest.mark.parametrize('interval', [1, 1.5, 5, 60])
     @pytest.mark.parametrize('first_check', [True, False])
     @pytest.mark.parametrize('upper_bound', [False, True])
     def test_configured_interval_bounds(self, interval, first_check,
@@ -3599,12 +3599,15 @@ class TestStatusCheckGapJitter:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('interval', [15, 1, 2.5])
-    async def test_monitor_loop_sleeps_are_jittered(self, interval, caplog):
+    async def test_monitor_loop_sleeps_are_jittered(self, interval,
+                                                    monkeypatch):
         """Drives the monitor loop through healthy status checks, including
         one failed network check, and checks every sleep it takes."""
         num_checks = 500
         checks = 0
         network_checks = 0
+        messages: List[str] = []
+        monkeypatch.setattr(controller_module.logger, 'info', messages.append)
 
         async def fake_get_job_status(*args, **kwargs):
             nonlocal checks
@@ -3670,7 +3673,8 @@ class TestStatusCheckGapJitter:
             interval * 0.8 <= s <= interval * 1.2 for s in sleeps[1:]), sleeps
         assert abs(statistics.mean(sleeps[1:]) - interval) < interval * 0.02
         assert len(set(sleeps[1:])) == len(sleeps) - 1
-        assert f'Retrying again in about {interval} seconds.' in caplog.text
+        assert any(f'Retrying again in about {interval} seconds.' in message
+                   for message in messages)
 
 
 @pytest.fixture(autouse=True)
@@ -3710,7 +3714,7 @@ class TestNetworkCheckOncePerGap:
         ``_status_check_gap_seconds``)."""
         return self._GAP * (1 - controller_module._STATUS_CHECK_GAP_JITTER)
 
-    @pytest.mark.parametrize('interval', [1, 2.5, 120])
+    @pytest.mark.parametrize('interval', [1, 2.5, 60])
     def test_configured_cache_max_age(self, interval, monkeypatch):
         config = {'jobs': {'status_check': {'interval_seconds': interval}}}
         monkeypatch.setattr(controller_module.time, 'monotonic', lambda: 1000)

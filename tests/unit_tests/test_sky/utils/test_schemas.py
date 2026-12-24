@@ -22,7 +22,7 @@ class TestJobStatusCheckSchema(unittest.TestCase):
         }, {
                 'interval_seconds': 15
         }, {
-                'interval_seconds': 120
+                'interval_seconds': 60
         }):
             with self.subTest(status_check=status_check):
                 jsonschema.validate({'jobs': {
@@ -31,7 +31,7 @@ class TestJobStatusCheckSchema(unittest.TestCase):
 
     def test_invalid_intervals(self):
         schema = schemas.get_config_schema()
-        for interval in (0, -1, 0.5, '5', True, None):
+        for interval in (0, -1, 0.5, 60.1, 61, 120, '5', True, None):
             with self.subTest(interval=interval):
                 with self.assertRaises(jsonschema.ValidationError):
                     jsonschema.validate(

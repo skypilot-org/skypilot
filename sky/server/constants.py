@@ -11,7 +11,7 @@ from sky.skylet import runtime_utils
 # based on version info is needed.
 # For more details and code guidelines, refer to:
 # https://docs.skypilot.co/en/latest/developers/CONTRIBUTING.html#backward-compatibility-guidelines
-API_VERSION = 77  # realtime GPU availability: parent and fraction fields
+API_VERSION = 78  # jobs.status_check.interval_seconds config override
 
 # The minimum peer API version that the code should still work with.
 # Notes (dev):
@@ -77,6 +77,9 @@ MIN_LIST_CURSOR_API_VERSION = 72
 # and selects a page from an index, so fetching the queue in pages costs about
 # what one call for all of it does.
 MIN_JOBS_QUEUE_INCLUDE_COUNTS_API_VERSION = 74
+# Minimum server API version that accepts jobs.status_check.interval_seconds
+# in client config overrides. Older servers reject the unknown config key.
+MIN_JOBS_STATUS_CHECK_INTERVAL_API_VERSION = 78
 
 # The HTTP header carrying the API server's internal auth token. Only the
 # server's own process tree has the token, and it sends the header only to the

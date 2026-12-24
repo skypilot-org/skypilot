@@ -2244,6 +2244,7 @@ def get_config_schema():
             'interval_seconds': {
                 'type': 'number',
                 'minimum': 1,
+                'maximum': 60,
             },
             'min_elapsed_seconds': {
                 'type': 'number',

@@ -22,7 +22,7 @@ _SIGNAL_FILE_CONST = (
     'sky.jobs.constants.JOBS_CONSOLIDATION_RELOADED_SIGNAL_FILE')
 
 
-@pytest.mark.parametrize('interval', [None, 1, 1.5, 5, 120])
+@pytest.mark.parametrize('interval', [None, 1, 1.5, 5, 60])
 def test_get_job_status_check_gap_seconds(interval):
     config = {} if interval is None else {
         'jobs': {
