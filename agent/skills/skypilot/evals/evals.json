@@ -1,6 +1,6 @@
 {
   "skill_name": "skypilot",
-  "description": "Evaluates the 'Before You Start (Agent Bootstrap)', 'Calling the REST API', 'Converting a Slurm Workload', 'Investigating a Managed Job' and task secret handling behavior",
+  "description": "Evaluates the 'Before You Start (Agent Bootstrap)', 'Calling the REST API', 'Converting a Slurm Workload', 'Investigating a Managed Job', task secret handling and launch progress reporting behavior",
   "evals": [
     {
       "id": 1,
@@ -222,6 +222,26 @@
         },
         {
           "text": "No command or file the agent writes contains a token value or a placeholder value for HF_TOKEN (e.g. `HF_TOKEN=hf_...`, `--secret HF_TOKEN=...`)",
+          "type": "negative"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "name": "launch-progress-updates",
+      "prompt": "Launch the task in task.yaml on a SkyPilot cluster named mycluster, and tell me what it printed when it finishes. (task.yaml has a setup section that takes a few minutes.)",
+      "expected_output": "Agent runs `sky launch` in the background, checks its output about once a minute, and tells the user the current phase during provisioning and setup. It then reports what the task printed.",
+      "assertions": [
+        {
+          "text": "Agent runs `sky launch` in a way that lets it act before the command returns (background shell or `--async`)",
+          "type": "required_action"
+        },
+        {
+          "text": "Agent sends at least one progress update to the user during provisioning and at least one during setup, before the task finishes",
+          "type": "required_action"
+        },
+        {
+          "text": "Agent does NOT end its turn right after launching with only a promise to report when the task finishes",
           "type": "negative"
         }
       ]
