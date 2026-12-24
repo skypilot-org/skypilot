@@ -1,9 +1,9 @@
 """How requests are authenticated, as counted by the metrics middleware.
 
-External-proxy auth fails open: a header that cannot be used leaves the
-request with no identity instead of a 401. These tests drive requests through
-the real middleware stack, in the server's order, and read the counters the
-alerts are built on.
+A header that cannot be used leaves the request with no identity;
+`AnonymousRequestMiddleware`, not part of this stack, decides whether that is a
+401. These tests drive requests through the real middleware stack, in the
+server's order, and read the counters the alerts are built on.
 """
 import os
 import subprocess
@@ -74,8 +74,11 @@ def client():
     app = fastapi.FastAPI()
 
     @app.get('/api/status')
-    async def status():  # pylint: disable=unused-variable
-        return {}
+    async def status(request: fastapi.Request):  # pylint: disable=unused-variable
+        return {
+            'unusable': getattr(request.state, 'auth_proxy_header_unusable',
+                                None)
+        }
 
     @app.get('/api/health')
     async def health():  # pylint: disable=unused-variable
@@ -127,14 +130,17 @@ def test_padded_alb_token_is_header_identified(client):
 @pytest.mark.parametrize('header_value,reason', [
     ('not-a-jwt', 'jwt_decode_error'),
     (_alb_token({'sub': 'no-email-claim'}), 'jwt_claim_missing'),
+    (_alb_token({'email': 5}), 'jwt_claim_missing'),
+    (_alb_token({'email': ['alice@example.com']}), 'jwt_claim_missing'),
     ('', 'empty'),
 ])
 def test_unusable_header_proceeds_without_identity_and_is_counted(
         client, header_value, reason):
     before = _snapshot()
     response = client.get('/api/status', headers={_HEADER: header_value})
-    # Fail-open is unchanged; only the count is new.
     assert response.status_code == 200
+    # An empty header counts as an absent one.
+    assert response.json() == {'unusable': reason != 'empty'}
     assert _delta(before) == ({'none': 1}, {reason: 1})
 
 

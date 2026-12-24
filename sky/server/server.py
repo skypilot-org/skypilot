@@ -425,7 +425,7 @@ def _extract_identity_from_jwt(
         logger.warning(f'Unexpected error decoding JWT: {e}')
         return None, metrics_utils.AUTH_PROXY_HEADER_JWT_DECODE_ERROR
     identity = payload.get(claim)
-    if not identity:
+    if not identity or not isinstance(identity, str):
         logger.warning(f'JWT from header has no usable {claim!r} claim')
         return None, metrics_utils.AUTH_PROXY_HEADER_JWT_CLAIM_MISSING
     return identity, None
@@ -440,7 +440,8 @@ def _extract_user_from_header(
 
     Supports both plaintext headers (e.g., X-Auth-Request-Email) and
     JWT-encoded headers. With count_unusable, a header that is present but
-    yields no identity is counted in the unusable-header metric.
+    yields no identity is counted in the unusable-header metric, and marked on
+    the request for `AnonymousRequestMiddleware`.
     """
     if proxy_config.header_name not in request.headers:
         return None
@@ -464,6 +465,10 @@ def _extract_user_from_header(
                 middleware_utils.increment,
                 metrics_utils.SKY_APISERVER_AUTH_PROXY_HEADER_UNUSABLE_TOTAL,
                 reason=unusable_reason)
+            # An empty header carries no identity to misread, so it counts as
+            # an absent one.
+            request.state.auth_proxy_header_unusable = (
+                unusable_reason != metrics_utils.AUTH_PROXY_HEADER_EMPTY)
         return None
 
     # MD5 only derives a stable user id from the (non-secret) user name;
@@ -933,17 +938,21 @@ _ANONYMOUS_ALLOWED_PATHS = ('/api/health', '/api/v1/auth/token')
 class AnonymousRequestMiddleware(middleware_utils.ASGIMiddleware):
     """Reject requests without an identity on an external proxy server.
 
-    See `server_config.rejects_anonymous_requests`. Innermost, so every core
-    and plugin authentication middleware has had its chance to set auth_user.
-    Unaffected: the server's own internal requests, and paths an auth
-    middleware marked as allowed anonymously (`anonymous_user`).
+    See `server_config.rejects_anonymous_requests`. A request whose identity
+    header cannot be read is always rejected: only a server configured for JWT
+    headers can get one. Innermost, so every core and plugin authentication
+    middleware has had its chance to set auth_user. Unaffected: the server's own
+    internal requests, and paths an auth middleware marked as allowed
+    anonymously (`anonymous_user`).
     """
 
     async def on_request(self, request: fastapi.Request):
         if (request.state.auth_user is not None or
                 getattr(request.state, 'anonymous_user', False) or
-                not server_config.rejects_anonymous_requests() or
                 loopback.is_trusted_local_request(request)):
+            return None
+        if not (getattr(request.state, 'auth_proxy_header_unusable', False) or
+                server_config.rejects_anonymous_requests()):
             return None
         if request.url.path in _ANONYMOUS_ALLOWED_PATHS:
             return None
