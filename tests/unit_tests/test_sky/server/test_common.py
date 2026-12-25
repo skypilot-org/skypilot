@@ -7,6 +7,7 @@ import pathlib
 import sys
 import tempfile
 import time
+import traceback
 from unittest import mock
 
 import pytest
@@ -1601,6 +1602,30 @@ def test_handle_request_error_5xx_stays_httperror():
     resp = _fake_response(500, {'detail': 'server boom'})
     with pytest.raises(requests.exceptions.HTTPError):
         common.handle_request_error(resp)
+
+
+@pytest.mark.parametrize('status_code,error_type', [
+    (302, RuntimeError),
+    (404, requests.exceptions.HTTPError),
+    (500, requests.exceptions.HTTPError),
+    (502, requests.exceptions.HTTPError),
+])
+def test_handle_request_error_masks_url_password(status_code, error_type):
+    resp = requests.Response()
+    resp.status_code = status_code
+    resp.reason = 'Some Reason'
+    resp.url = 'http://alice:fake%40pw@example.com:8080/launch'
+    resp._content = b'see http://alice:fake%40pw@example.com:8080/'
+    with pytest.raises(error_type) as exc_info:
+        common.handle_request_error(resp)
+    message = str(exc_info.value)
+    assert str(status_code) in message
+    assert 'http://alice:<redacted>@example.com:8080/launch' in message
+    if error_type is requests.exceptions.HTTPError:
+        assert exc_info.value.response is resp
+    text = ''.join(
+        traceback.format_exception(exc_info.type, exc_info.value, exc_info.tb))
+    assert 'fake%40pw' not in text and 'fake@pw' not in text
 
 
 def test_redact_url_password_masks_password():
