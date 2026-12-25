@@ -3859,6 +3859,7 @@ async def api_cancel(
         func=requests_lib.kill_requests_with_prefix,
         schedule_type=requests_lib.ScheduleType.SHORT,
         auth_user=request.state.auth_user,
+        thread_executor=executor.get_cancel_thread_executor(),
     )
 
 

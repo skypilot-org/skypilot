@@ -217,6 +217,8 @@ _REQUEST_THREADS_LIMIT = 128
 _AUTH_THREADS_LIMIT = 32
 # Auth lookups that may wait for a free auth thread; the next one gets a 503.
 _AUTH_QUEUED_LIMIT = 4 * _AUTH_THREADS_LIMIT
+# Cancels that one server process runs at a time; the rest are queued.
+_CANCEL_THREADS_LIMIT = 8
 # Threads each executor starts when the server process starts; the rest start
 # on demand and are kept for reuse.
 _REQUEST_THREADS_WARM = 16
@@ -256,6 +258,8 @@ _in_process_tasks: Set[asyncio.Task] = set()
 # Per server process; keeps most of the request thread executor for log
 # streaming and auth lookups, which have no queue to fall back to.
 _MAX_IN_PROCESS_REQUESTS = 16
+# Same as _in_process_tasks, for requests given a thread executor of their own.
+_dedicated_executor_tasks: Set[asyncio.Task] = set()
 
 
 class ExecutionMode(enum.Enum):
@@ -417,6 +421,28 @@ def get_auth_thread_executor() -> threads.OnDemandThreadExecutor:
                 max_workers=_AUTH_THREADS_LIMIT,
                 max_queued=_AUTH_QUEUED_LIMIT)
         return _AUTH_THREAD_EXECUTOR
+
+
+_CANCEL_THREAD_EXECUTOR_LOCK = threading.Lock()
+_CANCEL_THREAD_EXECUTOR: Optional[threads.OnDemandThreadExecutor] = None
+
+
+def get_cancel_thread_executor() -> threads.OnDemandThreadExecutor:
+    """Lazy init and return the cancel thread executor for current process.
+
+    Only runs `sky api cancel`, so that a cancel does not wait for the requests
+    it is meant to stop, whether they hold the worker processes or the request
+    thread executor.
+    """
+    global _CANCEL_THREAD_EXECUTOR
+    if _CANCEL_THREAD_EXECUTOR is not None:
+        return _CANCEL_THREAD_EXECUTOR
+    with _CANCEL_THREAD_EXECUTOR_LOCK:
+        if _CANCEL_THREAD_EXECUTOR is None:
+            _CANCEL_THREAD_EXECUTOR = threads.OnDemandThreadExecutor(
+                name='cancel_thread_executor',
+                max_workers=_CANCEL_THREADS_LIMIT)
+        return _CANCEL_THREAD_EXECUTOR
 
 
 def warm_thread_executors() -> None:
@@ -1875,7 +1901,8 @@ def _caller_execution(request_id: str, caller: caller_usage.Caller,
 async def _execute_request_coroutine(
         request: api_requests.Request,
         ignore_return_value: bool = False,
-        on_executor_exhausted: Optional[Callable[[], Awaitable[None]]] = None):
+        on_executor_exhausted: Optional[Callable[[], Awaitable[None]]] = None,
+        thread_executor: Optional[threads.OnDemandThreadExecutor] = None):
     """Execute a request in current event loop.
 
     Similar to _request_execution_wrapper, but executed as coroutine in current
@@ -1886,8 +1913,12 @@ async def _execute_request_coroutine(
         request: The request to execute.
         ignore_return_value: If True, the return value is not stored.
         on_executor_exhausted: Called instead of failing the request when the
-            request thread executor has no free thread.
+            thread executor has no free thread.
+        thread_executor: The executor that runs the request; None uses the
+            request thread executor.
     """
+    if thread_executor is None:
+        thread_executor = get_request_thread_executor()
     context.initialize()
     ctx = context.get()
     assert ctx is not None, 'Context is not initialized'
@@ -1920,9 +1951,9 @@ async def _execute_request_coroutine(
     original_output = ctx.redirect_log(request.log_path)
     try:
         fut: asyncio.Future = context_utils.to_thread_with_executor(
-            get_request_thread_executor(), _execute_with_config_override, func,
-            request_body, request_id, request.name, caller,
-            request.schedule_type.value, **request_body.to_kwargs())
+            thread_executor, _execute_with_config_override, func, request_body,
+            request_id, request.name, caller, request.schedule_type.value,
+            **request_body.to_kwargs())
     except Exception as e:  # pylint: disable=broad-except
         ctx.redirect_log(original_output)
         if (on_executor_exhausted is not None and
@@ -2191,11 +2222,13 @@ async def schedule_request_async(
         precondition: Optional[preconditions.Precondition] = None,
         retryable: bool = False,
         auth_user: Optional[models.User] = None,
-        active_workspace: Optional[str] = None) -> None:
+        active_workspace: Optional[str] = None,
+        thread_executor: Optional[threads.OnDemandThreadExecutor] = None
+) -> None:
     """Schedule a request for execution.
 
-    The request is queued for a worker process unless the execution policy
-    (see set_execution_policy) runs it in this process.
+    The request is queued for a worker process unless thread_executor is given
+    or the execution policy (see set_execution_policy) runs it in this process.
 
     Args:
         request_id: ID of the request.
@@ -2221,6 +2254,8 @@ async def schedule_request_async(
             it as the request's `active_workspace`, over any client value.
             Ignored for any other request; None runs it in the default
             workspace.
+        thread_executor: See `schedule_prepared_request`. The execution policy
+            is not asked about a request that has one.
     """
     caller_usage.mark_request_scheduled()
     user_id = await _stamp_request_body_async(request_body, auth_user,
@@ -2231,8 +2266,8 @@ async def schedule_request_async(
             heavy_requests.is_heavy(request_name, request_body)):
         schedule_type = api_requests.ScheduleType.HEAVY
     mode = ExecutionMode.QUEUE
-    if (_execution_policy is not None and precondition is None and
-            not retryable):
+    if (_execution_policy is not None and thread_executor is None and
+            precondition is None and not retryable):
         request = RequestToSchedule(
             request_id=request_id,
             request_name=server_constants.REQUEST_NAME_PREFIX + request_name,
@@ -2254,7 +2289,8 @@ async def schedule_request_async(
                                     ignore_return_value,
                                     precondition,
                                     retryable,
-                                    in_process=mode == ExecutionMode.IN_PROCESS)
+                                    in_process=mode == ExecutionMode.IN_PROCESS,
+                                    thread_executor=thread_executor)
 
 
 async def schedule_internal_daemon_async(
@@ -2289,12 +2325,14 @@ async def schedule_internal_daemon_async(
                      'enqueue skipped.')
 
 
-async def schedule_prepared_request(request_task: api_requests.Request,
-                                    ignore_return_value: bool = False,
-                                    precondition: Optional[
-                                        preconditions.Precondition] = None,
-                                    retryable: bool = False,
-                                    in_process: bool = False) -> None:
+async def schedule_prepared_request(
+        request_task: api_requests.Request,
+        ignore_return_value: bool = False,
+        precondition: Optional[preconditions.Precondition] = None,
+        retryable: bool = False,
+        in_process: bool = False,
+        thread_executor: Optional[threads.OnDemandThreadExecutor] = None
+) -> None:
     """Enqueue a request to the request queue
 
     Args:
@@ -2309,6 +2347,9 @@ async def schedule_prepared_request(request_task: api_requests.Request,
         in_process: Run the request in this process's request thread executor
             instead of a worker process, unless the process is at capacity.
             Ignored for a request with a precondition or that is retryable.
+        thread_executor: Run the request in this executor of this process,
+            unless the executor is full. Ignored in the same cases as
+            in_process.
     """
 
     async def enqueue():
@@ -2340,6 +2381,14 @@ async def schedule_prepared_request(request_task: api_requests.Request,
             precondition.wait_async(on_condition_met=enqueue))
         preconditions.background_tasks.add(task)
         task.add_done_callback(preconditions.background_tasks.discard)
+    elif thread_executor is not None and not retryable:
+        task = asyncio.create_task(
+            _execute_request_coroutine(request_task,
+                                       ignore_return_value=ignore_return_value,
+                                       on_executor_exhausted=enqueue,
+                                       thread_executor=thread_executor))
+        _dedicated_executor_tasks.add(task)
+        task.add_done_callback(_dedicated_executor_tasks.discard)
     elif in_process and not retryable and _has_in_process_capacity():
         task = asyncio.create_task(
             _execute_request_coroutine(request_task,
