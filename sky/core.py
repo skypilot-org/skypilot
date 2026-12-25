@@ -240,7 +240,7 @@ def _to_status_responses(
                 cluster['workspace'], workspaces)
         # Clients require an integer. The page cursor also takes a cluster
         # without a launch time as launched at 0.
-        if cluster['launched_at'] is None:
+        if cluster.get('launched_at') is None:
             cluster['launched_at'] = 0
         try:
             status_responses.append(
