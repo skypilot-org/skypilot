@@ -107,7 +107,8 @@ Do not retry other `4xx` responses unchanged.
   default) for polling; `AUTO` and `FORCE` query the cloud or cluster. To read
   clusters in pages, set `limit`; the newest launches come first. For the next
   page, pass the `launched_at` and `name` of the last cluster you got as
-  `after_launched_at` and `after_name`.
+  `after_launched_at` and `after_name`. A page can hold fewer than `limit`
+  clusters; the list ends at an empty page.
 - `POST /jobs/queue/v2`: `limit` counts top-level jobs; a page also lists the
   jobs they launched, whose `root_job_id` names their top-level job. For the
   next page, set `after_job_id` to the smallest top-level job ID on the page you

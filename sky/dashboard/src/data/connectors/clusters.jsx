@@ -209,7 +209,7 @@ export async function getClusters({
         gpus: cluster.accelerators,
         resources_str: cluster.resources_str,
         resources_str_full: cluster.resources_str_full,
-        time: new Date(cluster.launched_at * 1000),
+        time: cluster.launched_at ? new Date(cluster.launched_at * 1000) : null,
         num_nodes: cluster.nodes,
         workspace: cluster.workspace,
         workspace_name: cluster.workspace_name || cluster.workspace,
@@ -230,7 +230,9 @@ export async function getClusters({
         task_yaml: cluster.last_creation_yaml || '{}',
         events: [
           {
-            time: new Date(cluster.launched_at * 1000),
+            time: cluster.launched_at
+              ? new Date(cluster.launched_at * 1000)
+              : null,
             event: 'Cluster created.',
           },
         ],
