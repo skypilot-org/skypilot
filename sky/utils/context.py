@@ -11,12 +11,13 @@ import pathlib
 import subprocess
 import sys
 import threading
-from typing import (Any, Callable, Coroutine, Dict, Iterator, List,
+from typing import (Any, Callable, cast, Coroutine, Dict, Iterator, List,
                     MutableMapping, Optional, TextIO, TYPE_CHECKING, TypeVar)
 
 from typing_extensions import ParamSpec
 
 if TYPE_CHECKING:
+    from sky.server import log_pipe
     from sky.skypilot_config import ConfigContext
 
 _PROCESS_GLOBAL_VARS = {}
@@ -68,7 +69,8 @@ class SkyPilotContext(object):
     def __init__(self):
         self._canceled = asyncio.Event()
         self._log_file = None
-        self._log_file_handle = None
+        self._log_file_handle: Optional[TextIO] = None
+        self._log_pipe_writer: Optional['log_pipe.PipeWriter'] = None
         self.env_overrides = {}
         self.config_context = None
         self.request_context = None
@@ -145,9 +147,23 @@ class SkyPilotContext(object):
         else:
             self._log_file_handle = open(log_file, 'a', encoding='utf-8')
         self._log_file = log_file
+        self._log_pipe_writer = None
         if original_log_handle is not None:
             original_log_handle.close()
         return original_log_file
+
+    def redirect_to_pipe(self, writer: 'log_pipe.PipeWriter') -> None:
+        """Redirect the stdout and stderr of current context to a pipe.
+
+        The context owns the writer from now on: ``redirect_log`` and
+        ``cleanup`` close it.
+        """
+        original_log_handle = self._log_file_handle
+        self._log_file_handle = cast(TextIO, writer)
+        self._log_pipe_writer = writer
+        self._log_file = None
+        if original_log_handle is not None:
+            original_log_handle.close()
 
     def output_stream(self, fallback: TextIO) -> TextIO:
         if self._log_file_handle is None:
@@ -164,6 +180,7 @@ class SkyPilotContext(object):
         if self._log_file_handle is not None:
             self._log_file_handle.close()
             self._log_file_handle = None
+            self._log_pipe_writer = None
 
     def set_var(self, key: str, value: Any):
         self.vars[key] = value
@@ -188,7 +205,10 @@ class SkyPilotContext(object):
         Cancellation of the current context will not be propagated to the copy.
         """
         new_context = SkyPilotContext()
-        new_context.redirect_log(self._log_file)
+        if self._log_pipe_writer is not None:
+            new_context.redirect_to_pipe(self._log_pipe_writer.duplicate())
+        else:
+            new_context.redirect_log(self._log_file)
         new_context.env_overrides = self.env_overrides.copy()
         new_context.config_context = copy.deepcopy(self.config_context)
         return new_context

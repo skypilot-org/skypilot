@@ -9,6 +9,7 @@ from sky import sky_logging
 from sky.jobs import utils as managed_jobs_utils
 from sky.jobs.server import core
 from sky.server import download_utils
+from sky.server import log_pipe as log_pipe_lib
 from sky.server import stream_utils
 from sky.server.blob import blob_storage as bs
 from sky.server.requests import executor
@@ -185,10 +186,22 @@ async def logs(
         auth_user=request.state.auth_user,
     )
     kill_request_on_disconnect = False
+    log_pipe = None
     if schedule_type == api_requests.ScheduleType.SHORT:
+        # `sky jobs logs --sync-down` (jobs.client.sdk.download_logs_streaming)
+        # ignores this response and reads the request log through /api/stream,
+        # so its request log has to be stored. It neither follows nor sets a
+        # tail. `sky jobs logs --no-follow` sends the same from a client that
+        # does not set response_only yet.
+        maybe_sync_down = (not jobs_logs_body.response_only and
+                           not jobs_logs_body.follow and
+                           jobs_logs_body.tail is None)
+        if not maybe_sync_down:
+            log_pipe = log_pipe_lib.LogPipe()
         # For short request, run in the coroutine to avoid blocking
         # short workers.
-        task = executor.execute_request_in_coroutine(request_task)
+        task = executor.execute_request_in_coroutine(request_task,
+                                                     log_pipe=log_pipe)
         # Cancel the coroutine after the request is done or client disconnects
         background_tasks.add_task(task.cancel)
     else:
@@ -202,6 +215,7 @@ async def logs(
         logs_path=request_task.log_path,
         background_tasks=background_tasks,
         kill_request_on_disconnect=kill_request_on_disconnect,
+        log_pipe=log_pipe,
     )
 
 
