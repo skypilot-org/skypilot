@@ -1230,18 +1230,27 @@ def handle_request_error(response: 'requests.Response') -> None:
             with ux_utils.print_exception_no_traceback():
                 raise exceptions.InfraTargetNotFoundError(
                     str(detail.get('message', 'Not found.')))
-    # Keep the original HTTPError if the response code >= 400
-    response.raise_for_status()
+    # Keep the HTTPError if the response code >= 400. Its message quotes the
+    # URL, so mask a password in it.
+    try:
+        response.raise_for_status()
+    except requests.exceptions.HTTPError as e:
+        message = _hide_url_password(str(e), response.url)
+        if message == str(e):
+            raise
+        raise requests.exceptions.HTTPError(message,
+                                            response=response) from None
 
     # Other status codes are not expected neither, e.g. we do not expect to
     # handle redirection here.
     if response.status_code != 200:
+        message = _hide_url_password(
+            'Failed to process response from SkyPilot API server at '
+            f'{response.url}. '
+            f'Response: {response.status_code} '
+            f'{response.text}', response.url)
         with ux_utils.print_exception_no_traceback():
-            raise RuntimeError(
-                'Failed to process response from SkyPilot API server at '
-                f'{response.url}. '
-                f'Response: {response.status_code} '
-                f'{response.text}')
+            raise RuntimeError(message)
 
 
 def raise_if_rejected_synchronously(response: 'requests.Response') -> None:
