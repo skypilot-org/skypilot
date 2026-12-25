@@ -208,6 +208,10 @@ def _write_ssh_config_for_cluster(handle: Any, credentials: Dict[str, Any],
             f'{handle.cluster_name} '
             f'kubernetes-pod-ssh-proxy\"')
         credentials['ssh_proxy_command'] = proxy_command
+    elif isinstance(handle.launched_resources.cloud, clouds.RunAI):
+        credentials['ssh_proxy_command'] = (
+            f'{ws_proxy_cmd} {server_common.get_server_url()} '
+            f'{handle.cluster_name} runai-ssh-proxy %w')
     elif isinstance(handle.launched_resources.cloud, clouds.Slurm):
         # Replace the proxy command to proxy through the SkyPilot API
         # server with websocket.

@@ -89,6 +89,16 @@ def _needs_autostopping_compat() -> bool:
 @register_serializer('status')
 def serialize_status(return_value: Any) -> str:
     """Serialize cluster status with AUTOSTOPPING compat for old clients."""
+    version = versions.get_remote_api_version()
+    if (return_value and version is not None and
+            version < server_constants.MIN_RUNAI_API_VERSION):
+        # Preserve display fields, but omit the pickle containing a cloud
+        # class older clients cannot import. Never mutate the stored result.
+        return_value = [
+            dict(row, handle=None, credentials=None) if
+            (row.get('cloud') or '').lower() == 'runai' else row
+            for row in return_value
+        ]
     if return_value is not None and _needs_autostopping_compat():
         for cluster in return_value:
             if cluster['status'] == 'AUTOSTOPPING':
