@@ -7,6 +7,7 @@ import filelock
 import pytest
 
 from sky import models
+from sky.server import plugin_hooks
 from sky.server.requests import payloads
 from sky.skylet import constants
 from sky.users import server
@@ -403,3 +404,85 @@ def test_a_user_deleted_after_the_checks_is_reported_failed(
         'user_id': 'u2',
         'error': 'User u2 does not exist'
     }]
+
+
+def test_batch_demotion_rejection_reports_one_failure(monkeypatch,
+                                                      admin_request):
+    """The demotion precheck failure is reported once, with the held role,
+    the requested role and the reason."""
+    reason = "user 'u1' has active resources in 'private-ws'"
+    monkeypatch.setattr(server.global_user_state, 'get_all_users',
+                        lambda: [_mk_user('u1', name='alice')])
+    monkeypatch.setattr(server.permission.permission_service,
+                        'get_users_for_role', lambda role: ['u1']
+                        if role == 'admin' else [])
+    monkeypatch.setattr(server.permission.permission_service, 'get_user_roles',
+                        lambda user_id: ['admin'])
+    monkeypatch.setattr(server.resource_checker, 'load_fresh_workspaces',
+                        lambda: {})
+    monkeypatch.setattr(server.resource_checker.ResourceSnapshot,
+                        'fetch_for_users', lambda user_ids: mock.MagicMock())
+    monkeypatch.setattr(server.resource_checker, 'check_user_role_demotion',
+                        mock.Mock(side_effect=ValueError(reason)))
+    update_roles = mock.Mock()
+    monkeypatch.setattr(server.permission.permission_service, 'update_roles',
+                        update_roles)
+    events = []
+    monkeypatch.setattr(
+        plugin_hooks, '_ACCESS_CHANGE_HOOKS',
+        {'test': lambda changes, ctx: events.append((changes, ctx))})
+
+    body = payloads.UserBatchUpdateBody(user_ids=['u1'], role='user')
+    result = server.user_batch_update(admin_request, body)
+
+    assert result == {
+        'succeeded': [],
+        'failed': [{
+            'user_id': 'u1',
+            'error': reason
+        }]
+    }
+    update_roles.assert_not_called()
+    assert len(events) == 1
+    changes, ctx = events[0]
+    assert [(c.subject_id, c.kind, c.before, c.after) for c in changes
+           ] == [('u1', 'role', ['admin'], ['user'])]
+    assert [c.subject_name for c in changes] == ['alice']
+    assert ctx.success is False
+    assert ctx.error == reason
+
+
+def test_batch_internal_user_failure_reports_held_role(monkeypatch,
+                                                       admin_request):
+    """A rejected role change of an internal user reports the role it holds
+    as the before value."""
+    system_id = constants.SKYPILOT_SYSTEM_USER_ID
+    monkeypatch.setattr(server.global_user_state, 'get_all_users',
+                        lambda: [_mk_user(system_id, name='skypilot-system')])
+    monkeypatch.setattr(server.permission.permission_service,
+                        'get_users_for_role', lambda role: [system_id]
+                        if role == 'admin' else [])
+    monkeypatch.setattr(server.resource_checker, 'load_fresh_workspaces',
+                        lambda: {})
+    monkeypatch.setattr(server.resource_checker.ResourceSnapshot,
+                        'fetch_for_users', lambda user_ids: mock.MagicMock())
+    update_roles = mock.Mock()
+    monkeypatch.setattr(server.permission.permission_service, 'update_roles',
+                        update_roles)
+    events = []
+    monkeypatch.setattr(
+        plugin_hooks, '_ACCESS_CHANGE_HOOKS',
+        {'test': lambda changes, ctx: events.append((changes, ctx))})
+
+    body = payloads.UserBatchUpdateBody(user_ids=[system_id], role='user')
+    result = server.user_batch_update(admin_request, body)
+
+    assert result['succeeded'] == []
+    assert [f['user_id'] for f in result['failed']] == [system_id]
+    update_roles.assert_not_called()
+    assert len(events) == 1
+    changes, ctx = events[0]
+    assert [(c.subject_id, c.kind, c.before, c.after) for c in changes
+           ] == [(system_id, 'role', ['admin'], ['user'])]
+    assert [c.subject_name for c in changes] == ['skypilot-system']
+    assert ctx.success is False

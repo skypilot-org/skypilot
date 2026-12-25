@@ -1,6 +1,7 @@
 """Utils shared between all of sky"""
 
 import base64
+import contextvars
 import ctypes
 import difflib
 import enum
@@ -389,7 +390,27 @@ _CLIENT_ENTRYPOINT_KEY = 'client_entrypoint'
 _USING_REMOTE_API_SERVER_KEY = 'using_remote_api_server'
 _USER_KEY = 'user'
 _REQUEST_ID_KEY = 'request_id'
+_REQUEST_NAME_KEY = 'request_name'
+_CLIENT_VERSION_KEY = 'client_version'
+_REQUEST_PATH_KEY = 'request_path'
 _RESUME_STATE_KEY = 'resume_state'
+
+# The HTTP request the current code runs on behalf of, set by the server's
+# request-ID middleware. Unlike the request-context vars above it is set for
+# every HTTP request, including synchronous handlers that run in the server
+# process rather than on an executor worker. A plain ContextVar so it is
+# isolated per request task and thread.
+_HTTP_REQUEST_ID: contextvars.ContextVar[
+    Optional[str]] = contextvars.ContextVar('http_request_id', default=None)
+# The path the HTTP request being served arrived on, recorded with its id.
+_HTTP_REQUEST_PATH: contextvars.ContextVar[
+    Optional[str]] = contextvars.ContextVar('http_request_path', default=None)
+
+# The authenticated user of the request being served, for code (such as a
+# synchronous handler) that runs without a request context. A plain ContextVar
+# so a value never leaks across requests.
+_CURRENT_AUTH_USER: contextvars.ContextVar[Optional['models.User']] = (
+    contextvars.ContextVar('current_auth_user', default=None))
 
 
 def set_request_context(client_entrypoint: Optional[str],
@@ -397,6 +418,9 @@ def set_request_context(client_entrypoint: Optional[str],
                         using_remote_api_server: bool,
                         user: Optional['models.User'],
                         request_id: str,
+                        request_name: Optional[str] = None,
+                        client_version: Optional[str] = None,
+                        request_path: Optional[str] = None,
                         resume_state: Optional[str] = None) -> None:
     """Override the current client entrypoint and command.
 
@@ -411,7 +435,37 @@ def set_request_context(client_entrypoint: Optional[str],
                             using_remote_api_server)
     context.set_context_var(_USER_KEY, user)
     context.set_context_var(_REQUEST_ID_KEY, request_id)
+    context.set_context_var(_REQUEST_NAME_KEY, request_name)
+    context.set_context_var(_CLIENT_VERSION_KEY, client_version)
+    context.set_context_var(_REQUEST_PATH_KEY, request_path)
     context.set_context_var(_RESUME_STATE_KEY, resume_state)
+
+
+def clear_request_identity() -> None:
+    """Forget the request id, name, route and client version set by
+    ``set_request_context``, once the request has finished.
+
+    In a worker process reused across requests with no SkyPilot context, the
+    values live in process scope; clearing them keeps a later caller in the
+    process (e.g. a thread the finished request started) from being taken
+    as part of it.
+    """
+    for key in (_REQUEST_ID_KEY, _REQUEST_NAME_KEY, _REQUEST_PATH_KEY,
+                _CLIENT_VERSION_KEY):
+        context.set_context_var(key, None)
+
+
+def set_http_request_id(request_id: Optional[str],
+                        path: Optional[str] = None) -> None:
+    """Records the id (and the path it arrived on) of the HTTP request being
+    served."""
+    _HTTP_REQUEST_ID.set(request_id)
+    _HTTP_REQUEST_PATH.set(path)
+
+
+def set_current_auth_user(user: Optional['models.User']) -> None:
+    """Records the authenticated user of the HTTP request being served."""
+    _CURRENT_AUTH_USER.set(user)
 
 
 def get_current_request_id() -> str:
@@ -419,7 +473,56 @@ def get_current_request_id() -> str:
     value = context.get_context_var('request_id')
     if value is not None:
         return value
+    http_request_id = _HTTP_REQUEST_ID.get()
+    if http_request_id is not None:
+        return http_request_id
     return 'dummy-request-id'
+
+
+def get_current_request_name() -> Optional[str]:
+    """Returns the name of the request being executed, if known."""
+    return context.get_context_var(_REQUEST_NAME_KEY)
+
+
+def get_current_request_path() -> Optional[str]:
+    """Returns the HTTP route of the current request (e.g. '/status'), if
+    known: the route a request running on an executor worker was submitted
+    through, else the route of the HTTP request being served."""
+    value = context.get_context_var(_REQUEST_PATH_KEY)
+    if value is not None:
+        return value
+    if _HTTP_REQUEST_ID.get() is None:
+        return None
+    # pylint: disable=import-outside-toplevel
+    from sky.server.requests import workspace_access
+    endpoint = workspace_access.get_request_endpoint()
+    if endpoint is not None:
+        return endpoint[0]
+    # Before the endpoint is dispatched (e.g. a role seeded by an auth
+    # middleware on a user's first request), the path the request arrived on.
+    return _HTTP_REQUEST_PATH.get()
+
+
+def get_current_client_version() -> Optional[str]:
+    """Returns the version string of the client that sent the current request,
+    as reported in the request header, if known."""
+    value = context.get_context_var(_CLIENT_VERSION_KEY)
+    if value is not None:
+        return value
+    # Synchronous HTTP handlers run without an executor request context; the
+    # server's APIVersionMiddleware records the header's value for the HTTP
+    # request in `sky.server.versions`.
+    # pylint: disable=import-outside-toplevel
+    from sky.server import versions
+    http_value = versions.get_remote_version()
+    if http_value == 'unknown':
+        return None
+    return http_value
+
+
+def is_in_http_request() -> bool:
+    """Whether this code runs on behalf of an HTTP API request."""
+    return (is_in_request_context() or _HTTP_REQUEST_ID.get() is not None)
 
 
 def is_in_request_context() -> bool:
@@ -477,6 +580,9 @@ def get_current_command() -> str:
 def get_current_user() -> 'models.User':
     """Returns the user in current server session."""
     value = context.get_context_var(_USER_KEY)
+    if value is not None:
+        return value
+    value = _CURRENT_AUTH_USER.get()
     if value is not None:
         return value
     return models.User.get_current_user()

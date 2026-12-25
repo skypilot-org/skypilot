@@ -1973,6 +1973,9 @@ def reload_for_new_request(client_entrypoint: Optional[str],
                            user: 'models.User',
                            request_id: str,
                            sync_refresh: bool = False,
+                           request_name: Optional[str] = None,
+                           client_version: Optional[str] = None,
+                           request_path: Optional[str] = None,
                            resume_state: Optional[str] = None) -> None:
     """Reload modules, global variables, and usage message for a new request.
 
@@ -2002,6 +2005,9 @@ def reload_for_new_request(client_entrypoint: Optional[str],
         using_remote_api_server=using_remote_api_server,
         user=user,
         request_id=request_id,
+        request_name=request_name,
+        client_version=client_version,
+        request_path=request_path,
         resume_state=resume_state,
     )
 

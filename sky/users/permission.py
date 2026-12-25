@@ -13,7 +13,7 @@ import threading
 import time
 import typing
 from typing import (Any, Callable, ContextManager, Dict, FrozenSet, Generator,
-                    Iterable, List, NamedTuple, Optional, Set, Tuple)
+                    Iterable, List, NamedTuple, Optional, Set, Tuple, Type)
 
 from sky.adaptors import common as adaptors_common
 from sky.utils.db import sqlalchemy_deps
@@ -39,6 +39,7 @@ from sky import global_user_state
 from sky import models
 from sky import sky_logging
 from sky import skypilot_config
+from sky.server import plugin_hooks
 from sky.skylet import constants
 from sky.users import rbac
 from sky.utils import common
@@ -558,9 +559,10 @@ class PermissionService:
                 # we will set it to None and all subsequent calls will fail.
                 _enforcer_instance = self
                 if full_initialize:
-                    with _policy_lock():
-                        self._maybe_initialize_policies()
-                        self._maybe_initialize_basic_auth_user()
+                    with plugin_hooks.access_change_context('startup'), \
+                            _policy_write() as startup_changes:
+                        self._maybe_initialize_policies(startup_changes)
+                        self._maybe_initialize_basic_auth_user(startup_changes)
             else:
                 assert _enforcer_instance is not None
                 self.enforcer = _enforcer_instance.enforcer
@@ -743,10 +745,12 @@ class PermissionService:
                      f'entries, read-only endpoints '
                      f'{len(self._read_only_endpoints)}')
 
-    def _maybe_initialize_basic_auth_user(self) -> None:
+    def _maybe_initialize_basic_auth_user(
+            self, changes: List[plugin_hooks.AccessChange]) -> None:
         """Initialize basic auth user if it is enabled.
 
-        Caller holds `_policy_lock()`.
+        Caller holds `_policy_lock()`. The access change is appended to
+        `changes` for the caller to report after releasing the lock.
         """
         basic_auth = os.environ.get(constants.SKYPILOT_INITIAL_BASIC_AUTH)
         if not basic_auth:
@@ -770,16 +774,23 @@ class PermissionService:
             # The mutator below decides against this model, which predates the
             # lock unless refreshed.
             self._load_policy_no_lock()
+            changes.append(
+                plugin_hooks.AccessChange(subject_id=user_hash,
+                                          kind='role',
+                                          before=[],
+                                          after=[rbac.RoleName.ADMIN.value]))
             with self._local_write():
                 enforcer.add_grouping_policy(user_hash,
                                              rbac.RoleName.ADMIN.value)
             _clear_legacy_member_cache()
             logger.info(f'Basic auth user {username} initialized')
 
-    def _maybe_initialize_policies(self) -> None:
+    def _maybe_initialize_policies(
+            self, changes: List[plugin_hooks.AccessChange]) -> None:
         """Initialize policies if they don't already exist.
 
-        Caller holds `_policy_lock()`.
+        Caller holds `_policy_lock()`. The access changes are appended to
+        `changes` for the caller to report after releasing the lock.
         """
         logger.debug(f'Initializing policies in process: {os.getpid()}')
 
@@ -848,6 +859,29 @@ class PermissionService:
                 redundant_policies -= kept
             logger.debug(f'Adding {len(missing_policies)} missing policies, '
                          f'removing {len(redundant_policies)} redundant ones')
+            # Workspace membership rows are the `p` rows
+            # (user, workspace, '*'). Role blocklist rules are policy
+            # rules, not a user's access change; a rule may use the
+            # wildcard method '*', so exclude the supported role names
+            # the same way `sync_workspace_members` does.
+            changes.extend([
+                plugin_hooks.AccessChange(subject_id=user,
+                                          kind='workspace_member',
+                                          before=[],
+                                          after=['member'],
+                                          workspace=workspace_name)
+                for user, workspace_name, action in missing_policies
+                if action == '*' and user not in _SUPPORTED_ROLES
+            ])
+            changes.extend([
+                plugin_hooks.AccessChange(subject_id=user,
+                                          kind='workspace_member',
+                                          before=['member'],
+                                          after=[],
+                                          workspace=workspace_name)
+                for user, workspace_name, action in redundant_policies
+                if action == '*' and user not in _SUPPORTED_ROLES
+            ])
             rows.delete('p', redundant_policies)
             rows.insert('p', missing_policies)
 
@@ -867,6 +901,12 @@ class PermissionService:
                 for user_id, role in system_roles.items()
                 if user_id not in users_with_roles
             })
+            changes.extend(
+                plugin_hooks.AccessChange(subject_id=str(user_id),
+                                          kind='role',
+                                          before=[],
+                                          after=[role])
+                for user_id, role in seeds.items())
             logger.debug(f'Adding roles for {len(seeds)} users')
             rows.insert('g', seeds.items())
 
@@ -887,7 +927,25 @@ class PermissionService:
         else True (whether or not a role was added).
         """
         self._lazy_initialize()
-        with _policy_lock(lock_timeout):
+
+        def intended_change() -> List[plugin_hooks.AccessChange]:
+            # The write failed before a change was decided; report the role
+            # it would have given.
+            intended = role or rbac.get_default_role()
+            if bootstrap_admin and rbac.configured_default_role() is None:
+                try:
+                    if not self._human_admin_exists_no_lock():
+                        intended = rbac.RoleName.ADMIN.value
+                except Exception:  # pylint: disable=broad-except
+                    pass
+            return [
+                plugin_hooks.AccessChange(subject_id=user_id,
+                                          kind='role',
+                                          before=[],
+                                          after=[intended])
+            ]
+
+        with _policy_write(lock_timeout, intended_change) as changes:
             # Checked under the lock: the user may be deleted while the
             # caller waits for it.
             if (existing_user_only and
@@ -900,8 +958,38 @@ class PermissionService:
             # would then add a *second* role for a user who already has one,
             # or a second bootstrap admin.
             self._load_policy_no_lock()
-            self._add_user_if_not_exists_no_lock(user_id, role, bootstrap_admin)
+            change = self._add_user_role_no_lock(user_id, role, bootstrap_admin)
+            if change is not None:
+                changes.append(change)
         return True
+
+    def _add_user_role_no_lock(
+            self,
+            user_id: str,
+            role: Optional[str] = None,
+            bootstrap_admin: bool = False
+    ) -> Optional[plugin_hooks.AccessChange]:
+        """Add a user's first role without firing the change hook.
+
+        Callers fire the returned change after releasing `_policy_lock()`.
+        """
+        enforcer = self._ensure_enforcer()
+        user_roles = enforcer.get_roles_for_user(user_id)
+        if user_roles:
+            return None
+        role = role or rbac.get_default_role()
+        if (bootstrap_admin and rbac.configured_default_role() is None and
+                not self._human_admin_exists_no_lock()):
+            logger.warning(f'No authenticated admin exists: user '
+                           f'{user_id} becomes the first admin.')
+            role = rbac.RoleName.ADMIN.value
+        with self._local_write():
+            enforcer.add_grouping_policy(user_id, role)
+        _clear_legacy_member_cache()
+        return plugin_hooks.AccessChange(subject_id=user_id,
+                                         kind='role',
+                                         before=[],
+                                         after=[role])
 
     def _add_user_if_not_exists_no_lock(self,
                                         user_id: str,
@@ -912,20 +1000,8 @@ class PermissionService:
         Returns:
             True if the user was added, False otherwise.
         """
-        enforcer = self._ensure_enforcer()
-        user_roles = enforcer.get_roles_for_user(user_id)
-        if not user_roles:
-            role = role or rbac.get_default_role()
-            if (bootstrap_admin and rbac.configured_default_role() is None and
-                    not self._human_admin_exists_no_lock()):
-                logger.warning(f'No authenticated admin exists: user '
-                               f'{user_id} becomes the first admin.')
-                role = rbac.RoleName.ADMIN.value
-            with self._local_write():
-                enforcer.add_grouping_policy(user_id, role)
-            _clear_legacy_member_cache()
-            return True
-        return False
+        return self._add_user_role_no_lock(user_id, role,
+                                           bootstrap_admin) is not None
 
     def _human_admin_exists_no_lock(self) -> bool:
         """Whether a person or service account that can still log in is admin.
@@ -944,15 +1020,72 @@ class PermissionService:
         return bool(sa_admins and
                     sa_admins & _service_accounts_with_live_tokens())
 
-    def delete_user(self, user_id: str) -> None:
+    @staticmethod
+    def _user_name_in_rows(rows: _PolicyRows, user_id: str) -> Optional[str]:
+        """The user row's display name, read inside the open transaction."""
+        users = global_user_state.user_table
+        row = rows.conn.execute(
+            sqlalchemy.select(
+                users.c.name).where(users.c.id == user_id)).first()
+        return row[0] if row is not None else None
+
+    @staticmethod
+    def _user_policy_removals(rows: _PolicyRows,
+                              user_id: str,
+                              subject_name: Optional[str] = None
+                             ) -> List[plugin_hooks.AccessChange]:
+        """The access changes removing `user_id`'s policies will make."""
+        changes: List[plugin_hooks.AccessChange] = []
+        roles = [role for _, role in rows.select('g', rows.c.v0 == user_id)]
+        if roles:
+            changes.append(
+                plugin_hooks.AccessChange(subject_id=user_id,
+                                          kind='role',
+                                          before=roles,
+                                          after=[],
+                                          subject_name=subject_name))
+        memberships = [
+            workspace_name for _, workspace_name, _ in rows.select(
+                'p', rows.c.v0 == user_id, rows.c.v2 == '*')
+        ]
+        for workspace_name in memberships:
+            changes.append(
+                plugin_hooks.AccessChange(subject_id=user_id,
+                                          kind='workspace_member',
+                                          before=['member'],
+                                          after=[],
+                                          workspace=workspace_name,
+                                          subject_name=subject_name))
+        return changes
+
+    @staticmethod
+    def _deleted_user(
+            user_id: str) -> Callable[[], List[plugin_hooks.AccessChange]]:
+        """The change to report when a delete fails before finding any."""
+        return lambda: [
+            plugin_hooks.AccessChange(
+                subject_id=user_id, kind='role', before=[], after=[])
+        ]
+
+    def delete_user(self,
+                    user_id: str,
+                    subject_name: Optional[str] = None) -> None:
         """Remove every policy naming a user: their role and workspace grants.
 
         User ids are derived from the username, so a delete followed by a
         recreate reuses the id -- anything left behind is silently inherited by
         the next holder.
+
+        ``subject_name`` is the user's display name when the caller has
+        already deleted its users row and it can no longer be read here.
         """
-        with _policy_lock():
+        with _policy_write(
+                on_empty_failure=self._deleted_user(user_id)) as changes:
             with self._policy_transaction() as rows:
+                name = subject_name or self._user_name_in_rows(rows, user_id)
+                changes.extend(
+                    self._user_policy_removals(rows, user_id,
+                                               subject_name=name))
                 self._delete_user_policy(rows, user_id)
 
     def delete_user_and_record(self, user_id: str) -> None:
@@ -962,8 +1095,14 @@ class PermissionService:
         a user without a policy nor a policy without its user.
         """
         users = global_user_state.user_table
-        with _policy_lock():
+        with _policy_write(
+                on_empty_failure=self._deleted_user(user_id)) as changes:
             with self._policy_transaction() as rows:
+                subject_name = self._user_name_in_rows(rows, user_id)
+                changes.extend(
+                    self._user_policy_removals(rows,
+                                               user_id,
+                                               subject_name=subject_name))
                 rows.conn.execute(
                     sqlalchemy.delete(users).where(users.c.id == user_id))
                 # Policy last: each policy statement locks the version row until
@@ -1005,10 +1144,26 @@ class PermissionService:
         """
         if not roles:
             return []
-        with _policy_lock(lock_timeout):
+        changed: Optional[List[str]] = None
+        held: Dict[str, List[str]] = {}
+        missing: List[str] = []
+
+        def intended_roles() -> List[plugin_hooks.AccessChange]:
+            # Failed before the changed users were known: report every
+            # requested role.
+            if changed is not None:
+                return []
+            return [
+                plugin_hooks.AccessChange(subject_id=user_id,
+                                          kind='role',
+                                          before=[],
+                                          after=[roles[user_id]])
+                for user_id in sorted(roles)
+            ]
+
+        with _policy_write(lock_timeout, intended_roles) as changes:
             with self._policy_transaction() as rows:
                 ids = sorted(roles)
-                missing: List[str] = []
                 if existing_users_only:
                     users = global_user_state.user_table
                     found = set()
@@ -1021,7 +1176,6 @@ class PermissionService:
                         user_id for user_id in ids if user_id not in found
                     ]
                     ids = [user_id for user_id in ids if user_id in found]
-                held: Dict[str, List[str]] = {}
                 for chunk in _chunks(ids):
                     for user_id, role in rows.select('g', rows.c.v0.in_(chunk)):
                         held.setdefault(user_id, []).append(role)
@@ -1029,6 +1183,12 @@ class PermissionService:
                     user_id for user_id in ids
                     if held.get(user_id) != [roles[user_id]]
                 ]
+                changes.extend(
+                    plugin_hooks.AccessChange(
+                        subject_id=user_id,
+                        kind='role',
+                        before=list(held.get(user_id, [])),
+                        after=[roles[user_id]]) for user_id in changed)
                 # Replace, don't add: a user is only ever meant to hold one
                 # role, and a leftover `admin` would survive a demotion --
                 # silently restoring what the demotion took away, since the
@@ -1037,6 +1197,16 @@ class PermissionService:
                     rows.delete_where('g', rows.c.v0.in_(chunk))
                     rows.insert(
                         'g', [(user_id, roles[user_id]) for user_id in chunk])
+        if missing:
+            plugin_hooks.fire_access_changes([
+                plugin_hooks.AccessChange(subject_id=user_id,
+                                          kind='role',
+                                          before=[],
+                                          after=[roles[user_id]])
+                for user_id in missing
+            ],
+                                             success=False,
+                                             error='user not found')
         return missing
 
     def get_user_roles(self, user_id: str) -> List[str]:
@@ -1365,13 +1535,14 @@ class PermissionService:
                          resync_grants: bool = False) -> None:
         """Body of a queued repair. Never raises: nothing awaits it."""
         try:
-            if not self.role_seed_missing(user_id):
-                if resync_grants:
-                    self.resync_workspace_policies_for_new_user(user_id)
-                return
-            logger.warning(f'User {user_id} has no role; seeding one now. '
-                           f'Their original seed did not complete.')
-            seed_new_user_role(user_id, existing_user_only=True)
+            with plugin_hooks.access_change_context('role_repair'):
+                if not self.role_seed_missing(user_id):
+                    if resync_grants:
+                        self.resync_workspace_policies_for_new_user(user_id)
+                    return
+                logger.warning(f'User {user_id} has no role; seeding one now. '
+                               f'Their original seed did not complete.')
+                seed_new_user_role(user_id, existing_user_only=True)
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f'Queued repair for {user_id} failed; a later '
                            f'request may retry it: '
@@ -2149,15 +2320,24 @@ class PermissionService:
                    For public workspaces, this should be ['*'].
                    For private workspaces, this should be specific user IDs.
         """
-        with _policy_lock():
+        with _policy_write() as changes:
             with self._policy_transaction() as rows:
                 members = {
                     user for user, _, _ in rows.select(
                         'p', rows.c.v1 == workspace_name, rows.c.v2 == '*')
                 }
-                rows.insert('p', [(user, workspace_name, '*')
-                                  for user in dict.fromkeys(users)
-                                  if user not in members])
+                added = [
+                    user for user in dict.fromkeys(users) if user not in members
+                ]
+                changes.extend(
+                    plugin_hooks.AccessChange(subject_id=user,
+                                              kind='workspace_member',
+                                              before=[],
+                                              after=['member'],
+                                              workspace=workspace_name)
+                    for user in added)
+                rows.insert('p',
+                            [(user, workspace_name, '*') for user in added])
 
     def update_workspace_policy(self, workspace_name: str,
                                 users: List[str]) -> None:
@@ -2186,7 +2366,7 @@ class PermissionService:
         known = set(all_workspaces or ())
         if not members and all_workspaces is None:
             return
-        with _policy_lock():
+        with _policy_write() as changes:
             with self._policy_transaction() as rows:
                 where = [rows.c.v2 == '*']
                 if all_workspaces is None:
@@ -2209,6 +2389,21 @@ class PermissionService:
                            for workspace_name, users in members.items()
                            for user in dict.fromkeys(users)
                            if user not in current.get(workspace_name, ())]
+                changes.extend([
+                    plugin_hooks.AccessChange(subject_id=user,
+                                              kind='workspace_member',
+                                              before=['member'],
+                                              after=[],
+                                              workspace=workspace_name)
+                    for user, workspace_name, _ in stale
+                ] + [
+                    plugin_hooks.AccessChange(subject_id=user,
+                                              kind='workspace_member',
+                                              before=[],
+                                              after=['member'],
+                                              workspace=workspace_name)
+                    for user, workspace_name, _ in missing
+                ])
                 rows.delete('p', stale)
                 rows.insert('p', missing)
 
@@ -2317,7 +2512,9 @@ class PermissionService:
                 matching_grants = _matching_grants()
                 if not matching_grants:
                     return
-                with _policy_lock(_time_left(deadline)):
+                with _policy_write(
+                        _time_left(deadline),
+                        not_reported=(locks.LockTimeout,)) as changes:
                     with self._policy_transaction() as rows:
                         # Filter on workspace, not user: a batch can hold more
                         # users than a database allows bind parameters.
@@ -2332,6 +2529,13 @@ class PermissionService:
                                  for user_id, workspace_name in matching_grants
                                  if (user_id, workspace_name,
                                      '*') not in granted]
+                        changes.extend(
+                            plugin_hooks.AccessChange(subject_id=user_id,
+                                                      kind='workspace_member',
+                                                      before=[],
+                                                      after=['member'],
+                                                      workspace=workspace_name)
+                            for user_id, workspace_name, _ in added)
                         rows.insert('p', added)
                 for user_id, workspace_name, _ in added:
                     label = skypilot_config.workspace_label(workspace_name)
@@ -2351,13 +2555,27 @@ class PermissionService:
 
     def remove_workspace_policy(self, workspace_name: str) -> None:
         """Remove workspace policy."""
-        with _policy_lock():
+        with _policy_write() as changes:
             # Reload from the DB inside the lock before mutating: a stale model
             # makes `remove_filtered_policy` find nothing to remove, and casbin
             # then skips the adapter entirely -- so the rows survive in the DB
             # and the caller is told the workspace was cleared.
             self._load_policy_no_lock()
             enforcer = self._ensure_enforcer()
+            policy_rows = enforcer.get_policy()
+            # Workspace membership rows are (user, workspace, '*').
+            members = ([
+                row[0]
+                for row in policy_rows
+                if len(row) == 3 and row[1] == workspace_name and row[2] == '*'
+            ] if isinstance(policy_rows, list) else [])
+            changes.extend(
+                plugin_hooks.AccessChange(subject_id=user,
+                                          kind='workspace_member',
+                                          before=['member'],
+                                          after=[],
+                                          workspace=workspace_name)
+                for user in members)
             with self._local_write():
                 enforcer.remove_filtered_policy(1, workspace_name)
             _clear_legacy_member_cache()
@@ -2454,6 +2672,56 @@ def _policy_lock(
             'trying to acquire the casbin policy lock. This '
             'may indicate another SkyPilot process is currently '
             'updating the policy. Please try again.') from e
+
+
+@contextlib.contextmanager
+def _policy_write(
+    timeout: Optional[float] = None,
+    on_empty_failure: Optional[Callable[
+        [], List[plugin_hooks.AccessChange]]] = None,
+    not_reported: Tuple[Type[BaseException], ...] = ()
+) -> Generator[List[plugin_hooks.AccessChange], None, None]:
+    """`_policy_lock(timeout)` that reports the access changes made under it.
+
+    The block appends its changes to the yielded list. They are reported to
+    the access-change hooks after the lock is released: as failed (with the
+    error) if the block or the lock raised, else as succeeded. See
+    `_report_access_changes` for `on_empty_failure` and `not_reported`.
+    """
+    with _report_access_changes(on_empty_failure, not_reported) as changes:
+        with _policy_lock(timeout):
+            yield changes
+
+
+@contextlib.contextmanager
+def _report_access_changes(
+    on_empty_failure: Optional[Callable[
+        [], List[plugin_hooks.AccessChange]]] = None,
+    not_reported: Tuple[Type[BaseException], ...] = ()
+) -> Generator[List[plugin_hooks.AccessChange], None, None]:
+    """Collect access changes in the block and report them when it exits.
+
+    Wrap the policy lock with this, so the hooks fire after the lock is
+    released. On an exception the collected changes (or, when none were
+    collected yet, `on_empty_failure()`) are reported as failed and the
+    exception re-raised; exceptions of a `not_reported` type are re-raised
+    without a report. A failure is never also reported as a success.
+    """
+    changes: List[plugin_hooks.AccessChange] = []
+    try:
+        yield changes
+    except not_reported:
+        raise
+    except Exception as e:
+        failed = changes
+        if not failed and on_empty_failure is not None:
+            try:
+                failed = on_empty_failure()
+            except Exception:  # pylint: disable=broad-except
+                failed = []
+        plugin_hooks.fire_access_changes(failed, success=False, error=str(e))
+        raise
+    plugin_hooks.fire_access_changes(changes)
 
 
 # Decides whether a user holds a named permission; see

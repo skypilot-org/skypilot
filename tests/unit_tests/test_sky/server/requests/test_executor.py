@@ -1,6 +1,7 @@
 """Unit tests for sky.server.requests.executor module."""
 import asyncio
 import concurrent.futures
+import contextvars
 import functools
 import gc
 import os
@@ -23,13 +24,16 @@ from sky import exceptions
 from sky import global_user_state
 from sky import models
 from sky import resources
+from sky import sky_logging
 from sky import skypilot_config
 from sky.backends import cloud_vm_ray_backend
 from sky.metrics import utils as metrics_utils
 from sky.server import caller_usage
+from sky.server import common as server_common
 from sky.server import config as server_config
 from sky.server import constants as server_constants
 from sky.server import daemons as server_daemons
+from sky.server import plugin_hooks
 from sky.server.auth import loopback
 from sky.server.requests import continue_condition as continue_condition_lib
 from sky.server.requests import executor
@@ -38,6 +42,7 @@ from sky.server.requests import preconditions
 from sky.server.requests import process
 from sky.server.requests import requests as requests_lib
 from sky.server.requests import threads
+from sky.server.requests import workspace_access
 from sky.skylet import constants
 from sky.usage import constants as usage_constants
 from sky.utils import common_utils
@@ -3381,7 +3386,68 @@ def test_unauthenticated_request_upserts_user(counted_user_upsert):
     _run_override_as_user(authenticated=False)
     # The client chose the id, so a new name for it is a rename, allowed.
     assert counted_user_upsert == [('user-1', True)]
-    executor._seed_role_if_missing.assert_called_once_with('user-1')
+    executor._seed_role_if_missing.assert_called_once_with('user-1',
+                                                           actor='alice')
+
+
+def test_seed_access_change_carries_current_request(monkeypatch):
+    """A reused worker attributes its role seed to the current request.
+
+    The seed runs after the request context is installed, so the fired
+    access-change context carries the second request's id and name rather
+    than the previous request's.
+    """
+    fake_user = models.User(id='client-user-id', name='client-user')
+    monkeypatch.setattr('sky.global_user_state.add_or_update_user',
+                        lambda user, return_user=False, **kwargs:
+                        (True, fake_user) if return_user else True)
+    monkeypatch.setattr(
+        'sky.workspaces.core.reject_request_for_unauthorized_workspace',
+        lambda *args, **kwargs: None)
+    monkeypatch.setattr(sky_logging, 'reload_logger', lambda: None)
+    monkeypatch.setattr(skypilot_config, 'reload_config', lambda: None)
+    monkeypatch.setattr(server_common.annotations, 'clear_request_level_cache',
+                        lambda **kwargs: None)
+    monkeypatch.setattr(server_common.usage_lib.messages, 'reset',
+                        lambda *args: None)
+
+    service = executor.permission.permission_service
+    monkeypatch.setattr(service, 'role_seed_missing', lambda user_id: True)
+    monkeypatch.setattr(service, 'claim_role_seed_attempt',
+                        lambda user_id: True)
+
+    def fake_seed(user_id):
+        plugin_hooks.fire_access_changes([
+            plugin_hooks.AccessChange(subject_id=user_id,
+                                      kind='role',
+                                      before=[],
+                                      after=['user'])
+        ])
+
+    monkeypatch.setattr(executor.permission, 'seed_new_user_role', fake_seed)
+
+    seen = []
+    monkeypatch.setattr(plugin_hooks, '_ACCESS_CHANGE_HOOKS',
+                        {'test': lambda changes, ctx: seen.append(ctx)})
+
+    # No isolated context: the request context lives in process globals, as
+    # it does in a reused process executor worker.
+    monkeypatch.setattr(context, '_PROCESS_GLOBAL_VARS', {})
+    for request_id, request_name in [('req-1', 'sky.launch'),
+                                     ('req-2', 'sky.exec')]:
+        body = payloads.RequestBody(
+            env_vars={
+                constants.USER_ID_ENV_VAR: 'client-user-id',
+                constants.USER_ENV_VAR: 'client-user',
+            })
+        with executor.override_request_env_and_config(
+                body, request_id=request_id, request_name=request_name):
+            pass
+
+    assert [(ctx.request_id, ctx.request_name) for ctx in seen] == [
+        ('req-1', 'sky.launch'),
+        ('req-2', 'sky.exec'),
+    ]
 
 
 def test_authenticated_request_reads_user_for_resolver(counted_user_upsert,
@@ -4172,6 +4238,76 @@ def test_worker_releases_user_lock_before_backing_off(pause_harness,
     worker.process_request(pool, queue)
 
     assert events == ['release', 'wait']
+
+
+def test_stamp_records_the_request_path():
+    """The dispatched route is stamped on the body, overwriting any
+    client-supplied value; with no dispatched route it is None."""
+    body = payloads.RequestBody(env_vars={
+        constants.USER_ID_ENV_VAR: 'abcd1234',
+        constants.USER_ENV_VAR: 'client-user',
+    },
+                                request_path='/client-claimed')
+
+    def stamp_in_request():
+        workspace_access.set_request_endpoint('/status', 'POST')
+        executor.stamp_request_body(body, auth_user=None)
+
+    contextvars.copy_context().run(stamp_in_request)
+    assert body.request_path == '/status'
+    assert 'request_path' not in body.to_kwargs()
+
+    contextvars.copy_context().run(executor.stamp_request_body, body, None)
+    assert body.request_path is None
+
+
+_REAL_RELOAD_FOR_NEW_REQUEST = server_common.reload_for_new_request
+
+
+def test_worker_request_identity_is_installed_then_cleared(
+        stub_override_request_env_deps, monkeypatch):
+    """A reused worker process (no SkyPilot context, so request vars live in
+    process scope) sees each request's id, name and route only while that
+    request runs: an access change fired between two requests, or in a
+    request with no route, is not attributed to the previous one."""
+    monkeypatch.setattr('sky.server.common.reload_for_new_request',
+                        _REAL_RELOAD_FOR_NEW_REQUEST)
+    monkeypatch.setattr(context, '_PROCESS_GLOBAL_VARS', {})
+    events = []
+    monkeypatch.setattr(plugin_hooks, '_ACCESS_CHANGE_HOOKS',
+                        {'test': lambda changes, ctx: events.append(ctx)})
+    change = plugin_hooks.AccessChange(subject_id='u1',
+                                       kind='role',
+                                       before=[],
+                                       after=['user'])
+
+    def body(request_path):
+        result = payloads.RequestBody(
+            env_vars={
+                constants.USER_ID_ENV_VAR: 'client-user-id',
+                constants.USER_ENV_VAR: 'client-user',
+            })
+        result.request_path = request_path
+        return result
+
+    def run():
+        assert context.get() is None
+        with executor.override_request_env_and_config(
+                body('/status'), request_id='req-a', request_name='sky.status'):
+            assert common_utils.get_current_request_path() == '/status'
+            plugin_hooks.fire_access_changes([change])
+        # Between requests, e.g. a thread the first request started.
+        assert not common_utils.is_in_request_context()
+        assert common_utils.get_current_request_path() is None
+        plugin_hooks.fire_access_changes([change])
+        with executor.override_request_env_and_config(
+                body(None), request_id='req-b', request_name='sky.daemon'):
+            plugin_hooks.fire_access_changes([change])
+
+    contextvars.copy_context().run(run)
+    assert [(e.request_id, e.request_name, e.request_path) for e in events
+           ] == [('req-a', 'sky.status', '/status'), (None, None, None),
+                 ('req-b', 'sky.daemon', None)]
 
 
 @pytest.mark.parametrize('configured,expected', [
