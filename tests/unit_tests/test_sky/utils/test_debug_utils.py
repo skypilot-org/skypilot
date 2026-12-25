@@ -690,6 +690,134 @@ class TestGetManagedJobsFromClusters:
 
 
 # ---------------------------------------------------------------------------
+# Tests for the fields the managed job lookups ask queue_v2 for
+# ---------------------------------------------------------------------------
+class TestManagedJobLookupFields:
+    """Lookups name their fields, and get by with only those.
+
+    Without a field list queue_v2 returns every column of every matching job,
+    task YAML included. Two of the lookups match every job on the server.
+    """
+
+    _FILE_FIELDS = frozenset({
+        'user_yaml', 'original_user_yaml_content', 'dag_yaml_content',
+        'env_file_content', 'config_file_content'
+    })
+
+    @classmethod
+    def _queue(cls, records, calls):
+        """A queue_v2 that returns only the fields it was asked for."""
+
+        def queue_v2(**kwargs):
+            fields = kwargs.get('fields')
+            assert fields, 'the lookup asked for every field'
+            assert cls._FILE_FIELDS.isdisjoint(fields)
+            calls.append(kwargs)
+            return ([{f: r[f] for f in fields} for r in records], len(records),
+                    {}, len(records), [])
+
+        return queue_v2
+
+    @staticmethod
+    def _record(job_id, **overrides):
+        record = {
+            'job_id': job_id,
+            'job_name': f'job-{job_id}',
+            'task_name': f'task-{job_id}',
+            'user_hash': f'user-{job_id}',
+            'pool': None,
+            'current_cluster_name': None,
+            'submitted_at': 0.0,
+            'end_at': 1.0,
+        }
+        record.update(overrides)
+        return record
+
+    def test_recent_jobs(self):
+        now = time.time()
+        records = [
+            self._record(1, submitted_at=now - 60, end_at=None),
+            self._record(2, submitted_at=now - 9000, end_at=now - 60),
+            self._record(3, submitted_at=now - 9000, end_at=now - 8000),
+        ]
+        calls: List[Dict[str, Any]] = []
+        ctx = _make_context()
+        with mock.patch('sky.utils.debug_utils.requests_lib.get_request_tasks',
+                        return_value=[]), \
+                mock.patch('sky.utils.debug_utils.global_user_state.'
+                           'get_clusters', return_value=[]), \
+                mock.patch('sky.utils.debug_utils.managed_jobs_core.queue_v2',
+                           side_effect=self._queue(records, calls)):
+            debug_utils._populate_recent_context(
+                ctx, minutes=60.0, reachability=_StubReachability())
+        assert len(calls) == 1
+        assert ctx['errors'] == []
+        assert ctx['managed_job_ids'] == {1, 2}
+
+    def test_clusters_to_jobs(self):
+        records = [
+            self._record(1),
+            self._record(2, pool='p', current_cluster_name='worker-1'),
+            self._record(3, pool='p'),
+        ]
+        calls: List[Dict[str, Any]] = []
+        name = managed_job_utils.generate_managed_job_cluster_name('task-1', 1)
+        ctx = _make_context(cluster_names={name, 'worker-1'})
+        with mock.patch('sky.utils.debug_utils.managed_jobs_core.queue_v2',
+                        side_effect=self._queue(records, calls)):
+            debug_utils._get_managed_jobs_from_clusters(ctx,
+                                                        _StubReachability())
+        assert len(calls) == 1
+        assert ctx['errors'] == []
+        assert ctx['managed_job_ids'] == {1, 2}
+
+    def test_jobs_to_clusters(self):
+        records = [
+            self._record(1),
+            self._record(2, pool='p', current_cluster_name='worker-1'),
+        ]
+        calls: List[Dict[str, Any]] = []
+        ctx = _make_context(managed_job_ids={1, 2})
+        with mock.patch('sky.utils.debug_utils.managed_job_utils.'
+                        'is_consolidation_mode', return_value=True), \
+                mock.patch('sky.utils.debug_utils.managed_jobs_core.queue_v2',
+                           side_effect=self._queue(records, calls)):
+            debug_utils._get_job_clusters_from_managed_jobs(ctx)
+        assert len(calls) == 1
+        assert ctx['errors'] == []
+        assert ctx['cluster_names'] == {
+            managed_job_utils.generate_managed_job_cluster_name('task-1', 1),
+            'worker-1'
+        }
+
+    def test_jobs_to_requests(self):
+        """Requests still match by the job's name and by its user."""
+        calls: List[Dict[str, Any]] = []
+        by_name = _make_request(request_id='req-name',
+                                name='sky.jobs.cancel',
+                                request_body=SimpleNamespace(name='job-1'))
+        by_user = _make_request(
+            request_id='req-user',
+            name='sky.jobs.cancel',
+            request_body=SimpleNamespace(
+                all=True,
+                env_vars={skylet_constants.USER_ID_ENV_VAR: 'user-1'}))
+        other = _make_request(request_id='req-other',
+                              name='sky.jobs.cancel',
+                              request_body=SimpleNamespace(name='job-2'))
+        ctx = _make_context(managed_job_ids={1})
+        with mock.patch('sky.utils.debug_utils.requests_lib.get_request_tasks',
+                        return_value=[by_name, by_user, other]), \
+                mock.patch('sky.utils.debug_utils.managed_jobs_core.queue_v2',
+                           side_effect=self._queue([self._record(1)], calls)):
+            debug_utils._get_requests_from_managed_jobs(ctx,
+                                                        _StubReachability())
+        assert len(calls) == 1
+        assert ctx['errors'] == []
+        assert ctx['request_ids'] == {'req-name', 'req-user'}
+
+
+# ---------------------------------------------------------------------------
 # Tests for _get_job_clusters_from_managed_jobs
 # ---------------------------------------------------------------------------
 class TestGetJobClustersFromManagedJobs:
@@ -724,10 +852,12 @@ class TestGetJobClustersFromManagedJobs:
             managed_job_utils.generate_managed_job_cluster_name('pipe-1', 5),
         }
         assert ctx['cluster_names'] == expected
-        mock_queue.assert_called_once_with(refresh=False,
-                                           job_ids=[5],
-                                           all_users=True,
-                                           include_counts=False)
+        mock_queue.assert_called_once_with(
+            refresh=False,
+            job_ids=[5],
+            all_users=True,
+            fields=debug_utils._MANAGED_JOB_CLUSTER_NAME_FIELDS,
+            include_counts=False)
 
     @mock.patch('sky.utils.debug_utils.managed_job_utils.is_consolidation_mode')
     @mock.patch('sky.utils.debug_utils.managed_jobs_core.queue_v2')
