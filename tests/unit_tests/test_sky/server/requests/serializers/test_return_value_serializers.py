@@ -603,6 +603,50 @@ class TestSerializeStatus:
         assert result[1]['status'] == 'UP'
         assert result[2]['status'] == 'INIT'
 
+    @mock.patch(
+        'sky.server.requests.serializers.return_value_serializers.versions.get_remote_api_version'
+    )
+    def test_runcrate_handle_stripped_for_old_clients(self, mock_get_version):
+        """Older clients without sky.clouds.runcrate get handle=None."""
+        import base64  # pylint: disable=import-outside-toplevel
+        import pickle  # pylint: disable=import-outside-toplevel
+
+        from sky import clouds  # pylint: disable=import-outside-toplevel
+        from sky import resources  # pylint: disable=import-outside-toplevel
+
+        runcrate_handle = base64.b64encode(
+            pickle.dumps(
+                resources.Resources(cloud=clouds.Runcrate()))).decode('utf-8')
+        aws_handle = base64.b64encode(
+            pickle.dumps(
+                resources.Resources(cloud=clouds.AWS()))).decode('utf-8')
+        data = [
+            {
+                'name': 'rc-cluster',
+                'status': 'UP',
+                'handle': runcrate_handle,
+            },
+            {
+                'name': 'aws-cluster',
+                'status': 'UP',
+                'handle': aws_handle,
+            },
+        ]
+        serializer = return_value_serializers.get_serializer(
+            server_constants.REQUEST_NAME_PREFIX + 'status')
+
+        mock_get_version.return_value = (
+            server_constants.MIN_RUNCRATE_API_VERSION - 1)
+        old_result = json.loads(serializer(data))
+        assert old_result[0]['handle'] is None
+        assert old_result[1]['handle'] == aws_handle
+
+        mock_get_version.return_value = (
+            server_constants.MIN_RUNCRATE_API_VERSION)
+        new_result = json.loads(serializer(data))
+        assert new_result[0]['handle'] == runcrate_handle
+        assert new_result[1]['handle'] == aws_handle
+
 
 class TestSerializeStatusKubernetes:
     """Tests for the status_kubernetes serializer."""
@@ -726,6 +770,94 @@ class TestSerializeCostReport:
             server_constants.REQUEST_NAME_PREFIX + 'cost_report')
         result = json.loads(serializer(data))
         assert result[0]['status'] is None
+
+    @mock.patch(
+        'sky.server.requests.serializers.return_value_serializers.versions.get_remote_api_version'
+    )
+    def test_runcrate_record_filtered_for_old_clients(self, mock_get_version):
+        """Old clients omit Runcrate cost reports they cannot unpickle."""
+        import base64  # pylint: disable=import-outside-toplevel
+        import pickle  # pylint: disable=import-outside-toplevel
+
+        from sky import clouds  # pylint: disable=import-outside-toplevel
+        from sky import resources  # pylint: disable=import-outside-toplevel
+
+        runcrate_res = base64.b64encode(
+            pickle.dumps(
+                resources.Resources(cloud=clouds.Runcrate()))).decode('utf-8')
+        aws_res = base64.b64encode(
+            pickle.dumps(
+                resources.Resources(cloud=clouds.AWS()))).decode('utf-8')
+        data = [
+            {
+                'name': 'rc-cluster',
+                'status': 'UP',
+                'resources': runcrate_res,
+            },
+            {
+                'name': 'aws-cluster',
+                'status': 'UP',
+                'resources': aws_res,
+            },
+        ]
+        serializer = return_value_serializers.get_serializer(
+            server_constants.REQUEST_NAME_PREFIX + 'cost_report')
+
+        mock_get_version.return_value = (
+            server_constants.MIN_RUNCRATE_API_VERSION - 1)
+        old_result = json.loads(serializer(data))
+        assert [r['name'] for r in old_result] == ['aws-cluster']
+        # Original input list is not mutated.
+        assert len(data) == 2
+
+        mock_get_version.return_value = (
+            server_constants.MIN_RUNCRATE_API_VERSION)
+        new_result = json.loads(serializer(data))
+        assert [r['name'] for r in new_result] == ['rc-cluster', 'aws-cluster']
+
+    @mock.patch(
+        'sky.server.requests.serializers.return_value_serializers.versions.get_remote_api_version'
+    )
+    def test_serve_status_strips_runcrate_handle_for_old_clients(
+            self, mock_get_version):
+        """Pre-lazy old clients get None for Runcrate replica handles only."""
+        import base64  # pylint: disable=import-outside-toplevel
+        import pickle  # pylint: disable=import-outside-toplevel
+
+        from sky import clouds  # pylint: disable=import-outside-toplevel
+        from sky import resources  # pylint: disable=import-outside-toplevel
+
+        runcrate_handle = base64.b64encode(
+            pickle.dumps(
+                resources.Resources(cloud=clouds.Runcrate()))).decode('utf-8')
+        aws_handle = base64.b64encode(
+            pickle.dumps(
+                resources.Resources(cloud=clouds.AWS()))).decode('utf-8')
+        data = [{
+            'name': 'svc',
+            'replica_info': [
+                {
+                    'replica_id': 1,
+                    'handle': runcrate_handle
+                },
+                {
+                    'replica_id': 2,
+                    'handle': aws_handle
+                },
+            ],
+        }]
+        serializer = return_value_serializers.get_serializer(
+            server_constants.REQUEST_NAME_PREFIX + 'serve.status')
+
+        # Old client below MIN_LAZY_REPLICA_HANDLE_API_VERSION keeps AWS handle
+        # but drops Runcrate handle it cannot unpickle.
+        mock_get_version.return_value = (
+            server_constants.MIN_LAZY_REPLICA_HANDLE_API_VERSION - 1)
+        old_result = json.loads(serializer(data))
+        assert old_result[0]['replica_info'][0]['handle'] is None
+        assert old_result[0]['replica_info'][1]['handle'] == aws_handle
+        # Original input is not mutated.
+        assert data[0]['replica_info'][0]['handle'] == runcrate_handle
 
 
 class TestHandlersRegistration:
