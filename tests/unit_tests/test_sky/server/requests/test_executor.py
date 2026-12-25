@@ -4080,12 +4080,14 @@ def test_retry_wait_outlasts_broken_pool_workers():
 
 
 @pytest.mark.usefixtures('_as_daemon')
-def test_daemon_runs_again_after_worker_death(pause_harness, monkeypatch):
+@pytest.mark.parametrize('retryable', [False, True])
+def test_daemon_runs_again_after_worker_death(pause_harness, monkeypatch,
+                                              retryable):
     """The re-queued daemon is in a status the execution path accepts."""
-    _break_pool_while_running(pause_harness, monkeypatch)()
+    _break_pool_while_running(pause_harness, monkeypatch, retryable)()
 
     request_id = pause_harness.request_id
-    assert pause_harness.queue_items == [(request_id, False, True)]
+    assert pause_harness.queue_items == [(request_id, False, retryable)]
     assert pause_harness.sleep_calls == [_RETRY_WAIT]
     request = requests_lib.get_request(request_id)
     assert request.status == requests_lib.RequestStatus.WAITING

@@ -841,6 +841,8 @@ class RequestWorker:
             logger.error(
                 f'Request {request_id} failed to get processed '
                 f'{common_utils.format_exception(e, use_bracket=True)}')
+            # A daemon that another server handed over may lack the flag.
+            retryable = retryable or daemons.is_daemon_request_id(request_id)
             if retryable and self._retry_after_worker_death(
                     request_element, created_at):
                 return
