@@ -6,6 +6,7 @@ without its own resolution it always ran in the literal 'default' workspace.
 Real state DB, config file and casbin policy; the handler is called directly.
 """
 import asyncio
+import contextvars
 import json
 import os
 import threading
@@ -112,9 +113,14 @@ class _Env:
             body.env_vars.clear()
         self.monkeypatch.setattr(versions, 'get_remote_api_version',
                                  lambda: api_version)
-        workspace_access.set_request_endpoint('/validate', 'POST')
-        try:
+
+        def _handle_request():
+            workspace_access.set_request_endpoint('/validate', 'POST')
             asyncio.run(server.validate(body, request))
+
+        try:
+            # A context of its own keeps the endpoint out of later tests.
+            contextvars.copy_context().run(_handle_request)
         except fastapi.HTTPException as e:
             assert e.status_code == 400
             return e.detail
