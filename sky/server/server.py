@@ -6,6 +6,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import datetime
+import faulthandler
 import hashlib
 import hmac
 import html
@@ -5154,6 +5155,35 @@ def _init_internal_auth(deploy: bool, host: str, port: int) -> None:
     os.environ[constants.ENV_VAR_SERVER_LOCAL_ONLY] = '1' if local_only else '0'
 
 
+# How long the server process may take to exit by itself after an uncaught
+# exception in its main thread.
+_UNCAUGHT_EXCEPTION_EXIT_SECONDS = 10
+
+
+def _exit_on_uncaught_exception(exc_type, exc_value, exc_traceback) -> None:
+    """Exception hook that makes sure a failed server process exits.
+
+    The interpreter joins every non-daemon thread and child process before it
+    exits, and threads that plugins or libraries started can keep it waiting
+    forever. The process would then stay alive without serving, and nothing
+    would restart it.
+    """
+
+    def _force_exit() -> None:
+        try:
+            logger.error('API server did not exit within '
+                         f'{_UNCAUGHT_EXCEPTION_EXIT_SECONDS}s of an uncaught '
+                         'exception; forcing exit. Thread stacks:')
+            faulthandler.dump_traceback(all_threads=True)
+        finally:
+            os._exit(1)  # pylint: disable=protected-access
+
+    timer = threading.Timer(_UNCAUGHT_EXCEPTION_EXIT_SECONDS, _force_exit)
+    timer.daemon = True
+    timer.start()
+    sys.__excepthook__(exc_type, exc_value, exc_traceback)
+
+
 if __name__ == '__main__':
     # Raise the websockets library header limits before importing uvicorn.
     # The env vars are read by websockets.http11 and websockets.legacy.http
@@ -5204,6 +5234,8 @@ if __name__ == '__main__':
     # Changes PATH, so it must run before any worker is spawned and before
     # capture_clean_server_env().
     exec_auth_cache.install()
+
+    sys.excepthook = _exit_on_uncaught_exception
 
     # Initialize global user state db
     db_utils.set_max_connections(1)

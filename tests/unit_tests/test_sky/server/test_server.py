@@ -6,6 +6,9 @@ import contextlib
 import json
 import os
 import pathlib
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 from typing import List
@@ -2843,3 +2846,26 @@ async def test_basic_auth_skipped_from_loopback_on_local_only_server(
     assert await on_request(_basic_auth_request('127.0.0.1')) is None
     response = await on_request(_basic_auth_request('10.0.0.5'))
     assert response.status_code == 401
+
+
+@pytest.mark.parametrize('blocked', [True, False])
+def test_uncaught_exception_exits_process(blocked):
+    """A thread that never finishes must not keep a failed server alive."""
+    script = textwrap.dedent(f"""
+        import sys, threading
+        from sky.server import server
+        server._UNCAUGHT_EXCEPTION_EXIT_SECONDS = 1 if {blocked} else 600
+        sys.excepthook = server._exit_on_uncaught_exception
+        if {blocked}:
+            threading.Thread(target=threading.Event().wait).start()
+        raise RuntimeError('startup failed')
+    """)
+    proc = subprocess.run([sys.executable, '-c', script],
+                          capture_output=True,
+                          text=True,
+                          timeout=120,
+                          check=False)
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 1, output
+    assert 'RuntimeError: startup failed' in output
+    assert ('forcing exit' in output) == blocked
