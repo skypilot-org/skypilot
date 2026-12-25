@@ -4175,23 +4175,36 @@ def test_cancel_during_retry_wait_stops_the_retry(pause_harness, monkeypatch):
     assert pause_harness.queue_items == []
 
 
+@pytest.mark.parametrize('retryable', [False, True])
 @pytest.mark.parametrize('is_daemon', [False, True])
-def test_stopping_server_leaves_the_request_to_another_server(
-        pause_harness, monkeypatch, is_daemon):
-    """Another server can take the request over during the retry wait.
-
-    A server stops taking requests before it hands them over, so once it has
-    stopped, a RUNNING row may be the other server's run.
-    """
+def test_handed_over_request_is_left_to_the_other_server(
+        pause_harness, monkeypatch, is_daemon, retryable):
+    """After the handover, a RUNNING row may be another server's run."""
     monkeypatch.setattr(executor.daemons, 'is_daemon_request_id',
                         lambda request_id: is_daemon)
-    monkeypatch.setattr(executor.state, '_block_requests', False)
+    worker_died = _break_pool_while_running(pause_harness, monkeypatch,
+                                            retryable)
+    monkeypatch.setattr(executor.state, '_requests_handed_over', True)
+    worker_died()
+
+    request = requests_lib.get_request(pause_harness.request_id)
+    assert request.status == requests_lib.RequestStatus.RUNNING
+    assert request.get_error() is None
+    assert pause_harness.queue_items == []
+
+
+@pytest.mark.parametrize('is_daemon', [False, True])
+def test_request_handed_over_during_retry_wait_is_left_alone(
+        pause_harness, monkeypatch, is_daemon):
+    monkeypatch.setattr(executor.daemons, 'is_daemon_request_id',
+                        lambda request_id: is_daemon)
+    monkeypatch.setattr(executor.state, '_requests_handed_over', False)
     worker_died = _break_pool_while_running(pause_harness, monkeypatch)
     request_id = pause_harness.request_id
     _set_status(request_id, requests_lib.RequestStatus.PENDING)
 
     def _other_server_takes_over(_):
-        executor.state.set_block_requests(True)
+        executor.state.set_requests_handed_over()
         _set_status(request_id, requests_lib.RequestStatus.RUNNING)
 
     monkeypatch.setattr('time.sleep', _other_server_takes_over)
@@ -4201,6 +4214,16 @@ def test_stopping_server_leaves_the_request_to_another_server(
     assert request.status == requests_lib.RequestStatus.RUNNING
     assert request.get_error() is None
     assert pause_harness.queue_items == []
+
+
+def test_worker_death_while_draining_fails_the_started_request(
+        pause_harness, monkeypatch):
+    """The drain of a stopping server waits for its RUNNING requests."""
+    monkeypatch.setattr(executor.state, '_block_requests', True)
+    _break_pool_while_running(pause_harness, monkeypatch)()
+
+    assert (requests_lib.get_request(
+        pause_harness.request_id).status == requests_lib.RequestStatus.FAILED)
 
 
 @pytest.mark.usefixtures('_as_daemon')

@@ -10,6 +10,10 @@ _block_requests = False
 # health checks served from that process can report it as not ready.
 _shutting_down = False
 
+# Set in the API server main process right before its unfinished requests are
+# handed over to the other API servers that share the request table.
+_requests_handed_over = False
+
 
 # TODO(aylei): refactor, state should be a instance property of API server app
 # instead of a global variable.
@@ -33,3 +37,14 @@ def set_shutting_down() -> None:
     """Mark the API server as shutting itself down."""
     global _shutting_down
     _shutting_down = True
+
+
+def requests_handed_over() -> bool:
+    """Whether other API servers may already run this server's requests."""
+    return _requests_handed_over
+
+
+def set_requests_handed_over() -> None:
+    """Mark this server's unfinished requests as handed over."""
+    global _requests_handed_over
+    _requests_handed_over = True

@@ -844,9 +844,8 @@ class RequestWorker:
             if retryable and self._retry_after_worker_death(
                     request_element, created_at):
                 return
-            if state.get_block_requests():
-                # This server is stopping, and another server sharing the
-                # request table may already run the request.
+            if state.requests_handed_over():
+                # Another API server may already run the request.
                 return
             # Ensure the request status; a cancelled request stays cancelled.
             # Another server sharing the request table may have taken over
@@ -928,7 +927,7 @@ class RequestWorker:
         status_msg = _waiting_status_msg('The worker process died',
                                          f'retrying in {wait_seconds}s')
         waited = False
-        while not state.get_block_requests():
+        while not state.requests_handed_over():
             try:
                 if not api_requests.reset_request_for_retry(
                         request_id,
