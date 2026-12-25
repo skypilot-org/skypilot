@@ -5180,7 +5180,7 @@ def _exit_on_uncaught_exception(exc_type, exc_value, exc_traceback) -> None:
         finally:
             os._exit(1)  # pylint: disable=protected-access
 
-    # The second timer writes nothing, because a write to a full log pipe blocks.
+    # The second timer writes nothing: a write to a full log pipe blocks.
     for timer in (
             threading.Timer(_UNCAUGHT_EXCEPTION_EXIT_SECONDS,
                             _dump_stacks_and_exit),
