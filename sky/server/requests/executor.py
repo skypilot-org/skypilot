@@ -56,6 +56,7 @@ from sky.server import daemons
 from sky.server import metrics as metrics_lib
 from sky.server import plugin_hooks
 from sky.server import plugins
+from sky.server import state
 from sky.server import versions
 from sky.server.auth import loopback
 from sky.server.requests import event_loop
@@ -818,7 +819,7 @@ class RequestWorker:
             request_element: The queue element the run was started from.
             user_lock: The user lock the run holds, if any.
             created_at: ``created_at`` of the request row when the run was
-                started. If the pool breaks, the request is failed and
+                started. If the pool breaks, the request is failed or
                 re-queued only while its row still has this value.
         """
         try:
@@ -837,22 +838,25 @@ class RequestWorker:
             # Happens when the worker process dies unexpectedly, e.g. OOM
             # killed.
             request_id, _, retryable = request_element
+            logger.error(
+                f'Request {request_id} failed to get processed '
+                f'{common_utils.format_exception(e, use_bracket=True)}')
+            # A daemon that another server handed over may lack the flag.
+            retryable = retryable or daemons.is_daemon_request_id(request_id)
+            if retryable and self._retry_after_worker_death(
+                    request_element, created_at):
+                return
+            if state.requests_handed_over():
+                # Another API server may already run the request.
+                return
             # Ensure the request status; a cancelled request stays cancelled.
             # Another server sharing the request table may have taken over
             # the request and created its row again (e.g. an internal daemon
             # handed over during a rolling update). Failing or re-queueing
             # that row would hit the other server's run, so leave it alone.
-            failed = api_requests.set_request_failed_if_active(
-                request_id, e, created_at=created_at)
-            logger.error(
-                f'Request {request_id} failed to get processed '
-                f'{common_utils.format_exception(e, use_bracket=True)}')
-            if retryable and failed:
-                # If the request is retryable and disrupted by broken
-                # process pool, reschedule it immediately to get it
-                # retried in the new process pool.
-                queue = _get_queue(self.schedule_type)
-                queue.put(request_element)
+            api_requests.set_request_failed_if_active(request_id,
+                                                      e,
+                                                      created_at=created_at)
         except exceptions.ExecutionRetryableError as e:
             request_id, _, _ = request_element
             # Clamp to avoid ValueError from time.sleep() on a negative wait.
@@ -907,6 +911,45 @@ class RequestWorker:
                 queue = _get_queue(self.schedule_type)
                 queue.put(request_element)
                 logger.info(f'Rescheduled request {request_id} for retry')
+
+    def _retry_after_worker_death(self, request_element: Tuple[str, bool, bool],
+                                  created_at: Optional[float]) -> bool:
+        """Queue a retryable request again after its worker process died.
+
+        An internal daemon can always run again. Any other request is retried
+        only if it had not started: a second run of a launch could submit the
+        user's job twice.
+
+        Returns:
+            True if the request was queued again, False if it must not be
+            retried.
+        """
+        request_id, _, _ = request_element
+        wait_seconds = server_constants.DAEMON_RESTART_INTERVAL_SECONDS
+        status_msg = _waiting_status_msg('The worker process died',
+                                         f'retrying in {wait_seconds}s')
+        waited = False
+        while not state.requests_handed_over():
+            try:
+                if not api_requests.reset_request_for_retry(
+                        request_id,
+                        status_msg,
+                        rerun_started=daemons.is_daemon_request_id(request_id),
+                        created_at=created_at):
+                    return False
+                if waited:
+                    _get_queue(self.schedule_type).put(request_element)
+                    logger.info(f'Rescheduled request {request_id} for retry')
+                    return True
+            except Exception as e:  # pylint: disable=broad-except
+                logger.error(f'Failed to reschedule request {request_id}, '
+                             f'trying again in {wait_seconds}s: '
+                             f'{common_utils.format_exception(e)}')
+            # Must exceed process._BROKEN_POOL_STOP_GRACE_SECONDS: until then a
+            # worker of the broken pool may still start or run the request.
+            time.sleep(wait_seconds)
+            waited = True
+        return False
 
     async def _wait_async_and_reschedule(self, wait_async: Callable,
                                          request_element: Tuple[str, bool,
