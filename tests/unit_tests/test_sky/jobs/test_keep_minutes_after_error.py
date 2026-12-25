@@ -14,6 +14,7 @@ from sky import dag as dag_lib
 from sky import exceptions
 from sky import task as task_lib
 from sky.jobs import controller as controller_module
+from sky.jobs import recovery_strategy
 from sky.jobs.client import sdk as jobs_sdk
 from sky.server import constants as server_constants
 from sky.utils import dag_utils
@@ -71,25 +72,27 @@ def test_survives_dag_yaml_round_trip():
     assert loaded.tasks[0].job == {_FIELD: 45}
 
 
-@pytest.mark.parametrize('job,expected', [
-    ({}, 0),
-    ({
-        _FIELD: 0
-    }, 0),
-    ({
-        _FIELD: 60
-    }, 60),
-    # Invalid values (e.g. from an older client) are treated as unset.
-    ({
-        _FIELD: -5
-    }, 0),
-    ({
-        _FIELD: '60'
-    }, 0),
-    ({
-        _FIELD: True
-    }, 0),
-])
+@pytest.mark.parametrize(
+    'job,expected',
+    [
+        ({}, 0),
+        ({
+            _FIELD: 0
+        }, 0),
+        ({
+            _FIELD: 60
+        }, 60),
+        # Invalid values (e.g. from an older client) are treated as unset.
+        ({
+            _FIELD: -5
+        }, 0),
+        ({
+            _FIELD: '60'
+        }, 0),
+        ({
+            _FIELD: True
+        }, 0),
+    ])
 def test_keep_minutes_after_error_helper(job, expected):
     task = task_lib.Task(run='echo hi', job=job)
     assert controller_module._keep_minutes_after_error(task) == expected
@@ -116,17 +119,20 @@ def test_keep_cluster_waits_configured_minutes(monkeypatch):
     assert sleeps == [60 * 60]
 
 
-@pytest.mark.parametrize('job,pool', [
-    ({}, None),
-    ({
-        _FIELD: 0
-    }, None),
-    # Pool clusters are shared and never terminated by the job.
-    ({
-        _FIELD: 60
-    }, 'my-pool'),
-])
+@pytest.mark.parametrize(
+    'job,pool',
+    [
+        ({}, None),
+        ({
+            _FIELD: 0
+        }, None),
+        # Pool clusters are shared and never terminated by the job.
+        ({
+            _FIELD: 60
+        }, 'my-pool'),
+    ])
 def test_keep_cluster_no_wait(monkeypatch, job, pool):
+
     async def fail_sleep(seconds):  # pylint: disable=unused-argument
         raise AssertionError('should not wait')
 
@@ -139,8 +145,7 @@ def test_keep_cluster_no_wait(monkeypatch, job, pool):
 def test_client_refuses_old_api_server(monkeypatch):
     task = task_lib.Task(run='echo hi', job={_FIELD: 60})
     monkeypatch.setattr(
-        jobs_sdk.versions, 'get_remote_api_version',
-        lambda: server_constants.
+        jobs_sdk.versions, 'get_remote_api_version', lambda: server_constants.
         MIN_JOBS_KEEP_MINUTES_AFTER_ERROR_API_VERSION - 1)
     raw_launch = jobs_sdk.launch
     while hasattr(raw_launch, '__wrapped__'):
@@ -159,3 +164,94 @@ def test_client_uses_keep_minutes_after_error():
     with dag_lib.Dag() as plain_dag:
         plain_dag.add(plain)
     assert not jobs_sdk._uses_keep_minutes_after_error(plain_dag)
+
+
+def test_autodown_covers_retention_window():
+    # The worker cluster's idle autodown is the leak guard if the
+    # controller dies; it must not fire during the debugging window,
+    # which starts when the cluster goes idle after the failure.
+    def autodown(job):
+        task = task_lib.Task(run='echo hi', job=job)
+        return recovery_strategy.autodown_minutes(task)
+
+    assert autodown({}) == recovery_strategy._AUTODOWN_MINUTES
+    assert autodown({_FIELD: 0}) == recovery_strategy._AUTODOWN_MINUTES
+    assert autodown({_FIELD: 60}) == recovery_strategy._AUTODOWN_MINUTES + 60
+    # Invalid values fall back to the plain leak guard.
+    assert autodown({_FIELD: '60'}) == recovery_strategy._AUTODOWN_MINUTES
+
+
+def test_keep_cluster_deferred_teardown_for_job_group(monkeypatch):
+    # A job-group member's monitor must not sleep through the window
+    # (that would delay the group's completion logic); instead an
+    # independent teardown is scheduled at the retention deadline.
+    sleeps = []
+    cleaned = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    async def fake_cleanup(cluster_name):
+        cleaned.append(cluster_name)
+
+    monkeypatch.setattr(controller_module.asyncio, 'sleep', fake_sleep)
+    controller = _make_controller()
+    controller._cleanup_cluster = fake_cleanup
+    task = task_lib.Task(run='echo hi', job={_FIELD: 60})
+
+    async def run():
+        await controller._keep_cluster_after_error(0,
+                                                   task,
+                                                   'cluster-1',
+                                                   defer_teardown=True)
+        # The monitor returned without waiting; teardown is scheduled.
+        assert not sleeps
+        assert controller._retention_seconds_left('cluster-1') > 0
+        _, teardown_tasks = controller._retention_state()
+        await teardown_tasks['cluster-1']
+
+    asyncio.run(run())
+    assert sleeps == [60 * 60]
+    assert cleaned == ['cluster-1']
+    deadlines, teardown_tasks = controller._retention_state()
+    assert deadlines == {}
+    assert teardown_tasks == {}
+
+
+def test_job_group_cleanup_waits_for_retention_deadline(monkeypatch):
+    # Group cleanup must neither cut the window short nor leave the
+    # cluster up past it: it waits for the scheduled teardown.
+    cleaned = []
+    release = {}
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(seconds):  # pylint: disable=unused-argument
+        await release['event'].wait()
+
+    async def fake_cleanup(cluster_name):
+        cleaned.append(cluster_name)
+
+    monkeypatch.setattr(controller_module.asyncio, 'sleep', fake_sleep)
+    controller = _make_controller()
+    controller._cleanup_cluster = fake_cleanup
+    task = task_lib.Task(run='echo hi', job={_FIELD: 60})
+
+    async def run():
+        release['event'] = asyncio.Event()
+        await controller._keep_cluster_after_error(0,
+                                                   task,
+                                                   'cluster-1',
+                                                   defer_teardown=True)
+        cleanup = asyncio.create_task(
+            controller._cleanup_job_group_clusters(['cluster-1', 'cluster-2']))
+        await real_sleep(0)
+        await real_sleep(0)
+        await real_sleep(0)
+        # The retained cluster is untouched; the other is cleaned up.
+        assert cleaned == ['cluster-2']
+        assert not cleanup.done()
+        release['event'].set()
+        await cleanup
+
+    asyncio.run(run())
+    assert sorted(cleaned) == ['cluster-1', 'cluster-2']

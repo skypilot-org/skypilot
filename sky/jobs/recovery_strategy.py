@@ -88,6 +88,41 @@ MAX_JOB_CHECKING_RETRY = 10
 # cluster before its status can be updated by the job controller.
 _AUTODOWN_MINUTES = 10
 
+
+def keep_minutes_after_error(task: 'task_lib.Task') -> int:
+    """Minutes to keep a failed task's cluster alive (0 = terminate now).
+
+    Reads ``job.keep_minutes_after_error`` from the task's ``job:`` section.
+    The value is validated at submission (see ``Task.validate_job``); an
+    invalid value here (e.g. from a job submitted by an older client) is
+    treated as unset rather than failing the job at cleanup time.
+    """
+    keep_minutes = task.job.get('keep_minutes_after_error')
+    if (isinstance(keep_minutes, bool) or not isinstance(keep_minutes, int) or
+            keep_minutes < 0):
+        if keep_minutes is not None:
+            logger.warning(
+                'Ignoring invalid job.keep_minutes_after_error '
+                f'{keep_minutes!r}; terminating the cluster immediately.')
+        return 0
+    return keep_minutes
+
+
+def autodown_minutes(task: 'task_lib.Task') -> int:
+    """Idle minutes before a job cluster autodowns itself.
+
+    The base window is the leak guard for a controller that dies before
+    tearing the cluster down. With ``job.keep_minutes_after_error`` set,
+    the window must also cover the debugging retention after a failure:
+    the cluster goes idle as soon as the job exits, so a plain
+    ``_AUTODOWN_MINUTES`` would autodown it mid-window. Adding the
+    retention keeps the fallback bounded (retention + base window) if
+    the controller dies during the window, while a successful job is
+    still torn down immediately by the controller.
+    """
+    return _AUTODOWN_MINUTES + keep_minutes_after_error(task)
+
+
 # Substrings (case-insensitive) that identify an out-of-memory failure in a
 # launch/setup exception message. The Kubernetes command runner enriches exec
 # failures with the pod's termination reason (see
@@ -1604,9 +1639,13 @@ class StrategyExecutor:
                                         # soon as the job is finished. However,
                                         # in case the controller dies, set
                                         # autodown to try and avoid a resource
-                                        # leak.
+                                        # leak. The window also covers any
+                                        # job.keep_minutes_after_error
+                                        # debugging retention, which starts
+                                        # when the cluster goes idle.
                                         idle_minutes_to_autostop=(
-                                            _AUTODOWN_MINUTES),
+                                            autodown_minutes(
+                                                self.dag.tasks[0])),
                                         down=True,
                                         _is_launched_by_jobs_controller=True,
                                         _file_mounts_blob_id=blob_id,

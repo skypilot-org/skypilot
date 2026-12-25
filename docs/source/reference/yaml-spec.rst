@@ -259,7 +259,9 @@ This gives a window to SSH into the cluster (``sky ssh <cluster-name>``) and
 debug the failure before the cluster is terminated. The job is already
 marked ``FAILED`` during the window. Run ``sky down <cluster-name>`` to
 terminate the cluster sooner. It can also be set from the CLI with
-``sky jobs launch --keep-minutes-after-error 60``.
+``sky jobs launch --keep-minutes-after-error 60``. For a job group member,
+the cluster is terminated when its own window ends, even if the rest of
+the group is still running.
 
 .. code-block:: yaml
 
