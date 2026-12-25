@@ -22,6 +22,7 @@ from sky import sky_logging
 from sky import skypilot_config
 from sky.adaptors import kubernetes as kubernetes_adaptor
 from sky.backends.cloud_vm_ray_backend import CloudVmRayBackend
+from sky.catalog import fluence_catalog
 from sky.catalog import vsphere_catalog
 from sky.provision import common as provision_common
 from sky.provision.aws import config as aws_config
@@ -248,6 +249,11 @@ def enable_all_clouds(monkeypatch, request, mock_client_requests):
     # VSphere catalog mock
     monkeypatch.setattr(vsphere_catalog, '_LOCAL_CATALOG',
                         'tests/default_vsphere_vms.csv')
+
+    # Fluence catalog mock: the hosted catalog has no Fluence file until
+    # skypilot-catalog publishes one, so tests use a small local copy.
+    monkeypatch.setattr(fluence_catalog, '_df',
+                        pd.read_csv('tests/default_fluence_vms.csv'))
 
     # Mock quota checking for enabled clouds
     for cloud in enabled_clouds:
