@@ -2869,3 +2869,23 @@ def test_uncaught_exception_exits_process(blocked):
     assert proc.returncode == 1, output
     assert 'RuntimeError: startup failed' in output
     assert ('forcing exit' in output) == blocked
+
+
+def test_uncaught_exception_exits_process_when_output_blocks():
+    script = textwrap.dedent("""
+        import sys, threading
+        from sky.server import server
+        server._UNCAUGHT_EXCEPTION_EXIT_SECONDS = 1
+        server._UNCAUGHT_EXCEPTION_DUMP_SECONDS = 1
+        blocked = threading.Event().wait
+        server.logger.error = lambda *args: blocked()
+        sys.__excepthook__ = lambda *args: blocked()
+        sys.excepthook = server._exit_on_uncaught_exception
+        raise RuntimeError('startup failed')
+    """)
+    proc = subprocess.run([sys.executable, '-c', script],
+                          stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL,
+                          timeout=120,
+                          check=False)
+    assert proc.returncode == 1

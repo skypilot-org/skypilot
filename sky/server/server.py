@@ -5158,6 +5158,8 @@ def _init_internal_auth(deploy: bool, host: str, port: int) -> None:
 # How long the server process may take to exit by itself after an uncaught
 # exception in its main thread.
 _UNCAUGHT_EXCEPTION_EXIT_SECONDS = 10
+# How long after that writing the thread stacks may take.
+_UNCAUGHT_EXCEPTION_DUMP_SECONDS = 5
 
 
 def _exit_on_uncaught_exception(exc_type, exc_value, exc_traceback) -> None:
@@ -5169,7 +5171,7 @@ def _exit_on_uncaught_exception(exc_type, exc_value, exc_traceback) -> None:
     would restart it.
     """
 
-    def _force_exit() -> None:
+    def _dump_stacks_and_exit() -> None:
         try:
             logger.error('API server did not exit within '
                          f'{_UNCAUGHT_EXCEPTION_EXIT_SECONDS}s of an uncaught '
@@ -5178,9 +5180,18 @@ def _exit_on_uncaught_exception(exc_type, exc_value, exc_traceback) -> None:
         finally:
             os._exit(1)  # pylint: disable=protected-access
 
-    timer = threading.Timer(_UNCAUGHT_EXCEPTION_EXIT_SECONDS, _force_exit)
-    timer.daemon = True
-    timer.start()
+    # The second timer writes nothing, because a write to a full log pipe blocks.
+    for timer in (
+            threading.Timer(_UNCAUGHT_EXCEPTION_EXIT_SECONDS,
+                            _dump_stacks_and_exit),
+            threading.Timer(
+                _UNCAUGHT_EXCEPTION_EXIT_SECONDS +
+                _UNCAUGHT_EXCEPTION_DUMP_SECONDS,
+                os._exit,  # pylint: disable=protected-access
+                args=(1,)),
+    ):
+        timer.daemon = True
+        timer.start()
     sys.__excepthook__(exc_type, exc_value, exc_traceback)
 
 
