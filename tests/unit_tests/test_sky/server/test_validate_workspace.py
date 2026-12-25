@@ -113,14 +113,9 @@ class _Env:
             body.env_vars.clear()
         self.monkeypatch.setattr(versions, 'get_remote_api_version',
                                  lambda: api_version)
-
-        def _handle_request():
-            workspace_access.set_request_endpoint('/validate', 'POST')
-            asyncio.run(server.validate(body, request))
-
+        workspace_access.set_request_endpoint('/validate', 'POST')
         try:
-            # A context of its own keeps the endpoint out of later tests.
-            contextvars.copy_context().run(_handle_request)
+            asyncio.run(server.validate(body, request))
         except fastapi.HTTPException as e:
             assert e.status_code == 400
             return e.detail
@@ -155,6 +150,11 @@ def env(tmp_path, monkeypatch):
     # What a service built by `initialize()` already holds.
     service._build_viewer_allowlist_no_lock()
     monkeypatch.setattr(permission, 'permission_service', service)
+    # `validate` sets the endpoint in the test's own context, so a shared
+    # variable would keep it for later tests.
+    monkeypatch.setattr(
+        workspace_access, '_request_endpoint',
+        contextvars.ContextVar('request_endpoint', default=None))
     # The server hijacks os.environ so that a request's env vars (and thus its
     # current user) are contextual; see `context_utils.hijack_sys_attrs`.
     monkeypatch.setattr(os, 'environ', context.ContextualEnviron(os.environ))
