@@ -45,7 +45,10 @@ else:
 logger = sky_logging.init_logger(__name__)
 
 # Process names whose PTY ancestry marks a terminal as an SSH session.
-_SSH_DAEMON_PROCESS_NAMES = frozenset({'sshd', 'dropbear'})
+# tailscaled is the ancestor of every Tailscale SSH session's shell: it
+# starts "tailscaled be-child ssh-monitor" and "tailscaled be-child ssh" for
+# each connection, and allocates no PTY for anything else.
+_SSH_DAEMON_PROCESS_NAMES = frozenset({'sshd', 'dropbear', 'tailscaled'})
 
 _AUTOSTOP_CONFIG_KEY = 'autostop_config'
 _HOOKS_CONFIG_KEY = 'lifecycle_hooks'
