@@ -315,3 +315,44 @@ def test_write_sees_a_stop_that_commits_while_it_waits(engine, write):
             pending.result(timeout=30)
 
     assert global_user_state.get_status_from_cluster_name('c') == _STOPPED
+
+
+@pytest.mark.parametrize('terminate', [True, False])
+def test_remove_uses_one_connection(engine, monkeypatch, terminate):
+    _launch()
+    record = global_user_state.get_cluster_from_name('c')
+    single = sqlalchemy.create_engine(engine.url,
+                                      poolclass=sqlalchemy.pool.QueuePool,
+                                      pool_size=1,
+                                      max_overflow=0,
+                                      pool_timeout=2)
+    monkeypatch.setattr(global_user_state._db_manager, 'get_engine',
+                        lambda: single)
+
+    global_user_state.remove_cluster(
+        'c',
+        terminate=terminate,
+        expected=global_user_state.ClusterSnapshot.from_record(record))
+
+    intervals = global_user_state._get_cluster_usage_intervals(
+        record['cluster_hash'])
+    single.dispose()
+    assert intervals[-1][1] is not None
+
+
+def test_refresh_gives_a_legacy_cluster_one_hash(engine, cloud):
+    _launch()
+    with engine.begin() as conn:
+        conn.execute(sqlalchemy.text('UPDATE clusters SET cluster_hash = NULL'))
+        conn.execute(sqlalchemy.text('DELETE FROM cluster_history'))
+    cloud.query.return_value = {'i-1': (_UP, None)}
+
+    first = _refresh()['cluster_hash']
+    second = _refresh()['cluster_hash']
+
+    assert first is not None
+    assert second == first
+    table = global_user_state.cluster_history_table
+    with engine.connect() as conn:
+        hashes = conn.execute(sqlalchemy.select(table.c.cluster_hash)).scalars()
+        assert list(hashes) == [first]

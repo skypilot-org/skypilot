@@ -1007,6 +1007,10 @@ def add_or_update_cluster(cluster_name: str,
 
         if existing_cluster_hash is not None or expected is not None:
             row_filter = _cluster_filter(cluster_name, expected)
+            if expected is not None and expected.cluster_hash is None:
+                # Rows from before the column existed have no hash; the history
+                # written below is keyed by it.
+                conditional_values['cluster_hash'] = cluster_hash
             if existing_cluster_hash is not None:
                 row_filter['cluster_hash'] = existing_cluster_hash
             count = session.query(cluster_table).filter_by(**row_filter).update(
@@ -1801,7 +1805,12 @@ def remove_cluster(cluster_name: str,
 
     row_filter = _cluster_filter(cluster_name, expected)
     with orm.Session(engine) as session:
-        _lock_unchanged_cluster(session, cluster_name, expected)
+        # Lock the cluster before its history, as add_or_update_cluster() does:
+        # the opposite order can deadlock on Postgres.
+        cluster_row = session.query(cluster_table.c.handle).filter_by(
+            **row_filter).with_for_update().first()
+        if cluster_row is None and expected is not None:
+            raise _cluster_changed_error(cluster_name, expected)
         # Close the running interval. A closed one ended when the cluster
         # stopped; a stopped cluster does not accrue usage until it starts.
         if usage_intervals and usage_intervals[-1][1] is None:
@@ -1809,11 +1818,12 @@ def remove_cluster(cluster_name: str,
             start_time = usage_intervals.pop()[0]
             end_time = int(time.time())
             usage_intervals.append((start_time, end_time))
-            _set_cluster_usage_intervals(cluster_hash, usage_intervals)
+            _set_cluster_usage_intervals(session, cluster_hash, usage_intervals)
         elif terminate and cluster_hash is not None:
             # Keeps a stopped cluster that was just torn down in history views
             # filtered by recent activity.
-            _set_cluster_last_activity_time(cluster_hash, int(time.time()))
+            _set_cluster_last_activity_time(session, cluster_hash,
+                                            int(time.time()))
 
         if provision_log_path:
             assert cluster_hash is not None, cluster_name
@@ -1834,9 +1844,9 @@ def remove_cluster(cluster_name: str,
                 session.query(cluster_job_spec_table).filter_by(
                     cluster_hash=cluster_hash).delete()
         else:
-            handle = get_handle_from_cluster_name(cluster_name)
-            if handle is None:
+            if cluster_row is None:
                 return
+            handle = pickle.loads(cluster_row.handle)
             # Must invalidate IP list to avoid directly trying to ssh into a
             # stopped VM, which leads to timeout.
             if hasattr(handle, 'stable_internal_external_ips'):
@@ -2273,35 +2283,30 @@ def _get_cluster_last_activity_time(
 
 @metrics_lib.time_me
 def _set_cluster_usage_intervals(
-        cluster_hash: str, usage_intervals: List[Tuple[int,
-                                                       Optional[int]]]) -> None:
-    engine = _db_manager.get_engine()
-
+        session: 'orm.Session', cluster_hash: str,
+        usage_intervals: List[Tuple[int, Optional[int]]]) -> None:
+    """Updates the cluster's history; the caller commits."""
     # Calculate last_activity_time from usage_intervals
     last_activity_time = _get_cluster_last_activity_time(usage_intervals)
 
-    with orm.Session(engine) as session:
-        count = session.query(cluster_history_table).filter_by(
-            cluster_hash=cluster_hash).update({
-                cluster_history_table.c.usage_intervals:
-                    pickle.dumps(usage_intervals),
-                cluster_history_table.c.last_activity_time: last_activity_time,
-            })
-        session.commit()
+    count = session.query(cluster_history_table).filter_by(
+        cluster_hash=cluster_hash).update({
+            cluster_history_table.c.usage_intervals:
+                pickle.dumps(usage_intervals),
+            cluster_history_table.c.last_activity_time: last_activity_time,
+        })
     assert count <= 1, count
     if count == 0:
         raise ValueError(f'Cluster hash {cluster_hash} not found.')
 
 
-def _set_cluster_last_activity_time(cluster_hash: str,
+def _set_cluster_last_activity_time(session: 'orm.Session', cluster_hash: str,
                                     last_activity_time: int) -> None:
-    engine = _db_manager.get_engine()
-    with orm.Session(engine) as session:
-        session.query(cluster_history_table).filter_by(
-            cluster_hash=cluster_hash).update({
-                cluster_history_table.c.last_activity_time: last_activity_time,
-            })
-        session.commit()
+    """Updates the cluster's history; the caller commits."""
+    session.query(cluster_history_table).filter_by(
+        cluster_hash=cluster_hash).update({
+            cluster_history_table.c.last_activity_time: last_activity_time,
+        })
 
 
 @metrics_lib.time_me
