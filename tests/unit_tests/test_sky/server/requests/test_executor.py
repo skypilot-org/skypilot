@@ -4032,10 +4032,152 @@ class _SingleItemQueue:
         return item
 
 
-@pytest.mark.parametrize('recreated', [False, True])
-def test_broken_pool_spares_a_recreated_request(pause_harness, monkeypatch,
-                                                recreated):
-    """A broken pool fails and re-queues only the row its run started from.
+def _break_pool_while_running(harness, monkeypatch, retryable=True):
+    """Runs the harness request in a pool and returns the pool's failure.
+
+    The returned function reports the worker's death to the monitor.
+    """
+    monitors = []
+    real_thread = executor.threading.Thread
+
+    def _thread_factory(*args, **kwargs):
+        if kwargs.get('target') == harness.worker.handle_task_result:
+            monitors.append(kwargs['args'])
+            return mock.Mock()
+        return real_thread(*args, **kwargs)
+
+    monkeypatch.setattr(executor.threading, 'Thread', _thread_factory)
+    pool = _BreakablePool()
+    harness.worker.process_request(
+        pool, _SingleItemQueue((harness.request_id, False, retryable)))
+    assert len(pool.futures) == 1 and len(monitors) == 1
+
+    def worker_died():
+        pool.futures[0].set_exception(
+            concurrent.futures.process.BrokenProcessPool('worker died'))
+        harness.worker.handle_task_result(*monitors[0])
+
+    return worker_died
+
+
+def _set_status(request_id, status):
+    with requests_lib.update_request(request_id) as request_task:
+        assert request_task is not None
+        request_task.status = status
+
+
+@pytest.fixture()
+def _as_daemon(pause_harness, monkeypatch):
+    monkeypatch.setattr(executor.daemons, 'is_daemon_request_id',
+                        lambda request_id: True)
+
+
+_RETRY_WAIT = server_constants.DAEMON_RESTART_INTERVAL_SECONDS
+
+
+def test_retry_wait_outlasts_broken_pool_workers():
+    assert _RETRY_WAIT > process._BROKEN_POOL_STOP_GRACE_SECONDS
+
+
+@pytest.mark.usefixtures('_as_daemon')
+def test_daemon_runs_again_after_worker_death(pause_harness, monkeypatch):
+    """The re-queued daemon is in a status the execution path accepts."""
+    _break_pool_while_running(pause_harness, monkeypatch)()
+
+    request_id = pause_harness.request_id
+    assert pause_harness.queue_items == [(request_id, False, True)]
+    assert pause_harness.sleep_calls == [_RETRY_WAIT]
+    request = requests_lib.get_request(request_id)
+    assert request.status == requests_lib.RequestStatus.WAITING
+    assert request.get_error() is None
+    assert request.pid is None
+
+    executor._request_execution_wrapper(request_id, ignore_return_value=False)
+    assert (requests_lib.get_request(request_id).status ==
+            requests_lib.RequestStatus.SUCCEEDED)
+
+
+@pytest.mark.usefixtures('_as_daemon')
+def test_daemon_retry_survives_database_error(pause_harness, monkeypatch):
+    """A database error while re-queueing delays the retry."""
+    real_reset = requests_lib.reset_request_for_retry
+    calls = []
+
+    def _flaky_reset(*args, **kwargs):
+        calls.append(args)
+        if len(calls) <= 2:
+            raise RuntimeError('database is down')
+        return real_reset(*args, **kwargs)
+
+    monkeypatch.setattr(executor.api_requests, 'reset_request_for_retry',
+                        _flaky_reset)
+    _break_pool_while_running(pause_harness, monkeypatch)()
+
+    assert pause_harness.queue_items == [(pause_harness.request_id, False, True)
+                                        ]
+    assert pause_harness.sleep_calls == [_RETRY_WAIT] * 2
+
+
+@pytest.mark.parametrize('status', [
+    requests_lib.RequestStatus.PENDING,
+    requests_lib.RequestStatus.WAITING,
+    requests_lib.RequestStatus.RUNNING,
+])
+@pytest.mark.parametrize('retryable', [False, True])
+def test_worker_death_retries_only_requests_not_started(pause_harness,
+                                                        monkeypatch, retryable,
+                                                        status):
+    """A launch that had started could submit the user's job twice."""
+    worker_died = _break_pool_while_running(pause_harness, monkeypatch,
+                                            retryable)
+    request_id = pause_harness.request_id
+    _set_status(request_id, status)
+    worker_died()
+
+    request = requests_lib.get_request(request_id)
+    if retryable and status != requests_lib.RequestStatus.RUNNING:
+        assert request.status == status
+        assert pause_harness.queue_items == [(request_id, False, True)]
+    else:
+        assert request.status == requests_lib.RequestStatus.FAILED
+        assert request.get_error() is not None
+        assert pause_harness.queue_items == []
+        assert pause_harness.sleep_calls == []
+
+
+def test_worker_death_fails_request_started_during_retry_wait(
+        pause_harness, monkeypatch):
+    """A dying worker can still start the request before it is stopped."""
+    worker_died = _break_pool_while_running(pause_harness, monkeypatch)
+    request_id = pause_harness.request_id
+    _set_status(request_id, requests_lib.RequestStatus.PENDING)
+    monkeypatch.setattr(
+        'time.sleep',
+        lambda _: _set_status(request_id, requests_lib.RequestStatus.RUNNING))
+    worker_died()
+
+    assert (requests_lib.get_request(request_id).status ==
+            requests_lib.RequestStatus.FAILED)
+    assert pause_harness.queue_items == []
+
+
+@pytest.mark.usefixtures('_as_daemon')
+def test_cancel_during_retry_wait_stops_the_retry(pause_harness, monkeypatch):
+    worker_died = _break_pool_while_running(pause_harness, monkeypatch)
+    request_id = pause_harness.request_id
+    monkeypatch.setattr(
+        'time.sleep',
+        lambda _: _set_status(request_id, requests_lib.RequestStatus.CANCELLED))
+    worker_died()
+
+    assert (requests_lib.get_request(request_id).status ==
+            requests_lib.RequestStatus.CANCELLED)
+    assert pause_harness.queue_items == []
+
+
+@pytest.mark.usefixtures('_as_daemon')
+def test_broken_pool_spares_a_recreated_request(pause_harness, monkeypatch):
+    """A broken pool leaves a row alone that another server created again.
 
     Another API server sharing the request table can take over a request
     while it still runs here and create its row again under the same id
@@ -4044,42 +4186,17 @@ def test_broken_pool_spares_a_recreated_request(pause_harness, monkeypatch,
     other server's live run FAILED, and re-queueing it would start a second
     copy.
     """
-    monitors = []
-    real_thread = executor.threading.Thread
+    worker_died = _break_pool_while_running(pause_harness, monkeypatch)
+    # The other server's row: same id, later created_at, running there.
+    with requests_lib.update_request(pause_harness.request_id) as request_task:
+        assert request_task is not None
+        request_task.created_at += 60
+    worker_died()
 
-    def _thread_factory(*args, **kwargs):
-        if kwargs.get('target') == pause_harness.worker.handle_task_result:
-            monitors.append(kwargs['args'])
-            return mock.Mock()
-        return real_thread(*args, **kwargs)
-
-    monkeypatch.setattr(executor.threading, 'Thread', _thread_factory)
-    request_id = pause_harness.request_id
-    request_element = (request_id, False, True)
-    pool = _BreakablePool()
-
-    pause_harness.worker.process_request(pool,
-                                         _SingleItemQueue(request_element))
-    assert len(pool.futures) == 1 and len(monitors) == 1
-
-    if recreated:
-        # The other server's row: same id, later created_at, running there.
-        with requests_lib.update_request(request_id) as request_task:
-            assert request_task is not None
-            request_task.created_at += 60
-    pool.futures[0].set_exception(
-        concurrent.futures.process.BrokenProcessPool('worker died'))
-    pause_harness.worker.handle_task_result(*monitors[0])
-
-    request = requests_lib.get_request(request_id)
-    assert request is not None
-    if recreated:
-        assert request.status == requests_lib.RequestStatus.RUNNING
-        assert request.get_error() is None
-        assert pause_harness.queue_items == []
-    else:
-        assert request.status == requests_lib.RequestStatus.FAILED
-        assert pause_harness.queue_items == [request_element]
+    request = requests_lib.get_request(pause_harness.request_id)
+    assert request.status == requests_lib.RequestStatus.RUNNING
+    assert request.get_error() is None
+    assert pause_harness.queue_items == []
 
 
 def test_sanitize_request_env_vars_drops_malformed_usage_values():
