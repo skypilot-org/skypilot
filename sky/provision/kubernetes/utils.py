@@ -7003,6 +7003,77 @@ _ROLE_TAINT_KEY_PREFIXES = [
 ]
 
 
+def _add_source_accelerators(
+        context: Optional[str], nodes: List['V1Node'],
+        node_info_dict: Dict[str, models.KubernetesNodeInfo]) -> None:
+    """Fills in the accelerators of nodes the default inventory counts none
+    on, from the registered AcceleratorSource.
+
+    A node can carry accelerators that no GPU resource key or label formatter
+    describes, e.g. devices an AcceleratorSource reads from another API. On
+    such a node the default inventory reports 0, so without this the node
+    shows no accelerators even though requests for them resolve and
+    schedule. Nodes that already report accelerators are left as they are,
+    so a source that lists parts of a GPU (e.g. MIG slices) does not change
+    the whole-GPU view of the node.
+
+    The node's accelerator is the one with the largest capacity among those
+    the source lists without a parent. Free is the accelerator's allocatable
+    count less what pods request of its resource key.
+    """
+    if not plugin_extensions.AcceleratorSource.is_registered():
+        return
+    requested: Optional[Dict[str, Dict[str, int]]] = None
+    requested_unreadable = False
+    for node in nodes:
+        name = node.metadata.name
+        info = node_info_dict.get(name)
+        if info is None or info.total.get('accelerator_count', 0) > 0:
+            continue
+        try:
+            accelerators = get_node_accelerators(context, node)
+        except Exception as e:  # pylint: disable=broad-except
+            # A failing source must not break the node listing.
+            logger.debug(f'AcceleratorSource failed for node {name}: {e}')
+            continue
+        if not accelerators:
+            continue
+        candidates = [a for a in accelerators if a.parent is None]
+        if not candidates:
+            continue
+        accelerator = max(candidates, key=lambda a: a.capacity)
+        if accelerator.capacity <= 0:
+            continue
+        allocatable = max(0, min(accelerator.allocatable, accelerator.capacity))
+        if (not info.is_ready or info.is_cordoned or
+                has_untolerated_taint(info.taints)):
+            available = 0
+        else:
+            if requested is None and not requested_unreadable:
+                try:
+                    requested = get_allocated_qty_by_node_and_key(
+                        context=context, consistency=reads.CACHED)
+                except kubernetes.api_exception() as e:
+                    if e.status != 403:
+                        raise
+                    requested_unreadable = True
+            if requested is None:
+                available = -1
+            else:
+                available = max(
+                    0, allocatable -
+                    requested.get(name, {}).get(accelerator.resource_key, 0))
+        node_info_dict[name] = dataclasses.replace(
+            info,
+            accelerator_type=accelerator.name,
+            total={
+                'accelerator_count': int(accelerator.capacity),
+                'accelerator_allocatable': int(allocatable),
+            },
+            free={'accelerators_available': int(available)},
+        )
+
+
 def get_kubernetes_node_info(
         context: Optional[str] = None) -> models.KubernetesNodesInfo:
     """Gets the resource information for all the nodes in the cluster.
@@ -7082,9 +7153,13 @@ def _get_kubernetes_node_info(
                 # NodeInfoSource so it can filter server-side and avoid
                 # the extra list_node API call here.
                 allowed_config = get_allowed_nodes_config(resolved_context)
-                if allowed_config is not None:
+                allowed_nodes = None
+                if (allowed_config is not None or
+                        plugin_extensions.AcceleratorSource.is_registered()):
                     allowed_nodes = get_kubernetes_nodes(
                         context=resolved_context, consistency=reads.CACHED)
+                if allowed_config is not None:
+                    assert allowed_nodes is not None
                     allowed_names = {n.metadata.name for n in allowed_nodes}
                     result = models.KubernetesNodesInfo(
                         node_info_dict={
@@ -7094,6 +7169,9 @@ def _get_kubernetes_node_info(
                         },
                         hint=result.hint,
                     )
+                if allowed_nodes is not None:
+                    _add_source_accelerators(resolved_context, allowed_nodes,
+                                             result.node_info_dict)
                 return result
         # Fall through to direct Kubernetes API query if provider returns None
 
@@ -7297,6 +7375,7 @@ def _get_kubernetes_node_info(
             is_cordoned=node.is_cordoned(),
             taints=node_taints,
         )
+    _add_source_accelerators(context, nodes, node_info_dict)
     hint = ''
     if has_multi_host_tpu:
         hint = ('(Note: VMs of multi-host TPU slices are not listed per node; '
