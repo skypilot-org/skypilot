@@ -26,6 +26,14 @@ DEFAULT_MANAGED_JOB_FIELDS = ('job_id', 'task_id', 'workspace', 'job_name',
                               'root_job_id', 'parent_job_id', 'parent_task_id',
                               'dynamic_task_index')
 
+# Queue fields that read a whole stored file of each job, such as its task YAML.
+# The file is read again for every task row of the job, so a listing of every
+# user's jobs that names one of these can be as large as one with every field.
+FILE_CONTENT_MANAGED_JOB_FIELDS = frozenset({
+    'user_yaml', 'original_user_yaml_content', 'dag_yaml_content',
+    'env_file_content', 'config_file_content'
+})
+
 JOB_CONTROLLER_INDICATOR_FILE = '~/.sky/is_jobs_controller'
 
 CONSOLIDATED_SIGNAL_PATH = runtime_utils.expanduser('~/.sky/signals/')
