@@ -6,7 +6,9 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import time
+import traceback
 from unittest import mock
 
 import click
@@ -21,6 +23,7 @@ from sky.server import rest as server_rest
 from sky.server.constants import API_COOKIE_FILE_ENV_VAR
 from sky.skylet import constants
 from sky.utils import common as common_utils
+from sky.utils import env_options
 
 
 @pytest.fixture(autouse=True)
@@ -1765,3 +1768,106 @@ def test_get_interrupted_request_raises_request_interrupted_error():
 
         with pytest.raises(exceptions.RequestInterruptedError):
             client_sdk.get('interrupted-req')
+
+
+def _http_response(status_code: int, body=None) -> requests.Response:
+    response = requests.Response()
+    response.status_code = status_code
+    response.url = 'http://test/api/get'
+    response._content = json.dumps(body or {}).encode()
+    return response
+
+
+def _finished_request_response() -> requests.Response:
+    from sky.server.requests import payloads as requests_payloads
+    from sky.server.requests import requests as requests_lib
+
+    request = requests_lib.Request(request_id='rid',
+                                   name='test',
+                                   entrypoint=_interrupted_entrypoint,
+                                   request_body=requests_payloads.RequestBody(),
+                                   status=requests_lib.RequestStatus.SUCCEEDED,
+                                   created_at=0.0,
+                                   user_id='user-123')
+    request.set_return_value('done')
+    return _http_response(200, request.encode().model_dump())
+
+
+@pytest.fixture
+def fake_session(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
+    """Replaces the HTTP session, and skips the waits between attempts."""
+    session = mock.Mock()
+    monkeypatch.setattr(server_rest, '_session', session)
+    monkeypatch.setattr('sky.utils.common_utils.Backoff.current_backoff',
+                        lambda _: 0)
+    monkeypatch.setattr(server_common, 'check_server_healthy_or_start_fn',
+                        mock.Mock())
+    return session
+
+
+@pytest.mark.parametrize('failure', [
+    _http_response(502),
+    _http_response(504),
+    requests.exceptions.ConnectionError('Connection aborted.'),
+])
+def test_get_retries_transient_failure(fake_session, failure):
+    fake_session.request.side_effect = [failure, _finished_request_response()]
+    assert client_sdk.get('rid') == 'done'
+    assert fake_session.request.call_count == 2
+
+
+def test_get_waits_while_server_unavailable(fake_session):
+    """A 503 is waited out, past the attempts allowed for other failures."""
+    fake_session.request.side_effect = ([_http_response(503)] * 10 +
+                                        [_finished_request_response()])
+    assert client_sdk.get('rid') == 'done'
+    assert fake_session.request.call_count == 11
+
+
+def test_get_gives_up_on_persistent_connection_error(fake_session):
+    fake_session.request.side_effect = requests.exceptions.ConnectionError()
+    with pytest.raises(requests.exceptions.ConnectionError):
+        client_sdk.get('rid')
+    assert fake_session.request.call_count == 3
+
+
+@pytest.mark.parametrize('status_code', [502, 504])
+def test_get_gateway_error_omits_url(fake_session, status_code):
+    response = _http_response(status_code)
+    response.url = 'http://user:fake-password@host/api/get?request_id=rid'
+    fake_session.request.return_value = response
+    with pytest.raises(requests.exceptions.HTTPError,
+                       match=str(status_code)) as exc_info:
+        client_sdk.get('rid')
+    assert exc_info.value.response is response
+    text = ''.join(
+        traceback.format_exception(exc_info.type, exc_info.value, exc_info.tb))
+    assert 'fake-password' not in text
+
+
+def test_get_retry_keeps_traceback_limit(fake_session, monkeypatch):
+    monkeypatch.delenv(env_options.Options.SHOW_DEBUG_INFO.env_key,
+                       raising=False)
+    monkeypatch.setattr(sys, 'tracebacklimit', 7, raising=False)
+    fake_session.request.side_effect = [
+        _http_response(502), _finished_request_response()
+    ]
+    assert client_sdk.get('rid') == 'done'
+    assert sys.tracebacklimit == 7
+
+
+def test_get_does_not_retry_unknown_request(fake_session):
+    fake_session.request.return_value = _http_response(404)
+    with pytest.raises(RuntimeError, match='404'):
+        client_sdk.get('rid')
+    assert fake_session.request.call_count == 1
+
+
+def test_stream_and_get_waits_while_server_unavailable(fake_session):
+    fake_session.request.side_effect = ([_http_response(503)] * 10 +
+                                        [_http_response(200)])
+    with mock.patch.object(client_sdk, 'stream_response',
+                           return_value='done') as mock_stream:
+        assert client_sdk.stream_and_get('rid') == 'done'
+    mock_stream.assert_called_once()
+    assert fake_session.request.call_count == 11
