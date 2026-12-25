@@ -82,6 +82,8 @@ TERMINAL_CLUSTER_EVENT_RETENTION_HOURS = 30 * 24.0
 # eligible for deletion continuously, so the interval decides how much
 # work accumulates between passes, not how long events are kept.
 CLUSTER_EVENT_DAEMON_INTERVAL_SECONDS = 3600
+# Number of events deleted per transaction.
+_CLUSTER_EVENT_DELETE_BATCH_SIZE = 10_000
 
 _UNIQUE_CONSTRAINT_FAILED_ERROR_MSGS = [
     # sqlite
@@ -1350,16 +1352,30 @@ def get_last_status_change_times(
 
 def cleanup_cluster_events_with_retention(retention_hours: float,
                                           event_type: ClusterEventType) -> None:
+    """Delete events of a type older than the window, in batches.
+
+    Each batch commits on its own, so a backlog does not hold locks for the
+    length of the whole sweep.
+    """
     engine = _db_manager.get_engine()
-    # Once for events with type STATUS_CHANGE.
-    with orm.Session(engine) as session:
-        query = session.query(cluster_event_table).filter(
-            cluster_event_table.c.transitioned_at <
-            time.time() - retention_hours * 3600,
-            cluster_event_table.c.type == event_type.value)
-        logger.debug(f'Deleting {query.count()} cluster events.')
-        query.delete()
-        session.commit()
+    cutoff = time.time() - retention_hours * 3600
+    primary_key = sqlalchemy.tuple_(*cluster_event_table.primary_key.columns)
+    expired_batch = sqlalchemy.select(
+        *cluster_event_table.primary_key.columns).where(
+            cluster_event_table.c.transitioned_at < cutoff,
+            cluster_event_table.c.type == event_type.value).limit(
+                _CLUSTER_EVENT_DELETE_BATCH_SIZE)
+    delete_batch = cluster_event_table.delete().where(
+        primary_key.in_(expired_batch))
+    total_deleted = 0
+    while True:
+        with orm.Session(engine) as session:
+            deleted = session.execute(delete_batch).rowcount
+            session.commit()
+        total_deleted += deleted
+        if deleted < _CLUSTER_EVENT_DELETE_BATCH_SIZE:
+            break
+    logger.debug(f'Deleted {total_deleted} {event_type.value} cluster events.')
 
 
 @db_retries.retry
@@ -1387,9 +1403,7 @@ def cleanup_launch_attempts_with_retention(retention_hours: float) -> int:
         # hard cutoff is older than the window, so everything past it is
         # already past the window and the two are equivalent -- but the OR
         # plans as a multi-index union that walks the older range twice, which
-        # measured 175ms against 120ms over 200k rows. This runs on the API
-        # server's background loop, alongside every other retention sweep, and
-        # a blocking statement there delays all of them.
+        # measured 175ms against 120ms over 200k rows.
         result = session.execute(launch_attempt_table.delete().where(
             sqlalchemy.and_(
                 launch_attempt_table.c.outcome.is_not(None),
@@ -1408,23 +1422,24 @@ async def cluster_event_retention_daemon():
     await asyncio_utils.sleep_startup_jitter('cluster event retention daemon')
     while True:
         logger.info('Running cluster event retention daemon...')
-        # Use the latest config.
-        skypilot_config.reload_config()
-        retention_hours = skypilot_config.get_nested(
-            ('api_server', 'cluster_event_retention_hours'),
-            DEFAULT_CLUSTER_EVENT_RETENTION_HOURS)
-        debug_retention_hours = skypilot_config.get_nested(
-            ('api_server', 'cluster_debug_event_retention_hours'),
-            DEBUG_CLUSTER_EVENT_RETENTION_HOURS)
-        terminal_retention_hours = skypilot_config.get_nested(
-            ('api_server', 'cluster_terminal_event_retention_hours'),
-            TERMINAL_CLUSTER_EVENT_RETENTION_HOURS)
-        windows = {
-            'cluster_event_retention_hours': retention_hours,
-            'cluster_debug_event_retention_hours': debug_retention_hours,
-            'cluster_terminal_event_retention_hours': terminal_retention_hours,
-        }
         try:
+            # Use the latest config. Reading it and deleting rows block on the
+            # database, so both run off the event loop.
+            await asyncio.to_thread(skypilot_config.reload_config)
+            retention_hours = skypilot_config.get_nested(
+                ('api_server', 'cluster_event_retention_hours'),
+                DEFAULT_CLUSTER_EVENT_RETENTION_HOURS)
+            debug_retention_hours = skypilot_config.get_nested(
+                ('api_server', 'cluster_debug_event_retention_hours'),
+                DEBUG_CLUSTER_EVENT_RETENTION_HOURS)
+            terminal_hours = skypilot_config.get_nested(
+                ('api_server', 'cluster_terminal_event_retention_hours'),
+                TERMINAL_CLUSTER_EVENT_RETENTION_HOURS)
+            windows = {
+                'cluster_event_retention_hours': retention_hours,
+                'cluster_debug_event_retention_hours': debug_retention_hours,
+                'cluster_terminal_event_retention_hours': terminal_hours,
+            }
             for option, types in CLUSTER_EVENT_RETENTION_GROUPS.items():
                 hours = windows[option]
                 if hours < 0:
@@ -1432,12 +1447,15 @@ async def cluster_event_retention_daemon():
                 logger.debug(f'Cleaning up {option} cluster events with '
                              f'retention {hours} hours.')
                 for event_type in types:
-                    cleanup_cluster_events_with_retention(hours, event_type)
+                    await asyncio.to_thread(
+                        cleanup_cluster_events_with_retention, hours,
+                        event_type)
             launch_retention_hours = skypilot_config.get_nested(
                 ('api_server', 'launch_attempt_retention_hours'),
                 DEFAULT_LAUNCH_ATTEMPT_RETENTION_HOURS)
             if launch_retention_hours >= 0:
-                removed = cleanup_launch_attempts_with_retention(
+                removed = await asyncio.to_thread(
+                    cleanup_launch_attempts_with_retention,
                     launch_retention_hours)
                 if removed:
                     logger.debug(
