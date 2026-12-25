@@ -4,6 +4,7 @@ from concurrent import futures
 import os
 from unittest import mock
 
+import psycopg2
 import pytest
 import sqlalchemy
 
@@ -508,6 +509,32 @@ class TestPostgresLock:
         connection.close.assert_called_once()
         assert not lock._acquired
         assert lock._connection is None
+
+    @mock.patch.object(locks.PostgresLock, '_get_connection')
+    def test_release_database_error_clears_acquired_state(
+            self, mock_get_connection, mock_connection):
+        """A failed unlock must not leave a phantom locally-held lock."""
+        connection, cursor = mock_connection
+        cursor.execute.side_effect = psycopg2.DatabaseError(
+            'server closed the connection unexpectedly')
+        lock = locks.PostgresLock('test_lock')
+        lock._acquired = True
+        lock._connection = connection
+
+        lock.release()
+
+        assert not lock.is_locked()
+        assert lock._connection is None
+        connection.invalidate.assert_called_once()
+
+        # A later acquire must really re-acquire instead of returning a
+        # proxy over a lock nobody holds.
+        cursor.execute.side_effect = None
+        cursor.fetchone.return_value = [True]
+        mock_get_connection.return_value = connection
+        assert isinstance(lock.acquire(blocking=False),
+                          locks.AcquireReturnProxy)
+        assert lock.is_locked()
 
     @mock.patch.object(locks.PostgresLock, '_get_connection')
     def test_postgres_lock_force_unlock(self, mock_get_connection,
