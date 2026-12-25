@@ -88,6 +88,43 @@ MAX_JOB_CHECKING_RETRY = 10
 # cluster before its status can be updated by the job controller.
 _AUTODOWN_MINUTES = 10
 
+
+def keep_minutes_after_error(task: 'task_lib.Task') -> int:
+    """Minutes to keep a failed task's cluster alive (0 = terminate now).
+
+    Reads ``job.keep_minutes_after_error`` from the task's ``job:`` section.
+    The value is validated at submission (see ``Task.validate_job``); an
+    invalid value here (e.g. from a job submitted by an older client) is
+    treated as unset rather than failing the job at cleanup time.
+    """
+    keep_minutes = task.job.get('keep_minutes_after_error')
+    if (isinstance(keep_minutes, bool) or not isinstance(keep_minutes, int) or
+            keep_minutes < 0):
+        if keep_minutes is not None:
+            logger.warning(
+                'Ignoring invalid job.keep_minutes_after_error '
+                f'{keep_minutes!r}; terminating the cluster immediately.')
+        return 0
+    return keep_minutes
+
+
+def autodown_minutes(task: 'task_lib.Task') -> int:
+    """Idle autodown minutes for a cluster kept after a failure.
+
+    Clusters launch with the plain ``_AUTODOWN_MINUTES`` leak guard.
+    Only once a task has failed and its cluster is kept for the
+    ``job.keep_minutes_after_error`` debugging window does the
+    controller extend the idle autodown to this value: the cluster
+    goes idle as soon as the job exits, so the plain base window
+    would autodown it mid-window. Adding the retention keeps the
+    fallback bounded (retention + base window) if the controller
+    dies during the window. Extending at launch instead would also
+    keep a successful job-group member's cluster idling (and billing)
+    until the group cleanup, long past the base window.
+    """
+    return _AUTODOWN_MINUTES + keep_minutes_after_error(task)
+
+
 # Substrings (case-insensitive) that identify an out-of-memory failure in a
 # launch/setup exception message. The Kubernetes command runner enriches exec
 # failures with the pod's termination reason (see
@@ -1604,7 +1641,15 @@ class StrategyExecutor:
                                         # soon as the job is finished. However,
                                         # in case the controller dies, set
                                         # autodown to try and avoid a resource
-                                        # leak.
+                                        # leak. This is only the base window:
+                                        # a cluster kept for a
+                                        # job.keep_minutes_after_error
+                                        # debugging window gets its autodown
+                                        # extended when the failure happens
+                                        # (see autodown_minutes), so a
+                                        # successful job-group member does
+                                        # not idle past the base window
+                                        # waiting for the group cleanup.
                                         idle_minutes_to_autostop=(
                                             _AUTODOWN_MINUTES),
                                         down=True,

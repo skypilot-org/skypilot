@@ -352,6 +352,7 @@ Launch a managed job from a YAML or a command.
 - `--async`, `--no-async` — Run the command asynchronously.
 - `--cluster`, `-c` — Alias for --name, the name of the managed job.
 - `--job-recovery` — Recovery strategy to use for managed jobs.
+- `--keep-minutes-after-error` — Keep the job's cluster alive for this many minutes after the job fails, so it can be debugged over SSH, before it is terminated. Overrides job.keep_minutes_after_error in the task YAML.
 - `--detach-run`, `-d` — If True, as soon as a job is submitted, return from this call and do not stream execution logs.
 - `--pool`, `-p` — (Experimental; optional) Pool to use for jobs submission.
 - `--num-jobs` — Number of jobs to submit.

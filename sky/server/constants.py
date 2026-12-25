@@ -11,7 +11,7 @@ from sky.skylet import runtime_utils
 # based on version info is needed.
 # For more details and code guidelines, refer to:
 # https://docs.skypilot.co/en/latest/developers/CONTRIBUTING.html#backward-compatibility-guidelines
-API_VERSION = 77  # realtime GPU availability: parent and fraction fields
+API_VERSION = 78  # job.keep_minutes_after_error in the task's job: section
 
 # The minimum peer API version that the code should still work with.
 # Notes (dev):
@@ -65,6 +65,10 @@ MIN_JOBS_DEPENDS_ON_API_VERSION = 64
 # Minimum server API version that accepts the task's `job:` section
 # (`job.wait_for_scheduling_timeout`).
 MIN_JOBS_WAIT_FOR_SCHEDULING_TIMEOUT_API_VERSION = 66
+# Minimum server API version that honors `job.keep_minutes_after_error` in
+# the task's `job:` section. An older server rejects the unknown key (or
+# ignores the section), so the client refuses to submit it.
+MIN_JOBS_KEEP_MINUTES_AFTER_ERROR_API_VERSION = 78
 # Minimum server API version whose managed-jobs queue takes `after_job_id`
 # (a cursor: the page after this top-level job, in job id order). An older
 # server ignores the field and returns the first page again.
