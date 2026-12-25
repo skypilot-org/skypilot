@@ -209,23 +209,39 @@ def status(
     if (after_launched_at is None) != (after_name is None):
         raise ValueError('after_launched_at and after_name go together.')
     common_utils.check_page(limit, after_name is not None)
-    clusters = backend_utils.get_clusters(
-        refresh=refresh,
-        cluster_names=cluster_names,
-        all_users=all_users,
-        include_credentials=include_credentials,
-        summary_response=summary_response,
-        include_handle=include_handle,
-        limit=limit,
-        after=(None if after_name is None else
-               (typing.cast(int, after_launched_at), after_name)))
+    after = (None if after_name is None else
+             (typing.cast(int, after_launched_at), after_name))
+    while True:
+        clusters = backend_utils.get_clusters(
+            refresh=refresh,
+            cluster_names=cluster_names,
+            all_users=all_users,
+            include_credentials=include_credentials,
+            summary_response=summary_response,
+            include_handle=include_handle,
+            limit=limit,
+            after=after)
+        status_responses = _to_status_responses(clusters)
+        # An empty page ends the list for the caller, so a page whose records
+        # were all invalid is skipped.
+        if status_responses or not clusters or limit is None:
+            return status_responses
+        after = (clusters[-1]['launched_at'], clusters[-1]['name'])
 
+
+def _to_status_responses(
+        clusters: List[Dict[str, Any]]) -> List[responses.StatusResponse]:
+    """Converts cluster records, leaving out the ones that fail validation."""
     status_responses = []
     workspaces = skypilot_config.get_nested(('workspaces',), {})
     for cluster in clusters:
         if cluster.get('workspace') is not None:
             cluster['workspace_name'] = skypilot_config.get_workspace_name(
                 cluster['workspace'], workspaces)
+        # Clients require an integer. The page cursor also takes a cluster
+        # without a launch time as launched at 0.
+        if cluster['launched_at'] is None:
+            cluster['launched_at'] = 0
         try:
             status_responses.append(
                 responses.StatusResponse.model_validate(cluster))
