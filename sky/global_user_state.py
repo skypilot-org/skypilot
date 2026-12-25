@@ -754,6 +754,66 @@ def set_user_preferred_workspace(user_id: str,
         return result.rowcount > 0
 
 
+class ClusterSnapshot(typing.NamedTuple):
+    """The part of a cluster record that a conditional write relies on.
+
+    Every launch, stop and teardown of a cluster changes one of the fields.
+    """
+    cluster_hash: Optional[str]
+    status: status_lib.ClusterStatus
+    launched_at: Optional[int]
+
+    @classmethod
+    def from_record(cls, record: Dict[str, Any]) -> 'ClusterSnapshot':
+        return cls(cluster_hash=record['cluster_hash'],
+                   status=record['status'],
+                   launched_at=record['launched_at'])
+
+
+def _cluster_filter(cluster_name: str,
+                    expected: Optional[ClusterSnapshot]) -> Dict[str, Any]:
+    """filter_by() arguments for the row, if it still matches `expected`."""
+    if expected is None:
+        return {'name': cluster_name}
+    return {
+        'name': cluster_name,
+        'cluster_hash': expected.cluster_hash,
+        'status': expected.status.value,
+        'launched_at': expected.launched_at,
+    }
+
+
+def _cluster_changed_error(
+        cluster_name: str,
+        expected: ClusterSnapshot) -> exceptions.ClusterRecordChangedError:
+    return exceptions.ClusterRecordChangedError(
+        f'Cluster {cluster_name!r} is no longer in the expected state: '
+        f'{expected}.')
+
+
+def _lock_unchanged_cluster(session: 'orm.Session', cluster_name: str,
+                            expected: Optional[ClusterSnapshot]) -> None:
+    """Raises ClusterRecordChangedError if the row differs from `expected`.
+
+    On Postgres the row stays locked until the transaction ends. SQLite has no
+    row locks, so a write to the row must also use _cluster_filter().
+    """
+    if expected is None:
+        return
+    row = session.query(cluster_table.c.name).filter_by(
+        **_cluster_filter(cluster_name, expected)).with_for_update().first()
+    if row is None:
+        raise _cluster_changed_error(cluster_name, expected)
+
+
+@metrics_lib.time_me
+def check_cluster_unchanged(cluster_name: str,
+                            expected: ClusterSnapshot) -> None:
+    """Raises ClusterRecordChangedError if the record is not `expected`."""
+    with orm.Session(_db_manager.get_engine()) as session:
+        _lock_unchanged_cluster(session, cluster_name, expected)
+
+
 @metrics_lib.time_me
 def add_or_update_cluster(cluster_name: str,
                           cluster_handle: 'backends.ResourceHandle',
@@ -764,7 +824,8 @@ def add_or_update_cluster(cluster_name: str,
                           task_config: Optional[Dict[str, Any]] = None,
                           is_managed: bool = False,
                           provision_log_path: Optional[str] = None,
-                          existing_cluster_hash: Optional[str] = None):
+                          existing_cluster_hash: Optional[str] = None,
+                          expected: Optional[ClusterSnapshot] = None):
     """Adds or updates cluster_name -> cluster_handle mapping.
 
     Args:
@@ -783,6 +844,8 @@ def add_or_update_cluster(cluster_name: str,
         existing_cluster_hash: If specified, the cluster will be updated
             only if the cluster_hash matches. If a cluster does not exist,
             it will not be inserted and an error will be raised.
+        expected: If specified, the cluster will be updated only if its record
+            still matches. Otherwise ClusterRecordChangedError is raised.
     """
     engine = _db_manager.get_engine()
 
@@ -942,9 +1005,16 @@ def add_or_update_cluster(cluster_name: str,
             session.rollback()
             raise ValueError('Unsupported database dialect')
 
-        if existing_cluster_hash is not None:
-            count = session.query(cluster_table).filter_by(
-                name=cluster_name, cluster_hash=existing_cluster_hash).update({
+        if existing_cluster_hash is not None or expected is not None:
+            row_filter = _cluster_filter(cluster_name, expected)
+            if expected is not None and expected.cluster_hash is None:
+                # Rows from before the column existed have no hash; the history
+                # written below is keyed by it.
+                conditional_values['cluster_hash'] = cluster_hash
+            if existing_cluster_hash is not None:
+                row_filter['cluster_hash'] = existing_cluster_hash
+            count = session.query(cluster_table).filter_by(**row_filter).update(
+                {
                     **conditional_values,
                     cluster_table.c.handle: handle,
                     cluster_table.c.status: status.value,
@@ -956,6 +1026,8 @@ def add_or_update_cluster(cluster_name: str,
                 })
             assert count <= 1
             if count == 0:
+                if expected is not None:
+                    raise _cluster_changed_error(cluster_name, expected)
                 raise ValueError(f'Cluster {cluster_name} with hash '
                                  f'{existing_cluster_hash} not found.')
         else:
@@ -1075,7 +1147,8 @@ def add_cluster_event(cluster_name: str,
                       nop_if_duplicate: bool = False,
                       duplicate_regex: Optional[str] = None,
                       expose_duplicate_error: bool = False,
-                      transitioned_at: Optional[int] = None) -> None:
+                      transitioned_at: Optional[int] = None,
+                      expected: Optional[ClusterSnapshot] = None) -> None:
     """Add a cluster event.
 
     Args:
@@ -1089,6 +1162,8 @@ def add_cluster_event(cluster_name: str,
         expose_duplicate_error: If True, raise an error if the event is a
             duplicate. Only used if nop_if_duplicate is True.
         transitioned_at: If provided, use this timestamp for the event.
+        expected: If provided, raise ClusterRecordChangedError instead of
+            adding the event if the cluster record no longer matches.
     """
     engine = _db_manager.get_engine()
     cluster_hash = _get_hash_for_existing_cluster(cluster_name)
@@ -1115,6 +1190,7 @@ def add_cluster_event(cluster_name: str,
             session.rollback()
             raise ValueError('Unsupported database dialect')
 
+        _lock_unchanged_cluster(session, cluster_name, expected)
         last_status = session.query(
             cluster_table.c.status).filter_by(name=cluster_name).scalar()
         try:
@@ -1672,7 +1748,8 @@ def _get_user_hash_or_current_user(user_hash: Optional[str]) -> str:
 
 @metrics_lib.time_me
 def update_cluster_handle(cluster_name: str,
-                          cluster_handle: 'backends.ResourceHandle'):
+                          cluster_handle: 'backends.ResourceHandle',
+                          expected: Optional[ClusterSnapshot] = None):
     engine = _db_manager.get_engine()
     handle = pickle.dumps(cluster_handle)
 
@@ -1694,8 +1771,10 @@ def update_cluster_handle(cluster_name: str,
                 existing_json, current_names)
             update_dict[cluster_table.c.node_names] = node_names
 
-        session.query(cluster_table).filter_by(
-            name=cluster_name).update(update_dict)
+        count = session.query(cluster_table).filter_by(
+            **_cluster_filter(cluster_name, expected)).update(update_dict)
+        if expected is not None and count == 0:
+            raise _cluster_changed_error(cluster_name, expected)
         session.commit()
 
 
@@ -1711,14 +1790,27 @@ def update_last_use(cluster_name: str):
 
 @db_retries.retry
 @metrics_lib.time_me
-def remove_cluster(cluster_name: str, terminate: bool) -> None:
-    """Removes cluster_name mapping."""
+def remove_cluster(cluster_name: str,
+                   terminate: bool,
+                   expected: Optional[ClusterSnapshot] = None) -> None:
+    """Removes cluster_name mapping.
+
+    If `expected` is specified and the cluster record no longer matches it,
+    raises ClusterRecordChangedError and leaves the record as it is.
+    """
     engine = _db_manager.get_engine()
     cluster_hash = _get_hash_for_existing_cluster(cluster_name)
     usage_intervals = _get_cluster_usage_intervals(cluster_hash)
     provision_log_path = get_cluster_provision_log_path(cluster_name)
 
+    row_filter = _cluster_filter(cluster_name, expected)
     with orm.Session(engine) as session:
+        # Lock the cluster before its history, as add_or_update_cluster() does:
+        # the opposite order can deadlock on Postgres.
+        cluster_row = session.query(cluster_table.c.handle).filter_by(
+            **row_filter).with_for_update().first()
+        if cluster_row is None and expected is not None:
+            raise _cluster_changed_error(cluster_name, expected)
         # Close the running interval. A closed one ended when the cluster
         # stopped; a stopped cluster does not accrue usage until it starts.
         if usage_intervals and usage_intervals[-1][1] is None:
@@ -1726,11 +1818,12 @@ def remove_cluster(cluster_name: str, terminate: bool) -> None:
             start_time = usage_intervals.pop()[0]
             end_time = int(time.time())
             usage_intervals.append((start_time, end_time))
-            _set_cluster_usage_intervals(cluster_hash, usage_intervals)
+            _set_cluster_usage_intervals(session, cluster_hash, usage_intervals)
         elif terminate and cluster_hash is not None:
             # Keeps a stopped cluster that was just torn down in history views
             # filtered by recent activity.
-            _set_cluster_last_activity_time(cluster_hash, int(time.time()))
+            _set_cluster_last_activity_time(session, cluster_hash,
+                                            int(time.time()))
 
         if provision_log_path:
             assert cluster_hash is not None, cluster_name
@@ -1743,14 +1836,17 @@ def remove_cluster(cluster_name: str, terminate: bool) -> None:
             })
 
         if terminate:
-            session.query(cluster_table).filter_by(name=cluster_name).delete()
+            count = session.query(cluster_table).filter_by(
+                **row_filter).delete()
+            if expected is not None and count == 0:
+                raise _cluster_changed_error(cluster_name, expected)
             if cluster_hash is not None:
                 session.query(cluster_job_spec_table).filter_by(
                     cluster_hash=cluster_hash).delete()
         else:
-            handle = get_handle_from_cluster_name(cluster_name)
-            if handle is None:
+            if cluster_row is None:
                 return
+            handle = pickle.loads(cluster_row.handle)
             # Must invalidate IP list to avoid directly trying to ssh into a
             # stopped VM, which leads to timeout.
             if hasattr(handle, 'stable_internal_external_ips'):
@@ -1758,11 +1854,15 @@ def remove_cluster(cluster_name: str, terminate: bool) -> None:
                                      handle)
                 handle.stable_internal_external_ips = None
             current_time = int(time.time())
-            session.query(cluster_table).filter_by(name=cluster_name).update({
-                cluster_table.c.handle: pickle.dumps(handle),
-                cluster_table.c.status: status_lib.ClusterStatus.STOPPED.value,
-                cluster_table.c.status_updated_at: current_time
-            })
+            count = session.query(cluster_table).filter_by(**row_filter).update(
+                {
+                    cluster_table.c.handle: pickle.dumps(handle),
+                    cluster_table.c.status:
+                        status_lib.ClusterStatus.STOPPED.value,
+                    cluster_table.c.status_updated_at: current_time
+                })
+            if expected is not None and count == 0:
+                raise _cluster_changed_error(cluster_name, expected)
         session.commit()
 
 
@@ -1902,18 +2002,21 @@ def get_glob_cluster_names(cluster_name: str,
 @db_retries.retry
 @metrics_lib.time_me
 def set_cluster_status(cluster_name: str,
-                       status: status_lib.ClusterStatus) -> None:
+                       status: status_lib.ClusterStatus,
+                       expected: Optional[ClusterSnapshot] = None) -> None:
     engine = _db_manager.get_engine()
     current_time = int(time.time())
     with orm.Session(engine) as session:
         count = session.query(cluster_table).filter_by(
-            name=cluster_name).update({
+            **_cluster_filter(cluster_name, expected)).update({
                 cluster_table.c.status: status.value,
                 cluster_table.c.status_updated_at: current_time
             })
         session.commit()
     assert count <= 1, count
     if count == 0:
+        if expected is not None:
+            raise _cluster_changed_error(cluster_name, expected)
         raise ValueError(f'Cluster {cluster_name} not found.')
 
 
@@ -2180,35 +2283,30 @@ def _get_cluster_last_activity_time(
 
 @metrics_lib.time_me
 def _set_cluster_usage_intervals(
-        cluster_hash: str, usage_intervals: List[Tuple[int,
-                                                       Optional[int]]]) -> None:
-    engine = _db_manager.get_engine()
-
+        session: 'orm.Session', cluster_hash: str,
+        usage_intervals: List[Tuple[int, Optional[int]]]) -> None:
+    """Updates the cluster's history; the caller commits."""
     # Calculate last_activity_time from usage_intervals
     last_activity_time = _get_cluster_last_activity_time(usage_intervals)
 
-    with orm.Session(engine) as session:
-        count = session.query(cluster_history_table).filter_by(
-            cluster_hash=cluster_hash).update({
-                cluster_history_table.c.usage_intervals:
-                    pickle.dumps(usage_intervals),
-                cluster_history_table.c.last_activity_time: last_activity_time,
-            })
-        session.commit()
+    count = session.query(cluster_history_table).filter_by(
+        cluster_hash=cluster_hash).update({
+            cluster_history_table.c.usage_intervals:
+                pickle.dumps(usage_intervals),
+            cluster_history_table.c.last_activity_time: last_activity_time,
+        })
     assert count <= 1, count
     if count == 0:
         raise ValueError(f'Cluster hash {cluster_hash} not found.')
 
 
-def _set_cluster_last_activity_time(cluster_hash: str,
+def _set_cluster_last_activity_time(session: 'orm.Session', cluster_hash: str,
                                     last_activity_time: int) -> None:
-    engine = _db_manager.get_engine()
-    with orm.Session(engine) as session:
-        session.query(cluster_history_table).filter_by(
-            cluster_hash=cluster_hash).update({
-                cluster_history_table.c.last_activity_time: last_activity_time,
-            })
-        session.commit()
+    """Updates the cluster's history; the caller commits."""
+    session.query(cluster_history_table).filter_by(
+        cluster_hash=cluster_hash).update({
+            cluster_history_table.c.last_activity_time: last_activity_time,
+        })
 
 
 @metrics_lib.time_me
