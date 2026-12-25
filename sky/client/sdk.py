@@ -2595,11 +2595,10 @@ def _fetch_request(
                  None))
     if response.status_code in (502, 504):
         # raise_for_status() quotes the URL, which can carry a password.
-        with ux_utils.print_exception_no_traceback():
-            raise requests.exceptions.HTTPError(
-                f'Failed to get request {request_id}: '
-                f'{response.status_code} {response.reason}',
-                response=response)
+        raise requests.exceptions.HTTPError(
+            f'Failed to get request {request_id}: '
+            f'{response.status_code} {response.reason}',
+            response=response)
     return response
 
 

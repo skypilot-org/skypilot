@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import time
 import traceback
 from unittest import mock
@@ -22,6 +23,7 @@ from sky.server import rest as server_rest
 from sky.server.constants import API_COOKIE_FILE_ENV_VAR
 from sky.skylet import constants
 from sky.utils import common as common_utils
+from sky.utils import env_options
 
 
 @pytest.fixture(autouse=True)
@@ -1841,6 +1843,17 @@ def test_get_gateway_error_omits_url(fake_session, status_code):
     text = ''.join(
         traceback.format_exception(exc_info.type, exc_info.value, exc_info.tb))
     assert 'fake-password' not in text
+
+
+def test_get_retry_keeps_traceback_limit(fake_session, monkeypatch):
+    monkeypatch.delenv(env_options.Options.SHOW_DEBUG_INFO.env_key,
+                       raising=False)
+    monkeypatch.setattr(sys, 'tracebacklimit', 7, raising=False)
+    fake_session.request.side_effect = [
+        _http_response(502), _finished_request_response()
+    ]
+    assert client_sdk.get('rid') == 'done'
+    assert sys.tracebacklimit == 7
 
 
 def test_get_does_not_retry_unknown_request(fake_session):
