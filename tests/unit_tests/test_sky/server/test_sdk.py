@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import time
+import traceback
 from unittest import mock
 
 import click
@@ -1826,6 +1827,20 @@ def test_get_gives_up_on_persistent_connection_error(fake_session):
     with pytest.raises(requests.exceptions.ConnectionError):
         client_sdk.get('rid')
     assert fake_session.request.call_count == 3
+
+
+@pytest.mark.parametrize('status_code', [502, 504])
+def test_get_gateway_error_omits_url(fake_session, status_code):
+    response = _http_response(status_code)
+    response.url = 'http://user:fake-password@host/api/get?request_id=rid'
+    fake_session.request.return_value = response
+    with pytest.raises(requests.exceptions.HTTPError,
+                       match=str(status_code)) as exc_info:
+        client_sdk.get('rid')
+    assert exc_info.value.response is response
+    text = ''.join(
+        traceback.format_exception(exc_info.type, exc_info.value, exc_info.tb))
+    assert 'fake-password' not in text
 
 
 def test_get_does_not_retry_unknown_request(fake_session):
