@@ -56,6 +56,7 @@ from sky.server import daemons
 from sky.server import metrics as metrics_lib
 from sky.server import plugin_hooks
 from sky.server import plugins
+from sky.server import state
 from sky.server import versions
 from sky.server.auth import loopback
 from sky.server.requests import event_loop
@@ -843,6 +844,10 @@ class RequestWorker:
             if retryable and self._retry_after_worker_death(
                     request_element, created_at):
                 return
+            if state.get_block_requests():
+                # This server is stopping, and another server sharing the
+                # request table may already run the request.
+                return
             # Ensure the request status; a cancelled request stays cancelled.
             # Another server sharing the request table may have taken over
             # the request and created its row again (e.g. an internal daemon
@@ -923,7 +928,7 @@ class RequestWorker:
         status_msg = _waiting_status_msg('The worker process died',
                                          f'retrying in {wait_seconds}s')
         waited = False
-        while True:
+        while not state.get_block_requests():
             try:
                 if not api_requests.reset_request_for_retry(
                         request_id,
@@ -943,6 +948,7 @@ class RequestWorker:
             # worker of the broken pool may still start or run the request.
             time.sleep(wait_seconds)
             waited = True
+        return False
 
     async def _wait_async_and_reschedule(self, wait_async: Callable,
                                          request_element: Tuple[str, bool,

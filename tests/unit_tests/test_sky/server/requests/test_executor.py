@@ -4175,6 +4175,34 @@ def test_cancel_during_retry_wait_stops_the_retry(pause_harness, monkeypatch):
     assert pause_harness.queue_items == []
 
 
+@pytest.mark.parametrize('is_daemon', [False, True])
+def test_stopping_server_leaves_the_request_to_another_server(
+        pause_harness, monkeypatch, is_daemon):
+    """Another server can take the request over during the retry wait.
+
+    A server stops taking requests before it hands them over, so once it has
+    stopped, a RUNNING row may be the other server's run.
+    """
+    monkeypatch.setattr(executor.daemons, 'is_daemon_request_id',
+                        lambda request_id: is_daemon)
+    monkeypatch.setattr(executor.state, '_block_requests', False)
+    worker_died = _break_pool_while_running(pause_harness, monkeypatch)
+    request_id = pause_harness.request_id
+    _set_status(request_id, requests_lib.RequestStatus.PENDING)
+
+    def _other_server_takes_over(_):
+        executor.state.set_block_requests(True)
+        _set_status(request_id, requests_lib.RequestStatus.RUNNING)
+
+    monkeypatch.setattr('time.sleep', _other_server_takes_over)
+    worker_died()
+
+    request = requests_lib.get_request(request_id)
+    assert request.status == requests_lib.RequestStatus.RUNNING
+    assert request.get_error() is None
+    assert pause_harness.queue_items == []
+
+
 @pytest.mark.usefixtures('_as_daemon')
 def test_broken_pool_spares_a_recreated_request(pause_harness, monkeypatch):
     """A broken pool leaves a row alone that another server created again.
