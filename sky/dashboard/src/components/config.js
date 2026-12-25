@@ -177,8 +177,8 @@ export function Config() {
   // Top header bar (title + metrics button + version) shown to everyone,
   // regardless of whether they can read the config below.
   const header = (
-    <div className="flex items-center justify-between mb-4 h-8">
-      <div className="text-base flex items-center">
+    <div className="flex flex-wrap items-center gap-y-2 mb-4 min-h-8">
+      <div className="text-base flex items-center mr-auto">
         <span className="text-content leading-none">SkyPilot API Server</span>
       </div>
 
@@ -206,10 +206,12 @@ export function Config() {
                 '_blank'
               );
             }}
-            className="inline-flex items-center h-8 px-3 text-sm font-medium text-white bg-brand-solid-hover border border-transparent rounded-md shadow-sm hover:bg-brand-solid focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-brand mr-4"
+            className="inline-flex items-center h-8 px-3 text-sm font-medium text-white bg-brand-solid-hover border border-transparent rounded-md shadow-sm hover:bg-brand-solid focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-brand sm:mr-4"
+            title="View API Server Metrics"
+            aria-label="View API Server Metrics"
           >
             <svg
-              className="w-4 h-4 mr-2"
+              className="w-4 h-4 lg:mr-2"
               fill="none"
               stroke="currentColor"
               viewBox="0 0 24 24"
@@ -222,9 +224,14 @@ export function Config() {
                 d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"
               />
             </svg>
-            View API Server Metrics
+            <span className="max-lg:hidden whitespace-nowrap">
+              View API Server Metrics
+            </span>
           </button>
         )}
+      </div>
+
+      <div className="flex items-center max-sm:basis-full">
         <NewVersionAvailable />
         <PluginSlot
           name="settings.version-display"
