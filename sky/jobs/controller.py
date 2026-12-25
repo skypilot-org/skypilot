@@ -96,10 +96,11 @@ def _status_check_gap_seconds(first_check: bool) -> float:
 
     The first check of a loop waits a random part of one full gap, so loops
     that start together are spread out within one cycle. Later checks wait
-    JOB_STATUS_CHECK_GAP_SECONDS on average, +/- _STATUS_CHECK_GAP_JITTER, so
-    they stay spread out.
+    the configured interval on average, +/- _STATUS_CHECK_GAP_JITTER, so they
+    stay spread out. Jitter is fractional: even the minimum configured interval
+    of one second gives a positive sleep (at least 0.8 seconds).
     """
-    gap = managed_job_utils.JOB_STATUS_CHECK_GAP_SECONDS
+    gap = managed_job_utils.get_job_status_check_gap_seconds()
     if first_check:
         return random.uniform(0, gap)
     return gap * random.uniform(1 - _STATUS_CHECK_GAP_JITTER,
@@ -166,13 +167,13 @@ def _network_check_is_fresh() -> bool:
     """Whether the last successful network check can stand in for a new one.
 
     A check is reused for the shortest gap a loop sleeps between two polls,
-    JOB_STATUS_CHECK_GAP_SECONDS minus its jitter, so a process with a single
+    the configured interval minus its jitter, so a process with a single
     loop still checks the network before every poll, exactly as before. The
     gap is read on every call, as _status_check_gap_seconds reads it.
     """
     if _network_check_ok_at is None:
         return False
-    max_age = (managed_job_utils.JOB_STATUS_CHECK_GAP_SECONDS *
+    max_age = (managed_job_utils.get_job_status_check_gap_seconds() *
                (1 - _STATUS_CHECK_GAP_JITTER))
     return time.monotonic() - _network_check_ok_at < max_age
 
@@ -236,7 +237,7 @@ async def check_network_connection() -> None:
     # not cancel the check that other loops are waiting on.
     await asyncio.shield(check)
     if not started_here:
-        reuse_window = (managed_job_utils.JOB_STATUS_CHECK_GAP_SECONDS *
+        reuse_window = (managed_job_utils.get_job_status_check_gap_seconds() *
                         (1 - _STATUS_CHECK_GAP_JITTER))
         waited = time.monotonic() - waiting_since
         await asyncio.sleep(random.uniform(0, min(waited, reuse_window)))
@@ -1860,10 +1861,12 @@ class JobController:
                 try:
                     await check_network_connection()
                 except exceptions.NetworkError:
+                    gap_seconds = (
+                        managed_job_utils.get_job_status_check_gap_seconds())
                     logger.info(
                         'Network is not available. Retrying again in about '
-                        f'{managed_job_utils.JOB_STATUS_CHECK_GAP_SECONDS} '
-                        'seconds. If this network blocks outbound HTTPS to '
+                        f'{gap_seconds} seconds. '
+                        'If this network blocks outbound HTTPS to '
                         'the public addresses the check uses, set '
                         'jobs.status_check.network_check: false in the API '
                         'server config (applies to jobs submitted after it is '

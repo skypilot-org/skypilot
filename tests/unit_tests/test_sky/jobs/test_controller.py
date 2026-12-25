@@ -3549,6 +3549,24 @@ class TestStatusCheckGapJitter:
     class _StopLoop(Exception):
         pass
 
+    @pytest.mark.parametrize('interval', [1, 1.5, 5, 60])
+    @pytest.mark.parametrize('first_check', [True, False])
+    @pytest.mark.parametrize('upper_bound', [False, True])
+    def test_configured_interval_bounds(self, interval, first_check,
+                                        upper_bound):
+        config = {'jobs': {'status_check': {'interval_seconds': interval}}}
+        with skypilot_config.override_skypilot_config(config), \
+             patch.object(controller_module.random, 'uniform',
+                          side_effect=lambda low, high:
+                          high if upper_bound else low):
+            gap = controller_module._status_check_gap_seconds(first_check)
+        if first_check:
+            expected = interval if upper_bound else 0
+        else:
+            expected = interval * (1.2 if upper_bound else 0.8)
+        assert gap == pytest.approx(expected)
+        assert gap >= 0
+
     def test_later_gaps_bounded_and_mean_preserved(self):
         with patch.object(controller_module, 'random', random.Random(0)):
             gaps = [
@@ -3580,12 +3598,16 @@ class TestStatusCheckGapJitter:
         assert min(bins) > num_loops * 0.15, bins
 
     @pytest.mark.asyncio
-    async def test_monitor_loop_sleeps_are_jittered(self):
+    @pytest.mark.parametrize('interval', [15, 1, 2.5])
+    async def test_monitor_loop_sleeps_are_jittered(self, interval,
+                                                    monkeypatch):
         """Drives the monitor loop through healthy status checks, including
         one failed network check, and checks every sleep it takes."""
         num_checks = 500
         checks = 0
         network_checks = 0
+        messages: List[str] = []
+        monkeypatch.setattr(controller_module.logger, 'info', messages.append)
 
         async def fake_get_job_status(*args, **kwargs):
             nonlocal checks
@@ -3610,7 +3632,9 @@ class TestStatusCheckGapJitter:
         # No time passes between the mocked sleeps, so without the
         # _network_check_is_fresh patch below every network check after the
         # first would reuse the first.
-        with patch.object(controller_module, 'random', random.Random(0)), \
+        config = {'jobs': {'status_check': {'interval_seconds': interval}}}
+        with skypilot_config.override_skypilot_config(config), \
+             patch.object(controller_module, 'random', random.Random(0)), \
              patch.object(controller_module, '_status_check_gap_seconds',
                           wraps=controller_module._status_check_gap_seconds
                          ) as gap_seconds, \
@@ -3644,10 +3668,13 @@ class TestStatusCheckGapJitter:
         assert [
             call.kwargs['first_check'] for call in gap_seconds.call_args_list
         ] == [True] + [False] * (len(sleeps) - 1)
-        assert 0 <= sleeps[0] <= self._GAP
-        assert all(self._LOW <= s <= self._HIGH for s in sleeps[1:]), sleeps
-        assert abs(statistics.mean(sleeps[1:]) - self._GAP) < 0.3
+        assert 0 <= sleeps[0] <= interval
+        assert all(
+            interval * 0.8 <= s <= interval * 1.2 for s in sleeps[1:]), sleeps
+        assert abs(statistics.mean(sleeps[1:]) - interval) < interval * 0.02
         assert len(set(sleeps[1:])) == len(sleeps) - 1
+        assert any(f'Retrying again in about {interval} seconds.' in message
+                   for message in messages)
 
 
 @pytest.fixture(autouse=True)
@@ -3686,6 +3713,18 @@ class TestNetworkCheckOncePerGap:
         """The least a loop sleeps between two polls (see
         ``_status_check_gap_seconds``)."""
         return self._GAP * (1 - controller_module._STATUS_CHECK_GAP_JITTER)
+
+    @pytest.mark.parametrize('interval', [1, 2.5, 60])
+    def test_configured_cache_max_age(self, interval, monkeypatch):
+        config = {'jobs': {'status_check': {'interval_seconds': interval}}}
+        monkeypatch.setattr(controller_module.time, 'monotonic', lambda: 1000)
+        with skypilot_config.override_skypilot_config(config):
+            monkeypatch.setattr(controller_module, '_network_check_ok_at',
+                                1000 - interval * 0.8 + 0.01)
+            assert controller_module._network_check_is_fresh()
+            monkeypatch.setattr(controller_module, '_network_check_ok_at',
+                                1000 - interval * 0.8 - 0.01)
+            assert not controller_module._network_check_is_fresh()
 
     @pytest.mark.asyncio
     async def test_recent_success_is_reused(self):
@@ -3900,6 +3939,15 @@ class TestNetworkCheckOncePerGap:
             assert low == 0
             assert high == pytest.approx(
                 0.05 * (1 - controller_module._STATUS_CHECK_GAP_JITTER))
+
+    @pytest.mark.asyncio
+    async def test_configured_release_delay_is_capped(self):
+        config = {'jobs': {'status_check': {'interval_seconds': 1}}}
+        with skypilot_config.override_skypilot_config(config):
+            ranges = await self._release_waiters_after(1)
+        assert len(ranges) == 2
+        assert all(
+            low == 0 and high == pytest.approx(0.8) for low, high in ranges)
 
     def test_concurrent_loops_in_the_loop_asyncio_run_creates(self):
         """The controller imports this module and only then starts its event

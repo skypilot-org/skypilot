@@ -22,6 +22,21 @@ _SIGNAL_FILE_CONST = (
     'sky.jobs.constants.JOBS_CONSOLIDATION_RELOADED_SIGNAL_FILE')
 
 
+@pytest.mark.parametrize('interval', [None, 1, 1.5, 5, 60])
+def test_get_job_status_check_gap_seconds(interval):
+    config = {} if interval is None else {
+        'jobs': {
+            'status_check': {
+                'interval_seconds': interval
+            }
+        }
+    }
+    with utils.skypilot_config.override_skypilot_config(config):
+        assert utils.get_job_status_check_gap_seconds() == (
+            15 if interval is None else interval)
+    assert utils.JOB_STATUS_CHECK_GAP_SECONDS == 15
+
+
 @mock.patch('sky.core.down')
 @mock.patch('sky.usage.usage_lib.messages.usage.set_internal')
 def test_terminate_cluster_retry_on_value_error(mock_set_internal,
