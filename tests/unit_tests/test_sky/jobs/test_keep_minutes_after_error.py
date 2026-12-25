@@ -106,6 +106,24 @@ def _make_controller(pool=None):
     return controller
 
 
+def _mock_extend_autodown(monkeypatch, cluster_hash='hash-1'):
+    """Stub the autodown extension; return its (cluster, minutes) calls."""
+    calls = []
+
+    def fake_extend(cluster_name, idle_minutes):
+        calls.append((cluster_name, idle_minutes))
+        return cluster_hash
+
+    monkeypatch.setattr(controller_module, '_extend_retention_autodown',
+                        fake_extend)
+    return calls
+
+
+def _mock_cluster_record(monkeypatch, record):
+    monkeypatch.setattr(controller_module.global_user_state,
+                        'get_cluster_from_name', lambda *args, **kwargs: record)
+
+
 def test_keep_cluster_waits_configured_minutes(monkeypatch):
     sleeps = []
 
@@ -113,10 +131,15 @@ def test_keep_cluster_waits_configured_minutes(monkeypatch):
         sleeps.append(seconds)
 
     monkeypatch.setattr(controller_module.asyncio, 'sleep', fake_sleep)
+    extend_calls = _mock_extend_autodown(monkeypatch)
     controller = _make_controller()
     task = task_lib.Task(run='echo hi', job={_FIELD: 60})
     asyncio.run(controller._keep_cluster_after_error(0, task, 'cluster-1'))
     assert sleeps == [60 * 60]
+    # The failure extends the idle autodown past the base leak guard
+    # so it cannot cut the debugging window short.
+    assert extend_calls == [('cluster-1',
+                             recovery_strategy._AUTODOWN_MINUTES + 60)]
 
 
 @pytest.mark.parametrize(
@@ -137,9 +160,11 @@ def test_keep_cluster_no_wait(monkeypatch, job, pool):
         raise AssertionError('should not wait')
 
     monkeypatch.setattr(controller_module.asyncio, 'sleep', fail_sleep)
+    extend_calls = _mock_extend_autodown(monkeypatch)
     controller = _make_controller(pool=pool)
     task = task_lib.Task(run='echo hi', job=job)
     asyncio.run(controller._keep_cluster_after_error(0, task, 'cluster-1'))
+    assert extend_calls == []
 
 
 def test_client_refuses_old_api_server(monkeypatch):
@@ -167,9 +192,12 @@ def test_client_uses_keep_minutes_after_error():
 
 
 def test_autodown_covers_retention_window():
-    # The worker cluster's idle autodown is the leak guard if the
-    # controller dies; it must not fire during the debugging window,
-    # which starts when the cluster goes idle after the failure.
+    # Clusters launch with only the base idle autodown leak guard, so
+    # a successful job-group member does not idle (and bill) until the
+    # group cleanup. On failure the controller extends the autodown
+    # to this value (see test_keep_cluster_waits_configured_minutes),
+    # so it must not fire during the debugging window, which starts
+    # when the cluster goes idle after the failure.
     def autodown(job):
         task = task_lib.Task(run='echo hi', job=job)
         return recovery_strategy.autodown_minutes(task)
@@ -195,6 +223,8 @@ def test_keep_cluster_deferred_teardown_for_job_group(monkeypatch):
         cleaned.append(cluster_name)
 
     monkeypatch.setattr(controller_module.asyncio, 'sleep', fake_sleep)
+    _mock_extend_autodown(monkeypatch)
+    _mock_cluster_record(monkeypatch, {'cluster_hash': 'hash-1'})
     controller = _make_controller()
     controller._cleanup_cluster = fake_cleanup
     task = task_lib.Task(run='echo hi', job={_FIELD: 60})
@@ -232,6 +262,8 @@ def test_job_group_cleanup_waits_for_retention_deadline(monkeypatch):
         cleaned.append(cluster_name)
 
     monkeypatch.setattr(controller_module.asyncio, 'sleep', fake_sleep)
+    _mock_extend_autodown(monkeypatch)
+    _mock_cluster_record(monkeypatch, {'cluster_hash': 'hash-1'})
     controller = _make_controller()
     controller._cleanup_cluster = fake_cleanup
     task = task_lib.Task(run='echo hi', job={_FIELD: 60})
@@ -255,3 +287,113 @@ def test_job_group_cleanup_waits_for_retention_deadline(monkeypatch):
 
     asyncio.run(run())
     assert sorted(cleaned) == ['cluster-1', 'cluster-2']
+
+
+def test_cancel_retention_teardowns_revokes_scheduled_teardown(monkeypatch):
+    # Cancelling a running job group ends the controller run, whose
+    # finally revokes scheduled teardowns: the final cleanup tears
+    # the clusters down, and a teardown still sleeping until its
+    # deadline must not fire later against a same-named replacement.
+    cleaned = []
+    release = {}
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(seconds):  # pylint: disable=unused-argument
+        await release['event'].wait()
+
+    async def fake_cleanup(cluster_name):
+        cleaned.append(cluster_name)
+
+    monkeypatch.setattr(controller_module.asyncio, 'sleep', fake_sleep)
+    _mock_extend_autodown(monkeypatch)
+    _mock_cluster_record(monkeypatch, {'cluster_hash': 'hash-1'})
+    controller = _make_controller()
+    controller._cleanup_cluster = fake_cleanup
+    task = task_lib.Task(run='echo hi', job={_FIELD: 60})
+
+    async def run():
+        release['event'] = asyncio.Event()
+        await controller._keep_cluster_after_error(0,
+                                                   task,
+                                                   'cluster-1',
+                                                   defer_teardown=True)
+        _, teardown_tasks = controller._retention_state()
+        teardown = teardown_tasks['cluster-1']
+        await real_sleep(0)
+        await controller._cancel_retention_teardowns()
+        assert teardown.cancelled()
+        deadlines, teardown_tasks = controller._retention_state()
+        assert deadlines == {}
+        assert teardown_tasks == {}
+        # Even once the deadline would have elapsed, nothing fires.
+        release['event'].set()
+        await real_sleep(0)
+
+    asyncio.run(run())
+    assert cleaned == []
+
+
+@pytest.mark.parametrize('record', [None, {'cluster_hash': 'hash-2'}])
+def test_deferred_teardown_skips_replacement_cluster(monkeypatch, record):
+    # The retained cluster was torn down during the window (cancel or
+    # `sky down`) and a new cluster took its name: the scheduled
+    # teardown resolves by name, so it must verify the identity and
+    # leave the replacement (or the already-gone cluster) alone.
+    cleaned = []
+
+    async def fake_sleep(seconds):  # pylint: disable=unused-argument
+        return None
+
+    async def fake_cleanup(cluster_name):
+        cleaned.append(cluster_name)
+
+    monkeypatch.setattr(controller_module.asyncio, 'sleep', fake_sleep)
+    _mock_extend_autodown(monkeypatch, cluster_hash='hash-1')
+    _mock_cluster_record(monkeypatch, record)
+    controller = _make_controller()
+    controller._cleanup_cluster = fake_cleanup
+    task = task_lib.Task(run='echo hi', job={_FIELD: 60})
+
+    async def run():
+        await controller._keep_cluster_after_error(0,
+                                                   task,
+                                                   'cluster-1',
+                                                   defer_teardown=True)
+        _, teardown_tasks = controller._retention_state()
+        await teardown_tasks['cluster-1']
+
+    asyncio.run(run())
+    assert cleaned == []
+    deadlines, teardown_tasks = controller._retention_state()
+    assert deadlines == {}
+    assert teardown_tasks == {}
+
+
+def test_extend_retention_autodown(monkeypatch):
+    autostop_calls = []
+    _mock_cluster_record(monkeypatch, {
+        'cluster_hash': 'hash-1',
+        'workspace': 'default',
+    })
+    monkeypatch.setattr(controller_module.core,
+                        'autostop',
+                        lambda name, minutes, down=False: autostop_calls.append(
+                            (name, minutes, down)))
+    assert controller_module._extend_retention_autodown('cluster-1',
+                                                        70) == 'hash-1'
+    assert autostop_calls == [('cluster-1', 70, True)]
+
+
+def test_extend_retention_autodown_best_effort(monkeypatch):
+    # A failed extension still returns the cluster identity for the
+    # deferred teardown, and a gone cluster extends nothing.
+    _mock_cluster_record(monkeypatch, {'cluster_hash': 'hash-1'})
+
+    def fail_autostop(*args, **kwargs):  # pylint: disable=unused-argument
+        raise RuntimeError('cluster not up')
+
+    monkeypatch.setattr(controller_module.core, 'autostop', fail_autostop)
+    assert controller_module._extend_retention_autodown('cluster-1',
+                                                        70) == 'hash-1'
+    _mock_cluster_record(monkeypatch, None)
+    assert controller_module._extend_retention_autodown('cluster-1', 70) is None

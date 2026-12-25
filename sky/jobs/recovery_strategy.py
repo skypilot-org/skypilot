@@ -109,16 +109,18 @@ def keep_minutes_after_error(task: 'task_lib.Task') -> int:
 
 
 def autodown_minutes(task: 'task_lib.Task') -> int:
-    """Idle minutes before a job cluster autodowns itself.
+    """Idle autodown minutes for a cluster kept after a failure.
 
-    The base window is the leak guard for a controller that dies before
-    tearing the cluster down. With ``job.keep_minutes_after_error`` set,
-    the window must also cover the debugging retention after a failure:
-    the cluster goes idle as soon as the job exits, so a plain
-    ``_AUTODOWN_MINUTES`` would autodown it mid-window. Adding the
-    retention keeps the fallback bounded (retention + base window) if
-    the controller dies during the window, while a successful job is
-    still torn down immediately by the controller.
+    Clusters launch with the plain ``_AUTODOWN_MINUTES`` leak guard.
+    Only once a task has failed and its cluster is kept for the
+    ``job.keep_minutes_after_error`` debugging window does the
+    controller extend the idle autodown to this value: the cluster
+    goes idle as soon as the job exits, so the plain base window
+    would autodown it mid-window. Adding the retention keeps the
+    fallback bounded (retention + base window) if the controller
+    dies during the window. Extending at launch instead would also
+    keep a successful job-group member's cluster idling (and billing)
+    until the group cleanup, long past the base window.
     """
     return _AUTODOWN_MINUTES + keep_minutes_after_error(task)
 
@@ -1639,13 +1641,17 @@ class StrategyExecutor:
                                         # soon as the job is finished. However,
                                         # in case the controller dies, set
                                         # autodown to try and avoid a resource
-                                        # leak. The window also covers any
+                                        # leak. This is only the base window:
+                                        # a cluster kept for a
                                         # job.keep_minutes_after_error
-                                        # debugging retention, which starts
-                                        # when the cluster goes idle.
+                                        # debugging window gets its autodown
+                                        # extended when the failure happens
+                                        # (see autodown_minutes), so a
+                                        # successful job-group member does
+                                        # not idle past the base window
+                                        # waiting for the group cleanup.
                                         idle_minutes_to_autostop=(
-                                            autodown_minutes(
-                                                self.dag.tasks[0])),
+                                            _AUTODOWN_MINUTES),
                                         down=True,
                                         _is_launched_by_jobs_controller=True,
                                         _file_mounts_blob_id=blob_id,
