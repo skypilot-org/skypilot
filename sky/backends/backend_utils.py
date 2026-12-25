@@ -3305,9 +3305,9 @@ def _update_cluster_status(
     the design of the cluster status and transition, please refer to the
     sky/design_docs/cluster_status.md
 
-    Note: this function is only safe to be called when the caller process is
-    holding the cluster lock, which means no other processes are modifying the
-    cluster.
+    Note: the caller must hold the cluster lock. `sky stop` and `sky down` can
+    take the lock away while this function runs, so every write to the cluster
+    record must pass `expected`.
 
     Returns:
         If the cluster is terminated or does not exist, return None. Otherwise
@@ -3321,9 +3321,12 @@ def _update_cluster_status(
         exceptions.ClusterStatusFetchingError: the cluster status cannot be
           fetched from the cloud provider or there are leaked nodes causing
           the node number larger than expected.
+        exceptions.ClusterRecordChangedError: the cluster was stopped, started
+          or terminated during the update, so the result is out of date.
     """
     handle = record['handle']
     status = record['status']
+    expected = global_user_state.ClusterSnapshot.from_record(record)
     if handle.cluster_yaml is None:
         # Remove cluster from db since this cluster does not have a config file
         # or any other ongoing requests
@@ -3332,8 +3335,11 @@ def _update_cluster_status(
             None,
             global_user_state.CLUSTER_REMOVED_NO_YAML,
             global_user_state.ClusterEventType.STATUS_CHANGE,
-            nop_if_duplicate=True)
-        global_user_state.remove_cluster(cluster_name, terminate=True)
+            nop_if_duplicate=True,
+            expected=expected)
+        global_user_state.remove_cluster(cluster_name,
+                                         terminate=True,
+                                         expected=expected)
         logger.debug(f'Cluster {cluster_name!r} has no YAML file. '
                      'Removing the cluster from cache.')
         return None
@@ -3552,11 +3558,14 @@ def _update_cluster_status(
             status_lib.ClusterStatus.AUTOSTOPPING,
             f'Cluster is {operation_str}.',
             global_user_state.ClusterEventType.STATUS_CHANGE,
-            nop_if_duplicate=True)
+            nop_if_duplicate=True,
+            expected=expected)
         # Use set_cluster_status() to directly update the status in DB
         # instead of add_or_update_cluster() which only supports INIT/UP
         global_user_state.set_cluster_status(
-            cluster_name, status_lib.ClusterStatus.AUTOSTOPPING)
+            cluster_name,
+            status_lib.ClusterStatus.AUTOSTOPPING,
+            expected=expected)
         return global_user_state.get_cluster_from_name(
             cluster_name,
             include_user_info=include_user_info,
@@ -3626,14 +3635,14 @@ def _update_cluster_status(
             status_lib.ClusterStatus.UP,
             'All nodes up; SkyPilot runtime healthy.',
             global_user_state.ClusterEventType.STATUS_CHANGE,
-            nop_if_duplicate=True)
-        global_user_state.add_or_update_cluster(
-            cluster_name,
-            handle,
-            requested_resources=None,
-            ready=True,
-            is_launch=False,
-            existing_cluster_hash=record['cluster_hash'])
+            nop_if_duplicate=True,
+            expected=expected)
+        global_user_state.add_or_update_cluster(cluster_name,
+                                                handle,
+                                                requested_resources=None,
+                                                ready=True,
+                                                is_launch=False,
+                                                expected=expected)
         return global_user_state.get_cluster_from_name(
             cluster_name,
             include_user_info=include_user_info,
@@ -4040,14 +4049,14 @@ def _update_cluster_status(
                 log_message,
                 global_user_state.ClusterEventType.STATUS_CHANGE,
                 nop_if_duplicate=True,
-                duplicate_regex=init_reason_regex)
-        global_user_state.add_or_update_cluster(
-            cluster_name,
-            handle,
-            requested_resources=None,
-            ready=False,
-            is_launch=False,
-            existing_cluster_hash=record['cluster_hash'])
+                duplicate_regex=init_reason_regex,
+                expected=expected)
+        global_user_state.add_or_update_cluster(cluster_name,
+                                                handle,
+                                                requested_resources=None,
+                                                ready=False,
+                                                is_launch=False,
+                                                expected=expected)
         return global_user_state.get_cluster_from_name(
             cluster_name,
             include_user_info=include_user_info,
@@ -4079,7 +4088,8 @@ def _update_cluster_status(
     # or refresh will never redo it.
     if not to_terminate and status == status_lib.ClusterStatus.STOPPED:
         global_user_state.set_cluster_status(cluster_name,
-                                             status_lib.ClusterStatus.STOPPED)
+                                             status_lib.ClusterStatus.STOPPED,
+                                             expected=expected)
         return global_user_state.get_cluster_from_name(
             cluster_name,
             include_user_info=include_user_info,
@@ -4110,7 +4120,8 @@ def _update_cluster_status(
                 reason,
                 global_user_state.ClusterEventType.STATUS_CHANGE,
                 nop_if_duplicate=True,
-                duplicate_regex=_TERMINATED_CLUSTER_EVENT_REGEX)
+                duplicate_regex=_TERMINATED_CLUSTER_EVENT_REGEX,
+                expected=expected)
     else:
         global_user_state.add_cluster_event(
             cluster_name,
@@ -4118,8 +4129,12 @@ def _update_cluster_status(
             'All nodes stopped, cleaning up the cluster.',
             global_user_state.ClusterEventType.STATUS_CHANGE,
             nop_if_duplicate=True,
+            expected=expected,
         )
-    backend.post_teardown_cleanup(handle, terminate=to_terminate, purge=False)
+    backend.post_teardown_cleanup(handle,
+                                  terminate=to_terminate,
+                                  purge=False,
+                                  expected=expected)
     return global_user_state.get_cluster_from_name(
         cluster_name,
         include_user_info=include_user_info,
@@ -4201,6 +4216,19 @@ def refresh_cluster_record(
           the node number larger than expected.
     """
 
+    def update_or_get_changed(
+            record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        try:
+            return _update_cluster_status(cluster_name, record,
+                                          retry_if_missing, include_user_info,
+                                          summary_response)
+        except exceptions.ClusterRecordChangedError as e:
+            logger.debug(f'Dropped the refreshed status: {e}')
+            return global_user_state.get_cluster_from_name(
+                cluster_name,
+                include_user_info=include_user_info,
+                summary_response=summary_response)
+
     ctx = context_lib.get()
     record = global_user_state.get_cluster_from_name(
         cluster_name,
@@ -4231,10 +4259,7 @@ def refresh_cluster_record(
                 return record
 
             if cluster_lock_already_held:
-                return _update_cluster_status(cluster_name, record,
-                                              retry_if_missing,
-                                              include_user_info,
-                                              summary_response)
+                return update_or_get_changed(record)
 
             # Try to acquire the lock so we can fetch the status.
             try:
@@ -4249,10 +4274,7 @@ def refresh_cluster_record(
                             record, force_refresh_statuses):
                         return record
                     # Update and return the cluster status.
-                    return _update_cluster_status(cluster_name, record,
-                                                  retry_if_missing,
-                                                  include_user_info,
-                                                  summary_response)
+                    return update_or_get_changed(record)
 
             except locks.LockTimeout:
                 # lock.acquire() will throw a Timeout exception if the lock is not
