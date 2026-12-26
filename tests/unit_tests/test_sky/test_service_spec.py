@@ -7,6 +7,18 @@ from sky.serve import constants as serve_constants
 from sky.serve import service_spec
 
 
+@pytest.mark.parametrize('post_data', ['["secret"]', '"secret"', '42'])
+def test_readiness_spec_redacts_non_object_post_data(post_data):
+    spec = service_spec.SkyServiceSpec.from_yaml_config({
+        'readiness_probe': {
+            'path': '/health',
+            'post_data': post_data,
+        },
+        'replicas': 1,
+    })
+    assert spec.probe_str() == 'POST /health <redacted>'
+
+
 class TestPoolConfiguration:
     """Test pool configuration validation in SkyServiceSpec."""
 

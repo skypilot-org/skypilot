@@ -19,7 +19,7 @@ SkyServe is SkyPilot's model serving library. SkyServe takes an existing serving
 framework and deploys it across one or more regions or clouds.
 
 .. warning::
-   
+
    SkyServe is currently in **beta**. It is well-suited for internal serving use cases (R&D, batch inference) but is not recommended for external/production serving. Expect rough edges.
 
 .. * Serve on scarce resources (e.g., A100; spot) with **reduced costs and increased availability**

@@ -6,6 +6,8 @@ import contextvars
 import dataclasses
 import datetime
 import enum
+import json
+import logging
 import os
 import pathlib
 import pickle
@@ -16,7 +18,9 @@ import time
 import traceback
 import typing
 from typing import (Any, Callable, DefaultDict, Deque, Dict, Iterator, List,
-                    Optional, Set, TextIO, Tuple, Type, Union)
+                    Mapping, Optional, Set, TextIO, Tuple, Type, Union)
+from urllib.parse import urlsplit
+from urllib.parse import urlunsplit
 import uuid
 
 import colorama
@@ -33,6 +37,7 @@ from sky.jobs import state as managed_job_state
 from sky.serve import constants
 from sky.serve import serve_state
 from sky.serve import spot_placer
+from sky.server import common as server_common
 from sky.skylet import constants as skylet_constants
 from sky.skylet import job_lib
 from sky.utils import annotations
@@ -59,6 +64,88 @@ else:
     requests = adaptors_common.LazyImport('requests')
 
 logger = sky_logging.init_logger(__name__)
+
+_REDACTED = '<redacted>'
+_HTTP_URL_PATTERN = re.compile(r'https?://[^\s\'\"]+')
+_ACCESS_LOG_REQUEST_PATTERN = re.compile(
+    r'(?P<method>[A-Z]+) (?P<target>\S+)(?P<protocol> HTTP/\S+)')
+
+
+def redact_field_values(fields: Mapping[str, Any]) -> Dict[str, Any]:
+    """Redact nonempty request field values."""
+    return {
+        key: '' if value == '' else _REDACTED for key, value in fields.items()
+    }
+
+
+def format_redacted_post_data(post_data: Any) -> str:
+    """Format readiness POST data without exposing its values."""
+    try:
+        if post_data is None:
+            return 'None'
+        if isinstance(post_data, dict):
+            return json.dumps(redact_field_values(post_data))
+        # A JSON string in the service YAML can decode to a scalar or array.
+        return _REDACTED
+    except Exception:  # pylint: disable=broad-except
+        return _REDACTED
+
+
+def redact_urls(text: str) -> str:
+    """Remove query strings and fragments from HTTP URLs in text.
+
+    This is used for exception messages, which can contain an httpx request
+    URL even when the request itself was not logged.
+    """
+
+    def _redact_url(match: re.Match[str]) -> str:
+        url = match.group(0)
+        suffix = ''
+        while url and url[-1] in '.,;:!?)]}':
+            suffix = url[-1] + suffix
+            url = url[:-1]
+        url = server_common.redact_url_password(url)
+        parsed = urlsplit(url)
+        redacted = urlunsplit(
+            (parsed.scheme, parsed.netloc, parsed.path, '', ''))
+        return redacted + suffix
+
+    try:
+        return _HTTP_URL_PATTERN.sub(_redact_url, text)
+    except Exception:  # pylint: disable=broad-except
+        return _REDACTED
+
+
+def redact_url_target(target: str) -> str:
+    """Redact query parameter values and remove fragments from a target."""
+    try:
+        parsed = urlsplit(target)
+        redacted_query = '&'.join(
+            (f'{param.split("=", 1)[0]}={_REDACTED}'
+             if '=' in param and param.split('=', 1)[1] else param)
+            for param in parsed.query.split('&'))
+        return urlunsplit(
+            (parsed.scheme, parsed.netloc, parsed.path, redacted_query, ''))
+    except Exception:  # pylint: disable=broad-except
+        return _REDACTED
+
+
+class UvicornAccessLogFilter(logging.Filter):
+    """Redact query values in Uvicorn access-log request lines."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+            sanitized, count = _ACCESS_LOG_REQUEST_PATTERN.subn(
+                lambda match: (f'{match.group("method")} '
+                               f'{redact_url_target(match.group("target"))}'
+                               f'{match.group("protocol")}'), message)
+            record.msg = sanitized if count else _REDACTED
+        except Exception:  # pylint: disable=broad-except
+            record.msg = _REDACTED
+        record.args = ()
+        return True
+
 
 # Retry settings for cross-pod controller HTTP calls. The DB row update of
 # `controller_ip` is atomic w.r.t. controller readiness (sky.serve.service

@@ -501,12 +501,17 @@ class SkyServiceSpec:
         return config
 
     def probe_str(self):
+        path = serve_utils.redact_url_target(self.readiness_path)
         if self.post_data is None:
-            method = f'GET {self.readiness_path}'
+            method = f'GET {path}'
         else:
-            method = f'POST {self.readiness_path} {json.dumps(self.post_data)}'
-        headers = ('' if self.readiness_headers is None else
-                   ' with custom headers')
+            post_data = serve_utils.format_redacted_post_data(self.post_data)
+            method = f'POST {path} {post_data}'
+        headers = ''
+        if self.readiness_headers is not None:
+            redacted_headers = serve_utils.redact_field_values(
+                self.readiness_headers)
+            headers = f' with headers {redacted_headers}'
         return f'{method}{headers}'
 
     def spot_policy_str(self) -> str:
