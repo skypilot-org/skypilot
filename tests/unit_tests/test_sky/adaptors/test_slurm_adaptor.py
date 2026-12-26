@@ -189,6 +189,85 @@ class TestRunCommand:
         assert mock_run.call_args.kwargs['timeout'] == 9
 
 
+class TestJobNodesPoweringUp:
+    """get_job_nodes_powering_up(): job nodes not up yet (power saving)."""
+
+    @staticmethod
+    def _client():
+        return slurm.SlurmClient(ssh_host='localhost',
+                                 ssh_port=22,
+                                 ssh_user='root',
+                                 ssh_key=None)
+
+    @staticmethod
+    def _node(name, state):
+        return (f'NodeName={name} Arch=x86_64 CoresPerSocket=1\n'
+                f'   NodeAddr={name} NodeHostName={name}\n'
+                f'   State={state} ThreadsPerCore=1\n'
+                '   Reason=power save [root@2026-01-01T00:00:00]\n')
+
+    @pytest.mark.parametrize('states,expected', [
+        ({
+            'n1': 'ALLOCATED+CLOUD+POWERING_UP'
+        }, ['n1']),
+        ({
+            'n1': 'ALLOCATED+CLOUD+POWERED_DOWN'
+        }, ['n1']),
+        ({
+            'n1': 'ALLOCATED'
+        }, []),
+        ({
+            'n1': 'MIXED+CLOUD'
+        }, []),
+        ({
+            'n1': 'ALLOCATED+CLOUD',
+            'n2': 'ALLOCATED+CLOUD+POWERING_UP',
+            'n3': 'ALLOCATED+CLOUD+POWERED_DOWN'
+        }, ['n2', 'n3']),
+    ])
+    def test_reports_nodes_not_up(self, states, expected):
+        client = self._client()
+        stdout = ''.join(self._node(n, s) for n, s in states.items())
+        with mock.patch.object(client,
+                               '_run_slurm_cmd',
+                               return_value=(0, stdout, '')) as run:
+            assert client.get_job_nodes_powering_up('7') == expected
+        assert '--jobs 7' in run.call_args[0][0]
+
+    @pytest.mark.parametrize(
+        'state,not_up',
+        [
+            # Slurm < 21.08: +POWER when powered down, '#' while booting.
+            ('IDLE+CLOUD+POWER', True),
+            ('ALLOCATED#+CLOUD', True),
+            ('MIXED#', True),
+            # Powering down is not "not up yet": Slurm schedules no job on it.
+            ('IDLE+CLOUD+POWERING_DOWN', False),
+        ])
+    def test_other_state_names(self, state, not_up):
+        client = self._client()
+        with mock.patch.object(client,
+                               '_run_slurm_cmd',
+                               return_value=(0, self._node('n1', state), '')):
+            assert client.get_job_nodes_powering_up('7') == (['n1']
+                                                             if not_up else [])
+
+    def test_no_nodes(self):
+        client = self._client()
+        with mock.patch.object(client,
+                               '_run_slurm_cmd',
+                               return_value=(0, '', '')):
+            assert not client.get_job_nodes_powering_up('7')
+
+    def test_command_failure_raises(self):
+        client = self._client()
+        with mock.patch.object(client,
+                               '_run_slurm_cmd',
+                               return_value=(1, '', 'error')):
+            with pytest.raises(exceptions.CommandError):
+                client.get_job_nodes_powering_up('7')
+
+
 class TestJobSteps:
     """Tests for querying and signalling Slurm job steps."""
 
