@@ -131,6 +131,19 @@ class _Env:
         return mock.patch('sky.dag.Dag.validate', side_effect=_record)
 
 
+@pytest.fixture(autouse=True)
+def clear_endpoint():
+    """The `/validate` endpoint a test records does not outlive the test.
+
+    `_Env.validate` records it in the context that every test in this worker
+    process runs in, so without the reset a later test that expects no
+    recorded endpoint finds `/validate`.
+    """
+    token = workspace_access._request_endpoint.set(None)  # pylint: disable=protected-access
+    yield
+    workspace_access._request_endpoint.reset(token)  # pylint: disable=protected-access
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path))
