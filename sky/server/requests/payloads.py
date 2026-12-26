@@ -70,6 +70,8 @@ EXTERNAL_LOCAL_ENV_VARS = [
     'GOOGLE_APPLICATION_CREDENTIALS',
     # Allow overriding the kubeconfig.
     'KUBECONFIG',
+    # Allow overriding the EverXCloud API key.
+    'EVERXCLOUD_API_KEY',
 ]
 
 

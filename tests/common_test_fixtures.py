@@ -22,6 +22,7 @@ from sky import sky_logging
 from sky import skypilot_config
 from sky.adaptors import kubernetes as kubernetes_adaptor
 from sky.backends.cloud_vm_ray_backend import CloudVmRayBackend
+from sky.catalog import everxcloud_catalog
 from sky.catalog import vsphere_catalog
 from sky.provision import common as provision_common
 from sky.provision.aws import config as aws_config
@@ -248,6 +249,11 @@ def enable_all_clouds(monkeypatch, request, mock_client_requests):
     # VSphere catalog mock
     monkeypatch.setattr(vsphere_catalog, '_LOCAL_CATALOG',
                         'tests/default_vsphere_vms.csv')
+
+    # EverXCloud catalog mock: the hosted catalog may be unpublished or
+    # unreachable from CI, which would leave EverXCloud with no offerings.
+    monkeypatch.setattr(everxcloud_catalog, '_df',
+                        pd.read_csv('tests/default_everxcloud_vms.csv'))
 
     # Mock quota checking for enabled clouds
     for cloud in enabled_clouds:
