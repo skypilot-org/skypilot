@@ -1,0 +1,49 @@
+# Serve a CQ 4-bit base model and every GCMP adapter in ./adapters behind one
+# OpenAI-compatible endpoint (vLLM). Each request picks its adapter by name.
+#
+# Usage:
+#   sky launch -c tml-serve serve.sky.yaml      # one machine
+#   sky serve up -n tml serve.sky.yaml          # a service with autoscaling
+#
+# ./adapters holds one sub-folder per adapter, e.g. ./adapters/my-adapter/.
+
+service:
+  readiness_probe:
+    path: /health
+    initial_delay_seconds: 1800
+  replicas: 1
+
+resources:
+  accelerators: {A40:1, L40S:1, A100-80GB:1, H100:1}
+  image_id: docker:thousandml/training-factory:latest
+  disk_size: 100
+  ports: 8000
+
+envs:
+  MODEL: thousandml/Qwen3-8B-CQ-4bit   # the same base the adapters were trained on
+  HF_HUB_ENABLE_HF_TRANSFER: 1
+
+
+file_mounts:
+  /adapters: ./adapters
+
+run: |
+  set -euo pipefail
+  hf download "$MODEL" --local-dir /models/base
+  # name=path for every adapter folder: requests use "model": "<name>"
+  ADAPTERS=""
+  for d in /adapters/*/; do
+    [ -f "$d/adapter_config.json" ] && ADAPTERS="$ADAPTERS$(basename "$d")=${d%/},"
+  done
+  export CQ_GCMP_ADAPTERS="${ADAPTERS%,}"
+  echo "adapters: $CQ_GCMP_ADAPTERS"
+  # Per-request adapter selection runs on vLLM's V1 model runner.
+  export VLLM_USE_V2_MODEL_RUNNER=0
+  # Optional: require a key with --secret VLLM_API_KEY=...
+  AUTH_ARGS=()
+  if [ -n "${VLLM_API_KEY:-}" ]; then AUTH_ARGS=(--api-key "$VLLM_API_KEY"); fi
+  vllm serve /models/base --quantization cq "${AUTH_ARGS[@]}" \
+    --host 0.0.0.0 --port 8000 \
+    --served-model-name base \
+    --max-model-len 8192 \
+    --gpu-memory-utilization 0.85
