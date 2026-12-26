@@ -507,6 +507,7 @@ class RequestRateAutoscaler(_AutoscalerWithHysteresis):
             str, float]]] = spec.target_qps_per_replica
         self.qps_window_size: int = constants.AUTOSCALER_QPS_WINDOW_SIZE_SECONDS
         self.request_timestamps: List[float] = []
+        self._inflight_requests = 0
 
     def _calculate_target_num_replicas(self) -> int:
         if self.target_qps_per_replica is None:
@@ -542,6 +543,8 @@ class RequestRateAutoscaler(_AutoscalerWithHysteresis):
             'timestamps': [timestamp1 (float), timestamp2 (float), ...]
         }
         """
+        self._inflight_requests = request_aggregator_info.get(
+            'inflight_requests', 0)
         self.request_timestamps.extend(
             request_aggregator_info.get('timestamps', []))
         current_time = time.time()
@@ -550,6 +553,26 @@ class RequestRateAutoscaler(_AutoscalerWithHysteresis):
         self.request_timestamps = self.request_timestamps[index:]
         logger.info(f'Num of requests in the last {self.qps_window_size} '
                     f'seconds: {len(self.request_timestamps)}')
+
+    def _select_outdated_replicas_to_scale_down(
+        self,
+        replica_infos: List['replica_managers.ReplicaInfo'],
+        active_versions: List[int],
+    ) -> List[int]:
+        # With a zero target there will be no ready replacement to trigger
+        # blue-green cutover. Protect streams that outlive the QPS window
+        # and arrivals that can still raise the target in this cycle.
+        if (self.update_mode == serve_utils.UpdateMode.BLUE_GREEN and
+                self.get_final_target_num_replicas() == 0 and
+                self._inflight_requests == 0 and
+            (self.max_replicas == 0 or not self.request_timestamps)):
+            return [
+                info.replica_id
+                for info in replica_infos
+                if info.version < self.latest_version and not info.is_terminal
+            ]
+        return super()._select_outdated_replicas_to_scale_down(
+            replica_infos, active_versions)
 
     def _generate_scaling_decisions(
         self,
@@ -602,9 +625,11 @@ class RequestRateAutoscaler(_AutoscalerWithHysteresis):
     def _dump_dynamic_states(self) -> Dict[str, Any]:
         return {
             'request_timestamps': self.request_timestamps,
+            'inflight_requests': self._inflight_requests,
         }
 
     def _load_dynamic_states(self, dynamic_states: Dict[str, Any]) -> None:
+        self._inflight_requests = dynamic_states.pop('inflight_requests', 0)
         if 'request_timestamps' in dynamic_states:
             self.request_timestamps = dynamic_states.pop('request_timestamps')
         if dynamic_states:

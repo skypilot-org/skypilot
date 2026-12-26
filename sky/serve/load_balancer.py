@@ -101,6 +101,8 @@ class SkyServeLoadBalancer:
         self._tls_credential: Optional[serve_utils.TLSCredential] = (
             tls_credential)
         self._stream_timeout_seconds: int = stream_timeout_seconds
+        # Streams stay active across syncs until response cleanup.
+        self._inflight_requests = 0
         # TODO(tian): httpx.Client has a resource limit of 100 max connections
         # for each client. We should wait for feedback on the best max
         # connections.
@@ -126,8 +128,10 @@ class SkyServeLoadBalancer:
                 async with session.post(
                         self._controller_url + '/controller/load_balancer_sync',
                         json={
-                            'request_aggregator':
-                                self._request_aggregator.to_dict()
+                            'request_aggregator': {
+                                **self._request_aggregator.to_dict(),
+                                'inflight_requests': self._inflight_requests,
+                            }
                         },
                         timeout=aiohttp.ClientTimeout(5),
                 ) as response:
@@ -144,8 +148,11 @@ class SkyServeLoadBalancer:
             else:
                 logger.info(f'Available Replica URLs: {ready_replica_urls}')
                 with self._client_pool_lock:
+                    # Keep the clients for draining replicas until the
+                    # controller retires them, but route no new traffic.
                     self._load_balancing_policy.set_ready_replicas(
-                        ready_replica_urls)
+                        [] if response_json.get('draining'
+                                               ) else ready_replica_urls)
                     # Set replica info for instance-aware policies
                     if isinstance(self._load_balancing_policy,
                                   lb_policies.InstanceAwareLeastLoadPolicy):
@@ -203,6 +210,7 @@ class SkyServeLoadBalancer:
         try:
             release_load = self._load_balancing_policy.begin_request(
                 url, request)
+            self._inflight_requests += 1
             # We defer the get of the client here on purpose, for case when the
             # replica is ready in `_proxy_with_retries` but refreshed before
             # entering this function. In that case we will return an error here
@@ -230,6 +238,7 @@ class SkyServeLoadBalancer:
                     logger.exception(
                         f'Error closing proxied response to {url}.')
                 finally:
+                    self._inflight_requests -= 1
                     release_load()
 
             assert release_load is not None
@@ -252,6 +261,7 @@ class SkyServeLoadBalancer:
             # replica disappearing from the client pool between selection and
             # proxying.
             if release_load is not None:
+                self._inflight_requests -= 1
                 release_load()  # pylint: disable=not-callable
 
     async def _proxy_with_retries(

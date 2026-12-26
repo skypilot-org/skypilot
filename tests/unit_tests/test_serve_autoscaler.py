@@ -2,9 +2,14 @@
 import unittest
 from unittest import mock
 
+import httpx
+import pytest
+
 from sky.serve import autoscalers
+from sky.serve import controller
 from sky.serve import replica_managers
 from sky.serve import serve_state
+from sky.serve import serve_utils
 from sky.serve import service_spec
 
 
@@ -192,6 +197,87 @@ class TestAutoscalerOnRecoveredVersion(unittest.TestCase):
         self.assertEqual(
             autoscaler.generate_scaling_decisions(replicas,
                                                   active_versions=[3]), [])
+
+
+@pytest.mark.parametrize('active_versions', [[1], []])
+def test_blue_green_scale_to_zero_drains_old_replicas(active_versions):
+    scaler = autoscalers.Autoscaler.from_spec('svc', _fixed_spec(1))
+    scaler.update_version(2, _fixed_spec(0), serve_utils.UpdateMode.BLUE_GREEN)
+    decisions = scaler.generate_scaling_decisions([_ready_replica(1, 1)],
+                                                  active_versions)
+    assert decisions == [
+        autoscalers.AutoscalerDecision(
+            autoscalers.AutoscalerDecisionOperator.SCALE_DOWN, 1)
+    ]
+
+
+def test_blue_green_preserves_stream_after_qps_window():
+    spec = _fixed_spec(1).copy(dynamic_ondemand_fallback=True)
+    before = autoscalers.Autoscaler.from_spec('svc', spec)
+    before.collect_request_information({
+        'timestamps': [1.0],
+        'inflight_requests': 1
+    })
+    assert not before.request_timestamps
+
+    updated = _fixed_spec(0).copy(max_replicas=2)
+    scaler = autoscalers.Autoscaler.from_spec('svc', updated)
+    scaler.load_dynamic_states(before.dump_dynamic_states())
+    scaler.update_version(2, updated, serve_utils.UpdateMode.BLUE_GREEN)
+    replicas = [_ready_replica(1, 1)]
+    assert scaler.generate_scaling_decisions(replicas, [1]) == []
+
+    scaler.collect_request_information({
+        'timestamps': [],
+        'inflight_requests': 0
+    })
+    assert scaler.generate_scaling_decisions(replicas, [1]) == [
+        autoscalers.AutoscalerDecision(
+            autoscalers.AutoscalerDecisionOperator.SCALE_DOWN, 1)
+    ]
+
+
+def test_blue_green_new_traffic_keeps_old_replicas_until_cutover():
+    scaler = autoscalers.Autoscaler.from_spec('svc', _fixed_spec(1))
+    scaler.update_version(2,
+                          _fixed_spec(0).copy(max_replicas=2),
+                          serve_utils.UpdateMode.BLUE_GREEN)
+    scaler.request_timestamps = [1.0]
+    decisions = scaler.generate_scaling_decisions([_ready_replica(1, 1)], [1])
+    assert decisions == [
+        autoscalers.AutoscalerDecision(
+            autoscalers.AutoscalerDecisionOperator.SCALE_UP, None)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_disabling_fallback_switches_to_request_rate_autoscaler(tmp_path):
+    spec = _fixed_spec(1).copy(dynamic_ondemand_fallback=True)
+    with mock.patch.object(replica_managers, 'SkyPilotReplicaManager'):
+        server = controller.SkyServeController('svc', spec, 1, 'localhost', 0)
+    server._autoscaler.request_timestamps = [1.0]
+    # Register the controller routes without starting its thread or HTTP server.
+    with mock.patch.object(controller, 'threading'), mock.patch.object(
+            controller.uvicorn, 'run'):
+        server.run()
+
+    yaml_path = tmp_path / 'service.yaml'
+    yaml_path.write_text(
+        'service:\n  readiness_probe: /health\n  replicas: 1\n')
+    with mock.patch.object(controller.serve_utils,
+                           'generate_task_yaml_file_name',
+                           return_value=yaml_path), mock.patch.object(
+                               serve_state, 'add_or_update_version'):
+        transport = httpx.ASGITransport(app=server._app)
+        async with httpx.AsyncClient(transport=transport,
+                                     base_url='http://controller') as client:
+            response = await client.post('/controller/update_service',
+                                         json={'version': 2})
+
+    assert response.status_code == 200, response.text
+    assert type(server._autoscaler) is autoscalers.RequestRateAutoscaler
+    assert server._autoscaler.latest_version == 2
+    assert server._autoscaler.request_timestamps == [1.0]
 
 
 if __name__ == '__main__':
