@@ -730,11 +730,16 @@ class InstanceAwareRequestRateAutoscaler(RequestRateAutoscaler):
 
                 raw_target_num = 0
                 qps_sum = 0.0
-                for qps in ready_target_qps_list:
-                    raw_target_num += 1
-                    qps_sum += qps
-                    if qps_sum > num_requests_per_second:
-                        break
+                # With no traffic, no replica is needed; the clip below
+                # keeps min_replicas. Without this check the loop always
+                # counts at least one replica, so min_replicas: 0 never
+                # scales to zero.
+                if num_requests_per_second > 0:
+                    for qps in ready_target_qps_list:
+                        raw_target_num += 1
+                        qps_sum += qps
+                        if qps_sum > num_requests_per_second:
+                            break
 
                 target_num_replicas = self._clip_target_num_replicas(
                     raw_target_num)
@@ -745,9 +750,11 @@ class InstanceAwareRequestRateAutoscaler(RequestRateAutoscaler):
                     f'{ready_target_qps_list}, '
                     f'target replicas: {target_num_replicas}')
         else:
-            # no replica is ready; use the normal min_replicas
+            # No replica is ready; use the normal min_replicas, but keep at
+            # least one replica while there is traffic. Otherwise a service
+            # with min_replicas: 0 never wakes up after scaling to zero.
             target_num_replicas = self._clip_target_num_replicas(
-                self.min_replicas)
+                max(self.min_replicas, 1 if num_requests_per_second > 0 else 0))
             logger.info(f'Instance-aware autoscaling: no replica QPS available,'
                         f' target replicas: {target_num_replicas}')
 
