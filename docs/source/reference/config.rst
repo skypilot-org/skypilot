@@ -173,6 +173,7 @@ Below is the configuration syntax and some example values. See detailed explanat
     :ref:`gpu_partition_map <config-yaml-slurm-gpu-partition-map>`:
       H100: h100-partition
     :ref:`cpu_partition <config-yaml-slurm-cpu-partition>`: cpu-batch
+    :ref:`submit_held <config-yaml-slurm-submit-held>`: true
     :ref:`container_mounts <config-yaml-slurm-container-mounts>`:
       /datasets: /shared/datasets
     :ref:`quota <config-yaml-slurm-quota>`:
@@ -3096,6 +3097,41 @@ Example:
 using the ``config:`` block in a task YAML. Per-cluster values override
 global values.
 
+.. _config-yaml-slurm-submit-held:
+
+``slurm.submit_held``
+~~~~~~~~~~~~~~~~~~~~~
+
+Whether to submit a cluster's Slurm job held and release it only after its
+shape is verified (optional).
+
+SkyPilot submits the job with ``sbatch --hold``, checks the CPUs and nodes
+Slurm kept against the request, and then runs ``scontrol release``. Some
+sites' ``job_submit`` plugins reject any user modification of a pending job,
+including release; on such a cluster set this to ``false``. The job is then
+submitted without ``--hold`` and its shape is checked as soon as it is
+submitted; a job Slurm changed is cancelled (it may have started briefly).
+A job that a later launch reuses, e.g. ``sky start`` after an interrupted
+launch, is checked the same way before it is used.
+
+Set this in the API server's config. It cannot be set from a client's
+config: a client does not send it, and the API server ignores it.
+
+Default: ``true``.
+
+Example:
+
+.. code-block:: yaml
+
+  slurm:
+    cluster_configs:
+      mycluster:
+        submit_held: false
+
+``submit_held`` can also be set per-cluster using
+:ref:`cluster_configs <config-yaml-slurm-cluster-configs>`. Per-cluster
+values override global values.
+
 .. _config-yaml-slurm-container-mounts:
 
 ``slurm.container_mounts``
@@ -3213,6 +3249,10 @@ Supported fields:
 
 - ``cpu_partition``:
   :ref:`CPU partition <config-yaml-slurm-cpu-partition>` override at the
+  cluster level. Per-cluster values override the global value.
+
+- ``submit_held``:
+  :ref:`Held submission <config-yaml-slurm-submit-held>` override at the
   cluster level. Per-cluster values override the global value.
 
 - ``container_mounts``:

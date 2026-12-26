@@ -2550,6 +2550,9 @@ def get_config_schema():
                 'submit_as_user': {
                     'type': 'boolean',
                 },
+                'submit_held': {
+                    'type': 'boolean',
+                },
                 'username_map': (_SLURM_USERNAME_MAP_SCHEMA),
                 'pricing': _PRICING_SCHEMA,
                 'sbatch_options': _SBATCH_OPTIONS_SCHEMA,
@@ -2647,6 +2650,9 @@ def get_config_schema():
                             'gpu_partition_map': _GPU_PARTITION_MAP_SCHEMA,
                             'cpu_partition': {
                                 'type': 'string',
+                            },
+                            'submit_held': {
+                                'type': 'boolean',
                             },
                             'container_mounts': _CONTAINER_MOUNTS_SCHEMA,
                             'partition_configs': {

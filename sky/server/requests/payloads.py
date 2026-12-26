@@ -130,6 +130,11 @@ def get_override_skypilot_config_from_client() -> Dict[str, Any]:
     # Remove the admin policy, as the policy has been applied on the client
     # side.
     config.pop_nested(('admin_policy',), default_value=None)
+    # Server-side only (SKIPPED_CLIENT_OVERRIDE_KEYS), and newer than some
+    # servers a client may reach: their config schema would reject the
+    # request. Its per-cluster form is under slurm.cluster_configs, which
+    # every server already ignores from clients.
+    config.pop_nested(('slurm', 'submit_held'), default_value=None)
     return config
 
 
