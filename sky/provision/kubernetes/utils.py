@@ -7771,6 +7771,16 @@ def get_pod_primary_container(
     return containers[0]
 
 
+def _status_resource_request(quantity: Optional[str],
+                             divisor: float = 1) -> Optional[Union[int, float]]:
+    """Parse a pod request, leaving zero or absent values unset for Resources."""
+    # Kubernetes distinguishes decimal (M) and binary (Mi) quantities.
+    value = float(kubernetes.parse_quantity(quantity or '0')) / divisor
+    if value == 0:
+        return None
+    return int(value) if value.is_integer() else value
+
+
 def process_skypilot_pods(
     pods: List[Any],
     context: Optional[str] = None
@@ -7812,11 +7822,8 @@ def process_skypilot_pods(
             resources = getattr(primary_container, 'resources', None)
             requests = getattr(resources, 'requests',
                                None) if resources else None
-            cpu_request = parse_cpu_or_gpu_resource(
-                (requests.get('cpu', '0') if requests is not None else '0'))
-            memory_request = parse_memory_resource(
-                (requests.get('memory', '0') if requests is not None else '0'),
-                unit='G')
+            cpu_request = requests.get('cpu') if requests else None
+            memory_request = requests.get('memory') if requests else None
             gpu_count = parse_cpu_or_gpu_resource(
                 (requests.get(get_gpu_resource_key(context), '0')
                  if requests is not None else '0'))
@@ -7845,8 +7852,9 @@ def process_skypilot_pods(
 
             resources = resources_lib.Resources(
                 cloud=clouds.Kubernetes(),
-                cpus=int(cpu_request),
-                memory=int(memory_request),
+                cpus=_status_resource_request(cpu_request),
+                memory=_status_resource_request(memory_request,
+                                                divisor=MEMORY_SIZE_UNITS['G']),
                 accelerators=(f'{gpu_name}:{gpu_count}'
                               if gpu_count > 0 else None))
             if pod.status.phase == 'Pending':
