@@ -15,19 +15,38 @@ import pytest
 from sky.backends import wheel_utils
 from sky.skylet import constants
 
+# Resolved at import, before any test redirects the cache, so every
+# pytest-xdist worker locks the same file.
+_REAL_BUILD_TESTS_LOCK = wheel_utils.WHEEL_DIR.parent / '.wheel_tests_lock'
+
 
 @pytest.fixture
-def real_wheel_cache():
-    """Gives a test the real wheel cache and source tree to itself.
+def real_wheel_cache(tmp_path, monkeypatch):
+    """Gives a test that really builds the wheel a cache of its own.
 
-    The tests that use it delete and rebuild ``wheel_utils.WHEEL_DIR`` and bump
-    source mtimes. pytest-xdist workers share both, so without this lock one
-    worker's build can refresh the cache between another worker's mtime bump
-    and its rebuild, and that test then counts no build at all.
+    Any dry-run launch in another pytest-xdist worker builds into the default
+    cache. A test that bumps a source mtime and then counts rebuilds there can
+    find the cache refreshed by that worker in between, and count no build at
+    all. So the test gets a private runtime dir, cache, cache lock and temp
+    dir, in this process and in the subprocesses it starts.
+
+    The tests that use this fixture also bump mtimes in the source tree, which
+    the workers share, so they take a lock and run one at a time.
     """
-    lock_path = wheel_utils.WHEEL_DIR.parent / '.wheel_tests_lock'
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with filelock.FileLock(str(lock_path)):
+    runtime_dir = tmp_path / 'runtime'
+    wheel_dir = runtime_dir / '.sky' / 'wheels'
+    wheel_dir.parent.mkdir(parents=True)
+    temp_dir = tmp_path / 'tmp'
+    temp_dir.mkdir()
+    # Subprocesses resolve the same paths from the environment.
+    monkeypatch.setenv(constants.SKY_RUNTIME_DIR_ENV_VAR_KEY, str(runtime_dir))
+    monkeypatch.setenv('TMPDIR', str(temp_dir))
+    monkeypatch.setattr(wheel_utils, 'WHEEL_DIR', wheel_dir)
+    monkeypatch.setattr(wheel_utils, '_WHEEL_LOCK_PATH',
+                        wheel_dir.parent / '.wheels_lock')
+    monkeypatch.setattr(tempfile, 'tempdir', str(temp_dir))
+    _REAL_BUILD_TESTS_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with filelock.FileLock(str(_REAL_BUILD_TESTS_LOCK)):
         yield
 
 
