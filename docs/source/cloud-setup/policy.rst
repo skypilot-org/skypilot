@@ -50,8 +50,13 @@ Install the example policy package:
 .. code-block:: bash
 
     git clone https://github.com/skypilot-org/skypilot.git
-    cd skypilot
-    pip install examples/admin_policy/example_policy
+    pip install ./skypilot/examples/admin_policy/example_policy
+
+.. note::
+
+    Install from outside the clone, and do not start the API server from inside
+    it: Python would import ``sky`` from the clone instead of the installed
+    package, and the clone has no built dashboard.
 
 Then, set the :ref:`admin_policy <config-yaml-admin-policy>` field in :ref:`the SkyPilot config <config-yaml>` to use an example policy.
 
@@ -375,8 +380,7 @@ We have provided a few example policies in `examples/admin_policy/example_policy
 .. code-block:: bash
 
     git clone https://github.com/skypilot-org/skypilot.git
-    cd skypilot
-    pip install examples/admin_policy/example_policy
+    pip install ./skypilot/examples/admin_policy/example_policy
 
 Reject all tasks
 ~~~~~~~~~~~~~~~~
