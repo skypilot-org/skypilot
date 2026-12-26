@@ -121,6 +121,33 @@ class TestCanonicalizeAcceleratorName:
             accelerator_registry.canonicalize_accelerator_name(
                 'h100-80gb', MockCloud('Kubernetes'))
 
+    @pytest.mark.usefixtures('setup_mocks')
+    @pytest.mark.parametrize('cloud', [None, MockCloud('Kubernetes')])
+    @mock.patch('sky.catalog.kubernetes_catalog.list_accelerator_parents')
+    @mock.patch('sky.catalog.list_accelerators')
+    def test_kubernetes_case_insensitive_exact_match(self, mock_list_accel,
+                                                     mock_parents, cloud):
+        mock_list_accel.return_value = {'LabGPU-Pro': {}, 'LabGPU': {}}
+
+        result = accelerator_registry.canonicalize_accelerator_name(
+            'labgpu', cloud)
+
+        assert result == 'LabGPU'
+        mock_parents.assert_not_called()
+
+    @pytest.mark.usefixtures('setup_mocks')
+    @mock.patch('sky.catalog.kubernetes_catalog.list_accelerator_parents',
+                return_value=set())
+    @mock.patch('sky.catalog.list_accelerators')
+    def test_kubernetes_case_collision(self, mock_list_accel, mock_parents):
+        mock_list_accel.return_value = {'LabGPU': {}, 'LABGPU': {}}
+        cloud = MockCloud('Kubernetes')
+        assert accelerator_registry.canonicalize_accelerator_name(
+            'LABGPU', cloud) == 'LABGPU'
+        mock_parents.assert_not_called()
+        with pytest.raises(ValueError, match='is ambiguous'):
+            accelerator_registry.canonicalize_accelerator_name('labgpu', cloud)
+
     @mock.patch('sky.catalog.list_accelerators')
     def test_kubernetes_lookup_called_when_not_found(self, mock_list_accel,
                                                      setup_mocks):

@@ -119,6 +119,11 @@ def canonicalize_accelerator_name(accelerator: str,
         names = list(searched.keys())
         if accelerator in names:
             return accelerator
+        exact_matches = [
+            name for name in names if name.lower() == accelerator.lower()
+        ]
+        if len(exact_matches) == 1:
+            return exact_matches[0]
         if names:
             # The listed names may be parts of the requested accelerator,
             # e.g., its MIG slices, which a fractional count of it requests.
