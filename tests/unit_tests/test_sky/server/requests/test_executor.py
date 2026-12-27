@@ -5,6 +5,7 @@ import contextvars
 import functools
 import gc
 import json
+import multiprocessing
 import os
 import pathlib
 import pickle
@@ -14,7 +15,7 @@ import sys
 import textwrap
 import threading
 import time
-from typing import List, Optional
+from typing import Dict, List, Optional
 from unittest import mock
 import uuid
 import weakref
@@ -4613,6 +4614,88 @@ _BLAS_THREAD_ENV_VARS = (
     'NUMEXPR_MAX_THREADS',
 )
 _ALL_BLAS_THREAD_ENV_VARS = (*_BLAS_THREAD_ENV_VARS, 'GOTO_NUM_THREADS')
+_ISOLATED_SKYPILOT_ENV_VARS = (
+    'SKYPILOT_SERVER_PLUGINS_CONFIG',
+    'SKYPILOT_DB_CONNECTION_URI',
+    'SKYPILOT_CONFIG',
+    'SKYPILOT_GLOBAL_CONFIG',
+    'SKYPILOT_PROJECT_CONFIG',
+)
+
+
+def _write_numpy_import_env_recorder_sitecustomize(
+        tmp_path: pathlib.Path) -> None:
+    """Write a sitecustomize hook that records BLAS env vars before numpy loads.
+    """
+    sitecustomize_code = textwrap.dedent("""\
+        import json
+        import os
+        import sys
+
+        _CAPTURE_FILE = os.environ.get('_SKY_TEST_NUMPY_IMPORT_ENV_FILE')
+        _PARENT_PID = os.environ.get('_SKY_TEST_PARENT_PID')
+        _VARS = (
+            'OPENBLAS_NUM_THREADS',
+            'OMP_NUM_THREADS',
+            'MKL_NUM_THREADS',
+            'NUMEXPR_NUM_THREADS',
+            'NUMEXPR_MAX_THREADS',
+            'GOTO_NUM_THREADS',
+        )
+
+
+        class _NumpyImportEnvRecorder:
+
+            def __init__(self, parent_pid):
+                self._parent_pid = parent_pid
+                self._recorded = False
+
+            def find_spec(self, fullname, path=None, target=None):
+                del path, target
+                if (self._recorded or fullname != 'numpy' or
+                        os.getpid() == self._parent_pid):
+                    return None
+                self._recorded = True
+                payload = {k: os.environ.get(k) for k in _VARS}
+                payload['pid'] = os.getpid()
+                with open(_CAPTURE_FILE, 'w', encoding='utf-8') as f:
+                    json.dump(payload, f)
+                return None
+
+
+        if _CAPTURE_FILE and _PARENT_PID:
+            _parent_pid = int(_PARENT_PID)
+            if os.getpid() != _parent_pid:
+                sys.meta_path.insert(0, _NumpyImportEnvRecorder(_parent_pid))
+    """)
+    (tmp_path / 'sitecustomize.py').write_text(sitecustomize_code,
+                                               encoding='utf-8')
+
+
+def _build_blas_subprocess_env(
+    tmp_path: pathlib.Path,
+    capture_file: pathlib.Path,
+    initial_env: Dict[str, str],
+    start_method: str,
+) -> Dict[str, str]:
+    """Build an isolated subprocess environment for BLAS cap tests."""
+    home_dir = tmp_path / 'home'
+    home_dir.mkdir(exist_ok=True)
+
+    clean_env = os.environ.copy()
+    for var in (*_ALL_BLAS_THREAD_ENV_VARS, *_ISOLATED_SKYPILOT_ENV_VARS):
+        clean_env.pop(var, None)
+    clean_env.pop('_SKY_TEST_PARENT_PID', None)
+    clean_env.update(initial_env)
+    clean_env[executor.EXECUTOR_START_METHOD_ENV] = start_method
+    clean_env['_SKY_TEST_NUMPY_IMPORT_ENV_FILE'] = str(capture_file)
+    clean_env['SKYPILOT_DEBUG'] = '0'
+    clean_env['SKYPILOT_DISABLE_USAGE_COLLECTION'] = '1'
+    clean_env['HOME'] = str(home_dir)
+    existing_pythonpath = clean_env.get('PYTHONPATH')
+    clean_env['PYTHONPATH'] = (f'{tmp_path}{os.pathsep}{existing_pythonpath}'
+                               if existing_pythonpath else str(tmp_path))
+    return clean_env
 
 
 @pytest.mark.parametrize(
@@ -4674,45 +4757,7 @@ def test_executor_start_caps_blas_threads_before_numpy_import_in_spawned_worker(
     while importing executor itself does not mutate os.environ."""
     capture_file = tmp_path / 'capture.json'
     result_file = tmp_path / 'result.json'
-    home_dir = tmp_path / 'home'
-    home_dir.mkdir()
-
-    sitecustomize_code = textwrap.dedent("""\
-        import json
-        import os
-        import sys
-
-        _CAPTURE_FILE = os.environ.get('_SKY_TEST_NUMPY_IMPORT_ENV_FILE')
-        _PARENT_PID = os.environ.get('_SKY_TEST_PARENT_PID')
-        _VARS = (
-            'OPENBLAS_NUM_THREADS',
-            'OMP_NUM_THREADS',
-            'MKL_NUM_THREADS',
-            'NUMEXPR_NUM_THREADS',
-            'NUMEXPR_MAX_THREADS',
-            'GOTO_NUM_THREADS',
-        )
-
-
-        class _NumpyImportEnvRecorder:
-
-            def find_spec(self, fullname, path=None, target=None):
-                del path, target
-                if fullname == 'numpy':
-                    payload = {k: os.environ.get(k) for k in _VARS}
-                    payload['pid'] = os.getpid()
-                    with open(_CAPTURE_FILE, 'w', encoding='utf-8') as f:
-                        json.dump(payload, f)
-                    if self in sys.meta_path:
-                        sys.meta_path.remove(self)
-                return None
-
-
-        if _CAPTURE_FILE and _PARENT_PID and str(os.getpid()) != _PARENT_PID:
-            sys.meta_path.insert(0, _NumpyImportEnvRecorder())
-    """)
-    (tmp_path / 'sitecustomize.py').write_text(sitecustomize_code,
-                                               encoding='utf-8')
+    _write_numpy_import_env_recorder_sitecustomize(tmp_path)
 
     driver_code = textwrap.dedent(f"""\
         import json
@@ -4778,18 +4823,10 @@ def test_executor_start_caps_blas_threads_before_numpy_import_in_spawned_worker(
     driver_file = tmp_path / 'driver.py'
     driver_file.write_text(driver_code, encoding='utf-8')
 
-    clean_env = os.environ.copy()
-    for var in _ALL_BLAS_THREAD_ENV_VARS:
-        clean_env.pop(var, None)
-    clean_env.pop('_SKY_TEST_PARENT_PID', None)
-    clean_env.update(initial_env)
-    clean_env['_SKY_TEST_NUMPY_IMPORT_ENV_FILE'] = str(capture_file)
-    clean_env['SKYPILOT_DEBUG'] = '0'
-    clean_env['SKYPILOT_DISABLE_USAGE_COLLECTION'] = '1'
-    clean_env['HOME'] = str(home_dir)
-    existing_pythonpath = clean_env.get('PYTHONPATH')
-    clean_env['PYTHONPATH'] = (f'{tmp_path}{os.pathsep}{existing_pythonpath}'
-                               if existing_pythonpath else str(tmp_path))
+    clean_env = _build_blas_subprocess_env(tmp_path,
+                                           capture_file,
+                                           initial_env,
+                                           start_method='spawn')
 
     subprocess.run([sys.executable, str(driver_file)],
                    env=clean_env,
@@ -4809,3 +4846,181 @@ def test_executor_start_caps_blas_threads_before_numpy_import_in_spawned_worker(
     assert captured['pid'] != result['parent_pid']
     assert {var: captured[var] for var in _ALL_BLAS_THREAD_ENV_VARS
            } == expected_env
+
+
+@pytest.mark.skipif(
+    'forkserver' not in multiprocessing.get_all_start_methods(),
+    reason='forkserver start method is not supported on this platform',
+)
+@pytest.mark.parametrize(
+    'initial_env,expected_env',
+    [
+        pytest.param(
+            {},
+            {
+                **{var: '1' for var in _BLAS_THREAD_ENV_VARS},
+                'GOTO_NUM_THREADS': None,
+            },
+            id='defaults',
+        ),
+        pytest.param(
+            {
+                'OPENBLAS_NUM_THREADS': '4',
+                'NUMEXPR_NUM_THREADS': '3',
+            },
+            {
+                'OPENBLAS_NUM_THREADS': '4',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '3',
+                'NUMEXPR_MAX_THREADS': '3',
+                'GOTO_NUM_THREADS': None,
+            },
+            id='overrides',
+        ),
+        pytest.param(
+            {'OMP_NUM_THREADS': '3'},
+            {
+                'OPENBLAS_NUM_THREADS': None,
+                'OMP_NUM_THREADS': '3',
+                'MKL_NUM_THREADS': None,
+                'NUMEXPR_NUM_THREADS': None,
+                'NUMEXPR_MAX_THREADS': None,
+                'GOTO_NUM_THREADS': None,
+            },
+            id='omp-fallback-override',
+        ),
+    ],
+)
+def test_executor_start_caps_blas_threads_in_forkserver_worker(
+        tmp_path, initial_env, expected_env):
+    """executor.start() caps BLAS/OpenMP/NumExpr env vars before forkserver
+    preload imports numpy, and forked workers inherit the same env vars."""
+    capture_file = tmp_path / 'capture.json'
+    result_file = tmp_path / 'result.json'
+    _write_numpy_import_env_recorder_sitecustomize(tmp_path)
+
+    worker_helper_code = textwrap.dedent(f"""\
+        import os
+        import sys
+
+        _VARS = {_ALL_BLAS_THREAD_ENV_VARS!r}
+
+
+        def inspect_worker():
+            return {{
+                'pid': os.getpid(),
+                'ppid': os.getppid(),
+                'env': {{k: os.environ.get(k) for k in _VARS}},
+                'preload_loaded': (
+                    'sky.server.requests._forkserver_preload' in sys.modules),
+                'numpy_loaded': 'numpy' in sys.modules,
+            }}
+    """)
+    (tmp_path / 'worker_helper.py').write_text(worker_helper_code,
+                                               encoding='utf-8')
+
+    driver_code = textwrap.dedent(f"""\
+        import json
+        import os
+        import threading
+
+        import worker_helper
+
+        from sky.server import config as server_config
+        from sky.server.requests import executor
+        from sky.server.requests import process
+        from sky.server.requests.queues import base as queue_base
+
+        _VARS = {_ALL_BLAS_THREAD_ENV_VARS!r}
+
+        def main():
+            after_import = {{k: os.environ.get(k) for k in _VARS}}
+            os.environ['_SKY_TEST_PARENT_PID'] = str(os.getpid())
+
+            queue_base.set_queue_backend_factory(queue_base.LocalQueueFactory())
+            zero_workers = server_config.WorkerConfig(
+                garanteed_parallelism=0,
+                burstable_parallelism=0,
+                num_db_connections_per_worker=0,
+            )
+            cfg = server_config.ServerConfig(
+                num_server_workers=1,
+                long_worker_config=zero_workers,
+                short_worker_config=zero_workers,
+                num_db_connections_per_worker=0,
+                queue_backend=server_config.QueueBackend.LOCAL,
+                heavy_worker_config=zero_workers,
+            )
+
+            queue_server = None
+            workers = []
+            pool = None
+            try:
+                queue_server, workers = executor.start(cfg)
+                mp_ctx = executor._get_executor_mp_context(threading.Event())
+                start_method = mp_ctx.get_start_method()
+                pool = process.BurstableExecutor(garanteed_workers=1,
+                                                 burst_workers=0,
+                                                 mp_context=mp_ctx)
+                worker_info = pool.submit_until_success(
+                    worker_helper.inspect_worker).result(timeout=30)
+            finally:
+                if pool is not None:
+                    pool.shutdown()
+                for worker in workers:
+                    worker.cancel()
+                if queue_server is not None:
+                    queue_server.kill()
+                    queue_server.join()
+
+            with open({str(result_file)!r}, 'w', encoding='utf-8') as f:
+                json.dump(
+                    {{
+                        'parent_pid': os.getpid(),
+                        'start_method': start_method,
+                        'worker': worker_info,
+                        'after_import': after_import,
+                    }},
+                    f,
+                )
+
+        if __name__ == '__main__':
+            main()
+    """)
+    driver_file = tmp_path / 'driver.py'
+    driver_file.write_text(driver_code, encoding='utf-8')
+
+    clean_env = _build_blas_subprocess_env(tmp_path,
+                                           capture_file,
+                                           initial_env,
+                                           start_method='forkserver')
+
+    subprocess.run([sys.executable, str(driver_file)],
+                   env=clean_env,
+                   timeout=60,
+                   check=True)
+
+    result = json.loads(result_file.read_text(encoding='utf-8'))
+    assert result['after_import'] == {
+        var: initial_env.get(var) for var in _ALL_BLAS_THREAD_ENV_VARS
+    }
+    assert result['start_method'] == 'forkserver', (
+        'Expected executor multiprocessing context to stay on forkserver '
+        '(not fall back to spawn)')
+
+    assert capture_file.exists(), (
+        'Expected forkserver preload to import numpy and record env vars '
+        'before numpy loaded')
+    captured = json.loads(capture_file.read_text(encoding='utf-8'))
+    worker = result['worker']
+    assert captured['pid'] != result['parent_pid']
+    assert worker['pid'] not in (result['parent_pid'], captured['pid'])
+    assert worker['ppid'] == captured['pid'], (
+        'Expected forked worker to be a child of the forkserver process '
+        'that preloaded numpy')
+    assert worker['preload_loaded'] is True
+    assert worker['numpy_loaded'] is True
+    assert {var: captured[var] for var in _ALL_BLAS_THREAD_ENV_VARS
+           } == expected_env
+    assert worker['env'] == expected_env
