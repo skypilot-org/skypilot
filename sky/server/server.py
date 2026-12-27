@@ -322,13 +322,20 @@ class RBACMiddleware(middleware_utils.ASGIMiddleware):
     """Middleware to handle RBAC."""
 
     async def on_request(self, request: fastapi.Request):
+        auth_user = getattr(request.state, 'auth_user', None)
+        # Synchronous handlers run without a request context; record the
+        # authenticated user so `common_utils.get_current_user()` names them
+        # instead of falling back to the server's OS user. Recorded before
+        # the RBAC exemptions below, which also cover handlers (e.g. under
+        # `/api/`) that act on behalf of the user.
+        if auth_user is not None:
+            common_utils.set_current_auth_user(auth_user)
         # TODO(hailong): should have a list of paths
         # that are not checked for RBAC
         if (request.url.path.startswith('/dashboard/') or
                 request.url.path.startswith('/api/')):
             return None
 
-        auth_user = request.state.auth_user
         if auth_user is None:
             return None
 
@@ -369,6 +376,10 @@ class RequestIDMiddleware(middleware_utils.ASGIMiddleware):
 
     async def on_request(self, request: fastapi.Request):
         request.state.request_id = requests_lib.get_new_request_id()
+        # Let code running inside the request (including synchronous handlers)
+        # see the id through common_utils.
+        common_utils.set_http_request_id(request.state.request_id,
+                                         request.url.path)
         return None
 
     def on_response(self, request: fastapi.Request, status_code: int,
@@ -425,7 +436,7 @@ def _extract_identity_from_jwt(
         logger.warning(f'Unexpected error decoding JWT: {e}')
         return None, metrics_utils.AUTH_PROXY_HEADER_JWT_DECODE_ERROR
     identity = payload.get(claim)
-    if not identity:
+    if not identity or not isinstance(identity, str):
         logger.warning(f'JWT from header has no usable {claim!r} claim')
         return None, metrics_utils.AUTH_PROXY_HEADER_JWT_CLAIM_MISSING
     return identity, None
@@ -440,7 +451,8 @@ def _extract_user_from_header(
 
     Supports both plaintext headers (e.g., X-Auth-Request-Email) and
     JWT-encoded headers. With count_unusable, a header that is present but
-    yields no identity is counted in the unusable-header metric.
+    yields no identity is counted in the unusable-header metric, and marked on
+    the request for `AnonymousRequestMiddleware`.
     """
     if proxy_config.header_name not in request.headers:
         return None
@@ -464,6 +476,10 @@ def _extract_user_from_header(
                 middleware_utils.increment,
                 metrics_utils.SKY_APISERVER_AUTH_PROXY_HEADER_UNUSABLE_TOTAL,
                 reason=unusable_reason)
+            # An empty header carries no identity to misread, so it counts as
+            # an absent one.
+            request.state.auth_proxy_header_unusable = (
+                unusable_reason != metrics_utils.AUTH_PROXY_HEADER_EMPTY)
         return None
 
     # MD5 only derives a stable user id from the (non-secret) user name;
@@ -933,17 +949,21 @@ _ANONYMOUS_ALLOWED_PATHS = ('/api/health', '/api/v1/auth/token')
 class AnonymousRequestMiddleware(middleware_utils.ASGIMiddleware):
     """Reject requests without an identity on an external proxy server.
 
-    See `server_config.rejects_anonymous_requests`. Innermost, so every core
-    and plugin authentication middleware has had its chance to set auth_user.
-    Unaffected: the server's own internal requests, and paths an auth
-    middleware marked as allowed anonymously (`anonymous_user`).
+    See `server_config.rejects_anonymous_requests`. A request whose identity
+    header cannot be read is always rejected: only a server configured for JWT
+    headers can get one. Innermost, so every core and plugin authentication
+    middleware has had its chance to set auth_user. Unaffected: the server's own
+    internal requests, and paths an auth middleware marked as allowed
+    anonymously (`anonymous_user`).
     """
 
     async def on_request(self, request: fastapi.Request):
         if (request.state.auth_user is not None or
                 getattr(request.state, 'anonymous_user', False) or
-                not server_config.rejects_anonymous_requests() or
                 loopback.is_trusted_local_request(request)):
+            return None
+        if not (getattr(request.state, 'auth_proxy_header_unusable', False) or
+                server_config.rejects_anonymous_requests()):
             return None
         if request.url.path in _ANONYMOUS_ALLOWED_PATHS:
             return None
@@ -1034,7 +1054,10 @@ class AuthProxyMiddleware(middleware_utils.ASGIMiddleware):
             # Same deadline as the upsert above; see the helper for why a new
             # user's seed is awaited while a returning one's repair is queued.
             failed = await db_lookup.ensure_role_for_authenticated_user(
-                auth_user.id, newly_added, request=request)
+                auth_user.id,
+                newly_added,
+                request=request,
+                actor=auth_user.name or auth_user.id)
             if failed is not None:
                 return failed
 

@@ -401,8 +401,10 @@ Service accounts in private workspaces
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 :ref:`Service accounts <service-accounts>` can be added to ``allowed_users`` to
-let automation (CI, scripts, etc.) launch into a private workspace. List the
-service account by its token name, just like a human user:
+let automation (CI, scripts, etc.) launch into a private workspace. Create the
+service account first, then list it by its token name, just like a human user,
+or by its ID (``sa-...``, returned as ``service_account_user_id`` when the token
+is created):
 
 .. code-block:: yaml
 
@@ -412,6 +414,12 @@ service account by its token name, just like a human user:
        allowed_users:
          - alice@example.com
          - my-service-account        # service account token name
+
+A name grants access to whichever account holds it, including one created
+after the original was deleted. So only an admin can create a service account
+whose name is already listed in a workspace's ``allowed_users``, and no service
+account can be named like a user ID. Listing a name that someone else
+already holds grants them access.
 
 .. important::
 

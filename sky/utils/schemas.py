@@ -1814,7 +1814,40 @@ _KAI_SCHEMA = {
     },
 }
 
+# The extended resource a cluster's accelerators are advertised under, when it
+# is not a built-in GPU key, e.g. a chip vendor's own device plugin key. Set at
+# the top level or per context, not per workspace: it describes the cluster,
+# and is read where no workspace is active (e.g. background accounting).
+_CUSTOM_GPU_KEY_SCHEMA_KUBERNETES = {
+    'custom_gpu_resource_key': {
+        'type': 'string',
+        # A DNS subdomain prefix of at most 253 characters, '/', and a name.
+        'maxLength': 317,
+        # TPU and Neuron keys are handled separately and are not GPU keys,
+        # and an NVIDIA MIG profile (`nvidia.com/mig-<profile>`) is a slice of
+        # a GPU, not the key a cluster's whole GPUs are advertised under.
+        # `nvidia.com/gpu` and `amd.com/gpu` are allowed, so a context can
+        # override a top-level custom key with its own GPU key.
+        'not': {
+            'anyOf': [
+                {
+                    'enum': ['google.com/tpu', 'aws.amazon.com/neuron']
+                },
+                {
+                    'pattern': r'^nvidia\.com/mig-'
+                },
+            ]
+        },
+        # An extended resource name: a DNS subdomain prefix, '/', and a name
+        # of at most 63 characters.
+        'pattern': (r'^[a-z0-9]([-a-z0-9]*[a-z0-9])?'
+                    r'(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*'
+                    r'/[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$'),
+    },
+}
+
 _CONTEXT_CONFIG_SCHEMA_KUBERNETES = {
+    **_CUSTOM_GPU_KEY_SCHEMA_KUBERNETES,
     # Per context because the constraint it satisfies is per cluster: the
     # range has to sit outside the node's ephemeral port pool, and that
     # pool's floor is a per-node sysctl. Measured 32768 on GKE and OCI,
