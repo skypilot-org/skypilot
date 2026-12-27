@@ -1164,6 +1164,7 @@ def _launch(
     """``launch`` after the attachment and dependencies are resolved and the
     admin policy is applied (``dag``, ``mutated_user_config``); ids are
     recorded as-is."""
+    del name  # Name is already set on dag.
     # using hasattr instead of isinstance to avoid importing sky
     if hasattr(task, 'metadata'):
         metadata = task.metadata
@@ -1437,18 +1438,20 @@ def _launch(
         service_catalog_common.get_modified_catalog_file_mounts())
 
     # Submit the job(s).
-    # Create a single set of YAML files (not per-rank)
-    remote_orig_user_yaml_path = (
-        f'{prefix}/{dag.name}-{dag_uuid}.original_user_yaml')
-    remote_user_yaml_path = (f'{prefix}/{dag.name}-{dag_uuid}.yaml')
-    remote_user_config_path = (f'{prefix}/{dag.name}-{dag_uuid}.config_yaml')
-    remote_env_file_path = (f'{prefix}/{dag.name}-{dag_uuid}.env')
+    # Create a single set of YAML files (not per-rank). Keep the job name out
+    # of filenames: job names are unbounded and can exceed the 255-byte
+    # filesystem filename limit (ENAMETOOLONG).
+    file_stem = f'job-{min(job_ids)}-{dag_uuid}'
+    remote_orig_user_yaml_path = f'{prefix}/{file_stem}.original_user_yaml'
+    remote_user_yaml_path = f'{prefix}/{file_stem}.yaml'
+    remote_user_config_path = f'{prefix}/{file_stem}.config_yaml'
+    remote_env_file_path = f'{prefix}/{file_stem}.env'
 
     with tempfile.NamedTemporaryFile(
-            prefix=f'managed-dag-{dag.name}-',
+            prefix='managed-dag-',
             mode='w',
     ) as f, tempfile.NamedTemporaryFile(
-            prefix=f'managed-user-dag-{dag.name}-',
+            prefix='managed-user-dag-',
             mode='w',
     ) as original_user_yaml_path:
         original_user_yaml_path.write(user_dag_str_user_specified)
@@ -1534,13 +1537,9 @@ def _launch(
             ),
         }
 
-        # Strip any path components from the launch name: a direct API caller
-        # can set it to e.g. ``../../x`` and the dag-name validation above does
-        # not cover it (and is skipped entirely for job groups), so basename
-        # keeps this YAML inside the prefix.
         yaml_path = os.path.join(
             managed_job_constants.JOBS_CONTROLLER_YAML_PREFIX,
-            f'{os.path.basename(str(name))}-{dag_uuid}.yaml')
+            f'{file_stem}.yaml')
 
         # Launch with the api server's user hash, so that sky status does
         # not show the owner of the controller as whatever user launched
