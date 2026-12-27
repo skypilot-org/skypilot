@@ -942,18 +942,12 @@ class InstanceAwareRequestRateAutoscaler(RequestRateAutoscaler):
 
 
 class FallbackRequestRateAutoscaler(RequestRateAutoscaler):
-    """FallbackRequestRateAutoscaler
+    """Scale spot replicas by request rate with on-demand fallback.
 
-    Autoscale based on request rate. It adds additional ability to
-    RequestRateAutoscaler for having spot with on-demand fallback.
-
-    When spec.base_ondemand_fallback_replicas is set, we make sure
-    there are at least spec.base_ondemand_fallback_replicas on-demands
-    to be always there to provide basic guarantee for the availability.
-
-    When spec.dynamic_ondemand_fallback is set, on-demand instances
-    will be scheduled to provision for any preempted spot instance, i.e.,
-    on-demand instance are used as dynamic fallback of spot.
+    The on-demand base is capped at the current serving target. Dynamic
+    fallback temporarily fills any gap between that target and the capacity
+    provided by the base and ready spots. Overprovisioned replicas remain
+    spot-only, even when the serving target drops to zero.
     """
 
     # job_recovery field is checked earlier in core
@@ -979,10 +973,10 @@ class FallbackRequestRateAutoscaler(RequestRateAutoscaler):
         """Initialize the fallback request rate autoscaler.
 
         Variables:
-            base_ondemand_fallback_replicas: Minimum number of on-demand
-                replicas to be always there.
-            dynamic_ondemand_fallback: Whether to dynamically provision
-                on-demand instances for preempted spot instances.
+            base_ondemand_fallback_replicas: On-demand baseline, capped at
+                the current serving target.
+            dynamic_ondemand_fallback: Whether to cover missing serving
+                capacity with temporary on-demand replicas.
         """
         super().__init__(service_name, spec, version)
         self._setup_fallback_options(spec)
@@ -996,13 +990,7 @@ class FallbackRequestRateAutoscaler(RequestRateAutoscaler):
         self,
         replica_infos: List['replica_managers.ReplicaInfo'],
     ) -> List[AutoscalerDecision]:
-        """Generate Autoscaling decisions based on request rate, with on-demand
-        fallback.
-
-        The autoscaler will make sure there are at least
-        `base_ondemand_fallback_replicas` on-demand replicas to be always there,
-        so the service can provide basic guarantee for the availability.
-        """
+        """Reconcile spot and on-demand replicas against current demand."""
 
         self._set_target_num_replicas_with_hysteresis()
 
@@ -1032,9 +1020,12 @@ class FallbackRequestRateAutoscaler(RequestRateAutoscaler):
         scaling_decisions: List[AutoscalerDecision] = []
         all_replica_ids_to_scale_down: List[int] = []
 
-        # Decide how many spot instances to launch.
+        # Cap the base before splitting the target. At low traffic the
+        # serving target can be smaller than the configured on-demand base.
+        num_ondemand_to_provision = min(self.base_ondemand_fallback_replicas,
+                                        self.target_num_replicas)
         num_spot_to_provision = (self.get_final_target_num_replicas() -
-                                 self.base_ondemand_fallback_replicas)
+                                 num_ondemand_to_provision)
         if num_nonterminal_spot < num_spot_to_provision:
             # Not enough spot instances, scale up.
             num_spot_to_scale_up = (num_spot_to_provision -
@@ -1058,24 +1049,12 @@ class FallbackRequestRateAutoscaler(RequestRateAutoscaler):
                         f'{num_spot_to_scale_down} {replicas_to_scale_down}')
             all_replica_ids_to_scale_down.extend(replicas_to_scale_down)
 
-        # Decide how many on-demand instances to launch.
-        num_ondemand_to_provision = self.base_ondemand_fallback_replicas
         if self.dynamic_ondemand_fallback:
-            # `num_ready_spot` instead of `num_nonterminal_spot`
-            # because the provisioning spot can fail to UP due to the capacity
-            # issue, and on-demand should fill the gap between the required
-            # number of spot and ready spot.
-            # When scaling down spot instances, it is possible that the number
-            # of ready spot is more than the number of spot to provision, thus
-            # generate a negative number. In this case, we don't need to
-            # provision on-demand instances.
-            num_ondemand_to_provision += max(
-                0, num_spot_to_provision - num_ready_spot)
-
-        # Make sure we don't launch on-demand fallback for
-        # overprovisioned replicas.
-        num_ondemand_to_provision = min(num_ondemand_to_provision,
-                                        self.target_num_replicas)
+            # Only ready spots serve traffic. Cover any shortfall in the
+            # serving target, leaving overprovisioned capacity spot-only.
+            num_ondemand_to_provision = max(
+                num_ondemand_to_provision,
+                self.target_num_replicas - num_ready_spot)
         if num_ondemand_to_provision > num_nonterminal_ondemand:
             num_ondemand_to_scale_up = (num_ondemand_to_provision -
                                         num_nonterminal_ondemand)

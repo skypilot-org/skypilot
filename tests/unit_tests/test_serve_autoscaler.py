@@ -165,14 +165,83 @@ def _fixed_spec(num_replicas: int) -> service_spec.SkyServiceSpec:
     })
 
 
-def _ready_replica(replica_id: int, version: int) -> mock.Mock:
+def _ready_replica(replica_id: int,
+                   version: int,
+                   *,
+                   is_spot: bool = False) -> mock.Mock:
     replica = mock.Mock(spec=replica_managers.ReplicaInfo)
     replica.replica_id = replica_id
+    replica.cluster_name = f'test-cluster-{replica_id}'
     replica.version = version
+    replica.is_spot = is_spot
     replica.status = serve_state.ReplicaStatus.READY
     replica.is_ready = True
     replica.is_terminal = False
     return replica
+
+
+class TestFallbackRequestRateAutoscaler(unittest.TestCase):
+
+    def test_dynamic_fallback_covers_demand_but_not_spares(self):
+        spec = _fixed_spec(2).copy(base_ondemand_fallback_replicas=1,
+                                   dynamic_ondemand_fallback=True,
+                                   num_overprovision=1)
+        autoscaler = autoscalers.Autoscaler.from_spec('svc', spec)
+        base = _ready_replica(1, 1)
+        spot = _ready_replica(2, 1, is_spot=True)
+        spare = _ready_replica(3, 1, is_spot=True)
+        spare.status = serve_state.ReplicaStatus.PROVISIONING
+        spare.is_ready = False
+        fallback = _ready_replica(4, 1)
+
+        # A preemption leaves one on-demand replica serving. Replace the
+        # lost spot and cover the shortfall while both spots are starting.
+        decisions = autoscaler.generate_scaling_decisions([base, spare], [1])
+        self.assertCountEqual(decisions, [
+            autoscalers.AutoscalerDecision(
+                autoscalers.AutoscalerDecisionOperator.SCALE_UP,
+                {'use_spot': use_spot}) for use_spot in (True, False)
+        ])
+
+        # The first spot to recover restores serving capacity. Release the
+        # temporary on-demand replica even though the spare is still pending.
+        decisions = autoscaler.generate_scaling_decisions(
+            [base, spot, spare, fallback], [1])
+        self.assertEqual(decisions, [
+            autoscalers.AutoscalerDecision(
+                autoscalers.AutoscalerDecisionOperator.SCALE_DOWN,
+                fallback.replica_id)
+        ])
+        self.assertEqual(
+            autoscaler.generate_scaling_decisions([base, spot, spare], [1]), [])
+
+    def test_spare_stays_spot_below_on_demand_base(self):
+        spec = _fixed_spec(3).copy(min_replicas=1,
+                                   base_ondemand_fallback_replicas=2,
+                                   num_overprovision=1)
+        autoscaler = autoscalers.Autoscaler.from_spec('svc', spec)
+        base = _ready_replica(1, 1)
+        self.assertEqual(autoscaler.generate_scaling_decisions([base], [1]), [
+            autoscalers.AutoscalerDecision(
+                autoscalers.AutoscalerDecisionOperator.SCALE_UP,
+                {'use_spot': True})
+        ])
+        spare = _ready_replica(2, 1, is_spot=True)
+        self.assertEqual(
+            autoscaler.generate_scaling_decisions([base, spare], [1]), [])
+
+    def test_scale_to_zero_with_on_demand_base(self):
+        spec = _fixed_spec(2).copy(min_replicas=0,
+                                   base_ondemand_fallback_replicas=1)
+        autoscaler = autoscalers.Autoscaler.from_spec('svc', spec)
+        replicas = [_ready_replica(1, 1), _ready_replica(2, 1, is_spot=True)]
+        decisions = autoscaler.generate_scaling_decisions(replicas, [1])
+        self.assertCountEqual(decisions, [
+            autoscalers.AutoscalerDecision(
+                autoscalers.AutoscalerDecisionOperator.SCALE_DOWN,
+                replica.replica_id) for replica in replicas
+        ])
+        self.assertEqual(autoscaler.generate_scaling_decisions([], []), [])
 
 
 class TestAutoscalerOnRecoveredVersion(unittest.TestCase):
