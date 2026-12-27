@@ -8,6 +8,8 @@ import pytest
 from sky.provision.kubernetes import debug
 import sky.utils.yaml_utils as yaml_utils
 
+pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
+
 
 class _FakeApiException(Exception):
     """Stand-in for kubernetes.client.rest.ApiException."""
@@ -356,7 +358,7 @@ def test_context_prometheus_log_failure_is_recorded(tmp_path, k8s_apis):
     errors = _run_context(tmp_path)
 
     resources = {e['resource'] for e in errors}
-    assert ('gpu_metrics/skypilot-prometheus-server-abc123.log' in resources)
+    assert 'gpu_metrics/skypilot-prometheus-server-abc123.log' in resources
 
 
 def test_context_prometheus_logs_dedupes_identical_previous(tmp_path, k8s_apis):
@@ -685,6 +687,67 @@ def test_kueue_skipped_when_cluster_not_using_kueue(tmp_path, k8s_apis):
     k8s_apis.custom.list_cluster_custom_object.assert_not_called()
 
 
+def _kai_pods(*names):
+    """Pods carrying the queue label the template renders for a KAI queue."""
+    pods = _pods(*names)
+    for pod in pods.items:
+        pod.metadata.labels['kai.scheduler/queue'] = 'team-queue'
+    return pods
+
+
+def test_kai_pod_group_dumped_for_kai_cluster(tmp_path, k8s_apis):
+    k8s_apis.core.list_namespaced_pod.return_value = _kai_pods('c-head')
+    k8s_apis.custom.get_namespaced_custom_object.return_value = {
+        'metadata': {
+            'name': 'cluster-abc',
+            'managedFields': [{
+                'manager': 'kai'
+            }],
+        }
+    }
+
+    errors = _run(tmp_path)
+
+    assert not errors
+    path = tmp_path / 'kai' / 'podgroups.yaml'
+    assert yaml_utils.read_yaml(str(path)) == {
+        'metadata': {
+            'name': 'cluster-abc'
+        }
+    }
+    k8s_apis.custom.get_namespaced_custom_object.assert_called_once()
+    assert k8s_apis.custom.get_namespaced_custom_object.call_args.args == (
+        'scheduling.run.ai', 'v2alpha2', 'ns', 'podgroups', 'cluster-abc')
+
+
+def test_kai_absent_pod_group_is_not_an_error(tmp_path, k8s_apis):
+    k8s_apis.core.list_namespaced_pod.return_value = _kai_pods('c-head')
+    k8s_apis.custom.get_namespaced_custom_object.side_effect = (
+        _FakeApiException(status=404))
+
+    assert not _run(tmp_path)
+    assert not (tmp_path / 'kai').exists()
+
+
+def test_kai_pod_group_failure_is_recorded(tmp_path, k8s_apis):
+    k8s_apis.core.list_namespaced_pod.return_value = _kai_pods('c-head')
+    k8s_apis.custom.get_namespaced_custom_object.side_effect = (
+        _FakeApiException(status=500))
+
+    errors = _run(tmp_path)
+
+    assert [error['resource'] for error in errors
+           ] == ['kubernetes/kai/podgroups']
+
+
+def test_kai_skipped_when_cluster_not_using_kai(tmp_path, k8s_apis):
+    k8s_apis.core.list_namespaced_pod.return_value = _pods('c-head')
+
+    assert not _run(tmp_path)
+    assert not (tmp_path / 'kai').exists()
+    k8s_apis.custom.get_namespaced_custom_object.assert_not_called()
+
+
 def test_pod_list_failure_is_recorded(tmp_path, k8s_apis):
     # A non-connection error (e.g. a transient/unexpected failure) is recorded,
     # but the context is still reachable, so the dump continues for everything
@@ -721,3 +784,33 @@ def test_defunct_context_fast_fails_per_cluster(tmp_path, k8s_apis):
     k8s_apis.custom.list_namespaced_custom_object.assert_not_called()
     assert not (tmp_path / 'services.yaml').exists()
     assert not (tmp_path / 'kueue').exists()
+
+
+# ---------------------------------------------------------------------------
+# Tests for context_reachable (standalone bounded, no-retry probe)
+# ---------------------------------------------------------------------------
+def test_context_reachable_true_on_success(k8s_apis):
+    """A context whose API server answers the probe is reachable."""
+    k8s_apis.core.list_namespaced_pod.return_value = _pods()
+
+    assert debug.context_reachable('ctx') is True
+    # Bounded, namespace-scoped probe (default ns, limit=1).
+    _, kwargs = k8s_apis.core.list_namespaced_pod.call_args
+    assert kwargs['limit'] == 1
+    assert '_request_timeout' in kwargs
+
+
+def test_context_reachable_false_on_connection_error(k8s_apis):
+    """A connection/timeout failure means the context is defunct."""
+    k8s_apis.core.list_namespaced_pod.side_effect = _FakeMaxRetryError(
+        'connection timed out')
+
+    assert debug.context_reachable('ctx') is False
+
+
+def test_context_reachable_true_on_non_connection_error(k8s_apis):
+    """A non-connection error (e.g. RBAC 403) is reachable-but-restricted, so
+    we must NOT wrongly skip collection for it."""
+    k8s_apis.core.list_namespaced_pod.side_effect = _FakeApiException(403)
+
+    assert debug.context_reachable('ctx') is True

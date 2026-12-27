@@ -1,6 +1,7 @@
 {{- $externalProxyEnabled := .Values.auth.externalProxy.enabled -}}
 {{- $ingressOAuthEnabled := include "skypilot.ingressOAuthEnabled" . | trim | eq "true" -}}
-{{- if or $externalProxyEnabled $ingressOAuthEnabled -}}
+{{- $disableIdentityHeader := include "skypilot.disableIdentityHeader" . | trim | eq "true" -}}
+{{- if include "skypilot.serverConfigEnabled" . | trim | eq "true" -}}
 {{- $fullName := include "skypilot.fullname" . -}}
 apiVersion: v1
 kind: ConfigMap
@@ -16,6 +17,10 @@ data:
         header_name: {{ .Values.auth.externalProxy.headerName | quote }}
         header_format: {{ .Values.auth.externalProxy.headerFormat | quote }}
         jwt_identity_claim: {{ .Values.auth.externalProxy.jwtIdentityClaim | quote }}
+        {{- else if $disableIdentityHeader }}
+        # Basic auth on the ingress carries no identity header; never trust
+        # a client-supplied one.
+        enabled: false
         {{- else }}
         # Enabled for ingress.oauth2-proxy compatibility
         enabled: true

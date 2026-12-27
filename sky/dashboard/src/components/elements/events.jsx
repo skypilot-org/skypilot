@@ -10,12 +10,24 @@ import {
 import { Card } from '@/components/ui/card';
 
 import { ChevronLeftIcon, ChevronRightIcon } from '@/components/elements/icons';
+import { getPersistedPageSize, persistPageSize } from '@/lib/utils';
 import { formatDateTime } from '../utils';
+
+const EVENTS_PAGE_SIZE_OPTIONS = [10, 25, 50, 100];
+const EVENTS_PAGE_SIZE_STORAGE_KEY = 'skypilot-events-page-size';
 
 export function EventTable({ events }) {
   events = events.sort((a, b) => new Date(b.time) - new Date(a.time));
   const [currentPage, setCurrentPage] = useState(1);
-  const [pageSize, setPageSize] = useState(10);
+  // Restore the last "rows per page" choice persisted in localStorage,
+  // falling back to the default of 10.
+  const [pageSize, setPageSize] = useState(() =>
+    getPersistedPageSize(
+      EVENTS_PAGE_SIZE_STORAGE_KEY,
+      EVENTS_PAGE_SIZE_OPTIONS,
+      10
+    )
+  );
 
   const indexOfLastItem = currentPage * pageSize;
   const indexOfFirstItem = indexOfLastItem - pageSize;
@@ -39,6 +51,8 @@ export function EventTable({ events }) {
   const handlePageSizeChange = (e) => {
     const newSize = parseInt(e.target.value, 10);
     setPageSize(newSize);
+    // Remember the choice so it sticks across reloads.
+    persistPageSize(EVENTS_PAGE_SIZE_STORAGE_KEY, newSize);
     setCurrentPage(1); // Reset to first page when changing page size
   };
 
@@ -67,7 +81,7 @@ export function EventTable({ events }) {
 
       {/* Pagination controls */}
       {events.length > 0 && (
-        <div className="flex justify-end items-center py-2 px-4 text-sm text-gray-700">
+        <div className="flex justify-end items-center py-2 px-4 text-sm text-content">
           <div className="flex items-center space-x-4">
             <div className="flex items-center">
               <span className="mr-2">Rows per page:</span>
@@ -85,7 +99,7 @@ export function EventTable({ events }) {
                 </select>
                 <svg
                   xmlns="http://www.w3.org/2000/svg"
-                  className="h-4 w-4 text-gray-500 absolute right-0 top-1/2 transform -translate-y-1/2 pointer-events-none"
+                  className="h-4 w-4 text-content-tertiary absolute right-0 top-1/2 transform -translate-y-1/2 pointer-events-none"
                   fill="none"
                   viewBox="0 0 24 24"
                   stroke="currentColor"
@@ -105,14 +119,14 @@ export function EventTable({ events }) {
             </div>
             <div className="flex space-x-1">
               <button
-                className="p-1 rounded-full hover:bg-gray-200 disabled:opacity-30 disabled:hover:bg-transparent"
+                className="p-1 rounded-full hover:bg-surface-strong disabled:opacity-30 disabled:hover:bg-transparent"
                 onClick={goToPreviousPage}
                 disabled={currentPage === 1}
               >
                 <ChevronLeftIcon className="h-5 w-5" />
               </button>
               <button
-                className="p-1 rounded-full hover:bg-gray-200 disabled:opacity-30 disabled:hover:bg-transparent"
+                className="p-1 rounded-full hover:bg-surface-strong disabled:opacity-30 disabled:hover:bg-transparent"
                 onClick={goToNextPage}
                 disabled={currentPage === totalPages}
               >

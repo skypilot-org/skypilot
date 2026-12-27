@@ -35,13 +35,22 @@ import {
   TableCell,
   EmptyTableState,
 } from '@/components/ui/table';
-import { isForceEmpty } from '@/lib/utils';
+import {
+  isForceEmpty,
+  getPersistedPageSize,
+  persistPageSize,
+} from '@/lib/utils';
 import {
   getClusters,
   getClusterHistory,
+  getOtherUsersClustersCount,
   useClusterData,
 } from '@/data/connectors/clusters';
 import { getWorkspaces } from '@/data/connectors/workspaces';
+import {
+  getWorkspaceName,
+  useWorkspacesConfig,
+} from '@/hooks/useWorkspacesConfig';
 import { sortData } from '@/data/utils';
 import { SquareCode, Terminal, RotateCwIcon, Brackets } from 'lucide-react';
 import { ServerIcon } from '@/components/elements/icons';
@@ -54,7 +63,12 @@ import {
 import { StatusBadge } from '@/components/elements/StatusBadge';
 import { useMobile } from '@/hooks/useMobile';
 import { PluginSlot } from '@/plugins/PluginSlot';
-import { useTableColumns } from '@/plugins/PluginProvider';
+import { useMergedTableColumns } from '@/plugins/PluginProvider';
+import {
+  ExpandedDetailsRow,
+  TruncatedDetails,
+  isDetailsToggle,
+} from '@/components/elements/TruncatedDetails';
 import {
   Select,
   SelectContent,
@@ -64,11 +78,26 @@ import {
 } from '@/components/ui/select';
 import dashboardCache from '@/lib/cache';
 import cachePreloader from '@/lib/cache-preloader';
-import { ChevronDownIcon, ChevronRightIcon } from 'lucide-react';
+import { ChevronDownIcon, ChevronRightIcon, InfoIcon } from 'lucide-react';
 import yaml from 'js-yaml';
 import { UserDisplay } from '@/components/elements/UserDisplay';
-import { evaluateCondition } from '@/components/shared/FilterSystem';
+import { filterData } from '@/components/shared/FilterSystem';
+import { useUrlFilterState } from '@/hooks/useUrlFilterState';
+import { useContextDisplayNames } from '@/hooks/useContextDisplayNames';
+import { getInfraWithContextDisplayName } from '@/utils/infraUtils';
+import { SegmentedToggle } from '@/components/elements/SegmentedToggle';
+import { getCurrentUserInfo } from '@/data/connectors/client';
 import { trackClusterAction, trackFilterUsed } from '@/lib/analytics';
+
+// Page-size ("rows per page") options for the clusters table, and the
+// localStorage key used to remember the user's last choice across reloads.
+const CLUSTERS_PAGE_SIZE_OPTIONS = [10, 30, 50, 100, 200];
+const CLUSTERS_PAGE_SIZE_STORAGE_KEY = 'skypilot-clusters-page-size';
+
+// History rows can share a cluster name, so key the expanded row by hash.
+function detailsRowId(item) {
+  return item.cluster_hash || item.cluster;
+}
 
 // Helper function to format cost (copied from workspaces.jsx)
 // const formatCost = (cost) => { // Cost function removed
@@ -79,33 +108,76 @@ import { trackClusterAction, trackFilterUsed } from '@/lib/analytics';
 //   return cost.toFixed(2);
 // };
 
-// Define filter options for the filter dropdown
-const PROPERTY_OPTIONS = [
+// The filterable properties of this page, declared once. `key` is what the URL
+// carries and what `optionValues` is keyed by; `label` is display only, and is
+// what a chip stores in `filter.property`. Because the dropdown and the URL
+// read the same list, a filter the page offers is always one it can read back.
+
+export const CLUSTER_FILTER_SCHEMA = [
+  { key: 'status', label: 'Status', kind: 'enum', multi: true },
+  { key: 'cluster', label: 'Cluster', kind: 'text' },
+  { key: 'user', label: 'User', kind: 'text' },
+  { key: 'workspace', label: 'Workspace', kind: 'text' },
+  { key: 'infra', label: 'Infra', kind: 'text' },
+  { key: 'labels', label: 'Labels', kind: 'kv', multi: 'repeat' },
+];
+
+const HISTORY_DAY_OPTIONS = [1, 5, 10, 30];
+
+// Non-filter state that also belongs in a shared link. Anything left at its
+// default stays out of the URL.
+const CLUSTER_VIEW_SCHEMA = [
+  { key: 'owner', default: 'mine' },
   {
-    label: 'Status',
-    value: 'status',
-  },
-  {
-    label: 'Cluster',
-    value: 'cluster',
-  },
-  {
-    label: 'User',
-    value: 'user',
-  },
-  {
-    label: 'Workspace',
-    value: 'workspace',
-  },
-  {
-    label: 'Infra',
-    value: 'infra',
-  },
-  {
-    label: 'Labels',
-    value: 'labels',
+    key: 'history',
+    default: 'off',
+    // Older links carry `history=true` and a separate `historyDays=N`.
+    legacyKeys: ['historyDays'],
+    fromLegacy: (query) => {
+      if (query.history === 'true') {
+        const days = parseInt(query.historyDays, 10);
+        return HISTORY_DAY_OPTIONS.includes(days) ? `${days}d` : '1d';
+      }
+      if (query.history === 'false') {
+        return 'off';
+      }
+      return undefined;
+    },
   },
 ];
+
+const PROPERTY_OPTIONS = CLUSTER_FILTER_SCHEMA.map(({ key, label, multi }) => ({
+  label,
+  value: key,
+  multi: multi ?? false,
+}));
+
+// Properties whose values are alternatives rather than extra conditions. Only
+// these may hold more than one chip; everything else replaces, so the page can
+// never show more filters than a shared link is able to carry.
+const OR_PROPERTIES = CLUSTER_FILTER_SCHEMA.filter((e) => e.multi === true).map(
+  (e) => e.label
+);
+const MULTI_VALUE_LABELS = new Set(
+  CLUSTER_FILTER_SCHEMA.filter((e) => e.multi).map((e) => e.label)
+);
+
+// Add a chip, replacing any existing one on a single-valued property and
+// ignoring an exact duplicate.
+const addFilter = (prevFilters, property, value) => {
+  const base = MULTI_VALUE_LABELS.has(property)
+    ? prevFilters.filter((f) => !(f.property === property && f.value === value))
+    : prevFilters.filter((f) => f.property !== property);
+  return [...base, { property, operator: ':', value }];
+};
+
+// `history` carries the window directly: absent means the history view is off,
+// otherwise `1d` / `5d` / `10d` / `30d`. Replaces the old `history=true` plus
+// `historyDays=N` pair.
+const parseHistory = (value) => {
+  const days = parseInt(String(value ?? '').replace(/d$/, ''), 10);
+  return HISTORY_DAY_OPTIONS.includes(days) ? days : null;
+};
 
 // Helper function to format username for display (reuse from users.jsx)
 const formatUserDisplay = (username, userId) => {
@@ -162,6 +234,73 @@ const formatDuration = (durationSeconds) => {
   return result.trim() || '0s';
 };
 
+// Default to the signed-in user's own clusters (matching the jobs page) and
+// remember the user's last My/All choice in localStorage.
+const OWNER_SCOPE_MINE = 'mine';
+const OWNER_SCOPE_ALL = 'all';
+const OWNER_SCOPE_STORAGE_KEY = 'skypilot-dashboard-clusters-owner-scope';
+
+const isOwnerScope = (value) =>
+  value === OWNER_SCOPE_MINE || value === OWNER_SCOPE_ALL;
+
+// localStorage access is wrapped in try-catch: it can throw when storage
+// is restricted (blocked site data, sandboxed iframes), and scope
+// persistence is not worth crashing the page over.
+const readStoredOwnerScope = () => {
+  if (typeof window === 'undefined') {
+    return null;
+  }
+  try {
+    const stored = window.localStorage.getItem(OWNER_SCOPE_STORAGE_KEY);
+    return isOwnerScope(stored) ? stored : null;
+  } catch (e) {
+    return null;
+  }
+};
+
+// The chosen history window is a preference, not part of the view: `history=off`
+// carries no day count, so remember it the way the page already remembers the
+// owner scope and the page size. A window named in the URL wins and is stored,
+// like a manual choice.
+const HISTORY_DAYS_STORAGE_KEY = 'skypilot-dashboard-clusters-history-days';
+
+const readStoredHistoryDays = () => {
+  if (typeof window === 'undefined') {
+    return null;
+  }
+  try {
+    const stored = parseInt(
+      window.localStorage.getItem(HISTORY_DAYS_STORAGE_KEY),
+      10
+    );
+    return HISTORY_DAY_OPTIONS.includes(stored) ? stored : null;
+  } catch (e) {
+    return null;
+  }
+};
+
+const writeStoredHistoryDays = (days) => {
+  if (typeof window === 'undefined') {
+    return;
+  }
+  try {
+    window.localStorage.setItem(HISTORY_DAYS_STORAGE_KEY, String(days));
+  } catch (e) {
+    // Ignore: the window still applies for this session via state/URL.
+  }
+};
+
+const writeStoredOwnerScope = (scope) => {
+  if (typeof window === 'undefined') {
+    return;
+  }
+  try {
+    window.localStorage.setItem(OWNER_SCOPE_STORAGE_KEY, scope);
+  } catch (e) {
+    // Ignore: the scope still applies for this session via state/URL.
+  }
+};
+
 export function Clusters() {
   const router = useRouter();
   const [loading, setLoading] = useState(false);
@@ -170,36 +309,50 @@ export function Clusters() {
   const [isVSCodeModalOpen, setIsVSCodeModalOpen] = useState(false);
   const [selectedCluster, setSelectedCluster] = useState(null);
 
-  // Initialize showHistory from URL parameter immediately
-  const getInitialShowHistory = () => {
-    if (typeof window !== 'undefined' && router.isReady) {
-      const historyParam = router.query.history;
-      return historyParam === 'true';
-    }
-    return false;
-  };
+  // Filters and the shareable view state both live in the URL, keyed by name.
+  const { filters, setFilters, view, setView, initialQuery } =
+    useUrlFilterState(CLUSTER_FILTER_SCHEMA, CLUSTER_VIEW_SCHEMA);
 
-  // Initialize historyDays from URL parameter immediately
-  const getInitialHistoryDays = () => {
-    if (typeof window !== 'undefined' && router.isReady) {
-      const daysParam = router.query.historyDays;
-      if (
-        daysParam &&
-        typeof daysParam === 'string' &&
-        ['1', '5', '10', '30'].includes(daysParam)
-      ) {
-        return parseInt(daysParam);
-      }
-    }
-    return 1; // Default to 1 day
-  };
+  const historyDays = parseHistory(view.history) ?? 1;
+  const showHistory = parseHistory(view.history) !== null;
+  const userScope = isOwnerScope(view.owner) ? view.owner : OWNER_SCOPE_MINE;
+  const setUserScope = useCallback(
+    (scope) => setView('owner', scope),
+    [setView]
+  );
 
-  const [showHistory, setShowHistory] = useState(getInitialShowHistory);
-  const [shouldAnimate, setShouldAnimate] = useState(true); // Track if toggle should animate
-  const [historyDays, setHistoryDays] = useState(getInitialHistoryDays);
+  const [currentUser, setCurrentUser] = useState(null);
+  const [authResolved, setAuthResolved] = useState(false);
+  // Whether the current scope has any rows; gates the "Showing your
+  // clusters only" hint so it never overlaps the empty-state CTA.
+  const [scopedHasRows, setScopedHasRows] = useState(false);
   const isMobile = useMobile();
 
-  const [filters, setFilters] = useState([]);
+  useEffect(() => {
+    let cancelled = false;
+    getCurrentUserInfo()
+      .then((info) => {
+        if (cancelled) return;
+        setAuthResolved(true);
+        if (info && info.id && info.id !== 'local') {
+          setCurrentUser({ id: info.id, name: info.name });
+        } else {
+          setUserScope(OWNER_SCOPE_ALL);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAuthResolved(true);
+          setUserScope(OWNER_SCOPE_ALL);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+    // Runs once on mount; setUserScope is stable via useCallback.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const [optionValues, setOptionValues] = useState({
     status: [],
     cluster: [],
@@ -211,37 +364,35 @@ export function Clusters() {
   const [preloadingComplete, setPreloadingComplete] = useState(false);
   const [lastFetchedTime, setLastFetchedTime] = useState(null);
 
-  // Handle URL query parameters for workspace and user filtering and show history
+  // Owner scope resolution: a deep-linked `?owner=` wins and is persisted like
+  // a manual toggle; otherwise fall back to the user's last choice. An
+  // anonymous server has no "mine" to scope to, so it is always All.
+  const scopeSeeded = useRef(false);
   useEffect(() => {
-    if (router.isReady) {
-      updateFiltersByURLParams();
-
-      // Sync showHistory state with URL if it has changed
-      const historyParam = router.query.history;
-      const expectedState = historyParam === 'true';
-
-      if (showHistory !== expectedState) {
-        setShouldAnimate(false); // Disable animation for programmatic changes
-        setShowHistory(expectedState);
-        // Re-enable animation after a short delay
-        setTimeout(() => setShouldAnimate(true), 50);
+    if (!router.isReady) {
+      return;
+    }
+    if (authResolved && !currentUser) {
+      if (view.owner !== OWNER_SCOPE_ALL) {
+        setView('owner', OWNER_SCOPE_ALL);
       }
-
-      // Sync historyDays state with URL if it has changed
-      const daysParam = router.query.historyDays;
-      if (
-        daysParam &&
-        typeof daysParam === 'string' &&
-        ['1', '5', '10', '30'].includes(daysParam)
-      ) {
-        const expectedDays = parseInt(daysParam);
-        if (historyDays !== expectedDays) {
-          setHistoryDays(expectedDays);
-        }
-      }
+      return;
+    }
+    if (scopeSeeded.current) {
+      return;
+    }
+    scopeSeeded.current = true;
+    const deepLinked = initialQuery.owner;
+    if (isOwnerScope(deepLinked)) {
+      writeStoredOwnerScope(deepLinked);
+      return;
+    }
+    const stored = readStoredOwnerScope();
+    if (stored && stored !== view.owner) {
+      setView('owner', stored);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [router.isReady, router.query.history, router.query.historyDays]);
+  }, [router.isReady, initialQuery, authResolved, currentUser, view.owner]);
 
   useEffect(() => {
     const fetchFilterData = async () => {
@@ -313,116 +464,65 @@ export function Clusters() {
     fetchFilterData();
   }, []);
 
-  // Helper function to update URL query parameters
-  const updateURLParams = (filters) => {
-    const query = { ...router.query };
-
-    let properties = [];
-    let operators = [];
-    let values = [];
-
-    filters.map((filter, _index) => {
-      properties.push(filter.property.toLowerCase() ?? '');
-      operators.push(filter.operator);
-      values.push(filter.value);
-    });
-
-    query.property = properties;
-    query.operator = operators;
-    query.value = values;
-
-    // Use replace to avoid adding to browser history for filter changes
-    router.replace(
-      {
-        pathname: router.pathname,
-        query,
-      },
-      undefined,
-      { shallow: true }
-    );
+  const selectScope = (scope) => {
+    setView('owner', scope);
+    writeStoredOwnerScope(scope);
   };
 
-  // Helper function to update show history in URL
-  const updateShowHistoryURL = (showHistoryValue) => {
-    const query = { ...router.query };
-    query.history = showHistoryValue.toString();
-
-    // Use replace to avoid adding to browser history for show history changes
-    router.replace(
-      {
-        pathname: router.pathname,
-        query,
-      },
-      undefined,
-      { shallow: true }
-    );
-  };
-
-  // Helper function to update history days in URL
-  const updateHistoryDaysURL = (historyDaysValue) => {
-    const query = { ...router.query };
-    query.historyDays = historyDaysValue.toString();
-
-    // Use replace to avoid adding to browser history for history days changes
-    router.replace(
-      {
-        pathname: router.pathname,
-        query,
-      },
-      undefined,
-      { shallow: true }
-    );
-  };
-
-  const updateFiltersByURLParams = () => {
-    const query = { ...router.query };
-
-    const properties = query.property;
-    const operators = query.operator;
-    const values = query.value;
-
-    if (properties === undefined) {
-      return;
+  // Remember the chosen window across an Active/All round trip: `history=off`
+  // carries no day count, so without this the toggle would silently reset a
+  // 30-day view to 1 day.
+  const lastHistoryDays = useRef(
+    parseHistory(view.history) ?? readStoredHistoryDays() ?? 1
+  );
+  useEffect(() => {
+    const days = parseHistory(view.history);
+    if (days !== null) {
+      lastHistoryDays.current = days;
+      writeStoredHistoryDays(days);
     }
+  }, [view.history]);
 
-    let filters = [];
-
-    const length = Array.isArray(properties) ? properties.length : 1;
-
-    const propertyMap = new Map();
-    propertyMap.set('', '');
-    propertyMap.set('status', 'Status');
-    propertyMap.set('cluster', 'Cluster');
-    propertyMap.set('user', 'User');
-    propertyMap.set('workspace', 'Workspace');
-    propertyMap.set('infra', 'Infra');
-
-    if (length === 1) {
-      filters.push({
-        property: propertyMap.get(properties),
-        operator: operators,
-        value: values,
-      });
-    } else {
-      for (let i = 0; i < length; i++) {
-        filters.push({
-          property: propertyMap.get(properties[i]),
-          operator: operators[i],
-          value: values[i],
-        });
-      }
-    }
-
-    setFilters(filters);
+  const selectHistoryTab = (showHistoryValue) => {
+    setView(
+      'history',
+      showHistoryValue ? `${lastHistoryDays.current}d` : 'off'
+    );
   };
+
+  const selectHistoryDays = (days) => {
+    setView('history', `${days}d`);
+  };
+
+  const explicitUserFilter = useMemo(
+    () =>
+      (filters || []).find(
+        (f) => (f.property || '').toLowerCase() === 'user' && f.value
+      ),
+    [filters]
+  );
+
+  const isMine = useMemo(
+    () =>
+      explicitUserFilter
+        ? currentUser &&
+          (String(explicitUserFilter.value) === currentUser.id ||
+            String(explicitUserFilter.value) === currentUser.name)
+        : userScope === OWNER_SCOPE_MINE,
+    [explicitUserFilter, currentUser, userScope]
+  );
+
+  const isEveryone = !explicitUserFilter && userScope === OWNER_SCOPE_ALL;
 
   const handleRefresh = () => {
-    // Invalidate cache to ensure fresh data is fetched
-    dashboardCache.invalidate(getClusters);
+    // Invalidate cache to ensure fresh data is fetched. Use invalidateFunction
+    // so every cache key is dropped regardless of arguments (e.g. the
+    // current-user-scoped [{allUsers: false}] entry used by "My Clusters").
+    dashboardCache.invalidateFunction(getClusters);
     dashboardCache.invalidate(getWorkspaces);
     // Only invalidate cluster history if we're currently showing history
     if (showHistory) {
-      dashboardCache.invalidate(getClusterHistory);
+      dashboardCache.invalidateFunction(getClusterHistory);
     }
 
     // Reset preloading state so ClusterTable can fetch fresh data immediately
@@ -439,108 +539,157 @@ export function Clusters() {
     });
   };
 
+  // Default filter input and active-filter chips.
+  const filterInput = (
+    <FilterDropdown
+      propertyList={PROPERTY_OPTIONS}
+      valueList={optionValues}
+      setFilters={setFilters}
+      placeholder="Filter clusters"
+      filters={filters}
+    />
+  );
+  const filterChips = <Filters filters={filters} setFilters={setFilters} />;
+
   return (
     <>
       <div className="flex flex-wrap items-center gap-2 mb-1 min-h-[20px]">
         <div className="flex items-center gap-2">
-          <Link
-            href="/clusters"
-            className="text-sky-blue hover:underline leading-none text-base"
-          >
+          <span className="text-content leading-none text-base">
             Sky Clusters
-          </Link>
+          </span>
         </div>
         <div className="w-full sm:w-auto max-w-xl">
-          <FilterDropdown
-            propertyList={PROPERTY_OPTIONS}
-            valueList={optionValues}
-            setFilters={setFilters}
-            updateURLParams={updateURLParams}
-            placeholder="Filter clusters"
-            filters={filters}
+          <PluginSlot
+            name="clusters.filters.input"
+            context={{
+              filters,
+              setFilters,
+              addFilter,
+              propertyList: PROPERTY_OPTIONS,
+              valueList: optionValues,
+              placeholder: 'Filter clusters',
+              defaultContent: filterInput,
+            }}
+            fallback={filterInput}
           />
         </div>
-        <div className="flex items-center gap-2 ml-auto">
-          <div className="flex items-center gap-2">
-            <label
-              className="flex items-center cursor-pointer"
-              title="Toggle cluster history"
-            >
-              <input
-                type="checkbox"
-                checked={showHistory}
-                onChange={(e) => {
-                  const newValue = e.target.checked;
-                  setShowHistory(newValue);
-                  updateShowHistoryURL(newValue);
-                }}
-                className="sr-only"
-              />
+      </div>
+
+      <PluginSlot
+        name="clusters.filters.active"
+        context={{ filters, setFilters, defaultContent: filterChips }}
+        fallback={filterChips}
+      />
+
+      {/* Toggles live on their own row (mirrors the Managed Jobs layout) so
+          they read consistently across pages and stay clear of the search
+          box. Refresh/last-updated sit on the right of the same row; below
+          lg the timestamp hides and Refresh stays level with the first
+          toggle row when the toggles wrap. */}
+      <div className="flex justify-between mb-4 max-lg:items-start lg:items-center">
+        <div className="flex flex-wrap items-center gap-2">
+          <SegmentedToggle
+            ariaLabel="Filter clusters by activity"
+            options={[
+              { value: 'active', label: 'Active' },
+              { value: 'all', label: 'All' },
+            ]}
+            value={showHistory ? 'all' : 'active'}
+            onChange={(value) => selectHistoryTab(value === 'all')}
+          />
+          {currentUser && (
+            <SegmentedToggle
+              ariaLabel="Filter clusters by owner"
+              options={[
+                { value: OWNER_SCOPE_MINE, label: 'My Clusters' },
+                { value: OWNER_SCOPE_ALL, label: 'All Clusters' },
+              ]}
+              value={
+                isMine ? OWNER_SCOPE_MINE : isEveryone ? OWNER_SCOPE_ALL : null
+              }
+              onChange={selectScope}
+            />
+          )}
+          {/* Scope hint: when the table is filtered to the current user's
+              clusters, remind them and offer a one-click path to All
+              Clusters (mirrors the Managed Jobs page). Suppressed in the
+              empty state (the empty-state CTA already says this) and when
+              an explicit User filter has overridden the toggle. */}
+          {userScope === OWNER_SCOPE_MINE &&
+            currentUser &&
+            !explicitUserFilter &&
+            scopedHasRows && (
               <div
-                className={`relative inline-flex h-5 w-9 items-center rounded-full ${shouldAnimate ? 'transition-colors' : ''} ${
-                  showHistory ? 'bg-sky-600' : 'bg-gray-300'
-                }`}
+                className="inline-flex items-center gap-2 rounded-full border border-sky-line/70 bg-sky-tint pl-2 pr-2.5 py-0.5 text-xs shrink-0"
+                role="status"
+                aria-live="polite"
               >
-                <span
-                  className={`inline-block h-3 w-3 transform rounded-full bg-white ${shouldAnimate ? 'transition-transform' : ''} ${
-                    showHistory ? 'translate-x-5' : 'translate-x-1'
-                  }`}
-                />
+                <InfoIcon className="h-3 w-3 text-sky-fg shrink-0" />
+                <span className="text-content">
+                  Showing your clusters only.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => selectScope(OWNER_SCOPE_ALL)}
+                  className="font-medium text-sky-fg-strong transition-colors hover:text-sky-fg-stronger hover:underline"
+                >
+                  View all clusters
+                </button>
               </div>
-              <span className="ml-2 text-sm text-gray-700">Show history</span>
-            </label>
-            {showHistory && (
-              <Select
-                value={historyDays.toString()}
-                onValueChange={(value) => {
-                  const newDays = parseInt(value);
-                  setHistoryDays(newDays);
-                  updateHistoryDaysURL(newDays);
-                }}
-              >
-                <SelectTrigger className="w-24 h-8 text-xs">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="1">1 day</SelectItem>
-                  <SelectItem value="5">5 days</SelectItem>
-                  <SelectItem value="10">10 days</SelectItem>
-                  <SelectItem value="30">30 days</SelectItem>
-                </SelectContent>
-              </Select>
             )}
-          </div>
+        </div>
+        <div className="flex items-center gap-2 shrink-0 ml-2 max-lg:h-8">
+          {showHistory && (
+            <Select
+              value={historyDays.toString()}
+              onValueChange={(value) => selectHistoryDays(parseInt(value))}
+            >
+              <SelectTrigger className="w-24 h-8 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="1">1 day</SelectItem>
+                <SelectItem value="5">5 days</SelectItem>
+                <SelectItem value="10">10 days</SelectItem>
+                <SelectItem value="30">30 days</SelectItem>
+              </SelectContent>
+            </Select>
+          )}
           {loading && (
             <div className="flex items-center">
               <CircularProgress size={15} className="mt-0" />
-              <span className="ml-2 text-gray-500 text-sm">Loading...</span>
+              <span className="max-lg:hidden ml-2 text-content-tertiary text-sm">
+                Loading...
+              </span>
             </div>
           )}
           {!loading && lastFetchedTime && (
-            <LastUpdatedTimestamp timestamp={lastFetchedTime} />
+            <div className="max-lg:hidden lg:flex lg:items-center">
+              <LastUpdatedTimestamp timestamp={lastFetchedTime} />
+            </div>
           )}
           <button
             onClick={handleRefresh}
             disabled={loading}
-            className="text-sky-blue hover:text-sky-blue-bright flex items-center"
+            title="Refresh"
+            className="text-brand hover:text-brand-bright flex items-center text-sm"
           >
-            <RotateCwIcon className="h-4 w-4 mr-1.5" />
+            <RotateCwIcon className={`h-4 w-4 ${isMobile ? '' : 'mr-1.5'}`} />
             {!isMobile && <span>Refresh</span>}
           </button>
         </div>
       </div>
-
-      <Filters
-        filters={filters}
-        setFilters={setFilters}
-        updateURLParams={updateURLParams}
-      />
 
       <ClusterTable
         refreshInterval={REFRESH_INTERVAL}
         setLoading={setLoading}
         refreshDataRef={refreshDataRef}
         filters={filters}
+        userScope={userScope}
+        currentUser={currentUser}
+        onViewAllClusters={() => selectScope(OWNER_SCOPE_ALL)}
+        onRowsPresenceChange={setScopedHasRows}
         showHistory={showHistory}
         historyDays={historyDays}
         onOpenSSHModal={(cluster) => {
@@ -576,6 +725,10 @@ export function ClusterTable({
   setLoading,
   refreshDataRef,
   filters,
+  userScope,
+  currentUser,
+  onViewAllClusters,
+  onRowsPresenceChange,
   showHistory,
   historyDays,
   onOpenSSHModal,
@@ -587,6 +740,33 @@ export function ClusterTable({
     key: null,
     direction: 'ascending',
   });
+  const contextDisplayNames = useContextDisplayNames();
+  // The row whose Details cell is expanded below it, as in the jobs table.
+  const [expandedRowId, setExpandedRowId] = useState(null);
+  const expandedRowRef = useRef(null);
+
+  useEffect(() => {
+    const handleClickOutside = (event) => {
+      if (
+        expandedRowId &&
+        expandedRowRef.current &&
+        !expandedRowRef.current.contains(event.target) &&
+        !isDetailsToggle(event.target)
+      ) {
+        setExpandedRowId(null);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, [expandedRowId]);
+
+  // Per-workspace writability, so the per-row Connect/VSCode actions can be
+  // disabled for clusters in workspaces the user can only read (read-only
+  // visibility). Shared with the cluster detail page; missing entry -> treated
+  // as writable (open/default).
+  const { isWorkspaceWritable, workspacesConfig } = useWorkspacesConfig();
 
   // Read initial page/limit from URL
   const getInitialPage = () => {
@@ -599,12 +779,37 @@ export function ClusterTable({
   };
   const getInitialLimit = () => {
     if (typeof window !== 'undefined') {
+      // An explicit URL query param wins (e.g. a shared/bookmarked link);
+      // otherwise fall back to the last choice persisted in localStorage,
+      // and finally to the default of 10.
       const params = new URLSearchParams(window.location.search);
       const ps = parseInt(params.get('pageSize'), 10);
-      return [10, 30, 50, 100, 200].includes(ps) ? ps : 10;
+      if (CLUSTERS_PAGE_SIZE_OPTIONS.includes(ps)) {
+        return ps;
+      }
+      return getPersistedPageSize(
+        CLUSTERS_PAGE_SIZE_STORAGE_KEY,
+        CLUSTERS_PAGE_SIZE_OPTIONS,
+        10
+      );
     }
     return 10;
   };
+
+  // An explicit User filter from the dropdown overrides the My/All toggle, so
+  // in that case we fetch every user's clusters and let the filter match.
+  const hasExplicitUserFilter = (filters || []).some(
+    (f) => (f.property || '').toLowerCase() === 'user' && f.value
+  );
+
+  // Scope the fetch to the current user server-side ("My Clusters") instead of
+  // pulling everyone's clusters and filtering client-side. Falls back to all
+  // users when the caller is anonymous or an explicit User filter is active.
+  const allUsers = !(
+    userScope === OWNER_SCOPE_MINE &&
+    currentUser &&
+    !hasExplicitUserFilter
+  );
 
   // Use the cluster data hook (supports plugin override for server-side pagination)
   const {
@@ -629,6 +834,8 @@ export function ClusterTable({
     filters,
     initialPage: getInitialPage(),
     initialLimit: getInitialLimit(),
+    allUsers,
+    currentUser,
   });
 
   // Sync page/limit to URL query params.
@@ -648,7 +855,10 @@ export function ClusterTable({
       url.searchParams.delete('pageSize');
     }
     if (url.href !== window.location.href) {
-      window.history.replaceState(null, '', url.toString());
+      // Keep the existing state so Next's router entry (`__N`, `key`) survives;
+      // nulling it makes a later popstate change the address bar without
+      // re-rendering the page.
+      window.history.replaceState(window.history.state, '', url.toString());
     }
   }, [page, limit]);
 
@@ -666,7 +876,7 @@ export function ClusterTable({
     setLoading(hookLoading);
   }, [hookLoading, setLoading]);
 
-  const fetchOptionValuesFromClusters = (clusters) => {
+  const fetchOptionValuesFromClusters = (clusters, workspacesConfig) => {
     let optionValues = {
       status: [],
       cluster: [],
@@ -686,7 +896,11 @@ export function ClusterTable({
       pushWithoutDuplication(optionValues.status, cluster.status);
       pushWithoutDuplication(optionValues.cluster, cluster.cluster);
       pushWithoutDuplication(optionValues.user, cluster.user);
-      pushWithoutDuplication(optionValues.workspace, cluster.workspace);
+      pushWithoutDuplication(
+        optionValues.workspace,
+        cluster.workspace_name ||
+          getWorkspaceName(workspacesConfig, cluster.workspace)
+      );
       // Use full_infra for filter values so they match database values
       pushWithoutDuplication(
         optionValues.infra,
@@ -711,41 +925,32 @@ export function ClusterTable({
   // Update filter option values when data changes
   useEffect(() => {
     if (allData && allData.length > 0) {
-      setOptionValues(fetchOptionValuesFromClusters(allData));
+      setOptionValues(fetchOptionValuesFromClusters(allData, workspacesConfig));
     }
-  }, [allData, setOptionValues]);
+  }, [allData, setOptionValues, workspacesConfig]);
 
   // Use useMemo to compute sorted and filtered data
   // For server-side pagination, data is already paginated, so we apply filters/sort to hookData
   // For client-side pagination, we apply filters/sort to allData, then paginate
   const sortedData = React.useMemo(() => {
-    // Main filter function
-    const filterData = (data, filters) => {
-      if (filters.length === 0) {
-        return data;
-      }
-
-      return data.filter((item) => {
-        let result = null;
-
-        for (let i = 0; i < filters.length; i++) {
-          const filter = filters[i];
-          const current = evaluateCondition(item, filter);
-
-          if (result === null) {
-            result = current;
-          } else {
-            result = result && current;
-          }
-        }
-
-        return result;
-      });
-    };
-
     // For server-side pagination, server already handles filtering - just apply sorting
-    // For client-side pagination, we filter/sort the full data then paginate
-    const dataToProcess = isServerPagination ? hookData : allData;
+    // For client-side pagination, we filter/sort the full data then paginate.
+    // The current-user ("My Clusters") scope is applied server-side via the
+    // allUsers flag on useClusterData, so no client-side owner filter here.
+    // Filters and sorting go by the workspace name; records hold the id
+    // (history rows and older servers carry no name).
+    const dataToProcess = (isServerPagination ? hookData : allData || []).map(
+      (cluster) =>
+        cluster.workspace_name
+          ? cluster
+          : {
+              ...cluster,
+              workspace_name: getWorkspaceName(
+                workspacesConfig,
+                cluster.workspace
+              ),
+            }
+    );
 
     if (!isServerPagination) {
       const historicalCount = (allData || []).filter(
@@ -763,10 +968,55 @@ export function ClusterTable({
 
     const filteredData = isServerPagination
       ? dataToProcess
-      : filterData(dataToProcess, filters);
+      : filterData(dataToProcess, filters, { orProperties: OR_PROPERTIES });
 
     return sortData(filteredData, sortConfig.key, sortConfig.direction);
-  }, [hookData, allData, sortConfig, filters, isServerPagination]);
+  }, [
+    hookData,
+    allData,
+    sortConfig,
+    filters,
+    isServerPagination,
+    workspacesConfig,
+  ]);
+
+  // Number of clusters owned by *other* users, i.e. how many rows switching to
+  // "All Clusters" would actually reveal. Used to gate the empty-state CTA so
+  // we don't nudge to All when there's nothing to show. Because the table is
+  // now scoped to the current user server-side, the scoped data no longer
+  // contains other users' clusters; probe for the all-users count (a cheap
+  // single-row page on the server-pagination path, or the shared all-users
+  // cache otherwise) only when the "My Clusters" view comes back empty.
+  const [othersTotal, setOthersTotal] = useState(0);
+  const scopedEmpty = isServerPagination
+    ? total === 0
+    : sortedData.length === 0;
+  // Report whether the current scope has rows so the parent can gate the
+  // "Showing your clusters only" hint (hidden while loading or empty).
+  useEffect(() => {
+    onRowsPresenceChange?.(!scopedEmpty && !hookLoading);
+  }, [scopedEmpty, hookLoading, onRowsPresenceChange]);
+  useEffect(() => {
+    let cancelled = false;
+    const scopedToMine =
+      userScope === OWNER_SCOPE_MINE && currentUser && !hasExplicitUserFilter;
+    if (!scopedToMine || hookLoading || !scopedEmpty) {
+      setOthersTotal(0);
+      return;
+    }
+    (async () => {
+      try {
+        const others = await getOtherUsersClustersCount(currentUser);
+        if (cancelled) return;
+        setOthersTotal(others);
+      } catch (e) {
+        if (!cancelled) setOthersTotal(0);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [userScope, currentUser, hasExplicitUserFilter, hookLoading, scopedEmpty]);
 
   // Expose refresh to parent component
   React.useEffect(() => {
@@ -826,10 +1076,9 @@ export function ClusterTable({
   const handlePageSizeChange = (e) => {
     const newSize = parseInt(e.target.value, 10);
     setLimit(newSize);
+    // Remember the choice so it sticks across reloads.
+    persistPageSize(CLUSTERS_PAGE_SIZE_STORAGE_KEY, newSize);
   };
-
-  // Get plugin columns
-  const pluginColumns = useTableColumns('clusters', { showHistory });
 
   // Define base columns with their order
   const baseColumns = [
@@ -884,7 +1133,7 @@ export function ClusterTable({
         <TableCell>
           <Link
             href={`/clusters/${item.isHistorical ? item.cluster_hash : item.cluster || item.name}`}
-            className="text-blue-600"
+            className="text-blue-fg"
           >
             {item.cluster || item.name}
           </Link>
@@ -922,24 +1171,25 @@ export function ClusterTable({
       order: 3,
       header: {
         label: 'Workspace',
-        sortKey: 'workspace',
+        sortKey: 'workspace_name',
         className: 'sortable whitespace-nowrap',
       },
       renderHeader: () => (
         <TableHead
           className="sortable whitespace-nowrap"
-          onClick={() => requestSort('workspace')}
+          onClick={() => requestSort('workspace_name')}
         >
-          Workspace{getSortDirection('workspace')}
+          Workspace{getSortDirection('workspace_name')}
         </TableHead>
       ),
       renderCell: (item) => (
         <TableCell>
           <Link
             href="/workspaces"
-            className="text-gray-700 hover:text-blue-600 hover:underline"
+            className="text-content hover:text-blue-fg hover:underline"
           >
-            {item.workspace || 'default'}
+            {item.workspace_name ||
+              getWorkspaceName(workspacesConfig, item.workspace)}
           </Link>
         </TableCell>
       ),
@@ -960,25 +1210,46 @@ export function ClusterTable({
           Infra{getSortDirection('infra')}
         </TableHead>
       ),
-      renderCell: (item) => (
-        <TableCell>
+      renderCell: (item) => {
+        // The default rendering, also handed to the plugin slot below as
+        // `defaultContent`: a plugin that only wants to change how *some*
+        // clusters read can return it unchanged for the rest, instead of
+        // reimplementing this markup. `fallback` keeps the no-plugin case
+        // byte-identical.
+        // A Kubernetes context is shown by its display name, if it has one.
+        // Only what is shown changes: sorting and the Infra filter keep
+        // using the row's own `infra`, with the context name. 25 is the
+        // length the row's region is truncated to.
+        const { infra, fullInfra } = getInfraWithContextDisplayName(
+          item,
+          contextDisplayNames,
+          { maxLength: 25 }
+        );
+        const infraContent = (
           <NonCapitalizedTooltip
-            content={item.full_infra || item.infra}
+            content={fullInfra}
             className="text-sm text-muted-foreground"
           >
             <span>
-              <Link href="/infra" className="text-blue-600 hover:underline">
+              <Link href="/infra" className="text-blue-fg hover:underline">
                 {item.cloud}
               </Link>
-              {item.infra.includes('(') && (
-                <span>
-                  {' ' + item.infra.substring(item.infra.indexOf('('))}
-                </span>
+              {infra.includes('(') && (
+                <span>{' ' + infra.substring(infra.indexOf('('))}</span>
               )}
             </span>
           </NonCapitalizedTooltip>
-        </TableCell>
-      ),
+        );
+        return (
+          <TableCell>
+            <PluginSlot
+              name="clusters.table.infra"
+              context={{ cluster: item, defaultContent: infraContent }}
+              fallback={infraContent}
+            />
+          </TableCell>
+        );
+      },
     },
     {
       id: 'resources',
@@ -1081,25 +1352,48 @@ export function ClusterTable({
       ),
     },
     {
+      id: 'details',
+      order: 8.5,
+      // Only history rows carry details; a plugin column replacing this one
+      // decides for itself.
+      conditional: true,
+      renderHeader: () => <TableHead>Details</TableHead>,
+      renderCell: (item) => (
+        <TableCell>
+          {item.details ? (
+            <TruncatedDetails
+              text={item.details}
+              rowId={detailsRowId(item)}
+              expandedRowId={expandedRowId}
+              setExpandedRowId={setExpandedRowId}
+            />
+          ) : (
+            '-'
+          )}
+        </TableCell>
+      ),
+    },
+    {
       id: 'actions',
       order: 9,
       header: {
         label: 'Actions',
-        className: 'md:sticky md:right-0 md:bg-white',
+        className: 'md:sticky md:right-0 md:bg-surface',
       },
       renderHeader: () => (
-        <TableHead className="md:sticky md:right-0 md:bg-white">
+        <TableHead className="md:sticky md:right-0 md:bg-surface">
           Actions
         </TableHead>
       ),
       renderCell: (item) => (
-        <TableCell className="text-left md:sticky md:right-0 md:bg-white">
+        <TableCell className="text-left md:sticky md:right-0 md:bg-surface">
           {!item.isHistorical && (
             <Status2Actions
               cluster={item.cluster}
               status={item.status}
               onOpenSSHModal={onOpenSSHModal}
               onOpenVSCodeModal={onOpenVSCodeModal}
+              writable={isWorkspaceWritable(item.workspace)}
             />
           )}
         </TableCell>
@@ -1107,8 +1401,7 @@ export function ClusterTable({
     },
   ];
 
-  // Add plugin columns to the array
-  const pluginColumnDefs = pluginColumns.map((col) => ({
+  const transformPluginColumn = (col) => ({
     id: col.id,
     order: col.header.order,
     isPlugin: true,
@@ -1133,7 +1426,14 @@ export function ClusterTable({
       );
     },
     renderCell: (item) => {
-      const context = { item, showHistory, historyDays };
+      const context = {
+        item,
+        showHistory,
+        historyDays,
+        expandedRowId,
+        setExpandedRowId,
+        expandedRowRef,
+      };
       const cellContent = col.cell.render(item, context);
       return (
         <TableCell className={col.cell.className || ''}>
@@ -1141,16 +1441,14 @@ export function ClusterTable({
         </TableCell>
       );
     },
-  }));
+  });
 
-  // Merge base and plugin columns, sort by order
-  const allColumns = [...baseColumns, ...pluginColumnDefs].sort(
-    (a, b) => a.order - b.order
-  );
-
-  // Filter out conditional columns that shouldn't be shown
-  const visibleColumns = allColumns.filter(
-    (col) => !col.conditional || (col.conditional && showHistory)
+  // A plugin column with a base column's id replaces it (e.g. Details).
+  const visibleColumns = useMergedTableColumns(
+    'clusters',
+    baseColumns,
+    { showHistory, shouldShowColumn: () => showHistory },
+    transformPluginColumn
   );
 
   // Calculate dynamic colSpan
@@ -1174,7 +1472,7 @@ export function ClusterTable({
                 <TableRow>
                   <TableCell
                     colSpan={totalColSpan}
-                    className="text-center py-6 text-gray-500"
+                    className="text-center py-6 text-content-tertiary"
                   >
                     <div className="flex justify-center items-center">
                       <CircularProgress size={20} className="mr-2" />
@@ -1185,15 +1483,46 @@ export function ClusterTable({
               ) : paginatedData.length > 0 && !isForceEmpty() ? (
                 paginatedData.map((item, index) => {
                   return (
-                    <TableRow key={index}>
-                      {visibleColumns.map((col) =>
-                        React.cloneElement(col.renderCell(item), {
-                          key: col.id,
-                        })
+                    <React.Fragment key={index}>
+                      <TableRow>
+                        {visibleColumns.map((col) =>
+                          React.cloneElement(col.renderCell(item), {
+                            key: col.id,
+                          })
+                        )}
+                      </TableRow>
+                      {expandedRowId === detailsRowId(item) && (
+                        <ExpandedDetailsRow
+                          text={item.details}
+                          colSpan={totalColSpan}
+                          innerRef={expandedRowRef}
+                        />
                       )}
-                    </TableRow>
+                    </React.Fragment>
                   );
                 })
+              ) : userScope === OWNER_SCOPE_MINE &&
+                currentUser &&
+                !hasExplicitUserFilter &&
+                othersTotal > 0 ? (
+                <EmptyTableState
+                  colSpan={totalColSpan}
+                  icon={<ServerIcon className="w-5 h-5" />}
+                  title={`You don't have any${showHistory ? '' : ' active'} clusters${showHistory ? ' yet' : ''}`}
+                  description={`${othersTotal.toLocaleString()} cluster${
+                    othersTotal === 1 ? '' : 's'
+                  } owned by other users — switch to All Clusters to see them.`}
+                  action={
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={onViewAllClusters}
+                      className="text-brand hover:text-brand-bright"
+                    >
+                      View all clusters
+                    </Button>
+                  }
+                />
               ) : (
                 <EmptyTableState
                   colSpan={totalColSpan}
@@ -1232,6 +1561,7 @@ export function ClusterTable({
           }
           pageSize={limit}
           onPageSizeChange={handlePageSizeChange}
+          pageSizeOptions={CLUSTERS_PAGE_SIZE_OPTIONS}
         />
       )}
     </div>
@@ -1264,8 +1594,8 @@ export const enabledActions = (status) => {
 };
 
 const actionIcons = {
-  connect: <Terminal className="w-4 h-4 text-gray-500 inline-block" />,
-  VSCode: <SquareCode className="w-4 h-4 text-gray-500 inline-block" />,
+  connect: <Terminal className="w-4 h-4 text-content-tertiary inline-block" />,
+  VSCode: <SquareCode className="w-4 h-4 text-content-tertiary inline-block" />,
 };
 
 export function Status2Actions({
@@ -1274,6 +1604,11 @@ export function Status2Actions({
   status,
   onOpenSSHModal,
   onOpenVSCodeModal,
+  // False when the cluster is in a workspace the current user cannot write to
+  // (e.g. a read-only workspace they are not a member of). Connect (SSH) and
+  // VSCode both open an interactive shell, so they are write operations and
+  // must be disabled for non-members.
+  writable = true,
 }) {
   const actions = enabledActions(status);
   const isMobile = useMobile();
@@ -1312,7 +1647,11 @@ export function Status2Actions({
           if (!withLabel) {
             label = '';
           }
-          if (actions.includes(actionName)) {
+          if (!writable) {
+            tooltipText =
+              'Read-only: you are not a member of this cluster’s workspace';
+          }
+          if (writable && actions.includes(actionName)) {
             return (
               <Tooltip
                 key={actionName}
@@ -1321,7 +1660,7 @@ export function Status2Actions({
               >
                 <button
                   onClick={() => handleActionClick(actionName)}
-                  className="text-sky-blue hover:text-sky-blue-bright font-medium inline-flex items-center"
+                  className="text-brand hover:text-brand-bright font-medium inline-flex items-center"
                 >
                   {actionIcon}
                   {!isMobile && <span className="ml-1.5">{label}</span>}
@@ -1329,8 +1668,11 @@ export function Status2Actions({
               </Tooltip>
             );
           }
+          // The read-only hint is a full sentence, so it must not be
+          // title-cased.
+          const DisabledTooltip = !writable ? NonCapitalizedTooltip : Tooltip;
           return (
-            <Tooltip
+            <DisabledTooltip
               key={actionName}
               content={tooltipText}
               className="capitalize text-sm text-muted-foreground"
@@ -1342,7 +1684,7 @@ export function Status2Actions({
                 {actionIcon}
                 {!isMobile && <span className="ml-1.5">{label}</span>}
               </span>
-            </Tooltip>
+            </DisabledTooltip>
           );
         })}
       </div>
@@ -1354,7 +1696,6 @@ const FilterDropdown = ({
   propertyList = [],
   valueList,
   setFilters,
-  updateURLParams,
   placeholder = 'Filter clusters',
   filters = [],
 }) => {
@@ -1477,19 +1818,9 @@ const FilterDropdown = ({
 
   const handleOptionSelect = (option) => {
     trackFilterUsed('cluster', { property: propertyValue, value: option });
-    setFilters((prevFilters) => {
-      const updatedFilters = [
-        ...prevFilters,
-        {
-          property: getPropertyLabel(propertyValue),
-          operator: ':',
-          value: option,
-        },
-      ];
-
-      updateURLParams(updatedFilters);
-      return updatedFilters;
-    });
+    setFilters((prevFilters) =>
+      addFilter(prevFilters, getPropertyLabel(propertyValue), option)
+    );
     setIsOpen(false);
     setValue('');
     inputRef.current.focus();
@@ -1497,19 +1828,9 @@ const FilterDropdown = ({
 
   const handleKeyDown = (e) => {
     if (e.key === 'Enter' && value.trim() !== '') {
-      setFilters((prevFilters) => {
-        const updatedFilters = [
-          ...prevFilters,
-          {
-            property: getPropertyLabel(propertyValue),
-            operator: ':',
-            value: value,
-          },
-        ];
-
-        updateURLParams(updatedFilters);
-        return updatedFilters;
-      });
+      setFilters((prevFilters) =>
+        addFilter(prevFilters, getPropertyLabel(propertyValue), value)
+      );
       setValue('');
       setIsOpen(false);
     } else if (e.key === 'Escape') {
@@ -1519,8 +1840,8 @@ const FilterDropdown = ({
   };
 
   return (
-    <div className="flex flex-row border border-gray-300 rounded-md overflow-visible">
-      <div className="border-r border-gray-300 flex-shrink-0">
+    <div className="flex flex-row border border-line-strong rounded-md overflow-visible">
+      <div className="border-r border-line-strong flex-shrink-0">
         <Select onValueChange={setPropertyValue} value={propertyValue}>
           <SelectTrigger
             aria-label="Filter Property"
@@ -1555,7 +1876,7 @@ const FilterDropdown = ({
               setValue('');
               setIsOpen(false);
             }}
-            className="absolute right-2 top-1/2 transform -translate-y-1/2 text-gray-400 hover:text-gray-600"
+            className="absolute right-2 top-1/2 transform -translate-y-1/2 text-content-faint hover:text-content-secondary"
             title="Clear filter"
             tabIndex={-1}
           >
@@ -1577,20 +1898,20 @@ const FilterDropdown = ({
         {isOpen && valueOptions.length > 0 && (
           <div
             ref={dropdownRef}
-            className="absolute z-50 mt-1 w-full bg-white border border-gray-200 rounded-md shadow-lg max-h-60 overflow-y-auto"
+            className="absolute z-50 mt-1 w-full bg-surface border border-line rounded-md shadow-lg max-h-60 overflow-y-auto"
             style={{ zIndex: 9999 }}
           >
             {valueOptions.map((option, index) => (
               <div
                 key={`${option}-${index}`}
-                className={`px-3 py-2 cursor-pointer hover:bg-gray-50 text-sm ${
+                className={`px-3 py-2 cursor-pointer hover:bg-surface-hover text-sm ${
                   index !== valueOptions.length - 1
-                    ? 'border-b border-gray-100'
+                    ? 'border-b border-line-subtle'
                     : ''
                 }`}
                 onClick={() => handleOptionSelect(option)}
               >
-                <span className="text-sm text-gray-700">{option}</span>
+                <span className="text-sm text-content">{option}</span>
               </div>
             ))}
           </div>
@@ -1600,21 +1921,14 @@ const FilterDropdown = ({
   );
 };
 
-const Filters = ({ filters = [], setFilters, updateURLParams }) => {
+const Filters = ({ filters = [], setFilters }) => {
   const onRemove = (index) => {
-    setFilters((prevFilters) => {
-      const updatedFilters = prevFilters.filter(
-        (_, _index) => _index !== index
-      );
-
-      updateURLParams(updatedFilters);
-
-      return updatedFilters;
-    });
+    setFilters((prevFilters) =>
+      prevFilters.filter((_, _index) => _index !== index)
+    );
   };
 
   const clearFilters = () => {
-    updateURLParams([]);
     setFilters([]);
   };
 
@@ -1634,7 +1948,7 @@ const Filters = ({ filters = [], setFilters, updateURLParams }) => {
             <>
               <button
                 onClick={clearFilters}
-                className="rounded-full px-4 py-1 text-sm text-gray-700 bg-gray-200 hover:bg-gray-300"
+                className="rounded-full px-4 py-1 text-sm text-content bg-surface-strong hover:bg-surface-stronger"
               >
                 Clear filters
               </button>
@@ -1649,7 +1963,7 @@ const Filters = ({ filters = [], setFilters, updateURLParams }) => {
 const FilterItem = ({ filter, onRemove }) => {
   return (
     <>
-      <div className="flex items-center text-blue-600 bg-blue-100 px-1 py-1 rounded-full text-sm">
+      <div className="flex items-center text-blue-fg bg-blue-tint-strong px-1 py-1 rounded-full text-sm">
         <div className="flex items-center gap-1 px-2">
           <span>{`${filter.property} `}</span>
           <span>{`${filter.operator} `}</span>
@@ -1658,7 +1972,7 @@ const FilterItem = ({ filter, onRemove }) => {
 
         <button
           onClick={() => onRemove()}
-          className="p-0.5 ml-1 transform text-gray-400 hover:text-gray-600 bg-blue-500 hover:bg-blue-600 rounded-full flex flex-col items-center"
+          className="p-0.5 ml-1 transform text-content-faint hover:text-content-secondary bg-blue-solid-soft hover:bg-blue-solid rounded-full flex flex-col items-center"
           title="Clear filter"
         >
           <svg

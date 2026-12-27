@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from sky.provision.kubernetes import reads
 from sky.utils import config_utils
 from sky.utils.kubernetes import config_map_utils
 
@@ -158,7 +159,7 @@ class TestConfigMapSync(unittest.TestCase):
         from sky import skypilot_config
         with mock.patch.object(skypilot_config, 'get_user_config_path',
                                return_value=config_path), \
-             mock.patch('sky.utils.yaml_utils.dump_yaml') as mock_dump_yaml, \
+             mock.patch('sky.utils.yaml_utils.dump_yaml_atomic') as mock_dump_yaml, \
              mock.patch('sky.skypilot_config.reload_config'):
 
             config = config_utils.Config({'test': 'value'})
@@ -185,7 +186,7 @@ class TestConfigMapSync(unittest.TestCase):
         from sky import skypilot_config
         with mock.patch.object(skypilot_config, 'get_user_config_path',
                                return_value=config_path), \
-             mock.patch('sky.utils.yaml_utils.dump_yaml') as mock_dump_yaml, \
+             mock.patch('sky.utils.yaml_utils.dump_yaml_atomic') as mock_dump_yaml, \
              mock.patch('sky.skypilot_config.reload_config'):
 
             config = config_utils.Config({'test': 'value'})
@@ -237,8 +238,11 @@ class TestConfigMapSync(unittest.TestCase):
         # Mock successful creation
         mock_core_api.create_namespaced_config_map.return_value = None
 
-        config_map_utils.initialize_configmap_sync_on_startup(config_path)
+        with mock.patch('sky.provision.kubernetes.reads.core_api',
+                        return_value=mock_core_api) as read_api:
+            config_map_utils.initialize_configmap_sync_on_startup(config_path)
 
+        read_api.assert_called_once_with(consistency=reads.FRESH)
         # Verify ConfigMap creation was called
         mock_core_api.create_namespaced_config_map.assert_called_once()
 

@@ -2,6 +2,7 @@
 import ast
 import difflib
 import hashlib
+import math
 import os
 import tempfile
 import time
@@ -163,13 +164,31 @@ class LazyDataFrame:
     def __init__(self, filename: str, update_if_stale_func: Callable[[], bool]):
         self._filename = filename
         self._df: Optional['pd.DataFrame'] = None
+        # mtime of the file when self._df was read. Another process (e.g.
+        # another API server worker) may replace the file on disk; comparing
+        # the mtime makes every process pick up the new copy, not only the
+        # one that downloaded it.
+        self._df_mtime: Optional[float] = None
         self._update_if_stale_func = update_if_stale_func
+
+    def _file_mtime(self) -> Optional[float]:
+        try:
+            return os.path.getmtime(self._filename)
+        except OSError:
+            return None
 
     @annotations.lru_cache(scope='request')
     def _load_df(self) -> 'pd.DataFrame':
-        if self._update_if_stale_func() or self._df is None:
+        updated = self._update_if_stale_func()
+        mtime = self._file_mtime()
+        if updated or self._df is None or mtime != self._df_mtime:
             try:
-                self._df = pd.read_csv(self._filename)
+                # A catalog whose rows all lack a GPU has an empty
+                # AcceleratorName column, which pandas reads as float. The
+                # .str filters on that column then raise AttributeError.
+                self._df = pd.read_csv(self._filename,
+                                       dtype={'AcceleratorName': str})
+                self._df_mtime = mtime
             except Exception as e:  # pylint: disable=broad-except
                 # As users can manually modify the catalog, read_csv can fail.
                 logger.error(f'Failed to read {self._filename}. '
@@ -673,6 +692,48 @@ def get_local_disk_from_instance_type_impl(df: 'pd.DataFrame',
     return f'{mode}:{int(total_size)}'
 
 
+def get_efa_count_for_accelerator_impl(
+    df: 'pd.DataFrame',
+    acc_name: str,
+    acc_count: Union[int, float],
+) -> Optional[int]:
+    """EFA interfaces to request for ``acc_count`` of ``acc_name``, or None.
+
+    On a scale-from-zero cluster we can't know which instance variant of the
+    accelerator the autoscaler will provision, so we size from the LOWEST
+    EFA-per-accelerator ratio among the EFA-capable variants that can host the
+    request (``AcceleratorCount >= acc_count``). This makes the request
+    satisfiable on whatever variant is chosen and never strands GPUs (the
+    per-accelerator EFA ask never exceeds any variant's per-accelerator supply,
+    so the accelerator stays the binding resource).
+
+    Sizing from the max-EFA variant instead over-requests on a leaner
+    same-accelerator variant, in two ways seen in the catalog today:
+      * Unschedulable -- H100:1 sized from p5.48xlarge (32 EFA / 8 GPU) asks for
+        4, but p5.4xlarge (1 EFA) can't satisfy it.
+      * Stranded GPUs -- H200:1 sized from p5e (32 EFA / 8 GPU) asks for 4, so
+        only 4 of p5en's (16 EFA / 8 GPU) 8 GPUs are usable (correct: 2).
+    Restricting to hosting-capable variants keeps a full-node request rich
+    (H100:8 -> 32 on p5.48xlarge) while a partial request drops to the leanest
+    variant's ratio (H100:1 -> 1).
+
+    Returns None (degrade to no EFA, i.e. today's behavior) when the catalog has
+    no ``MaximumEfaInterfaces`` column (older/hosted catalog) or no EFA-capable
+    variant of the accelerator can host the request.
+    """
+    if 'MaximumEfaInterfaces' not in df.columns:
+        return None
+    matches = df[
+        df['AcceleratorName'].str.fullmatch(acc_name, case=False, na=False) &
+        df['MaximumEfaInterfaces'].notna() & (df['MaximumEfaInterfaces'] > 0) &
+        df['AcceleratorCount'].notna() & (df['AcceleratorCount'] >= acc_count)]
+    if matches.empty:
+        return None
+    min_efa_per_acc = (matches['MaximumEfaInterfaces'] /
+                       matches['AcceleratorCount']).min()
+    return max(1, math.floor(acc_count * min_efa_per_acc))
+
+
 def get_instance_type_for_accelerator_impl(
     df: 'pd.DataFrame',
     acc_name: str,
@@ -929,7 +990,7 @@ def get_hourly_cost_from_pricing(
     cpus: float,
     memory: float,
     accelerator_name: Optional[str],
-    accelerator_count: Optional[int],
+    accelerator_count: Optional[Union[int, float]],
 ) -> float:
     """Compute hourly cost from a pricing config dict.
 

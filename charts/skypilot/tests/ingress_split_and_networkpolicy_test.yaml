@@ -1,0 +1,241 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/helm-unittest/helm-unittest/main/schema/helm-testsuite.json
+# GHSA-rq7v-xgc4-gcx9 follow-up: the ingress->API-server shared secret must
+# not be sent to other backends, and an optional NetworkPolicy keeps other
+# pods from reaching the API server directly.
+suite: ingress_split_and_networkpolicy_test
+release:
+  name: r
+  namespace: ns
+templates:
+  - templates/ingress.yaml
+  - templates/networkpolicy.yaml
+set:
+  apiService.skipResourceCheck: true
+  ingress.authCredentials: "skyadmin:$apr1$abc$defghijklmnopqrstuvwx"
+tests:
+  # ---- Secret must not reach Grafana / oauth2-proxy in unified mode ----
+  - it: renders one Ingress when not unified
+    template: templates/ingress.yaml
+    set:
+      ingress.unified: false
+      grafana.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 1
+
+  - it: renders one Ingress when unified but there is no other backend
+    template: templates/ingress.yaml
+    set:
+      ingress.unified: true
+    asserts:
+      - hasDocuments:
+          count: 1
+
+  - it: puts Grafana in a second Ingress when unified
+    template: templates/ingress.yaml
+    set:
+      ingress.unified: true
+      grafana.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: metadata.name
+          value: r-ingress
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: r-ingress-aux
+        documentIndex: 1
+      - equal:
+          path: spec.rules[0].http.paths[0].path
+          value: /
+        documentIndex: 0
+      - lengthEqual:
+          path: spec.rules[0].http.paths
+          count: 1
+        documentIndex: 0
+      - equal:
+          path: spec.rules[0].http.paths[0].path
+          value: /grafana
+        documentIndex: 1
+      - lengthEqual:
+          path: spec.rules[0].http.paths
+          count: 1
+        documentIndex: 1
+
+  - it: sends the upstream secret to the API server Ingress only
+    template: templates/ingress.yaml
+    set:
+      ingress.unified: true
+      grafana.enabled: true
+    asserts:
+      - matchRegex:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+          pattern: 'X-SkyPilot-Proxy-Auth'
+        documentIndex: 0
+      - notExists:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+        documentIndex: 1
+
+  - it: keeps the same auth annotations on the second Ingress
+    template: templates/ingress.yaml
+    set:
+      ingress.unified: true
+      grafana.enabled: true
+    asserts:
+      - equal:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/auth-type"]
+          value: basic
+        documentIndex: 1
+      - equal:
+          path: spec.ingressClassName
+          value: nginx
+        documentIndex: 1
+
+  - it: keeps only the user's own snippet on the second Ingress
+    template: templates/ingress.yaml
+    set:
+      ingress.unified: true
+      grafana.enabled: true
+      ingress.annotations:
+        nginx.ingress.kubernetes.io/configuration-snippet: "add_header X-Test yes;"
+    asserts:
+      - matchRegex:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+          pattern: 'add_header X-Test yes;'
+        documentIndex: 1
+      - notMatchRegex:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+          pattern: 'X-SkyPilot-Proxy-Auth'
+        documentIndex: 1
+
+  - it: routes oauth2-proxy through the second Ingress without the secret
+    template: templates/ingress.yaml
+    set:
+      ingress.authCredentials: null
+      ingress.unified: true
+      ingress.oauth2-proxy.enabled: true
+      ingress.oauth2-proxy.client-id: id
+      ingress.oauth2-proxy.client-secret: secret
+      ingress.oauth2-proxy.cookie-secret: 0123456789abcdef0123456789abcdef
+    asserts:
+      - hasDocuments:
+          count: 2
+      - matchRegex:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+          pattern: 'X-SkyPilot-Proxy-Auth'
+        documentIndex: 0
+      - equal:
+          path: spec.rules[0].http.paths[0].path
+          value: /oauth2
+        documentIndex: 1
+      - lengthEqual:
+          path: spec.rules[0].http.paths
+          count: 1
+        documentIndex: 1
+      - notExists:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/configuration-snippet"]
+        documentIndex: 1
+
+  # ---- NetworkPolicy ----
+  - it: renders no NetworkPolicy by default
+    template: templates/networkpolicy.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: allows only the bundled ingress controller to the API port
+    template: templates/networkpolicy.yaml
+    set:
+      networkPolicy.enabled: true
+    asserts:
+      - isKind:
+          of: NetworkPolicy
+      - equal:
+          path: spec.podSelector.matchLabels.app
+          value: r-api
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+      - equal:
+          path: spec.ingress[0].ports[0].port
+          value: 46580
+      - equal:
+          path: spec.ingress[0].from[0].podSelector.matchLabels["app.kubernetes.io/name"]
+          value: ingress-nginx
+      - equal:
+          path: spec.ingress[0].from[0].podSelector.matchLabels["app.kubernetes.io/instance"]
+          value: r
+      - lengthEqual:
+          path: spec.ingress[0].from
+          count: 1
+
+  - it: leaves the metrics port to pods in the same namespace when metrics are enabled
+    template: templates/networkpolicy.yaml
+    set:
+      networkPolicy.enabled: true
+      apiService.metrics.enabled: true
+    asserts:
+      - equal:
+          path: spec.ingress[1].ports[0].port
+          value: 9090
+      - equal:
+          path: spec.ingress[1].from[0].podSelector
+          value: {}
+
+  - it: has no metrics rule when metrics are disabled
+    template: templates/networkpolicy.yaml
+    set:
+      networkPolicy.enabled: true
+    asserts:
+      - lengthEqual:
+          path: spec.ingress
+          count: 1
+
+  - it: selects an external ingress controller by namespace
+    template: templates/networkpolicy.yaml
+    set:
+      networkPolicy.enabled: true
+      ingress-nginx.enabled: false
+      networkPolicy.ingressController.namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ingress-nginx
+    asserts:
+      - equal:
+          path: spec.ingress[0].from[0].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]
+          value: ingress-nginx
+      - lengthEqual:
+          path: spec.ingress[0].from
+          count: 1
+
+  - it: appends extra sources
+    template: templates/networkpolicy.yaml
+    set:
+      networkPolicy.enabled: true
+      networkPolicy.extraFrom:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+    asserts:
+      - equal:
+          path: spec.ingress[0].from[1].ipBlock.cidr
+          value: 10.0.0.0/8
+
+  - it: fails when an external controller is used without saying where it runs
+    template: templates/networkpolicy.yaml
+    set:
+      networkPolicy.enabled: true
+      ingress-nginx.enabled: false
+    asserts:
+      - failedTemplate:
+          errorPattern: "would block every client"
+
+  # ---- helm upgrade --reuse-values from a chart that has no networkPolicy key ----
+  - it: renders when the networkPolicy key is missing (reuse-values from an older chart)
+    template: templates/networkpolicy.yaml
+    set:
+      networkPolicy: null
+    asserts:
+      - hasDocuments:
+          count: 0

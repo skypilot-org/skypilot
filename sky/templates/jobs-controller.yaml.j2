@@ -12,7 +12,7 @@ file_mounts:
   {{remote_catalog_path}}: {{local_catalog_path}}
   {%- endfor %}
   {%- for controller_file_mount_path, local_file_mount_path in local_to_controller_file_mounts.items() %}
-  {{controller_file_mount_path}}: {{local_file_mount_path}}
+  {{ controller_file_mount_path | sky_yaml_scalar }}: {{ local_file_mount_path | sky_yaml_scalar }}
   {%- endfor %}
   {%- if not is_consolidation_mode %}
   {%- for remote_plugin_wheel_path, local_plugin_wheel_path in plugin_wheel_file_mounts.items() %}
@@ -52,10 +52,13 @@ run: |
   {%- endif %}
   {%- endif %}
 
-  # Write env vars to a file
-  {%- for env_name, env_value in controller_envs.items() %}
-  echo "export {{env_name}}='{{env_value}}'" >> {{remote_env_file_path}}
-  {%- endfor %}
+  # Write env vars to a file, shlex-quoted to prevent shell injection from
+  # user-controlled env values (e.g. SKYPILOT_USAGE_RUN_ID, SKYPILOT_USER). The
+  # quoted heredoc passes the JSON verbatim (no shell expansion); python3
+  # re-emits each var as a shlex-quoted `export` line.
+  python3 -c "import json, shlex, sys; d = json.load(sys.stdin); sys.stdout.write(''.join('export ' + shlex.quote(k) + '=' + shlex.quote(str(v)) + '\n' for k, v in d.items()))" >> {{remote_env_file_path}} <<'SKYPILOT_CONTROLLER_ENVS_EOF'
+  {{ controller_envs | tojson }}
+  SKYPILOT_CONTROLLER_ENVS_EOF
 
   {%- if job_id_to_rank is defined and job_id_to_rank is not none %}
   # Write job_id_to_rank mapping to env file for rank lookup
@@ -75,7 +78,7 @@ run: |
     --user-yaml-path {{remote_original_user_yaml_path}} \
     --env-file {{remote_env_file_path}} \
     {%- if pool is not none %}
-    --pool {{pool}} \
+    --pool '{{pool}}' \
     {%- endif %}
     --priority {{priority}} \
     {%- if priority_class is not none %}
@@ -86,5 +89,5 @@ run: |
 
 envs:
 {%- for env_name, env_value in controller_envs.items() %}
-  {{env_name}}: {{env_value}}
+  {{ env_name | sky_yaml_scalar }}: {{ env_value | sky_yaml_scalar }}
 {%- endfor %}

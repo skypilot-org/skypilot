@@ -212,15 +212,21 @@ def get_nebius_mount_cmd(nebius_profile_name: str,
                          endpoint_url: str,
                          mount_path: str,
                          _bucket_sub_path: Optional[str] = None,
-                         read_only: bool = False) -> str:
-    """Returns a command to mount Nebius bucket."""
-    return _get_s3_compatible_mount_cmd(
-        bucket_name=bucket_name,
-        mount_path=mount_path,
-        _bucket_sub_path=_bucket_sub_path,
-        endpoint_url=endpoint_url,
-        cred_env=f'AWS_PROFILE={nebius_profile_name}',
-        read_only=read_only)
+                         read_only: bool = False,
+                         credentials_path: Optional[str] = None) -> str:
+    """Returns a command to mount Nebius bucket.
+
+    credentials_path: None reads the profile from ~/.aws/credentials.
+    """
+    cred_env = f'AWS_PROFILE={nebius_profile_name}'
+    if credentials_path is not None:
+        cred_env = f'AWS_SHARED_CREDENTIALS_FILE={credentials_path} {cred_env}'
+    return _get_s3_compatible_mount_cmd(bucket_name=bucket_name,
+                                        mount_path=mount_path,
+                                        _bucket_sub_path=_bucket_sub_path,
+                                        endpoint_url=endpoint_url,
+                                        cred_env=cred_env,
+                                        read_only=read_only)
 
 
 def get_coreweave_mount_cmd(cw_credentials_path: str,
@@ -483,8 +489,13 @@ def get_az_mount_install_cmd() -> str:
         '  echo "blobfuse2 is not supported on $ARCH" && '
         f'  exit {exceptions.ARCH_NOT_SUPPORTED_EXIT_CODE}; '
         'fi && '
-        # Try to install fuse3 from default repos
-        'sudo apt-get update && '
+        # Try to install fuse3 from default repos. `apt-get update` fails as
+        # a whole when any one configured repository is unusable -- an
+        # expired release file on an end-of-life suite, say -- which would
+        # otherwise skip the install below and leave the mount to fail with
+        # a missing blobfuse2. The install is the gate instead.
+        '{ sudo apt-get update || echo "apt-get update failed; continuing '
+        'with the existing package index"; } && '
         'FUSE3_INSTALLED=0 && '
         # Detect which libfuse3 package is available. Debian 13+ (trixie) uses
         # libfuse3-4 instead of libfuse3-3 due to library soname bump.

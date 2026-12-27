@@ -15,6 +15,7 @@ class DistributedLockEvent:
 
     def __init__(self, lock_id: str, timeout: Optional[float] = None):
         self._lock_id = lock_id
+        self._timeout = timeout
         self._lock = locks.get_lock(lock_id, timeout)
         self._hold_lock_event = timeline.Event(
             f'[DistributedLock.hold]:{lock_id}')
@@ -45,7 +46,8 @@ class DistributedLockEvent:
 
         @functools.wraps(f)
         def wrapper(*args, **kwargs):
-            with self:
+            # A forked process cannot use a lock object its parent created.
+            with type(self)(self._lock_id, self._timeout):
                 return f(*args, **kwargs)
 
         return wrapper
@@ -56,6 +58,7 @@ class FileLockEvent:
 
     def __init__(self, lockfile: Union[str, os.PathLike], timeout: float = -1):
         self._lockfile = lockfile
+        self._timeout = timeout
         os.makedirs(os.path.dirname(os.path.abspath(self._lockfile)),
                     exist_ok=True)
         self._lock = filelock.FileLock(self._lockfile, timeout)
@@ -88,7 +91,8 @@ class FileLockEvent:
         # Make this class callable as a decorator.
         @functools.wraps(f)
         def wrapper(*args, **kwargs):
-            with self:
+            # A forked process cannot use a lock object its parent created.
+            with type(self)(self._lockfile, self._timeout):
                 return f(*args, **kwargs)
 
         return wrapper

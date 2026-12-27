@@ -5,13 +5,19 @@ that new requests are rejected while in-flight requests drain. If the drain
 step then fails to complete (e.g. the request backend / database is
 unreachable), the worker must still exit so it can be restarted and clear the
 block -- otherwise it stays up rejecting every request forever.
+
+The supervisor process sets ``block_requests`` as soon as it receives an exit
+signal, so the request dispatchers it runs stop taking new requests for the
+whole shutdown.
 """
 import signal
 from unittest import mock
 
 import filelock
+import pytest
 import uvicorn
 
+from sky.server import state
 from sky.server import uvicorn as sky_uvicorn
 
 
@@ -78,3 +84,21 @@ def test_graceful_shutdown_exits_when_coordinator_lock_times_out(monkeypatch):
     server._graceful_shutdown(signal.SIGTERM, None)  # pylint: disable=protected-access
 
     assert server.should_exit is True
+
+
+@pytest.mark.parametrize('sig', [signal.SIGTERM, signal.SIGINT])
+def test_supervisor_blocks_requests_on_exit_signal(monkeypatch, sig):
+    """The supervisor blocks requests when told to exit, before any drain."""
+    # Multiprocess installs process-wide signal handlers in __init__.
+    monkeypatch.setattr(signal, 'signal', lambda *_a, **_k: None)
+    monkeypatch.setattr(state, '_block_requests', False)
+    supervisor = sky_uvicorn.SlowStartMultiprocess(
+        uvicorn.Config(app=_dummy_app, workers=2),
+        target=lambda *_a, **_k: None,
+        sockets=[])
+
+    supervisor.signal_queue.append(sig)
+    supervisor.handle_signals()
+
+    assert state.get_block_requests() is True
+    assert supervisor.should_exit.is_set()

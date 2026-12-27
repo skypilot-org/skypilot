@@ -140,7 +140,7 @@ For example, to launch VMs in Europe only (which can help with GDPR compliance),
       - region: europe-west6
       - region: europe-west8
       - region: europe-west9
-      # Azure: 
+      # Azure:
       - region: westeurope
       - region: northeurope
       - region: uksouth
@@ -190,7 +190,7 @@ By default, SkyPilot supports most global regions on AWS and only supports the U
 To make your managed spot jobs potentially use all global regions, please log into the spot controller with ``ssh sky-spot-controller-<hash>``
 (the full name can be found in ``sky status``), and run the commands above.
 
-After fetching the latest catalogs, remember to run sky ``api stop`` and restart your SkyPilot API server. 
+After fetching the latest catalogs, remember to run sky ``api stop`` and restart your SkyPilot API server.
 
 (Advanced) How to edit or update the regions or pricing information used by SkyPilot?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -245,6 +245,8 @@ SkyPilot uses Ray internally on port 6380 for cluster management. When you use `
     else
       ray start --address $head_ip:6379
     fi
+
+If you install Ray yourself, install ``ray<2.61``. Ray 2.61+ enables token authentication, which needs the same token on every node and client, or ``RAY_AUTH_MODE=disabled`` set for all of them.
 
 How can I launch a VS Code tunnel using a SkyPilot task definition?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

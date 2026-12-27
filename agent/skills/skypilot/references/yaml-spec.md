@@ -24,6 +24,9 @@ workdir: ~/my-task-code
 
 num_nodes: 4
 
+job:
+  wait_for_scheduling_timeout: 2h
+
 resources:
   # Infra to use. Click to see schema and example values.
   infra: aws
@@ -37,7 +40,6 @@ resources:
   instance_type: p3.8xlarge
   use_spot: false
   disk_size: 256
-  ephemeral_storage: 50
   disk_tier: medium
   network_tier: best
   max_hourly_cost: 10.0
@@ -69,8 +71,8 @@ envs:
   MODEL_SIZE: 13b
 
 secrets:
-  MY_HF_TOKEN: my-secret-value
-  WANDB_API_KEY: my-secret-value-2
+  MY_HF_TOKEN: null
+  WANDB_API_KEY: null
 
 api_server_access: true
 
@@ -184,6 +186,52 @@ A task can set this to a smaller value than the size of a cluster.
 
 ```yaml
 num_nodes: 4
+
+```
+
+
+### ``job``
+
+Lifecycle settings for managed jobs (optional).
+
+Only `sky jobs launch` reads this section; `sky launch` and `sky exec`
+ignore it. In a pipeline or job group,
+each task can set its own `job` section.
+
+```yaml
+job:
+  wait_for_scheduling_timeout: 2h
+
+```
+
+
+### ``job.wait_for_scheduling_timeout``
+
+Cancel the managed job if the task has not started running within this long
+of being submitted (optional; defaults to no limit, i.e. keep retrying until
+resources are found).
+
+Format: a positive duration with an optional unit suffix: `s` (seconds),
+`m` (minutes), `h` (hours), `d` (days), `w` (weeks), e.g. `90s`,
+`30m`, `2h`. A plain integer is treated as seconds.
+
+The clock starts at the task's `SUBMITTED` time and covers launch
+retries, backoff and waiting in a Kubernetes scheduler's queue (e.g., Kueue).
+It is the only bound on a wait for Kueue admission, unless
+kubernetes.kueue.admission_timeout
+is set explicitly. It covers only the initial wait: once the task has started,
+a later recovery does not re-arm it. In a pipeline or job group, each task has
+its own clock, and any task exceeding its timeout cancels the whole job.
+
+The job then ends `CANCELLED`, as with `sky jobs cancel`, and the
+reason is shown in `sky jobs queue`. The timeout is checked every 30
+seconds, including across controller restarts; when many jobs time out
+together, they are cancelled a few at a time over the next checks. See
+jobs-wait-for-scheduling-timeout for an example.
+
+```yaml
+job:
+  wait_for_scheduling_timeout: 2h
 
 ```
 
@@ -370,7 +418,7 @@ resources:
 
 ### ``resources.accelerator_args``
 
-Additional accelerator metadata (optional); only used for TPU node and TPU VM.
+Additional accelerator metadata (optional); only used for TPUs.
 
 Example usage:
 
@@ -389,6 +437,15 @@ resources:
   accelerator_args:
     tpu_name: mytpu
     tpu_vm: false
+```
+
+- To request a TPU v6e multi-host slice of 8 chips (two 4-chip VMs on one `2x4` slice) on GKE instead of one 8-chip VM. Only supported with `tpu-v6e-8` on Kubernetes. Larger slices (`tpu-v6e-16` and up) are always multi-host and do not need it:
+
+```yaml
+resources:
+  accelerators: tpu-v6e-8
+  accelerator_args:
+    multi_host: true
 ```
 
 By default, the value for `runtime_version` is decided based on which is requested and should work for either case. If passing in an incompatible version, GCP will throw an error during provisioning.
@@ -504,9 +561,13 @@ Units supported (case-insensitive):
 - TB (terabytes, 2^40 bytes)
 - PB (petabytes, 2^50 bytes)
 
-> **WARNING**:
+> **NOTE**:
 >
-> The disk size will be rounded down (floored) to the nearest gigabyte. For example, ``1500MB`` or ``2000MB`` will be rounded to ``1GB``.
+> On **Kubernetes**, this sets the ``resources.requests.ephemeral-storage`` field in the pod spec.
+> When :ref:`set_pod_resource_limits <config-yaml-kubernetes-set-pod-resource-limits>` is configured in the SkyPilot config, it also sets
+> ``resources.limits.ephemeral-storage`` using the multiplier defined there.
+>
+> With this, the disk size will be rounded down (floored) to the nearest gigabyte. For example, ``1500MB`` will be rounded to ``1GB``.
 
 ```yaml
 resources:
@@ -518,49 +579,6 @@ OR
 ```yaml
 resources:
   disk_size: 256GB
-
-
-```
-
-
-### ``resources.ephemeral_storage``
-
-Ephemeral storage to request for Kubernetes pods, specified as an integer in GB or as a string with units (e.g., `50GB`).
-
-This sets the `resources.requests.ephemeral-storage` field in the Kubernetes pod spec.
-When set_pod_resource_limits is configured in the SkyPilot config, it also sets
-`resources.limits.ephemeral-storage` using the multiplier defined there.
-
-This field is **only effective on Kubernetes**. It is ignored on other clouds.
-
-Increase this if your tasks download large datasets or produce significant temporary files that
-could exhaust the node's ephemeral storage and trigger pod evictions.
-
-Units supported (case-insensitive):
-
-- KB (kilobytes, 2^10 bytes)
-- MB (megabytes, 2^20 bytes)
-- GB (gigabytes, 2^30 bytes)
-- TB (terabytes, 2^40 bytes)
-- PB (petabytes, 2^50 bytes)
-
-> **WARNING**:
->
-> The ephemeral storage size will be rounded down (floored) to the nearest gigabyte. For example, ``1500MB`` or ``2000MB`` will be rounded to ``1GB``.
-
-```yaml
-resources:
-  infra: kubernetes
-  ephemeral_storage: 50
-```
-
-OR
-
-```yaml
-resources:
-  infra: kubernetes
-  ephemeral_storage: 50GB
-
 
 ```
 
@@ -770,6 +788,17 @@ To find Azure images: https://docs.microsoft.com/en-us/azure/virtual-machines/li
 ```yaml
 resources:
   image_id: microsoft-dsvm:ubuntu-2004:2004:21.11.04
+```
+
+You can also boot from a private `Shared Image Gallery
+<https://learn.microsoft.com/en-us/azure/virtual-machines/shared-image-galleries>`_
+image by giving its full image-version resource ID. The gallery may live in a
+different subscription than the cluster, as long as your credentials can read
+it:
+
+```yaml
+resources:
+  image_id: /subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.Compute/galleries/<gallery>/images/<image>/versions/<version>
 ```
 
 **OCI**
@@ -1044,14 +1073,16 @@ Secrets (optional).
 
 Secrets are similar to envs above but can only be used in the `setup` and `run`, and will be redacted in the entrypoint/YAML in the dashboard.
 
-Values set here can be overridden by a CLI flag: `sky launch/exec --secret SECRET=val` (if `SECRET` is present).
+Values set here can be overridden by a CLI flag: `sky launch/exec --secret SECRET` reads `$SECRET` from the local environment (if `SECRET` is present).
+
+A secret with a `null` value has no value in the YAML and must be set at launch time, for example with `--secret`. Use this to keep secret values out of the YAML file.
 
 Example:
 
 ```yaml
 secrets:
-  HF_TOKEN: my-huggingface-token
-  WANDB_API_KEY: my-wandb-api-key
+  HF_TOKEN: null  # Set with: sky launch --secret HF_TOKEN
+  WANDB_API_KEY: null
 ```
 
 
@@ -1071,7 +1102,8 @@ See Nested SkyPilot from managed jobs for details.
 
 ### ``volumes``
 
-SkyPilot supports managing persistent and ephemeral volumes for tasks or jobs on Kubernetes clusters. Refer to volumes on Kubernetes for more details.
+SkyPilot supports managed persistent and ephemeral volumes on Kubernetes, plus host path bind mounts for Slurm containers.
+Refer to volumes on Kubernetes for managed volume details.
 
 Example:
 
@@ -1082,8 +1114,27 @@ volumes:
   # Ephemeral volume
   /mnt/cache:
     size: 100Gi
-
 ```
+
+For Slurm tasks using Pyxis/Enroot, mount an existing absolute host path directly:
+
+```yaml
+resources:
+  cloud: slurm
+  image_id: docker:ubuntu:24.04
+
+volumes:
+  /data:
+    host_path: /shared/datasets
+    mode: ro  # Optional; defaults to ro. Use rw for a writable mount.
+```
+
+Host and container paths must use safe POSIX path characters.
+Host paths may contain simple environment variable expansions such as `$SLURM_JOB_ID`.
+
+Administrators can also declare cluster-wide binds applied to every containerized job; see
+slurm.container_mounts.
+
 
 
 ### ``file_mounts``

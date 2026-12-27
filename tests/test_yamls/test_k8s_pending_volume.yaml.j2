@@ -15,6 +15,5 @@ config:
                 name: sharedfs
         volumes:
           - name: sharedfs
-            hostPath:
-              path: /does/not/exist
-              type: Directory
+            secret:
+              secretName: {{ secret_name }}

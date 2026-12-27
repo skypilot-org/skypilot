@@ -1,4 +1,6 @@
 """Utility functions for the storage module."""
+import fnmatch
+import functools
 import glob
 import os
 import pathlib
@@ -13,6 +15,7 @@ import colorama
 
 from sky import exceptions
 from sky import sky_logging
+from sky.server.blob import blob_storage as bs
 from sky.skylet import constants
 from sky.utils import common_utils
 
@@ -20,6 +23,31 @@ logger = sky_logging.init_logger(__name__)
 
 _USE_SKYIGNORE_HINT = (
     'To avoid using .gitignore, you can create a .skyignore file instead.')
+
+
+def _match_skyignore_path(path: str, pattern: str) -> bool:
+    """Match glob path components without treating hidden names specially."""
+    path_parts = path.replace(os.sep, '/').split('/')
+    pattern_parts = pattern.split('/')
+    if pattern.startswith('/'):
+        pattern_parts = pattern_parts[1:]
+    else:
+        pattern_parts.insert(0, '**')
+
+    @functools.lru_cache(maxsize=None)
+    def match(path_index: int, pattern_index: int) -> bool:
+        if pattern_index == len(pattern_parts):
+            return path_index == len(path_parts)
+        component = pattern_parts[pattern_index]
+        if component == '**':
+            return (match(path_index, pattern_index + 1) or
+                    (path_index < len(path_parts) and
+                     match(path_index + 1, pattern_index)))
+        return (path_index < len(path_parts) and
+                fnmatch.fnmatchcase(path_parts[path_index], component) and
+                match(path_index + 1, pattern_index + 1))
+
+    return match(0, 0)
 
 
 def get_excluded_files_from_skyignore(src_dir_path: str) -> List[str]:
@@ -36,6 +64,29 @@ def get_excluded_files_from_skyignore(src_dir_path: str) -> List[str]:
             for line in f:
                 line = line.strip()
                 if line and not line.startswith('#'):
+                    is_negation = line.startswith('!')
+                    if is_negation:
+                        line = line[1:]
+                        if not line:
+                            continue
+                    # A trailing '/**' matches directory contents, not the
+                    # directory itself. Glob's bare '**' also returns its
+                    # parent, which would prevent ZIP traversal on reinclusion.
+                    if line.endswith('/**'):
+                        line += '/*'
+                    if is_negation:
+                        # Re-include only previously excluded paths. Re-globbing
+                        # would miss hidden paths, even if an explicit pattern
+                        # already added them to the exclusion set.
+                        directory_only = line.endswith('/')
+                        matching_paths = {
+                            path for path in excluded_list
+                            if (not directory_only or os.path.isdir(
+                                os.path.join(expand_src_dir_path, path))) and
+                            _match_skyignore_path(path, line.rstrip('/'))
+                        }
+                        excluded_list.difference_update(matching_paths)
+                        continue
                     # Make parsing consistent with rsync.
                     # Rsync uses '/' as current directory.
                     if line.startswith('/'):
@@ -56,6 +107,40 @@ def get_excluded_files_from_skyignore(src_dir_path: str) -> List[str]:
                        f'{common_utils.format_exception(e, use_bracket=True)}')
 
     return list(excluded_list)
+
+
+_GIT_SAFE_CONFIG = '-c safe.directory="*" -c core.fsmonitor=false'
+
+
+def _staging_roots() -> List[pathlib.Path]:
+    blob_storage = bs.get_blob_storage()
+    roots = list(blob_storage.local_disk_roots().values())
+    roots.append(blob_storage.file_mounts_tmp_dir())
+    download_base = blob_storage.download_tmp_base_dir()
+    if download_base is not None:
+        roots.append(download_base)
+    return [pathlib.Path(r).expanduser().resolve() for r in roots]
+
+
+def is_server_staged(path: str) -> bool:
+    """Whether `path` is user content held by the API server.
+
+    Such a tree came from a client (an upload, or logs rsynced from the
+    user's cluster), so git must not run on it: git executes commands from
+    the repo's own config (e.g. core.fsmonitor). The client already applied
+    .skyignore/.gitignore before uploading. With mount containment enforced
+    this is True for any path: the server only accepts staged sources then.
+    """
+    if os.environ.get(constants.ENV_VAR_IS_SKYPILOT_SERVER) is None:
+        return False
+    # Same default-enforce read as
+    # sky.server.common.should_enforce_mount_containment(). Under enforcement
+    # the server only accepts sources under the caller's staging roots.
+    if os.environ.get(constants.ENV_VAR_ENFORCE_MOUNT_CONTAINMENT, '1') != '0':
+        return True
+    resolved = pathlib.Path(path).expanduser().resolve()
+    return any(resolved == root or root in resolved.parents
+               for root in _staging_roots())
 
 
 def get_excluded_files_from_gitignore(src_dir_path: str) -> List[str]:
@@ -80,7 +165,10 @@ def get_excluded_files_from_gitignore(src_dir_path: str) -> List[str]:
     # workdir is on a shared filesystem (e.g. EFS) where the UID on disk
     # may differ from the running process.  See:
     # https://github.com/kubernetes-sigs/aws-efs-csi-driver/issues/577
-    submodules_cmd = (f'git -c safe.directory="*" '
+    # This is safe only together with core.fsmonitor=false: git runs a
+    # repo's core.fsmonitor as a command, whoever owns the repo. The -c also
+    # reaches the child gits that `submodule foreach` spawns.
+    submodules_cmd = (f'git {_GIT_SAFE_CONFIG} '
                       f'-C {shlex.quote(expand_src_dir_path)} '
                       'submodule foreach -q "printf \\$displaypath\\\\\\0"')
 
@@ -145,7 +233,7 @@ def get_excluded_files_from_gitignore(src_dir_path: str) -> List[str]:
         #              entry rather than listing every single file
         # Since we are using --others instead of --cached, this will not show
         # files that are tracked but also present in .gitignore.
-        filter_cmd = (f'git -c safe.directory="*" '
+        filter_cmd = (f'git {_GIT_SAFE_CONFIG} '
                       f'-C {shlex.quote(repo_path)} ls-files -z '
                       '--others --ignore --exclude-standard --directory')
         output = subprocess.run(filter_cmd,
@@ -197,6 +285,10 @@ def get_excluded_files(src_dir_path: str) -> List[str]:
         raise ValueError(f'{src_dir_path} does not exist.')
     if os.path.isfile(expand_src_dir_path):
         raise ValueError(f'{src_dir_path} is a file, not a directory.')
+    if is_server_staged(expand_src_dir_path):
+        logger.debug(f'Not computing exclusions for server-staged '
+                     f'{src_dir_path}: the client already applied them.')
+        return []
     if os.path.exists(skyignore_path):
         logger.debug(f'  {colorama.Style.DIM}'
                      f'Excluded files to sync to cluster based on '

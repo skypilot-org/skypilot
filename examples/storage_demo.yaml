@@ -78,9 +78,9 @@ file_mounts:
 
   # *** Copying files from GCS ***
   #
-  # This copies a single object (train-00001-of-01024) from a remote cloud
-  # storage to local disk.
-  /train-00001-of-01024: gs://cloud-tpu-test-datasets/fake_imagenet/train-00001-of-01024
+  # This copies a single object (a small metadata file from Google's public
+  # Sentinel-2 dataset) from a remote cloud storage to local disk.
+  /sentinel2-metadata.xml: gs://gcp-public-data-sentinel-2/tiles/10/S/EG/S2A_MSIL1C_20150918T190346_N0204_R113_T10SEG_20150918T190345.SAFE/DATASTRIP/DS_EPA__20161023T053304_S20150918T190345/MTD_DS.xml
 
   # *** Persistent Data Storage by copying from S3 ***
   #

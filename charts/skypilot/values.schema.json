@@ -79,6 +79,13 @@
                         "type": "object"
                     }
                 },
+                "host": {
+                    "type": "string",
+                    "enum": [
+                        "0.0.0.0",
+                        "::"
+                    ]
+                },
                 "image": {
                     "type": "string"
                 },
@@ -151,6 +158,9 @@
                 },
                 "nodeSelector": {
                     "type": "object"
+                },
+                "persistSSHConfig": {
+                    "type": "boolean"
                 },
                 "preDeployHook": {
                     "type": "string"
@@ -248,6 +258,12 @@
                 "tolerations": {
                     "type": "array"
                 },
+                "topologySpreadPreferredTopologyKey": {
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
                 "topologySpreadTopologyKey": {
                     "type": [
                         "string",
@@ -265,6 +281,9 @@
                 "null"
             ],
             "properties": {
+                "allowUnauthenticated": {
+                    "type": "boolean"
+                },
                 "externalProxy": {
                     "type": [
                         "object",
@@ -282,6 +301,24 @@
                         },
                         "jwtIdentityClaim": {
                             "type": "string"
+                        },
+                        "requireDirectAccessProtection": {
+                            "type": [
+                                "boolean",
+                                "null"
+                            ]
+                        },
+                        "upstreamSecret": {
+                            "type": [
+                                "string",
+                                "null"
+                            ]
+                        },
+                        "upstreamSecretName": {
+                            "type": [
+                                "string",
+                                "null"
+                            ]
                         }
                     }
                 },
@@ -320,6 +357,15 @@
                         "enabled": {
                             "type": "boolean"
                         },
+                        "extra-args": {
+                            "type": [
+                                "array",
+                                "null"
+                            ],
+                            "items": {
+                                "type": "string"
+                            }
+                        },
                         "oidc-issuer-url": {
                             "type": [
                                 "string",
@@ -351,6 +397,9 @@
                             "type": "boolean"
                         }
                     }
+                },
+                "providedExternally": {
+                    "type": "boolean"
                 },
                 "serviceAccount": {
                     "type": [
@@ -590,6 +639,15 @@
                 },
                 "unified": {
                     "type": "boolean"
+                },
+                "upstreamAuthEnabled": {
+                    "type": "boolean"
+                },
+                "upstreamSecret": {
+                    "type": [
+                        "string",
+                        "null"
+                    ]
                 }
             }
         },
@@ -616,6 +674,13 @@
                                 },
                                 "use-gzip": {
                                     "type": "string"
+                                },
+                                "use-http2": {
+                                    "type": [
+                                        "string",
+                                        "boolean",
+                                        "null"
+                                    ]
                                 }
                             }
                         },
@@ -685,6 +750,34 @@
                 }
             }
         },
+        "networkPolicy": {
+            "type": "object",
+            "properties": {
+                "enabled": {
+                    "type": "boolean"
+                },
+                "extraFrom": {
+                    "type": "array"
+                },
+                "ingressController": {
+                    "type": "object",
+                    "properties": {
+                        "namespaceSelector": {
+                            "type": [
+                                "object",
+                                "null"
+                            ]
+                        },
+                        "podSelector": {
+                            "type": [
+                                "object",
+                                "null"
+                            ]
+                        }
+                    }
+                }
+            }
+        },
         "podSecurityContext": {
             "type": [
                 "object",
@@ -714,6 +807,12 @@
                         "type": "object",
                         "properties": {
                             "apiGroups": {
+                                "type": "array",
+                                "items": {
+                                    "type": "string"
+                                }
+                            },
+                            "resourceNames": {
                                 "type": "array",
                                 "items": {
                                     "type": "string"
@@ -836,8 +935,14 @@
                 "annotations": {
                     "type": "object"
                 },
+                "clientsSubPath": {
+                    "type": "string"
+                },
                 "enabled": {
                     "type": "boolean"
+                },
+                "existingClaim": {
+                    "type": "string"
                 },
                 "selector": {
                     "type": "object"

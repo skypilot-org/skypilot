@@ -4,6 +4,12 @@
 Quickstart
 ==========
 
+Prefer to have an agent walk you through this guide? Simply use this prompt:
+
+.. code-block:: text
+
+   Read https://docs.skypilot.ai/en/latest/getting-started/quickstart.html.md and walk me through the SkyPilot Quickstart.
+
 This guide will walk you through:
 
 - Defining a task in a simple YAML format
@@ -453,7 +459,6 @@ the cluster will keep provisioning in the background:
   ^C
   ⚙︎ Request will continue running asynchronously.
   ├── View logs: sky api logs 73d316ac
-  ├── Or, visit: http://127.0.0.1:46580/api/stream?request_id=73d316ac
   └── To cancel the request, run: sky api cancel 73d316ac
 
 See more details in :ref:`async`.

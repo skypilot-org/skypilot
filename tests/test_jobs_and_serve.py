@@ -13,6 +13,7 @@ from sky import backends
 from sky import exceptions
 from sky import global_user_state
 from sky.client.cli import command
+from sky.skylet import constants
 from sky.utils import common
 from sky.utils import controller_utils
 from sky.utils.db import db_utils
@@ -60,6 +61,15 @@ def test_job_nonexist_strategy():
         annotations.is_on_api_server = original
 
 
+@pytest.fixture(autouse=True)
+def _active_workspace(monkeypatch):
+    """These tests are about controllers, not workspace resolution; every
+    cluster here is in the default workspace."""
+    monkeypatch.setattr(
+        'sky.client.sdk.get_user_workspace',
+        lambda: {'workspace': constants.SKYPILOT_DEFAULT_WORKSPACE})
+
+
 @pytest.fixture
 def _mock_db_conn(tmp_path, monkeypatch):
     # Create a temporary database file
@@ -101,7 +111,7 @@ def _mock_cluster_state(_mock_db_conn, tmp_path):
         cluster_yaml=_generate_tmp_yaml(tmp_path, 'cluster1.yaml'),
         launched_nodes=2,
         launched_resources=sky.Resources(infra='aws/us-east-1',
-                                         instance_type='p3.2xlarge'),
+                                         instance_type='g4dn.xlarge'),
     )
     global_user_state.add_or_update_cluster(
         'test-cluster1',

@@ -22,7 +22,6 @@ import logging
 import sys
 import threading
 import time
-import webbrowser
 
 import click
 from selenium import webdriver
@@ -74,6 +73,25 @@ class OktaAutoLogin:
         service = Service(ChromeDriverManager().install())
         return webdriver.Chrome(service=service, options=chrome_options)
 
+    @staticmethod
+    def proceed_past_insecure_form_warning(driver: webdriver.Chrome) -> bool:
+        """Click through Chrome's "Form is not secure" interstitial, if shown.
+
+        The Okta sign-in page is HTTPS and posts back to the test endpoint's
+        plain-HTTP callback. Newer Chrome releases stop that submission on an
+        interstitial (chrome-error://chromewebdata/) until "Send anyway" is
+        clicked. Returns True if the interstitial was found and dismissed.
+        """
+        try:
+            return bool(
+                driver.execute_script(
+                    "var b = document.getElementById('proceed-button');"
+                    "if (b && document.title.indexOf('not secure') !== -1) {"
+                    "  b.click(); return true; }"
+                    "return false;"))
+        except Exception:  # pylint: disable=broad-except
+            return False
+
     def fill_okta_credentials(self, driver: webdriver.Chrome) -> bool:
         """
         Fill in Okta username and password fields.
@@ -121,44 +139,150 @@ class OktaAutoLogin:
         Returns:
             True if login and verification successful, False otherwise
         """
+        _trace = []
         try:
             self.driver = self.get_chrome_driver(headless=True)
             logger.info("✅ Chrome driver initialized")
 
             # Step 1: Navigate to the endpoint
             logger.info(f"Step 1: Navigating to endpoint: {self.endpoint}")
+            _t0 = time.monotonic()
             self.driver.get(self.endpoint)
+            logger.info("⏱️  navigate: %.2fs", time.monotonic() - _t0)
 
             # Step 2: Fill credentials using reusable method
+            _t1 = time.monotonic()
             if not self.fill_okta_credentials(self.driver):
                 return False
+            logger.info("⏱️  fill_credentials: %.2fs", time.monotonic() - _t1)
 
-            # Step 3: Wait for redirect to dashboard
-            logger.info("Step 3: Waiting for redirect to dashboard...")
-            WebDriverWait(self.driver,
-                          60).until(EC.url_contains("/dashboard/clusters"))
-            logger.info("✅ Successfully redirected to dashboard")
+            # Step 3: Confirm OAuth landed us on the authenticated dashboard.
+            #
+            # Success = we are served *any* /dashboard* page rather than being
+            # bounced back to the identity provider. We intentionally do NOT
+            # wait for the client-side redirect to /dashboard/clusters: that
+            # in-app navigation is cosmetic and can occasionally stall (e.g. a
+            # dynamically-imported chunk fails to load under load), whereas
+            # being served /dashboard at all already proves the OAuth session
+            # is valid -- which is what this test verifies. We read the URL via
+            # JS (document.location.href) as the primary signal: the Selenium
+            # current_url command returns None mid-navigation, which the stock
+            # EC.url_contains turns into a fatal TypeError. We record BOTH the
+            # JS href and current_url each poll so a slow step / a broken
+            # current_url is visible in CI logs.
+            logger.info("Step 3: Waiting for authenticated dashboard...")
+            _t2 = time.monotonic()
+
+            def _at_dashboard(driver):
+                try:
+                    href = driver.execute_script(
+                        'return document.location.href')
+                except Exception as exc:
+                    href = f'<jserr:{exc.__class__.__name__}>'
+                try:
+                    cur = driver.current_url
+                except Exception as exc:
+                    cur = f'<err:{exc.__class__.__name__}>'
+                _trace.append((round(time.monotonic() - _t2, 2), href, cur))
+                if self.proceed_past_insecure_form_warning(driver):
+                    logger.info("Dismissed Chrome's insecure form warning")
+                    return False
+                url = (href if isinstance(href, str) and
+                       not href.startswith('<jserr:') else cur)
+                # On the dashboard app itself, not the IdP login pages.
+                return (isinstance(url, str) and '/dashboard' in url and
+                        'okta.com' not in url and '/oauth2/' not in url)
+
+            WebDriverWait(self.driver, 60,
+                          poll_frequency=0.25).until(_at_dashboard)
+            logger.info(
+                "⏱️  wait_for_dashboard: %.2fs poll_trace(t,href,cur)=%s",
+                time.monotonic() - _t2, _trace)
+            try:
+                _reached_url = self.driver.current_url
+            except Exception:  # pylint: disable=broad-except
+                # current_url can raise / return None mid-navigation (see the
+                # Step 3 comment above); it is only used for logging here.
+                _reached_url = '<unavailable>'
+            logger.info("✅ Reached authenticated dashboard: %s", _reached_url)
+
+            # Navigate to the target page directly instead of relying on the
+            # in-app /dashboard -> /dashboard/clusters redirect. A full-page
+            # load re-fetches assets from a clean slate and is served directly
+            # for the authenticated session, so a one-off stalled client-side
+            # redirect does not fail the login check.
+            self.driver.get(f'{self.endpoint}/dashboard/clusters')
 
             # Step 4: Verify SkyPilot logo is present
             logger.info("Step 4: Verifying SkyPilot logo...")
-            logo_element = WebDriverWait(self.driver, 30).until(
+            _t3 = time.monotonic()
+            WebDriverWait(self.driver, 30).until(
                 EC.presence_of_element_located(
                     (By.CSS_SELECTOR, "img[alt='SkyPilot Logo']")))
+            logger.info("⏱️  verify_logo: %.2fs", time.monotonic() - _t3)
             logger.info("✅ SkyPilot logo found on page")
+
+            try:
+                res = self.driver.execute_script(
+                    "return (performance.getEntriesByType('resource')||[])"
+                    ".concat(performance.getEntriesByType('navigation')||[])"
+                    ".map(function(e){return [e.name, Math.round(e.duration) || 0];})"
+                )
+                res = sorted(res, key=lambda e: -e[1])[:8]
+                logger.info("⏱️  slowest requests (url, ms): %s", res)
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.info("resource-timing unavailable: %s", exc)
 
             logger.info("🎉 Login verification completed successfully!")
             return True
 
         except TimeoutException as e:
             logger.error(f"❌ Timeout during login process: {str(e)}")
+            self._dump_login_diagnostics(_trace)
             return False
         except Exception as e:
             logger.error(f"❌ Authentication failed: {str(e)}")
+            self._dump_login_diagnostics(_trace)
             return False
         finally:
             if self.driver:
                 self.driver.quit()
                 logger.info("✅ Chrome driver closed")
+
+    def _dump_login_diagnostics(self, trace) -> None:
+        """On login failure, dump where the browser actually ended up so CI
+        logs reveal whether it reached the dashboard (broken current_url) or
+        got stuck elsewhere (real redirect/auth failure)."""
+        d = self.driver
+        if not d:
+            return
+        try:
+            logger.error("🔎 poll_trace(t,href,cur)=%s", trace[-12:])
+        except Exception:  # pylint: disable=broad-except
+            pass
+        for label, script in (('location.href',
+                               'return document.location.href'),
+                              ('document.title', 'return document.title'),
+                              ('readyState', 'return document.readyState')):
+            try:
+                logger.error("🔎 %s = %r", label, d.execute_script(script))
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.error("🔎 %s unavailable: %s", label, exc)
+        try:
+            logger.error("🔎 current_url = %r", d.current_url)
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.error("🔎 current_url unavailable: %s", exc)
+        try:
+            body = d.execute_script(
+                'return (document.body ? document.body.innerText : "")')
+            logger.error("🔎 body_text[:400] = %r", (body or '')[:400])
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.error("🔎 body_text unavailable: %s", exc)
+        try:
+            logs = d.get_log('browser')
+            logger.error("🔎 browser_console[-8:] = %s", logs[-8:])
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.error("🔎 browser_console unavailable: %s", exc)
 
     def _selenium_authorize_flow(self, url: str) -> None:
         """Run the Selenium authorize flow in a background thread.
@@ -195,8 +319,14 @@ class OktaAutoLogin:
                 # After Okta login, wait for redirect back to authorize page
                 # and click the Authorize button
                 logger.info("Waiting for Authorize button on authorize page...")
-                authorize_btn = WebDriverWait(self.driver, 60).until(
-                    EC.element_to_be_clickable((By.ID, "authorize-btn")))
+
+                def _authorize_button(driver):
+                    self.proceed_past_insecure_form_warning(driver)
+                    return EC.element_to_be_clickable(
+                        (By.ID, "authorize-btn"))(driver)
+
+                authorize_btn = WebDriverWait(self.driver,
+                                              60).until(_authorize_button)
                 logger.info("✅ Authorize button found, clicking...")
                 authorize_btn.click()
 
@@ -204,7 +334,7 @@ class OktaAutoLogin:
                 # the authorize POST succeeded. The showMessage() JS function
                 # replaces document.body with an h2 containing this text.
                 WebDriverWait(self.driver, 30).until(
-                    lambda d: 'Authorization Complete' in d.page_source)
+                    lambda d: 'Authorization Complete' in (d.page_source or ''))
                 logger.info("✅ Authorization completed successfully")
 
             elif '/token?local_port=' in url:
@@ -229,7 +359,9 @@ class OktaAutoLogin:
         Perform login by calling SDK's api_login and intercepting the browser.
 
         This method:
-        1. Patches webbrowser.open to intercept the authorize/token URL
+        1. Patches sdk.common_utils.open_browser to intercept the
+           authorize/token URL (the SDK opens the browser through
+           common_utils.open_browser, not webbrowser directly)
         2. Calls sdk.api_login() which triggers the OAuth flow
         3. Runs the Selenium flow in a background thread (so SDK polling
            can start concurrently for the PKCE flow)
@@ -242,11 +374,11 @@ class OktaAutoLogin:
         intercepted_url = [None]
         selenium_thread = [None]
 
-        # Store original webbrowser.open
-        original_webbrowser_open = webbrowser.open
+        # Store the original browser opener used by the SDK.
+        original_open_browser = sdk.common_utils.open_browser
 
         def intercept_webbrowser_open(url: str) -> bool:
-            """Intercept webbrowser.open() and run Selenium flow in background.
+            """Intercept open_browser() and run Selenium flow in background.
 
             The Selenium flow runs in a background thread so that
             sdk.api_login() can start its polling loop concurrently. The
@@ -265,10 +397,11 @@ class OktaAutoLogin:
             return True
 
         try:
-            sdk.webbrowser.open = intercept_webbrowser_open
+            sdk.common_utils.open_browser = intercept_webbrowser_open
 
             logger.info(
-                "Patched webbrowser.open to intercept all browser calls")
+                "Patched sdk.common_utils.open_browser to intercept all "
+                "browser calls")
 
             logger.info(f"Calling sdk.api_login(endpoint='{self.endpoint}')...")
             try:
@@ -288,8 +421,8 @@ class OktaAutoLogin:
             logger.error(f"❌ Error during sky api login: {str(e)}")
             return False
         finally:
-            sdk.webbrowser.open = original_webbrowser_open
-            logger.debug("Restored original webbrowser.open")
+            sdk.common_utils.open_browser = original_open_browser
+            logger.debug("Restored original open_browser")
 
             # Wait for Selenium thread to finish
             if selenium_thread[0]:

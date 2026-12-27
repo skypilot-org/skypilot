@@ -93,9 +93,7 @@ class UserResolver:
         user = self._id_to_user.get(user_id)
         if user is None:
             return None
-        if user.name and len(self._name_to_ids.get(user.name, [])) == 1:
-            return user.name
-        return user_id
+        return self._name_entry(user) or user_id
 
     def entries_for(self, user_id: str) -> List[str]:
         """Return all ``allowed_users`` entries that resolve to ``user_id``.
@@ -108,9 +106,21 @@ class UserResolver:
         if user is None:
             return [user_id]
         entries = [user_id]
-        if user.name and len(self._name_to_ids.get(user.name, [])) == 1:
-            entries.append(user.name)
+        name = self._name_entry(user)
+        if name:
+            entries.append(name)
         return entries
+
+    def _name_entry(self, user: models.User) -> Optional[str]:
+        """The user's name if an ``allowed_users`` entry of it means them.
+
+        It must be unique and must not be another user's id: an entry that is
+        an id always means that id (see ``resolve_allowed_entries``).
+        """
+        if (user.name and len(self._name_to_ids.get(user.name, [])) == 1 and
+                user.name not in self._id_to_user):
+            return user.name
+        return None
 
     def resolve_allowed_entries(self, allowed: Iterable[str]) -> List[str]:
         """Resolve raw ``allowed_users`` entries to user_ids.
@@ -127,7 +137,17 @@ class UserResolver:
                 continue
             ids = self._name_to_ids.get(entry)
             if not ids:
-                logger.warning(f'User {entry!r} not found in all users')
+                # No user record matches this entry yet. This is expected
+                # when an admin adds a user to a workspace's allowed_users
+                # before that user has logged in (the user record is created
+                # on first login). Skip it for now; the entry is re-resolved
+                # and the workspace policy is granted when the user record is
+                # created (see PermissionService.
+                # resync_workspace_policies_for_new_user).
+                logger.warning(
+                    f'allowed_users entry {entry!r} does not match any '
+                    'existing user record; skipping for now. Access will be '
+                    'granted automatically once this user logs in.')
                 continue
             if len(ids) > 1:
                 user_ids_str = ', '.join(ids)

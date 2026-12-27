@@ -28,6 +28,9 @@ import {
 } from '@/components/elements/icons';
 import { Settings, User, Clock, FileCode, Activity } from 'lucide-react';
 
+// Badge text for non-admin roles in the user menu.
+const ROLE_LABELS = { user: 'User', viewer: 'Viewer' };
+
 // Map icon names to icon components for plugin nav links
 const ICON_MAP = {
   key: KeyIcon,
@@ -45,11 +48,14 @@ const ICON_MAP = {
   activity: Activity,
 };
 import { BASE_PATH, ENDPOINT } from '@/data/connectors/constants';
+import { getUserRole } from '@/data/connectors/client';
 import { CustomTooltip } from '@/components/utils';
 import { useMobile } from '@/hooks/useMobile';
 import { UpgradeHint } from '@/components/elements/version-display';
 import { useGroupedNavLinks, usePluginRoutes } from '@/plugins/PluginProvider';
 import { PluginSlot } from '@/plugins/PluginSlot';
+import { ThemeMenu, ThemeToggle } from '@/components/elements/ThemeToggle';
+import { THEME_DARK, useTheme } from '@/hooks/useTheme';
 
 // Create a context for sidebar state management
 const SidebarContext = createContext(null);
@@ -59,6 +65,10 @@ export function SidebarProvider({ children }) {
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [userEmail, setUserEmail] = useState(null);
   const [userRole, setUserRole] = useState(null);
+  // Server-side flag (rbac.restrict_config_to_admins, default true) surfaced
+  // via /api/health, so the config UI can be hidden for non-admins. Default to
+  // restricted before /api/health resolves.
+  const [restrictConfigToAdmins, setRestrictConfigToAdmins] = useState(true);
 
   const toggleSidebar = () => {
     setIsSidebarOpen((prev) => !prev);
@@ -68,40 +78,37 @@ export function SidebarProvider({ children }) {
     setIsMobileSidebarOpen((prev) => !prev);
   };
 
-  const baseUrl = window.location.origin;
+  // Guard window access so the component doesn't throw during Next.js SSR/SSG
+  // (window is undefined on the server).
+  const baseUrl = typeof window !== 'undefined' ? window.location.origin : '';
   const fullEndpoint = `${baseUrl}${ENDPOINT}`;
   useEffect(() => {
     // Fetch user info from health endpoint
     fetch(`${fullEndpoint}/api/health`)
       .then((res) => res.json())
       .then((data) => {
+        setRestrictConfigToAdmins(!!data.restrict_config_to_admins);
         if (data.user && data.user.name) {
           setUserEmail(data.user.name);
-
-          // Get role from direct API endpoint to avoid cache interference
-          // Using cache would cause race condition, which leads to unexpected
-          // behavior in workspaces and users page.
-          const getUserRole = async () => {
-            try {
-              const response = await fetch(`${fullEndpoint}/users/role`);
-              if (response.ok) {
-                const roleData = await response.json();
-                if (roleData.role) {
-                  setUserRole(roleData.role);
-                }
-              }
-            } catch (error) {
-              // If role data is not available or there's an error,
-              // we just don't show the role - it's not critical
-              console.log('Could not fetch user role:', error);
-            }
-          };
-
-          getUserRole();
         }
+
+        // Always resolve the role from /users/role rather than inferring it
+        // from the presence of a user in /api/health. Routed through the
+        // shared getUserRole() cache in client.js, so the sidebar joins the
+        // page's single /users/role request instead of sending its own.
+        // getUserRole never rejects: a failed lookup resolves the anonymous
+        // sentinel, whose empty role falls back to the regular 'user' role
+        // below, so admin-gated views (e.g. the Config page) never hang
+        // waiting on a null role.
+        getUserRole().then((roleData) => {
+          setUserRole(roleData.role || 'user');
+        });
       })
       .catch((error) => {
         console.error('Error fetching user data:', error);
+        // User-data fetch failed entirely; resolve the role to the
+        // regular 'user' role so admin-gated views don't hang on null.
+        setUserRole('user');
       });
   }, [fullEndpoint]);
 
@@ -114,6 +121,7 @@ export function SidebarProvider({ children }) {
         toggleMobileSidebar,
         userEmail,
         userRole,
+        restrictConfigToAdmins,
       }}
     >
       {children}
@@ -138,21 +146,21 @@ export function SideBar({ highlighted = 'clusters' }) {
   // Common link style
   const linkStyle = (isHighlighted) => `
         flex items-center space-x-2
-        ${isHighlighted ? 'text-blue-600 font-semibold bg-blue-50' : 'text-gray-700'}
+        ${isHighlighted ? 'text-blue-fg font-semibold bg-blue-tint' : 'text-content'}
         relative z-10 py-2 px-4 rounded-sm
-        hover:bg-gray-100 hover:text-blue-700 transition-colors
+        hover:bg-surface-muted hover:text-blue-fg-strong transition-colors
         cursor-pointer w-full
     `;
 
   return (
     <div
       ref={sidebarRef}
-      className={`fixed top-14 left-0 flex flex-col w-64 bg-white border-r border-gray-200 h-[calc(100vh-56px)] z-20 transform transition-transform duration-300 ease-in-out ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}
+      className={`fixed top-14 left-0 flex flex-col w-64 bg-surface border-r border-line h-[calc(100vh-56px)] z-20 transform transition-transform duration-300 ease-in-out ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}
       style={{ pointerEvents: 'auto' }}
     >
       <nav className="flex-1 overflow-y-auto py-2 mt-2">
         <div className="mt-2">
-          <div className="px-4 mb-2 text-xs font-medium text-gray-500 uppercase tracking-wider">
+          <div className="px-4 mb-2 text-xs font-medium text-content-tertiary uppercase tracking-wider">
             Workloads
           </div>
           <div className="px-2">
@@ -182,8 +190,23 @@ export function SideBar({ highlighted = 'clusters' }) {
 export function TopBar() {
   const router = useRouter();
   const isMobile = useMobile();
-  const { userEmail, userRole, isMobileSidebarOpen, toggleMobileSidebar } =
-    useSidebar();
+  const { resolvedTheme } = useTheme();
+  const {
+    userEmail,
+    userRole,
+    restrictConfigToAdmins,
+    isMobileSidebarOpen,
+    toggleMobileSidebar,
+  } = useSidebar();
+  // Who can actually read the config: admins always; a 'user' only when the
+  // server hasn't restricted it. Viewers never can (config is not on the
+  // viewer allowlist), so the entry point is hidden for them too.
+  const showConfigLink =
+    userRole === 'admin' || (userRole === 'user' && !restrictConfigToAdmins);
+  // The theme lives in the user menu. Servers without sign-in have no user
+  // menu, so they keep the top-bar theme button. userRole is set once the
+  // user lookup finishes, which keeps the button from flashing on load.
+  const showNavThemeMenu = userRole !== null && !userEmail;
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const [openNavDropdown, setOpenNavDropdown] = useState(null);
   const { ungrouped, groups } = useGroupedNavLinks();
@@ -240,21 +263,31 @@ export function TopBar() {
   // Function to determine if a path is active
   const isActivePath = (path) => {
     // Special case: highlight workspaces for both /workspaces and /workspace paths
-    if (path === '/workspaces') {
-      return (
-        router.pathname.startsWith('/workspaces') ||
-        router.pathname.startsWith('/workspace')
-      );
+    const builtInMatch =
+      path === '/workspaces'
+        ? router.pathname.startsWith('/workspaces') ||
+          router.pathname.startsWith('/workspace')
+        : router.pathname.startsWith(path);
+    if (builtInMatch) {
+      return true;
     }
-    return router.pathname.startsWith(path);
+    // Plugin routes are served by a catch-all page, so router.pathname is
+    // '/[...path]' for all of them. A plugin route may declare the nav link
+    // it belongs under via `navHref`; match those against the real URL.
+    const currentPath = router.asPath.split(/[?#]/)[0];
+    return pluginRoutes.some(
+      (route) =>
+        route.navHref === path &&
+        (currentPath === route.path || currentPath.startsWith(`${route.path}/`))
+    );
   };
 
   // Modify the getLinkClasses function to handle mobile styles
   const getLinkClasses = (path) => {
     const isActive = isActivePath(path);
     const baseClasses = isActive
-      ? 'border-transparent text-blue-600'
-      : 'border-transparent hover:text-blue-600';
+      ? 'border-transparent text-blue-fg'
+      : 'border-transparent hover:text-blue-fg';
 
     return `inline-flex items-center border-b-2 ${baseClasses} ${
       isMobile ? 'px-2 py-1' : 'px-1 pt-1 space-x-2'
@@ -265,8 +298,8 @@ export function TopBar() {
     const isActive = !forceInactive && isActivePath(path);
     return `flex items-center px-4 py-3 text-sm font-medium rounded-md transition-colors ${
       isActive
-        ? 'bg-blue-50 text-blue-600'
-        : 'text-gray-700 hover:bg-gray-100 hover:text-blue-600'
+        ? 'bg-blue-tint text-blue-fg'
+        : 'text-content hover:bg-surface-muted hover:text-blue-fg'
     }`;
   };
 
@@ -295,7 +328,7 @@ export function TopBar() {
       <span className="inline-flex items-center gap-1">
         <span>{link.label}</span>
         {link.badge && (
-          <span className="text-[10px] uppercase tracking-wide bg-blue-100 text-blue-700 px-1.5 py-0.5 rounded-full">
+          <span className="text-[10px] uppercase tracking-wide bg-blue-tint-strong text-blue-fg-strong px-1.5 py-0.5 rounded-full">
             {link.badge}
           </span>
         )}
@@ -330,7 +363,7 @@ export function TopBar() {
           href={link.href}
           target={link.target}
           rel={link.rel}
-          className="inline-flex items-center border-b-2 border-transparent px-1 pt-1 space-x-2 text-gray-700 hover:text-blue-600"
+          className="inline-flex items-center border-b-2 border-transparent px-1 pt-1 space-x-2 text-content hover:text-blue-fg"
         >
           {renderNavLabel(link)}
         </a>
@@ -360,7 +393,7 @@ export function TopBar() {
         <span className="flex items-center gap-2">
           <span>{link.label}</span>
           {link.badge && (
-            <span className="text-[10px] uppercase tracking-wide bg-blue-100 text-blue-700 px-1.5 py-0.5 rounded-full">
+            <span className="text-[10px] uppercase tracking-wide bg-blue-tint-strong text-blue-fg-strong px-1.5 py-0.5 rounded-full">
               {link.badge}
             </span>
           )}
@@ -406,8 +439,8 @@ export function TopBar() {
           onClick={() => setOpenNavDropdown(isOpen ? null : groupName)}
           className={`inline-flex items-center align-middle border-b-2 px-1 pt-1 space-x-1 ${
             isOpen
-              ? 'text-blue-600 border-blue-600'
-              : 'border-transparent text-gray-700 hover:text-blue-600'
+              ? 'text-blue-fg border-blue-solid'
+              : 'border-transparent text-content hover:text-blue-fg'
           }`}
         >
           <span>{groupName}</span>
@@ -425,13 +458,13 @@ export function TopBar() {
         </button>
 
         {isOpen && (
-          <div className="absolute top-full left-0 mt-1 min-w-[8rem] bg-white rounded-md shadow-lg border border-gray-200 z-50">
+          <div className="absolute top-full left-0 mt-1 min-w-[8rem] bg-surface rounded-md shadow-lg border border-line z-50">
             <div className="py-1">
               {links.map((link) => (
                 <Link
                   key={link.id}
                   href={resolvePluginHref(link.href)}
-                  className="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 transition-colors"
+                  className="block px-4 py-2 text-sm text-content hover:bg-surface-muted transition-colors"
                   onClick={() => setOpenNavDropdown(null)}
                   prefetch={false}
                 >
@@ -454,7 +487,7 @@ export function TopBar() {
 
   return (
     <>
-      <div className="fixed top-0 left-0 right-0 bg-white z-30 h-14 px-4 border-b border-gray-200 shadow-sm">
+      <div className="fixed top-0 left-0 right-0 bg-surface-nav z-30 h-14 px-4 border-b border-line shadow-sm">
         <div className="flex items-center justify-between h-full">
           {/* Left side - Logo and mobile hamburger */}
           <div className="flex items-center space-x-4 mr-4 md:mr-6">
@@ -462,7 +495,7 @@ export function TopBar() {
             {isMobile && (
               <button
                 onClick={toggleMobileSidebar}
-                className="mobile-menu-button p-2 rounded-md text-gray-600 hover:text-blue-600 hover:bg-gray-100 transition-colors"
+                className="mobile-menu-button p-2 rounded-md text-content-secondary hover:text-blue-fg hover:bg-surface-muted transition-colors"
                 aria-label="Toggle mobile menu"
               >
                 <svg
@@ -487,12 +520,12 @@ export function TopBar() {
 
             <Link
               href="/"
-              className="flex items-center px-1 pt-1 h-full"
+              className="flex items-center px-1 h-full"
               prefetch={false}
             >
               <div className={`h-20 w-20 flex items-center justify-center`}>
                 <Image
-                  src={`${BASE_PATH}/skypilot.svg`}
+                  src={`${BASE_PATH}/${resolvedTheme === THEME_DARK ? 'skypilot-dark' : 'skypilot'}.svg`}
                   alt="SkyPilot Logo"
                   width={80}
                   height={80}
@@ -533,7 +566,7 @@ export function TopBar() {
                 <span>Volumes</span>
               </Link>
 
-              <div className="border-l border-gray-200 h-6 mx-1"></div>
+              <div className="border-l border-line h-6 mx-1"></div>
 
               <Link
                 href="/recipes"
@@ -580,7 +613,7 @@ export function TopBar() {
                 {/* Ungrouped plugin links - positioned on the right */}
                 {ungrouped.map((link) => renderDesktopPluginNavLink(link))}
 
-                {/* Grouped dropdown menus (e.g., Enterprise) - positioned on the right */}
+                {/* Grouped dropdown menus - positioned on the right */}
                 {Object.entries(groups).map(([groupName, links]) =>
                   renderDesktopDropdownMenu(groupName, links)
                 )}
@@ -593,7 +626,7 @@ export function TopBar() {
                     href="https://docs.skypilot.co/en/latest/"
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center align-middle border-b-2 border-transparent px-1 pt-1 space-x-1 text-gray-600 hover:text-blue-600 transition-colors duration-150 cursor-pointer"
+                    className="inline-flex items-center align-middle border-b-2 border-transparent px-1 pt-1 space-x-1 text-content-secondary hover:text-blue-fg transition-colors duration-150 cursor-pointer"
                     title="Docs"
                   >
                     <span className="leading-none">Docs</span>
@@ -609,7 +642,7 @@ export function TopBar() {
                     href="https://github.com/skypilot-org/skypilot"
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center justify-center align-middle p-2 rounded-full text-gray-600 hover:bg-gray-100 transition-colors duration-150 cursor-pointer"
+                    className="inline-flex items-center justify-center align-middle p-2 rounded-full text-content-secondary hover:bg-surface-muted transition-colors duration-150 cursor-pointer"
                     title="GitHub"
                   >
                     <GitHubIcon className="w-5 h-5" />
@@ -624,7 +657,7 @@ export function TopBar() {
                     href="https://slack.skypilot.co/"
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center justify-center align-middle p-2 rounded-full text-gray-600 hover:bg-gray-100 transition-colors duration-150 cursor-pointer"
+                    className="inline-flex items-center justify-center align-middle p-2 rounded-full text-content-secondary hover:bg-surface-muted transition-colors duration-150 cursor-pointer"
                     title="Slack"
                   >
                     <SlackIcon className="w-5 h-5" />
@@ -639,56 +672,63 @@ export function TopBar() {
                     href="https://github.com/skypilot-org/skypilot/issues/new"
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center justify-center align-middle p-2 rounded-full text-gray-600 hover:bg-gray-100 transition-colors duration-150 cursor-pointer"
+                    className="inline-flex items-center justify-center align-middle p-2 rounded-full text-content-secondary hover:bg-surface-muted transition-colors duration-150 cursor-pointer"
                     title="Leave Feedback"
                   >
                     <CommentFeedbackIcon className="w-5 h-5" />
                   </a>
                 </CustomTooltip>
 
-                <div className="border-l border-gray-200 h-6"></div>
+                {showNavThemeMenu && <ThemeMenu />}
+
+                <div className="border-l border-line h-6"></div>
 
                 {/* Version Display */}
                 <UpgradeHint />
 
-                {/* Config Button */}
-                <CustomTooltip
-                  content="Configuration"
-                  className="text-sm text-muted-foreground"
-                >
-                  <Link
-                    href="/settings"
-                    className={`inline-flex items-center justify-center p-2 rounded-full transition-colors duration-150 cursor-pointer ${
-                      isActivePath('/settings')
-                        ? 'text-blue-600 hover:bg-gray-100'
-                        : 'text-gray-600 hover:bg-gray-100'
-                    }`}
-                    title="Configuration"
-                    prefetch={false}
+                {/* Config button: hidden for non-admins when the server
+                    restricts config to admins (it exposes secrets). */}
+                {showConfigLink && (
+                  <CustomTooltip
+                    content="Configuration"
+                    className="text-sm text-muted-foreground"
                   >
-                    <Settings className="w-5 h-5" />
-                  </Link>
-                </CustomTooltip>
+                    <Link
+                      href="/settings"
+                      className={`inline-flex items-center justify-center p-2 rounded-full transition-colors duration-150 cursor-pointer ${
+                        isActivePath('/settings')
+                          ? 'text-blue-fg hover:bg-surface-muted'
+                          : 'text-content-secondary hover:bg-surface-muted'
+                      }`}
+                      title="Configuration"
+                      prefetch={false}
+                    >
+                      <Settings className="w-5 h-5" />
+                    </Link>
+                  </CustomTooltip>
+                )}
               </>
             )}
+
+            {isMobile && showNavThemeMenu && <ThemeMenu />}
 
             {/* User Profile Icon and Dropdown */}
             {userEmail && (
               <div className="relative" ref={dropdownRef}>
                 <button
                   onClick={() => setIsDropdownOpen(!isDropdownOpen)}
-                  className="inline-flex items-center justify-center rounded-full transition-colors duration-150 cursor-pointer hover:ring-2 hover:ring-blue-200"
+                  className="inline-flex items-center justify-center rounded-full transition-colors duration-150 cursor-pointer hover:ring-2 hover:ring-blue-line"
                   title="User Profile"
                 >
                   <div
-                    className={`${isMobile ? 'w-6 h-6 text-xs' : 'w-7 h-7 text-sm'} bg-blue-600 text-white rounded-full flex items-center justify-center font-medium hover:bg-blue-700 transition-colors`}
+                    className={`${isMobile ? 'w-6 h-6 text-xs' : 'w-7 h-7 text-sm'} bg-blue-solid text-white rounded-full flex items-center justify-center font-medium hover:bg-blue-solid-hover transition-colors`}
                   >
                     {getUserInitial(userEmail)}
                   </div>
                 </button>
 
                 {isDropdownOpen && (
-                  <div className="absolute right-0 mt-2 w-48 bg-white rounded-md shadow-lg z-50 border border-gray-200">
+                  <div className="absolute right-0 mt-2 w-48 bg-surface rounded-md shadow-lg z-50 border border-line">
                     {(() => {
                       let displayName = userEmail;
                       let emailToDisplay = null;
@@ -698,25 +738,25 @@ export function TopBar() {
                       }
                       return (
                         <>
-                          <div className="px-4 pt-2 pb-1 text-sm font-medium text-gray-900">
+                          <div className="px-4 pt-2 pb-1 text-sm font-medium text-content-strong">
                             {displayName}
                           </div>
                           {emailToDisplay && (
-                            <div className="px-4 pt-0 pb-1 text-xs text-gray-500">
+                            <div className="px-4 pt-0 pb-1 text-xs text-content-tertiary">
                               {emailToDisplay}
                             </div>
                           )}
                           {userRole && (
                             <div className="px-4 pt-0 pb-2 text-xs">
                               {userRole === 'admin' ? (
-                                <span className="inline-flex items-center text-blue-600">
+                                <span className="inline-flex items-center text-blue-fg">
                                   <StarIcon className="w-3 h-3 mr-1" />
                                   Admin
                                 </span>
                               ) : (
-                                <span className="inline-flex items-center text-gray-600">
+                                <span className="inline-flex items-center text-content-secondary">
                                   <User className="w-3 h-3 mr-1" />
-                                  User
+                                  {ROLE_LABELS[userRole] || userRole}
                                 </span>
                               )}
                             </div>
@@ -724,6 +764,11 @@ export function TopBar() {
                         </>
                       );
                     })()}
+                    <div className="border-t border-line mx-1 my-1"></div>
+                    <div className="flex items-center justify-between gap-2 px-4 py-2 text-sm text-content">
+                      <span>Theme</span>
+                      <ThemeToggle />
+                    </div>
                     <PluginSlot
                       name="user-menu"
                       wrapperClassName="contents"
@@ -731,7 +776,7 @@ export function TopBar() {
                         closeDropdown: () => setIsDropdownOpen(false),
                       }}
                       prefix={
-                        <div className="border-t border-gray-200 mx-1 my-1"></div>
+                        <div className="border-t border-line mx-1 my-1"></div>
                       }
                     />
                   </div>
@@ -756,7 +801,7 @@ export function TopBar() {
           {/* Mobile Sidebar */}
           <div
             ref={mobileNavRef}
-            className={`fixed top-14 left-0 h-[calc(100vh-56px)] w-64 bg-white border-r border-gray-200 shadow-lg z-50 transform transition-transform duration-300 ease-in-out ${
+            className={`fixed top-14 left-0 h-[calc(100vh-56px)] w-64 bg-surface border-r border-line shadow-lg z-50 transform transition-transform duration-300 ease-in-out ${
               isMobileSidebarOpen ? 'translate-x-0' : '-translate-x-full'
             }`}
           >
@@ -766,8 +811,8 @@ export function TopBar() {
                   href="/clusters"
                   className={`flex items-center px-4 py-3 text-sm font-medium rounded-md transition-colors ${
                     isActivePath('/clusters')
-                      ? 'bg-blue-50 text-blue-600'
-                      : 'text-gray-700 hover:bg-gray-100 hover:text-blue-600'
+                      ? 'bg-blue-tint text-blue-fg'
+                      : 'text-content hover:bg-surface-muted hover:text-blue-fg'
                   }`}
                   onClick={toggleMobileSidebar}
                   prefetch={false}
@@ -780,8 +825,8 @@ export function TopBar() {
                   href="/jobs"
                   className={`flex items-center px-4 py-3 text-sm font-medium rounded-md transition-colors ${
                     isActivePath('/jobs')
-                      ? 'bg-blue-50 text-blue-600'
-                      : 'text-gray-700 hover:bg-gray-100 hover:text-blue-600'
+                      ? 'bg-blue-tint text-blue-fg'
+                      : 'text-content hover:bg-surface-muted hover:text-blue-fg'
                   }`}
                   onClick={toggleMobileSidebar}
                   prefetch={false}
@@ -794,8 +839,8 @@ export function TopBar() {
                   href="/volumes"
                   className={`flex items-center px-4 py-3 text-sm font-medium rounded-md transition-colors ${
                     isActivePath('/volumes')
-                      ? 'bg-blue-50 text-blue-600'
-                      : 'text-gray-700 hover:bg-gray-100 hover:text-blue-600'
+                      ? 'bg-blue-tint text-blue-fg'
+                      : 'text-content hover:bg-surface-muted hover:text-blue-fg'
                   }`}
                   onClick={toggleMobileSidebar}
                   prefetch={false}
@@ -804,14 +849,14 @@ export function TopBar() {
                   Volumes
                 </Link>
 
-                <div className="border-t border-gray-200 my-4"></div>
+                <div className="border-t border-line my-4"></div>
 
                 <Link
                   href="/recipes"
                   className={`flex items-center px-4 py-3 text-sm font-medium rounded-md transition-colors ${
                     isActivePath('/recipes')
-                      ? 'bg-blue-50 text-blue-600'
-                      : 'text-gray-700 hover:bg-gray-100 hover:text-blue-600'
+                      ? 'bg-blue-tint text-blue-fg'
+                      : 'text-content hover:bg-surface-muted hover:text-blue-fg'
                   }`}
                   onClick={toggleMobileSidebar}
                   prefetch={false}
@@ -824,8 +869,8 @@ export function TopBar() {
                   href="/infra"
                   className={`flex items-center px-4 py-3 text-sm font-medium rounded-md transition-colors ${
                     isActivePath('/infra')
-                      ? 'bg-blue-50 text-blue-600'
-                      : 'text-gray-700 hover:bg-gray-100 hover:text-blue-600'
+                      ? 'bg-blue-tint text-blue-fg'
+                      : 'text-content hover:bg-surface-muted hover:text-blue-fg'
                   }`}
                   onClick={toggleMobileSidebar}
                   prefetch={false}
@@ -838,8 +883,8 @@ export function TopBar() {
                   href="/workspaces"
                   className={`flex items-center px-4 py-3 text-sm font-medium rounded-md transition-colors ${
                     isActivePath('/workspaces')
-                      ? 'bg-blue-50 text-blue-600'
-                      : 'text-gray-700 hover:bg-gray-100 hover:text-blue-600'
+                      ? 'bg-blue-tint text-blue-fg'
+                      : 'text-content hover:bg-surface-muted hover:text-blue-fg'
                   }`}
                   onClick={toggleMobileSidebar}
                   prefetch={false}
@@ -852,8 +897,8 @@ export function TopBar() {
                   href="/users"
                   className={`flex items-center px-4 py-3 text-sm font-medium rounded-md transition-colors ${
                     isActivePath('/users')
-                      ? 'bg-blue-50 text-blue-600'
-                      : 'text-gray-700 hover:bg-gray-100 hover:text-blue-600'
+                      ? 'bg-blue-tint text-blue-fg'
+                      : 'text-content hover:bg-surface-muted hover:text-blue-fg'
                   }`}
                   onClick={toggleMobileSidebar}
                   prefetch={false}
@@ -862,7 +907,7 @@ export function TopBar() {
                   Users
                 </Link>
 
-                <div className="border-t border-gray-200 my-4"></div>
+                <div className="border-t border-line my-4"></div>
 
                 {/* Ungrouped plugins */}
                 {ungrouped.map((link) => renderMobilePluginNavLink(link))}
@@ -870,7 +915,7 @@ export function TopBar() {
                 {/* Grouped plugins (displayed flat on mobile) */}
                 {Object.entries(groups).map(([groupName, links]) => (
                   <div key={groupName}>
-                    <div className="px-4 py-2 text-xs font-semibold text-gray-500 uppercase tracking-wider">
+                    <div className="px-4 py-2 text-xs font-semibold text-content-tertiary uppercase tracking-wider">
                       {groupName}
                     </div>
                     {links.map((link) => renderMobilePluginNavLink(link))}
@@ -878,7 +923,7 @@ export function TopBar() {
                 ))}
 
                 {(ungrouped.length > 0 || Object.keys(groups).length > 0) && (
-                  <div className="border-t border-gray-200 my-4"></div>
+                  <div className="border-t border-line my-4"></div>
                 )}
 
                 {/* External links in mobile */}
@@ -886,7 +931,7 @@ export function TopBar() {
                   href="https://docs.skypilot.co/en/latest/"
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="flex items-center px-4 py-3 text-sm font-medium text-gray-700 hover:bg-gray-100 hover:text-blue-600 rounded-md transition-colors"
+                  className="flex items-center px-4 py-3 text-sm font-medium text-content hover:bg-surface-muted hover:text-blue-fg rounded-md transition-colors"
                   onClick={toggleMobileSidebar}
                 >
                   <ExternalLinkIcon className="w-5 h-5 mr-3" />
@@ -897,7 +942,7 @@ export function TopBar() {
                   href="https://github.com/skypilot-org/skypilot"
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="flex items-center px-4 py-3 text-sm font-medium text-gray-700 hover:bg-gray-100 hover:text-blue-600 rounded-md transition-colors"
+                  className="flex items-center px-4 py-3 text-sm font-medium text-content hover:bg-surface-muted hover:text-blue-fg rounded-md transition-colors"
                   onClick={toggleMobileSidebar}
                 >
                   <GitHubIcon className="w-5 h-5 mr-3" />
@@ -908,26 +953,30 @@ export function TopBar() {
                   href="https://slack.skypilot.co/"
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="flex items-center px-4 py-3 text-sm font-medium text-gray-700 hover:bg-gray-100 hover:text-blue-600 rounded-md transition-colors"
+                  className="flex items-center px-4 py-3 text-sm font-medium text-content hover:bg-surface-muted hover:text-blue-fg rounded-md transition-colors"
                   onClick={toggleMobileSidebar}
                 >
                   <SlackIcon className="w-5 h-5 mr-3" />
                   Slack
                 </a>
 
-                <Link
-                  href="/settings"
-                  className={`flex items-center px-4 py-3 text-sm font-medium rounded-md transition-colors ${
-                    isActivePath('/settings')
-                      ? 'bg-blue-50 text-blue-600'
-                      : 'text-gray-700 hover:bg-gray-100 hover:text-blue-600'
-                  }`}
-                  onClick={toggleMobileSidebar}
-                  prefetch={false}
-                >
-                  <Settings className="w-5 h-5 mr-3" />
-                  Configuration
-                </Link>
+                {/* Config link: hidden for non-admins when the server
+                    restricts config to admins (it exposes secrets). */}
+                {showConfigLink && (
+                  <Link
+                    href="/settings"
+                    className={`flex items-center px-4 py-3 text-sm font-medium rounded-md transition-colors ${
+                      isActivePath('/settings')
+                        ? 'bg-blue-tint text-blue-fg'
+                        : 'text-content hover:bg-surface-muted hover:text-blue-fg'
+                    }`}
+                    onClick={toggleMobileSidebar}
+                    prefetch={false}
+                  >
+                    <Settings className="w-5 h-5 mr-3" />
+                    Configuration
+                  </Link>
+                )}
               </div>
             </nav>
           </div>

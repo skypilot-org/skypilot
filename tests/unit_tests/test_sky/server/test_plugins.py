@@ -390,3 +390,373 @@ def test_load_plugin_viewer_allowlist_default_empty(monkeypatch, tmp_path):
 
     result = plugins.load_plugin_viewer_allowlist()
     assert not result
+
+
+def test_install_late_runs_after_every_install(monkeypatch, tmp_path):
+    """The late pass is what lets a plugin's middleware be innermost.
+
+    Middleware order is install order, so a plugin listed before another
+    cannot get inside that other plugin's middleware from `install`. Assert
+    the guarantee the late pass exists to provide: every `install` completes
+    before any `install_late` starts.
+    """
+    module_name = 'sky_test_late_plugin'
+    calls = []
+
+    class FirstPlugin(plugins.BasePlugin):
+
+        def install(self, extension_context):
+            del extension_context
+            calls.append('first.install')
+
+        def install_late(self, extension_context):
+            del extension_context
+            calls.append('first.install_late')
+
+    class SecondPlugin(plugins.BasePlugin):
+
+        def install(self, extension_context):
+            del extension_context
+            calls.append('second.install')
+
+    FirstPlugin.__module__ = module_name
+    SecondPlugin.__module__ = module_name
+    module = types.ModuleType(module_name)
+    module.FirstPlugin = FirstPlugin
+    module.SecondPlugin = SecondPlugin
+    monkeypatch.setitem(sys.modules, module_name, module)
+
+    config = {
+        'plugins': [
+            {
+                'class': f'{module_name}.FirstPlugin'
+            },
+            {
+                'class': f'{module_name}.SecondPlugin'
+            },
+        ],
+    }
+    config_path = tmp_path / 'plugins.yaml'
+    config_path.write_text(yaml.safe_dump(config))
+    monkeypatch.setenv(plugins._PLUGINS_CONFIG_ENV_VAR, str(config_path))
+    monkeypatch.setattr(plugins, '_PLUGINS', {})
+
+    plugins.load_plugins(
+        plugins.ExtensionContext(context=plugins.PluginContext.UVICORN,
+                                 app=FastAPI()))
+
+    # The plugin declaring install_late is listed *first*, so this ordering
+    # only holds because the late pass is a separate pass.
+    assert calls == ['first.install', 'second.install', 'first.install_late']
+
+
+def test_install_late_skips_plugins_from_an_earlier_load(monkeypatch, tmp_path):
+    """Only what this call installed gets a late install.
+
+    `_PLUGINS` is module-global and never cleared, and a process can load
+    plugins more than once (MAIN, then UVICORN in-process). Without care the
+    second load's late pass would reach the first load's instances, including
+    ones whose `load_contexts` excludes the context now being loaded.
+    """
+    module_name = 'sky_test_context_late_plugin'
+    late_calls = []
+
+    class MainOnlyPlugin(plugins.BasePlugin):
+        load_contexts = frozenset({plugins.PluginContext.MAIN})
+
+        def install(self, extension_context):
+            del extension_context
+
+        def install_late(self, extension_context):
+            late_calls.append(extension_context.context)
+
+    MainOnlyPlugin.__module__ = module_name
+    module = types.ModuleType(module_name)
+    module.MainOnlyPlugin = MainOnlyPlugin
+    monkeypatch.setitem(sys.modules, module_name, module)
+
+    config_path = tmp_path / 'plugins.yaml'
+    config_path.write_text(
+        yaml.safe_dump(
+            {'plugins': [{
+                'class': f'{module_name}.MainOnlyPlugin'
+            }]}))
+    monkeypatch.setenv(plugins._PLUGINS_CONFIG_ENV_VAR, str(config_path))
+    monkeypatch.setattr(plugins, '_PLUGINS', {})
+
+    plugins.load_plugins(
+        plugins.ExtensionContext(context=plugins.PluginContext.MAIN))
+    assert late_calls == [plugins.PluginContext.MAIN]
+
+    # Same process, second load in a context this plugin opted out of. It stays
+    # in `_PLUGINS` from the first load, but must not be installed again.
+    plugins.load_plugins(
+        plugins.ExtensionContext(context=plugins.PluginContext.UVICORN,
+                                 app=FastAPI()))
+    assert late_calls == [plugins.PluginContext.MAIN]
+
+
+def test_install_late_defaults_to_noop(monkeypatch, tmp_path):
+    """A plugin that does not override install_late still loads."""
+    module_name = 'sky_test_no_late_plugin'
+
+    class PlainPlugin(plugins.BasePlugin):
+
+        def install(self, extension_context):
+            del extension_context
+
+    PlainPlugin.__module__ = module_name
+    module = types.ModuleType(module_name)
+    module.PlainPlugin = PlainPlugin
+    monkeypatch.setitem(sys.modules, module_name, module)
+
+    config_path = tmp_path / 'plugins.yaml'
+    config_path.write_text(
+        yaml.safe_dump({'plugins': [{
+            'class': f'{module_name}.PlainPlugin'
+        }]}))
+    monkeypatch.setenv(plugins._PLUGINS_CONFIG_ENV_VAR, str(config_path))
+    monkeypatch.setattr(plugins, '_PLUGINS', {})
+
+    plugins.load_plugins(
+        plugins.ExtensionContext(context=plugins.PluginContext.UVICORN,
+                                 app=FastAPI()))
+
+    assert len(plugins.get_plugins()) == 1
+
+
+def test_load_plugin_rbac_rules(monkeypatch, tmp_path):
+    """load_plugin_rbac_rules reads rbac_rules from each plugin, by role,
+    without calling install()."""
+    module_name = 'sky_test_rbac_rules_plugin'
+    installed = []
+
+    class RulesPlugin(plugins.BasePlugin):
+
+        @property
+        def rbac_rules(self):
+            return [
+                ('user',
+                 plugins.RBACRule(path='/plugins/api/foo/*', method='POST')),
+                ('user',
+                 plugins.RBACRule(path='/plugins/api/foo/admin', method='GET')),
+                ('viewer',
+                 plugins.RBACRule(path='/plugins/api/foo/*', method='DELETE')),
+            ]
+
+        def install(self, extension_context):
+            installed.append(extension_context)
+
+    RulesPlugin.__module__ = module_name
+    module = types.ModuleType(module_name)
+    module.RulesPlugin = RulesPlugin
+    monkeypatch.setitem(sys.modules, module_name, module)
+
+    config_path = tmp_path / 'plugins.yaml'
+    config_path.write_text(
+        yaml.safe_dump({'plugins': [{
+            'class': f'{module_name}.RulesPlugin'
+        }]}))
+    monkeypatch.setenv(plugins._PLUGINS_CONFIG_ENV_VAR, str(config_path))
+    monkeypatch.setattr(plugins, '_PLUGIN_RBAC_RULES', {})
+    monkeypatch.setattr(plugins, '_PLUGIN_RBAC_RULES_COMPLETE', False)
+
+    result = plugins.load_plugin_rbac_rules()
+
+    assert result == {
+        'user': [
+            {
+                'path': '/plugins/api/foo/*',
+                'method': 'POST'
+            },
+            {
+                'path': '/plugins/api/foo/admin',
+                'method': 'GET'
+            },
+        ],
+        'viewer': [{
+            'path': '/plugins/api/foo/*',
+            'method': 'DELETE'
+        }],
+    }
+    assert plugins.get_plugin_rbac_rules() == result
+    assert plugins.plugin_rbac_rules_complete()
+    assert not installed
+
+
+def test_load_plugin_rbac_rules_keeps_rule_permissions(monkeypatch, tmp_path):
+    """User-role rules keep the permissions they name, as a sorted list of
+    names that are all required; a permission on another role's rule, or one
+    that is not a non-empty string or a non-empty list of them, is ignored
+    and the rule still blocks. `workspace_independent` is kept only on a rule
+    whose permission is kept."""
+    module_name = 'sky_test_rbac_permission_plugin'
+
+    class PermissionPlugin(plugins.BasePlugin):
+
+        @property
+        def rbac_rules(self):
+            return [
+                ('user',
+                 plugins.RBACRule(path='/plugins/api/nodes/:name/cordon',
+                                  method='POST',
+                                  permission='node.cordon',
+                                  workspace_independent=True)),
+                ('user',
+                 plugins.RBACRule(path='/plugins/api/nodes/:name/drain',
+                                  method='POST',
+                                  workspace_independent=True)),
+                ('user',
+                 plugins.RBACRule(path='/plugins/api/nodes/:name/taint',
+                                  method='POST',
+                                  permission='')),
+                ('viewer',
+                 plugins.RBACRule(path='/plugins/api/nodes/*',
+                                  method='GET',
+                                  permission='node.read')),
+                ('user',
+                 plugins.RBACRule(path='/plugins/api/nodes/:name/label',
+                                  method='POST',
+                                  permission=123)),
+                # Several permissions, all required.
+                ('user',
+                 plugins.RBACRule(
+                     path='/plugins/api/nodes/:name/evict',
+                     method='POST',
+                     permission=['node.drain', 'node.cordon', 'node.cordon'],
+                     workspace_independent=True)),
+                ('user',
+                 plugins.RBACRule(path='/plugins/api/nodes/:name/reboot',
+                                  method='POST',
+                                  permission=[])),
+                ('user',
+                 plugins.RBACRule(path='/plugins/api/nodes/:name/reset',
+                                  method='POST',
+                                  permission=['node.reset', ''],
+                                  workspace_independent=True)),
+                # Paths a permission may not open: outside /plugins/, regex
+                # characters, or a wildcard over a whole plugin namespace.
+                ('user',
+                 plugins.RBACRule(path='/users/create',
+                                  method='POST',
+                                  permission='user.manage')),
+                ('user',
+                 plugins.RBACRule(path='/plugins/x|/users/update',
+                                  method='POST',
+                                  permission='user.manage')),
+                ('user',
+                 plugins.RBACRule(path='/plugins/*',
+                                  method='POST',
+                                  permission='any.thing')),
+                ('user',
+                 plugins.RBACRule(path='/plugins/api/*',
+                                  method='POST',
+                                  permission='any.thing')),
+            ]
+
+        def install(self, extension_context):
+            pass
+
+    PermissionPlugin.__module__ = module_name
+    module = types.ModuleType(module_name)
+    module.PermissionPlugin = PermissionPlugin
+    monkeypatch.setitem(sys.modules, module_name, module)
+    config_path = tmp_path / 'plugins.yaml'
+    config_path.write_text(
+        yaml.safe_dump(
+            {'plugins': [{
+                'class': f'{module_name}.PermissionPlugin'
+            }]}))
+    monkeypatch.setenv(plugins._PLUGINS_CONFIG_ENV_VAR, str(config_path))
+    monkeypatch.setattr(plugins, '_PLUGIN_RBAC_RULES', {})
+    monkeypatch.setattr(plugins, '_PLUGIN_USER_RULES', [])
+
+    result = plugins.load_plugin_rbac_rules()
+
+    # The Casbin rules are unchanged: every rule still blocks.
+    assert len(result['user']) == 11
+    assert all(set(rule) == {'path', 'method'} for rule in result['user'])
+    user_rules = plugins.get_plugin_user_rules()
+    assert [r['permission'] for r in user_rules[7:]] == [None] * 4
+    assert user_rules[4:7] == [
+        {
+            'path': '/plugins/api/nodes/:name/evict',
+            'method': 'POST',
+            'permission': ['node.cordon', 'node.drain'],
+            'workspace_independent': True
+        },
+        {
+            'path': '/plugins/api/nodes/:name/reboot',
+            'method': 'POST',
+            'permission': None,
+            'workspace_independent': False
+        },
+        {
+            'path': '/plugins/api/nodes/:name/reset',
+            'method': 'POST',
+            'permission': None,
+            'workspace_independent': False
+        },
+    ]
+    assert user_rules[:4] == [
+        {
+            'path': '/plugins/api/nodes/:name/cordon',
+            'method': 'POST',
+            'permission': ['node.cordon'],
+            'workspace_independent': True
+        },
+        {
+            'path': '/plugins/api/nodes/:name/drain',
+            'method': 'POST',
+            'permission': None,
+            'workspace_independent': False
+        },
+        {
+            'path': '/plugins/api/nodes/:name/taint',
+            'method': 'POST',
+            'permission': None,
+            'workspace_independent': False
+        },
+        {
+            'path': '/plugins/api/nodes/:name/label',
+            'method': 'POST',
+            'permission': None,
+            'workspace_independent': False
+        },
+    ]
+
+
+def test_plugin_user_rules_reset_without_plugin_config(monkeypatch):
+    monkeypatch.setattr(plugins, '_load_plugin_config', lambda: None)
+    monkeypatch.setattr(plugins, '_PLUGIN_USER_RULES', [{
+        'path': '/plugins/api/stale',
+        'method': 'POST',
+        'permission': 'stale.perm'
+    }])
+    plugins.load_plugin_rbac_rules()
+    assert not plugins.get_plugin_user_rules()
+
+
+def test_plugin_rbac_rules_incomplete_when_a_plugin_fails(
+        monkeypatch, tmp_path):
+    config_path = tmp_path / 'plugins.yaml'
+    config_path.write_text(
+        yaml.safe_dump(
+            {'plugins': [{
+                'class': 'no_such_module_for_rbac_test.Plugin'
+            }]}))
+    monkeypatch.setenv(plugins._PLUGINS_CONFIG_ENV_VAR, str(config_path))
+    monkeypatch.setattr(plugins, '_PLUGIN_RBAC_RULES', {})
+    monkeypatch.setattr(plugins, '_PLUGIN_RBAC_RULES_COMPLETE', True)
+
+    assert plugins.load_plugin_rbac_rules() == {}
+    assert not plugins.plugin_rbac_rules_complete()
+
+
+def test_plugin_rbac_rules_complete_without_plugins(monkeypatch, tmp_path):
+    monkeypatch.setenv(plugins._PLUGINS_CONFIG_ENV_VAR,
+                       str(tmp_path / 'missing.yaml'))
+    monkeypatch.setattr(plugins, '_PLUGIN_RBAC_RULES_COMPLETE', False)
+
+    assert plugins.load_plugin_rbac_rules() == {}
+    assert plugins.plugin_rbac_rules_complete()
