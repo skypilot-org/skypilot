@@ -61,8 +61,12 @@ def _credentials(
             str(team or '').strip() or None)
 
 
-def has_mountable_credentials() -> bool:
+def has_mountable_credentials(
+        file_mounts: Optional[Dict[str, str]] = None) -> bool:
     """The head's skylet gets the mounted files, not the launch environment."""
+    if (file_mounts is not None and HOTAISLE_CONFIG_PATH not in file_mounts and
+            HOTAISLE_TOKEN_PATH not in file_mounts):
+        return False
     try:
         config = _read_config()
         mounted = _credentials(config)

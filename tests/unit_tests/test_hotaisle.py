@@ -1,12 +1,16 @@
 """Tests for Hot Aisle provider helpers."""
 
 import json
+from unittest import mock
 
 import pytest
 import sqlalchemy
 import yaml
 
 import sky
+from sky import backends
+from sky import core
+from sky.backends import backend_utils
 from sky.catalog import hotaisle_catalog
 from sky.provision import common
 from sky.provision.hotaisle import hotaisle_utils
@@ -241,13 +245,74 @@ def test_hotaisle_automatic_teardown_needs_matching_files(
     assert automatic <= blocked()
     monkeypatch.setenv('HOTAISLE_API_TOKEN', ' abc ')
     assert not automatic.intersection(blocked())
-    with monkeypatch.context() as patch:
-        patch.setattr(sky.skypilot_config,
-                      'get_effective_workspace_region_config',
-                      lambda **kwargs: 'no_upload')
-        assert automatic <= blocked()
     monkeypatch.setenv('HOTAISLE_ENDPOINT', 'https://example.test/api')
     assert automatic <= blocked()
+
+
+@pytest.mark.parametrize('down', [False, True])
+@pytest.mark.parametrize('uploaded', [True, False])
+def test_hotaisle_autostop_uses_launch_credentials(inventory, monkeypatch,
+                                                   tmp_path, uploaded, down):
+    config = tmp_path / '.hotaisle' / 'config.json'
+    config.parent.mkdir()
+    config.write_text(
+        json.dumps({
+            'api_token': 'test-token',
+            'team': 'team-a',
+            'endpoint': 'https://example.test/api',
+        }))
+    res = sky.Resources(
+        infra='hotaisle/global',
+        instance_type=hotaisle_catalog.get_default_instance_type())
+    mounts = hotaisle_utils.get_credential_file_mounts() if uploaded else {}
+    saved = {}
+    monkeypatch.setattr(backend_utils.sky_check,
+                        'get_cloud_credential_file_mounts', lambda _: mounts)
+    monkeypatch.setattr(backend_utils, '_get_yaml_path_from_cluster_name',
+                        lambda _: str(tmp_path / 'cluster.yaml'))
+    monkeypatch.setattr(backend_utils.auth_utils, 'get_or_generate_keys',
+                        lambda: ('test-key', 'test-key.pub'))
+    monkeypatch.setattr(backend_utils, '_add_auth_to_cluster_config',
+                        lambda *args: None)
+    monkeypatch.setattr(backend_utils, '_optimize_file_mounts', lambda _: None)
+    monkeypatch.setattr(backend_utils.global_user_state, 'set_cluster_yaml',
+                        lambda name, data: saved.update(yaml.safe_load(data)))
+    backend_utils.write_cluster_config(
+        res,
+        1,
+        'hotaisle-ray.yml.j2',
+        'ha-test',
+        tmp_path,
+        'wheel',
+        sky.clouds.Region('global'),
+        keep_launch_fields_in_existing_config=False)
+    res.set_remote_identity_none_at_launch(
+        saved['provider']['remote_identity_none'])
+
+    # Local files disappear after a credentialed launch, or become available
+    # after a launch that did not upload them. Neither changes the head.
+    if uploaded:
+        config.unlink()
+    handle = mock.MagicMock(launched_resources=res.copy())
+    backend = mock.MagicMock(spec=backends.CloudVmRayBackend)
+    monkeypatch.setattr(backend_utils, 'check_cluster_available',
+                        lambda *args, **kwargs: handle)
+    monkeypatch.setattr(backend_utils, 'get_backend_from_handle',
+                        lambda _: backend)
+    if uploaded:
+        core.autostop('ha-test', idle_minutes=5, down=down)
+        args = backend.set_autostop.call_args.args
+        assert args[1] == 5 and args[3] is down
+    else:
+        with pytest.raises(sky.exceptions.NotSupportedError, match='head node'):
+            core.autostop('ha-test', idle_minutes=5, down=down)
+        backend.set_autostop.assert_not_called()
+        # Restoring a timer after a restart bypasses core.autostop().
+        with pytest.raises(sky.exceptions.NotSupportedError, match='head node'):
+            backends.CloudVmRayBackend.set_autostop(backend, handle, 5, None,
+                                                    down)
+        core.autostop('ha-test', idle_minutes=-1, down=down)
+        assert backend.set_autostop.call_args.args[1] == -1
 
 
 @pytest.fixture

@@ -11,6 +11,7 @@ import pytest
 
 from sky import clouds
 from sky import exceptions
+from sky import resources
 from sky import skypilot_config
 from sky.backends import backend_utils
 from sky.provision.modal import modal_utils
@@ -135,6 +136,31 @@ _ON_GCP = dict(cloud=clouds.GCP(), region='us-central1')
 
 
 class TestLaunch:
+
+    @pytest.mark.parametrize('identity,uploads', [(_LC, True),
+                                                  ('no_upload', False)])
+    def test_hotaisle_remote_identity(self, server_config, caller, monkeypatch,
+                                      tmp_path, identity, uploads):
+        monkeypatch.setenv('HOME', str(tmp_path))
+        for key in ('HOTAISLE_API_TOKEN', 'HOTAISLE_TEAM', 'HOTAISLE_ENDPOINT'):
+            monkeypatch.delenv(key, raising=False)
+        token = tmp_path / '.hotaisle' / 'token'
+        token.parent.mkdir()
+        token.write_text('test-token')
+        server_config(_ri('hotaisle', identity))
+        caller(False)
+        cloud = clouds.HotAisle()
+        assert _uploads(cloud, _launch(cloud, 'global')) is uploads
+        assert _uploads(cloud, _launch(**_ON_GCP)) is uploads
+        res = resources.Resources(cloud=cloud)
+        for feature in (clouds.CloudImplementationFeatures.AUTOSTOP,
+                        clouds.CloudImplementationFeatures.AUTODOWN):
+            if uploads:
+                cloud.check_features_are_supported(res, {feature})
+            else:
+                with pytest.raises(exceptions.NotSupportedError,
+                                   match='head node'):
+                    cloud.check_features_are_supported(res, {feature})
 
     def test_another_clouds_no_upload_holds(self, server_config, caller):
         server_config(_ri('aws', _NO_UPLOAD))

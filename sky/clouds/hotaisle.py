@@ -52,29 +52,38 @@ class HotAisle(clouds.Cloud):
     PROVISIONER_VERSION = clouds.ProvisionerVersion.SKYPILOT
     STATUS_VERSION = clouds.StatusVersion.SKYPILOT
 
+    @staticmethod
+    def _has_remote_credentials(resources: 'resources_lib.Resources',
+                                region: Optional[str]) -> bool:
+        # A running head uses the files uploaded at launch, not the API
+        # server's current config or environment.
+        if resources.remote_identity_none_at_launch is not None:
+            return not resources.remote_identity_none_at_launch
+        identity = skypilot_config.get_effective_workspace_region_config(
+            cloud='hotaisle',
+            region=region or resources.region,
+            keys=('remote_identity',),
+            override_configs=resources.cluster_config_overrides)
+        return (schemas.canonical_remote_identity(identity) !=
+                schemas.RemoteIdentityOptions.NO_UPLOAD.value and
+                hotaisle_utils.has_mountable_credentials())
+
     @classmethod
     def _unsupported_features_for_resources(
         cls,
         resources: 'resources_lib.Resources',
         region: Optional[str] = None,
     ) -> Dict[clouds.CloudImplementationFeatures, str]:
+        if cls._has_remote_credentials(resources, region):
+            return cls._CLOUD_UNSUPPORTED_FEATURES.copy()
         unsupported = cls._CLOUD_UNSUPPORTED_FEATURES.copy()
-        identity = skypilot_config.get_effective_workspace_region_config(
-            cloud='hotaisle',
-            region=region or resources.region,
-            keys=('remote_identity',),
-            override_configs=resources.cluster_config_overrides)
-        if (schemas.canonical_remote_identity(identity)
-                == schemas.RemoteIdentityOptions.NO_UPLOAD.value or
-                not hotaisle_utils.has_mountable_credentials()):
-            reason = (
-                'The head node needs matching Hot Aisle credentials for '
-                'automatic teardown. Allow credential uploads and configure '
-                f'{hotaisle_utils.HOTAISLE_CONFIG_PATH} or '
-                f'{hotaisle_utils.HOTAISLE_TOKEN_PATH}, or use `sky stop` '
-                'or `sky down` manually.')
-            unsupported[clouds.CloudImplementationFeatures.AUTOSTOP] = reason
-            unsupported[clouds.CloudImplementationFeatures.AUTODOWN] = reason
+        reason = ('The head node needs matching Hot Aisle credentials for '
+                  'automatic teardown. Allow credential uploads and configure '
+                  f'{hotaisle_utils.HOTAISLE_CONFIG_PATH} or '
+                  f'{hotaisle_utils.HOTAISLE_TOKEN_PATH} before launch, or use '
+                  '`sky stop` or `sky down` manually.')
+        unsupported[clouds.CloudImplementationFeatures.AUTOSTOP] = reason
+        unsupported[clouds.CloudImplementationFeatures.AUTODOWN] = reason
         return unsupported
 
     @classmethod

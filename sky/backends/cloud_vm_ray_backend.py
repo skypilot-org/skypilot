@@ -1283,9 +1283,10 @@ class RetryingVmProvisioner(object):
                 if zones and len(zones) == 1:
                     launched_resources = launched_resources.copy(
                         zone=zones[0].name)
-                if isinstance(to_provision.cloud, clouds.Kubernetes):
-                    # What the pods actually got, so later autodown checks on
-                    # this cluster do not depend on today's config.
+                if isinstance(to_provision.cloud,
+                              (clouds.Kubernetes, clouds.HotAisle)):
+                    # Later teardown checks must use the cluster's identity,
+                    # not the API server's current credentials.
                     provider = global_user_state.get_cluster_yaml_dict(
                         cluster_config_file).get('provider', {})
                     launched_resources.set_remote_identity_none_at_launch(
@@ -6243,6 +6244,15 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
             # Check if we're stopping spot
             assert (handle.launched_resources is not None and
                     handle.launched_resources.cloud is not None), handle
+            # A restart can restore an old timer without going through
+            # core.autostop(). Check the newly uploaded credentials as well.
+            if (idle_minutes_to_autostop >= 0 and isinstance(
+                    handle.launched_resources.cloud, clouds.HotAisle) and
+                    handle.launched_resources.remote_identity_none_at_launch):
+                feature = (clouds.CloudImplementationFeatures.AUTODOWN if down
+                           else clouds.CloudImplementationFeatures.AUTOSTOP)
+                handle.launched_resources.cloud.check_features_are_supported(
+                    handle.launched_resources, {feature})
             # On Kubernetes, cap any preemption-hook timeout to the pod's
             # terminationGracePeriodSeconds cap so the stored value
             # matches kubelet's actual SIGKILL boundary. Done before the

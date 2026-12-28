@@ -91,6 +91,7 @@ MULTI_WORD_TERMS = {
     'Microsoft Entra ID',
     # Providers/brands
     'Prime Intellect',
+    'Hot Aisle',
     'Hugging Face',
     'Hugging Face Hub',
     'Cloudflare Zero Trust',
