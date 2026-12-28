@@ -1291,6 +1291,12 @@ class RetryingVmProvisioner(object):
                         cluster_config_file).get('provider', {})
                     launched_resources.set_remote_identity_none_at_launch(
                         bool(provider.get('remote_identity_none', False)))
+                    if (isinstance(to_provision.cloud, clouds.HotAisle) and
+                            launched_resources.remote_identity_none_at_launch):
+                        # The final mount set can exclude credentials even
+                        # when matching files exist on the API server.
+                        to_provision.cloud.check_features_are_supported(
+                            launched_resources, self._requested_features)
 
                 prev_cluster_ips, prev_ssh_ports, prev_cluster_info = (None,
                                                                        None,
@@ -1912,6 +1918,12 @@ class RetryingVmProvisioner(object):
                 logger.warning(warnings)
 
         to_provision = to_provision.assert_launchable()
+        if (isinstance(to_provision.cloud, clouds.HotAisle) and
+                to_provision.remote_identity_none_at_launch is not None):
+            # A relaunch refreshes credential mounts. Keep the old head's
+            # identity on its handle, not on the candidate being checked.
+            to_provision = to_provision.copy().assert_launchable()
+            to_provision.set_remote_identity_none_at_launch(None)
         # Retrying launchable resources.
         while True:
             try:
@@ -6244,15 +6256,6 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
             # Check if we're stopping spot
             assert (handle.launched_resources is not None and
                     handle.launched_resources.cloud is not None), handle
-            # A restart can restore an old timer without going through
-            # core.autostop(). Check the newly uploaded credentials as well.
-            if (idle_minutes_to_autostop >= 0 and isinstance(
-                    handle.launched_resources.cloud, clouds.HotAisle) and
-                    handle.launched_resources.remote_identity_none_at_launch):
-                feature = (clouds.CloudImplementationFeatures.AUTODOWN if down
-                           else clouds.CloudImplementationFeatures.AUTOSTOP)
-                handle.launched_resources.cloud.check_features_are_supported(
-                    handle.launched_resources, {feature})
             # On Kubernetes, cap any preemption-hook timeout to the pod's
             # terminationGracePeriodSeconds cap so the stored value
             # matches kubelet's actual SIGKILL boundary. Done before the

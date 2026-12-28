@@ -11,6 +11,7 @@ import sky
 from sky import backends
 from sky import core
 from sky.backends import backend_utils
+from sky.backends import cloud_vm_ray_backend
 from sky.catalog import hotaisle_catalog
 from sky.provision import common
 from sky.provision.hotaisle import hotaisle_utils
@@ -264,6 +265,15 @@ def test_hotaisle_autostop_uses_launch_credentials(inventory, monkeypatch,
     res = sky.Resources(
         infra='hotaisle/global',
         instance_type=hotaisle_catalog.get_default_instance_type())
+    config.write_text(
+        json.dumps({
+            'api_token': 'test-token',
+            'team': 'team-a',
+            'endpoint': 'https://example.test/api',
+        }))
+    res = sky.Resources(
+        infra='hotaisle/global',
+        instance_type=hotaisle_catalog.get_default_instance_type())
     mounts = hotaisle_utils.get_credential_file_mounts() if uploaded else {}
     saved = {}
     monkeypatch.setattr(backend_utils.sky_check,
@@ -307,12 +317,102 @@ def test_hotaisle_autostop_uses_launch_credentials(inventory, monkeypatch,
         with pytest.raises(sky.exceptions.NotSupportedError, match='head node'):
             core.autostop('ha-test', idle_minutes=5, down=down)
         backend.set_autostop.assert_not_called()
-        # Restoring a timer after a restart bypasses core.autostop().
-        with pytest.raises(sky.exceptions.NotSupportedError, match='head node'):
-            backends.CloudVmRayBackend.set_autostop(backend, handle, 5, None,
-                                                    down)
         core.autostop('ha-test', idle_minutes=-1, down=down)
         assert backend.set_autostop.call_args.args[1] == -1
+
+
+@pytest.mark.parametrize('down', [False, True])
+@pytest.mark.parametrize('uploaded', [False, True])
+def test_hotaisle_restore_timer_after_restart(inventory, monkeypatch, down,
+                                              uploaded):
+    res = sky.Resources(
+        infra='hotaisle/global',
+        instance_type=hotaisle_catalog.get_default_instance_type())
+    res.set_remote_identity_none_at_launch(uploaded)
+    handle = mock.MagicMock(launched_nodes=1, launched_resources=res)
+    backend = mock.MagicMock(spec=backends.CloudVmRayBackend)
+    monkeypatch.setattr(backend_utils, 'refresh_cluster_status_handle',
+                        lambda _: (status_lib.ClusterStatus.STOPPED, handle))
+    monkeypatch.setattr(backend_utils, 'get_backend_from_handle',
+                        lambda _: backend)
+    monkeypatch.setattr(core.global_user_state, 'get_cluster_from_name',
+                        lambda *args, **kwargs: dict(autostop=10, to_down=down))
+    restarted = mock.MagicMock(launched_resources=res.copy())
+    restarted.launched_resources.set_remote_identity_none_at_launch(
+        not uploaded)
+    backend.provision.return_value = (restarted, False)
+    with mock.patch.object(core.logger, 'warning') as warn:
+        assert core._start('ha-test') is restarted
+    args = backend.set_autostop.call_args.args
+    assert args[0] is restarted
+    if uploaded:
+        assert args[1] == 10 and args[3] is down
+    else:
+        assert args[1] == -1 and not args[3]
+        assert 'running without automatic shutdown' in warn.call_args.args[0]
+
+
+@pytest.mark.parametrize('down', [False, True])
+def test_hotaisle_restart_checks_new_upload_before_power_on(
+        inventory, monkeypatch, tmp_path, down):
+    res = sky.Resources(
+        infra='hotaisle/global',
+        instance_type=hotaisle_catalog.get_default_instance_type())
+    res.set_remote_identity_none_at_launch(False)
+    handle = mock.MagicMock(launched_nodes=1, launched_resources=res)
+    backend = mock.MagicMock(spec=backends.CloudVmRayBackend)
+    monkeypatch.setattr(backend_utils, 'refresh_cluster_status_handle',
+                        lambda _: (status_lib.ClusterStatus.STOPPED, handle))
+    monkeypatch.setattr(backend_utils, 'get_backend_from_handle',
+                        lambda _: backend)
+    provisioner_cls = cloud_vm_ray_backend.RetryingVmProvisioner
+    config = provisioner_cls.ToProvisionConfig('ha-test',
+                                               res,
+                                               1,
+                                               status_lib.ClusterStatus.STOPPED,
+                                               handle,
+                                               prev_cluster_ever_up=True,
+                                               prev_config_hash=None)
+    monkeypatch.setattr(sky.clouds.HotAisle, 'get_active_user_identity',
+                        lambda self: ['team-a'])
+    power_on = mock.Mock(return_value={'ray': 'cluster.yaml'})
+
+    def provision(task, **kwargs):
+        features = backend.register_info.call_args.kwargs['requested_features']
+        provisioner = provisioner_cls(str(tmp_path),
+                                      None,
+                                      None,
+                                      features,
+                                      tmp_path,
+                                      'wheel',
+                                      extra_launch_context={})
+        provisioner._retry_zones = power_on
+        provisioner.provision_with_retries(task, config, False, False, False)
+        return handle, False
+
+    backend.provision.side_effect = provision
+    # A prior upload cannot authorize an explicit timer on a new launch.
+    with pytest.raises(sky.exceptions.ResourcesUnavailableError,
+                       match='head node'):
+        core._start('ha-test', idle_minutes_to_autostop=10, down=down)
+    power_on.assert_not_called()
+    assert res.remote_identity_none_at_launch is False
+
+    # Conversely, adding matching files enables a previously uncredentialed
+    # cluster to be relaunched with a timer.
+    res.set_remote_identity_none_at_launch(True)
+    config_path = tmp_path / '.hotaisle' / 'config.json'
+    config_path.parent.mkdir()
+    config_path.write_text(
+        json.dumps({
+            'api_token': 'test-token',
+            'team': 'team-a',
+            'endpoint': 'https://example.test/api',
+        }))
+    core._start('ha-test', idle_minutes_to_autostop=10, down=down)
+    power_on.assert_called_once()
+    assert res.remote_identity_none_at_launch is True
+    assert backend.set_autostop.call_args.args[1] == 10
 
 
 @pytest.fixture
