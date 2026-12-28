@@ -7,9 +7,11 @@ import numpy as np
 import orjson
 import pandas as pd
 import pytest
+import requests
 
 from sky import catalog
 from sky.catalog import common as catalog_common
+from sky.skylet import constants
 from sky.utils import annotations
 
 
@@ -38,6 +40,46 @@ def test_list_accelerators_with_no_gpu_rows():
                                                        quantity_filter=None,
                                                        case_sensitive=False)
     assert result == {}
+
+
+@pytest.mark.parametrize('status_code', [429, 503])
+def test_read_catalog_uses_s3_mirror(tmp_path, monkeypatch, status_code):
+    monkeypatch.setattr(catalog_common, '_ABSOLUTE_VERSIONED_CATALOG_DIR',
+                        str(tmp_path))
+    github = requests.Response()
+    github.status_code = status_code
+    mirror = mock.Mock(status_code=200, text='InstanceType\np3.2xlarge\n')
+    filename = 'aws/vms.csv'
+    with mock.patch.object(catalog_common.requests,
+                           'get',
+                           side_effect=[github, mirror]) as get:
+        df = catalog_common.read_catalog(filename)
+        assert df['InstanceType'].tolist() == ['p3.2xlarge']
+        # A fresh reader should reuse the downloaded file.
+        assert catalog_common.read_catalog(filename).shape == (1, 1)
+
+    path = f'{constants.CATALOG_SCHEMA_VERSION}/{filename}'
+    assert [call.kwargs['url'] for call in get.call_args_list] == [
+        f'{constants.HOSTED_CATALOG_DIR_URL}/{path}',
+        f'{constants.HOSTED_CATALOG_DIR_URL_S3_MIRROR}/{path}',
+    ]
+    assert not catalog_common.is_catalog_modified(filename)
+
+
+def test_read_catalog_mirror_failure_without_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(catalog_common, '_ABSOLUTE_VERSIONED_CATALOG_DIR',
+                        str(tmp_path))
+    github = requests.Response()
+    github.status_code = 503
+    mirror = requests.Response()
+    mirror.status_code = 404
+    with mock.patch.object(catalog_common.requests,
+                           'get',
+                           side_effect=[github, mirror]):
+        with pytest.raises(requests.HTTPError) as exc:
+            catalog_common.read_catalog('aws/vms.csv').head()
+    assert exc.value.response is mirror
+    assert not (tmp_path / 'aws/vms.csv').exists()
 
 
 @mock.patch('sky.catalog.common.requests.get')
