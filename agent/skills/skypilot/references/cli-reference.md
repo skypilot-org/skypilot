@@ -286,6 +286,7 @@ Show supported GPU/TPU/accelerators and their prices.
 - `--cloud` — Cloud provider to query.
 - `--region` — The region to use. If not specified, shows accelerators from all regions.
 - `--all-regions` — Show pricing and instance details for a specified accelerator across all regions and clouds.
+- `--show-catalog-age` — Show the age of the price catalog cached on the API server. Provider prices may have been collected earlier.
 - `--verbose`, `-v` — Show all information in full.
 - `--output`, `-o` (default: `table`) — Output format. Choices: table, json. Default: table.
 
