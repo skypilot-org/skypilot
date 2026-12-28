@@ -708,9 +708,9 @@ def test_job_without_a_blob_records_none(tmp_path, _jobs_db):
 
 
 def test_launch_with_long_job_name_avoids_enametoolong(tmp_path):
-    """Long job names must not appear in temp or YAML filenames."""
-    long_name = 'long-managed-job-' + 'a' * 283
-    assert len(long_name) == 300
+    """Long valid job names (up to 240 chars) must not appear in filenames."""
+    long_name = 'long-managed-job-' + 'a' * 223
+    assert len(long_name) == jobs_core._MAX_JOB_NAME_LEN
     task = sky.Task(name=long_name, run='echo hi')
     dag = dag_utils.convert_entrypoint_to_dag(task)
     task_yaml_dir = tmp_path / 'managed_jobs'
@@ -805,3 +805,66 @@ def test_launch_with_long_job_name_avoids_enametoolong(tmp_path):
     assert len(yaml_files[0].name.encode('utf-8')) <= 255
     assert long_name not in yaml_files[0].name
     assert yaml_files[0].name.startswith('job-42-')
+
+
+@pytest.mark.parametrize('case', [
+    'single_task',
+    'pipeline_task',
+    'job_group_dag',
+    'job_group_task',
+])
+def test_launch_rejects_overlong_names_before_db_insert(case):
+    """Names over _MAX_JOB_NAME_LEN fail before any job row is inserted."""
+    too_long = 'a' * (jobs_core._MAX_JOB_NAME_LEN + 1)
+    if case == 'single_task':
+        task = sky.Task(name=too_long, run='echo hi')
+        dag = dag_utils.convert_entrypoint_to_dag(task)
+    elif case == 'pipeline_task':
+        dag = sky.Dag()
+        dag.name = 'short-pipeline'
+        t1 = sky.Task(name='step1', run='echo 1')
+        t2 = sky.Task(name=too_long, run='echo 2')
+        dag.add(t1)
+        dag.add(t2)
+        dag.add_edge(t1, t2)
+        task = dag
+    elif case == 'job_group_dag':
+        dag = sky.Dag()
+        dag.name = too_long
+        dag.set_execution(sky.dag.DagExecution.PARALLEL)
+        dag.add(sky.Task(name='worker', run='echo 1'))
+        task = dag
+    else:
+        dag = sky.Dag()
+        dag.name = 'short-group'
+        dag.set_execution(sky.dag.DagExecution.PARALLEL)
+        dag.add(sky.Task(name='worker1', run='echo 1'))
+        dag.add(sky.Task(name=too_long, run='echo 2'))
+        task = dag
+
+    with mock.patch.object(jobs_core.managed_job_utils,
+                           'is_consolidation_mode',
+                           return_value=True), \
+         mock.patch.object(jobs_core.backend_utils,
+                           'check_request_keeps_server_credentials'), \
+         mock.patch.object(jobs_core.optimizer_lib.Optimizer,
+                           'optimize_job_group',
+                           side_effect=lambda d: d), \
+         mock.patch.object(jobs_core,
+                           '_maybe_submit_job_locally') as mock_local, \
+         mock.patch.object(jobs_core, '_submit_remotely') as mock_remote:
+        with pytest.raises(ValueError, match='too long'):
+            jobs_core._launch(task,
+                              dag, {},
+                              name=dag.name,
+                              pool=None,
+                              num_jobs=1,
+                              stream_logs=False,
+                              file_mounts_blob_id=None,
+                              parent_job_id=None,
+                              parent_task_id=None,
+                              root_job_id=None,
+                              depends_on=[])
+
+    mock_local.assert_not_called()
+    mock_remote.assert_not_called()
