@@ -1127,21 +1127,6 @@ def launch(
                            depends_on=dependencies)
 
 
-# On-cluster job log directories are named ``{job_id}-{job_name}`` (see
-# ``sky/skylet/job_lib.py``). Capping names at 240 characters keeps them under
-# the 255-byte Linux NAME_MAX limit with room for ``{job_id}-``.
-_MAX_JOB_NAME_LEN = 240
-
-
-def _validate_launch_name_length(name: Optional[str], kind: str) -> None:
-    """Rejects a name that would exceed on-cluster path limits."""
-    if name is not None and len(name) > _MAX_JOB_NAME_LEN:
-        with ux_utils.print_exception_no_traceback():
-            raise ValueError(
-                f'{kind} {name!r} is too long ({len(name)} characters; '
-                f'maximum is {_MAX_JOB_NAME_LEN}).')
-
-
 def _validate_launch_dag_name(dag_name: Any) -> None:
     """Rejects a pipeline/job name that could break the controller YAML.
 
@@ -1308,17 +1293,14 @@ def _launch(
     # this check, and rejects a bad name before any job row is written. A job
     # group's name is already validated by its own loader (``_load_job_group``,
     # alphanumeric + ``-``/``_`` only), which accepts names this pipeline-name
-    # check would wrongly reject, so skip character validation for job groups
-    # while still enforcing the length cap for all DAGs and tasks.
+    # check would wrongly reject, so skip it for job groups.
     if not dag.is_job_group():
         _validate_launch_dag_name(dag.name)
-    _validate_launch_name_length(dag.name, 'Managed job / pipeline name')
 
     task_names = set()
     priority = None
     priority_class = None
     for task_ in dag.tasks:
-        _validate_launch_name_length(task_.name, 'Task name')
         if task_.name in task_names:
             with ux_utils.print_exception_no_traceback():
                 raise ValueError(
@@ -1456,8 +1438,8 @@ def _launch(
 
     # Submit the job(s).
     # Create a single set of YAML files (not per-rank). Keep the job name out
-    # of filenames so long valid names (up to _MAX_JOB_NAME_LEN) do not exceed
-    # the 255-byte filesystem filename limit (ENAMETOOLONG).
+    # of filenames: job names are unbounded and can exceed the 255-byte
+    # filesystem filename limit (ENAMETOOLONG).
     file_stem = f'job-{min(job_ids)}-{dag_uuid}'
     remote_orig_user_yaml_path = f'{prefix}/{file_stem}.original_user_yaml'
     remote_user_yaml_path = f'{prefix}/{file_stem}.yaml'

@@ -410,7 +410,7 @@ def add_job(job_name: str,
     for row in rows:
         job_id = row[0]
     assert job_id is not None
-    log_dir = os.path.join(constants.SKY_LOGS_DIRECTORY, f'{job_id}-{job_name}')
+    log_dir = os.path.join(constants.SKY_LOGS_DIRECTORY, f'job-{job_id}')
     set_log_dir_no_lock(job_id, log_dir)
     return job_id, log_dir
 
