@@ -111,7 +111,8 @@ class TestUpdaterScriptPidFile:
     def test_updater_script_writes_pid_file(self):
         script = job_group_networking.generate_k8s_dns_updater_script(
             [('svc.cluster.local', 'peer-0.group')], 'group')
-        assert ('echo $$ > "/tmp/skypilot-jobgroup-dns-updater-group.pid"'
+        slug = job_group_networking._job_group_file_slug('group')
+        assert (f'echo $$ > "/tmp/skypilot-jobgroup-dns-updater-{slug}.pid"'
                 in script)
 
 
@@ -133,8 +134,9 @@ class TestUpdaterStartCommand:
             runner, [('svc.cluster.local', 'peer-0.group')], 'group')
         assert ok is True
         run_cmd = runner.run.call_args[0][0]
-        pid_file = '/tmp/skypilot-jobgroup-dns-updater-group.pid'
-        marker = '/tmp/skypilot-jobgroup-network-ready-group'
+        slug = job_group_networking._job_group_file_slug('group')
+        pid_file = f'/tmp/skypilot-jobgroup-dns-updater-{slug}.pid'
+        marker = job_group_networking.get_network_ready_marker_path('group')
         assert run_cmd.startswith(f'if [ -f {pid_file} ]')
         assert 'kill -0' in run_cmd
         # pgrep -f would match this very command line and always report
@@ -176,12 +178,13 @@ class TestInlinePreludeGuard:
             script = (
                 job_group_networking.generate_inline_networking_setup_script(
                     'group', [MagicMock()], 1))
-        pid_file = '/tmp/skypilot-jobgroup-dns-updater-group.pid'
+        slug = job_group_networking._job_group_file_slug('group')
+        pid_file = f'/tmp/skypilot-jobgroup-dns-updater-{slug}.pid'
+        marker = job_group_networking.get_network_ready_marker_path('group')
         assert f'if ! ([ -f {pid_file} ]' in script
         assert 'kill -0' in script
         # The marker is created whether or not a new updater started.
-        assert script.strip().endswith(
-            'touch /tmp/skypilot-jobgroup-network-ready-group')
+        assert script.strip().endswith(f'touch {marker}')
 
 
 class TestSetupNodeWithRetries:
