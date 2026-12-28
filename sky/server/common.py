@@ -1356,6 +1356,26 @@ def is_running_in_api_server() -> bool:
     return os.environ.get(constants.ENV_VAR_IS_SKYPILOT_SERVER) is not None
 
 
+def _wrap_with_init_if_pid1(args: List[str]) -> List[str]:
+    """Runs the server command under tini if this process is PID 1.
+
+    Orphaned processes are reparented to PID 1, which has to reap them. The API
+    server does not, so as a container's PID 1 it accumulates zombies until the
+    container hits its PID limit and the server can no longer fork.
+    """
+    if os.getpid() != 1:
+        return args
+    tini = shutil.which('tini')
+    if tini is None:
+        logger.warning(
+            f'{colorama.Fore.YELLOW}The SkyPilot API server is running as PID '
+            '1 without an init process, so zombie processes will accumulate. '
+            'Install tini, or start the container with an init process, e.g. '
+            f'`docker run --init`.{colorama.Style.RESET_ALL}')
+        return args
+    return [tini, '--', *args]
+
+
 def _start_api_server(deploy: bool = False,
                       host: str = '127.0.0.1',
                       foreground: bool = False,
@@ -1432,6 +1452,7 @@ def _start_api_server(deploy: bool = False,
                 server_constants.WEBSOCKETS_MAX_HEADER_LINE_LENGTH)
             os.environ.setdefault('WEBSOCKETS_MAX_NUM_HEADERS',
                                   server_constants.WEBSOCKETS_MAX_NUM_HEADERS)
+            args = _wrap_with_init_if_pid1(args)
             os.execvp(args[0], args)
 
         log_path = runtime_utils.expanduser(constants.API_SERVER_LOGS)
