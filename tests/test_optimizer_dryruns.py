@@ -17,6 +17,7 @@ from sky import optimizer
 from sky import skypilot_config
 from sky.catalog import common as catalog_common
 from sky.client.cli import command
+from sky.provision.hotaisle import hotaisle_utils
 from sky.utils import registry
 from sky.utils import resources_utils
 
@@ -828,7 +829,21 @@ def test_disk_tier_mismatch(enable_all_clouds):
             assert f'is not supported' in str(e.value), str(e.value)
 
 
-def test_optimize_disk_tier(enable_all_clouds):
+def test_optimize_disk_tier(enable_all_clouds, monkeypatch):
+    # Hot Aisle has no static catalog: BEST needs a live, in-stock offer.
+    monkeypatch.setenv('HOTAISLE_API_TOKEN', 'test-token')
+    monkeypatch.setenv('HOTAISLE_TEAM', 'test-team')
+    monkeypatch.setenv('HOTAISLE_ENDPOINT', 'https://example.test/api')
+    monkeypatch.setattr(
+        hotaisle_utils.HotAisleClient, 'list_available_virtual_machines',
+        lambda self: [{
+            'Quantity': 1,
+            'OnDemandPrice': 100,
+            'Specs': {
+                'cpu_cores': 4,
+                'ram_capacity': 16 * 1024**3
+            },
+        }])
 
     def _get_all_candidate_cloud(r: sky.Resources) -> Set[clouds.Cloud]:
         task = sky.Task()

@@ -35,7 +35,8 @@ class _HotAislePickler(pickle.Pickler):
             # Unlike from_str(), dict.get() lets older clients display an
             # unknown provider without importing its module.
             fallback = clouds_lib.DummyCloud()
-            fallback._REPR = str(obj)  # pylint: disable=protected-access
+            # Cloud.__repr__ on the old client reads this instance state.
+            vars(fallback)['_REPR'] = str(obj)
             return registry.CLOUD_REGISTRY.get, (obj.canonical_name(), fallback)
         return NotImplemented
 

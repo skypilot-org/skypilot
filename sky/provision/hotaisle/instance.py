@@ -4,6 +4,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from sky import sky_logging
+from sky.catalog import hotaisle_catalog
 from sky.provision import common
 from sky.provision.hotaisle import hotaisle_utils as utils
 from sky.utils import common_utils
@@ -176,6 +177,9 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
     if head_instance_id is None:
         raise RuntimeError(f'Cluster {cluster_name_on_cloud} has no head VM.')
     _wait_for_state(cluster_name_on_cloud, config.count, 'running')
+    if created_instance_ids and 'HotAislePrice' in config.node_config:
+        hotaisle_catalog.record_deployment(client, specs,
+                                           config.node_config['HotAislePrice'])
     return common.ProvisionRecord(provider_name='hotaisle',
                                   cluster_name=cluster_name_on_cloud,
                                   region='global',

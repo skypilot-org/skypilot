@@ -4,11 +4,14 @@ import json
 
 import pytest
 import sqlalchemy
+import yaml
 
 import sky
 from sky.catalog import hotaisle_catalog
+from sky.provision import common
 from sky.provision.hotaisle import hotaisle_utils
 from sky.provision.hotaisle import instance as hotaisle_instance
+from sky.utils import common_utils
 from sky.utils import status_lib
 from sky.utils.db import kv_cache
 
@@ -71,9 +74,47 @@ def inventory(monkeypatch, tmp_path):
     engine.dispose()
 
 
+def test_hotaisle_padded_credentials(monkeypatch, inventory):
+    seen = []
+    monkeypatch.setenv('HOTAISLE_API_TOKEN', '  test-token\n')
+    monkeypatch.setenv('HOTAISLE_TEAM', ' team-a ')
+    monkeypatch.setenv('HOTAISLE_ENDPOINT', ' https://example.test/api/ ')
+
+    def record(client):
+        seen.append((client.headers, client.endpoint, client.get_team()))
+
+    def available(client):
+        record(client)
+        return inventory
+
+    monkeypatch.setattr(hotaisle_utils.HotAisleClient, 'get_user', record)
+    monkeypatch.setattr(hotaisle_utils.HotAisleClient,
+                        'list_available_virtual_machines', available)
+    assert sky.clouds.HotAisle._check_compute_credentials() == (True, None)
+    assert hotaisle_catalog.get_default_instance_type() is not None
+    monkeypatch.setenv('HOTAISLE_TEAM', ' team-b ')
+    assert hotaisle_catalog.get_default_instance_type() is not None
+    assert seen == [({
+        'Authorization': 'Token test-token'
+    }, 'https://example.test/api/', team)
+                    for team in ('team-a', 'team-a', 'team-b')]
+
+
+@pytest.mark.parametrize('dryrun', [True, False])
+def test_hotaisle_render_does_not_record_deployment(inventory, dryrun):
+    instance_type = hotaisle_catalog.get_default_instance_type()
+    res = sky.Resources(infra='hotaisle/global', instance_type=instance_type)
+    variables = res.cloud.make_deploy_resources_variables(
+        res, None, sky.clouds.Region('global'), None, 1, dryrun=dryrun)
+    assert json.loads(variables['hotaisle_spec']) == inventory[0]['Specs']
+    inventory.clear()
+    hotaisle_catalog._load_catalog.cache_clear()
+    assert not hotaisle_catalog.instance_type_exists(instance_type)
+
+
 @pytest.mark.parametrize('removed', [True, False])
-def test_hotaisle_restart_after_last_allocation(inventory, removed,
-                                                monkeypatch):
+def test_hotaisle_restart_after_last_allocation(inventory, removed, monkeypatch,
+                                                tmp_path):
     specs = inventory[0]['Specs']
     instance_type = hotaisle_catalog.get_default_instance_type()
     resources = sky.Resources(infra='hotaisle/global',
@@ -85,12 +126,48 @@ def test_hotaisle_restart_after_last_allocation(inventory, removed,
             res, None, sky.clouds.Region('global'), None, 1)
 
     original = deploy_config(resources)
+    path = tmp_path / 'cluster.yaml'
+    variables = dict(original,
+                     num_nodes=1,
+                     credentials={},
+                     ssh_private_key='test-key')
+    common_utils.fill_template('hotaisle-ray.yml.j2', variables, str(path))
+    cluster = yaml.safe_load(path.read_text())
+    assert cluster['file_mounts']['~/.ssh/sky-cluster-key'] == 'test-key'
+    node = cluster['available_node_types'][cluster['head_node_type']]
+    config = common.ProvisionConfig(provider_config=cluster['provider'],
+                                    authentication_config=cluster['auth'],
+                                    docker_config={},
+                                    node_config=node['node_config'],
+                                    count=1,
+                                    tags={},
+                                    resume_stopped_nodes=True,
+                                    ports_to_open_on_launch=None)
+    vms = []
+
+    def provision(self, requested):
+        assert requested == specs
+        vm = {'name': 'new-vm'}
+        vms.append(vm)
+        return vm
+
+    client = hotaisle_utils.HotAisleClient
+    monkeypatch.setattr(client, 'list_virtual_machines', lambda self: vms)
+    monkeypatch.setattr(client, 'provision_virtual_machine', provision)
+    monkeypatch.setattr(
+        client, 'update_virtual_machine',
+        lambda self, name, desc: vms[0].update(description=desc))
+    monkeypatch.setattr(client, 'get_virtual_machine_state',
+                        lambda self, name: 'running')
     if removed:
         inventory.clear()
     else:
         inventory[0].update(Quantity=0, OnDemandPrice=None)
     hotaisle_catalog._load_catalog.cache_clear()
 
+    record = hotaisle_instance.run_instances('global', 'test', 'test', config)
+    assert record.created_instance_ids == ['new-vm']
+    hotaisle_catalog._load_catalog.cache_clear()
     restarted = resources.copy()
     restarted.validate()
     assert restarted.get_cost(3600) == pytest.approx(12.34)
@@ -137,6 +214,40 @@ def test_hotaisle_credential_file_mounts(monkeypatch, tmp_path):
     mounts = hotaisle_utils.get_credential_file_mounts()
 
     assert mounts == {'~/.hotaisle/token': '~/.hotaisle/token'}
+
+
+def test_hotaisle_automatic_teardown_needs_matching_files(
+        monkeypatch, tmp_path):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    for key in ('HOTAISLE_API_TOKEN', 'HOTAISLE_ENDPOINT', 'HOTAISLE_TEAM'):
+        monkeypatch.delenv(key, raising=False)
+    token = tmp_path / '.hotaisle' / 'token'
+    token.parent.mkdir()
+    token.write_text('test-token\n')
+    res = sky.Resources(cloud=sky.clouds.HotAisle())
+    features = sky.clouds.CloudImplementationFeatures
+    automatic = {features.AUTOSTOP, features.AUTODOWN}
+
+    def blocked():
+        return res.cloud._unsupported_features_for_resources(res).keys()
+
+    assert not automatic.intersection(blocked())
+    monkeypatch.setenv('HOTAISLE_TEAM', ' team-a ')
+    assert automatic <= blocked()
+    assert features.STOP not in blocked()
+    config = token.with_name('config.json')
+    config.write_text(json.dumps({'team': 'team-a', 'api_token': 'abc'}))
+    monkeypatch.setenv('HOTAISLE_API_TOKEN', 'other-token')
+    assert automatic <= blocked()
+    monkeypatch.setenv('HOTAISLE_API_TOKEN', ' abc ')
+    assert not automatic.intersection(blocked())
+    with monkeypatch.context() as patch:
+        patch.setattr(sky.skypilot_config,
+                      'get_effective_workspace_region_config',
+                      lambda **kwargs: 'no_upload')
+        assert automatic <= blocked()
+    monkeypatch.setenv('HOTAISLE_ENDPOINT', 'https://example.test/api')
+    assert automatic <= blocked()
 
 
 @pytest.fixture

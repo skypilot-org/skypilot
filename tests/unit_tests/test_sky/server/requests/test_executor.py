@@ -2632,6 +2632,30 @@ _REMOTE_CLIENT_ENV_VARS = {
 }
 
 
+@pytest.mark.parametrize('feature', [
+    clouds.CloudImplementationFeatures.AUTOSTOP,
+    clouds.CloudImplementationFeatures.AUTODOWN,
+])
+def test_hotaisle_shell_only_launch_rejects_automatic_teardown(
+        stub_override_request_env_deps, monkeypatch, tmp_path, feature):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    for key in _HOTAISLE_ENV_VARS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(server_common, 'should_enforce_mount_containment',
+                        lambda: False)
+    body = payloads.RequestBody(env_vars={
+        **_REMOTE_CLIENT_ENV_VARS,
+        'HOTAISLE_API_TOKEN': 'shell-only',
+    })
+    body.from_loopback = True
+    with executor.override_request_env_and_config(
+            body, request_id='not-a-daemon-uuid', request_name='sky.launch'):
+        assert os.environ['HOTAISLE_API_TOKEN'] == 'shell-only'
+        res = resources.Resources(cloud=clouds.HotAisle())
+        with pytest.raises(exceptions.NotSupportedError, match='head node'):
+            clouds.HotAisle.check_features_are_supported(res, {feature})
+
+
 def test_remote_filter_classifies_every_sender_var(monkeypatch):
     """Non-circular: drive the real client sender (request_body_env_vars) under
     a remote-server setting, then the real server filter. Every var the sender

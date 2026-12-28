@@ -6,10 +6,12 @@ from typing import Dict, Iterator, List, Optional, Tuple, Union
 
 from sky import catalog
 from sky import clouds
+from sky import skypilot_config
 from sky.catalog import hotaisle_catalog
 from sky.provision.hotaisle import hotaisle_utils
 from sky.utils import registry
 from sky.utils import resources_utils
+from sky.utils import schemas
 from sky.utils import status_lib
 from sky.utils.resources_utils import DiskTier
 
@@ -56,8 +58,24 @@ class HotAisle(clouds.Cloud):
         resources: 'resources_lib.Resources',
         region: Optional[str] = None,
     ) -> Dict[clouds.CloudImplementationFeatures, str]:
-        del resources, region
-        return cls._CLOUD_UNSUPPORTED_FEATURES
+        unsupported = cls._CLOUD_UNSUPPORTED_FEATURES.copy()
+        identity = skypilot_config.get_effective_workspace_region_config(
+            cloud='hotaisle',
+            region=region or resources.region,
+            keys=('remote_identity',),
+            override_configs=resources.cluster_config_overrides)
+        if (schemas.canonical_remote_identity(identity)
+                == schemas.RemoteIdentityOptions.NO_UPLOAD.value or
+                not hotaisle_utils.has_mountable_credentials()):
+            reason = (
+                'The head node needs matching Hot Aisle credentials for '
+                'automatic teardown. Allow credential uploads and configure '
+                f'{hotaisle_utils.HOTAISLE_CONFIG_PATH} or '
+                f'{hotaisle_utils.HOTAISLE_TOKEN_PATH}, or use `sky stop` '
+                'or `sky down` manually.')
+            unsupported[clouds.CloudImplementationFeatures.AUTOSTOP] = reason
+            unsupported[clouds.CloudImplementationFeatures.AUTODOWN] = reason
+        return unsupported
 
     @classmethod
     def _max_cluster_name_length(cls) -> Optional[int]:
@@ -189,14 +207,15 @@ class HotAisle(clouds.Cloud):
             resources.instance_type)
         custom_resources = resources_utils.make_ray_custom_resources_str(
             acc_dict)
-        specs = hotaisle_catalog.get_specs_from_instance_type(
+        specs, price = hotaisle_catalog.get_offer_from_instance_type(
             resources.instance_type)
         return {
             'instance_type': resources.instance_type,
             'custom_resources': custom_resources,
             'region': region.name,
             'hotaisle_username': 'hotaisle',
-            'hotaisle_spec': json.dumps(specs),
+            'hotaisle_spec': specs,
+            'hotaisle_price': json.dumps(price),
         }
 
     def _get_feasible_launchable_resources(

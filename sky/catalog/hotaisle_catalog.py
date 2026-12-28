@@ -127,7 +127,11 @@ def _row_from_available_vm(vm_type: Dict[str, Any]) -> Dict[str, Any]:
 class _Catalog(NamedTuple):
     available: 'pd.DataFrame'
     metadata: 'pd.DataFrame'
-    cache_prefix: str
+
+
+def _cache_prefix(client: hotaisle_utils.HotAisleClient) -> str:
+    scope = json.dumps([client.endpoint, client.get_team()])
+    return 'hotaisle:' + hashlib.sha256(scope.encode()).hexdigest() + ':'
 
 
 def _get_catalog() -> _Catalog:
@@ -143,12 +147,10 @@ def _load_catalog(api_token: Optional[str], endpoint: Optional[str],
                   team: Optional[str]) -> _Catalog:
     try:
         client = hotaisle_utils.HotAisleClient(api_token, endpoint, team)
-        scope = json.dumps([client.endpoint, client.get_team()])
+        prefix = _cache_prefix(client)
     except Exception:  # pylint: disable=broad-except
         empty = pd.DataFrame(columns=_EMPTY_COLUMNS)
-        return _Catalog(empty, empty, '')
-
-    prefix = 'hotaisle:' + hashlib.sha256(scope.encode()).hexdigest() + ':'
+        return _Catalog(empty, empty)
     try:
         inventory = client.list_available_virtual_machines()
     except Exception:  # pylint: disable=broad-except
@@ -170,9 +172,9 @@ def _load_catalog(api_token: Optional[str], endpoint: Optional[str],
         metadata[row['InstanceType']] = row
     available = pd.DataFrame(offers.values(), columns=_EMPTY_COLUMNS)
     if metadata.keys() <= offers.keys():
-        return _Catalog(available, available, prefix)
+        return _Catalog(available, available)
     metadata.update(offers)
-    return _Catalog(available, pd.DataFrame(metadata.values()), prefix)
+    return _Catalog(available, pd.DataFrame(metadata.values()))
 
 
 def instance_type_exists(instance_type: str) -> bool:
@@ -281,19 +283,26 @@ def get_region_zones_for_instance_type(instance_type: str,
     return common.get_region_zones(df, use_spot=False)
 
 
-def get_specs_from_instance_type(instance_type: str) -> Dict[str, Any]:
-    catalog = _get_catalog()
-    df = catalog.metadata
+def get_offer_from_instance_type(
+        instance_type: str) -> Tuple[str, Optional[float]]:
+    """Snapshot the JSON specs and hourly price before inventory changes."""
+    df = _get_catalog().metadata
     df = df[df['InstanceType'] == instance_type]
     if df.empty:
         with ux_utils.print_exception_no_traceback():
             raise ValueError(f'No Hot Aisle instance type {instance_type}.')
     row = df.iloc[0]
-    # Persist only deployed shapes, not the team's entire live inventory.
-    if common.instance_type_exists_impl(catalog.available, instance_type):
-        kv_cache.add_or_update_cache_entry(catalog.cache_prefix + instance_type,
-                                           row.to_json(), float('inf'))
-    return json.loads(row['Spec'])
+    price = None if pd.isna(row['Price']) else float(row['Price'])
+    return row['Spec'], price
+
+
+def record_deployment(client: hotaisle_utils.HotAisleClient,
+                      specs: Dict[str, Any], price: Optional[float]) -> None:
+    """Keep the launch offer for restarts even if the last VM sold out."""
+    row = _row_from_available_vm({'Specs': specs})
+    row['Price'] = price
+    key = _cache_prefix(client) + row['InstanceType']
+    kv_cache.add_or_update_cache_entry(key, json.dumps(row), float('inf'))
 
 
 def list_accelerators(

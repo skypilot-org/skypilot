@@ -3,7 +3,7 @@
 import json
 import os
 import typing
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib import parse
 
 from sky.adaptors import common as adaptors_common
@@ -40,38 +40,39 @@ def _read_config() -> Dict[str, Any]:
     if not os.path.exists(path):
         return {}
     with open(path, mode='r', encoding='utf-8') as f:
-        return json.load(f)
+        config = json.load(f)
+    if not isinstance(config, dict):
+        raise ValueError(f'Expected a JSON object in {HOTAISLE_CONFIG_PATH}.')
+    return config
 
 
-def get_endpoint() -> str:
-    config = _read_config()
-    endpoint = (os.environ.get(HOTAISLE_ENDPOINT_ENV_VAR) or
-                config.get('endpoint') or DEFAULT_ENDPOINT)
-    return endpoint.rstrip('/') + '/'
+def _credentials(
+    config: Dict[str, Any],
+    api_token: Optional[str] = None,
+    endpoint: Optional[str] = None,
+    team: Optional[str] = None,
+) -> Tuple[str, str, Optional[str]]:
+    token = api_token or config.get('api_token') or config.get('token')
+    if not token and os.path.isfile(os.path.expanduser(HOTAISLE_TOKEN_PATH)):
+        token = _read_text(HOTAISLE_TOKEN_PATH)
+    endpoint = endpoint or config.get('endpoint') or DEFAULT_ENDPOINT
+    team = team or config.get('team') or config.get('team_handle')
+    return (str(token or '').strip(), str(endpoint).strip().rstrip('/') + '/',
+            str(team or '').strip() or None)
 
 
-def get_api_token() -> str:
-    config = _read_config()
-    token = (os.environ.get(HOTAISLE_API_TOKEN_ENV_VAR) or
-             config.get('api_token') or config.get('token'))
-    if token:
-        return str(token).strip()
-    token_path = os.path.expanduser(HOTAISLE_TOKEN_PATH)
-    if os.path.exists(token_path):
-        return _read_text(token_path)
-    raise HotAisleAPIError(
-        'Hot Aisle API token is not configured. Set HOTAISLE_API_TOKEN, '
-        f'or write it to {HOTAISLE_TOKEN_PATH}, or create '
-        f'{HOTAISLE_CONFIG_PATH} with {{"api_token": "..."}}.')
-
-
-def get_configured_team() -> Optional[str]:
-    config = _read_config()
-    team = (os.environ.get(HOTAISLE_TEAM_ENV_VAR) or config.get('team') or
-            config.get('team_handle'))
-    if team:
-        return str(team).strip()
-    return None
+def has_mountable_credentials() -> bool:
+    """The head's skylet gets the mounted files, not the launch environment."""
+    try:
+        config = _read_config()
+        mounted = _credentials(config)
+    except (OSError, ValueError):
+        return False
+    return bool(mounted[0]) and mounted == _credentials(
+        config,
+        os.environ.get(HOTAISLE_API_TOKEN_ENV_VAR) or mounted[0],
+        os.environ.get(HOTAISLE_ENDPOINT_ENV_VAR),
+        os.environ.get(HOTAISLE_TEAM_ENV_VAR))
 
 
 def get_credential_file_mounts() -> Dict[str, str]:
@@ -112,12 +113,20 @@ class HotAisleClient:
                  api_token: Optional[str] = None,
                  endpoint: Optional[str] = None,
                  team: Optional[str] = None) -> None:
-        self.api_token = api_token or get_api_token()
-        self.endpoint = (endpoint or get_endpoint()).rstrip('/') + '/'
+        api_token = api_token or os.environ.get(HOTAISLE_API_TOKEN_ENV_VAR)
+        endpoint = endpoint or os.environ.get(HOTAISLE_ENDPOINT_ENV_VAR)
+        team = team or os.environ.get(HOTAISLE_TEAM_ENV_VAR)
+        config = {} if api_token and endpoint and team else _read_config()
+        self.api_token, self.endpoint, self._team = _credentials(
+            config, api_token, endpoint, team)
+        if not self.api_token:
+            raise HotAisleAPIError(
+                'No Hot Aisle API token. Set HOTAISLE_API_TOKEN, '
+                f'write it to {HOTAISLE_TOKEN_PATH}, or create '
+                f'{HOTAISLE_CONFIG_PATH} with {{"api_token": "..."}}.')
         parsed = parse.urlsplit(self.endpoint)
         if parsed.scheme != 'https' or not parsed.hostname:
             raise HotAisleAPIError('Hot Aisle API endpoint must use HTTPS.')
-        self._team = team or get_configured_team()
 
     @property
     def headers(self) -> Dict[str, str]:
