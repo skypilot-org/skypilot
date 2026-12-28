@@ -4044,6 +4044,9 @@ async def dashboard_config(request: fastapi.Request) -> Dict[str, Any]:
                     sanitized_entry['scope'] = valid_scope
             sanitized.append(sanitized_entry)
     dashboard_settings: Dict[str, Any] = {'external_links': sanitized}
+    if skypilot_config.get_nested(
+        ('dashboard', 'hide_default_links'), False) is True:
+        dashboard_settings['hide_default_links'] = True
     try:
         # Labels for Kubernetes contexts, keyed by context name. Omitted when
         # none is configured, or when they cannot be determined.

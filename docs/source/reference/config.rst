@@ -308,6 +308,7 @@ Below is the configuration syntax and some example values. See detailed explanat
       log_level: DEBUG
 
   :ref:`dashboard <config-yaml-dashboard>`:
+    :ref:`hide_default_links <config-yaml-dashboard-hide-default-links>`: false
     :ref:`external_links <config-yaml-dashboard-external-links>`:
       - label: "Ray Dashboard"
         url: 'https://ray.internal.example.com/dashboard/${cluster_name}'
@@ -3985,6 +3986,14 @@ By default, SkyPilot federates from the Prometheus deployed by the SkyPilot Helm
 ~~~~~~~~~~~~~
 
 Dashboard configuration (optional). Not applicable to client side config.
+
+.. _config-yaml-dashboard-hide-default-links:
+
+``dashboard.hide_default_links``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Set to ``true`` on the API server to hide Docs, GitHub, Slack, and Leave Feedback in the dashboard navigation bar and the corresponding links in the mobile menu.
+The default is ``false``. Plugin links and :ref:`dashboard.external_links <config-yaml-dashboard-external-links>` on cluster and job pages are unaffected.
 
 .. _config-yaml-dashboard-external-links:
 

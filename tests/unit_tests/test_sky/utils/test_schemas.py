@@ -1613,6 +1613,16 @@ class TestDashboardSchema(unittest.TestCase):
     def _get_schema(self):
         return schemas.get_config_schema()
 
+    def test_hide_default_links_requires_boolean(self):
+        config = {'dashboard': {'hide_default_links': True}}
+        jsonschema.validate(instance=config, schema=self._get_schema())
+        with self.assertRaises(jsonschema.ValidationError):
+            jsonschema.validate(
+                instance={'dashboard': {
+                    'hide_default_links': 'false'
+                }},
+                schema=self._get_schema())
+
     def test_accepts_valid_external_links(self):
         config = {
             'dashboard': {
