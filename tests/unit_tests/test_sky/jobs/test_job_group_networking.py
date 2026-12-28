@@ -326,3 +326,40 @@ class TestInjectEtcHosts:
         assert len(failures) == 1
         assert failures[0].task_name == 'job-a'
         assert 'command runners' in failures[0].reason
+
+
+def test_long_job_group_name_bounds_tmp_paths():
+    """Long job group names must not exceed NAME_MAX in /tmp helper paths."""
+    long_group = 'long-job-group-' + 'a' * 285
+    assert len(long_group) == 300
+
+    marker = job_group_networking.get_network_ready_marker_path(long_group)
+    assert len(marker.split('/')[-1].encode('utf-8')) <= 255
+    assert long_group not in marker
+
+    updater = job_group_networking.generate_k8s_dns_updater_script(
+        [('svc.cluster.local', 'peer-0.group')], long_group)
+    with mock.patch.object(job_group_networking,
+                           '_generate_k8s_dns_mappings_from_runtime',
+                           return_value=[('svc.cluster.local', 'peer-0.group')
+                                        ]):
+        inline = job_group_networking.generate_inline_networking_setup_script(
+            long_group, [MagicMock()], 1)
+    wait = job_group_networking.generate_wait_for_networking_script(
+        long_group, ['peer'])
+
+    slug = job_group_networking._job_group_file_slug(long_group)
+    expected_pid = f'/tmp/skypilot-jobgroup-dns-updater-{slug}.pid'
+    expected_log = f'/tmp/skypilot-jobgroup-dns-updater-{slug}.log'
+    expected_sh = f'/tmp/skypilot-jobgroup-dns-updater-{slug}.sh'
+    for path in (marker, expected_pid, expected_log, expected_sh):
+        assert len(path.split('/')[-1].encode('utf-8')) <= 255
+
+    assert expected_pid in updater
+    assert expected_pid in inline
+    assert expected_sh in inline
+    assert expected_log in inline
+    assert marker in inline
+    assert marker in wait
+    assert expected_pid in wait
+    assert expected_log in wait
