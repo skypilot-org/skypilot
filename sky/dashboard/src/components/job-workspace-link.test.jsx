@@ -1,10 +1,20 @@
 import React from 'react';
-import { render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import JobDetails from '@/pages/jobs/[job]';
 import TaskDetails from '@/pages/jobs/[job]/[task]';
 import { useSingleManagedJob } from '@/data/connectors/jobs';
 
 let mockQuery = {};
+let mockRole = 'admin';
+let mockChecks = [];
+jest.mock('@/data/connectors/client', () => ({
+  ...jest.requireActual('@/data/connectors/client'),
+  getUserRole: jest.fn(async () => ({ id: 'u', name: 'u', role: mockRole })),
+}));
+jest.mock('@/plugins/PluginProvider', () => ({
+  ...jest.requireActual('@/plugins/PluginProvider'),
+  usePluginAccessChecks: () => mockChecks,
+}));
 jest.mock('next/router', () => ({
   useRouter: () => ({
     isReady: true,
@@ -55,19 +65,50 @@ describe.each([
 ])('workspace link on the %s', (_, Page, query) => {
   beforeEach(() => {
     mockQuery = query;
+    mockRole = 'admin';
+    mockChecks = [];
   });
 
-  test('opens the workspace by id and shows its display name', async () => {
+  test('an admin opens the workspace by id and shows its display name', async () => {
     mockJob({ workspace: 'team-a', workspace_name: 'Research' });
     render(<Page />);
     const link = await screen.findByRole('link', { name: 'Research' });
-    expect(link.getAttribute('href')).toBe('/workspaces/team-a');
+    await waitFor(() =>
+      expect(link.getAttribute('href')).toBe('/workspaces/team-a')
+    );
   });
 
   test('falls back to the default workspace', async () => {
     mockJob({});
     render(<Page />);
     const link = await screen.findByRole('link', { name: 'default' });
-    expect(link.getAttribute('href')).toBe('/workspaces/default');
+    await waitFor(() =>
+      expect(link.getAttribute('href')).toBe('/workspaces/default')
+    );
+  });
+
+  test('a user an access check allows opens the workspace', async () => {
+    mockRole = 'user';
+    const check = jest.fn(async () => true);
+    mockChecks = [{ id: 'p', check }];
+    mockJob({ workspace: 'team-a', workspace_name: 'Research' });
+    render(<Page />);
+    const link = await screen.findByRole('link', { name: 'Research' });
+    await waitFor(() =>
+      expect(link.getAttribute('href')).toBe('/workspaces/team-a')
+    );
+    expect(check).toHaveBeenCalledWith({ workspaceName: 'team-a' });
+  });
+
+  test('other users go to the workspaces list', async () => {
+    mockRole = 'user';
+    const check = jest.fn(async () => false);
+    mockChecks = [{ id: 'p', check }];
+    mockJob({ workspace: 'team-a', workspace_name: 'Research' });
+    render(<Page />);
+    const link = await screen.findByRole('link', { name: 'Research' });
+    await waitFor(() => expect(check).toHaveBeenCalled());
+    await act(async () => {});
+    expect(link.getAttribute('href')).toBe('/workspaces');
   });
 });

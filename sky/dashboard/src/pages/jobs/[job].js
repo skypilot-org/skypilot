@@ -56,6 +56,7 @@ import Head from 'next/head';
 import { NonCapitalizedTooltip } from '@/components/utils';
 import { buildJobGroupHeader, formatJobYaml } from '@/lib/yamlUtils';
 import { UserDisplay } from '@/components/elements/UserDisplay';
+import { WorkspaceLink } from '@/components/elements/WorkspaceLink';
 import { YamlCodeBlock } from '@/components/ui/yaml-code-block';
 import {
   CollapsibleYaml,
@@ -1941,11 +1942,9 @@ function JobDetailsContent({
       )}
       {field(
         'Workspace',
-        <Link
-          href={`/workspaces/${encodeURIComponent(jobData.workspace || 'default')}`}
-        >
+        <WorkspaceLink workspace={jobData.workspace || 'default'}>
           {jobData.workspace_name || jobData.workspace || 'default'}
-        </Link>
+        </WorkspaceLink>
       )}
       {field('Recoveries', jobData.recoveries || 0)}
       {batchTotal != null && field('Batch Progress', batchBar())}
