@@ -1196,6 +1196,10 @@ def _sanitize_request_env_vars(env_vars: Dict[str, str],
             continue
         if key.startswith(constants.SKYPILOT_ENV_VAR_PREFIX):
             sanitized[key] = value
+    # Never send a token from the server's environment or credential files
+    # to a client-selected endpoint, even on a trusted local request.
+    if not sanitized.get('HOTAISLE_API_TOKEN', '').strip():
+        sanitized.pop('HOTAISLE_ENDPOINT', None)
     return sanitized
 
 

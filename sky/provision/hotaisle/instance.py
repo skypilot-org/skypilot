@@ -39,7 +39,8 @@ def _get_ssh_access(vm: Dict[str, Any]) -> Dict[str, Any]:
 
 def _filter_instances(
         cluster_name_on_cloud: str,
-        status_filters: Optional[List[str]] = None) -> Dict[str, Dict[str, Any]]:
+        status_filters: Optional[List[str]] = None
+) -> Dict[str, Dict[str, Any]]:
     client = utils.HotAisleClient()
     instances: Dict[str, Dict[str, Any]] = {}
     for vm in client.list_virtual_machines():
@@ -73,8 +74,7 @@ def _get_head_instance_id(
     return head_instance_id
 
 
-def _status_to_skypilot(
-        state: str) -> Optional['status_lib.ClusterStatus']:
+def _status_to_skypilot(state: str) -> Optional['status_lib.ClusterStatus']:
     state = state.lower()
     if state == 'running':
         return status_lib.ClusterStatus.UP
@@ -109,6 +109,27 @@ def _wait_for_state(cluster_name_on_cloud: str, count: int,
         time.sleep(POLL_INTERVAL)
 
 
+def _provision_vm(client: utils.HotAisleClient, specs: Dict[str, Any],
+                  description: str) -> str:
+    vm_name = client.provision_virtual_machine(specs)['name']
+    try:
+        client.update_virtual_machine(vm_name, description)
+    except Exception as tag_error:  # pylint: disable=broad-except
+        # Cluster teardown cannot discover a VM without its description.
+        try:
+            client.delete_virtual_machine(vm_name, force=True)
+        except Exception as cleanup_error:  # pylint: disable=broad-except
+            raise common.StopFailoverError(
+                f'Failed to tag Hot Aisle VM {vm_name}: '
+                f'{common_utils.format_exception(tag_error)}. '
+                'Automatic deletion also failed: '
+                f'{common_utils.format_exception(cleanup_error)}. '
+                f'Please manually delete VM {vm_name} in Hot Aisle.'
+            ) from cleanup_error
+        raise
+    return vm_name
+
+
 def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
                   config: common.ProvisionConfig) -> common.ProvisionRecord:
     """Runs instances for the given cluster."""
@@ -124,9 +145,8 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
     if head_instance_id is None and instances:
         head_instance_id = next(iter(instances))
         logger.info(f'Promoting Hot Aisle VM {head_instance_id} to head.')
-        client.update_virtual_machine(head_instance_id,
-                                      _description(cluster_name_on_cloud,
-                                                   'head'))
+        client.update_virtual_machine(
+            head_instance_id, _description(cluster_name_on_cloud, 'head'))
         instances[head_instance_id]['skypilot_role'] = 'head'
 
     resumed_instance_ids = []
@@ -146,10 +166,8 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
     specs = config.node_config['HotAisleSpec']
     for _ in range(to_start_count):
         role = 'head' if head_instance_id is None else 'worker'
-        vm = client.provision_virtual_machine(specs)
-        vm_name = vm['name']
-        client.update_virtual_machine(vm_name,
-                                      _description(cluster_name_on_cloud, role))
+        vm_name = _provision_vm(client, specs,
+                                _description(cluster_name_on_cloud, role))
         logger.info(f'Provisioned Hot Aisle VM {vm_name}.')
         created_instance_ids.append(vm_name)
         if head_instance_id is None:

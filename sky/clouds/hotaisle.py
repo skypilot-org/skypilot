@@ -27,24 +27,24 @@ class HotAisle(clouds.Cloud):
 
     _CLOUD_UNSUPPORTED_FEATURES = {
         clouds.CloudImplementationFeatures.CLONE_DISK_FROM_CLUSTER:
-            f'Migrating disk is not supported in {_REPR}.',
+            (f'Migrating disk is not supported in {_REPR}.'),
         clouds.CloudImplementationFeatures.SPOT_INSTANCE:
-            f'Spot instances are not supported in {_REPR}.',
+            (f'Spot instances are not supported in {_REPR}.'),
         clouds.CloudImplementationFeatures.IMAGE_ID:
-            f'Specifying image ID is not supported for {_REPR}.',
+            (f'Specifying image ID is not supported for {_REPR}.'),
         clouds.CloudImplementationFeatures.CUSTOM_DISK_TIER:
-            f'Custom disk tiers are not supported in {_REPR}.',
+            (f'Custom disk tiers are not supported in {_REPR}.'),
         clouds.CloudImplementationFeatures.CUSTOM_NETWORK_TIER:
-            f'Custom network tier is not supported in {_REPR}.',
+            (f'Custom network tier is not supported in {_REPR}.'),
         clouds.CloudImplementationFeatures.HOST_CONTROLLERS:
-            f'Host controllers are not supported in {_REPR}.',
+            (f'Host controllers are not supported in {_REPR}.'),
         clouds.CloudImplementationFeatures.HIGH_AVAILABILITY_CONTROLLERS:
-            f'High availability controllers are not supported in {_REPR}.',
+            (f'High availability controllers are not supported in {_REPR}.'),
         clouds.CloudImplementationFeatures.CUSTOM_MULTI_NETWORK:
             f'Customized multiple network interfaces are not supported in '
             f'{_REPR}.',
         clouds.CloudImplementationFeatures.LOCAL_DISK:
-            f'Local disk is not supported on {_REPR}.',
+            (f'Local disk is not supported on {_REPR}.'),
     }
 
     PROVISIONER_VERSION = clouds.ProvisionerVersion.SKYPILOT

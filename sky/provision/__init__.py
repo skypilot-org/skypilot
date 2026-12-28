@@ -20,8 +20,8 @@ from sky.provision import common
 from sky.provision import cudo
 from sky.provision import fluidstack
 from sky.provision import gcp
-from sky.provision import hyperbolic
 from sky.provision import hotaisle
+from sky.provision import hyperbolic
 from sky.provision import kubernetes
 from sky.provision import lambda_cloud
 from sky.provision import mithril

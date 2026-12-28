@@ -89,13 +89,12 @@ def raise_hotaisle_error(response: 'requests.Response') -> None:
     status_code = response.status_code
     try:
         response_json = response.json()
-        message = (response_json.get('error') or
-                   response_json.get('message') or response.text)
+        message = (response_json.get('error') or response_json.get('message') or
+                   response.text)
     except (ValueError, AttributeError):
         message = response.text
-    raise HotAisleAPIError(
-        f'Hot Aisle API error ({status_code}): {message}',
-        code=status_code)
+    raise HotAisleAPIError(f'Hot Aisle API error ({status_code}): {message}',
+                           code=status_code)
 
 
 def _quote(value: str) -> str:
@@ -115,6 +114,9 @@ class HotAisleClient:
                  team: Optional[str] = None) -> None:
         self.api_token = api_token or get_api_token()
         self.endpoint = (endpoint or get_endpoint()).rstrip('/') + '/'
+        parsed = parse.urlsplit(self.endpoint)
+        if parsed.scheme != 'https' or not parsed.hostname:
+            raise HotAisleAPIError('Hot Aisle API endpoint must use HTTPS.')
         self._team = team or get_configured_team()
 
     @property
@@ -137,12 +139,13 @@ class HotAisleClient:
     def get_team(self) -> str:
         if self._team is not None:
             return self._team
-        user = self.get_user()
-        teams = user.get('teams', [])
-        handles = [
-            team.get('handle') for team in teams
-            if isinstance(team, dict) and team.get('handle') is not None
-        ]
+        handles = []
+        for team in self.get_user().get('teams', []):
+            if not isinstance(team, dict):
+                continue
+            handle = team.get('handle')
+            if isinstance(handle, str) and handle:
+                handles.append(handle)
         if len(handles) == 1:
             self._team = handles[0]
             return self._team
@@ -162,13 +165,12 @@ class HotAisleClient:
             'GET', self._team_path('virtual_machines/available/')).json()
 
     def list_virtual_machines(self) -> List[Dict[str, Any]]:
-        return self._request('GET',
-                             self._team_path('virtual_machines/')).json()
+        return self._request('GET', self._team_path('virtual_machines/')).json()
 
-    def provision_virtual_machine(self,
-                                  specs: Dict[str, Any],
-                                  user_data_url: Optional[str] = None
-                                  ) -> Dict[str, Any]:
+    def provision_virtual_machine(
+            self,
+            specs: Dict[str, Any],
+            user_data_url: Optional[str] = None) -> Dict[str, Any]:
         body = dict(specs)
         if user_data_url is not None:
             body['user_data_url'] = user_data_url
@@ -178,8 +180,7 @@ class HotAisleClient:
 
     def get_virtual_machine(self, name: str) -> Dict[str, Any]:
         return self._request(
-            'GET',
-            self._team_path(f'virtual_machines/{_quote(name)}/')).json()
+            'GET', self._team_path(f'virtual_machines/{_quote(name)}/')).json()
 
     def update_virtual_machine(self, name: str, description: str) -> None:
         self._request('PATCH',
@@ -199,8 +200,7 @@ class HotAisleClient:
 
     def start_virtual_machine(self, name: str) -> None:
         self._request(
-            'POST',
-            self._team_path(f'virtual_machines/{_quote(name)}/start/'))
+            'POST', self._team_path(f'virtual_machines/{_quote(name)}/start/'))
 
     def shutdown_virtual_machine(self, name: str) -> None:
         self._request(
@@ -234,7 +234,7 @@ class HotAisleClient:
                 existing_key = key.get('authorized_key') or key.get(
                     'public_key')
                 if (existing_key is not None and
-                        _normalize_authorized_key(existing_key) ==
-                        normalized_key):
+                        _normalize_authorized_key(existing_key)
+                        == normalized_key):
                     return key
             raise
