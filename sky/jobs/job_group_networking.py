@@ -772,9 +772,10 @@ async def setup_job_group_networking(
     return await NetworkConfigurator.setup(job_group_name, tasks_handles)
 
 
-# Keep generated /tmp filenames well under the 255-byte Linux NAME_MAX limit
-# while preserving the literal job_group_name for short names.
-_MAX_LITERAL_JOB_GROUP_NAME_BYTES = 180
+# Keep generated /tmp filenames under the 255-byte Linux NAME_MAX limit
+# while preserving the literal job_group_name for every length that could
+# fit pre-upgrade (255 - len('skypilot-jobgroup-dns-updater-.pid') == 221).
+_MAX_LITERAL_JOB_GROUP_NAME_BYTES = 221
 
 
 def _job_group_file_slug(job_group_name: str) -> str:
