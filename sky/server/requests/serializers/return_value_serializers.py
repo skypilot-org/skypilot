@@ -143,6 +143,19 @@ def serialize_serve_status(return_value: Any) -> str:
     return orjson.dumps(return_value).decode('utf-8')
 
 
+@register_serializer('list_accelerators')
+def serialize_list_accelerators(return_value: Dict[str, List[Any]]) -> str:
+    """Older clients unpack each offering into a ten-field NamedTuple."""
+    version = versions.get_remote_api_version()
+    if (return_value and version is not None and
+            version < server_constants.MIN_CATALOG_AGE_API_VERSION):
+        return_value = {
+            name: [row[:10] for row in rows
+                  ] for name, rows in return_value.items()
+        }
+    return orjson.dumps(return_value).decode('utf-8')
+
+
 def _needs_gpu_availability_compat() -> bool:
     """Check if the client builds RealtimeGpuAvailability from 4 fields."""
     remote_api_version = versions.get_remote_api_version()

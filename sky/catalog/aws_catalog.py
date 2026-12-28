@@ -263,7 +263,9 @@ def _fetch_and_apply_az_mapping(df: common.LazyDataFrame) -> 'pd.DataFrame':
     # Use inner join to drop rows with unknown AZ IDs, which are likely
     # because the user does not have access to that Region. Otherwise,
     # there will be rows with NaN in the AvailabilityZone column.
+    updated_at = df.attrs.get('catalog_updated_at')
     df = df.merge(az_mappings, on=['AvailabilityZone'], how='inner')
+    df.attrs['catalog_updated_at'] = updated_at
     df = df.drop(columns=['AvailabilityZone']).rename(
         columns={'AvailabilityZoneName': 'AvailabilityZone'})
     return df

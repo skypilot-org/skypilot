@@ -105,8 +105,11 @@ def _get_df() -> Union[pd.DataFrame, common.LazyDataFrame]:
 
         try:
             user_catalog = _fetch_user_catalog()
-            personal_df = pd.concat([_static_df, user_catalog]).drop_duplicates(
-                subset=['InstanceType', 'Region'], keep='last')
+            personal_df = pd.concat([
+                source.assign(
+                    CatalogUpdatedAt=source.attrs.get('catalog_updated_at'))
+                for source in (_static_df, user_catalog)
+            ]).drop_duplicates(subset=['InstanceType', 'Region'], keep='last')
 
             catalog_path = common.get_catalog_path(
                 _vms_tenant_file.format(tenant_id))

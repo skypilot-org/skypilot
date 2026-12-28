@@ -13,6 +13,27 @@ from sky.catalog import common as catalog_common
 from sky.utils import annotations
 
 
+def test_catalog_age_after_failed_refresh(tmp_path, monkeypatch):
+    monkeypatch.setattr(catalog_common, '_ABSOLUTE_VERSIONED_CATALOG_DIR',
+                        str(tmp_path))
+    csv = ('InstanceType,AcceleratorName,AcceleratorCount,vCPUs,MemoryGiB,'
+           'GpuInfo,Region,Price,SpotPrice\n'
+           'p3.2xlarge,V100,1,8,61,unknown,us-east-1,3.06,0.9\n')
+    with mock.patch.object(catalog_common.requests, 'get') as get:
+        get.return_value.text = csv
+        df = catalog_common.read_catalog('aws/vms.csv', pull_frequency_hours=1)
+        df.head()
+        old = time.time() - 7200
+        for path in ('aws/vms.csv', '.meta/aws/vms.csv.md5'):
+            os.utime(tmp_path / path, (old, old))
+        annotations.clear_request_level_cache()
+        get.side_effect = catalog_common.requests.exceptions.ConnectionError()
+        result = catalog_common.list_accelerators_impl('AWS', df, True, 'V100',
+                                                       None, None)
+        assert get.call_count == 2
+        assert result['V100'][0].catalog_age_seconds >= 7200
+
+
 def test_rtxpro6000_in_common_gpus():
     # RTXPRO6000 (NVIDIA RTX PRO 6000 Blackwell) must appear in the common GPU
     # list so that `sky show-gpus` surfaces it across clouds. Naming matches

@@ -552,6 +552,8 @@ def list_accelerators(
             },
                                inplace=True)
         acc_host_df = pd.concat([acc_host_df, tpu_df])
+        acc_host_df.attrs['catalog_updated_at'] = _df.attrs.get(
+            'catalog_updated_at')
     results = common.list_accelerators_impl('GCP', acc_host_df, gpus_only,
                                             name_filter, region_filter,
                                             quantity_filter, case_sensitive,

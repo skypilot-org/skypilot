@@ -4505,7 +4505,8 @@ def _show_gpus_impl(
         region: Optional[str],
         all_regions: bool,
         verbose: bool = False,
-        output_format: str = 'table'):
+        output_format: str = 'table',
+        show_catalog_age: bool = False):
     """Shared implementation for show_gpus and gpus_list commands."""
     cloud, region, _ = _handle_infra_cloud_region_zone_options(infra,
                                                                cloud,
@@ -4527,6 +4528,12 @@ def _show_gpus_impl(
     if region is not None and cloud is None:
         raise click.UsageError(
             'The --region flag is only valid when the --cloud flag is set.')
+
+    if (show_catalog_age and accelerator_str is None and not all and
+            output_format != flags.OUTPUT_FORMAT_JSON):
+        raise click.UsageError(
+            '--show-catalog-age requires an accelerator name or --all '
+            'for table output.')
 
     # validation for the --all-regions flag
     if all_regions and accelerator_str is None:
@@ -4580,10 +4587,15 @@ def _show_gpus_impl(
                                   clouds=cloud_name,
                                   case_sensitive=False,
                                   all_regions=all_regions))
-        json_result = {
-            gpu: [item._asdict() for item in items
-                 ] for gpu, items in result.items()
-        }
+        json_result = {}
+        for gpu, items in result.items():
+            rows = []
+            for item in items:
+                row = item._asdict()
+                if not show_catalog_age:
+                    row.pop('catalog_age_seconds', None)
+                rows.append(row)
+            json_result[gpu] = rows
         click.echo(json.dumps(json_result, indent=2))
         return
 
@@ -5554,6 +5566,8 @@ def _show_gpus_impl(
             ]
             if not show_all:
                 accelerator_table_headers.append('REGION')
+            if show_catalog_age:
+                accelerator_table_headers.append('CATALOG_AGE')
             accelerator_table = log_utils.create_table(
                 accelerator_table_headers)
             for item in items:
@@ -5590,6 +5604,16 @@ def _show_gpus_impl(
                 ]
                 if not show_all:
                     accelerator_table_vals.append(region_str)
+                if show_catalog_age:
+                    age = item.catalog_age_seconds
+                    if age is None or pd.isna(age):
+                        age_str = '-'
+                    elif age == 0:
+                        age_str = '< 1s'
+                    else:
+                        age_str = log_utils.readable_time_duration(
+                            0, int(age), absolute=True)
+                    accelerator_table_vals.append(age_str)
                 accelerator_table.add_row(accelerator_table_vals)
 
             if i != 0:
@@ -5639,6 +5663,11 @@ def gpus_cli():
     default=False,
     help='Show pricing and instance details for a specified accelerator across '
     'all regions and clouds.')
+@click.option(
+    '--show-catalog-age',
+    is_flag=True,
+    help='Show the age of the price catalog cached on the API server. '
+    'Provider prices may have been collected earlier.')
 @flags.verbose_option()
 @flags.output_format_option()
 @catalog.fallback_to_default_catalog
@@ -5651,7 +5680,8 @@ def gpus_list(
         region: Optional[str],
         all_regions: bool,
         verbose: bool,
-        output_format: str = 'table'):
+        output_format: str = 'table',
+        show_catalog_age: bool = False):
     """Show supported GPU/TPU/accelerators and their prices.
 
     The names and counts shown can be set in the ``accelerators`` field in task
@@ -5682,6 +5712,10 @@ def gpus_list(
     GPU across all nodes in the Slurm cluster. Use ``-v`` to show per-partition
     accelerator details.
 
+    Use ``sky gpus list H100 --all-regions --show-catalog-age`` to see
+    the server cache age alongside prices. Unknown ages appear as ``-``.
+    With ``-o json`` the flag adds ``catalog_age_seconds`` (null if unknown).
+
     With ``-o json``, Kubernetes clusters and SSH Node Pools are listed like
     in the table: every allowed context, each with its own entries (the
     ``region`` field is the context), with or without ``--all-regions``.
@@ -5707,7 +5741,8 @@ def gpus_list(
                     region,
                     all_regions,
                     verbose=verbose,
-                    output_format=output_format)
+                    output_format=output_format,
+                    show_catalog_age=show_catalog_age)
 
 
 @gpus_cli.command('label', cls=_DocumentedCodeCommand)
