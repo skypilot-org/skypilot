@@ -1941,7 +1941,9 @@ function JobDetailsContent({
       )}
       {field(
         'Workspace',
-        <Link href="/workspaces">
+        <Link
+          href={`/workspaces/${encodeURIComponent(jobData.workspace || 'default')}`}
+        >
           {jobData.workspace_name || jobData.workspace || 'default'}
         </Link>
       )}

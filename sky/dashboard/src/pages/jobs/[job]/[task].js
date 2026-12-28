@@ -470,7 +470,9 @@ function TaskDetailsContent({ taskData, taskIndex, poolsData }) {
       )}
       {field(
         'Workspace',
-        <Link href="/workspaces">
+        <Link
+          href={`/workspaces/${encodeURIComponent(taskData.workspace || 'default')}`}
+        >
           {taskData.workspace_name || taskData.workspace || 'default'}
         </Link>
       )}
