@@ -494,6 +494,7 @@ class Task:
         self.num_nodes = num_nodes  # type: ignore
 
         self.inputs: Optional[str] = None
+        self.inputs_region: Optional[str] = None
         self.outputs: Optional[str] = None
         self.estimated_inputs_size_gigabytes: Optional[float] = None
         self.estimated_outputs_size_gigabytes: Optional[float] = None
@@ -949,11 +950,13 @@ class Task:
         if config.get('inputs') is not None:
             inputs_dict = config.pop('inputs')
             assert len(inputs_dict) == 1, 'Only one input is allowed.'
-            inputs = list(inputs_dict.keys())[0]
-            estimated_size_gigabytes = list(inputs_dict.values())[0]
-            # TODO: allow option to say (or detect) no download/egress cost.
-            task.set_inputs(inputs=inputs,
-                            estimated_size_gigabytes=estimated_size_gigabytes)
+            (inputs, spec), = inputs_dict.items()
+            if isinstance(spec, dict):
+                task.set_inputs(inputs,
+                                spec['size_gigabytes'],
+                                region=spec['region'])
+            else:
+                task.set_inputs(inputs, spec)
 
         if config.get('outputs') is not None:
             outputs_dict = config.pop('outputs')
@@ -1391,10 +1394,18 @@ class Task:
         envs.update(self.secrets)
         return envs
 
-    def set_inputs(self, inputs: str,
-                   estimated_size_gigabytes: float) -> 'Task':
-        # E.g., 's3://bucket', 'gs://bucket', or None.
+    def set_inputs(self,
+                   inputs: str,
+                   estimated_size_gigabytes: float,
+                   region: Optional[str] = None) -> 'Task':
+        """Set an external input and optionally its region for optimization."""
+        if region is not None:
+            if not re.fullmatch(schemas.INPUT_REGION_PATTERN, region):
+                raise ValueError(f'Invalid input region: {region!r}')
+            if estimated_size_gigabytes < 0:
+                raise ValueError('Input size must be non-negative.')
         self.inputs = inputs
+        self.inputs_region = region
         self.estimated_inputs_size_gigabytes = estimated_size_gigabytes
         return self
 
@@ -2154,8 +2165,14 @@ class Task:
         add_if_not_none('job', self.job, no_empty=True)
 
         if self.inputs is not None:
-            add_if_not_none('inputs',
-                            {self.inputs: self.estimated_inputs_size_gigabytes})
+            input_spec: Union[Optional[float], Dict[str, Any]] = (
+                self.estimated_inputs_size_gigabytes)
+            if self.inputs_region is not None:
+                input_spec = {
+                    'size_gigabytes': self.estimated_inputs_size_gigabytes,
+                    'region': self.inputs_region,
+                }
+            add_if_not_none('inputs', {self.inputs: input_spec})
         if self.outputs is not None:
             add_if_not_none(
                 'outputs',

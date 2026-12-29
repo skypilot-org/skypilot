@@ -799,6 +799,7 @@ REMOTE_SKIPPED_CLIENT_OVERRIDE_KUBERNETES_CONTEXT_KEYS: List[str] = [
     # A context's label is the same for every user of the API server, and the
     # server resolves it in places that never see the client's config.
     'display_name',
+    'location',
 ]
 
 # Constants for Azure blob storage

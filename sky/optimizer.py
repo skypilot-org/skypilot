@@ -15,6 +15,7 @@ from sky import dag as dag_lib
 from sky import exceptions
 from sky import resources as resources_lib
 from sky import sky_logging
+from sky import skypilot_config
 from sky import task as task_lib
 from sky.adaptors import common as adaptors_common
 from sky.clouds import cloud as sky_cloud
@@ -208,6 +209,7 @@ class Optimizer:
         node: task_lib.Task,
         resources: resources_lib.Resources,
     ) -> Tuple[Optional[clouds.Cloud], Optional[clouds.Cloud], Optional[float]]:
+        dst_cloud = resources.cloud
         if isinstance(parent_resources.cloud, clouds.DummyCloud):
             # Special case.  The current 'node' is a real
             # source node, and its input may be on a different
@@ -217,10 +219,20 @@ class Optimizer:
                 return None, None, 0
             src_cloud = node.get_inputs_cloud()
             nbytes = node.get_estimated_inputs_size_gigabytes()
+            # A Kubernetes region is a context name. A matching physical
+            # location means the input contributes no cross-cloud egress.
+            if (node.inputs_region is not None and
+                    resources.region is not None and dst_cloud is not None and
+                    dst_cloud.canonical_name() == 'kubernetes'):
+                location = skypilot_config.get_server_region_config(
+                    'kubernetes', ('location',), region=resources.region)
+                input_location = (f'{src_cloud.canonical_name()}/'
+                                  f'{node.inputs_region}')
+                if location == input_location:
+                    nbytes = 0
         else:
             src_cloud = parent_resources.cloud
             nbytes = parent.get_estimated_outputs_size_gigabytes()
-        dst_cloud = resources.cloud
         return src_cloud, dst_cloud, nbytes
 
     @staticmethod
@@ -741,8 +753,7 @@ class Optimizer:
             src_cloud, dst_cloud, nbytes = Optimizer._get_egress_info(
                 parent, plan[parent], child, plan[child])
             if not nbytes:
-                # nbytes can be None, if the task has no inputs/outputs.
-                return 0
+                continue
             assert src_cloud is not None and dst_cloud is not None, (src_cloud,
                                                                      dst_cloud,
                                                                      nbytes)

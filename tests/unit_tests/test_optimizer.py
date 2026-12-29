@@ -8,7 +8,86 @@ from sky import dag as dag_lib
 from sky import exceptions
 from sky import optimizer
 from sky import resources as resources_lib
+from sky import skypilot_config
 from sky import task as task_lib
+from sky.client import sdk
+from sky.server import constants as server_constants
+from sky.utils import common
+from sky.utils import config_utils
+
+
+def test_input_region_requires_server_support(monkeypatch):
+    monkeypatch.setattr('sky.server.common.check_server_healthy_or_start_fn',
+                        lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        sdk.versions, 'get_remote_api_version',
+        lambda: server_constants.MIN_INPUT_REGION_API_VERSION - 1)
+    request = mock.Mock()
+    monkeypatch.setattr(sdk.server_common, 'make_authenticated_request',
+                        request)
+    with dag_lib.Dag() as dag:
+        task = task_lib.Task(run='true')
+        task.set_inputs('gs://my-dataset', 1000, region='us-central1')
+    with pytest.raises(exceptions.APINotSupportedError, match='inputs'):
+        sdk.optimize(dag)
+    with pytest.raises(exceptions.APINotSupportedError, match='inputs'):
+        sdk.validate(dag)
+    request.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    'target', [common.OptimizeTarget.COST, common.OptimizeTarget.TIME])
+@pytest.mark.parametrize('contexts', [('far', 'near'), ('near', 'far')])
+def test_input_region_selects_local_context(monkeypatch, enable_all_clouds,
+                                            contexts, target):
+    """Equal Kubernetes offers should prefer the input's region in either order."""
+    config = config_utils.Config.from_dict({
+        'kubernetes': {
+            'context_configs': {
+                'far': {
+                    'location': 'gcp/us-west1'
+                },
+                'near': {
+                    'location': 'gcp/us-central1'
+                },
+            },
+        },
+    })
+    ctx = skypilot_config.ConfigContext(config=config)
+    monkeypatch.setattr(skypilot_config, '_get_config_context', lambda: ctx)
+    monkeypatch.setattr(clouds.Kubernetes, 'existing_allowed_contexts',
+                        lambda *args, **kwargs: list(contexts))
+    monkeypatch.setattr(
+        clouds.Kubernetes, 'regions_with_offering',
+        lambda *args, **kwargs: [clouds.Region(name) for name in contexts])
+    monkeypatch.setattr('sky.check.get_cached_enabled_clouds_or_refresh',
+                        lambda *args, **kwargs: [clouds.Kubernetes()])
+    with dag_lib.Dag() as dag:
+        task = task_lib.Task(run='true')
+        task.set_resources(resources_lib.Resources(cpus='4'))
+        task.set_inputs('gs://my-dataset', 1000, region='us-central1')
+    optimizer.Optimizer.optimize(dag, minimize=target, quiet=True)
+    assert task.best_resources.region == 'near'
+
+
+@pytest.mark.parametrize('region,location,expected', [
+    ('us-central1', 'gcp/us-central1', 0),
+    ('us-central1', 'gcp/us-west1', 120),
+    ('us-central1', 'aws/us-central1', 120),
+    ('us-central1', None, 120),
+    (None, 'gcp/us-central1', 120),
+])
+def test_kubernetes_input_egress(monkeypatch, region, location, expected):
+    """Only an explicit cloud and region match removes cross-cloud egress."""
+    monkeypatch.setattr(skypilot_config, 'get_server_region_config',
+                        lambda *args, **kwargs: location)
+    source = task_lib.Task()
+    source_resources = resources_lib.Resources(cloud=clouds.DummyCloud())
+    task = task_lib.Task().set_inputs('gs://my-dataset', 1000, region=region)
+    destination = mock.Mock(cloud=clouds.Kubernetes(), region='cluster')
+    cost = optimizer.Optimizer._egress_cost_or_time(  # pylint: disable=protected-access
+        True, source, source_resources, task, destination)
+    assert cost == expected
 
 
 def _optimize_ordered_task_with_mock_launchable(dag,

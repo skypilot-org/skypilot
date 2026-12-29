@@ -2795,6 +2795,26 @@ Example:
       cluster-a1b2c3d4:
         display_name: training-prod
 
+``kubernetes.context_configs.<context>.location``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The physical cloud and region of a Kubernetes context, in ``cloud/region``
+format. Set this in the API server's config. Use ``gcp``, ``aws`` or ``ibm``
+for the cloud and the actual context name as the key.
+
+.. code-block:: yaml
+
+  kubernetes:
+    context_configs:
+      training-prod:
+        location: gcp/us-central1
+
+When an external input declares the same cloud and region, the optimizer
+uses zero cross-cloud transfer cost and time for that context. See
+:ref:`yaml-spec-inputs` for the task setting. This is a placement estimate.
+If either location is unknown, the optimizer uses its usual cloud-level
+estimate.
+
 .. _config-yaml-ssh:
 
 ``ssh``

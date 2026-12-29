@@ -100,6 +100,23 @@ def test_validate_file_mounts():
             task_obj.expand_and_validate_file_mounts()
 
 
+@pytest.mark.parametrize('spec,region', [
+    (1000, None),
+    ({
+        'size_gigabytes': 1000,
+        'region': 'us-central1'
+    }, 'us-central1'),
+])
+def test_input_region_round_trip(spec, region):
+    inputs = {'gs://my-dataset': spec}
+    obj = task.Task.from_yaml_config({'inputs': inputs})
+    assert obj.inputs_region == region
+    assert obj.get_estimated_inputs_size_gigabytes() == 1000
+    assert obj.to_yaml_config()['inputs'] == inputs
+    obj.set_inputs('gs://other', 10)
+    assert obj.to_yaml_config()['inputs'] == {'gs://other': 10}
+
+
 def test_to_yaml_config_without_envs():
     """Test to_yaml_config() with no environment variables."""
     task_obj = task.Task(run='echo hello')
