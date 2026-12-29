@@ -34,8 +34,15 @@ def test_setup_gcp_authentication():
             auth.setup_gcp_authentication(mock_config)
 
 
-def test_setup_gcp_authentication_oslogin_firewall_rule_uses_project():
-    mock_config = {'provider': {'project_id': 'launch-project'}, 'auth': {}}
+def _run_oslogin_setup(provider_config):
+    """Runs setup_gcp_authentication with OS Login on, returns its commands."""
+    mock_config = {
+        'provider': {
+            'project_id': 'launch-project',
+            **provider_config
+        },
+        'auth': {}
+    }
     oslogin_project = {
         'commonInstanceMetadata': {
             'items': [{
@@ -57,12 +64,35 @@ def test_setup_gcp_authentication_oslogin_firewall_rule_uses_project():
                   side_effect=lambda config: config):
         get_project = mock_build.return_value.projects.return_value.get
         get_project.return_value.execute.return_value = oslogin_project
-        auth.setup_gcp_authentication(mock_config)
+        config = auth.setup_gcp_authentication(mock_config)
 
-    commands = [call.args[0] for call in mock_run.call_args_list]
+    assert config['auth']['ssh_user'] == 'test_user'
+    return [call.args[0] for call in mock_run.call_args_list]
+
+
+def test_setup_gcp_authentication_oslogin_firewall_rule_uses_project():
+    commands = _run_oslogin_setup({})
     firewall_cmds = [c for c in commands if 'firewall-rules create' in c]
     assert len(firewall_cmds) == 1
     assert '--project=launch-project' in firewall_cmds[0]
+
+
+@pytest.mark.parametrize('provider_config', [
+    {
+        'vpc_name': 'my-vpc'
+    },
+    {
+        'vpc_name': 'host-project/shared-vpc'
+    },
+    {
+        'subnet_names': ['my-subnet']
+    },
+])
+def test_setup_gcp_authentication_oslogin_skips_firewall_rule_for_user_vpc(
+        provider_config):
+    commands = _run_oslogin_setup(provider_config)
+    assert any('os-login ssh-keys add' in c for c in commands)
+    assert not any('firewall-rules create' in c for c in commands)
 
 
 def test_gcp_project_metadata_parsing_normal():

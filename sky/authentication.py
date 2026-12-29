@@ -204,24 +204,28 @@ def setup_gcp_authentication(config: Dict[str, Any]) -> Dict[str, Any]:
             check=True,
             shell=True,
             stdout=subprocess.DEVNULL)
-        # Enable ssh port for all the instances
-        enable_ssh_cmd = ('gcloud compute firewall-rules create '
-                          'allow-ssh-ingress-from-iap '
-                          f'--project={shlex.quote(project_id)} '
-                          '--direction=INGRESS '
-                          '--action=allow '
-                          '--rules=tcp:22 '
-                          '--source-ranges=0.0.0.0/0')
-        proc = subprocess.run(enable_ssh_cmd,
-                              check=False,
-                              shell=True,
-                              stdout=subprocess.DEVNULL,
-                              stderr=subprocess.PIPE)
-        if proc.returncode != 0 and 'already exists' not in proc.stderr.decode(
-                'utf-8'):
-            subprocess_utils.handle_returncode(proc.returncode, enable_ssh_cmd,
-                                               'Failed to enable ssh port.',
-                                               proc.stderr.decode('utf-8'))
+        # Enable ssh port for all the instances. A user-specified VPC is used
+        # as is, see `get_usable_vpc_and_subnet`.
+        provider_config = config['provider']
+        if (provider_config.get('vpc_name') is None and
+                not provider_config.get('subnet_names')):
+            enable_ssh_cmd = ('gcloud compute firewall-rules create '
+                              'allow-ssh-ingress-from-iap '
+                              f'--project={shlex.quote(project_id)} '
+                              '--direction=INGRESS '
+                              '--action=allow '
+                              '--rules=tcp:22 '
+                              '--source-ranges=0.0.0.0/0')
+            proc = subprocess.run(enable_ssh_cmd,
+                                  check=False,
+                                  shell=True,
+                                  stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE)
+            if (proc.returncode != 0 and
+                    'already exists' not in proc.stderr.decode('utf-8')):
+                subprocess_utils.handle_returncode(
+                    proc.returncode, enable_ssh_cmd,
+                    'Failed to enable ssh port.', proc.stderr.decode('utf-8'))
     return configure_ssh_info(config)
 
 
