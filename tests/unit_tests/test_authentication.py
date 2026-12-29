@@ -34,8 +34,11 @@ def test_setup_gcp_authentication():
             auth.setup_gcp_authentication(mock_config)
 
 
-def _run_oslogin_setup(provider_config):
-    """Runs setup_gcp_authentication with OS Login on, returns its commands."""
+def _run_oslogin_setup(provider_config, firewall_stderr=None):
+    """Runs setup_gcp_authentication with OS Login on, returns its commands.
+
+    The firewall command fails with `firewall_stderr` when it is set.
+    """
     mock_config = {
         'provider': {
             'project_id': 'launch-project',
@@ -55,11 +58,16 @@ def _run_oslogin_setup(provider_config):
                         stdout=b'posixAccounts:\n- username: test_user\n',
                         stderr=b'')
 
+    def run(cmd, **_):
+        if firewall_stderr is not None and 'firewall-rules create' in cmd:
+            return MagicMock(returncode=1, stderr=firewall_stderr)
+        return profile
+
     with patch('sky.adaptors.gcp.build') as mock_build, \
             patch('sky.authentication.auth_utils.get_or_generate_keys',
                   return_value=('/tmp/key', '/tmp/key.pub')), \
             patch('sky.authentication.subprocess.run',
-                  return_value=profile) as mock_run, \
+                  side_effect=run) as mock_run, \
             patch('sky.authentication.configure_ssh_info',
                   side_effect=lambda config: config):
         get_project = mock_build.return_value.projects.return_value.get
@@ -75,6 +83,13 @@ def test_setup_gcp_authentication_oslogin_firewall_rule_uses_project():
     firewall_cmds = [c for c in commands if 'firewall-rules create' in c]
     assert len(firewall_cmds) == 1
     assert '--project=launch-project' in firewall_cmds[0]
+
+
+def test_setup_gcp_authentication_oslogin_firewall_failure_is_not_fatal():
+    # Without a `default` VPC, provisioning picks or creates another one.
+    commands = _run_oslogin_setup(
+        {}, firewall_stderr=b"networks/default' was not found")
+    assert any('firewall-rules create' in c for c in commands)
 
 
 @pytest.mark.parametrize('provider_config', [

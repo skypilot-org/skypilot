@@ -50,7 +50,6 @@ from sky.provision.primeintellect import utils as primeintellect_utils
 from sky.provision.runpod import utils as runpod_utils
 from sky.utils import auth_utils
 from sky.utils import common_utils
-from sky.utils import subprocess_utils
 from sky.utils import ux_utils
 from sky.utils import yaml_utils
 
@@ -221,11 +220,13 @@ def setup_gcp_authentication(config: Dict[str, Any]) -> Dict[str, Any]:
                                   shell=True,
                                   stdout=subprocess.DEVNULL,
                                   stderr=subprocess.PIPE)
-            if (proc.returncode != 0 and
-                    'already exists' not in proc.stderr.decode('utf-8')):
-                subprocess_utils.handle_returncode(
-                    proc.returncode, enable_ssh_cmd,
-                    'Failed to enable ssh port.', proc.stderr.decode('utf-8'))
+            stderr = proc.stderr.decode('utf-8')
+            if proc.returncode != 0 and 'already exists' not in stderr:
+                # Not fatal, e.g. the project may have no `default` VPC:
+                # `get_usable_vpc_and_subnet` checks the SSH rule itself and
+                # creates a VPC with one if needed.
+                logger.debug('Failed to create the SSH firewall rule in '
+                             f'project {project_id}: {stderr}')
     return configure_ssh_info(config)
 
 
