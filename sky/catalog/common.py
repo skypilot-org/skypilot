@@ -274,11 +274,9 @@ def read_catalog(filename: str,
                     f'{update_frequency_str}'):
                 try:
                     r = requests.get(url=url, headers=headers)
-                    if r.status_code == 429:
-                        # fallback to s3 mirror, github introduced rate
-                        # limit after 2025-05, see
-                        # https://github.com/skypilot-org/skypilot/issues/5438
-                        # for more details
+                    # Use the S3 mirror when GitHub rate limits requests
+                    # (#5438) or is temporarily unavailable.
+                    if r.status_code in (429, 503):
                         r = requests.get(url=url_fallback, headers=headers)
                     r.raise_for_status()
                 except requests.exceptions.RequestException as e:
