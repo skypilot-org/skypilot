@@ -34,6 +34,8 @@ from sky import skypilot_config
 from sky.adaptors import common as adaptors_common
 from sky.adaptors import kubernetes as kubernetes_adaptor
 from sky.server import common
+from sky.server import constants as server_constants
+from sky.server import versions
 from sky.skylet import autostop_lib
 from sky.skylet import constants
 from sky.usage import constants as usage_constants
@@ -130,6 +132,14 @@ def get_override_skypilot_config_from_client() -> Dict[str, Any]:
     # Remove the admin policy, as the policy has been applied on the client
     # side.
     config.pop_nested(('admin_policy',), default_value=None)
+    # Older servers validate context settings even for requests without a
+    # task, such as status. Strip location only from the outgoing copy.
+    version = versions.get_remote_api_version()
+    if (version is None or
+            version < server_constants.MIN_INPUT_REGION_API_VERSION):
+        contexts = config.get('kubernetes', {}).get('context_configs', {})
+        for context in contexts.values():
+            context.pop('location', None)
     return config
 
 

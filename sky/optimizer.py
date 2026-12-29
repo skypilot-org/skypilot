@@ -203,6 +203,30 @@ class Optimizer:
         dag.remove(sink[0])
 
     @staticmethod
+    def _get_input_egress_info(
+        node: task_lib.Task,
+        dst_cloud: Optional[clouds.Cloud],
+        region: Optional[str],
+    ) -> Tuple[Optional[clouds.Cloud], Optional[clouds.Cloud], Optional[float]]:
+        """Return the clouds and transfer size for an external input."""
+        if node.get_inputs() is None:
+            return None, None, 0
+        src_cloud = node.get_inputs_cloud()
+        nbytes = node.get_estimated_inputs_size_gigabytes()
+        # A Kubernetes region is a context name. A matching physical
+        # location means the input contributes no cross-cloud egress.
+        input_region = getattr(node, 'inputs_region', None)
+        if (input_region is not None and region is not None and
+                dst_cloud is not None and
+                dst_cloud.canonical_name() == 'kubernetes'):
+            location = skypilot_config.get_server_region_config('kubernetes',
+                                                                ('location',),
+                                                                region=region)
+            if location == f'{src_cloud.canonical_name()}/{input_region}':
+                nbytes = 0
+        return src_cloud, dst_cloud, nbytes
+
+    @staticmethod
     def _get_egress_info(
         parent: task_lib.Task,
         parent_resources: resources_lib.Resources,
@@ -211,29 +235,10 @@ class Optimizer:
     ) -> Tuple[Optional[clouds.Cloud], Optional[clouds.Cloud], Optional[float]]:
         dst_cloud = resources.cloud
         if isinstance(parent_resources.cloud, clouds.DummyCloud):
-            # Special case.  The current 'node' is a real
-            # source node, and its input may be on a different
-            # cloud from 'resources'.
-            if node.get_inputs() is None:
-                # A task_lib.Task may have no inputs specified.
-                return None, None, 0
-            src_cloud = node.get_inputs_cloud()
-            nbytes = node.get_estimated_inputs_size_gigabytes()
-            # A Kubernetes region is a context name. A matching physical
-            # location means the input contributes no cross-cloud egress.
-            if (node.inputs_region is not None and
-                    resources.region is not None and dst_cloud is not None and
-                    dst_cloud.canonical_name() == 'kubernetes'):
-                location = skypilot_config.get_server_region_config(
-                    'kubernetes', ('location',), region=resources.region)
-                input_location = (f'{src_cloud.canonical_name()}/'
-                                  f'{node.inputs_region}')
-                if location == input_location:
-                    nbytes = 0
-        else:
-            src_cloud = parent_resources.cloud
-            nbytes = parent.get_estimated_outputs_size_gigabytes()
-        return src_cloud, dst_cloud, nbytes
+            return Optimizer._get_input_egress_info(node, dst_cloud,
+                                                    resources.region)
+        return (parent_resources.cloud, dst_cloud,
+                parent.get_estimated_outputs_size_gigabytes())
 
     @staticmethod
     def _egress_cost_or_time(minimize_cost: bool, parent: task_lib.Task,
@@ -241,8 +246,14 @@ class Optimizer:
                              node: task_lib.Task,
                              resources: resources_lib.Resources):
         """Computes the egress cost or time depending on 'minimize_cost'."""
-        src_cloud, dst_cloud, nbytes = Optimizer._get_egress_info(
-            parent, parent_resources, node, resources)
+        info = Optimizer._get_egress_info(parent, parent_resources, node,
+                                          resources)
+        return Optimizer._estimate_egress(minimize_cost, *info)
+
+    @staticmethod
+    def _estimate_egress(minimize_cost: bool, src_cloud: Optional[clouds.Cloud],
+                         dst_cloud: Optional[clouds.Cloud],
+                         nbytes: Optional[float]) -> float:
         if not nbytes:
             # nbytes can be None, if the task has no inputs/outputs.
             return 0
@@ -1512,6 +1523,13 @@ class Optimizer:
 
                 if best_task_score < float('inf'):
                     total_score += best_task_score
+                    # Charge the external input once per task, regardless of
+                    # the number of nodes or resource offers in this context.
+                    if getattr(task, 'inputs_region', None) is not None:
+                        info = Optimizer._get_input_egress_info(
+                            task, cloud, region)
+                        total_score += Optimizer._estimate_egress(
+                            minimize_cost, *info)
                 else:
                     # No valid resources found for this task on this infra
                     all_tasks_valid = False

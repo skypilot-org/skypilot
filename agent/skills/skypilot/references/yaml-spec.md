@@ -95,6 +95,9 @@ file_mounts:
     type: DATASET_RO
   /datasets-s3: s3://my-awesome-dataset
 
+inputs:
+  gs://my-dataset: 1000
+
 setup: |
   echo "Begin setup."
   pip install -r requirements.txt
@@ -1216,6 +1219,31 @@ See mount_cached_workload_types for details on workload types and `config.mount_
 The `config.mount` section supports parameters for `MOUNT` mode.
 Setting `read_only: true` mounts the bucket as read-only, preventing accidental writes.
 See storage-yaml-reference for all available parameters.
+
+
+## ``inputs``
+
+The experimental `inputs` field describes one external input for the
+optimizer. It does not mount or download the data. Specify the URI and
+estimated size in GB. For example, `inputs: {gs://my-dataset: 1000}`
+specifies the size alone.
+
+To account for a Kubernetes cluster in the same region as the data, use
+the expanded form. The URI identifies the cloud (`gs://` for GCP,
+`s3://` for AWS or `cos://` for IBM). Set `region` to the region
+where the data is stored.
+
+```yaml
+inputs:
+  gs://my-dataset:
+    size_gigabytes: 1000
+    region: us-central1
+```
+
+The API server must also set `kubernetes.context_configs.<context>.location`
+to `gcp/us-central1` for the matching cluster. See
+config-yaml-kubernetes-context-configs. In Python, use
+`task.set_inputs('gs://my-dataset', 1000, region='us-central1')`.
 
 
 ### ``setup``

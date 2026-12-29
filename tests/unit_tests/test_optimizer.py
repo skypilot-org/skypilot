@@ -35,12 +35,9 @@ def test_input_region_requires_server_support(monkeypatch):
     request.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    'target', [common.OptimizeTarget.COST, common.OptimizeTarget.TIME])
-@pytest.mark.parametrize('contexts', [('far', 'near'), ('near', 'far')])
-def test_input_region_selects_local_context(monkeypatch, enable_all_clouds,
-                                            contexts, target):
-    """Equal Kubernetes offers should prefer the input's region in either order."""
+@pytest.fixture
+def regional_contexts(monkeypatch, contexts):
+    """Offer identical resources in two Kubernetes contexts."""
     config = config_utils.Config.from_dict({
         'kubernetes': {
             'context_configs': {
@@ -62,12 +59,40 @@ def test_input_region_selects_local_context(monkeypatch, enable_all_clouds,
         lambda *args, **kwargs: [clouds.Region(name) for name in contexts])
     monkeypatch.setattr('sky.check.get_cached_enabled_clouds_or_refresh',
                         lambda *args, **kwargs: [clouds.Kubernetes()])
+
+
+@pytest.mark.parametrize(
+    'target', [common.OptimizeTarget.COST, common.OptimizeTarget.TIME])
+@pytest.mark.parametrize('contexts', [('far', 'near'), ('near', 'far')])
+@pytest.mark.usefixtures('enable_all_clouds', 'regional_contexts')
+def test_input_region_selects_local_context(target):
+    """Prefer the input's region in either context order."""
     with dag_lib.Dag() as dag:
         task = task_lib.Task(run='true')
         task.set_resources(resources_lib.Resources(cpus='4'))
         task.set_inputs('gs://my-dataset', 1000, region='us-central1')
     optimizer.Optimizer.optimize(dag, minimize=target, quiet=True)
     assert task.best_resources.region == 'near'
+
+
+@pytest.mark.parametrize(
+    'target', [common.OptimizeTarget.COST, common.OptimizeTarget.TIME])
+@pytest.mark.parametrize('contexts', [('far', 'near')])
+@pytest.mark.parametrize('region,expected', [('us-central1', 'near'),
+                                             (None, 'far')])
+@pytest.mark.usefixtures('enable_all_clouds', 'regional_contexts')
+def test_job_group_input_region(target, region, expected):
+    """One job's regional input should guide placement of the entire group."""
+    with dag_lib.Dag() as dag:
+        dag.set_execution(dag_lib.DagExecution.PARALLEL)
+        train = task_lib.Task(name='train', run='true')
+        train.set_resources(resources_lib.Resources(cpus='4'))
+        train.set_inputs('gs://my-dataset', 1000, region=region)
+        evaluate = task_lib.Task(name='evaluate', run='true')
+        evaluate.set_resources(resources_lib.Resources(cpus='4'))
+    optimizer.Optimizer.optimize_job_group(dag, minimize=target, quiet=True)
+    assert train.best_resources.region == expected
+    assert evaluate.best_resources.region == expected
 
 
 @pytest.mark.parametrize('region,location,expected', [

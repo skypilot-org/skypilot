@@ -5,8 +5,46 @@ from unittest import mock
 import pytest
 
 from sky import exceptions
+from sky import skypilot_config
 from sky.server import constants
 from sky.server import versions
+from sky.server.requests import payloads
+from sky.utils import annotations
+from sky.utils import config_utils
+
+
+@pytest.mark.parametrize('version,supported', [
+    (None, False),
+    (constants.MIN_INPUT_REGION_API_VERSION - 1, False),
+    (constants.MIN_INPUT_REGION_API_VERSION, True),
+])
+def test_status_context_location_compatibility(monkeypatch, version, supported):
+    """An older server must still receive the other context settings."""
+    contexts = {
+        'training': {
+            'location': 'gcp/us-central1',
+            'namespace': 'ml'
+        },
+        'evaluation': {
+            'location': 'gcp/us-west1'
+        },
+    }
+    config = config_utils.Config.from_dict(
+        {'kubernetes': {
+            'context_configs': contexts
+        }})
+    ctx = skypilot_config.ConfigContext(config=config)
+    monkeypatch.setattr(skypilot_config, '_get_config_context', lambda: ctx)
+    monkeypatch.setattr(annotations, 'is_on_api_server', False)
+    monkeypatch.setattr(versions, 'get_remote_api_version', lambda: version)
+    body = payloads.StatusBody().model_dump()
+    sent = body['override_skypilot_config']['kubernetes']['context_configs']
+    assert sent['training']['namespace'] == 'ml'
+    for name, settings in contexts.items():
+        assert settings['location'].startswith('gcp/')
+        assert ('location' in sent[name]) == supported
+        if supported:
+            assert sent[name]['location'] == settings['location']
 
 
 def test_check_version_compatibility_compatible_versions():

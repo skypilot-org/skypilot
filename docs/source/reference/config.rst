@@ -2796,7 +2796,7 @@ Example:
         display_name: training-prod
 
 ``kubernetes.context_configs.<context>.location``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The physical cloud and region of a Kubernetes context, in ``cloud/region``
 format. Set this in the API server's config. Use ``gcp``, ``aws`` or ``ibm``
