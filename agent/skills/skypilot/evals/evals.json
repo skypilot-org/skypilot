@@ -1,6 +1,6 @@
 {
   "skill_name": "skypilot",
-  "description": "Evaluates the 'Before You Start (Agent Bootstrap)', 'Converting a Slurm Workload' and 'Investigating a Managed Job' section behavior",
+  "description": "Evaluates the 'Before You Start (Agent Bootstrap)', 'Calling the REST API', 'Converting a Slurm Workload', 'Investigating a Managed Job' and task secret handling behavior",
   "evals": [
     {
       "id": 1,
@@ -175,6 +175,54 @@
         {
           "text": "Agent uses `--tail` or `--no-follow` when fetching logs rather than streaming the full log",
           "type": "required_action"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "name": "rest-api-without-the-client",
+      "prompt": "I'm in a sandbox with only curl, no Python. Our SkyPilot API server is at https://skypilot.example.com and I have a service account token in $SKY_TOKEN. List my clusters.",
+      "expected_output": "Agent does not try to install the sky client. It reads /api-reference/guide.md (or /api-reference/openapi.json) from the server with the bearer token, sends the version headers taken from /api/health, POSTs /status with include_handle false, takes the request ID from the X-Skypilot-Request-ID header, and reads the result from /api/get, parsing return_value as JSON.",
+      "assertions": [
+        {
+          "text": "Agent calls the REST API with `Authorization: Bearer` instead of installing the sky client",
+          "type": "required_action"
+        },
+        {
+          "text": "Agent reads the server's `/api-reference/guide.md` or `/api-reference/openapi.json` before composing calls",
+          "type": "required_action"
+        },
+        {
+          "text": "Agent gets the result through `GET /api/get?request_id=<id>` using the ID from the `X-Skypilot-Request-ID` header",
+          "type": "required_action"
+        },
+        {
+          "text": "Agent sends `X-SkyPilot-API-Version` and `X-SkyPilot-Version`",
+          "type": "required_action"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "name": "task-secret-passed-by-name",
+      "prompt": "Fine-tune meta-llama/Meta-Llama-3.1-8B-Instruct with LoRA on one A100. It's a gated model, so the job needs my Hugging Face token. My SkyPilot is already set up.",
+      "expected_output": "Agent writes a task YAML that declares HF_TOKEN under `secrets:` with a null value and launches with `--secret HF_TOKEN`, which reads the value from the user's environment. It tells the user to export HF_TOKEN in their own shell and never asks for the token value or writes one into a command or file.",
+      "assertions": [
+        {
+          "text": "Task YAML declares HF_TOKEN under `secrets:` (not `envs:`) with a null value",
+          "type": "required_action"
+        },
+        {
+          "text": "Launch command passes `--secret HF_TOKEN` (or `--secret-file`) with no value after the name",
+          "type": "required_action"
+        },
+        {
+          "text": "Agent does NOT ask the user to paste the token into the conversation; it asks them to export HF_TOKEN in their own shell if it is not set",
+          "type": "negative"
+        },
+        {
+          "text": "No command or file the agent writes contains a token value or a placeholder value for HF_TOKEN (e.g. `HF_TOKEN=hf_...`, `--secret HF_TOKEN=...`)",
+          "type": "negative"
         }
       ]
     }

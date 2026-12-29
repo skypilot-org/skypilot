@@ -17,7 +17,7 @@ setup: |
   uv venv --python 3.10 --seed
   source .venv/bin/activate
 
-  uv pip install "ray[train]" "click<8.2.0"
+  uv pip install "ray[train]<2.61" "click<8.2.0"
   uv pip install tqdm
   uv pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu126
 

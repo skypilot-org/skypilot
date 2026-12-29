@@ -26,6 +26,8 @@ Example workflow, against the Ray this SkyPilot pins:
 
   >> # Inspect command_runner.py.patch, then add it to apply_patches._PATCHES.
 """
+import importlib.metadata
+
 from sky.skylet import constants
 from sky.skylet.ray_patches import apply_patches
 
@@ -34,4 +36,13 @@ def patch() -> None:
     # Patch the buggy ray files. This should only be called from an isolated
     # python process, because once imported the python module would persist in
     # the memory.
+    # Kubernetes templates released before 0.13.2 call this from whatever
+    # `pip install skypilot` resolves to, against the Ray they installed, so
+    # skip any Ray other than the one these patches were generated for.
+    installed = importlib.metadata.version('ray')
+    if installed != constants.SKY_REMOTE_RAY_VERSION:
+        print(f'Installed Ray {installed} is not '
+              f'{constants.SKY_REMOTE_RAY_VERSION}, the version these patches '
+              'target; skipping SkyPilot\'s Ray patches.')
+        return
     apply_patches.apply_patches(constants.SKY_REMOTE_RAY_VERSION)

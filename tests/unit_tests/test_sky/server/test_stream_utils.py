@@ -1,14 +1,17 @@
 """Tests for request log streaming."""
 import asyncio
 import collections
+import concurrent.futures
 import gzip
 import json
 import random
+import threading
 import types
 
 import aiofiles
 import fastapi
 import pytest
+import starlette.responses
 
 from sky.server import constants as server_constants
 from sky.server import stream_utils
@@ -560,6 +563,59 @@ async def test_a_discarded_log_is_dropped_when_the_client_disconnects(
         _stream(events, 'hello\n', 'world\n'), 'rid')
     assert await gen.__anext__() == 'hello\n'
     await gen.aclose()
+
+    assert events == ['closed', 'discarded rid']
+
+
+@pytest.mark.asyncio
+async def test_a_discarded_log_is_dropped_when_the_response_is_cancelled(
+        monkeypatch):
+    """A disconnect under ASGI < 2.4 cancels the response task.
+
+    The default executor's only thread is busy until the response has
+    returned, so a discard that is not shielded from the cancellation never
+    runs.
+    """
+    events = []
+    _record_discards(monkeypatch, events)
+    loop = asyncio.get_running_loop()
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(executor)
+    release_executor = threading.Event()
+    busy = loop.run_in_executor(None, release_executor.wait)
+
+    async def tail():
+        try:
+            yield 'hello\n'
+            await asyncio.Event().wait()
+        finally:
+            events.append('closed')
+
+    first_chunk_sent = asyncio.Event()
+
+    async def receive():
+        await first_chunk_sent.wait()
+        return {'type': 'http.disconnect'}
+
+    async def send(message):
+        if message['type'] == 'http.response.body' and message.get('body'):
+            first_chunk_sent.set()
+
+    response = starlette.responses.StreamingResponse(
+        stream_utils._discard_log_after_stream(tail(), 'rid'))
+    await response({
+        'type': 'http',
+        'asgi': {
+            'spec_version': '2.3'
+        }
+    }, receive, send)
+    release_executor.set()
+    await busy
+    for _ in range(100):
+        if 'discarded rid' in events:
+            break
+        await asyncio.sleep(0.01)
+    executor.shutdown(wait=True)
 
     assert events == ['closed', 'discarded rid']
 

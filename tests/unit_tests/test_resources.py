@@ -1275,6 +1275,17 @@ def test_priority_class_yaml_serialization():
     assert y2['priority'] == 100 and y2['priority_class'] == 'tier1'
 
 
+def test_priority_class_rejects_shell_metacharacters():
+    """priority_class is interpolated into the controller launch script
+    (--priority-class), so it must reject shell metacharacters."""
+    for bad in ['a; id', 'x$(id)', 'a`id`', 'a b', 'a|b', "a'b", 'a\nb']:
+        with pytest.raises(ValueError):
+            Resources(priority_class=bad)
+    # Legit Kueue-style priority class names still pass.
+    for ok in ['tier1', 'kueue-high', 'high.priority_1']:
+        assert Resources(priority_class=ok).priority_class == ok
+
+
 def test_priority_copy():
     """Test priority preservation in copy operations."""
     r = Resources(priority=300, cpus=4)

@@ -2152,6 +2152,81 @@ def test_launch_create_container_config_error():
 
 
 @pytest.mark.kubernetes
+@pytest.mark.no_remote_server
+@pytest.mark.no_dependency  # Restarts the API server.
+def test_kubernetes_paused_launch_tries_each_context_once():
+    """A launch that pauses and then fails in every context ends.
+
+    The init container outlasts the 60s after which a launch pauses for pods
+    that are slow to start. The main image cannot be pulled, so the launch
+    fails once it resumes, and fails over to the other context.
+    """
+    name = smoke_tests_utils.get_cluster_name()
+    contexts = [f'{name}-ctx-a', f'{name}-ctx-b']
+    # Two names for the current context.
+    kubeconfig = json.loads(
+        subprocess.check_output(
+            'kubectl config view --raw --flatten --minify -o json', shell=True))
+    context = kubeconfig['contexts'][0]['context']
+    kubeconfig['contexts'] = [{'name': c, 'context': context} for c in contexts]
+    kubeconfig['current-context'] = contexts[0]
+    task_yaml = textwrap.dedent("""\
+        resources:
+          infra: kubernetes
+          cpus: 1
+          image_id: docker:nonexistent-registry.invalid/sky/missing:bad-tag
+        config:
+          kubernetes:
+            pod_config:
+              spec:
+                initContainers:
+                  - name: slow-init
+                    image: busybox:1.36
+                    command: ['sleep', '90']
+        run: echo hi
+        """)
+    original_kubeconfig = os.environ.get('KUBECONFIG')
+    restore_kubeconfig = ('unset KUBECONFIG' if original_kubeconfig is None else
+                          f'export KUBECONFIG={original_kubeconfig}')
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        kubeconfig_path = os.path.join(tmp_dir, 'kubeconfig')
+        with open(kubeconfig_path, 'w', encoding='utf-8') as f:
+            json.dump(kubeconfig, f)
+        os.chmod(kubeconfig_path, 0o600)
+        yaml_path = os.path.join(tmp_dir, 'task.yaml')
+        with open(yaml_path, 'w', encoding='utf-8') as f:
+            f.write(task_yaml)
+        log_path = os.path.join(tmp_dir, 'launch.log')
+        test = smoke_tests_utils.Test(
+            'kubernetes-paused-launch-tries-each-context-once',
+            [
+                f'{smoke_tests_utils.SKY_API_RESTART} && sky check kubernetes',
+                # `timeout` exits with 124 if the launch does not end.
+                f'timeout 900 sky launch -y -c {name} {yaml_path} '
+                f'> {log_path} 2>&1; rc=$?; cat {log_path}; '
+                'echo "exit code: $rc"; [ $rc -ne 0 ] && [ $rc -ne 124 ]',
+                # One pause per context.
+                f'n=$(grep -c "Pods are scheduled and starting" {log_path}); '
+                'echo "pauses: $n"; [ "$n" -eq 2 ]',
+                # The error covers both contexts.
+                f'grep "tried 2 infra" {log_path}',
+            ],
+            # The steps share a shell, so the restarted API server gets the
+            # original kubeconfig.
+            smoke_tests_utils.chain_teardown(
+                f'sky down -y {name}', restore_kubeconfig,
+                smoke_tests_utils.RESTORE_API_SERVER_CONFIG,
+                'sky check kubernetes'),
+            env={'KUBECONFIG': kubeconfig_path},
+            config_dict={'kubernetes': {
+                'allowed_contexts': contexts
+            }},
+            timeout=20 * 60,
+        )
+        smoke_tests_utils.run_one_test(test)
+
+
+@pytest.mark.kubernetes
 @pytest.mark.no_dependency
 def test_kubernetes_get_nodes():
     """Test the correctness of get_kubernetes_nodes,
@@ -2277,8 +2352,7 @@ def test_kubernetes_slurm_show_gpus(generic_cloud: str):
             # 2. The cluster has no GPUs, and the expected message is shown
             '(echo "$s" | grep -A 1 "REQUESTABLE_QTY_PER_NODE" | '
             'grep -E "^[A-Z0-9]+[[:space:]]+[0-9, ]+[[:space:]]+[0-9]+ of [0-9]+ free" || '
-            f'echo "$s" | grep "No GPUs found in any {generic_cloud.capitalize()} clusters")'
-        )
+            'echo "$s" | grep "No GPUs found in")')
 
     test = smoke_tests_utils.Test(
         'kubernetes_show_gpus',
@@ -2836,22 +2910,31 @@ def test_nebius_security_group_lifecycle():
             f'expected 8 rules after adding 20 batched ports, got '
             f'{len(nebius_utils.list_security_rules(sg_id))}')
 
-        # cleanup_ports must NOT delete the SG. SG ownership belongs to
-        # the VM lifecycle (terminate_instances), not the port lifecycle.
+        # With no instances left in the cluster, cleanup_ports is the
+        # post-teardown backstop that reaps the SkyPilot-managed SG (it only
+        # leaves the SG in place while instances exist). This test never
+        # launches a VM, so cleanup_ports must delete the SG here. This also
+        # exercises delete_security_group's rule-drain-then-delete path
+        # against the real Nebius "cannot delete with rules" precondition.
         nebius_instance.cleanup_ports(test_cluster, ['8080'],
                                       provider_config={'region': region})
-        assert nebius_utils.get_security_group_by_name(
-            project_id, sg_name) == sg_id, (
-                'cleanup_ports must not delete the SG; deleting it on a '
-                'still-running cluster would break SSH and intra-cluster '
-                'Ray traffic.')
+        # SG deletion is async; poll until it disappears.
+        for _ in range(30):
+            if nebius_utils.get_security_group_by_name(project_id,
+                                                       sg_name) is None:
+                break
+            time.sleep(2)
+        else:
+            raise AssertionError(
+                f'cleanup_ports did not delete SG {sg_id} of a cluster '
+                'with no instances.')
 
     finally:
-        # delete_security_group exercises the rule-drain-then-delete path
-        # that the unit tests didn't cover (they mocked list_security_rules
-        # to return [] so the drain logic was never exercised against the
-        # real Nebius "cannot delete with rules" precondition).
-        if sg_id is not None:
+        # Best-effort cleanup if the test failed before cleanup_ports reaped
+        # the SG. Skip if it is already gone: delete_security_group lists
+        # the SG's rules first, which fails on a deleted SG.
+        if (sg_id is not None and nebius_utils.get_security_group_by_name(
+                project_id, sg_name) is not None):
             print(f'Cleaning up SG {sg_id}')
             nebius_utils.delete_security_group(sg_id)
             time.sleep(2)

@@ -1050,3 +1050,31 @@ class TestIdleInTransactionTimeout:
             inst.assert_called_once_with(engine)
         finally:
             db_utils._postgres_engine_cache.clear()
+
+
+@pytest.mark.skipif(not hasattr(os, 'register_at_fork'), reason='needs os.fork')
+def test_forked_child_drops_inherited_connections(tmp_path, monkeypatch):
+    """A forked child gets a fresh pool; the parent keeps its connections."""
+    engine = sqlalchemy.create_engine(f'sqlite:///{tmp_path / "fork.db"}',
+                                      poolclass=sqlalchemy.pool.QueuePool)
+    monkeypatch.setattr(db_utils, '_sqlite_engine_cache', {'fork': engine})
+    monkeypatch.setattr(db_utils, '_postgres_engine_cache', {})
+    with engine.connect() as conn:
+        conn.exec_driver_sql('SELECT 1')
+    parent_pool = engine.pool
+    assert parent_pool.checkedin() == 1
+
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            if engine.pool is not parent_pool and engine.pool.checkedin() == 0:
+                code = 0
+        finally:
+            os._exit(code)  # pylint: disable=protected-access
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    assert engine.pool is parent_pool
+    assert parent_pool.checkedin() == 1
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT 1').scalar() == 1

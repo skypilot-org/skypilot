@@ -20,6 +20,7 @@ import sky
 from sky import jobs
 from sky import skypilot_config
 from sky.client import common as client_common
+from sky.client import sdk_async
 from sky.server import common as server_common
 from sky.skylet import constants
 from sky.utils import common_utils
@@ -392,8 +393,8 @@ def test_api_cancel_other_users_request(generic_cloud: str):
         usedforsecurity=False).hexdigest()[:common_utils.USER_HASH_LENGTH]
 
     def mint_tokens() -> Generator[str, None, None]:
-        # The first user to reach the server through the auth-proxy header
-        # gets the default (admin) role and mints a token per test identity.
+        # The minter, promoted to admin by the step before, mints a token
+        # per test identity.
         me = requests.get(f'{base_url}/users/role', headers=headers,
                           timeout=30).json()
         # /users/role answers admin for an unauthenticated caller too, so
@@ -451,6 +452,8 @@ def test_api_cancel_other_users_request(generic_cloud: str):
         'test_api_cancel_other_users_request',
         [
             restart_with_service_accounts,
+            # A new header identity is admin only if no admin exists yet.
+            smoke_tests_utils.promote_header_user_to_admin_cmd(minter),
             mint_tokens,
             f'{as_("admin")}sky check kubernetes',
             # A non-admin starts a request that stays active until cancelled.
@@ -495,9 +498,8 @@ def test_api_cancel_other_users_request(generic_cloud: str):
             f'account token $(cat "$f") (HTTP $code): '
             f'$(cat {state_dir}/delete.out 2>/dev/null)"; '
             f'done; '
-            # The minter itself was created as an admin on its first
-            # request. Delete it without the header, which would create it
-            # again.
+            # Delete the minter itself without the header, which would
+            # create it again.
             f'code=$(curl -sS -o {state_dir}/delete.out -w "%{{http_code}}" '
             f'-X POST -H "Content-Type: application/json" '
             f'-d \'{{"user_id": "{minter_id}"}}\' {base_url}/users/delete); '
@@ -1061,3 +1063,35 @@ def test_websocket_large_cookie_accepted():
                 'small for enterprise SSO cookies (>8KB).')
 
     asyncio.run(_test())
+
+
+# ---------- Test the async SDK against the API server ----------
+def _async_sdk_reads_request_results() -> None:
+
+    async def _calls() -> None:
+        # get(): the result of a request, fetched from the API server.
+        records = await sdk_async.status(stream_logs=None)
+        assert isinstance(records, list), records
+        # stream_and_get(): the logs of a request are streamed, then its
+        # result is fetched.
+        clouds = await sdk_async.enabled_clouds()
+        assert isinstance(clouds, list), clouds
+
+    asyncio.run(_calls())
+
+
+def test_async_sdk_reads_request_results():
+    """The async SDK reads the results of requests from the API server.
+
+    `sky.client.sdk_async` fetches results and streams logs through its own
+    request path, apart from the one the CLI and the sync SDK use. That path
+    adds the client's cookies and other credentials to each request it sends,
+    including the hops of a redirect. This runs it end to end against the API
+    server under test, with and without log streaming.
+    """
+    test = smoke_tests_utils.Test(
+        'async_sdk_reads_request_results',
+        [_async_sdk_reads_request_results],
+        timeout=5 * 60,
+    )
+    smoke_tests_utils.run_one_test(test)

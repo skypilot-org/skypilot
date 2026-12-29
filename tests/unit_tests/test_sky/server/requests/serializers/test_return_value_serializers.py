@@ -755,3 +755,46 @@ class TestHandlersRegistration:
         """Test that the cost_report handler is registered."""
         expected_key = server_constants.REQUEST_NAME_PREFIX + 'cost_report'
         assert expected_key in return_value_serializers.handlers
+
+
+class TestRealtimeGpuAvailabilitySerializer:
+    """Tests for the parent and fraction fields of GPU availability."""
+
+    _GPU = ['H100-80GB-MIG-2g.20gb', [1, 2], 3, 3, 'H100-80GB', 0.25]
+
+    @pytest.mark.parametrize('version,expected', [
+        (76, _GPU[:4]),
+        (server_constants.MIN_REALTIME_GPU_PARENT_API_VERSION, _GPU),
+        (None, _GPU),
+    ])
+    @mock.patch(
+        'sky.server.requests.serializers.return_value_serializers.versions.get_remote_api_version'
+    )
+    def test_kubernetes(self, mock_get_version, version, expected):
+        mock_get_version.return_value = version
+        serializer = return_value_serializers.get_serializer(
+            server_constants.REQUEST_NAME_PREFIX +
+            'realtime_kubernetes_gpu_availability')
+        result = json.loads(serializer([['ctx', [list(self._GPU)]]]))
+        assert result == [['ctx', [expected]]]
+
+    @pytest.mark.parametrize('version,expected', [
+        (35, [['cluster', [_GPU[:4]]]]),
+        (76, [['cluster', [_GPU[:4]], None]]),
+        (server_constants.MIN_REALTIME_GPU_PARENT_API_VERSION,
+         [['cluster', [_GPU], None]]),
+    ])
+    @mock.patch(
+        'sky.server.requests.serializers.return_value_serializers.versions.get_remote_api_version'
+    )
+    def test_slurm(self, mock_get_version, version, expected):
+        mock_get_version.return_value = version
+        serializer = return_value_serializers.get_serializer(
+            server_constants.REQUEST_NAME_PREFIX +
+            'realtime_slurm_gpu_availability')
+        result = json.loads(
+            serializer([['cluster', [list(self._GPU)], None],
+                        ['failed', [], 'error']]))
+        if version >= 36:
+            expected = expected + [['failed', [], 'error']]
+        assert result == expected

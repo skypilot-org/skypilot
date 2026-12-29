@@ -8,7 +8,7 @@ import os
 import threading
 import time
 import typing
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import pandas as pd
 
@@ -162,22 +162,43 @@ def get_vcpus_mem_from_instance_type(
                                                         instance_type)
 
 
+def _filter_spot_offers(
+    df: Union[pd.DataFrame, common.LazyDataFrame],
+    spot_offer_filter: Optional[Callable[[str, str], bool]],
+) -> Union[pd.DataFrame, common.LazyDataFrame]:
+    if spot_offer_filter is None:
+        return df
+    platforms = df['InstanceType'].str.split('_', n=1).str[0]
+    # Drop only the spot offers a rule skips. Keep rows without a spot price:
+    # they offer no spot VM, and dropping them would drop the CPU presets
+    # that keep the default instance type of a spot request from being a GPU
+    # (see common.get_instance_type_for_cpus_mem_impl).
+    offers = zip(df['Region'], platforms, df['SpotPrice'])
+    kept = [
+        pd.isna(spot_price) or spot_offer_filter(region, platform)
+        for region, platform, spot_price in offers
+    ]
+    return df.loc[kept]
+
+
 def get_default_instance_type(
-        cpus: Optional[str] = None,
-        memory: Optional[str] = None,
-        disk_tier: Optional[resources_utils.DiskTier] = None,
-        local_disk: Optional[str] = None,
-        region: Optional[str] = None,
-        zone: Optional[str] = None,
-        use_spot: bool = False,
-        max_hourly_cost: Optional[float] = None) -> Optional[str]:
+    cpus: Optional[str] = None,
+    memory: Optional[str] = None,
+    disk_tier: Optional[resources_utils.DiskTier] = None,
+    local_disk: Optional[str] = None,
+    region: Optional[str] = None,
+    zone: Optional[str] = None,
+    use_spot: bool = False,
+    max_hourly_cost: Optional[float] = None,
+    spot_offer_filter: Optional[Callable[[str, str], bool]] = None,
+) -> Optional[str]:
     del local_disk  # unused
 
     def _filter_disk_type(instance_type: str) -> bool:
         valid, _ = Nebius.check_disk_tier(instance_type, disk_tier)
         return valid
 
-    df = _get_df()
+    df = _filter_spot_offers(_get_df(), spot_offer_filter)
     df = df.loc[df['InstanceType'].apply(_filter_disk_type)]
     return common.get_instance_type_for_cpus_mem_impl(df, cpus, memory, region,
                                                       zone, use_spot,
@@ -281,7 +302,8 @@ def get_instance_type_for_accelerator(
     local_disk: Optional[str] = None,
     region: Optional[str] = None,
     zone: Optional[str] = None,
-    max_hourly_cost: Optional[float] = None
+    max_hourly_cost: Optional[float] = None,
+    spot_offer_filter: Optional[Callable[[str, str], bool]] = None,
 ) -> Tuple[Optional[List[str]], List[str]]:
     """Filter the instance types based on resource requirements.
 
@@ -293,7 +315,7 @@ def get_instance_type_for_accelerator(
         with ux_utils.print_exception_no_traceback():
             raise ValueError('Nebius does not support zones.')
     return common.get_instance_type_for_accelerator_impl(
-        df=_get_df(),
+        df=_filter_spot_offers(_get_df(), spot_offer_filter),
         acc_name=acc_name,
         acc_count=acc_count,
         cpus=cpus,
@@ -308,11 +330,15 @@ def regions() -> List['cloud.Region']:
     return common.get_region_zones(_get_df(), use_spot=False)
 
 
-def get_region_zones_for_instance_type(instance_type: str,
-                                       use_spot: bool) -> List['cloud.Region']:
+def get_region_zones_for_instance_type(
+    instance_type: str,
+    use_spot: bool,
+    spot_offer_filter: Optional[Callable[[str, str], bool]] = None,
+) -> List['cloud.Region']:
     df = _get_df()
-    df = df[df['InstanceType'] == instance_type]
-    return common.get_region_zones(df, use_spot)
+    offers = df[df['InstanceType'] == instance_type]
+    return common.get_region_zones(
+        _filter_spot_offers(offers, spot_offer_filter), use_spot)
 
 
 def list_accelerators(

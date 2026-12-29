@@ -21,7 +21,8 @@ pod objects behind realtime GPU availability:
 
     NodeInfoSource.register_snapshot(my_snapshot_provider)
     snapshot = NodeInfoSource.get_snapshot(
-        context='my-k8s-context', label_keys=['nvidia.com/gpu.product'])
+        context='my-k8s-context', label_keys=['nvidia.com/gpu.product'],
+        label_key_prefixes=['example.com/accel.'])
 """
 import dataclasses
 from typing import Any, Callable, Dict, List, Optional
@@ -44,8 +45,9 @@ class KubernetesNodeSnapshot:
         nodes: Every node in the context, before any allowed_nodes filtering,
             with at least metadata.name, spec.unschedulable, spec.taints,
             status.capacity, status.allocatable, status.addresses, the
-            Ready condition of status.conditions, and the requested label
-            keys of metadata.labels.
+            Ready condition of status.conditions, and the labels of
+            metadata.labels whose key is a requested label key or starts
+            with a requested label key prefix.
         pods: At least every pod in phase Running or Pending that is bound
             to a node and requests an extended resource (such as
             nvidia.com/gpu), with metadata.name, metadata.namespace,
@@ -63,9 +65,9 @@ class KubernetesNodeSnapshot:
 
 
 # Function signature:
-# (context: str, label_keys: List[str]) -> Optional[KubernetesNodeSnapshot]
-NodeSnapshotProviderFunc = Callable[[str, List[str]],
-                                    Optional[KubernetesNodeSnapshot]]
+# (context: str, label_keys: List[str], label_key_prefixes: List[str] = ())
+#     -> Optional[KubernetesNodeSnapshot]
+NodeSnapshotProviderFunc = Callable[..., Optional[KubernetesNodeSnapshot]]
 
 
 class NodeInfoSource:
@@ -130,23 +132,29 @@ class NodeInfoSource:
 
         Args:
             provider: Function to get a node snapshot for a context, with
-                at least the given label keys of each node's labels.
-                Signature: (context: str, label_keys: List[str]) ->
-                Optional[KubernetesNodeSnapshot]
+                at least the labels of each node whose key is one of the
+                given label keys or starts with one of the given prefixes.
+                Signature: (context: str, label_keys: List[str],
+                label_key_prefixes: List[str] = ()) ->
+                Optional[KubernetesNodeSnapshot]. label_key_prefixes is
+                passed only when non-empty.
                 Returns KubernetesNodeSnapshot if available, None otherwise.
         """
         cls._snapshot_provider_func = provider
         logger.debug('Registered external node snapshot provider')
 
     @classmethod
-    def get_snapshot(cls, context: str,
-                     label_keys: List[str]) -> Optional[KubernetesNodeSnapshot]:
+    def get_snapshot(
+            cls, context: str, label_keys: List[str],
+            label_key_prefixes: List[str]) -> Optional[KubernetesNodeSnapshot]:
         """Get a node snapshot from the registered snapshot provider.
 
         Args:
             context: Kubernetes context name to get the snapshot for.
-            label_keys: Node label keys the caller reads; other labels may be
-                left out of the snapshot.
+            label_keys: Node label keys the caller reads.
+            label_key_prefixes: Prefixes of other node label keys the caller
+                reads. Labels matching neither may be left out of the
+                snapshot.
 
         Returns:
             KubernetesNodeSnapshot if the provider returns one, None if no
@@ -157,6 +165,9 @@ class NodeInfoSource:
             return None
         try:
             # pylint: disable=not-callable
+            if label_key_prefixes:
+                return cls._snapshot_provider_func(
+                    context, label_keys, label_key_prefixes=label_key_prefixes)
             return cls._snapshot_provider_func(context, label_keys)
         except Exception as e:  # pylint: disable=broad-except
             logger.debug(f'External node snapshot provider failed: {e}')

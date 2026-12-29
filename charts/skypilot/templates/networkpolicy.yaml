@@ -1,0 +1,66 @@
+{{- if include "skypilot.networkPolicyEnabled" . | trim | eq "true" }}
+{{- $fullName := include "skypilot.fullname" . -}}
+{{- $np := .Values.networkPolicy | default dict -}}
+{{- $ic := $np.ingressController | default dict -}}
+{{- $bundledController := index .Values "ingress-nginx" "enabled" -}}
+{{- /* With auth.externalProxy and no shared secret, the controller this chart
+       installs does not authenticate anyone (your proxy does), and it may be
+       reachable from outside the cluster. Allowing it by default would leave
+       the API server open through it, so in that mode only what you list is
+       allowed. */ -}}
+{{- $externalProxyOnly := and (($.Values.auth.externalProxy | default dict).enabled) (ne (include "skypilot.upstreamAuthEnabled" . | trim) "true") (ne (include "skypilot.externalProxyUpstreamEnabled" . | trim) "true") -}}
+{{- $bundledAllowed := and $bundledController (not $externalProxyOnly) -}}
+{{- if and (not $bundledAllowed) (not $ic.namespaceSelector) (not $ic.podSelector) (not $np.extraFrom) -}}
+{{- if $externalProxyOnly -}}
+{{- fail "Error\nnetworkPolicy.enabled=true with auth.externalProxy and no shared secret: the ingress controller installed by this chart does not authenticate users, so it is not allowed to reach the API server by default, and the chart does not know where your proxy runs.\nSelect your proxy's pods with networkPolicy.ingressController.namespaceSelector (and optionally podSelector), or list its address in networkPolicy.extraFrom." -}}
+{{- end -}}
+{{- fail "Error\nnetworkPolicy.enabled=true with ingress-nginx.enabled=false would block every client, because the chart does not know where your ingress controller runs.\nSet networkPolicy.ingressController.namespaceSelector (and optionally podSelector) to select your controller's pods, or list sources in networkPolicy.extraFrom." -}}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullName }}-api-server
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: {{ $fullName }}-api
+  policyTypes:
+  - Ingress
+  ingress:
+  # The API port (the Service's targetPort): only the ingress controller and
+  # explicitly listed sources. Loopback traffic inside the pod and kubelet
+  # probes are not affected by NetworkPolicy.
+  - ports:
+    - protocol: TCP
+      port: 46580
+    from:
+    {{- if and $bundledAllowed (not (or $ic.namespaceSelector $ic.podSelector)) }}
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: ingress-nginx
+          app.kubernetes.io/instance: {{ .Release.Name }}
+          app.kubernetes.io/component: controller
+    {{- end }}
+    {{- if or $ic.namespaceSelector $ic.podSelector }}
+    - {{- if $ic.namespaceSelector }}
+      namespaceSelector:
+        {{- toYaml $ic.namespaceSelector | nindent 8 }}
+      {{- end }}
+      {{- if $ic.podSelector }}
+      podSelector:
+        {{- toYaml $ic.podSelector | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- with $np.extraFrom }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- if .Values.apiService.metrics.enabled }}
+  # Metrics port: scraped by the Prometheus deployed in the same namespace.
+  - ports:
+    - protocol: TCP
+      port: {{ .Values.apiService.metrics.port }}
+    from:
+    - podSelector: {}
+  {{- end }}
+{{- end }}

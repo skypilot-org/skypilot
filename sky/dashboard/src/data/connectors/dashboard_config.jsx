@@ -9,27 +9,44 @@ export const LINK_SCOPE_CLUSTER = 'cluster';
 export const LINK_SCOPE_JOBS = 'jobs';
 export const EXTERNAL_LINK_SCOPES = [LINK_SCOPE_CLUSTER, LINK_SCOPE_JOBS];
 
-// Module-level cache for the dashboard config response. The endpoint returns
-// admin-configured settings that do not change while the page is open, so a
-// single fetch per session is sufficient.
+// Module-level cache for the dashboard config response, fetched once per
+// session. `localContexts` depends on the caller's workspace grants and on
+// the server's context detection, so the infra page's Refresh clears it.
 let dashboardConfigCache = null;
 let dashboardConfigPromise = null;
+// Bumped on invalidation so a fetch sent earlier cannot cache its older
+// response.
+let dashboardConfigGeneration = 0;
+// A failed refetch keeps the last good response instead of EMPTY_CONFIG.
+let lastGoodDashboardConfig = null;
+
+export const invalidateDashboardConfig = () => {
+  dashboardConfigGeneration += 1;
+  dashboardConfigCache = null;
+  dashboardConfigPromise = null;
+};
 
 // `localContexts` falls back to ['in-cluster'] (the context name that is
 // local by construction) so the infra page keeps matching the local
 // cluster's unstamped GPU series even when the config endpoint is
 // unreachable.
-const EMPTY_CONFIG = { externalLinks: [], localContexts: ['in-cluster'] };
+const EMPTY_CONFIG = {
+  externalLinks: [],
+  localContexts: ['in-cluster'],
+  contextDisplayNames: {},
+};
 
 /**
  * Fetch the admin-configured dashboard settings from the server.
  *
  * Returns an object of the shape
  * { externalLinks: [{ label, regex, scope? } | { label, url, scope? }],
- *   localContexts: [string] }, where `regex` entries are matched against
+ *   localContexts: [string], contextDisplayNames: { [context]: string } },
+ * where `regex` entries are matched against
  * logs, `url` entries are templates resolved against cluster/job metadata,
- * and `localContexts` lists the Kubernetes contexts the server detected as
- * pointing at its own cluster. `scope`, when present, is a non-empty array
+ * `localContexts` lists the Kubernetes contexts the server detected as
+ * pointing at its own cluster, and `contextDisplayNames` maps a Kubernetes
+ * context name to the display name configured for it. `scope`, when present, is a non-empty array
  * of EXTERNAL_LINK_SCOPES values restricting which pages render the link;
  * entries without a scope appear on all pages. On network or parse
  * failure, returns a default config rather than throwing so the dashboard
@@ -43,12 +60,13 @@ export const getDashboardConfig = async () => {
     return dashboardConfigPromise;
   }
 
-  dashboardConfigPromise = (async () => {
+  const generation = dashboardConfigGeneration;
+  const promise = (async () => {
+    let config = lastGoodDashboardConfig || EMPTY_CONFIG;
     try {
       const response = await apiClient.get('/dashboard_config');
       if (!response.ok) {
-        dashboardConfigCache = EMPTY_CONFIG;
-        return dashboardConfigCache;
+        return config;
       }
       const data = await response.json();
       const rawCustomUrls = Array.isArray(data?.external_links)
@@ -81,24 +99,42 @@ export const getDashboardConfig = async () => {
           }
           return normalized;
         });
+      // The server omits local_contexts when detection fails; keep the
+      // last known list rather than falling back to the default.
       const localContexts = Array.isArray(data?.local_contexts)
         ? data.local_contexts.filter((entry) => typeof entry === 'string')
-        : EMPTY_CONFIG.localContexts;
-      dashboardConfigCache = { externalLinks, localContexts };
-      return dashboardConfigCache;
+        : config.localContexts;
+      const contextDisplayNames = {};
+      const rawDisplayNames = data?.context_display_names;
+      if (rawDisplayNames && typeof rawDisplayNames === 'object') {
+        Object.entries(rawDisplayNames).forEach(([context, name]) => {
+          if (typeof name === 'string' && name.length > 0) {
+            contextDisplayNames[context] = name;
+          }
+        });
+      }
+      config = { externalLinks, localContexts, contextDisplayNames };
+      if (generation === dashboardConfigGeneration) {
+        lastGoodDashboardConfig = config;
+      }
+      return config;
     } catch (error) {
       console.debug('Dashboard config fetch failed:', error);
-      dashboardConfigCache = EMPTY_CONFIG;
-      return dashboardConfigCache;
+      return config;
     } finally {
-      dashboardConfigPromise = null;
+      if (generation === dashboardConfigGeneration) {
+        dashboardConfigCache = config;
+        dashboardConfigPromise = null;
+      }
     }
   })();
-
-  return dashboardConfigPromise;
+  dashboardConfigPromise = promise;
+  return promise;
 };
 
 export const resetDashboardConfigCache = () => {
+  dashboardConfigGeneration += 1;
   dashboardConfigCache = null;
   dashboardConfigPromise = null;
+  lastGoodDashboardConfig = null;
 };

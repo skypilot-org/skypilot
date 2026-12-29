@@ -2,8 +2,10 @@
 
 import contextlib
 import contextvars
+import ipaddress
 import os
 from typing import Iterator, Optional
+import urllib.parse
 
 from sky import skypilot_config
 from sky.server import constants as server_constants
@@ -74,12 +76,34 @@ def get_impersonated_user() -> Optional[str]:
     return user or None
 
 
-def get_service_account_headers() -> dict:
+def _is_own_api_server(url: str) -> bool:
+    """Whether url is the loopback port of the API server this process is in.
+
+    The port is the one the server fixed at startup; the host must be loopback.
+    """
+    port = os.environ.get(constants.ENV_VAR_INTERNAL_AUTH_PORT)
+    try:
+        parsed = urllib.parse.urlparse(url)
+        if port is None or parsed.port != int(port):
+            return False
+        host = parsed.hostname or ''
+        return host == 'localhost' or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def get_service_account_headers(url: Optional[str] = None) -> dict:
     """Get headers for service account authentication.
+
+    Args:
+        url: The API server URL the headers are for. The internal auth header
+            is added only when it is the loopback port of the API server this
+            process runs in.
 
     Returns:
         Dictionary with Authorization header if token is available, plus the
-        impersonation header if a user to act as is set, empty dict otherwise.
+        impersonation header if a user to act as is set, plus the internal
+        auth header for the own API server, empty dict otherwise.
 
     Raises:
         ValueError: If a user to act as is set without a service account
@@ -97,4 +121,7 @@ def get_service_account_headers() -> dict:
         headers['Authorization'] = f'Bearer {token}'
     if impersonated_user is not None:
         headers[server_constants.IMPERSONATE_USER_HEADER] = impersonated_user
+    internal_token = os.environ.get(constants.ENV_VAR_INTERNAL_AUTH_TOKEN)
+    if internal_token and url is not None and _is_own_api_server(url):
+        headers[server_constants.INTERNAL_AUTH_HEADER] = internal_token
     return headers

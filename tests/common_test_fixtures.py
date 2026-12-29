@@ -20,10 +20,12 @@ import sky
 from sky import global_user_state
 from sky import sky_logging
 from sky import skypilot_config
+from sky.adaptors import kubernetes as kubernetes_adaptor
 from sky.backends.cloud_vm_ray_backend import CloudVmRayBackend
 from sky.catalog import vsphere_catalog
 from sky.provision import common as provision_common
 from sky.provision.aws import config as aws_config
+from sky.provision.kubernetes import reads as kubernetes_reads
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.serve import serve_rpc_utils
 from sky.serve import serve_state
@@ -697,6 +699,8 @@ def reset_global_state():
     # an int (e.g. test_sky/server/test_sdk.py::test_api_login_*).
     versions.set_remote_api_version(None)
     versions.set_remote_version('unknown')
+    # A server config cached by an earlier test (often with a mocked parse).
+    skypilot_config._server_config_cache = None  # pylint: disable=protected-access
     # Ensure a usable event loop is installed on the main thread.
     # Python 3.9 + xdist sometimes leaves a worker process with no
     # current event loop after pytest-asyncio (or any test that calls
@@ -726,3 +730,32 @@ def reset_global_state():
     versions.set_remote_version('unknown')
     # Reload config again to reset any changes made by this test
     _safe_reload_config()
+
+
+_KUBE_READ_APIS = ('core_api', 'apps_api', 'batch_api', 'networking_api',
+                   'storage_api', 'node_api', 'auth_api', 'custom_objects_api')
+
+
+def route_kube_reads(monkeypatch, client_module):
+    """Serves the Kubernetes read APIs from the kubernetes client APIs.
+
+    reads.core_api(context, consistency=...) and the other read APIs return
+    client_module().core_api(context) and so on, looked up when called, so
+    tests that fake the client APIs fake the reads too. Returns the (api,
+    context, consistency) of each read API made.
+    """
+    made = []
+    for name in _KUBE_READ_APIS:
+
+        def read_api(context=None, *, consistency, name=name):
+            made.append((name, context, consistency))
+            return getattr(client_module(), name)(context)
+
+        monkeypatch.setattr(kubernetes_reads, name, read_api)
+    return made
+
+
+@pytest.fixture
+def kube_reads_via_client(monkeypatch):
+    """route_kube_reads() through sky.adaptors.kubernetes."""
+    return route_kube_reads(monkeypatch, lambda: kubernetes_adaptor)

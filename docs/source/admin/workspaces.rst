@@ -297,6 +297,14 @@ For team-c, since it has no workspace set, all CLI or API calls there will use t
 
    See also :ref:`config-sources-and-overrides` for various ways to set configuration.
 
+.. note::
+
+   A :ref:`server-side admin policy <server-side-admin-policy>` can route a request to another workspace by setting ``active_workspace`` in the config it returns. The request then runs in that workspace, and the user sees ``Using workspace '<name>' (source: admin policy)``. A policy cannot grant access: the request is rejected if the user cannot write to the workspace the policy picked.
+
+   A policy cannot move what already exists. A request on an existing cluster, an update of an existing service or pool, and a job attached to a job group, follow the policy only to the workspace the cluster, service, pool or group is in; launches that the jobs or serve controllers issue never move. Otherwise SkyPilot logs a warning and the request stays in its own workspace. A policy that names a workspace that does not exist, or a name that several workspaces share, rejects a request it would move.
+
+   The server picks the user's own workspace before the policy runs. A user who belongs to several workspaces, has not chosen one, and cannot use ``default`` still gets the ambiguous-workspace error on requests that change something, even if the policy would route them. Such a user still needs ``-w`` (or ``--config active_workspace=...``) or ``sky workspace use``.
+
 
 Workspaces in UI
 ----------------
@@ -393,8 +401,10 @@ Service accounts in private workspaces
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 :ref:`Service accounts <service-accounts>` can be added to ``allowed_users`` to
-let automation (CI, scripts, etc.) launch into a private workspace. List the
-service account by its token name, just like a human user:
+let automation (CI, scripts, etc.) launch into a private workspace. Create the
+service account first, then list it by its token name, just like a human user,
+or by its ID (``sa-...``, returned as ``service_account_user_id`` when the token
+is created):
 
 .. code-block:: yaml
 
@@ -405,17 +415,25 @@ service account by its token name, just like a human user:
          - alice@example.com
          - my-service-account        # service account token name
 
+A name grants access to whichever account holds it, including one created
+after the original was deleted. So only an admin can create a service account
+whose name is already listed in a workspace's ``allowed_users``, and no service
+account can be named like a user ID. Listing a name that someone else
+already holds grants them access.
+
 .. important::
 
-   A newly created service account is assigned the **default role**, which is
-   ``admin`` unless you set ``rbac.default_role: user``. **Admins can access
-   every workspace**, so adding an admin service account to ``allowed_users``
-   has no scoping effect.
+   A newly created service account gets the role picked when creating it. If
+   no role is picked, it gets the **default role**, which is ``user`` unless
+   you set :ref:`rbac.default_role <config-yaml-rbac-default-role>`. **Admins
+   can access every workspace**, so adding an admin service account to
+   ``allowed_users`` has no scoping effect.
 
-   To restrict a service account to specific workspaces, first assign it the
-   ``user`` role (in the dashboard's **Users** page under the service accounts
-   tab, or via the ``/service-account-tokens/update-role`` API), then add it to
-   the ``allowed_users`` of the workspaces it should reach.
+   To restrict an admin service account to specific workspaces, first assign
+   it the ``user`` or ``viewer`` role (in the dashboard's **Users** page under
+   the service accounts tab, or via the ``/service-account-tokens/update-role``
+   API), then add it to the ``allowed_users`` of the workspaces it should
+   reach.
 
 Who appears in the user list
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -430,7 +448,9 @@ To keep the list scoped, make every workspace private, including ``default``,
 and add each user only to the workspaces they need. A user whose request does
 not name a workspace then lands in their preferred workspace, or their only
 workspace. A user in several workspaces must pick one with
-``sky workspace use <name>``, or each such request fails as ambiguous.
+``sky workspace use <name>``, or each request that changes something, such
+as a launch, fails as ambiguous. Read requests, such as ``sky status`` and the
+dashboard pages, use the first of those workspaces by name until then.
 A user who is in no workspace and can read none is refused everything. To let
 them still run read requests such as ``sky status``, but not launch, also set
 ``read_access: all`` on ``default``.

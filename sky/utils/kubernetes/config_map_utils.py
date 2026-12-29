@@ -1,10 +1,19 @@
 """Utilities for Kubernetes ConfigMap operations in SkyPilot."""
 import os
+import typing
 
 from sky import sky_logging
 from sky import skypilot_config
+from sky.adaptors import common as adaptors_common
 from sky.adaptors import kubernetes
 from sky.utils import yaml_utils
+
+if typing.TYPE_CHECKING:
+    from sky.provision.kubernetes import reads
+else:
+    # skypilot_config imports this module during `import sky`, before
+    # sky.provision can be imported.
+    reads = adaptors_common.LazyImport('sky.provision.kubernetes.reads')
 
 logger = sky_logging.init_logger(__name__)
 
@@ -57,7 +66,7 @@ def initialize_configmap_sync_on_startup(config_file_path: str) -> None:
 
         # Check if ConfigMap exists
         try:
-            kubernetes.core_api().read_namespaced_config_map(
+            reads.core_api(consistency=reads.FRESH).read_namespaced_config_map(
                 name=configmap_name, namespace=namespace)
             # ConfigMap exists, don't overwrite it
             logger.debug(f'ConfigMap {configmap_name} already exists')

@@ -9,6 +9,7 @@ import ipaddress
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -48,12 +49,14 @@ from sky.utils import env_options
 from sky.utils import rich_utils
 from sky.utils import ux_utils
 from sky.utils import yaml_utils
+from sky.utils.db import sqlalchemy_deps
 from sky.workspaces import constants as workspace_constants
 
 if typing.TYPE_CHECKING:
     import aiohttp
     import pydantic
     import requests
+    import yarl
 
     from sky import dag as dag_lib
     from sky import models
@@ -130,6 +133,8 @@ API_SERVER_CMD = '-m sky.server.server'
 API_SERVER_CLIENT_DIR = pathlib.Path(
     runtime_utils.runtime_tilde_path('~/.sky/api_server/clients'))
 RETRY_COUNT_ON_TIMEOUT = 3
+# Longest error text taken from a failed health check's response body.
+_HEALTH_CHECK_MAX_REASON_LENGTH = 200
 
 # The maximum time to wait for the API server to start, set to a conservative
 # value that unlikely to reach since the server might be just starting slowly
@@ -158,7 +163,8 @@ P = ParamSpec('P')
 
 
 class RequestId(str, Generic[T]):
-    pass
+    # (status code, body) when the server answered a sync call in its response.
+    sync_response: Optional[Tuple[int, Any]] = None
 
 
 ApiVersion = Optional[str]
@@ -188,6 +194,7 @@ class ApiServerStatus(enum.Enum):
 
 @dataclasses.dataclass
 class ApiServerInfo:
+    """What the API server reports in /api/health."""
     status: ApiServerStatus
     api_version: ApiVersion = None
     version: Optional[str] = None
@@ -197,6 +204,7 @@ class ApiServerInfo:
     basic_auth_enabled: bool = False
     error: Optional[str] = None
     latest_version: Optional[str] = None
+    sync_call_max_limit: Optional[int] = None
 
 
 def check_and_print_upgrade_hint(api_server_info: ApiServerInfo,
@@ -387,7 +395,7 @@ def _prepare_authenticated_request_params(
         server_url = get_server_url()
 
     # Prepare headers and URL for service account authentication
-    headers = service_account_auth.get_service_account_headers()
+    headers = service_account_auth.get_service_account_headers(server_url)
     if server_constants.IMPERSONATE_USER_HEADER in headers:
         _check_impersonation_supported(path, server_url)
 
@@ -408,19 +416,208 @@ def _prepare_authenticated_request_params(
     return url, kwargs
 
 
-def _convert_requests_cookies_to_aiohttp(
-        cookie_jar: requests.cookies.RequestsCookieJar) -> Dict[str, str]:
-    """Convert requests cookie jar to aiohttp-compatible dict format."""
-    cookies = {}
-    for cookie in cookie_jar:
-        cookies[cookie.name] = cookie.value
-    return cookies  # type: ignore
+def _cookie_jar_of_sync_client_request(
+    cookie_jar: 'requests.cookies.RequestsCookieJar'
+) -> 'requests.cookies.RequestsCookieJar':
+    """Returns the jar the synchronous client sends one request from.
+
+    `requests` does not look the cookies up in the jar it is given, but in a
+    copy of it (Session.prepare_request). Copying a jar puts its cookies in
+    the jar's iteration order, which is sorted on Python 3.9 and decides the
+    order of same-path cookies in the header. `requests` copies the jar again
+    for every hop of a redirect, and then adds the cookies that the response
+    of the previous hop set (see _add_response_cookies()).
+    """
+    return requests.cookies.merge_cookies(requests.cookies.RequestsCookieJar(),
+                                          cookie_jar)
+
+
+def _cookie_header_of_sync_client(
+        jar_as_sent: 'requests.cookies.RequestsCookieJar',
+        url: str) -> Optional[str]:
+    """Returns the Cookie header the synchronous client sends to the URL.
+
+    This is the lookup `requests` does when it sends a request with the jar:
+    the jar's cookie policy picks the unexpired cookies whose domain and path
+    match the URL, and Secure cookies only for HTTPS. Returns None if no
+    cookie in the jar applies to the URL.
+
+    Args:
+        jar_as_sent: The jar of the request, from
+            _cookie_jar_of_sync_client_request(). The lookup drops its
+            expired cookies.
+        url: The URL the request goes to.
+    """
+    try:
+        prepared_request = requests.Request('GET', url).prepare()
+    except requests.exceptions.RequestException as e:
+        logger.debug(f'Not sending cookies to {redact_url_password(url)}: '
+                     f'{e}')
+        return None
+    return requests.cookies.get_cookie_header(jar_as_sent, prepared_request)
+
+
+# The response statuses that aiohttp and `requests` follow as a redirect.
+_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+
+
+class _SetCookieHeaders:
+    """The part of a response that http.cookiejar reads: its headers."""
+
+    def __init__(self, headers: Any) -> None:
+        self._headers = headers
+
+    def info(self) -> '_SetCookieHeaders':
+        return self
+
+    def get_all(self, name: str, default: Any = None) -> Any:
+        return self._headers.getall(name, default)
+
+
+def _add_response_cookies(jar_as_sent: 'requests.cookies.RequestsCookieJar',
+                          url: str, response_headers: Any) -> None:
+    """Adds the cookies that a response sets to the jar of the request.
+
+    `requests` does this with the response of each redirect hop
+    (Session.resolve_redirects), so a cookie set by a redirect is sent on the
+    next hop if its scope allows. The jar's cookie policy decides which
+    cookies the response at `url` may set.
+    """
+    try:
+        prepared_request = requests.Request('GET', url).prepare()
+    except requests.exceptions.RequestException as e:
+        logger.debug('Not taking cookies from the response of '
+                     f'{redact_url_password(url)}: {e}')
+        return
+    # http.cookiejar is typed for urllib's own request and response. It only
+    # uses the response's info().get_all() and the request interface that
+    # `requests` adapts with MockRequest (requests.cookies).
+    jar_as_sent.extract_cookies(
+        typing.cast(Any, _SetCookieHeaders(response_headers)),
+        typing.cast(Any, requests.cookies.MockRequest(prepared_request)))
+
+
+def _credentials_per_hop_middleware(
+    url: str,
+    cookie_jar: Optional['requests.cookies.RequestsCookieJar'],
+    keep_first_cookie_header: bool = False
+) -> Callable[['aiohttp.ClientRequest', Any], Any]:
+    """Returns an aiohttp client middleware that scopes credentials per hop.
+
+    aiohttp calls a client middleware for each request it sends, which
+    includes every hop of a redirect. For each of them, this middleware:
+
+    - Sends the cookies of `cookie_jar` the way the synchronous client does.
+      The Cookie header is what the jar's cookie policy gives for the URL of
+      that hop, and nothing else. The jar is deliberately not passed to
+      aiohttp as `cookies`: that is a plain name-to-value mapping, so it has
+      no domain, path, Secure flag or expiry, and depending on the aiohttp
+      version it is sent on to the target of a redirect.
+    - Adds the cookies that the response of a hop sets to the cookies of the
+      following hops, as the synchronous client does.
+    - Applies the cookie policy to the URL the synchronous client would
+      apply it to. That is the URL as given for the first request, and for
+      a hop of a redirect the Location header resolved against the previous
+      one, which keeps a `user:password@` part across a relative redirect.
+    - Removes the Authorization header from a hop that leaves the origin of
+      the first request (another scheme, host or port). aiohttp does this
+      itself when it follows a redirect, so this only matters if something
+      adds the header again.
+
+    Args:
+        url: The URL of the first request, as the synchronous client would be
+            given it.
+        cookie_jar: The cookie jar to send cookies from. If None, the Cookie
+            header is left as it is.
+        keep_first_cookie_header: The caller set a Cookie header itself. As
+            in the synchronous client, the jar then adds nothing to the first
+            request. Hops of a redirect get the jar's cookies.
+    """
+    first_hop_url: Optional['yarl.URL'] = None
+    jar_as_sent: Optional['requests.cookies.RequestsCookieJar'] = None
+    # Set once a response was a redirect: the URL `requests` would request
+    # next, which is where it applies the cookie policy.
+    redirect_url: Optional[str] = None
+
+    def is_redirect_target(request_url: 'yarl.URL') -> bool:
+        """Whether the request is the hop that redirect_url describes."""
+        if redirect_url is None:
+            return False
+        try:
+            # aiohttp requests the URL without `user:password@` and fragment.
+            # request_url is a yarl.URL; build the other one from its type,
+            # so that yarl is not imported here.
+            expected = type(request_url)(redirect_url).with_user(None)
+        except (TypeError, ValueError):
+            return False
+        return expected.with_fragment(None) == request_url.with_fragment(None)
+
+    async def middleware(request: 'aiohttp.ClientRequest',
+                         handler: Any) -> 'aiohttp.ClientResponse':
+        nonlocal first_hop_url, jar_as_sent, redirect_url
+        # aiohttp removes `user:password@` from the URL it requests. The
+        # synchronous client applies the cookie policy to the URL as it was
+        # given, and to the redirect targets it derives from it.
+        if is_redirect_target(request.url):
+            assert redirect_url is not None
+            is_first_hop = False
+            policy_url = redirect_url
+        elif first_hop_url is None or request.url == first_hop_url:
+            # The first request, or the same request sent again: a caller
+            # that retries sends the request through this middleware again.
+            # Start from the jar of the caller, with no redirect pending.
+            first_hop_url = request.url
+            is_first_hop = True
+            policy_url = url
+            redirect_url = None
+            jar_as_sent = (None if cookie_jar is None else
+                           _cookie_jar_of_sync_client_request(cookie_jar))
+        else:
+            is_first_hop = False
+            policy_url = str(request.url)
+
+        if jar_as_sent is not None and not (is_first_hop and
+                                            keep_first_cookie_header):
+            cookie_header = _cookie_header_of_sync_client(
+                jar_as_sent, policy_url)
+            request.headers.popall('Cookie', None)
+            if cookie_header is not None:
+                request.headers['Cookie'] = cookie_header
+
+        # Set by the first request, which always takes the branch above.
+        assert first_hop_url is not None
+        if request.url.origin() != first_hop_url.origin():
+            request.headers.popall('Authorization', None)
+
+        response = await handler(request)
+        if jar_as_sent is not None:
+            # As `requests` does for the next hop: a new copy of the jar,
+            # then the cookies of this response.
+            jar_as_sent = _cookie_jar_of_sync_client_request(jar_as_sent)
+            _add_response_cookies(jar_as_sent, policy_url, response.headers)
+        redirect_url = None
+        # aiohttp takes the target of a redirect from Location, or else from
+        # the URI header.
+        location = (response.headers.get('Location') or
+                    response.headers.get('URI'))
+        if response.status in _REDIRECT_STATUSES and location:
+            try:
+                redirect_url = urllib.parse.urljoin(policy_url, location)
+            except ValueError as e:
+                # Only the cookie policy needs this URL. Whether and how the
+                # redirect is followed is up to aiohttp and the caller.
+                logger.debug('Could not resolve the redirect target of '
+                             f'{redact_url_password(policy_url)}: {e}')
+        return response
+
+    return middleware
 
 
 def make_authenticated_request(method: str,
                                path: str,
                                server_url: Optional[str] = None,
                                retry: bool = True,
+                               sync_call: bool = False,
                                **kwargs) -> 'requests.Response':
     """Make an authenticated HTTP request to the API server.
 
@@ -432,6 +629,8 @@ def make_authenticated_request(method: str,
         path: API path (e.g., '/api/v1/status')
         server_url: Server URL, defaults to configured server
         retry: Whether to retry on transient errors
+        sync_call: Whether the server may answer with the request's result
+            in the response; see rest.request_without_retry.
         **kwargs: Additional arguments to pass to requests
 
     Returns:
@@ -442,10 +641,13 @@ def make_authenticated_request(method: str,
 
     # Make the request
     if retry:
-        return rest.request(method, url, **kwargs)
+        return rest.request(method, url, sync_call=sync_call, **kwargs)
     else:
         assert method == 'GET', 'Only GET requests can be done without retry'
-        return rest.request_without_retry(method, url, **kwargs)
+        return rest.request_without_retry(method,
+                                          url,
+                                          sync_call=sync_call,
+                                          **kwargs)
 
 
 async def make_authenticated_request_async(
@@ -485,11 +687,24 @@ async def make_authenticated_request_async(
     url, kwargs = _prepare_authenticated_request_params(path, server_url,
                                                         **kwargs)
 
-    # Convert cookies to aiohttp format if needed
-    if 'cookies' in kwargs and isinstance(kwargs['cookies'],
-                                          requests.cookies.RequestsCookieJar):
-        kwargs['cookies'] = _convert_requests_cookies_to_aiohttp(
-            kwargs['cookies'])
+    # A cookie jar is not passed to aiohttp: a middleware sends its cookies
+    # per hop instead, see _credentials_per_hop_middleware(). Cookies the
+    # caller passes in another form are left to aiohttp, as before.
+    cookie_jar = None
+    if isinstance(kwargs.get('cookies'), requests.cookies.RequestsCookieJar):
+        cookie_jar = kwargs.pop('cookies')
+    caller_set_cookie_header = any(
+        name.lower() == 'cookie' for name in kwargs['headers'])
+    middlewares = kwargs.get('middlewares')
+    if middlewares is None:
+        # aiohttp uses per-request middlewares in place of the session's own,
+        # so keep the session's in front of ours.
+        middlewares = getattr(session, '_middlewares', ())
+        if not isinstance(middlewares, (tuple, list)):
+            middlewares = ()
+    kwargs['middlewares'] = (*middlewares,
+                             _credentials_per_hop_middleware(
+                                 url, cookie_jar, caller_set_cookie_header))
 
     # Convert params to strings for aiohttp compatibility
     if 'params' in kwargs and kwargs['params'] is not None:
@@ -511,6 +726,20 @@ async def make_authenticated_request_async(
                                                       **kwargs)
 
 
+# A URL scheme at the start of an endpoint (RFC 3986), e.g. `https://`.
+_URL_SCHEME_RE = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*://')
+
+
+def add_default_scheme(endpoint: str) -> str:
+    """Returns the endpoint with https:// added if it has no scheme.
+
+    An empty endpoint is returned as-is.
+    """
+    if not endpoint or _URL_SCHEME_RE.match(endpoint):
+        return endpoint
+    return f'https://{endpoint}'
+
+
 @annotations.lru_cache(scope='global')
 def get_server_url(host: Optional[str] = None) -> str:
     endpoint = get_default_server_url()
@@ -526,7 +755,7 @@ def get_server_url(host: Optional[str] = None) -> str:
     url = os.environ.get(
         constants.SKY_API_SERVER_URL_ENV_VAR,
         skypilot_config.get_nested(('api_server', 'endpoint'), endpoint))
-    return url.rstrip('/')
+    return add_default_scheme(url).rstrip('/')
 
 
 # Shown in place of a basic-auth password when a server URL is printed for
@@ -557,9 +786,10 @@ def redact_url_password(url: str) -> str:
         # when it is read, so keep that read inside the guard too.
         port = parsed.port
     except ValueError:
-        # Not something urlsplit can make sense of; leave it untouched rather
-        # than risk mangling it.
-        return url
+        # Not something urlsplit can make sense of (e.g. a bad port); still
+        # mask a password found between '://' and the last '@' of the
+        # authority.
+        return _hide_url_password(url, url)
 
     # urlsplit strips the brackets off an IPv6 literal, so add them back when
     # rebuilding the authority or the ':port' becomes ambiguous.
@@ -571,6 +801,57 @@ def redact_url_password(url: str) -> str:
         netloc += f':{port}'
     return urllib.parse.urlunsplit(
         (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def _split_userinfo(url: str) -> Optional[Tuple[str, str, str]]:
+    """Splits a URL into (text before, userinfo, text after the '@').
+
+    Uses plain string operations so that it also works on URLs urlsplit
+    rejects. Returns None if the URL has no userinfo.
+    """
+    scheme, sep, after_scheme = url.partition('://')
+    if not sep:
+        return None
+    end = len(after_scheme)
+    for char in '/?#':
+        index = after_scheme.find(char)
+        if index != -1:
+            end = min(end, index)
+    userinfo, at, host = after_scheme[:end].rpartition('@')
+    if not at:
+        return None
+    return f'{scheme}://', userinfo, f'{host}{after_scheme[end:]}'
+
+
+def _hide_url_password(text: str, url: str) -> str:
+    """Masks the basic-auth password of `url` wherever it appears in `text`,
+    e.g. in an error message that quotes the URL."""
+    parts = _split_userinfo(url)
+    if parts is None:
+        return text
+    password = parts[1].partition(':')[2]
+    if not password:
+        return text
+    for secret in (password, urllib.parse.unquote(password)):
+        text = text.replace(f':{secret}@', f':{_REDACTED_PASSWORD}@')
+    return text
+
+
+def _health_check_command(url: str) -> str:
+    """Returns a curl command that checks the server's health.
+
+    A basic-auth password in the URL is left out: `curl -u` prompts for it.
+    A username that curl would misread or that has control characters is
+    left out too.
+    """
+    parts = _split_userinfo(url)
+    if parts is None or ':' not in parts[1]:
+        return f'curl {url}/api/health'
+    before, userinfo, after = parts
+    user = urllib.parse.unquote(userinfo.partition(':')[0])
+    if ':' in user or not user.isprintable():
+        return f'curl {before}{after}/api/health'
+    return f'curl -u {shlex.quote(user)} {before}{after}/api/health'
 
 
 # Wildcard bind addresses (0.0.0.0 / ::) are valid to *bind* but are not
@@ -633,7 +914,117 @@ def _handle_non_200_server_status(
                                      error=body.get('message', ''))
         except requests.JSONDecodeError:
             pass
-    return ApiServerInfo(status=ApiServerStatus.UNHEALTHY)
+    return ApiServerInfo(status=ApiServerStatus.UNHEALTHY,
+                         error=_http_error_reason(response))
+
+
+def _printable_reason(text: str) -> str:
+    """Returns the text if it is one short line with no control characters."""
+    text = text.strip()
+    if (not text.isprintable() or text.startswith('<') or
+            len(text) > _HEALTH_CHECK_MAX_REASON_LENGTH):
+        return ''
+    return text
+
+
+def _http_error_reason(response: 'requests.Response') -> str:
+    """Returns the status code and, if short, the reason the server gave."""
+    reason = ''
+    try:
+        body = response.json()
+        if isinstance(body, dict) and isinstance(body.get('detail'), str):
+            reason = body['detail']
+    except ValueError:
+        reason = rest.handle_response_text(response)
+    reason = (_printable_reason(reason) or
+              _printable_reason(response.reason or ''))
+    if not reason:
+        return f'HTTP {response.status_code}'
+    return f'HTTP {response.status_code}: {reason}'
+
+
+def _request_error_reason(e: Exception) -> str:
+    # requests wraps urllib3's MaxRetryError, whose `reason` is the error that
+    # actually happened, e.g. a refused connection or a connect timeout. The
+    # last argument of that error is its message.
+    cause = e.args[0] if e.args else None
+    reason = getattr(cause, 'reason', None)
+    if (isinstance(reason, Exception) and reason.args and
+            isinstance(reason.args[-1], str)):
+        return reason.args[-1]
+    # A cut-off response wraps urllib3's ProtocolError, whose first argument
+    # is its message.
+    if (isinstance(e, (requests.exceptions.ChunkedEncodingError,
+                       requests.exceptions.ContentDecodingError)) and
+            reason is None and isinstance(cause, Exception) and cause.args and
+            isinstance(cause.args[0], str)):
+        return cause.args[0]
+    return str(reason or e)
+
+
+class HealthCheckRequestError(RuntimeError):
+    """A health check request that retrying cannot fix, e.g. a malformed
+    header or URL. It is not a RequestException, so it is not retried."""
+
+
+def _send_health_check(server_url: str) -> 'requests.Response':
+    """Sends one health check.
+
+    Raises HTTPError for a 4xx or 5xx response, and HealthCheckRequestError
+    for a request that failed for a reason a retry cannot fix. A 503 is
+    retried by rest.request first, and raises
+    ServerTemporarilyUnavailableError if the server stays unavailable.
+
+    Error messages carry neither the URL password nor the API token, since
+    the retry loop logs them.
+    """
+    try:
+        response = make_authenticated_request('GET',
+                                              '/api/health',
+                                              server_url=server_url,
+                                              timeout=2.5)
+    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
+            requests.exceptions.ChunkedEncodingError,
+            requests.exceptions.ContentDecodingError) as e:
+        # The server could not be reached, did not answer in time, or its
+        # response was cut off: a later request may succeed.
+        message = _hide_url_password(str(e), server_url)
+        if message != str(e):
+            raise type(e)(message) from None
+        raise
+    except requests.exceptions.InvalidHeader:
+        # requests puts the header value, e.g. the API token, in the message.
+        raise HealthCheckRequestError(
+            'invalid request header (check the API token)') from None
+    except requests.exceptions.RequestException as e:
+        # Some errors quote the whole URL, password included.
+        raise HealthCheckRequestError(_hide_url_password(str(e),
+                                                         server_url)) from None
+    try:
+        response.raise_for_status()
+    except requests.exceptions.HTTPError:
+        # requests' message has the URL and the server's reason phrase.
+        raise requests.exceptions.HTTPError(f'HTTP {response.status_code}',
+                                            response=response) from None
+    return response
+
+
+@rest.retry_transient_errors()
+def _send_remote_health_check(server_url: str) -> 'requests.Response':
+    return _send_health_check(server_url)
+
+
+def _send_local_health_check(server_url: str) -> 'requests.Response':
+    # Only timeouts are retried: a local server that refuses the connection or
+    # returns an error is reported at once, so the caller can start it.
+    attempt = 1
+    while True:
+        try:
+            return _send_health_check(server_url)
+        except requests.exceptions.Timeout:
+            if attempt >= RETRY_COUNT_ON_TIMEOUT:
+                raise
+            attempt += 1
 
 
 @cachetools.cached(cache=cachetools.TTLCache(maxsize=10,
@@ -641,33 +1032,54 @@ def _handle_non_200_server_status(
                                              timer=time.time),
                    lock=threading.RLock())
 def get_api_server_status_response(
-        endpoint: Optional[str] = None) -> Optional['requests.Response']:
+        endpoint: Optional[str] = None) -> Union['requests.Response', str]:
+    """Sends the health check request to the API server.
+
+    For a remote server, connection errors, timeouts, cut-off responses and
+    5xx responses are retried as transient errors (see
+    rest.retry_transient_errors). For a local server, only timeouts are
+    retried.
+
+    Returns:
+        The response, or a string describing why no response was received.
+
+    Raises:
+        HealthCheckRequestError, ChunkedEncodingError, ContentDecodingError:
+            for a local server, if the request failed for a reason that does
+            not mean the server is down.
+    """
     # Cache the response to set the api version across multiple threads.
     # Refer to https://github.com/skypilot-org/skypilot/issues/8879
-    time_out_try_count = 1
     server_url = endpoint if endpoint is not None else get_server_url()
-    while time_out_try_count <= RETRY_COUNT_ON_TIMEOUT:
-        try:
-            return make_authenticated_request('GET',
-                                              '/api/health',
-                                              server_url=server_url,
-                                              timeout=2.5)
-        except requests.exceptions.Timeout:
-            if time_out_try_count == RETRY_COUNT_ON_TIMEOUT:
-                return None
-            time_out_try_count += 1
-            continue
-        except requests.exceptions.ConnectionError:
-            return None
-    return None
+    if is_api_server_local(server_url):
+        send = _send_local_health_check
+    else:
+        send = _send_remote_health_check
+    try:
+        return send(server_url)
+    except requests.exceptions.HTTPError as e:
+        if e.response is None:
+            raise
+        return e.response
+    except requests.exceptions.Timeout as e:
+        return f'health check timed out: {_request_error_reason(e)}'
+    except requests.exceptions.ConnectionError as e:
+        return _request_error_reason(e)
+    except (HealthCheckRequestError, requests.exceptions.ChunkedEncodingError,
+            requests.exceptions.ContentDecodingError) as e:
+        # A local server is started when it looks down, so an error that does
+        # not say the server is down is raised instead.
+        if send is _send_local_health_check:
+            raise
+        return _request_error_reason(e)
 
 
 def get_api_server_status(endpoint: Optional[str] = None) -> ApiServerInfo:
     """Retrieve the status of the API server.
 
     This function checks the health of the API server by sending a request
-    to the server's health endpoint. It retries the connection a specified
-    number of times in case of a timeout.
+    to the server's health endpoint, retrying transient errors (see
+    get_api_server_status_response).
 
     As a side effect, this function will set the remote api version and
     remote version to this thread's context vars (will not set to the
@@ -683,8 +1095,9 @@ def get_api_server_status(endpoint: Optional[str] = None) -> ApiServerInfo:
         or VERSION_MISMATCH.
     """
     response = get_api_server_status_response(endpoint)
-    if response is None:
-        return ApiServerInfo(status=ApiServerStatus.UNHEALTHY)
+    if isinstance(response, str):
+        logger.debug(f'Health check failed: {response}')
+        return ApiServerInfo(status=ApiServerStatus.UNHEALTHY, error=response)
 
     logger.debug(f'Health check status: {response.status_code}')
 
@@ -701,6 +1114,8 @@ def get_api_server_status(endpoint: Optional[str] = None) -> ApiServerInfo:
         commit = result.get('commit')
         user = result.get('user')
         latest_version = result.get('latest_version')
+        sync_call_max_limit = result.get('sync_call_max_limit')
+        rest.set_sync_call_max_limit(sync_call_max_limit)
         # Cache basic_auth_enabled and set client user hash on the
         # client-side usage singleton.
         global basic_auth_enabled, client_user_hash
@@ -716,7 +1131,8 @@ def get_api_server_status(endpoint: Optional[str] = None) -> ApiServerInfo:
                                     commit=commit,
                                     user=user,
                                     basic_auth_enabled=basic_auth_enabled,
-                                    latest_version=latest_version)
+                                    latest_version=latest_version,
+                                    sync_call_max_limit=sync_call_max_limit)
         if api_version is None or version is None or commit is None:
             server_url = endpoint if endpoint is not None else get_server_url()
             logger.warning(f'API server response missing '
@@ -751,13 +1167,26 @@ def get_api_server_status(endpoint: Optional[str] = None) -> ApiServerInfo:
         set_api_cookie_jar(cookies, create_if_not_exists=True)
         return server_info
     except (requests.JSONDecodeError, AttributeError) as e:
-        # Try to check if we got redirected to a login page.
-        for prev_response in response.history:
-            logger.debug(f'Previous response: {prev_response.url}')
+        # Try to check if we got redirected to a login page. The final URL
+        # counts too: an auth proxy that redirects straight to its login page
+        # (e.g. Cloudflare Access) only shows the login URL there.
+        def _without_query(url: str) -> str:
+            return url.split('?', 1)[0].split('#', 1)[0]
+
+        redirect_chain = [r.url for r in response.history]
+        if redirect_chain:
+            # Only the host and path of the final URL: unlike a hop, it is an
+            # arbitrary page whose query says nothing about auth.
+            redirect_chain.append(_without_query(response.url))
+        for url in redirect_chain:
+            # Queries, fragments and userinfo may carry credentials; keep them
+            # out of the logs.
+            safe_url = redact_url_password(_without_query(url))
+            logger.debug(f'Redirect chain URL: {safe_url}')
             # Heuristic: check if the url looks like a login page or
             # oauth flow.
-            if any(key in prev_response.url for key in ['login', 'oauth2']):
-                logger.debug(f'URL {prev_response.url} looks like '
+            if any(key in url for key in ['login', 'oauth2']):
+                logger.debug(f'URL {safe_url} looks like '
                              'a login page or oauth flow, so try to '
                              'get the cookie.')
                 return ApiServerInfo(status=ApiServerStatus.NEEDS_AUTH)
@@ -849,6 +1278,12 @@ def raise_if_rejected_synchronously(response: 'requests.Response') -> None:
 
 
 def get_request_id(response: 'requests.Response') -> RequestId[T]:
+    if rest.is_sync_response(response) and response.status_code in (200, 500):
+        body = response.json()
+        payload = body if response.status_code == 200 else body['detail']
+        sync_request_id: RequestId[T] = RequestId[T](payload['request_id'])
+        sync_request_id.sync_response = (response.status_code, body)
+        return sync_request_id
     handle_request_error(response)
     request_id = response.headers.get('X-Skypilot-Request-ID')
     if request_id is None:
@@ -928,6 +1363,9 @@ def _start_api_server(deploy: bool = False,
                       metrics_port: Optional[int] = None,
                       enable_basic_auth: bool = False):
     """Starts a SkyPilot API server locally."""
+    # Local API server needs the DB/ORM stack. Fail with the install hint
+    # before spawning a process that would crash without it.
+    sqlalchemy_deps.require_server_dependencies()
     check_local_api_server_enabled_or_raise()
     server_url = get_server_url(host)
     assert server_url in get_available_local_api_server_urls(), (
@@ -975,6 +1413,11 @@ def _start_api_server(deploy: bool = False,
         args += [f'--port={get_local_api_server_port()}']
         if metrics_port is not None:
             args += [f'--metrics-port={metrics_port}']
+
+        warn_env = dict(os.environ)
+        if enable_basic_auth:
+            warn_env[constants.ENV_VAR_ENABLE_BASIC_AUTH] = 'true'
+        warn_if_auth_on_local_only(deploy, host, warn_env)
 
         if foreground:
             # Replaces the current process with the API server
@@ -1129,7 +1572,9 @@ def check_server_healthy(
             raise exceptions.APIVersionMismatchError(msg)
     elif api_server_status == ApiServerStatus.UNHEALTHY:
         with ux_utils.print_exception_no_traceback():
-            raise exceptions.ApiServerConnectionError(endpoint)
+            raise exceptions.ApiServerConnectionError(
+                redact_url_password(endpoint), api_server_info.error,
+                _health_check_command(endpoint))
 
     # If the user ran pip upgrade, but the server wasn't restarted, warn them.
     # We check this using the info from /api/health, rather than in the
@@ -1190,7 +1635,7 @@ def check_server_healthy_or_start_fn(deploy: bool = False,
         if api_server_status == ApiServerStatus.NEEDS_AUTH:
             with ux_utils.print_exception_no_traceback():
                 raise exceptions.ApiServerAuthenticationError(endpoint)
-    except exceptions.ApiServerConnectionError as exc:
+    except exceptions.ApiServerConnectionError:
         # Surface the error instead of starting a local server when the
         # endpoint is remote, or when running inside the API server
         # (consolidation-mode jobs/serve controllers, request handlers,
@@ -1205,7 +1650,7 @@ def check_server_healthy_or_start_fn(deploy: bool = False,
         # and not on consolidation mode.
         if not is_api_server_local(endpoint) or is_running_in_api_server():
             with ux_utils.print_exception_no_traceback():
-                raise exceptions.ApiServerConnectionError(endpoint) from exc
+                raise
         # Fail early (before taking the creation lock) if silently starting
         # a local API server is disabled on this machine.
         check_local_api_server_enabled_or_raise()
@@ -1272,6 +1717,26 @@ def mount_containment_enforced(deploy: bool, host: str) -> bool:
         return True
 
 
+def warn_if_auth_on_local_only(deploy: bool, host: str, env: Dict[str,
+                                                                  str]) -> None:
+    """Warn that a local-only server skips the auth it was started with.
+
+    Such a server trusts loopback callers (see `is_trusted_local_request`).
+    """
+    # Auth plugins that replace the basic auth middleware keep this env var on
+    # and also trust loopback callers.
+    basic_auth = env.get(constants.ENV_VAR_ENABLE_BASIC_AUTH,
+                         'false').lower() == 'true'
+    oauth2 = env.get(server_constants.OAUTH2_PROXY_ENABLED_ENV_VAR,
+                     'false') == 'true'
+    if (basic_auth or oauth2) and not mount_containment_enforced(deploy, host):
+        logger.warning(
+            'Authentication is enabled, but this API server runs without '
+            '--deploy on a loopback address, so connections from this host '
+            'skip authentication. Start the API server with --deploy to '
+            'require authentication for them.')
+
+
 def set_mount_containment_enforced(enforced: bool) -> None:
     """Record the enforce decision in the process env for workers to inherit."""
     os.environ[constants.ENV_VAR_ENFORCE_MOUNT_CONTAINMENT] = ('1' if enforced
@@ -1298,6 +1763,7 @@ def should_enforce_mount_containment() -> bool:
     Reads the server-set flag (see ``set_mount_containment_enforced``). Unset
     defaults to enforce (fail closed).
     """
+    # sky.data.storage_utils.is_server_staged() reads the same flag.
     return os.environ.get(constants.ENV_VAR_ENFORCE_MOUNT_CONTAINMENT,
                           '1') != '0'
 
@@ -1506,7 +1972,11 @@ def reload_for_new_request(client_entrypoint: Optional[str],
                            using_remote_api_server: bool,
                            user: 'models.User',
                            request_id: str,
-                           sync_refresh: bool = False) -> None:
+                           sync_refresh: bool = False,
+                           request_name: Optional[str] = None,
+                           client_version: Optional[str] = None,
+                           request_path: Optional[str] = None,
+                           resume_state: Optional[str] = None) -> None:
     """Reload modules, global variables, and usage message for a new request.
 
     Must be called within the request's context.
@@ -1514,6 +1984,7 @@ def reload_for_new_request(client_entrypoint: Optional[str],
     Args:
         sync_refresh: Passed to annotations.clear_request_level_cache; True
             when the request shares its process with concurrent requests.
+        resume_state: The state a paused run of this request left, if any.
     """
     # This should be called first to make sure the logger is up-to-date. A
     # process shared with concurrent requests keeps its one handler, whose
@@ -1534,6 +2005,10 @@ def reload_for_new_request(client_entrypoint: Optional[str],
         using_remote_api_server=using_remote_api_server,
         user=user,
         request_id=request_id,
+        request_name=request_name,
+        client_version=client_version,
+        request_path=request_path,
+        resume_state=resume_state,
     )
 
     # Clear cache should be called before reload_logger and usage reset,

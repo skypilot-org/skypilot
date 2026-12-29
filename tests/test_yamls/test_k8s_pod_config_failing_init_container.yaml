@@ -1,0 +1,16 @@
+resources:
+  infra: kubernetes
+
+config:
+  kubernetes:
+    pod_config:
+      spec:
+        initContainers:
+          # Runs past the grace window after which a launch pauses on a slow
+          # pod start (60s), so the pod fails while the launch is paused.
+          - name: slow-then-fail
+            image: busybox:latest
+            command: ["sh", "-c", "sleep 120; exit 1"]
+
+run: |
+  echo "unreachable: the init container never succeeds"

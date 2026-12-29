@@ -24,9 +24,11 @@ from sky.adaptors import coreweave
 from sky.adaptors import huggingface
 from sky.adaptors import vastdata
 from sky.clouds import cloud as sky_cloud
+from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.skylet import constants
 from sky.utils import annotations
 from sky.utils import common_utils
+from sky.utils import context as context_lib
 from sky.utils import registry
 from sky.utils import rich_utils
 from sky.utils import subprocess_utils
@@ -40,6 +42,7 @@ STORAGE_ONLY_CLOUDS = (cloudflare.NAME, coreweave.NAME, vastdata.NAME,
 logger = sky_logging.init_logger(__name__)
 
 _ANSI_RE = re.compile(r'\x1b\[[0-9;]*m')
+_KUBERNETES_REPR = repr(sky_clouds.Kubernetes())
 
 
 def _is_storage_only(cloud_name: str) -> bool:
@@ -106,6 +109,50 @@ def _build_check_results(
     return out
 
 
+def _check_kubernetes_contexts(
+        contexts: Set[str],
+        workspace: str) -> Tuple[bool, Optional[Union[str, Dict[str, str]]]]:
+    """Checks the allowed Kubernetes contexts in `contexts`.
+
+    Allowed contexts with no cached result in `workspace` are checked too.
+    Kubernetes is usable if any checked context is, or any other allowed
+    context is cached as enabled.
+    """
+    try:
+        allowed = sky_clouds.Kubernetes.existing_allowed_contexts()
+    except ImportError:
+        allowed = []
+    if not allowed:
+        # The full check reports why no context can be checked.
+        return sky_clouds.Kubernetes.check_contexts_compute_credentials(None)
+    try:
+        cached = global_user_state.get_cached_check_results(workspace).get(
+            _KUBERNETES_REPR, {})
+    except Exception as e:  # pylint: disable=broad-except
+        # With no cached results, every allowed context is checked.
+        logger.warning(f'Failed to read cached check results: {e}')
+        cached = {}
+    to_check = [c for c in allowed if c in contexts or c not in cached]
+    ok, reason = sky_clouds.Kubernetes.check_contexts_compute_credentials(
+        to_check)
+    if not isinstance(reason, dict):
+        return ok, reason
+    return ok or any(cached[c].get('enabled')
+                     for c in allowed
+                     if c not in contexts and c in cached), reason
+
+
+# Stored in place of the allowed_clouds a scoped run could not record. Not a
+# cloud name, so it differs from every config, `[]` included.
+_STALE_ALLOWED_CLOUDS = ['<stale>']
+
+
+def _same_cloud_names(a: List[str], b: List[str]) -> bool:
+    # A check stores canonical names ('AWS'); the config may spell them in any
+    # case ('aws').
+    return sorted(c.lower() for c in a) == sorted(c.lower() for c in b)
+
+
 def _get_workspace_allowed_clouds(workspace: str) -> List[str]:
     # Use allowed_clouds from config if it exists, otherwise check all
     # clouds. Also validate names with get_cloud_tuple.
@@ -162,16 +209,26 @@ def check_capabilities(
     capabilities: Optional[List[sky_cloud.CloudCapability]] = None,
     workspace: Optional[str] = None,
     persist: bool = True,
+    kubernetes_contexts: Optional[Iterable[str]] = None,
 ) -> Dict[str, Dict[str, List[sky_cloud.CloudCapability]]]:
     """Checks the clouds' credentials and caches the result per workspace.
 
     With `persist=False` the result is only returned: the workspace's cached
     rows are left alone, so `workspace` only needs to be readable by the
     caller rather than writable.
+
+    With `kubernetes_contexts` (requires `clouds`), Kubernetes checks only the
+    allowed contexts in it, plus allowed contexts with no cached result. The
+    other allowed contexts keep their cached results and count toward whether
+    Kubernetes is enabled.
     """
     # pylint: disable=import-outside-toplevel
     from sky.workspaces import core
 
+    if kubernetes_contexts is not None and clouds is None:
+        raise ValueError('kubernetes_contexts requires clouds.')
+    contexts_to_check: Optional[Set[str]] = (None if kubernetes_contexts is None
+                                             else set(kubernetes_contexts))
     echo = (lambda *_args, **_kwargs: None
            ) if quiet else lambda *args, **kwargs: click.echo(
                *args, **kwargs, color=True)
@@ -227,7 +284,13 @@ def check_capabilities(
                 # local_active_workspace_ctx is thread-local.
                 _, cloud = cloud_tuple
                 try:
-                    ok, reason = cloud.check_credentials(capability)
+                    if (contexts_to_check is not None and
+                            cloud_tuple[0] == _KUBERNETES_REPR and
+                            capability == sky_cloud.CloudCapability.COMPUTE):
+                        ok, reason = _check_kubernetes_contexts(
+                            contexts_to_check, current_workspace_name)
+                    else:
+                        ok, reason = cloud.check_credentials(capability)
                 except exceptions.NotSupportedError:
                     return None
                 except Exception:  # pylint: disable=broad-except
@@ -310,9 +373,18 @@ def check_capabilities(
             c for c in config_allowed_cloud_names
             if c not in workspace_disabled_clouds
         ]
-        if persist:
-            global_user_state.set_allowed_clouds(
-                [c for c in config_allowed_cloud_names], current_workspace_name)
+        # Only a run over every cloud and capability may record the config it
+        # saw: a narrower one would cancel the refresh a config change is due.
+        records_allowed_clouds = (persist and clouds is None and
+                                  set(capabilities) == set(
+                                      sky_cloud.ALL_CAPABILITIES))
+        if (persist and not records_allowed_clouds and not _same_cloud_names(
+                global_user_state.get_allowed_clouds(current_workspace_name),
+                config_allowed_cloud_names)):
+            # A scoped run still prunes the cached clouds to this config, so
+            # forget the old one: changing the config back must refresh too.
+            global_user_state.set_allowed_clouds(_STALE_ALLOWED_CLOUDS,
+                                                 current_workspace_name)
 
         # Use disallowed_cloud_names for logging the clouds that will be
         # disabled because they are not included in allowed_clouds in
@@ -407,6 +479,12 @@ def check_capabilities(
                     current_workspace_name)
             all_enabled_clouds = all_enabled_clouds.union(
                 enabled_clouds_for_capability)
+
+        # Record the config only after the cached clouds follow it, or a read
+        # meanwhile (or after a failed check) skips the refresh it still needs.
+        if records_allowed_clouds:
+            global_user_state.set_allowed_clouds(
+                list(config_allowed_cloud_names), current_workspace_name)
 
         # Persist the per-(cloud, context) status so downstream consumers
         # (dashboard endpoints, plugins, etc.) can read it without
@@ -545,6 +623,7 @@ def check(
     clouds: Optional[Iterable[str]] = None,
     workspace: Optional[str] = None,
     workspace_ref: Optional[str] = None,
+    kubernetes_contexts: Optional[Iterable[str]] = None,
 ) -> Dict[str, Dict[str, List[str]]]:
     if workspace is not None:
         # Import here to avoid circular import:
@@ -554,9 +633,13 @@ def check(
             common_utils.get_current_user(),
             workspace,
             workspace_ref=workspace_ref)
-    capabilities_result = check_capabilities(quiet, verbose, clouds,
-                                             sky_cloud.ALL_CAPABILITIES,
-                                             workspace)
+    capabilities_result = check_capabilities(
+        quiet,
+        verbose,
+        clouds,
+        sky_cloud.ALL_CAPABILITIES,
+        workspace,
+        kubernetes_contexts=kubernetes_contexts)
     # Convert CloudCapability enums to strings for JSON serialization.
     result: Dict[str, Dict[str, List[str]]] = {}
     for ws_name, clouds_with_caps in capabilities_result.items():
@@ -655,11 +738,11 @@ def _unstored_enabled_cloud_names(workspace: str,
         return ()
 
 
-# One plain dict per request: it holds state rather than a recomputable result,
-# so nothing may expire or evict an entry before the request ends.
-@annotations.lru_cache(scope='request', maxsize=1)
-def _reader_rechecked(
-) -> Dict[Tuple[str, sky_cloud.CloudCapability, str], Set[str]]:
+_ReaderRechecked = Dict[Tuple[str, sky_cloud.CloudCapability, str], Set[str]]
+_READER_RECHECKED_VAR = 'check.reader_rechecked'
+
+
+def _reader_rechecked() -> _ReaderRechecked:
     """Clouds that non-storing callers' re-checks found enabled in this request.
 
     Keyed by workspace, capability and config fingerprint. `recheck_clouds`
@@ -667,7 +750,21 @@ def _reader_rechecked(
     without it being stored. Reads only look up, so they add no entries. This
     relies on the re-check and those reads running in one request in one
     process under one config, as they do within `Optimizer.optimize`.
+
+    It holds state rather than a recomputable result, so nothing may expire,
+    evict or clear an entry before the request ends: it lives in the request's
+    context, which requests sharing the process do not share.
     """
+    ctx = context_lib.get()
+    if ctx is None:
+        return _process_reader_rechecked()
+    return ctx.vars.setdefault(_READER_RECHECKED_VAR, {})
+
+
+# Without a context the process runs one request at a time, and clears this
+# at each request start.
+@annotations.lru_cache(scope='request', maxsize=1)
+def _process_reader_rechecked() -> _ReaderRechecked:
     return {}
 
 
@@ -692,7 +789,8 @@ def get_cached_enabled_clouds_or_refresh(
         active_workspace)
     skypilot_config_allowed_clouds = _get_workspace_allowed_clouds(
         active_workspace)
-    if sorted(cached_allowed_clouds) != sorted(skypilot_config_allowed_clouds):
+    if not _same_cloud_names(cached_allowed_clouds,
+                             skypilot_config_allowed_clouds):
         allowed_clouds_changed = True
 
     cached_enabled_clouds = global_user_state.get_cached_enabled_clouds(
@@ -703,12 +801,16 @@ def get_cached_enabled_clouds_or_refresh(
         may_store = active_workspace in writable
         if may_store:
             try:
-                check_capability(capability,
-                                 quiet=True,
-                                 workspace=active_workspace)
                 if allowed_clouds_changed:
+                    # One allowed_clouds row covers every capability: refresh
+                    # them all, or the others never see the config change.
+                    check_capabilities(quiet=True, workspace=active_workspace)
                     global_user_state.set_allowed_clouds(
                         skypilot_config_allowed_clouds, active_workspace)
+                else:
+                    check_capability(capability,
+                                     quiet=True,
+                                     workspace=active_workspace)
             except SystemExit:
                 # If no cloud is enabled, check() will raise SystemExit.
                 # Here we catch it and raise the exception later only if
@@ -908,6 +1010,30 @@ def _green_color(str_to_format: str) -> str:
     return f'{colorama.Fore.GREEN}{str_to_format}{colorama.Style.RESET_ALL}'
 
 
+def _shadowing_contexts_for_caller(contexts: Iterable[str]) -> List[str]:
+    """The contexts whose names the caller is warned about, if they shadow.
+
+    A warning that the display name of one of `contexts` is also the name of
+    a context tells that this context exists. So the names compared are the
+    contexts the caller can read: all of them for an admin and off the API
+    server, otherwise those of the workspaces the caller can read. A display
+    name shadowed by a context the caller cannot read gets no warning for
+    this caller; an admin still gets it.
+    """
+    display_names = kubernetes_utils.get_context_display_names()
+    if not any(context in display_names for context in contexts):
+        # Nothing to warn about: skip listing the contexts.
+        return []
+    # Import here to avoid circular import:
+    # pylint: disable=import-outside-toplevel
+    from sky.workspaces import visibility
+    readable = visibility.kubernetes_contexts_for_caller()
+    all_contexts = kubernetes_utils.get_all_kube_context_names()
+    if readable is None:
+        return all_contexts
+    return [context for context in all_contexts if context in readable]
+
+
 def _format_context_details(cloud: Union[str, sky_clouds.Cloud],
                             show_details: bool,
                             ctx2text: Optional[Dict[str, str]] = None) -> str:
@@ -917,14 +1043,19 @@ def _format_context_details(cloud: Union[str, sky_clouds.Cloud],
     else:
         cloud_type = cloud
     if isinstance(cloud_type, sky_clouds.SSH):
-        # Get the cluster names by reading from the node pools file
-        contexts = sky_clouds.SSH.get_ssh_node_pool_contexts()
+        # Pools set up or not, but only those this workspace allows, as for
+        # Kubernetes contexts: others may belong to workspaces the caller
+        # cannot see.
+        contexts = sky_clouds.SSH.allowed_node_pool_contexts()
     elif isinstance(cloud_type, sky_clouds.Slurm):
         # Get the cluster names from SLURM config
         contexts = sky_clouds.Slurm.existing_allowed_clusters()
     else:
         assert isinstance(cloud_type, sky_clouds.Kubernetes)
         contexts = sky_clouds.Kubernetes.existing_allowed_contexts()
+        if ctx2text is not None:
+            # A check limited to some contexts lists only those.
+            contexts = [c for c in contexts if c in ctx2text]
 
     filtered_contexts = []
     for context in contexts:
@@ -948,17 +1079,15 @@ def _format_context_details(cloud: Union[str, sky_clouds.Cloud],
                 f'{str_to_format}'
                 f'{colorama.Style.RESET_ALL}')
 
-    # For SSH, determine which contexts are disabled due to allowed_node_pools
-    disabled_due_to_allowed_node_pools = set()
-    if isinstance(cloud_type, sky_clouds.SSH):
-        # Get all node pool contexts from file
-        all_node_pool_contexts = sky_clouds.SSH.get_ssh_node_pool_contexts()
-        # Get allowed contexts (after filtering)
-        allowed_contexts = sky_clouds.SSH.existing_allowed_contexts()
-        # Contexts that exist in file but not in allowed list are disabled
-        # due to allowed_node_pools configuration
-        disabled_due_to_allowed_node_pools = (set(all_node_pool_contexts) -
-                                              set(allowed_contexts))
+    def _yellow_color(str_to_format: str) -> str:
+        return (f'{colorama.Fore.LIGHTYELLOW_EX}'
+                f'{str_to_format}'
+                f'{colorama.Style.RESET_ALL}')
+
+    is_kubernetes = not isinstance(cloud_type,
+                                   (sky_clouds.SSH, sky_clouds.Slurm))
+    shadowing_contexts = (_shadowing_contexts_for_caller(filtered_contexts)
+                          if is_kubernetes else [])
 
     # Format the context info with consistent styling
     contexts_formatted = []
@@ -968,8 +1097,11 @@ def _format_context_details(cloud: Union[str, sky_clouds.Cloud],
             # context name. Once we have a separate kubeconfig for SSH,
             # this will not be required.
             cleaned_context = common_utils.removeprefix(context, 'ssh-')
-        else:
+        elif isinstance(cloud_type, sky_clouds.Slurm):
             cleaned_context = context
+        else:
+            cleaned_context = (
+                kubernetes_utils.format_context_with_display_name(context))
         symbol = (ux_utils.INDENT_LAST_SYMBOL if i == len(filtered_contexts) -
                   1 else ux_utils.INDENT_SYMBOL)
         text_suffix = ''
@@ -977,13 +1109,6 @@ def _format_context_details(cloud: Union[str, sky_clouds.Cloud],
             if ctx2text is not None:
                 if context in ctx2text:
                     text_suffix = f': {ctx2text[context]}'
-                elif (isinstance(cloud_type, sky_clouds.SSH) and
-                      context in disabled_due_to_allowed_node_pools):
-                    # Context is disabled due to allowed_node_pools config
-                    text_suffix = (': ' + _red_color('disabled. ') +
-                                   _dim_color('Reason: Not included in '
-                                              'allowed_node_pools '
-                                              'configuration.'))
                 else:
                     # Default case - not set up
                     text_suffix = (': ' + _red_color('disabled. ') + _dim_color(
@@ -991,6 +1116,15 @@ def _format_context_details(cloud: Union[str, sky_clouds.Cloud],
                         '`sky ssh up --infra '
                         f'{common_utils.removeprefix(context, "ssh-")}` '
                         'to set up.'))
+        if is_kubernetes:
+            shadowed = kubernetes_utils.get_shadowed_display_name(
+                context, shadowing_contexts)
+            if shadowed is not None:
+                text_suffix += _yellow_color(
+                    f' Warning: display name {shadowed!r} is also the name '
+                    f'of a context, so `--infra k8s/{shadowed}` selects '
+                    'that context. Use a different display name, or '
+                    f'`--infra k8s/{context}`.')
         contexts_formatted.append(
             f'\n    {symbol}{cleaned_context}{text_suffix}')
     if isinstance(cloud_type, sky_clouds.SSH):

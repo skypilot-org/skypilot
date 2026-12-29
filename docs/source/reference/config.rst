@@ -45,7 +45,9 @@ Below is the configuration syntax and some example values. See detailed explanat
     :ref:`status_check <config-yaml-jobs-status-check>`:
       min_elapsed_seconds: 60
       min_retries: 5
+      :ref:`network_check <config-yaml-jobs-status-check-network-check>`: true
     :ref:`max_launching_jobs_per_user <config-yaml-jobs-max-launching-jobs-per-user>`: 200
+    :ref:`allow_event_callback <config-yaml-jobs-allow-event-callback>`: false
     controller:
       :ref:`resources <config-yaml-jobs-controller-resources>`:  # same spec as 'resources' in a task YAML
         infra: gcp/us-central1
@@ -134,6 +136,8 @@ Below is the configuration syntax and some example values. See detailed explanat
           cpu: 0.08
       context2:
         remote_identity: my-k8s-service-account
+      my-accel-cluster:
+        :ref:`custom_gpu_resource_key <config-yaml-kubernetes-custom-gpu-resource-key>`: example.com/accel
 
   :ref:`ssh <config-yaml-ssh>`:
     # See :ref:`kubernetes.pod_config <config-yaml-kubernetes-pod-config>` for more details.
@@ -159,6 +163,8 @@ Below is the configuration syntax and some example values. See detailed explanat
       - mycluster2
     :ref:`submit_as_user <config-yaml-slurm-submit-as-user>`: false
     :ref:`provision_timeout <config-yaml-slurm-provision-timeout>`: 120
+    :ref:`poll_interval <config-yaml-slurm-poll-interval>`: 5
+    :ref:`max_poll_interval <config-yaml-slurm-poll-interval>`: 60
     :ref:`pricing <config-yaml-slurm-pricing>`:
       cpu: 0.04        # $/vCPU/hr
       memory: 0.01     # $/GB/hr
@@ -175,6 +181,7 @@ Below is the configuration syntax and some example values. See detailed explanat
     :ref:`cluster_configs <config-yaml-slurm-cluster-configs>`:
       mycluster1:
         submit_as_user: true
+        max_poll_interval: 300
         workdir: /mnt/lustre/$USER
         tmpdir: /local_scratch/sky
         pricing:
@@ -240,6 +247,7 @@ Below is the configuration syntax and some example values. See detailed explanat
     :ref:`storage_account <config-yaml-azure-storage-account>`: user-storage-account-name
     :ref:`remote_identity <config-yaml-azure-remote-identity>`: LOCAL_CREDENTIALS
     :ref:`vpc_name <config-yaml-azure-vpc-name>`: my-vnet
+    :ref:`subnet_id <config-yaml-azure-subnet-id>`: /subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.Network/virtualNetworks/my-vnet/subnets/my-subnet
     :ref:`use_internal_ips <config-yaml-azure-use-internal-ips>`: true
     :ref:`ssh_proxy_command <config-yaml-azure-ssh-proxy-command>`: ssh -W %h:%p user@host
 
@@ -285,7 +293,7 @@ Below is the configuration syntax and some example values. See detailed explanat
       env: "-e YOUR_CUSTOM=YOUR_VAL"
 
   :ref:`rbac <config-yaml-rbac>`:
-    :ref:`default_role <config-yaml-rbac-default-role>`: admin
+    :ref:`default_role <config-yaml-rbac-default-role>`: user
     :ref:`allow_impersonation <config-yaml-rbac-allow-impersonation>`: false
 
   :ref:`db <config-yaml-db>`: postgresql://postgres@localhost/skypilot
@@ -518,6 +526,34 @@ Example:
       min_elapsed_seconds: 600
       min_retries: 10
 
+.. _config-yaml-jobs-status-check-network-check:
+
+``jobs.status_check.network_check``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Whether the managed jobs controller checks its own network connection before each status check of a job (optional).
+
+The check sends an HTTPS ``HEAD`` request to ``https://8.8.8.8``, and to ``https://1.1.1.1`` if that fails. It does not use an HTTP proxy. If neither address answers, the controller assumes its own network is down, skips that status check and tries again about 15 seconds later, so that a network outage on the controller is not mistaken for a failed job. One successful check is shared by all jobs in a controller process for one status-check interval.
+
+On a network that blocks outbound traffic to these addresses, the check always fails and the controller never checks its jobs: they show ``RUNNING`` after they finish, and preemptions and failures are not recovered. ``sky jobs pool status`` runs the same check and fails with ``Failed to refresh pools status due to network error``. Set this to ``false`` on such networks. The controller then checks job status directly, and ``sky jobs pool status`` skips the check. ``sky serve status`` still runs it.
+
+With the check off, a status check that fails on a network error is handled like any other failed status check: the controller then asks the cloud provider for the cluster's status and checks that it can reach the cluster.
+
+- If the provider cannot be reached either, as in an outage of the controller's own network, the controller retries within the ``min_elapsed_seconds`` and ``min_retries`` budgets above, and recovers the job once both are used up. If such outages are expected, raise the budgets as well.
+- If the provider reports the cluster's nodes as running but the controller cannot reach the cluster, the controller treats the cluster as unhealthy and recovers the job right away. It does the same with the check on whenever the check succeeds.
+
+Set this in the API server's config. It cannot be set from a client's config. The setting applies to jobs submitted after it is set. Jobs that are already running keep checking. To apply it to a job that is already running, cancel the job and submit it again.
+
+Default: ``true``.
+
+Example:
+
+.. code-block:: yaml
+
+  jobs:
+    status_check:
+      network_check: false
+
 .. _config-yaml-jobs-max-launching-jobs-per-user:
 
 ``jobs.max_launching_jobs_per_user``
@@ -539,6 +575,28 @@ Example:
 
   jobs:
     max_launching_jobs_per_user: 200
+
+.. _config-yaml-jobs-allow-event-callback:
+
+``jobs.allow_event_callback``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Allow managed jobs to set the deprecated ``event_callback`` field (optional).
+
+``event_callback`` is a shell script that the jobs controller runs whenever a managed job changes status. It is deprecated and will be removed in a future release. It is disabled by default: ``sky jobs launch`` rejects a job that sets it. When the jobs controller runs in the API server (:ref:`consolidation mode <jobs-consolidation-mode>`), jobs that were submitted before it was disabled skip their callbacks.
+
+Set this to ``true`` in the API server's config to keep using ``event_callback``. It cannot be set from a client's config.
+
+Unless locked down with an :ref:`admin policy <advanced-policy-config>`, this can allow users to run code on the API server pod.
+
+Default: ``false``. Changes require an API server restart to take effect.
+
+Example:
+
+.. code-block:: yaml
+
+  jobs:
+    allow_event_callback: true
 
 .. _config-yaml-jobs-controller:
 .. _config-yaml-jobs-controller-consolidation-mode:
@@ -1263,6 +1321,25 @@ Supported values:
 
 ---
 
+**With a remote API server**
+
+The credential files uploaded are the API server's own, shared by all of its
+users, so which ones reach clusters is the admin's choice:
+
+- A user who is not an admin cannot upload a cloud's credential files that the
+  API server's config does not (see the exceptions below), for example with
+  ``LOCAL_CREDENTIALS`` where the server sets ``SERVICE_ACCOUNT``, or by
+  overriding the server's ``NO_UPLOAD``. Such a value in their client config,
+  task or admin policy output is refused, for clusters, managed jobs and
+  services alike; set it in the API server's config instead. Users can still
+  upload less, such as with ``NO_UPLOAD``.
+- The same applies to ``remote_identity`` of GCP, Azure, Kubernetes and the
+  other clouds that have it.
+- ``NO_UPLOAD`` keeps a cloud's credentials off clusters on other clouds only
+  as a plain value, not inside a list.
+
+---
+
 **Example configuration**
 
 .. code-block:: yaml
@@ -1744,9 +1821,11 @@ errors from the cloud provider will be surfaced.
 
 Name of an existing Azure Virtual Network (VNet) to use for the cluster (optional).
 
-When specified, SkyPilot will use the existing VNet and its first subnet instead of
-creating new networking resources. If the subnet has an associated Network Security Group
-(NSG), it will be used; otherwise, SkyPilot will create its own NSG.
+When specified, SkyPilot will use the existing VNet instead of creating new
+networking resources. By default, it uses the first subnet returned by Azure;
+set :ref:`subnet_id <config-yaml-azure-subnet-id>` to select a specific subnet.
+If the subnet has an associated Network Security Group (NSG), it will be used;
+otherwise, SkyPilot will create its own NSG.
 
 This is useful for organizations that require instances to be launched in a pre-configured
 VNet with specific network policies.
@@ -1755,6 +1834,30 @@ VNet with specific network policies.
 
   azure:
     vpc_name: my-existing-vnet
+
+.. _config-yaml-azure-subnet-id:
+
+``azure.subnet_id``
+~~~~~~~~~~~~~~~~~~~
+
+Full resource ID of an existing Azure subnet to use for the cluster (optional).
+Requires ``azure.vpc_name``. The ID must match exactly one subnet in the resolved
+VNet, ignoring case. If it does not match, provisioning fails rather than falling
+back to another subnet. The selected subnet's NSG is used when present; otherwise,
+SkyPilot creates an NSG.
+
+This setting can also be overridden in a task's ``config.azure`` section.
+When overriding ``vpc_name``, also set ``subnet_id`` if the global configuration
+pins a subnet in a different VNet.
+
+If omitted, SkyPilot uses the first subnet returned by Azure for a custom VNet,
+or creates networking resources when no custom VNet is configured.
+
+.. code-block:: yaml
+
+  azure:
+    vpc_name: my-existing-vnet
+    subnet_id: /subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.Network/virtualNetworks/my-existing-vnet/subnets/my-subnet
 
 .. _config-yaml-azure-use-internal-ips:
 
@@ -1847,6 +1950,14 @@ One of:
 - ``NONE`` (case-insensitive, so ``none`` too): the pods get no Kubernetes
   identity: no token is mounted and no roles are granted. Autodown is not
   available. See :ref:`kubernetes-remote-identity-none`.
+
+With a remote API server, a user who is not an admin cannot make the API
+server's kubeconfig reach clusters that the server's own config does not send
+it to, such as with ``LOCAL_CREDENTIALS`` or by overriding the server's
+``NO_UPLOAD``. Such a value in their client config, task or admin policy
+output is refused; set it in the API server's config instead. See
+:ref:`aws.remote_identity <config-yaml-aws-remote-identity>` for the other
+clouds.
 
 .. _config-yaml-kubernetes-allowed-contexts:
 
@@ -2121,9 +2232,11 @@ installs the ``docker`` CLI and ``docker buildx`` plugin.
 Accepted values:
 
 - ``true`` or ``ALL`` — Full Docker access (build, push, and ``docker run``).
-  Requires ``privileged: true`` permission on the cluster.
+  Requires ``privileged: true`` permission on the cluster. On a SkyPilot API
+  server this can only be enabled by an admin, in the server's own config; a
+  task or client config cannot turn it on.
 - ``BUILD`` — Build and push images only (via ``docker buildx build``). Does
-  not require privileged permissions.
+  not require privileged permissions, so it stays settable per task.
 - ``false`` (default) — Docker is not injected.
 
 Simple form:
@@ -2142,7 +2255,9 @@ Detailed form with a persistent cache volume:
        mode: ALL            # or BUILD
        cache_volume: my-builder-cache  # SkyPilot volume name
 
-This can also be set per-task in the task YAML's ``config`` field:
+This can also be set per-task in the task YAML's ``config`` field — ``BUILD``
+anywhere, and ``true``/``ALL`` only where the server's own config already
+enables it:
 
 .. code-block:: yaml
 
@@ -2151,6 +2266,71 @@ This can also be set per-task in the task YAML's ``config`` field:
        enable_docker: true
 
 See :ref:`use-docker-in-pod` for a full guide.
+
+.. _config-yaml-kubernetes-allow-task-escalations:
+
+``kubernetes.allow_task_escalations``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Admin opt-in (optional, default: all off) that permits *specific*
+privilege-escalating fields in a task's
+:ref:`pod_config <config-yaml-kubernetes-pod-config>`. Without it, those
+fields are rejected in task-supplied ``pod_config`` and may only be set in
+the admin-managed server-global ``pod_config``.
+
+This key is read from the API server's own config only — a task override or
+a client config cannot set it. Every shape defaults to off, and every field
+outside the named shapes (``nodeName``, host namespaces,
+``serviceAccountName``, ``automountServiceAccountToken``, ...) stays
+rejected.
+
+.. code-block:: yaml
+
+   kubernetes:
+     allow_task_escalations:
+       # runAsUser: 0, at the pod level or on any container.
+       run_as_user_zero: true
+       # privileged: true on any container. Also permits
+       # allowPrivilegeEscalation, which Kubernetes treats as always true
+       # for a privileged container.
+       privileged: false
+       # hostPath volumes whose path falls under one of these absolute
+       # path prefixes (matching is on path boundaries: /etc/nccl covers
+       # /etc/nccl/topo.xml but not /etc/nccl2). Such a volume must be
+       # mounted readOnly — see writable_host_path_prefixes.
+       host_path_prefixes:
+         - /etc/nccl
+       # Prefixes whose hostPath volumes may also be mounted read-write.
+       # A writable prefix is equivalent to root on the node: a task with a
+       # writable mount under an allowed prefix can plant a symlink there
+       # for the next task (the PodSecurityPolicy allowedHostPaths
+       # caveat), so read-write access is a separate, deliberate opt-in.
+       writable_host_path_prefixes:
+         - /mnt/data
+       # Capabilities a task may add beyond the Pod Security Standards
+       # baseline allow-list (names are case-insensitive).
+       capabilities:
+         - SYS_PTRACE
+       # Audiences of projected serviceAccountToken volumes a task may
+       # request — outbound identities such as GCP workload identity
+       # federation. A projection with no audience targets the Kubernetes
+       # API and is never permitted.
+       service_account_token_audiences:
+         - iam.googleapis.com/projects/.../providers/...
+
+It can also be scoped to a single context via ``context_configs``. Per the
+established Kubernetes config semantics, list values from a context are
+appended to the global ones, while a boolean set in a context replaces the
+global one.
+
+Two boundaries worth knowing. Prefix matching is by spelling: the API
+server cannot resolve symlinks on the target node (kubelet follows them at
+mount time), so opting a prefix in is the admin vouching for that subtree —
+the same trust the server-global ``pod_config`` hostPath already requires.
+And the key is read from the server's *current* config, so a job whose
+submit-time config predates the opt-in still picks it up on its next
+retry; a jobs controller running on its own cluster cannot read the main
+server's config, so jobs there need a resubmit after the opt-in.
 
 .. _config-yaml-kubernetes-kueue:
 
@@ -2346,6 +2526,41 @@ This can also be configured per-context using ``context_configs``:
       prod-cluster:
         set_pod_resource_limits: 2.0
 
+.. _config-yaml-kubernetes-custom-gpu-resource-key:
+
+``kubernetes.custom_gpu_resource_key``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The extended resource a cluster's accelerators are advertised under, when it is
+not one SkyPilot detects (``nvidia.com/gpu``, ``amd.com/gpu``) (optional).
+
+Use it for accelerators whose device plugin advertises its own resource, e.g.
+``example.com/accel: 2`` in a node's capacity. SkyPilot then counts, requests
+and tolerates that resource instead of the detected GPU key, and names each
+node's accelerator by its ``skypilot.co/accelerator`` label (a node labeled
+``skypilot.co/accelerator: accel`` serves ``--gpus accel:1``).
+
+Set it per context with ``context_configs``, so other contexts on the same API
+server keep detecting their GPUs. Set it in the API server's config, not per
+workspace: the key describes the cluster, not who uses it.
+
+If it is set at the top level, a GPU cluster can set ``nvidia.com/gpu`` or
+``amd.com/gpu`` for its own context to keep its GPUs. ``google.com/tpu``,
+``aws.amazon.com/neuron`` and NVIDIA MIG profiles (``nvidia.com/mig-*``) are
+not allowed.
+
+Default: none (the ``CUSTOM_GPU_RESOURCE_KEY`` environment variable of the API
+server, if set, applies to every context).
+
+Example:
+
+.. code-block:: yaml
+
+  kubernetes:
+    context_configs:
+      my-accel-cluster:
+        custom_gpu_resource_key: example.com/accel
+
 .. _config-yaml-kubernetes-pricing:
 
 ``kubernetes.pricing``
@@ -2424,7 +2639,10 @@ keys you specify are overridden, and unmentioned accelerators are inherited.
 Override the APT mirrors tried when installing packages on a pod (optional).
 Hostnames only (no scheme/path); tried in order. Set to ``[]`` to disable
 fallback mirrors entirely. When unset, SkyPilot uses a built-in fallback list
-(``mirrors.wikimedia.org``, ``mirror.umd.edu``).
+(``mirrors.wikimedia.org``, ``mirror.umd.edu``). The image's own sources are
+tried first. A mirror replaces only the image's Ubuntu sources
+(``*.ubuntu.com/ubuntu``), so it must serve Ubuntu packages over HTTP at
+``/ubuntu``.
 
 Example:
 
@@ -2548,6 +2766,34 @@ Example:
 
 When a config field is specified for both the ``kubernetes`` and specific context ``kubernetes.context_configs.context-name``,
 the context-specific config overrides the general config according to the :ref:`config-overrides` rules.
+
+.. _config-yaml-kubernetes-context-configs-display-name:
+
+``kubernetes.context_configs.<context>.display_name``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A human-readable name for a Kubernetes context (optional).
+
+The context name stays the identifier of the cluster. The display name is shown next to it in
+``sky check``, ``sky gpus list``, ``sky status`` and the dashboard, and can be used in place of
+the context name in ``--infra k8s/<display_name>``. It can be changed at any time without
+affecting running clusters and jobs. See :ref:`multi-kubernetes-display-name`.
+
+It can only be set per context. It must start with a letter or a digit, contain only letters,
+digits, ``.``, ``_`` and ``-``, and be at most 63 characters long.
+
+The display name is set in the API server's config, so that every user and the dashboard see the
+same name. With a remote API server, a ``display_name`` in a user's own config (``~/.sky/config.yaml``,
+a project config or ``--config``) is ignored with a warning.
+
+Example:
+
+.. code-block:: yaml
+
+  kubernetes:
+    context_configs:
+      cluster-a1b2c3d4:
+        display_name: training-prod
 
 .. _config-yaml-ssh:
 
@@ -2704,6 +2950,33 @@ Example:
 
   slurm:
     provision_timeout: 1200
+
+.. _config-yaml-slurm-poll-interval:
+
+``slurm.poll_interval`` and ``slurm.max_poll_interval``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+How often SkyPilot queries the Slurm scheduler while a launched job waits for
+its allocation, in seconds (optional).
+
+Each query runs several ``squeue`` commands on the login node. The interval
+starts at ``poll_interval``, doubles after each query up to
+``max_poll_interval``, and resets when the job's state changes. Raise them on
+shared clusters where jobs queue for hours, to keep the load on ``slurmctld``
+low; set both to the same value for a fixed interval. Both can be set per
+cluster under :ref:`cluster_configs <config-yaml-slurm-cluster-configs>`.
+
+Default: ``poll_interval: 5``, ``max_poll_interval: 60``. If only one is set,
+the other adapts to it (e.g., ``poll_interval: 120`` alone polls every 120
+seconds); if ``max_poll_interval`` is below ``poll_interval``, it wins.
+
+Example:
+
+.. code-block:: yaml
+
+  slurm:
+    poll_interval: 10
+    max_poll_interval: 300
 
 .. _config-yaml-slurm-pricing:
 
@@ -2922,6 +3195,10 @@ Supported fields:
 - ``tmpdir``: Per-node temporary storage for the SkyPilot runtime.
   Defaults to ``/tmp``.
 
+- ``poll_interval`` and ``max_poll_interval``:
+  :ref:`Scheduler polling <config-yaml-slurm-poll-interval>` overrides for the
+  cluster.
+
 - ``pricing``: :ref:`Pricing <config-yaml-slurm-pricing>` overrides at both
   the cluster and partition level. Pricing at each level is deep-merged with the
   parent level: only the keys you specify are overridden, and unmentioned
@@ -2958,7 +3235,9 @@ Supported fields:
     metrics from several clusters. Without a filter, all series returned by
     ``url`` are attributed to this cluster. Clusters sharing a ``url``
     automatically exclude each other's filtered slices, so a fleet is never
-    counted twice.
+    counted twice. URLs are compared as text: give Prometheus servers that
+    run on different login nodes distinct URLs (for example the node's
+    hostname rather than ``localhost``).
   - ``via``: Name of another Slurm cluster whose login node runs the
     ``/federate`` request instead of this cluster's own, for a central
     Prometheus reachable from only some login nodes. The fetched series are
@@ -3063,6 +3342,7 @@ Advanced OCI configuration (optional).
 
 ``oci_config_profile``
     The profile name in ``~/.oci/config`` to use for launching instances.
+    A region-specific section can name a different profile for that region; ``sky check`` probes every profile named this way, and the key and token files of all of them are copied to clusters.
     Default: ``DEFAULT``
 
 ``compartment_ocid``
@@ -3201,6 +3481,55 @@ Set to ``false`` to use only publicly available pricing information.
 Pricing tiers and free quotas are ignored in this estimate, and the final cost could be lower or higher.
 
 Default: ``true``.
+
+.. _config-yaml-nebius-spot-pricing:
+
+``nebius.spot_pricing``
+~~~~~~~~~~~~~~~~~~~~~~~
+
+For Nebius spot launches, map each region and compute platform to an existing
+`Nebius pricing policy <https://docs.nebius.com/signup-billing/manage-pricing-policy>`_
+ID, ``price_taker`` to accept the market price, or ``skip`` to exclude its spot
+offers. A policy caps the price per GPU-hour across all presets of the platform,
+including multi-GPU presets. A platform entry always overrides the fallback
+in its region.
+
+.. code-block:: yaml
+
+    nebius:
+      spot_pricing:
+        policies:
+          eu-north1:
+            gpu-h100-sxm: pricingpolicy-<id>
+            gpu-l40s-a: price_taker
+        fallback: skip
+
+For an unmapped offer, ``price_taker`` (the default) accepts the current market
+price. With ``skip``, SkyPilot excludes unmapped offers from selection.
+If the task requires Nebius spot VMs and every matching offer is excluded,
+SkyPilot reports that it cannot find matching resources.
+Nebius currently offers spot VMs only on GPU platforms, regardless of the
+fallback setting.
+For an offer mapped to a policy ID, Nebius enforces the policy even
+if its cap is below the market price. Even when the spot price is at or below the
+cap, the launch can still fail if Nebius has no capacity for the requested VM.
+Policy changes apply to new VMs. Restarted VMs retain their Nebius pricing model.
+For example, if you add workers with a capped policy to a price-taker cluster,
+Nebius can preempt those workers when the spot price exceeds the cap while the
+head keeps running.
+
+If the spot price exceeds the cap, SkyPilot can try the selected instance type
+in another region allowed by the task. For a GPU request such as ``H100:1``,
+SkyPilot can exhaust the regions for its chosen instance type without trying
+another matching type. Managed jobs retry an above-cap offer during both
+initial launch and recovery. When price is the only reason to retry,
+``sky jobs queue -v`` shows that the job is waiting for the spot price to drop.
+An invalid policy ID fails the job once no retryable offers remain.
+For a cluster launch, use ``--retry-until-up`` to keep waiting for an
+affordable offer.
+
+In task YAML, place the same block under ``config.nebius``. The task can
+override individual region and platform mappings or the fallback.
 
 .. _config-yaml-nebius-disk-encrypted:
 
@@ -3467,9 +3796,26 @@ RBAC configuration (optional).
 ``rbac.default_role``
 ~~~~~~~~~~~~~~~~~~~~~
 
-Default role for users (optional).  Either ``admin`` or ``user``.
+Default role for new users (optional).  One of ``admin``, ``user``, or
+``viewer`` (read-only, see :ref:`SkyPilot RBAC <skypilot-rbac>`).
 
-If not specified, the default role is ``admin``.
+If not specified:
+
+- Users the API server authenticates (through SSO, an auth proxy or the API
+  server's own basic auth) and service accounts created without a role get
+  ``user``.
+- Requests that reach the API server without authentication, such as those to
+  an API server that only uses basic auth on its ingress, run as ``admin``.
+
+If specified, new users get this role instead. Existing users keep their roles.
+
+When it is unset and no user or service account that can still log in holds
+``admin``, the first new user who logs in through an auth proxy or OAuth2 proxy
+gets ``admin``, so a deployment without a usable administrator is not locked
+out. Admins that can no longer log in do not count: basic-auth users once
+the API server's basic auth is turned off, and service accounts whose tokens
+have all expired.
+This applies again if every admin is later removed.
 
 .. TODO(aylei): Refine this after unified authentication.
 
@@ -3582,11 +3928,15 @@ Valid daemon names are:
 ``log_level``
     Log level to set for the daemon. Valid values are ``DEBUG``, ``INFO`` and ``WARNING``.
 
+``interval_seconds``
+    Seconds between runs, for daemons that support it. For ``skypilot-status-refresh-daemon`` (default ``60``), each run queries every cluster's cloud; raise it to cut load on shared schedulers such as Slurm.
+
 .. code-block:: yaml
 
   daemons:
     skypilot-status-refresh-daemon:
       log_level: DEBUG
+      interval_seconds: 600
     skypilot-volume-status-refresh-daemon:
       log_level: INFO
     managed-job-status-refresh-daemon:

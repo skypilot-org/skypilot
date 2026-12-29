@@ -72,8 +72,8 @@ Below is the configuration syntax and some example values.  See details under ea
     MODEL_SIZE: 13b
 
   :ref:`secrets <yaml-spec-secrets>`:
-    MY_HF_TOKEN: my-secret-value
-    WANDB_API_KEY: my-secret-value-2
+    MY_HF_TOKEN: null
+    WANDB_API_KEY: null
 
   :ref:`api_server_access <yaml-spec-api-server-access>`: true
 
@@ -439,7 +439,7 @@ OR
 ``resources.accelerator_args``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Additional accelerator metadata (optional); only used for TPU node and TPU VM.
+Additional accelerator metadata (optional); only used for TPUs.
 
 Example usage:
 
@@ -459,6 +459,15 @@ Example usage:
       accelerator_args:
         tpu_name: mytpu
         tpu_vm: false
+
+- To request a TPU v6e multi-host slice of 8 chips (two 4-chip VMs on one ``2x4`` slice) on GKE instead of one 8-chip VM. Only supported with ``tpu-v6e-8`` on Kubernetes. Larger slices (``tpu-v6e-16`` and up) are always multi-host and do not need it:
+
+  .. code-block:: yaml
+
+    resources:
+      accelerators: tpu-v6e-8
+      accelerator_args:
+        multi_host: true
 
 By default, the value for ``runtime_version`` is decided based on which is requested and should work for either case. If passing in an incompatible version, GCP will throw an error during provisioning.
 
@@ -1119,15 +1128,17 @@ Secrets (optional).
 
 Secrets are similar to :ref:`envs <yaml-spec-envs>` above but can only be used in the ``setup`` and ``run``, and will be redacted in the entrypoint/YAML in the dashboard.
 
-Values set here can be overridden by a CLI flag: ``sky launch/exec --secret SECRET=val`` (if ``SECRET`` is present).
+Values set here can be overridden by a CLI flag: ``sky launch/exec --secret SECRET`` reads ``$SECRET`` from the local environment (if ``SECRET`` is present).
+
+A secret with a ``null`` value has no value in the YAML and must be set at launch time, for example with ``--secret``. Use this to keep secret values out of the YAML file.
 
 Example:
 
 .. code-block:: yaml
 
   secrets:
-    HF_TOKEN: my-huggingface-token
-    WANDB_API_KEY: my-wandb-api-key
+    HF_TOKEN: null  # Set with: sky launch --secret HF_TOKEN
+    WANDB_API_KEY: null
 
 .. _yaml-spec-api-server-access:
 

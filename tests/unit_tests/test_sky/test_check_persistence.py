@@ -1,7 +1,9 @@
 """Verify sky.check.check persists cloud2ctx2text into check_results."""
+import contextvars
 import time
 
 import pytest
+from sqlalchemy import orm
 
 from sky import clouds as sky_clouds
 from sky import dag as dag_lib
@@ -16,6 +18,7 @@ import sky.check as sky_check
 from sky.clouds.cloud import CloudCapability
 from sky.skylet import constants
 from sky.utils import annotations
+from sky.utils import context
 from sky.utils.db import db_utils
 
 
@@ -32,6 +35,14 @@ def _fresh_db(tmp_path, monkeypatch):
             ),
         ),
     )
+
+
+def _allowed_clouds_recorded(workspace):
+    """Whether any allowed_clouds row was written (a stale marker included)."""
+    with orm.Session(global_user_state._db_manager.get_engine()) as session:  # pylint: disable=protected-access
+        return session.query(global_user_state.config_table).filter_by(
+            key=global_user_state._get_allowed_clouds_key(  # pylint: disable=protected-access
+                workspace)).first() is not None
 
 
 def _common_mocks(monkeypatch):
@@ -378,7 +389,7 @@ def test_readable_workspace_is_checked_without_persisting(
     }
     assert not writes
     assert global_user_state.get_cached_check_results('ws-ro') == {}
-    assert global_user_state.get_allowed_clouds('ws-ro') == []
+    assert not _allowed_clouds_recorded('ws-ro')
 
 
 def test_readable_workspace_cannot_be_persisted(tmp_path, monkeypatch):
@@ -437,7 +448,7 @@ def test_refresh_for_a_reader_returns_fresh_clouds_without_persisting(
     assert [repr(c) for c in enabled] == [repr(sky_clouds.AWS())]
     assert not writes
     assert global_user_state.get_cached_check_results('ws-ro') == {}
-    assert global_user_state.get_allowed_clouds('ws-ro') == []
+    assert not _allowed_clouds_recorded('ws-ro')
 
 
 def test_refresh_for_a_writer_still_persists(tmp_path, monkeypatch):
@@ -449,7 +460,8 @@ def test_refresh_for_a_writer_still_persists(tmp_path, monkeypatch):
     with skypilot_config.local_active_workspace_ctx('default'):
         sky_check.get_cached_enabled_clouds_or_refresh(CloudCapability.COMPUTE)
 
-    assert writes == ['default']
+    # No allowed_clouds row yet, so every capability is refreshed.
+    assert writes == ['default'] * len(CloudCapability)
     assert global_user_state.get_cached_check_results('default') != {}
 
 
@@ -536,7 +548,7 @@ def test_recheck_for_a_reader_returns_without_persisting(tmp_path, monkeypatch):
     assert enabled == {repr(sky_clouds.GCP())}
     assert not writes
     assert global_user_state.get_cached_check_results('ws-ro') == {}
-    assert global_user_state.get_allowed_clouds('ws-ro') == []
+    assert not _allowed_clouds_recorded('ws-ro')
 
 
 def test_recheck_for_a_writer_still_persists(tmp_path, monkeypatch):
@@ -655,6 +667,53 @@ def test_reader_recheck_is_kept_per_config(tmp_path, monkeypatch):
         assert enabled() == {'AWS'}
 
 
+def test_reader_recheck_is_kept_per_request(tmp_path, monkeypatch):
+    """Requests that run concurrently in one process keep their own re-checks.
+
+    A request starting in the process clears the request-level caches, which
+    must not drop what an earlier, still running request re-checked.
+    """
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    _probes(monkeypatch, {repr(sky_clouds.AWS()), repr(sky_clouds.GCP())})
+    monkeypatch.setattr('sky.global_user_state.get_cached_enabled_clouds',
+                        lambda *args, **kwargs: [sky_clouds.AWS()])
+    monkeypatch.setattr(
+        'sky.global_user_state.get_allowed_clouds',
+        # pylint: disable-next=protected-access
+        sky_check._get_workspace_allowed_clouds)
+
+    def new_request():
+        request = contextvars.Context()
+        request.run(context.initialize)
+        return request
+
+    def in_request(request, func):
+
+        def run():
+            with skypilot_config.local_active_workspace_ctx('ws-ro'):
+                return func()
+
+        return request.run(run)
+
+    def enabled():
+        return {
+            repr(c) for c in sky_check.get_cached_enabled_clouds_or_refresh(
+                CloudCapability.COMPUTE)
+        }
+
+    rechecking = new_request()
+    other = new_request()
+    in_request(
+        rechecking,
+        lambda: sky_check.recheck_clouds(CloudCapability.COMPUTE, ['GCP']))
+    assert in_request(other, enabled) == {'AWS'}
+    in_request(other,
+               lambda: annotations.clear_request_level_cache(sync_refresh=True))
+    assert in_request(rechecking, enabled) == {'AWS', 'GCP'}
+
+
 def test_writer_reads_add_no_reader_recheck_entries(tmp_path, monkeypatch):
     """Only re-checks add entries, so a writer's reads cannot crowd them out."""
     _fresh_db(tmp_path, monkeypatch)
@@ -711,6 +770,165 @@ def test_reader_with_a_warm_cache_does_not_probe(tmp_path, monkeypatch):
     assert not runs
 
 
+def test_lowercase_allowed_clouds_do_not_force_a_refresh(tmp_path, monkeypatch):
+    """A check stores canonical names; a lowercase config must still match."""
+    real_get_cached_enabled_clouds = global_user_state.get_cached_enabled_clouds
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr('sky.global_user_state.get_cached_enabled_clouds',
+                        real_get_cached_enabled_clouds)
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None: ['aws', 'gcp']
+                        if keys == ('allowed_clouds',) else default_value)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    runs = _probes(monkeypatch, {repr(sky_clouds.AWS())})
+
+    with skypilot_config.local_active_workspace_ctx('default'):
+        sky_check.check_capabilities(quiet=True, workspace='default')
+        assert global_user_state.get_allowed_clouds('default') == ['AWS', 'GCP']
+        runs.clear()
+        enabled = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.COMPUTE)
+
+    assert [repr(c) for c in enabled] == ['AWS']
+    assert not runs
+
+
+def test_changed_allowed_clouds_still_force_a_refresh(tmp_path, monkeypatch):
+    """A cloud added to a lowercase allowed_clouds still triggers a check."""
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr('sky.global_user_state.get_cached_enabled_clouds',
+                        lambda *args, **kwargs: [sky_clouds.AWS()])
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None: ['aws', 'gcp']
+                        if keys == ('allowed_clouds',) else default_value)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    runs = _probes(monkeypatch, {repr(sky_clouds.AWS())})
+    global_user_state.set_allowed_clouds(['AWS'], 'default')
+
+    with skypilot_config.local_active_workspace_ctx('default'):
+        sky_check.get_cached_enabled_clouds_or_refresh(CloudCapability.COMPUTE)
+
+    assert runs
+
+
+def test_scoped_check_keeps_a_pending_allowed_clouds_refresh(
+        tmp_path, monkeypatch):
+    """Checking one cloud must not record a config change it did not apply."""
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr('sky.global_user_state.get_cached_enabled_clouds',
+                        lambda *args, **kwargs: [sky_clouds.AWS()])
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None: ['aws', 'gcp']
+                        if keys == ('allowed_clouds',) else default_value)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    runs = _probes(monkeypatch, {repr(sky_clouds.AWS())})
+    # Stored before gcp was added to the config.
+    global_user_state.set_allowed_clouds(['AWS'], 'default')
+
+    with skypilot_config.local_active_workspace_ctx('default'):
+        sky_check.check_capabilities(quiet=True,
+                                     clouds=['aws'],
+                                     workspace='default')
+        # Marked stale, not rewritten: it still differs from the config.
+        assert global_user_state.get_allowed_clouds('default') == ['<stale>']
+        runs.clear()
+        sky_check.get_cached_enabled_clouds_or_refresh(CloudCapability.COMPUTE)
+
+    assert runs
+    assert global_user_state.get_allowed_clouds('default') == ['aws', 'gcp']
+
+
+def test_scoped_check_under_a_narrowed_config_keeps_the_restore_refresh(
+        tmp_path, monkeypatch):
+    """Restoring a config a scoped check pruned to must refresh again."""
+    real_get_cached_enabled_clouds = global_user_state.get_cached_enabled_clouds
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr('sky.global_user_state.get_cached_enabled_clouds',
+                        real_get_cached_enabled_clouds)
+    config = {'allowed_clouds': ['aws']}
+    monkeypatch.setattr(
+        'sky.skypilot_config.get_nested',
+        lambda keys, default_value=None: config['allowed_clouds']
+        if keys == ('allowed_clouds',) else default_value)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    _probes(monkeypatch, {repr(sky_clouds.AWS()), repr(sky_clouds.GCP())})
+    # Stored by a full check before the config was narrowed to aws.
+    global_user_state.set_enabled_clouds(['AWS', 'GCP'],
+                                         CloudCapability.COMPUTE, 'default')
+    global_user_state.set_allowed_clouds(['AWS', 'GCP'], 'default')
+
+    with skypilot_config.local_active_workspace_ctx('default'):
+        sky_check.check_capabilities(quiet=True,
+                                     clouds=['aws'],
+                                     workspace='default')
+        config['allowed_clouds'] = ['aws', 'gcp']
+        enabled = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.COMPUTE)
+
+    assert sorted(repr(c) for c in enabled) == ['AWS', 'GCP']
+
+
+def test_scoped_check_then_an_empty_config_still_refreshes(
+        tmp_path, monkeypatch):
+    """The stale marker must not match a config that allows no cloud."""
+    real_get_cached_enabled_clouds = global_user_state.get_cached_enabled_clouds
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr('sky.global_user_state.get_cached_enabled_clouds',
+                        real_get_cached_enabled_clouds)
+    config = {'allowed_clouds': ['aws']}
+    monkeypatch.setattr(
+        'sky.skypilot_config.get_nested',
+        lambda keys, default_value=None: config['allowed_clouds']
+        if keys == ('allowed_clouds',) else default_value)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    _probes(monkeypatch, {repr(sky_clouds.AWS()), repr(sky_clouds.GCP())})
+    # Stored by a full check before the config was narrowed to aws.
+    global_user_state.set_enabled_clouds(['AWS', 'GCP'],
+                                         CloudCapability.COMPUTE, 'default')
+    global_user_state.set_allowed_clouds(['AWS', 'GCP'], 'default')
+
+    with skypilot_config.local_active_workspace_ctx('default'):
+        sky_check.check_capabilities(quiet=True,
+                                     clouds=['aws'],
+                                     workspace='default')
+        config['allowed_clouds'] = []
+        enabled = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.COMPUTE)
+
+    assert not enabled
+
+
+def test_reader_with_lowercase_allowed_clouds_uses_the_stored_rows(
+        tmp_path, monkeypatch):
+    """A reader that cannot refresh must not probe on every read either."""
+    real_get_cached_enabled_clouds = global_user_state.get_cached_enabled_clouds
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr('sky.global_user_state.get_cached_enabled_clouds',
+                        real_get_cached_enabled_clouds)
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None: ['aws', 'gcp']
+                        if keys == ('allowed_clouds',) else default_value)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    runs = _probes(monkeypatch, {repr(sky_clouds.GCP())})
+    # What a writer's `sky check` stored.
+    global_user_state.set_enabled_clouds(['AWS'], CloudCapability.COMPUTE,
+                                         'ws-ro')
+    global_user_state.set_allowed_clouds(['AWS', 'GCP'], 'ws-ro')
+
+    with skypilot_config.local_active_workspace_ctx('ws-ro'):
+        enabled = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.COMPUTE)
+
+    assert [repr(c) for c in enabled] == ['AWS']
+    assert not runs
+
+
 @pytest.mark.parametrize('workspace,hint', [
     ('default', 'Run: '),
     ('ws-ro', 'Ask a member of workspace \'ws-ro\' or an admin to run: '),
@@ -729,3 +947,326 @@ def test_no_cloud_hint_matches_who_can_refresh(tmp_path, monkeypatch, workspace,
                 CloudCapability.COMPUTE, raise_if_no_cloud_access=True)
 
     assert f'Cloud access is not set up. {hint}' in str(e.value)
+
+
+def _kubernetes_contexts(monkeypatch, allowed, usable):
+    """Kubernetes allows `allowed`; the contexts in `usable` pass the check.
+
+    Returns the list of contexts the check probed.
+    """
+    probed = []
+    monkeypatch.setattr(sky_clouds.Kubernetes, 'existing_allowed_contexts',
+                        classmethod(lambda cls, silent=False: list(allowed)))
+
+    def check_single_context(cls, context):
+        del cls
+        probed.append(context)
+        if context in usable:
+            return True, 'enabled.'
+        return False, 'disabled. Reason: unreachable'
+
+    monkeypatch.setattr(sky_clouds.Kubernetes, '_check_single_context',
+                        classmethod(check_single_context))
+    monkeypatch.setattr(
+        'sky.provision.kubernetes.utils.check_port_forward_mode_dependencies',
+        lambda *args, **kwargs: None)
+    monkeypatch.setattr(sky_check, '_print_checked_cloud',
+                        lambda *args, **kwargs: None)
+    monkeypatch.setattr(sky_check, '_summary_message',
+                        lambda *args, **kwargs: '')
+    return probed
+
+
+def _cache_kubernetes(leaves):
+    global_user_state.set_check_results(
+        {
+            repr(sky_clouds.Kubernetes()): {
+                ctx: {
+                    'enabled': enabled,
+                    'reason': 'enabled.' if enabled else 'disabled.'
+                } for ctx, enabled in leaves.items()
+            }
+        },
+        workspace='default',
+        is_full_workspace_run=True,
+    )
+
+
+def _run_limited_check(contexts):
+    return sky_check.check_capabilities(quiet=True,
+                                        clouds=('kubernetes',),
+                                        capabilities=[CloudCapability.COMPUTE],
+                                        workspace='default',
+                                        kubernetes_contexts=contexts)
+
+
+def test_kubernetes_contexts_checks_given_and_uncached_contexts(
+        tmp_path, monkeypatch):
+    """Cached contexts outside `kubernetes_contexts` keep their results."""
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    _restrict_registry(monkeypatch, {'kubernetes'})
+    _cache_kubernetes({'ctx-a': True, 'ctx-b': False, 'ctx-gone': True})
+    probed = _kubernetes_contexts(
+        monkeypatch,
+        allowed=['ctx-a', 'ctx-b', 'ctx-c', 'ctx-new'],
+        usable={'ctx-c', 'ctx-new'})
+
+    _run_limited_check(['ctx-new', 'ctx-not-allowed'])
+
+    assert sorted(probed) == ['ctx-c', 'ctx-new']
+    leaves = global_user_state.get_cached_check_results('default')[repr(
+        sky_clouds.Kubernetes())]
+    assert {ctx: leaf['enabled'] for ctx, leaf in leaves.items()} == {
+        'ctx-a': True,
+        'ctx-b': False,
+        'ctx-gone': True,
+        'ctx-c': True,
+        'ctx-new': True,
+    }
+
+
+def test_kubernetes_contexts_cached_enabled_context_keeps_kubernetes_enabled(
+        tmp_path, monkeypatch):
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    _restrict_registry(monkeypatch, {'kubernetes'})
+    _cache_kubernetes({'ctx-a': True})
+    probed = _kubernetes_contexts(monkeypatch,
+                                  allowed=['ctx-a', 'ctx-new'],
+                                  usable=set())
+
+    result = _run_limited_check(['ctx-new'])
+
+    assert probed == ['ctx-new']
+    assert result['default'] == {
+        repr(sky_clouds.Kubernetes()): [CloudCapability.COMPUTE]
+    }
+
+
+def test_kubernetes_contexts_no_enabled_context_disables_kubernetes(
+        tmp_path, monkeypatch):
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    _restrict_registry(monkeypatch, {'kubernetes'})
+    # Disallowed contexts do not count, even when cached as enabled.
+    _cache_kubernetes({'ctx-a': False, 'ctx-gone': True})
+    probed = _kubernetes_contexts(monkeypatch,
+                                  allowed=['ctx-a', 'ctx-new'],
+                                  usable=set())
+
+    result = _run_limited_check(['ctx-new'])
+
+    assert probed == ['ctx-new']
+    assert result['default'] == {}
+
+
+def test_kubernetes_contexts_outside_allowed_checks_nothing(
+        tmp_path, monkeypatch):
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    _restrict_registry(monkeypatch, {'kubernetes'})
+    _cache_kubernetes({'ctx-a': True})
+    probed = _kubernetes_contexts(monkeypatch,
+                                  allowed=['ctx-a'],
+                                  usable={'ctx-a'})
+
+    result = _run_limited_check(['ctx-not-allowed'])
+
+    assert not probed
+    assert result['default'] == {
+        repr(sky_clouds.Kubernetes()): [CloudCapability.COMPUTE]
+    }
+
+
+def test_kubernetes_details_list_only_checked_contexts(monkeypatch):
+    monkeypatch.setattr(
+        sky_clouds.Kubernetes, 'existing_allowed_contexts',
+        classmethod(lambda cls, silent=False: ['ctx-a', 'ctx-b']))
+
+    # pylint: disable-next=protected-access
+    details = sky_check._format_context_details(sky_clouds.Kubernetes(),
+                                                show_details=True,
+                                                ctx2text={'ctx-b': 'enabled.'})
+
+    assert 'ctx-b: enabled.' in details
+    assert 'ctx-a' not in details
+
+
+def test_kubernetes_contexts_requires_clouds():
+    with pytest.raises(ValueError):
+        sky_check.check_capabilities(quiet=True,
+                                     clouds=None,
+                                     workspace='default',
+                                     kubernetes_contexts=['ctx-new'])
+
+
+def test_kubernetes_contexts_unreadable_cache_checks_every_context(
+        tmp_path, monkeypatch):
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    _restrict_registry(monkeypatch, {'kubernetes'})
+    probed = _kubernetes_contexts(monkeypatch,
+                                  allowed=['ctx-a', 'ctx-new'],
+                                  usable={'ctx-a'})
+
+    def unreadable(workspace):
+        raise RuntimeError(f'cannot read {workspace}')
+
+    monkeypatch.setattr(global_user_state, 'get_cached_check_results',
+                        unreadable)
+
+    result = _run_limited_check(['ctx-new'])
+
+    assert sorted(probed) == ['ctx-a', 'ctx-new']
+    assert result['default'] == {
+        repr(sky_clouds.Kubernetes()): [CloudCapability.COMPUTE]
+    }
+
+
+def test_allowed_clouds_change_refreshes_every_capability(
+        tmp_path, monkeypatch):
+    _fresh_db(tmp_path, monkeypatch)
+    cached_enabled_clouds = global_user_state.get_cached_enabled_clouds
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr(global_user_state, 'get_cached_enabled_clouds',
+                        cached_enabled_clouds)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    runs = _probes(monkeypatch, {'AWS', 'GCP'})
+    # Both rows were cached before GCP was added to allowed_clouds.
+    for capability in (CloudCapability.COMPUTE, CloudCapability.STORAGE):
+        global_user_state.set_enabled_clouds(['AWS'], capability, 'default')
+    global_user_state.set_allowed_clouds(['AWS'], 'default')
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None:
+                        (['AWS', 'GCP']
+                         if keys == ('allowed_clouds',) else default_value))
+
+    with skypilot_config.local_active_workspace_ctx('default'):
+        compute = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.COMPUTE)
+        probe_runs = len(runs)
+        storage = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.STORAGE)
+
+    assert sorted(repr(c) for c in compute) == ['AWS', 'GCP']
+    # The compute refresh recorded the new config, so storage must have
+    # been refreshed along with it.
+    assert sorted(repr(c) for c in storage) == ['AWS', 'GCP']
+    assert len(runs) == probe_runs
+
+
+def test_single_capability_check_does_not_record_allowed_clouds(
+        tmp_path, monkeypatch):
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    _probes(monkeypatch, {'AWS', 'GCP'})
+    global_user_state.set_allowed_clouds(['AWS'], 'default')
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None:
+                        (['AWS', 'GCP']
+                         if keys == ('allowed_clouds',) else default_value))
+
+    sky_check.check_capability(CloudCapability.COMPUTE,
+                               quiet=True,
+                               workspace='default')
+
+    # Storage was not refreshed, so the config change is still pending.
+    assert global_user_state.get_allowed_clouds('default') == ['<stale>']
+
+
+def test_allowed_clouds_change_refreshes_every_user_with_submit_as_user(
+        tmp_path, monkeypatch):
+    """One user's refresh must not mark the change applied for another."""
+    real_get_cached_enabled_clouds = global_user_state.get_cached_enabled_clouds
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr('sky.global_user_state.get_cached_enabled_clouds',
+                        real_get_cached_enabled_clouds)
+    monkeypatch.setattr(global_user_state, '_slurm_submit_as_user_enabled',
+                        lambda: True)
+    user = [models.User(id='alice-id', name='alice')]
+    monkeypatch.setattr('sky.utils.common_utils.get_current_user',
+                        lambda: user[0])
+    config = {'allowed_clouds': ['aws', 'gcp']}
+    monkeypatch.setattr(
+        'sky.skypilot_config.get_nested',
+        lambda keys, default_value=None: config['allowed_clouds']
+        if keys == ('allowed_clouds',) else default_value)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    _probes(monkeypatch, {repr(sky_clouds.AWS()), repr(sky_clouds.GCP())})
+    with skypilot_config.local_active_workspace_ctx('default'):
+        for name in ('alice', 'bob'):
+            user[0] = models.User(id=f'{name}-id', name=name)
+            sky_check.check_capabilities(quiet=True, workspace='default')
+
+        # The admin removes gcp; alice reads first.
+        config['allowed_clouds'] = ['aws']
+        user[0] = models.User(id='alice-id', name='alice')
+        alice = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.COMPUTE)
+        user[0] = models.User(id='bob-id', name='bob')
+        bob = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.COMPUTE)
+
+    assert [repr(c) for c in alice] == ['AWS']
+    assert [repr(c) for c in bob] == ['AWS']
+
+
+def test_full_check_records_allowed_clouds_after_the_cached_clouds(
+        tmp_path, monkeypatch):
+    """While a check probes, reads must still see the config as pending."""
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None:
+                        (['AWS', 'GCP']
+                         if keys == ('allowed_clouds',) else default_value))
+    global_user_state.set_allowed_clouds(['AWS'], 'default')
+    seen_while_probing = []
+
+    def _run(func, combinations, *args, **kwargs):
+        del func, args, kwargs
+        seen_while_probing.append(
+            global_user_state.get_allowed_clouds('default'))
+        return [
+            (capability, True, 'checked') for _, capability, _ in combinations
+        ]
+
+    monkeypatch.setattr('sky.utils.subprocess_utils.run_in_parallel', _run)
+    monkeypatch.setattr(sky_check, '_print_checked_cloud',
+                        lambda *args, **kwargs: None)
+    monkeypatch.setattr(sky_check, '_summary_message',
+                        lambda *args, **kwargs: '')
+
+    sky_check.check_capabilities(quiet=True, workspace='default')
+
+    assert seen_while_probing == [['AWS']]
+    assert global_user_state.get_allowed_clouds('default') == ['AWS', 'GCP']
+
+
+def test_unrecorded_allowed_clouds_still_refresh_under_an_empty_config(
+        tmp_path, monkeypatch):
+    """A missing record must not read as `[]`, a valid config."""
+    real_get_cached_enabled_clouds = global_user_state.get_cached_enabled_clouds
+    _fresh_db(tmp_path, monkeypatch)
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr('sky.global_user_state.get_cached_enabled_clouds',
+                        real_get_cached_enabled_clouds)
+    monkeypatch.setattr('sky.skypilot_config.get_nested',
+                        lambda keys, default_value=None: []
+                        if keys == ('allowed_clouds',) else default_value)
+    _restrict_registry(monkeypatch, {'aws', 'gcp'})
+    _probes(monkeypatch, {repr(sky_clouds.AWS())})
+    # Cached before the allowed_clouds record existed for this key, e.g.
+    # under the workspace-wide key before it became per user.
+    global_user_state.set_enabled_clouds(['AWS'], CloudCapability.COMPUTE,
+                                         'default')
+
+    with skypilot_config.local_active_workspace_ctx('default'):
+        enabled = sky_check.get_cached_enabled_clouds_or_refresh(
+            CloudCapability.COMPUTE)
+
+    assert not enabled

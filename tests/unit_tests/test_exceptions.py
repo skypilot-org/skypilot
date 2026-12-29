@@ -1,5 +1,7 @@
 """Test exception serialization and deserialization."""
 
+import pickle
+
 from sky import exceptions
 from sky.utils import status_lib
 
@@ -281,3 +283,23 @@ def test_wrap_unsafe_exceptions():
     sky_safe = _serialize_deserialize(sky_error)
     assert isinstance(sky_safe, exceptions.ClusterNotUpError)
     assert str(sky_safe) == 'test cluster'
+
+
+def test_refused_by_config():
+    refusal = exceptions.InvalidCloudConfigs('bad pod_config')
+    cases = [
+        ([], False),
+        ([refusal], True),
+        ([refusal, refusal], True),
+        ([refusal, exceptions.ResourcesUnavailableError('no room')], False),
+        ([refusal, exceptions.NotSupportedError('no')], False),
+    ]
+    for history, expected in cases:
+        error = exceptions.ResourcesUnavailableError('x',
+                                                     failover_history=history)
+        assert error.refused_by_config() is expected, history
+        # As the controller reads it back from the launch request.
+        stored = pickle.loads(
+            pickle.dumps(exceptions.serialize_exception(error)))
+        assert exceptions.deserialize_exception(
+            stored).refused_by_config() is expected, history

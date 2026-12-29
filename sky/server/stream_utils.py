@@ -4,7 +4,7 @@ import asyncio
 import collections
 import pathlib
 import random
-from typing import Any, AsyncGenerator, Deque, List, Optional
+from typing import Any, AsyncGenerator, Deque, List, Optional, Set
 import zlib
 
 import aiofiles
@@ -19,6 +19,9 @@ from sky.utils import rich_utils
 from sky.utils import status_lib
 
 logger = sky_logging.init_logger(__name__)
+
+# The event loop holds only weak references to tasks.
+_background_tasks: Set[asyncio.Task] = set()
 
 # When streaming log lines, buffer the lines in memory and flush them in chunks
 # to improve log tailing throughput. Buffer size is the max size bytes of each
@@ -685,10 +688,8 @@ async def _discard_log_after_stream(
     # log_provider imports this module, so this cannot be a top-level import.
     # pylint: disable=import-outside-toplevel
     from sky.server.requests import log_provider as lp
-    try:
-        async for chunk in stream:
-            yield chunk
-    finally:
+
+    async def close_and_discard() -> None:
         # Close first: ``stream`` holds the log file open, and an open fd keeps
         # its blocks allocated after the unlink. The unlink runs in a thread
         # because ~/.sky can be on the state volume, where it is a network
@@ -698,6 +699,17 @@ async def _discard_log_after_stream(
         finally:
             await asyncio.to_thread(lp.get_log_provider().discard_log,
                                     request_id)
+
+    try:
+        async for chunk in stream:
+            yield chunk
+    finally:
+        # A client disconnect cancels the response task, and every await in
+        # this block with it, so the cleanup runs in its own shielded task.
+        cleanup = asyncio.create_task(close_and_discard())
+        _background_tasks.add(cleanup)
+        cleanup.add_done_callback(_background_tasks.discard)
+        await asyncio.shield(cleanup)
 
 
 def stream_response_for_long_request(

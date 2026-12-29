@@ -290,3 +290,20 @@ class TestConsolidationEventInstancePersistence:
             assert mock_event.call_count == 2
             assert mock.call(pool=False) in mock_event.call_args_list
             assert mock.call(pool=True) in mock_event.call_args_list
+
+
+@pytest.mark.parametrize('configured,expected', [(None, 60), (600, 600)])
+def test_status_refresh_interval_is_configurable(monkeypatch, configured,
+                                                 expected):
+    monkeypatch.setattr('sky.backends.backend_utils.refresh_cluster_records',
+                        mock.MagicMock())
+    monkeypatch.setattr(
+        skypilot_config, 'get_nested', lambda keys, default: configured
+        if keys == ('daemons', 'skypilot-status-refresh-daemon',
+                    'interval_seconds') and configured else default)
+    sleep = mock.MagicMock()
+    monkeypatch.setattr(daemons.time, 'sleep', sleep)
+
+    daemons.refresh_cluster_status_event()
+
+    sleep.assert_called_once_with(expected)

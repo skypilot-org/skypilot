@@ -17,6 +17,7 @@ from sky import resources as resources_lib
 from sky import sky_logging
 from sky.data import data_utils
 from sky.data import storage as storage_lib
+from sky.data import storage_utils
 from sky.provision import docker_utils
 from sky.serve import service_spec
 from sky.skylet import constants
@@ -79,6 +80,12 @@ def _is_valid_name(name: Optional[str]) -> bool:
     if name is None:
         return True
     return bool(re.fullmatch(_VALID_NAME_REGEX, name))
+
+
+# Public aliases so other modules (e.g. dag_utils, for pipeline header names)
+# validate names against the same single rule as task names.
+is_valid_name = _is_valid_name
+VALID_NAME_DESCR = _VALID_NAME_DESCR
 
 
 def _fill_in_env_vars(
@@ -427,8 +434,10 @@ class Task:
           docker_image: (EXPERIMENTAL: Only in effect when LocalDockerBackend
             is used.) The base docker image that this Task will be built on.
             Defaults to 'gpuci/miniforge-cuda:11.4-devel-ubuntu18.04'.
-          event_callback: A bash script that will be executed when the task
-            changes state.
+          event_callback: (Deprecated) A bash script that the jobs controller
+            runs when a managed job changes state. Disabled unless the API
+            server sets ``jobs.allow_event_callback: true``; it will be removed
+            in a future release.
           blocked_resources: A set of resources that this task cannot run on.
           api_server_access: If True, auto-inject API server credentials
             (endpoint and service account token) into the job's environment
@@ -668,11 +677,14 @@ class Task:
                     'Workdir must be a valid directory (or '
                     f'a symlink to a directory). {user_workdir} not found.')
 
+        # Never run git on server-held user content; the client already sent
+        # the workdir's commit in _metadata.
+        if storage_utils.is_server_staged(self.workdir):
+            return
         git_commit = common_utils.get_git_commit(self.workdir)
         # Always prefer the workdir's commit over any previously set value
         # (e.g. from the YAML file's repo). But don't overwrite a valid
-        # value with None, which happens on the server where the uploaded
-        # blob directory is not a git repo.
+        # value with None.
         if git_commit is not None:
             self._metadata['git_commit'] = git_commit
 
@@ -1073,6 +1085,21 @@ class Task:
             config = {}
         config['_user_specified_yaml'] = yaml_str
         return Task.from_yaml_config(config)
+
+    def named_volumes(self) -> List[str]:
+        """Names of the existing volumes the task's `volumes` refer to.
+
+        Follows resolve_and_validate_volumes: a dict with `size` is an
+        ephemeral volume even if it also has a `name`.
+        """
+        names = []
+        for vol in self._volumes.values():
+            if isinstance(vol, str):
+                names.append(vol)
+            elif (isinstance(vol, dict) and 'size' not in vol and
+                  'name' in vol):
+                names.append(vol['name'])
+        return names
 
     def resolve_and_validate_volumes(self) -> None:
         """Resolve volumes config to volume mounts and validate them.

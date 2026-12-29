@@ -1,6 +1,7 @@
 """Utils shared between all of sky"""
 
 import base64
+import contextvars
 import ctypes
 import difflib
 import enum
@@ -22,7 +23,7 @@ import sys
 import tempfile
 import time
 import typing
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import uuid
 
 import jsonschema
@@ -389,12 +390,38 @@ _CLIENT_ENTRYPOINT_KEY = 'client_entrypoint'
 _USING_REMOTE_API_SERVER_KEY = 'using_remote_api_server'
 _USER_KEY = 'user'
 _REQUEST_ID_KEY = 'request_id'
+_REQUEST_NAME_KEY = 'request_name'
+_CLIENT_VERSION_KEY = 'client_version'
+_REQUEST_PATH_KEY = 'request_path'
+_RESUME_STATE_KEY = 'resume_state'
+
+# The HTTP request the current code runs on behalf of, set by the server's
+# request-ID middleware. Unlike the request-context vars above it is set for
+# every HTTP request, including synchronous handlers that run in the server
+# process rather than on an executor worker. A plain ContextVar so it is
+# isolated per request task and thread.
+_HTTP_REQUEST_ID: contextvars.ContextVar[
+    Optional[str]] = contextvars.ContextVar('http_request_id', default=None)
+# The path the HTTP request being served arrived on, recorded with its id.
+_HTTP_REQUEST_PATH: contextvars.ContextVar[
+    Optional[str]] = contextvars.ContextVar('http_request_path', default=None)
+
+# The authenticated user of the request being served, for code (such as a
+# synchronous handler) that runs without a request context. A plain ContextVar
+# so a value never leaks across requests.
+_CURRENT_AUTH_USER: contextvars.ContextVar[Optional['models.User']] = (
+    contextvars.ContextVar('current_auth_user', default=None))
 
 
 def set_request_context(client_entrypoint: Optional[str],
                         client_command: Optional[str],
                         using_remote_api_server: bool,
-                        user: Optional['models.User'], request_id: str) -> None:
+                        user: Optional['models.User'],
+                        request_id: str,
+                        request_name: Optional[str] = None,
+                        client_version: Optional[str] = None,
+                        request_path: Optional[str] = None,
+                        resume_state: Optional[str] = None) -> None:
     """Override the current client entrypoint and command.
 
     This is useful when we are on the SkyPilot API server side and we have a
@@ -408,6 +435,37 @@ def set_request_context(client_entrypoint: Optional[str],
                             using_remote_api_server)
     context.set_context_var(_USER_KEY, user)
     context.set_context_var(_REQUEST_ID_KEY, request_id)
+    context.set_context_var(_REQUEST_NAME_KEY, request_name)
+    context.set_context_var(_CLIENT_VERSION_KEY, client_version)
+    context.set_context_var(_REQUEST_PATH_KEY, request_path)
+    context.set_context_var(_RESUME_STATE_KEY, resume_state)
+
+
+def clear_request_identity() -> None:
+    """Forget the request id, name, route and client version set by
+    ``set_request_context``, once the request has finished.
+
+    In a worker process reused across requests with no SkyPilot context, the
+    values live in process scope; clearing them keeps a later caller in the
+    process (e.g. a thread the finished request started) from being taken
+    as part of it.
+    """
+    for key in (_REQUEST_ID_KEY, _REQUEST_NAME_KEY, _REQUEST_PATH_KEY,
+                _CLIENT_VERSION_KEY):
+        context.set_context_var(key, None)
+
+
+def set_http_request_id(request_id: Optional[str],
+                        path: Optional[str] = None) -> None:
+    """Records the id (and the path it arrived on) of the HTTP request being
+    served."""
+    _HTTP_REQUEST_ID.set(request_id)
+    _HTTP_REQUEST_PATH.set(path)
+
+
+def set_current_auth_user(user: Optional['models.User']) -> None:
+    """Records the authenticated user of the HTTP request being served."""
+    _CURRENT_AUTH_USER.set(user)
 
 
 def get_current_request_id() -> str:
@@ -415,7 +473,56 @@ def get_current_request_id() -> str:
     value = context.get_context_var('request_id')
     if value is not None:
         return value
+    http_request_id = _HTTP_REQUEST_ID.get()
+    if http_request_id is not None:
+        return http_request_id
     return 'dummy-request-id'
+
+
+def get_current_request_name() -> Optional[str]:
+    """Returns the name of the request being executed, if known."""
+    return context.get_context_var(_REQUEST_NAME_KEY)
+
+
+def get_current_request_path() -> Optional[str]:
+    """Returns the HTTP route of the current request (e.g. '/status'), if
+    known: the route a request running on an executor worker was submitted
+    through, else the route of the HTTP request being served."""
+    value = context.get_context_var(_REQUEST_PATH_KEY)
+    if value is not None:
+        return value
+    if _HTTP_REQUEST_ID.get() is None:
+        return None
+    # pylint: disable=import-outside-toplevel
+    from sky.server.requests import workspace_access
+    endpoint = workspace_access.get_request_endpoint()
+    if endpoint is not None:
+        return endpoint[0]
+    # Before the endpoint is dispatched (e.g. a role seeded by an auth
+    # middleware on a user's first request), the path the request arrived on.
+    return _HTTP_REQUEST_PATH.get()
+
+
+def get_current_client_version() -> Optional[str]:
+    """Returns the version string of the client that sent the current request,
+    as reported in the request header, if known."""
+    value = context.get_context_var(_CLIENT_VERSION_KEY)
+    if value is not None:
+        return value
+    # Synchronous HTTP handlers run without an executor request context; the
+    # server's APIVersionMiddleware records the header's value for the HTTP
+    # request in `sky.server.versions`.
+    # pylint: disable=import-outside-toplevel
+    from sky.server import versions
+    http_value = versions.get_remote_version()
+    if http_value == 'unknown':
+        return None
+    return http_value
+
+
+def is_in_http_request() -> bool:
+    """Whether this code runs on behalf of an HTTP API request."""
+    return (is_in_request_context() or _HTTP_REQUEST_ID.get() is not None)
 
 
 def is_in_request_context() -> bool:
@@ -430,6 +537,14 @@ def is_in_request_context() -> bool:
     propagating to a caller that cannot reschedule it.
     """
     return context.get_context_var(_REQUEST_ID_KEY) is not None
+
+
+def get_resume_state() -> Optional[str]:
+    """Returns the state a paused run of the current request left, if any.
+
+    See ``resume_state`` of ``exceptions.ExecutionPausedError``.
+    """
+    return context.get_context_var(_RESUME_STATE_KEY)
 
 
 def get_current_request_actor() -> Optional[str]:
@@ -465,6 +580,9 @@ def get_current_command() -> str:
 def get_current_user() -> 'models.User':
     """Returns the user in current server session."""
     value = context.get_context_var(_USER_KEY)
+    if value is not None:
+        return value
+    value = _CURRENT_AUTH_USER.get()
     if value is not None:
         return value
     return models.User.get_current_user()
@@ -538,6 +656,8 @@ def get_pretty_entrypoint_cmd() -> str:
 
     # Redact sensitive values from secrets arguments
     argv = _redact_secrets_values(argv)
+    # Redact the token and the endpoint password of `sky api login`
+    argv = _redact_api_login_credentials(argv)
 
     return shlex.join(argv)
 
@@ -642,45 +762,133 @@ def _redact_secrets_values(argv: List[str]) -> List[str]:
     try:
         if not argv:
             return argv or []
-
-        result = []
-        i = 0
-
-        while i < len(argv):
-            arg = argv[i]
-
-            # Ensure arg is a string
-            if not isinstance(arg, str):
-                result.append(arg)
-                i += 1
-                continue
-
-            if arg == '--secret' and i + 1 < len(argv):
-                result.append(arg)
-                next_arg = argv[i + 1]
-                # Ensure next_arg is a string and handle redaction safely
-                if isinstance(next_arg, str):
-                    redacted = re.sub(r'^([^=]+)=.*', r'\1=<redacted>',
-                                      next_arg)
-                    result.append(redacted)
-                else:
-                    result.append(next_arg)
-                i += 2
-            elif arg.startswith('--secret='):
-                # Redact only if there's a value after the key
-                redacted = re.sub(r'^(--secret=[^=]+)=.*', r'\1=<redacted>',
-                                  arg)
-                result.append(redacted)
-                i += 1
-            else:
-                result.append(arg)
-                i += 1
-
-        return result
+        return redact_flag_values(argv, ('--secret',))
     except Exception:  # pylint: disable=broad-except
         # If anything goes wrong with redaction, return original argv
         # This ensures the command can still execute
         return argv or []
+
+
+def redact_flag_values(argv: List[str], flags: Tuple[str, ...]) -> List[str]:
+    """``argv`` with the value of every ``FLAG K=V`` or ``FLAG=K=V`` replaced
+    by ``<redacted>``, for each flag in ``flags``. The key is kept, and so is
+    a bare ``FLAG K`` (the value comes from the caller's environment).
+
+    Works per token, so a value with spaces or quotes is redacted whole.
+    """
+    result: List[Any] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if not isinstance(arg, str):
+            result.append(arg)
+            i += 1
+            continue
+        if arg in flags and i + 1 < len(argv):
+            result.append(arg)
+            value = argv[i + 1]
+            if isinstance(value, str):
+                value = re.sub(r'^([^=]+)=.*',
+                               r'\1=<redacted>',
+                               value,
+                               flags=re.DOTALL)
+            result.append(value)
+            i += 2
+            continue
+        flag, sep, value = arg.partition('=')
+        if sep and flag in flags:
+            arg = flag + '=' + re.sub(
+                r'^([^=]+)=.*', r'\1=<redacted>', value, flags=re.DOTALL)
+        result.append(arg)
+        i += 1
+    return result
+
+
+# The options of `sky api login` whose value is or can hold a credential.
+_API_LOGIN_TOKEN_OPTIONS = ('--service-account-token', '--token', '-t')
+_API_LOGIN_ENDPOINT_OPTIONS = ('--endpoint', '-e')
+
+
+def _redact_endpoint_password(endpoint: str) -> str:
+    """``[scheme://]user:password@host`` with the password redacted.
+
+    Replaces everything from the first ``:`` after the scheme to the last
+    ``@``. This covers a user name that is an email address and a password
+    with unescaped special characters, and can hide more than the password
+    when the path contains an ``@``. An endpoint without a password is
+    returned unchanged.
+    """
+    scheme, sep, rest = endpoint.partition('://')
+    if not sep:
+        scheme, rest = '', endpoint
+    colon = rest.find(':')
+    at = rest.rfind('@')
+    if colon < 0 or at < colon:
+        return endpoint
+    return f'{scheme}{sep}{rest[:colon]}:<redacted>{rest[at:]}'
+
+
+def _redact_api_login_credentials(argv: List[str]) -> List[str]:
+    """Redact the token and the endpoint password of ``sky api login``.
+
+    Covers ``OPTION VALUE``, ``--option=VALUE`` and ``-oVALUE``. Any other
+    command is returned unchanged: ``-t`` and ``-e`` mean other things there.
+
+    Args:
+        argv: Command line arguments
+
+    Returns:
+        A new argv with the values redacted. If anything goes wrong, the
+        program name followed by ``<redacted>``, so that a failure cannot
+        leave a credential in the result.
+
+    Examples:
+        ['sky', 'api', 'login', '--token', 'sky_abc'] ->
+        ['sky', 'api', 'login', '--token', '<redacted>']
+
+        ['sky', 'api', 'login', '-e', 'https://user:pw@host'] ->
+        ['sky', 'api', 'login', '-e', 'https://user:<redacted>@host']
+
+        ['sky', 'launch', '-t', 'm5.large'] ->
+        ['sky', 'launch', '-t', 'm5.large'] (no change)
+    """
+    if not argv:
+        return argv or []
+    try:
+        subcommand = [arg for arg in argv[1:] if not arg.startswith('-')][:2]
+        if subcommand != ['api', 'login']:
+            return argv
+
+        def redact(option: str, value: str) -> str:
+            if option in _API_LOGIN_TOKEN_OPTIONS:
+                return '<redacted>'
+            return _redact_endpoint_password(value)
+
+        options = _API_LOGIN_TOKEN_OPTIONS + _API_LOGIN_ENDPOINT_OPTIONS
+        result: List[str] = []
+        # The option whose value is the next argument, if any.
+        value_of: Optional[str] = None
+        for arg in argv:
+            if value_of is not None:
+                result.append(redact(value_of, arg))
+                value_of = None
+                continue
+            if arg in options:
+                result.append(arg)
+                value_of = arg
+                continue
+            for option in options:
+                # --option=VALUE, or -oVALUE for a short option.
+                prefix = option + '=' if option.startswith('--') else option
+                if arg.startswith(prefix):
+                    arg = prefix + redact(option, arg[len(prefix):])
+                    break
+            result.append(arg)
+        return result
+    except Exception:  # pylint: disable=broad-except
+        # Redaction must not fail the command, and must not return the
+        # arguments unredacted either.
+        return argv[:1] + ['<redacted>']
 
 
 def user_and_hostname_hash() -> str:
@@ -1020,6 +1228,74 @@ def get_cleaned_username(username: str = '') -> str:
     return username
 
 
+# C0 controls, DEL, the C1 control block (U+0080-U+009F, which includes NEL
+# U+0085), and the two YAML line-break code points U+2028/U+2029. A value
+# carrying any of these can break out of a YAML scalar or a shell line when
+# interpolated into a rendered launch script.
+_CONTROL_OR_LINE_BREAK_CHARS = frozenset([chr(c) for c in range(0x20)] +
+                                         [chr(0x7f)] +
+                                         [chr(c) for c in range(0x80, 0xa0)] +
+                                         [chr(0x2028), chr(0x2029)])
+
+
+def contains_control_or_line_break(value: str) -> bool:
+    """Whether ``value`` carries a control char or a YAML line-break code point.
+
+    Used at trust boundaries to reject strings that would otherwise escape a
+    YAML scalar or a shell line once rendered into a controller launch script.
+    """
+    return any(c in _CONTROL_OR_LINE_BREAK_CHARS for c in value)
+
+
+def _yaml_scalar_unsafe_codepoint(codepoint: int) -> bool:
+    """Whether a code point, left raw in a double-quoted YAML scalar, would make
+    PyYAML's reader reject the whole stream or act as a YAML line break.
+
+    PyYAML allows only tab/LF/CR, U+0020-U+007E, U+0085, U+00A0-U+D7FF,
+    U+E000-U+FFFD and U+10000-U+10FFFF in the stream; U+0085/U+2028/U+2029 are
+    additionally line breaks that would escape the scalar. ``json.dumps``
+    already escapes U+0000-U+001F, so this is the remainder it leaves raw.
+    """
+    return (0x7f <= codepoint <= 0x9f or 0xd800 <= codepoint <= 0xdfff or
+            codepoint in (0x2028, 0x2029, 0xfffe, 0xffff))
+
+
+def _sky_yaml_scalar(value: Any) -> str:
+    """A YAML-safe JSON scalar for an untrusted string in a rendered template.
+
+    Like Jinja's ``tojson`` but ``ensure_ascii=False`` so a non-BMP character
+    (e.g. an emoji in a username) stays itself instead of becoming the
+    surrogate pair ``ensure_ascii`` emits, which PyYAML rejects at load. Every
+    other code point that would make PyYAML's reader reject the stream, or act
+    as a YAML line break, is escaped back to a backslash-u escape so the scalar
+    loads cleanly and cannot break out of its key/value. The goal is
+    containment, not a guaranteed byte-for-byte round-trip: a lone surrogate
+    (e.g. from a YAML ``"\\ud800"`` escape) escapes to ``\\udXXX`` and still
+    fails under the libyaml ``CSafeLoader``, which is an acceptable load-time
+    error rather than an injection.
+    """
+    text = json.dumps(value, ensure_ascii=False)
+    return ''.join('\\u%04x' %
+                   ord(ch) if _yaml_scalar_unsafe_codepoint(ord(ch)) else ch
+                   for ch in text)
+
+
+_sky_jinja_env = None
+
+
+def _get_sky_jinja_env() -> 'jinja2.Environment':
+    """A cached Jinja environment carrying SkyPilot's custom filters.
+
+    Built lazily so ``jinja2`` stays a lazy import (CLI import time).
+    """
+    global _sky_jinja_env
+    if _sky_jinja_env is None:
+        env = jinja2.Environment()
+        env.filters['sky_yaml_scalar'] = _sky_yaml_scalar
+        _sky_jinja_env = env
+    return _sky_jinja_env
+
+
 def fill_template(template_ref: str, variables: Dict[str, Any],
                   output_path: str) -> None:
     """Create a file from a Jinja template.
@@ -1043,7 +1319,7 @@ def fill_template(template_ref: str, variables: Dict[str, Any],
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
     # Write out yaml config.
-    j2_template = jinja2.Template(template)
+    j2_template = _get_sky_jinja_env().from_string(template)
     content = j2_template.render(**variables)
     with open(output_path, 'w', encoding='utf-8') as fout:
         fout.write(content)
@@ -1307,6 +1583,27 @@ def removeprefix(string: str, prefix: str) -> str:
 _JEMALLOC_PURGE_ALL_ARENAS = b'arena.4096.purge'
 
 
+def get_jemalloc_mallctl(process: Any) -> Optional[Any]:
+    """jemalloc's mallctl() when jemalloc is the process allocator, else None.
+
+    `process` is the process's global symbol namespace, ctypes.CDLL(None).
+    mallctl resolves when jemalloc is the process allocator, for example
+    preloaded with LD_PRELOAD. Check this before calling glibc's malloc
+    functions: with jemalloc preloaded they still resolve, but act on glibc's
+    own, unused heap. The returned function has its argument and result
+    types set.
+    """
+    mallctl = getattr(process, 'mallctl', None)
+    if mallctl is None:
+        return None
+    mallctl.argtypes = [
+        ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_size_t
+    ]
+    mallctl.restype = ctypes.c_int
+    return mallctl
+
+
 @functools.lru_cache(maxsize=1)
 def _get_free_memory_returner() -> Optional[Callable[[], int]]:
     """Returns a function that returns freed heap memory to the OS.
@@ -1318,13 +1615,8 @@ def _get_free_memory_returner() -> Optional[Callable[[], int]]:
     if not sys.platform.startswith('linux'):
         return None
     process = ctypes.CDLL(None)
-    mallctl = getattr(process, 'mallctl', None)
+    mallctl = get_jemalloc_mallctl(process)
     if mallctl is not None:
-        mallctl.argtypes = [
-            ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_size_t
-        ]
-        mallctl.restype = ctypes.c_int
         return lambda: mallctl(_JEMALLOC_PURGE_ALL_ARENAS, None, None, None, 0)
     malloc_trim = getattr(process, 'malloc_trim', None)
     if malloc_trim is None:
@@ -1549,3 +1841,11 @@ def atomic_create_text(path: str, content: str, mode: int = 0o644) -> bool:
             os.remove(tmp_path)
         except FileNotFoundError:
             pass
+
+
+def check_page(limit: Optional[int], has_cursor: bool) -> None:
+    """Raises ValueError for a page size below 1 or a cursor without one."""
+    if limit is not None and limit < 1:
+        raise ValueError(f'Limit must be at least 1, got {limit}')
+    if has_cursor and limit is None:
+        raise ValueError('A cursor requires limit.')

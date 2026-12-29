@@ -325,7 +325,7 @@ def test_flag_stripped_from_client_env_vars(monkeypatch):
     user = types.SimpleNamespace(id=USER, name=USER)
     monkeypatch.setattr(executor.global_user_state,
                         'add_or_update_user',
-                        lambda u, return_user=False: (None, user))
+                        lambda u, return_user=False, **kw: (None, user))
     monkeypatch.setattr(executor.server_common, 'reload_for_new_request',
                         lambda **kw: None)
     monkeypatch.setattr(executor.skypilot_config, 'override_skypilot_config',

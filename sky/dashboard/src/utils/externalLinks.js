@@ -121,7 +121,6 @@ export const extractLinksFromLogs = (logLines, patterns, existingMatches) => {
         if (pattern.test(cleanToken)) {
           extractedLinks[label] = cleanToken;
           foundPatterns.add(label);
-          break;
         }
       }
     }

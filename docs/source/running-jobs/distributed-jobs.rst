@@ -149,6 +149,7 @@ Executing a distributed Ray program
 **Best practices for Ray on SkyPilot:**
 
 - **Do:** Use SkyPilot's ``~/sky_templates/ray/start_cluster`` script to automatically set up your Ray cluster
+- **Do:** If you install Ray yourself, install ``ray<2.61`` (the script pins it when it installs Ray). Ray 2.61+ enables token authentication, which needs the same token on every node and client, or ``RAY_AUTH_MODE=disabled`` set in the task's ``envs`` for all of them
 - **Do:** Use ``ray.init()`` or ``ray.init(address="localhost:6379")`` for explicit connection
 - **Avoid:** ``ray.init(address="auto")`` - While it typically connects to your user cluster when available, the behavior can be unpredictable
 - **Never:** Call ``ray stop`` - It may interfere with SkyPilot operations
@@ -183,7 +184,7 @@ To execute a distributed Ray program on many nodes, download the `training scrip
       uv venv --python 3.10 --seed
       source .venv/bin/activate
 
-      uv pip install "ray[train]" "click<8.2.0"
+      uv pip install "ray[train]<2.61" "click<8.2.0"
       uv pip install tqdm
       uv pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
 

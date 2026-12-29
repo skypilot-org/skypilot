@@ -300,6 +300,21 @@ class TestWorkspaceSchema(unittest.TestCase):
             except jsonschema.exceptions.ValidationError as e:
                 self.fail(f"Valid config {config} was rejected: {e}")
 
+    def test_allowed_queues_take_one_name_per_entry(self):
+        """Each allowed queue entry is a single queue name."""
+        for cloud in ('kubernetes', 'slurm'):
+            for queues, valid in ((['a', 'b'], True), (['a,b'], False),
+                                  (['a b'], False), ([''], False)):
+                config = {'ws': {cloud: {'quota': {'allowed_queues': queues}}}}
+                if valid:
+                    jsonschema.validate(instance=config,
+                                        schema=self.workspaces_schema)
+                else:
+                    with self.assertRaises(
+                            jsonschema.exceptions.ValidationError):
+                        jsonschema.validate(instance=config,
+                                            schema=self.workspaces_schema)
+
     def test_non_gcp_clouds_only_allow_disabled(self):
         """Test that non-GCP clouds only allow 'disabled' property."""
         # Test that all non-GCP clouds only accept 'disabled' property
@@ -764,6 +779,41 @@ class TestKubernetesSchema(unittest.TestCase):
             }
         }
         jsonschema.validate(instance=valid_config, schema=self.k8s_schema)
+
+    def test_context_configs_allows_display_name(self):
+        """`kubernetes.context_configs.<ctx>.display_name` validates."""
+        jsonschema.validate(
+            instance={
+                'context_configs': {
+                    'cluster-a1b2c3d4': {
+                        'display_name': 'training-prod.v2_a'
+                    }
+                }
+            },
+            schema=self.k8s_schema,
+        )
+
+    def test_display_name_rejects_invalid_values(self):
+        """Display names must be typeable in `--infra k8s/<name>`."""
+        for invalid in ['', 'has space', 'a/b', '-leading', 'x' * 64, 1]:
+            with self.assertRaises(jsonschema.ValidationError, msg=invalid):
+                jsonschema.validate(
+                    instance={
+                        'context_configs': {
+                            'my-context': {
+                                'display_name': invalid
+                            }
+                        }
+                    },
+                    schema=self.k8s_schema,
+                )
+
+    def test_display_name_is_per_context_only(self):
+        """`display_name` is not part of the top-level kubernetes schema."""
+        self.assertNotIn('display_name', self.k8s_schema['properties'])
+        self.assertIn(
+            'display_name', self.k8s_schema['properties']['context_configs']
+            ['additionalProperties']['properties'])
 
     def test_global_namespace_field(self):
         """`kubernetes.namespace` validates as a string."""

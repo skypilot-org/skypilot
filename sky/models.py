@@ -78,8 +78,12 @@ class User:
         return self.id.lower().startswith('sa-')
 
 
+# parent and fraction are those of an accelerator an AcceleratorSource lists
+# as a part of another accelerator (see NodeAccelerator), or None.
 RealtimeGpuAvailability = collections.namedtuple(
-    'RealtimeGpuAvailability', ['gpu', 'counts', 'capacity', 'available'])
+    'RealtimeGpuAvailability',
+    ['gpu', 'counts', 'capacity', 'available', 'parent', 'fraction'],
+    defaults=(None, None))
 
 
 @dataclasses.dataclass
@@ -119,6 +123,8 @@ class KubernetesNodesInfo:
     node_info_dict: Dict[str, KubernetesNodeInfo]
     # Additional hint for the node info.
     hint: str
+    # The display name configured for the context, if any.
+    display_name: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -127,6 +133,7 @@ class KubernetesNodesInfo:
                 for node_name, node_info in self.node_info_dict.items()
             },
             'hint': self.hint,
+            'display_name': self.display_name,
         }
 
     @classmethod
@@ -137,6 +144,8 @@ class KubernetesNodesInfo:
                 for node_name, node_info in data['node_info_dict'].items()
             },
             hint=data['hint'],
+            # Not sent by older API servers.
+            display_name=data.get('display_name'),
         )
 
 

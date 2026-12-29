@@ -19,6 +19,8 @@ from sky.provision.kubernetes import host_network_probe
 from sky.provision.kubernetes import instance as k8s_instance
 from sky.skylet import constants as skylet_constants
 
+pytestmark = pytest.mark.usefixtures('kube_reads_via_client')
+
 # Linux default ip_local_port_range floor, measured on the dev clusters.
 _EPHEMERAL_FLOOR = 32768
 # Default --service-node-port-range.

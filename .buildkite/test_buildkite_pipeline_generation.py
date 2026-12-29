@@ -16,6 +16,7 @@ import os
 import pathlib
 import re
 import subprocess
+import tempfile
 
 import pytest
 import yaml
@@ -140,6 +141,33 @@ def _extract_steps_from_pipeline(pipeline_path):
         else:
             all_steps.append(group)
     return all_steps
+
+
+def test_same_name_in_different_release_files():
+    """Batch collection must keep both steps and scope markers to each file."""
+    with tempfile.TemporaryDirectory(dir='tests/smoke_tests') as directory:
+        first = pathlib.Path(directory) / 'test_batch_first.py'
+        second = pathlib.Path(directory) / 'test_batch_second.py'
+        first.write_text('import pytest\n'
+                         '@pytest.mark.no_auto_retry\n'
+                         'def test_shared(): pass\n')
+        second.write_text('def test_shared(): pass\n')
+        env = dict(os.environ)
+        env['PYTHONPATH'] = f"{pathlib.Path.cwd()}/tests:{env.get('PYTHONPATH', '')}"
+        subprocess.run([
+            'python', '.buildkite/generate_pipeline.py', '--args',
+            '--kubernetes --rootdir=tests', '--file_pattern',
+            f'{first.name},{second.name}'
+        ],
+                       env=env,
+                       check=True)
+        steps = _extract_steps_from_pipeline(
+            '.buildkite/pipeline_smoke_tests_release.yaml')
+        assert len(steps) == 2
+        for path, retry in [(first, False), (second, True)]:
+            node_id = f'{os.path.relpath(path)}::test_shared'
+            step, = [s for s in steps if node_id in s['command'].split()]
+            assert step['retry']['automatic'] is retry
 
 
 def test_no_auto_retry_marker():

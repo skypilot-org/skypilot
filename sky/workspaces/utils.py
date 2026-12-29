@@ -67,10 +67,10 @@ def is_read_only_workspace(workspace_name: str) -> bool:
     Live equivalent of ``workspace_name in get_read_only_workspace_names()``
     that only looks up the one workspace's config.
     """
-    current_workspaces = skypilot_config.get_nested(('workspaces',),
-                                                    default_value={})
-    return is_read_only_for_non_members(
-        current_workspaces.get(workspace_name, {}))
+    # Read only this workspace: reading ('workspaces',) copies every one.
+    workspace_config = skypilot_config.get_nested(
+        ('workspaces', workspace_name), default_value={})
+    return is_read_only_for_non_members(workspace_config)
 
 
 def get_workspace_users(

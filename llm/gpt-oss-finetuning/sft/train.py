@@ -43,6 +43,9 @@ class ProfilingSFTTrainer(SFTTrainer):
 
             if checkpoint_path:
                 print(f"Resuming from checkpoint: {checkpoint_path}")
+                # Trainer.train() ignores args.resume_from_checkpoint, so
+                # pass the path, or training restarts from step 0.
+                resume_from_checkpoint = checkpoint_path
 
         return super().train(resume_from_checkpoint=resume_from_checkpoint,
                              *args,
@@ -169,7 +172,9 @@ def main():
         per_device_train_batch_size=args.per_device_train_batch_size,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         max_length=1024,
-        warmup_ratio=0.03,
+        # transformers 5 removed warmup_ratio; a float warmup_steps below 1 is
+        # the same fraction of total steps.
+        warmup_steps=0.03,
         lr_scheduler_type="cosine_with_min_lr",
         lr_scheduler_kwargs={"min_lr_rate": 0.1},
         dataset_num_proc=num_proc,
@@ -180,6 +185,9 @@ def main():
         save_steps=100,
         save_total_limit=3,
         resume_from_checkpoint=args.resume_from_checkpoint,
+        # TRL 1.x defaults to "chunked_nll", which fails on PEFT (LoRA)
+        # models. "nll" is the standard loss earlier TRL versions used.
+        loss_type="nll",
     )
 
     # Train model with optional profiling
