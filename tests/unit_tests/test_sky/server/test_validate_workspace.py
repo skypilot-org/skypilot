@@ -152,7 +152,12 @@ def env(tmp_path, monkeypatch):
     # The server hijacks os.environ so that a request's env vars (and thus its
     # current user) are contextual; see `context_utils.hijack_sys_attrs`.
     monkeypatch.setattr(os, 'environ', context.ContextualEnviron(os.environ))
-    return _Env(tmp_path, monkeypatch)
+    # Keep /validate visible for assertions but out of subsequent tests.
+    token = workspace_access._request_endpoint.set(None)
+    try:
+        yield _Env(tmp_path, monkeypatch)
+    finally:
+        workspace_access._request_endpoint.reset(token)
 
 
 def _private(*members: str, **extra: Any) -> Dict[str, Any]:
