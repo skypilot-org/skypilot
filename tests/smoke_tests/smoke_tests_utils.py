@@ -1117,6 +1117,11 @@ def get_disk_size_and_validate_launch_output(generic_cloud: str):
     - VALIDATE_LAUNCH_OUTPUT: Modified version with increased grep context
       to handle RunPod's raw_response and banner output
 
+    For Slurm, returns:
+    - DISK_SIZE_PARAM: ''
+    - VALIDATE_LAUNCH_OUTPUT: Modified version that first drops the notice
+      SageMaker HyperPod's srun plugin prints
+
     For other clouds, returns:
     - DISK_SIZE_PARAM: ''
     - VALIDATE_LAUNCH_OUTPUT: Standard VALIDATE_LAUNCH_OUTPUT
@@ -1132,6 +1137,13 @@ def get_disk_size_and_validate_launch_output(generic_cloud: str):
             'grep -A 1 "Launching on"', 'grep -A 10 "Launching on"').replace(
                 'grep -A 1 "Job started. Streaming logs..."',
                 'grep -A 100 "Job started. Streaming logs..."'))
+    elif generic_cloud == 'slurm':
+        disk_size_param = ''
+        # On SageMaker HyperPod, an srun plugin prints this line on every srun,
+        # even with --quiet, which breaks the `grep -A 1` checks.
+        validate_launch_output = (
+            's=$(echo "$s" | grep -vF "[Auto Resume] Info: [hang_detection] '
+            f'Exported stdout path for job ") && {VALIDATE_LAUNCH_OUTPUT}')
     else:
         disk_size_param = ''
         validate_launch_output = VALIDATE_LAUNCH_OUTPUT
