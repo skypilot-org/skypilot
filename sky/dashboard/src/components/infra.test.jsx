@@ -169,6 +169,28 @@ describe('InfrastructureSection Slurm partition rows', () => {
     );
   });
 
+  it('shows unavailable GPUs as not ready in each partition', () => {
+    const node = {
+      ...slurmNode('n1', 'p1,p2', 'H100', 8, 0),
+      node_state: 'idle*',
+      gpu_not_ready: 8,
+    };
+    const { container } = renderSection({
+      isSlurm: true,
+      contexts: [node.cluster],
+      gpus: [node],
+      groupedPerContextGPUs: { [node.cluster]: [node] },
+      groupedPerNodeGPUs: { [node.cluster]: [node] },
+    });
+    expandPartitions();
+    const rows = tableRows(container);
+    expect(rows).toHaveLength(3);
+    for (const row of rows) {
+      expect(row.querySelector('.bg-amber-solid')?.style.width).toBe('100%');
+      expect(row.querySelector('.bg-green-solid')).toBeNull();
+    }
+  });
+
   it('marks the default partition and spans multi-GPU-type partitions', () => {
     const { container } = renderSlurm();
     expandPartitions();

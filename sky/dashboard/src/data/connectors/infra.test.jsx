@@ -124,9 +124,46 @@ describe('getSlurmInfrastructure configured clusters', () => {
       node_name: 'n1',
     });
     expect(data.allSlurmGPUs).toEqual([
-      { gpu_name: 'H100', gpu_total: 8, gpu_free: 4 },
+      { gpu_name: 'H100', gpu_total: 8, gpu_free: 4, gpu_not_ready: 0 },
     ]);
   });
+
+  it.each([0, 8])(
+    'counts nonresponding GPUs as not ready when the server reports %i free',
+    async (reportedFree) => {
+      apiClient.get.mockImplementation(async (path) => {
+        if (path.includes('req-clusters')) return result(['a', 'b']);
+        const cluster = path.includes('req-nodes-a') ? 'a' : 'b';
+        return result([
+          {
+            node_name: 'n1',
+            slurm_cluster_name: cluster,
+            gpu_type: 'H100',
+            total_gpus: 8,
+            free_gpus: cluster === 'a' ? 4 : reportedFree,
+            node_state: cluster === 'a' ? 'mix' : 'idle*',
+          },
+        ]);
+      });
+
+      const data = await getSlurmInfrastructure();
+
+      expect(data.perNodeSlurmGPUs[1]).toMatchObject({
+        node_state: 'idle*',
+        gpu_free: 0,
+        gpu_not_ready: 8,
+      });
+      expect(data.perClusterSlurmGPUs[1]).toMatchObject({
+        cluster: 'b',
+        gpu_total: 8,
+        gpu_free: 0,
+        gpu_not_ready: 8,
+      });
+      expect(data.allSlurmGPUs).toEqual([
+        { gpu_name: 'H100', gpu_total: 16, gpu_free: 4, gpu_not_ready: 8 },
+      ]);
+    }
+  );
 
   it('falls back to an empty list when the cluster query fails', async () => {
     apiClient.get.mockImplementation(async (path) => {
@@ -181,6 +218,7 @@ describe('getSlurmClusterInfrastructure', () => {
         gpu_requestable_qty_per_node: '1, 2, 4, 8',
         gpu_total: 16,
         gpu_free: 4,
+        gpu_not_ready: 0,
         cluster: 'cluster-a',
       },
     ]);
@@ -208,6 +246,7 @@ describe('slurmClusterGPUsFromNodes', () => {
         gpu_name: 'H100',
         gpu_total: 16,
         gpu_free: 10,
+        gpu_not_ready: 0,
         cluster: 'cluster-x',
         gpu_requestable_qty_per_node: '1, 2, 4, 8',
       },
@@ -215,6 +254,7 @@ describe('slurmClusterGPUsFromNodes', () => {
         gpu_name: 'H200',
         gpu_total: 4,
         gpu_free: 4,
+        gpu_not_ready: 0,
         cluster: 'cluster-x',
         gpu_requestable_qty_per_node: '1, 2, 4',
       },

@@ -1199,11 +1199,13 @@ export function slurmClusterGPUsFromNodes(clusterName, nodes) {
       gpu_name: gpuName,
       gpu_total: 0,
       gpu_free: 0,
+      gpu_not_ready: 0,
       cluster: clusterName,
       requestableCounts: new Set(),
     };
     type.gpu_total += node.gpu_total || 0;
     type.gpu_free += node.gpu_free || 0;
+    type.gpu_not_ready += node.gpu_not_ready || 0;
     // Powers of 2 up to the node's total, plus the total itself — the same
     // requestable-quantity derivation the catalog advertises per node.
     for (let count = 1; count <= node.gpu_total; count *= 2) {
@@ -1231,11 +1233,15 @@ function shapeSlurmNodeGPUs(nodeGPUsRaw) {
   for (const node of nodeGPUsRaw || []) {
     const clusterName = node.slurm_cluster_name || 'default';
     const key = `${clusterName}/${node.node_name}/${node.gpu_type || '-'}`;
+    // A trailing '*' in sinfo marks a nonresponding node. Older servers
+    // may still report free GPUs on these nodes.
+    const notReady = node.node_state?.endsWith('*');
     perNodeSlurmGPUs[key] = {
       node_name: node.node_name,
       gpu_name: node.gpu_type || '-', // gpu_type might be null
       gpu_total: node.total_gpus || 0,
-      gpu_free: node.free_gpus || 0,
+      gpu_free: notReady ? 0 : node.free_gpus || 0,
+      gpu_not_ready: notReady ? node.total_gpus || 0 : 0,
       cluster: clusterName,
       partition: node.partition || 'default', // partition might be null
       // Raw sinfo state (e.g. 'idle~'); the '~' suffix marks a powered-down
@@ -1260,10 +1266,12 @@ export function aggregateSlurmGPUsByType(perClusterSlurmGPUs) {
     if (gpu.gpu_name in allSlurmGPUs) {
       allSlurmGPUs[gpu.gpu_name].gpu_total += gpu.gpu_total || 0;
       allSlurmGPUs[gpu.gpu_name].gpu_free += gpu.gpu_free || 0;
+      allSlurmGPUs[gpu.gpu_name].gpu_not_ready += gpu.gpu_not_ready || 0;
     } else {
       allSlurmGPUs[gpu.gpu_name] = {
         gpu_total: gpu.gpu_total || 0,
         gpu_free: gpu.gpu_free || 0,
+        gpu_not_ready: gpu.gpu_not_ready || 0,
         gpu_name: gpu.gpu_name,
       };
     }
