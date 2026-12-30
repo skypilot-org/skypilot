@@ -23,7 +23,7 @@ from sky.usage import usage_lib
 ])
 @pytest.mark.parametrize('other_settings', [{}, {'min_retries': 10}])
 def test_status_check_interval_override_api_compatibility(
-        monkeypatch, api_version, other_settings):
+        monkeypatch, capsys, api_version, other_settings):
     config = {
         'jobs': {
             'status_check': {
@@ -33,11 +33,9 @@ def test_status_check_interval_override_api_compatibility(
         }
     }
     original = copy.deepcopy(config)
-    warning = mock.Mock()
     monkeypatch.setattr(payloads.annotations, 'is_on_api_server', False)
     monkeypatch.setattr(payloads.versions, 'get_remote_api_version',
                         lambda: api_version)
-    monkeypatch.setattr(payloads.logger, 'warning', warning)
 
     with skypilot_config.override_skypilot_config(config):
         loaded_config = skypilot_config.to_dict()
@@ -48,14 +46,15 @@ def test_status_check_interval_override_api_compatibility(
             api_version is not None and api_version >=
             server_constants.MIN_JOBS_STATUS_CHECK_INTERVAL_API_VERSION)
         expected = dict(original['jobs']['status_check'])
+        captured = capsys.readouterr()
+        assert captured.out == ''
         if supported:
-            warning.assert_not_called()
+            assert captured.err == ''
         else:
             expected.pop('interval_seconds')
-            warning.assert_called_once()
-            warning_message = warning.call_args.args[0]
-            assert 'jobs.status_check.interval_seconds' in warning_message
-            assert 'server default' in warning_message
+            assert captured.err.count('WARNING:') == 1
+            assert 'jobs.status_check.interval_seconds' in captured.err
+            assert 'Falling back to the server default' in captured.err
         assert outgoing['jobs']['status_check'] == expected
         assert skypilot_config.to_dict() == loaded_config
     assert config == original
@@ -73,13 +72,12 @@ def test_status_check_interval_override_api_compatibility(
                 default_value=None) == other_settings.get('min_retries', 7)
 
 
-def test_status_check_interval_absent_does_not_check_api_version(monkeypatch):
+def test_status_check_interval_absent_does_not_check_api_version(
+        monkeypatch, capsys):
     monkeypatch.setattr(payloads.annotations, 'is_on_api_server', False)
     get_version = mock.Mock()
-    warning = mock.Mock()
     monkeypatch.setattr(payloads.versions, 'get_remote_api_version',
                         get_version)
-    monkeypatch.setattr(payloads.logger, 'warning', warning)
     with skypilot_config.override_skypilot_config(
         {'jobs': {
             'status_check': {
@@ -88,7 +86,9 @@ def test_status_check_interval_absent_does_not_check_api_version(monkeypatch):
         }}):
         payloads.get_override_skypilot_config_from_client()
     get_version.assert_not_called()
-    warning.assert_not_called()
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert captured.err == ''
 
 
 def test_status_check_interval_override_on_api_server(monkeypatch):

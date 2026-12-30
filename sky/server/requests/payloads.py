@@ -24,12 +24,12 @@ Also refer to sky.server.constants.MIN_COMPATIBLE_API_VERSION and the
 sky.server.versions module for more details.
 """
 import os
+import sys
 import typing
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from sky import admin_policy
 from sky import serve
-from sky import sky_logging
 from sky import skypilot_config
 from sky.adaptors import common as adaptors_common
 from sky.adaptors import kubernetes as kubernetes_adaptor
@@ -49,8 +49,6 @@ if typing.TYPE_CHECKING:
     import pydantic
 else:
     pydantic = adaptors_common.LazyImport('pydantic')
-
-logger = sky_logging.init_logger(__name__)
 
 # These non-skypilot environment variables will be updated from the local
 # environment on each request when running a local API server.
@@ -141,11 +139,11 @@ def get_override_skypilot_config_from_client() -> Dict[str, Any]:
             # to_dict() returns a deep copy. Empty nested dicts left by
             # pop_nested() preserve the server's settings when merged.
             config.pop_nested(interval_key, default_value=None)
-            logger.warning(
-                '`jobs.status_check.interval_seconds` is ignored because '
-                f'the API server does not support it (requires API_VERSION '
-                f'>= {min_version}). Falling back to the server default '
-                'status-check interval.')
+            sys.stderr.write(
+                'WARNING: `jobs.status_check.interval_seconds` is ignored '
+                'because the API server does not support it (requires '
+                f'API_VERSION >= {min_version}). Falling back to the server '
+                'default status-check interval.\n')
     return config
 
 
