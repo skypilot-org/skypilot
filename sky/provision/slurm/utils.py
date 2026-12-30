@@ -1245,11 +1245,11 @@ def _build_slurm_node_info_list(
             elif state == 'idle':
                 allocated_gpus = 0
 
-        free_gpus = total_gpus - allocated_gpus if state not in ('down',
-                                                                 'drain',
-                                                                 'drng',
-                                                                 'maint') else 0
-        free_gpus = max(0, free_gpus)
+        # sinfo appends '*' when the node is not responding to Slurm.
+        if state.endswith('*') or state in ('down', 'drain', 'drng', 'maint'):
+            free_gpus = 0
+        else:
+            free_gpus = max(0, total_gpus - allocated_gpus)
 
         # CPU/memory allocation + sampled usage from scontrol. All of
         # these are None when scontrol was unavailable or reported N/A
