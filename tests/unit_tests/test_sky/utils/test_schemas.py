@@ -10,6 +10,31 @@ from sky.skylet import constants
 from sky.utils import schemas
 
 
+class TestInputLocationSchema(unittest.TestCase):
+
+    def test_kubernetes_context_location(self):
+        schema = schemas.get_config_schema()
+        context = {'location': 'gcp/us-central1'}
+        config = {'kubernetes': {'context_configs': {'cluster': context}}}
+        jsonschema.validate(config, schema)
+        for value in ('gcp', 'gcp/', 'gcp/us-central1/a', 'unknown/region'):
+            context['location'] = value
+            with self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(config, schema)
+
+    def test_invalid_regional_input(self):
+        for spec in ({
+                'region': 'us-central1'
+        }, {
+                'size_gigabytes': 1000,
+                'region': 'gcp/us-central1'
+        }):
+            with self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate({'inputs': {
+                    'gs://my-dataset': spec
+                }}, schemas.get_task_schema())
+
+
 class TestResourcesSchema(unittest.TestCase):
     """Tests for the resources schema in schemas.py"""
 

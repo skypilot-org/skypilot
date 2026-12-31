@@ -506,6 +506,18 @@ def _check_tpu_multi_host_api_version(dag: 'sky.Dag') -> None:
                 f'{server_constants.MIN_TPU_MULTI_HOST_API_VERSION}.')
 
 
+def _check_input_region_api_version(dag: 'sky.Dag') -> None:
+    if not any(task.inputs_region is not None for task in dag.tasks):
+        return
+    version = versions.get_remote_api_version()
+    min_version = server_constants.MIN_INPUT_REGION_API_VERSION
+    if version is None or version < min_version:
+        with ux_utils.print_exception_no_traceback():
+            raise exceptions.APINotSupportedError(
+                'The API server does not support a region in `inputs`. '
+                f'Please upgrade to API_VERSION >= {min_version}.')
+
+
 @usage_lib.entrypoint
 @server_common.check_server_healthy_or_start
 @annotations.client_api
@@ -536,6 +548,7 @@ def optimize(
     """
     _check_slurm_host_path_volume_api_version(dag)
     _check_tpu_multi_host_api_version(dag)
+    _check_input_region_api_version(dag)
     _omit_job_section_for_older_server(dag)
     dag_str = dag_utils.dump_dag_to_yaml_str(dag)
 
@@ -670,6 +683,7 @@ def validate(
     """
     _check_slurm_host_path_volume_api_version(dag)
     _check_tpu_multi_host_api_version(dag)
+    _check_input_region_api_version(dag)
     remote_api_version = versions.get_remote_api_version()
 
     def _omit(version: int) -> bool:

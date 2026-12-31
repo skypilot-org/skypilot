@@ -1272,6 +1272,10 @@ def get_task_job_schema():
     }
 
 
+_INPUT_REGION = r'[a-z0-9][a-z0-9-]*'
+INPUT_REGION_PATTERN = f'^{_INPUT_REGION}$'
+
+
 def get_task_schema():
     return {
         '$schema': 'https://json-schema.org/draft/2020-12/schema',
@@ -1385,7 +1389,23 @@ def get_task_schema():
                 'required': [],
                 'maxProperties': 1,
                 'additionalProperties': {
-                    'type': 'number'
+                    'oneOf': [{
+                        'type': 'number'
+                    }, {
+                        'type': 'object',
+                        'required': ['size_gigabytes', 'region'],
+                        'additionalProperties': False,
+                        'properties': {
+                            'size_gigabytes': {
+                                'type': 'number',
+                                'minimum': 0,
+                            },
+                            'region': {
+                                'type': 'string',
+                                'pattern': INPUT_REGION_PATTERN,
+                            },
+                        },
+                    }],
                 }
             },
             'outputs': {
@@ -2483,6 +2503,10 @@ def get_config_schema():
                                 'type': 'string',
                                 'maxLength': 63,
                                 'pattern': '^[A-Za-z0-9][A-Za-z0-9._-]*$',
+                            },
+                            'location': {
+                                'type': 'string',
+                                'pattern': f'^(aws|gcp|ibm)/{_INPUT_REGION}$',
                             },
                             **_CONTEXT_CONFIG_SCHEMA_KUBERNETES,
                             **_extra_kubernetes_properties,
