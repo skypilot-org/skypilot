@@ -25,6 +25,11 @@ _INFO_NODES_CMD = (f'sinfo -h --Node -o '
 # Not `-o`: the one-line form runs the free-text fields below into the
 # attributes that follow them, with nothing to mark where they end.
 _ALL_NODE_DETAILS_CMD = 'scontrol show node'
+# Node state flags (scontrol show node, e.g. State=ALLOCATED+CLOUD+POWERING_UP)
+# of a power-saving node that is not up yet: POWERED_DOWN until Slurm wakes
+# it, POWERING_UP while it boots. Slurm < 21.08 shows them as POWER and as a
+# '#' suffix on the base state (State=ALLOCATED#+CLOUD).
+_NODE_NOT_UP_FLAGS = frozenset({'POWERED_DOWN', 'POWERING_UP', 'POWER'})
 # Node fields holding free text with spaces, each printed on its own line.
 _NODE_FREE_TEXT_ATTRS = frozenset({'Reason', 'Comment', 'Extra', 'OS'})
 _ALL_JOBS_INFO_CMD = (f'squeue -h --states=running,completing '
@@ -151,6 +156,12 @@ def _parse_default_time(line: str) -> Optional[str]:
     if raw in ('NONE', 'UNLIMITED'):
         return None
     return raw
+
+
+def _node_not_up(state: str) -> bool:
+    """Whether a node State (scontrol show node) is powered down or booting."""
+    return any(flag in _NODE_NOT_UP_FLAGS or flag.endswith('#')
+               for flag in state.split('+'))
 
 
 def _parse_scontrol_node_output(output: str) -> Dict[str, str]:
@@ -1277,6 +1288,39 @@ class SlurmClient:
         if match:
             return match.group(1)
         return None
+
+    def get_job_nodes_powering_up(self, job_id: str) -> List[str]:
+        """Get the job's allocated nodes that are not up yet.
+
+        With Slurm power saving (e.g. cloud nodes), a job's nodes are assigned
+        before they are up: Slurm may not have woken a node yet (ResumeRate
+        limits how many it wakes per minute), or the node may still be
+        booting. Until such a node registers with slurmctld, its NodeAddr is
+        not a usable address. See: https://slurm.schedmd.com/power_save.html
+
+        Args:
+            job_id: The Slurm job ID.
+
+        Returns:
+            Names of the job's nodes that are powered down or booting.
+            Empty when all of them are up, or when the job has no nodes.
+        """
+        query = self._command_as_user(
+            ['squeue', '-h', '--jobs', job_id, '-o', '%N'])
+        cmd = (f'nodelist=$({query}) || exit $?; '
+               '[ -z "$nodelist" ] || scontrol show node "$nodelist"')
+        rc, stdout, stderr = self._run_slurm_cmd(cmd)
+        subprocess_utils.handle_returncode(
+            rc,
+            cmd,
+            f'Failed to get node states for job {job_id}.',
+            stderr=f'{stdout}\n{stderr}',
+            stream_logs=False)
+        return [
+            name
+            for name, info in _parse_all_node_details_output(stdout).items()
+            if _node_not_up(info.get('State', ''))
+        ]
 
     def check_pyxis_enabled(self) -> bool:
         """Check if the Pyxis SPANK plugin is installed.

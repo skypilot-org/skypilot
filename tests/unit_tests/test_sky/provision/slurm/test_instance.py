@@ -719,6 +719,75 @@ class TestWaitForJobNodesPolling:
         assert self._wait(['PENDING'] * 4, timeout=10) == [2, 4, 4]
 
 
+class TestWaitForJobNodesBooted:
+    """_wait_for_job_nodes_booted(): allocated nodes still powering up."""
+
+    @staticmethod
+    def _wait(states, booting, wait_for_running=False):
+        """Runs the wait with a fake sleep; returns (sleeps, client).
+
+        states: job state at each poll; booting: nodes not up at each poll.
+        """
+        client = mock.MagicMock()
+        client.get_job_state.side_effect = states
+        client.get_job_nodes_powering_up.side_effect = booting
+        sleeps = []
+        with mock.patch.object(instance.time,
+                               'sleep',
+                               side_effect=sleeps.append):
+            instance._wait_for_job_nodes_booted(
+                client,
+                '1',
+                poll_interval=2,
+                max_poll_interval=10,
+                wait_for_running=wait_for_running)
+        return sleeps, client
+
+    def test_nodes_up_returns_at_once(self):
+        # Static cluster, or warm nodes kept up after the last job.
+        sleeps, client = self._wait(['RUNNING'], [[]])
+        assert not sleeps
+        client.get_job_nodes_powering_up.assert_called_once_with('1')
+
+    def test_configuring_with_nodes_up_returns_at_once(self):
+        # A PrologSlurmctld keeps the job CONFIGURING on nodes that are up;
+        # the later readiness wait covers it, with no boot deadline.
+        sleeps, _ = self._wait(['CONFIGURING'], [[]])
+        assert not sleeps
+
+    def test_waits_while_nodes_boot(self):
+        sleeps, _ = self._wait(['CONFIGURING'] * 5, [['n1']] * 4 + [[]])
+        assert sleeps == [2, 4, 8, 10]
+
+    def test_waits_for_staggered_wakeups(self):
+        # ResumeRate wakes one node per minute: n2 stays POWERED_DOWN while
+        # n1 boots, and boots later. No deadline cuts the wait short.
+        booting = [['n1', 'n2']] * 3 + [['n2']] * 20 + [[]]
+        sleeps, _ = self._wait(['CONFIGURING'] * len(booting), booting)
+        assert len(sleeps) == len(booting) - 1
+        assert sum(sleeps) > 120
+
+    def test_reused_job_waits_until_running(self):
+        # Job from an interrupted launch: nodes up, PrologSlurmctld still
+        # running. The reuse path has no later readiness wait.
+        sleeps, _ = self._wait(['CONFIGURING'] * 3 + ['RUNNING'], [[]] * 4,
+                               wait_for_running=True)
+        assert sleeps == [2, 4, 8]
+
+    def test_reused_running_job_returns_at_once(self):
+        sleeps, _ = self._wait(['RUNNING'], [[]], wait_for_running=True)
+        assert not sleeps
+
+    @pytest.mark.parametrize(
+        'state',
+        ['PENDING', 'REQUEUED', 'NODE_FAIL', 'COMPLETING', 'CANCELLED', None])
+    def test_job_losing_its_nodes_raises(self, state):
+        # E.g. a node missed ResumeTimeout: Slurm marks it DOWN and requeues
+        # (PENDING) or ends the job.
+        with pytest.raises(RuntimeError, match=f'is {state} while'):
+            self._wait(['CONFIGURING', state], [['n1']] * 2)
+
+
 class TestDrainSlurmWorkloadSteps:
     """Tests the pre-snapshot Slurm step drain."""
 

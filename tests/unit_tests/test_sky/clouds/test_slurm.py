@@ -36,6 +36,16 @@ from sky.utils import yaml_utils
 _REAL_RELEASE_IF_REQUEST_KEPT = slurm_instance._release_if_request_kept
 
 
+@pytest.fixture(autouse=True)
+def no_node_boot_wait():
+    """Stub the wait for allocated nodes to boot, which test_instance.py
+    covers on its own; these tests drive the launch flow with a mocked client.
+    """
+    with patch(
+            'sky.provision.slurm.instance._wait_for_job_nodes_booted') as wait:
+        yield wait
+
+
 class TestStopFeatureSupport:
     """Tests dynamic stop/autostop support for Slurm resources."""
 
