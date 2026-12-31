@@ -574,34 +574,38 @@ class TestDaytonaLaunchBody:
 class TestDaytonaImages:
     """Custom images."""
 
-    @pytest.mark.parametrize('image_id,expected', [
-        (None, ''),
-        ('ubuntu:22.04', 'ubuntu:22.04'),
-        ('docker:ubuntu:22.04', 'ubuntu:22.04'),
+    @pytest.mark.parametrize('image_id,expected_us,expected_eu', [
+        (None, '', ''),
+        ('ubuntu:22.04', 'ubuntu:22.04', 'ubuntu:22.04'),
+        ('docker:ubuntu:22.04', 'ubuntu:22.04', 'ubuntu:22.04'),
         ({
             'docker': 'ubuntu:22.04'
-        }, 'ubuntu:22.04'),
+        }, 'ubuntu:22.04', 'ubuntu:22.04'),
         ({
             'us': 'ubuntu:22.04',
             'eu': 'debian:12'
-        }, 'ubuntu:22.04'),
+        }, 'ubuntu:22.04', 'debian:12'),
         ({
             'us': 'docker:ubuntu:22.04',
             'eu': 'docker:debian:12'
-        }, 'ubuntu:22.04'),
+        }, 'ubuntu:22.04', 'debian:12'),
     ])
-    def test_image_reaches_the_sandbox(self, image_id, expected):
+    def test_image_reaches_the_sandbox(self, image_id, expected_us,
+                                       expected_eu):
         resources = resources_lib.Resources(cloud=clouds.Daytona(),
                                             instance_type='cpu-2x-8gb',
                                             image_id=image_id)
         resources.validate()
-        # The backend launches in a specific region.
-        resources = resources.copy(region='us')
-        resources.validate()
-        variables = clouds.Daytona().make_deploy_resources_variables(
-            resources, resources_utils.ClusterName('c', 'c-abcd'),
-            clouds.Region('us'), None, 1)
-        assert variables['image_id'] == expected
+        # The optimizer makes a candidate for each region, and does not
+        # validate them again.
+        images = {}
+        for candidate in resources_utils.make_launchables_for_valid_region_zones(
+                resources):
+            variables = clouds.Daytona().make_deploy_resources_variables(
+                candidate, resources_utils.ClusterName('c', 'c-abcd'),
+                clouds.Region(candidate.region), None, 1)
+            images[candidate.region] = variables['image_id']
+        assert images == {'us': expected_us, 'eu': expected_eu}
 
 
 class TestDaytonaSpotDefaults:

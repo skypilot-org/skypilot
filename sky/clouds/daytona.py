@@ -310,8 +310,12 @@ class Daytona(clouds.Cloud):
         # used (it ships Python, sudo and rsync).
         image_id = resources.extract_docker_image()
         if image_id is None and resources.image_id is not None:
+            # A plain image name, or an image per region, which can still have
+            # the `docker:` prefix here.
             image_id = resources.image_id.get(resources.region,
                                               resources.image_id.get(None))
+            if image_id is not None and image_id.startswith('docker:'):
+                image_id = image_id[len('docker:'):]
 
         return {
             'instance_type': resources.instance_type,
