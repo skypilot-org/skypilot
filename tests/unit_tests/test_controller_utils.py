@@ -4,9 +4,11 @@ import importlib
 import io
 import multiprocessing
 import os
+import shlex
 from typing import Any, Dict, Set
 from unittest import mock
 
+from packaging import requirements
 import pytest
 
 from sky import clouds
@@ -563,6 +565,48 @@ def test_get_cloud_dependencies_installation_commands_command_structure(
             # Check that <step> and <total> placeholders are replaced
             assert '<step>' not in cmd
             assert '<total>' not in cmd
+
+
+def _packages_passed_to_uv(commands):
+    """The arguments the shell hands to `uv pip install` for cloud packages."""
+    [command] = [c for c in commands if 'cloud python packages' in c]
+    words = shlex.split(command)
+    start = words.index('pip') + 2
+    assert words[start - 1] == 'install', words
+    return words[start:words.index('>', start)]
+
+
+@pytest.mark.parametrize('controller_type', ['jobs', 'serve'])
+def test_cloud_packages_keep_their_environment_markers(controller_type):
+    """Packages with a double-quoted marker reach uv unchanged.
+
+    Modal's and Hugging Face's requirements carry python_version markers.
+    Wrapping them in "..." for the shell stripped the marker's quotes, and uv
+    then rejected the whole install, so the controller got no cloud packages.
+    """
+    mock_modal = mock.Mock(spec=clouds.Modal)
+    mock_modal.canonical_name.return_value = 'modal'
+
+    with mock.patch(
+            'sky.utils.controller_utils.sky_check.'
+            'get_cached_enabled_clouds_or_refresh',
+            return_value=[mock_modal]), mock.patch(
+                'sky.utils.controller_utils.storage_lib.'
+                'get_cached_enabled_storage_cloud_names_or_refresh',
+                return_value=['huggingface']):
+        commands = (
+            controller_utils._get_cloud_dependencies_installation_commands(
+                controller_utils.Controllers.from_type(controller_type)))
+
+    packages = _packages_passed_to_uv(commands)
+    marked = [p for p in packages if ';' in p]
+    assert set(marked) >= {
+        'modal>=1.6.0; python_version>="3.10"',
+        'huggingface_hub>=1.5; python_version>="3.10"',
+        'huggingface_hub>=1.5,<1.9; python_version<"3.10"',
+    }
+    for package in packages:
+        requirements.Requirement(package)  # Raises if uv could not parse it.
 
 
 @pytest.mark.parametrize('controller_type', ['jobs', 'serve'])
