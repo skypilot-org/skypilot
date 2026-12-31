@@ -813,6 +813,17 @@ class JobsLogsBody(RequestBody):
     tail_offset: Optional[int] = None
     # Task identifier: int for task_id, str for task_name
     task: Optional[Union[str, int]] = None
+    # Whether the client reads the log from the response of this request only,
+    # so the server does not have to store it. False for `sky jobs logs
+    # --sync-down`, which reads the request log through /api/stream, and for a
+    # client that is older than this field.
+    response_only: bool = False
+
+    def to_kwargs(self) -> Dict[str, Any]:
+        kwargs = super().to_kwargs()
+        # For the endpoint, not for the function that tails the logs.
+        kwargs.pop('response_only', None)
+        return kwargs
 
 
 class JobsWaitBody(RequestBody):

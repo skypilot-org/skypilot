@@ -7,6 +7,7 @@ import fastapi
 from sky import sky_logging
 from sky.serve.server import core
 from sky.server import download_utils
+from sky.server import log_pipe as log_pipe_lib
 from sky.server import stream_utils
 from sky.server.blob import blob_storage as bs
 from sky.server.requests import executor
@@ -114,7 +115,9 @@ async def tail_logs(
         request_cluster_name=common.SKY_SERVE_CONTROLLER_NAME,
         auth_user=request.state.auth_user,
     )
-    task = executor.execute_request_in_coroutine(request_task)
+    log_pipe = log_pipe_lib.LogPipe()
+    task = executor.execute_request_in_coroutine(request_task,
+                                                 log_pipe=log_pipe)
     # Cancel the coroutine after the request is done or client disconnects
     background_tasks.add_task(task.cancel)
     return stream_utils.stream_response_for_long_request(
@@ -122,6 +125,7 @@ async def tail_logs(
         logs_path=request_task.log_path,
         background_tasks=background_tasks,
         kill_request_on_disconnect=False,
+        log_pipe=log_pipe,
     )
 
 
