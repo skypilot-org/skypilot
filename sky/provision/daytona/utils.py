@@ -33,12 +33,10 @@ CREDENTIALS_PATH = '~/.daytona/api_key'
 
 SSH_GATEWAY_HOST = 'ssh.app.daytona.io'
 SSH_GATEWAY_PORT = 22
-# SSH access tokens double as the SSH username. A fresh token is issued on
-# every get_cluster_info call (any provision/recovery path), but the backend
-# caches the token in the cluster handle between those calls, so issue
-# long-lived tokens to keep existing clusters reachable. Clusters older
-# than the expiry need a relaunch (`sky launch -c <cluster>`) to refresh.
-SSH_TOKEN_EXPIRES_MINUTES = 365 * 24 * 60  # 1 year.
+# SSH access tokens double as the SSH username. One day is the longest expiry
+# the API accepts; instance.get_command_runners() renews the token of a cluster
+# that lives longer.
+SSH_TOKEN_EXPIRES_MINUTES = 24 * 60
 
 # Label used to associate sandboxes with a SkyPilot cluster.
 CLUSTER_LABEL = 'skypilot-cluster'
@@ -400,12 +398,16 @@ def delete_sandbox(sandbox_id: str, timeout: int = _SETTLE_TIMEOUT) -> None:
         time.sleep(_SETTLE_POLL_INTERVAL)
 
 
-def create_ssh_token(sandbox_id: str) -> str:
+def create_ssh_token(sandbox_id: str) -> Tuple[str, float]:
     """Issues an SSH access token for a sandbox.
 
     The token is used as the SSH username against the Daytona SSH gateway:
     `ssh <token>@ssh.app.daytona.io`.
+
+    Returns:
+        The token, and the Unix time when it expires.
     """
+    expires_at = time.time() + SSH_TOKEN_EXPIRES_MINUTES * 60
     data = _request(
         'POST',
         f'/sandbox/{sandbox_id}/ssh-access',
@@ -414,4 +416,4 @@ def create_ssh_token(sandbox_id: str) -> str:
     token = data.get('token')
     if not token:
         raise DaytonaError(f'SSH access response has no token: {data}')
-    return token
+    return token, expires_at

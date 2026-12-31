@@ -2,17 +2,20 @@
 
 import csv
 import json
+import time
 from unittest import mock
 
 import pytest
 import requests
 
 from sky import clouds
+from sky import provision
 from sky import resources as resources_lib
 from sky.catalog import common as catalog_common
 from sky.catalog import daytona_catalog
 from sky.catalog.data_fetchers import fetch_daytona
 from sky.clouds import daytona
+from sky.provision import common as provision_common
 from sky.provision.daytona import instance as daytona_instance
 from sky.provision.daytona import utils as daytona_utils
 from sky.utils import status_lib
@@ -436,7 +439,7 @@ class TestDaytonaProvisioning:
 
     @mock.patch.object(daytona_utils,
                        'create_ssh_token',
-                       return_value='token-123')
+                       return_value=('token-123', 1000.0))
     @mock.patch.object(daytona_utils, 'list_cluster_sandboxes')
     def test_get_cluster_info_uses_token_as_ssh_user(self, mock_list,
                                                      mock_token):
@@ -649,3 +652,73 @@ class TestDaytonaDelete:
         with pytest.raises(daytona_utils.DaytonaError) as e:
             daytona_utils.delete_sandbox('sbx-1', timeout=0)
         assert e.value.status_code == 409
+
+
+_SSH_TOKEN = 'SshAccessTokenSshAccessTokenSshA'
+_OLD_SSH_TOKEN = 'OldAccessTokenOldAccessTokenOldA'
+
+
+class TestDaytonaSshToken:
+    """The SSH username is an access token that expires within a day."""
+
+    def _cluster_info(self, expires_in):
+        tags = {}
+        if expires_in is not None:
+            tags['ssh_token_expires_at'] = str(time.time() + expires_in)
+        return provision_common.ClusterInfo(instances={
+            'sbx-1': [
+                provision_common.InstanceInfo(
+                    instance_id='sbx-1',
+                    internal_ip=daytona_utils.SSH_GATEWAY_HOST,
+                    external_ip=daytona_utils.SSH_GATEWAY_HOST,
+                    tags=tags)
+            ]
+        },
+                                            head_instance_id='sbx-1',
+                                            provider_name='daytona',
+                                            ssh_user=_OLD_SSH_TOKEN)
+
+    def _runners(self, cluster_info):
+        return provision.get_command_runners('daytona',
+                                             cluster_info,
+                                             ssh_user=cluster_info.ssh_user,
+                                             ssh_private_key=None)
+
+    def test_token_is_requested_with_a_valid_expiry(self, mock_api):
+        mock_api.return_value = _response(200,
+                                          json.dumps({'token': _SSH_TOKEN}))
+        token, expires_at = daytona_utils.create_ssh_token('sbx-1')
+        assert token == _SSH_TOKEN
+        # The API rejects more than 1440 minutes.
+        assert mock_api.call_args.kwargs['params'] == {'expiresInMinutes': 1440}
+        assert expires_at == pytest.approx(time.time() + 24 * 60 * 60, abs=60)
+
+    def test_valid_token_is_reused(self, mock_api):
+        cluster_info = self._cluster_info(expires_in=20 * 60 * 60)
+        assert self._runners(cluster_info)[0].ssh_user == _OLD_SSH_TOKEN
+        mock_api.assert_not_called()
+
+    @pytest.mark.parametrize('expires_in', [60 * 60, -60, None])
+    def test_expiring_token_is_renewed(self, mock_api, expires_in):
+        mock_api.return_value = _response(200,
+                                          json.dumps({'token': _SSH_TOKEN}))
+        cluster_info = self._cluster_info(expires_in)
+        runner = self._runners(cluster_info)[0]
+        assert (runner.ssh_user, runner.ip,
+                runner.port) == (_SSH_TOKEN, 'ssh.app.daytona.io', 22)
+        # The handle keeps the new token and does not renew it again.
+        assert cluster_info.ssh_user == _SSH_TOKEN
+        assert self._runners(cluster_info)[0].ssh_user == _SSH_TOKEN
+        assert mock_api.call_count == 1
+
+    def test_failed_renewal_keeps_the_current_token(self, mock_api):
+        mock_api.return_value = _response(500, 'internal error')
+        cluster_info = self._cluster_info(expires_in=60 * 60)
+        assert self._runners(cluster_info)[0].ssh_user == _OLD_SSH_TOKEN
+
+    def test_no_runners_without_a_started_sandbox(self, mock_api):
+        cluster_info = provision_common.ClusterInfo(instances={},
+                                                    head_instance_id=None,
+                                                    provider_name='daytona')
+        assert not self._runners(cluster_info)
+        mock_api.assert_not_called()

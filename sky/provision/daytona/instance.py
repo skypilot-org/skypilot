@@ -1,13 +1,22 @@
 """Daytona sandbox provisioning."""
 
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from sky import sky_logging
 from sky.provision import common
 from sky.provision.daytona import utils
+from sky.utils import command_runner
 from sky.utils import status_lib
 
 PROVIDER_NAME = 'daytona'
+
+# Tag of the head instance with the Unix time when the SSH access token in
+# ClusterInfo.ssh_user expires.
+_SSH_TOKEN_EXPIRES_AT_TAG = 'ssh_token_expires_at'
+# Renew a token that expires sooner than this. It leaves time for the SSH
+# config that `sky status` writes on the client, which has the token too.
+_SSH_TOKEN_RENEWAL_SECONDS = 12 * 60 * 60
 
 logger = sky_logging.init_logger(__name__)
 
@@ -132,9 +141,9 @@ def get_cluster_info(
     """Returns cluster info with SSH connection details.
 
     Daytona SSH uses per-sandbox access tokens as the SSH username against
-    the shared SSH gateway. A fresh long-lived token is issued on each
-    call and returned via `ClusterInfo.ssh_user`, which overrides the
-    static `auth.ssh_user` from the cluster YAML.
+    the shared SSH gateway. A fresh token is issued on each call and
+    returned via `ClusterInfo.ssh_user`, which overrides the static
+    `auth.ssh_user` from the cluster YAML.
     """
     del region  # unused
     instances: Dict[str, List[common.InstanceInfo]] = {}
@@ -147,16 +156,18 @@ def get_cluster_info(
         if state != 'started':
             logger.debug(f'Skipping sandbox {sandbox_id} in state {state!r}')
             continue
+        tags = {}
         if head_instance_id is None:
             head_instance_id = sandbox_id
-            ssh_user = utils.create_ssh_token(sandbox_id)
+            ssh_user, expires_at = utils.create_ssh_token(sandbox_id)
+            tags[_SSH_TOKEN_EXPIRES_AT_TAG] = str(expires_at)
         instances[sandbox_id] = [
             common.InstanceInfo(
                 instance_id=sandbox_id,
                 internal_ip=utils.SSH_GATEWAY_HOST,
                 external_ip=utils.SSH_GATEWAY_HOST,
                 ssh_port=utils.SSH_GATEWAY_PORT,
-                tags={},
+                tags=tags,
             )
         ]
 
@@ -166,6 +177,37 @@ def get_cluster_info(
         provider_name=PROVIDER_NAME,
         provider_config=provider_config,
         ssh_user=ssh_user,
+    )
+
+
+def get_command_runners(
+    cluster_info: common.ClusterInfo,
+    **credentials: Any,
+) -> List[command_runner.CommandRunner]:
+    """Returns the SSH runners, after renewing the access token if needed.
+
+    An access token lasts for a day at most, while the backend keeps
+    `cluster_info` in the cluster handle for as long as the cluster exists. So
+    the token is renewed in place: the next status refresh saves the handle.
+    """
+    head = cluster_info.get_head_instance()
+    if head is not None:
+        expires_at = float(head.tags.get(_SSH_TOKEN_EXPIRES_AT_TAG, 0))
+        if expires_at - time.time() < _SSH_TOKEN_RENEWAL_SECONDS:
+            try:
+                cluster_info.ssh_user, expires_at = utils.create_ssh_token(
+                    head.instance_id)
+                head.tags[_SSH_TOKEN_EXPIRES_AT_TAG] = str(expires_at)
+            except utils.DaytonaError as e:
+                # The current token may still work.
+                logger.warning('Failed to renew the SSH access token of '
+                               f'sandbox {head.instance_id}: {e}')
+    if cluster_info.ssh_user is not None:
+        credentials = {**credentials, 'ssh_user': cluster_info.ssh_user}
+    return command_runner.SSHCommandRunner.make_runner_list(
+        node_list=zip(cluster_info.get_feasible_ips(),
+                      cluster_info.get_ssh_ports()),
+        **credentials,
     )
 
 
