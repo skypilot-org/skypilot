@@ -27,6 +27,7 @@ import { useMobile } from '@/hooks/useMobile';
 import Head from 'next/head';
 import { NonCapitalizedTooltip } from '@/components/utils';
 import { UserDisplay } from '@/components/elements/UserDisplay';
+import { WorkspaceLink } from '@/components/elements/WorkspaceLink';
 import dashboardCache from '@/lib/cache';
 import { useLogStreamer } from '@/hooks/useLogStreamer';
 import { checkGrafanaAvailability } from '@/utils/grafana';
@@ -470,9 +471,9 @@ function TaskDetailsContent({ taskData, taskIndex, poolsData }) {
       )}
       {field(
         'Workspace',
-        <Link href="/workspaces">
+        <WorkspaceLink workspace={taskData.workspace || 'default'}>
           {taskData.workspace_name || taskData.workspace || 'default'}
-        </Link>
+        </WorkspaceLink>
       )}
       {field('Recoveries', taskData.recoveries || 0)}
       <div
