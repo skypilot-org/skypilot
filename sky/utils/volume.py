@@ -243,7 +243,8 @@ def reject_not_ready_volume(volume_name: str, record: Dict[str, Any],
         remove_hint: how to stop mounting it, for the message.
 
     Raises:
-        exceptions.VolumeNotReadyError: if the volume is not ready.
+        exceptions.VolumeNotReadyError: if the volume is not ready and waiting
+            will not make it ready. One that is being provisioned is accepted.
     """
     if record.get('status') != status_lib.VolumeStatus.NOT_READY:
         return
@@ -345,8 +346,8 @@ def resolve_auto_mounts(region: Optional[str],
         region: the context whose effective config to read.
         owner: user hash that 'personal' entries are matched against. The
             current user if not given; None matches no personal entry.
-        workspace: workspace that 'workspace' entries are matched against. The
-            active workspace if not given.
+        workspace: id (not name) of the workspace that 'workspace' entries are
+            matched against. The active workspace if not given.
     """
     auto_mounts_config = skypilot_config.get_effective_region_config(
         cloud='kubernetes',

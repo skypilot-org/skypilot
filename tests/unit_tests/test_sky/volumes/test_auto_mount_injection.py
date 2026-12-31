@@ -249,8 +249,7 @@ class TestAutoMountInjection:
                 skipped=[]))
 
         paths = [v.path for v in out.variables['volume_mounts']]
-        assert all(p.startswith('/') for p in paths), paths
-        assert paths[1] == paths[0].rsplit('/data', maxsplit=1)[0]
+        assert paths == ['/home/sky/data', '/home/sky']
 
     def test_a_malformed_mount_path_is_reported_and_skipped(self, inject):
         out = inject(
