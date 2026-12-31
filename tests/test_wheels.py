@@ -9,12 +9,48 @@ import time
 from unittest import mock
 import uuid
 
+import filelock
 import pytest
 
 from sky.backends import wheel_utils
 from sky.skylet import constants
 
+# Resolved at import, before any test redirects the cache, so every
+# pytest-xdist worker locks the same file.
+_REAL_BUILD_TESTS_LOCK = wheel_utils.WHEEL_DIR.parent / '.wheel_tests_lock'
 
+
+@pytest.fixture
+def real_wheel_cache(tmp_path, monkeypatch):
+    """Gives a test that really builds the wheel a cache of its own.
+
+    Any dry-run launch in another pytest-xdist worker builds into the default
+    cache. A test that bumps a source mtime and then counts rebuilds there can
+    find the cache refreshed by that worker in between, and count no build at
+    all. So the test gets a private runtime dir, cache, cache lock and temp
+    dir, in this process and in the subprocesses it starts.
+
+    The tests that use this fixture also bump mtimes in the source tree, which
+    the workers share, so they take a lock and run one at a time.
+    """
+    runtime_dir = tmp_path / 'runtime'
+    wheel_dir = runtime_dir / '.sky' / 'wheels'
+    wheel_dir.parent.mkdir(parents=True)
+    temp_dir = tmp_path / 'tmp'
+    temp_dir.mkdir()
+    # Subprocesses resolve the same paths from the environment.
+    monkeypatch.setenv(constants.SKY_RUNTIME_DIR_ENV_VAR_KEY, str(runtime_dir))
+    monkeypatch.setenv('TMPDIR', str(temp_dir))
+    monkeypatch.setattr(wheel_utils, 'WHEEL_DIR', wheel_dir)
+    monkeypatch.setattr(wheel_utils, '_WHEEL_LOCK_PATH',
+                        wheel_dir.parent / '.wheels_lock')
+    monkeypatch.setattr(tempfile, 'tempdir', str(temp_dir))
+    _REAL_BUILD_TESTS_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with filelock.FileLock(str(_REAL_BUILD_TESTS_LOCK)):
+        yield
+
+
+@pytest.mark.usefixtures('real_wheel_cache')
 def test_build_wheels():
     shutil.rmtree(wheel_utils.WHEEL_DIR, ignore_errors=True)
     start = time.time()
@@ -43,6 +79,7 @@ def test_build_wheels():
     shutil.rmtree(wheel_utils.WHEEL_DIR, ignore_errors=True)
 
 
+@pytest.mark.usefixtures('real_wheel_cache')
 def test_unchanged_rebuild_refreshes_cache():
     """A source mtime bump that leaves the wheel unchanged rebuilds once.
 
@@ -206,6 +243,7 @@ def test_python_m_pip_usage():
         assert 'pip3' not in call_args
 
 
+@pytest.mark.usefixtures('real_wheel_cache')
 def test_wheel_build_reproducible():
     """Test that wheel builds are reproducible across separate processes.
 
