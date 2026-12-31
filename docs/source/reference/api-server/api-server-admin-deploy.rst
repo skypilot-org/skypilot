@@ -496,10 +496,10 @@ Following tabs describe how to configure credentials for different clouds on the
                   API_SERVER_POD_NAME=$(kubectl get pods -n $NAMESPACE -l app=${RELEASE_NAME}-api -o jsonpath='{.items[0].metadata.name}')
                   kubectl exec $API_SERVER_POD_NAME -n $NAMESPACE -- ls -lart /root/.config/gcloud
 
-    .. tab-item:: RunPod
+    .. tab-item:: Runpod
         :sync: runpod-creds-tab
 
-        SkyPilot API server use **API key** to authenticate with RunPod. To configure RunPod access, go to the `Settings <https://www.runpod.io/console/user/settings>`_ page on your RunPod console and generate an **API key**.
+        SkyPilot API server use **API key** to authenticate with Runpod. To configure Runpod access, go to the `Settings <https://www.runpod.io/console/user/settings>`_ page on your Runpod console and generate an **API key**.
 
         Once the key is generated, create a Kubernetes secret to store it:
 
@@ -509,11 +509,11 @@ Following tabs describe how to configure credentials for different clouds on the
               --namespace $NAMESPACE \
               --from-literal api_key=YOUR_API_KEY
 
-        When installing or upgrading the Helm chart, enable RunPod credentials by setting ``runpodCredentials.enabled=true``
+        When installing or upgrading the Helm chart, enable Runpod credentials by setting ``runpodCredentials.enabled=true``
 
-        .. dropdown:: Use existing RunPod credentials
+        .. dropdown:: Use existing Runpod credentials
 
-            You can also set the following values to use a secret that already contains your RunPod API key:
+            You can also set the following values to use a secret that already contains your Runpod API key:
 
             .. code-block:: bash
 
@@ -524,9 +524,9 @@ Following tabs describe how to configure credentials for different clouds on the
                     --set runpodCredentials.enabled=true \
                     --set runpodCredentials.runpodSecretName=your_secret_name
 
-        .. dropdown:: Update RunPod credentials
+        .. dropdown:: Update Runpod credentials
 
-           After RunPod credentials are enabled, you can update the API key in ``runpod-credentials`` using either approach:
+           After Runpod credentials are enabled, you can update the API key in ``runpod-credentials`` using either approach:
 
            1. Create a new secret with a new name:
 

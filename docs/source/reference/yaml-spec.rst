@@ -772,7 +772,7 @@ If not specified, SkyPilot will use the default debian-based image suitable for 
 
 **Docker support**
 
-You can specify docker image to use by setting the image_id to ``docker:<image name>`` for Azure, AWS, GCP, and RunPod. For example,
+You can specify docker image to use by setting the image_id to ``docker:<image name>`` for Azure, AWS, GCP, and Runpod. For example,
 
 .. code-block:: yaml
 
@@ -914,9 +914,9 @@ The ``image_id`` parameter supports specifying an image by ID, or by image famil
     # Or use the latest image from a family
     image_id: ubuntu24.04-cuda13.0
 
-**RunPod**
+**Runpod**
 
-RunPod natively supports Docker images. You can specify any Docker image:
+Runpod natively supports Docker images. You can specify any Docker image:
 
 .. code-block:: yaml
 
@@ -1096,7 +1096,7 @@ Example of using envs:
 
 .. dropdown:: Docker login authentication with environment variables
 
-  For costumized non-root docker image in RunPod, you need to set ``SKYPILOT_RUNPOD_DOCKER_USERNAME`` to specify the login username for the docker image. See :ref:`docker-containers-as-runtime-environments` for more.
+  For costumized non-root docker image in Runpod, you need to set ``SKYPILOT_RUNPOD_DOCKER_USERNAME`` to specify the login username for the docker image. See :ref:`docker-containers-as-runtime-environments` for more.
 
   If you want to use a docker image as runtime environment in a private registry, you can specify your username, password, and registry server as task environment variable.  For example:
 
