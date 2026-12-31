@@ -26,7 +26,7 @@ jobs:
         
     - name: Install helm values schema generator plugin
       run: |
-        helm plugin install https://github.com/losisin/helm-values-schema-json.git
+        helm plugin install https://github.com/losisin/helm-values-schema-json.git --version v2.6.1
         
     - name: Validate if schema is up to date
       run: |
@@ -34,6 +34,6 @@ jobs:
         helm schema -o values.new.schema.json
         result=$(diff values.schema.json values.new.schema.json || true)
         if [ -n "$result" ]; then
-          echo "Helm chart values schema is not up to date. Please install the plugin with 'helm plugin install https://github.com/losisin/helm-values-schema-json.git' and run 'helm schema' to generate the latest schema."
+          echo "Helm chart values schema is not up to date. Please install the plugin with 'helm plugin install https://github.com/losisin/helm-values-schema-json.git --version v2.6.1' and run 'helm schema' to generate the latest schema."
           exit 1
         fi
