@@ -1,5 +1,6 @@
 """Utility functions for resources."""
 import dataclasses
+import decimal
 import enum
 import itertools
 import json
@@ -673,11 +674,25 @@ def _parse_time_with_units(time: str, time_units: Dict[str, int]) -> int:
     for unit, multiplier in time_units.items():
         if time_str_lower.endswith(unit):
             try:
-                value = float(time_str_lower[:-len(unit)])
-                final_value = math.ceil(value * multiplier)
-                if final_value >= 0:
-                    return final_value
-            except ValueError:
+                number = time_str_lower[:-len(unit)]
+                # Preserve the existing float input syntax (Decimal permits
+                # misplaced underscores) and reject non-finite values.
+                if not math.isfinite(float(number)):
+                    continue
+                value = decimal.Decimal(number)
+                if value < 0:
+                    continue
+                # Keep the decimal value exact until rounding to the base
+                # unit. Binary floats can round an exact minute or second up
+                # (e.g. 1.1 * 1440 becomes 1584.0000000000002).
+                with decimal.localcontext() as ctx:
+                    ctx.prec = max(
+                        ctx.prec,
+                        len(value.as_tuple().digits) + len(str(multiplier)))
+                    scaled = value * multiplier
+                if math.isfinite(scaled):
+                    return math.ceil(scaled)
+            except (ValueError, decimal.DecimalException):
                 continue
 
     raise ValueError(f'Invalid time format: {time}')

@@ -51,6 +51,7 @@ class TestParseTimeMinutes(unittest.TestCase):
             '1.2.3h',  # Multiple decimal points
             'h',  # Missing number
             '30mm',  # Duplicate unit
+            '1__0m',  # Misplaced underscores
             '-30m',  # Negative time
             '30m2h',  # Multiple units
         ]
@@ -91,6 +92,28 @@ class TestParseTimeMinutes(unittest.TestCase):
         for input_str, expected in test_cases:
             self.assertEqual(resources_utils.parse_time_minutes(input_str),
                              expected, f'Failed for input: {input_str}')
+
+
+@pytest.mark.parametrize('parser, value, expected',
+                         [(resources_utils.parse_time_minutes, '1.1d', 1584),
+                          (resources_utils.parse_time_minutes, '0.1m', 1),
+                          (resources_utils.parse_time_minutes, '1_000m', 1000),
+                          (resources_utils.parse_time_seconds, '1.1h', 3960),
+                          (resources_utils.parse_time_seconds, '0.07h', 252),
+                          (resources_utils.parse_time_seconds, '0.01s', 1),
+                          (resources_utils.parse_time_seconds, '0s', 0)])
+def test_parse_time_decimal_rounding(parser, value, expected):
+    """Round up only when the converted duration is not an integer."""
+    assert parser(value) == expected
+
+
+@pytest.mark.parametrize('parser, unit',
+                         [(resources_utils.parse_time_minutes, 'm'),
+                          (resources_utils.parse_time_seconds, 's')])
+def test_parse_time_negative_fraction(parser, unit):
+    """Reject negative durations even if rounding would produce zero."""
+    with pytest.raises(ValueError, match='Invalid time format'):
+        parser('-0.1' + unit)
 
 
 @pytest.mark.parametrize('cloud', [clouds.Slurm(), clouds.Kubernetes()])

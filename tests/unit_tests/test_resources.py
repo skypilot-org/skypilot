@@ -1198,6 +1198,18 @@ def test_autostop_time_format():
         Resources(autostop='invalid')
 
 
+def test_autostop_fractional_duration():
+    """Decimal days convert exactly to minutes before rounding."""
+    r = Resources(autostop='1.1d')
+    assert r.autostop_config.idle_minutes == 1584
+
+
+def test_autostop_rejects_negative_fractional_duration():
+    """A negative fractional duration must not be rounded to zero."""
+    with pytest.raises(ValueError, match='Invalid time format'):
+        Resources(autostop='-0.1m')
+
+
 def test_priority_basic():
     """Test basic priority field functionality."""
     # Test with no priority specified (defaults to None)
