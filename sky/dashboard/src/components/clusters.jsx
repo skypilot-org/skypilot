@@ -51,7 +51,7 @@ import {
   getWorkspaceName,
   useWorkspacesConfig,
 } from '@/hooks/useWorkspacesConfig';
-import { sortData } from '@/data/utils';
+import { sortByResourcesSize, sortData } from '@/data/utils';
 import { SquareCode, Terminal, RotateCwIcon, Brackets } from 'lucide-react';
 import { ServerIcon } from '@/components/elements/icons';
 import { relativeTime } from '@/components/utils';
@@ -970,6 +970,10 @@ export function ClusterTable({
       ? dataToProcess
       : filterData(dataToProcess, filters, { orProperties: OR_PROPERTIES });
 
+    // The resources text sorts as text ('112x' before '1x'); rank by size.
+    if (sortConfig.key === 'resources_str') {
+      return sortByResourcesSize(filteredData, sortConfig.direction);
+    }
     return sortData(filteredData, sortConfig.key, sortConfig.direction);
   }, [
     hookData,
