@@ -249,8 +249,9 @@ def _get_user_name(cluster_record: _ClusterRecord,
     return get_user_display_name(user_name, user_hash)
 
 
+# `launched_at` is 0 for a cluster without a launch time.
 _get_launched = (lambda cluster_record, _: log_utils.readable_time_duration(
-    cluster_record['launched_at']))
+    cluster_record['launched_at'] or None))
 _get_duration = (lambda cluster_record, _: log_utils.readable_time_duration(
     0, cluster_record['duration'], absolute=True))
 

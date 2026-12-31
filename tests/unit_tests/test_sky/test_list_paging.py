@@ -20,6 +20,7 @@ from sky.server.requests import payloads
 from sky.skylet import constants
 from sky.utils import common_utils
 from sky.utils import status_lib
+from sky.utils.cli_utils import status_utils
 from sky.utils.db import db_utils
 from sky.volumes.server import server as volumes_server
 
@@ -231,6 +232,65 @@ class TestPageChecks:
             core.status(limit=5, after_launched_at=7, after_name='c')
         assert get_clusters.call_args.kwargs['limit'] == 5
         assert get_clusters.call_args.kwargs['after'] == (7, 'c')
+
+
+def _record(name: str,
+            launched_at: Optional[int],
+            autostop: Optional[int] = -1):
+    """A cluster record; one without `autostop` fails validation."""
+    return {
+        'name': name,
+        'launched_at': launched_at,
+        'handle': None,
+        'status': status_lib.ClusterStatus.UP,
+        'autostop': autostop,
+        'to_down': False,
+        'cluster_hash': f'{name}-hash',
+        'cluster_ever_up': True,
+        'user_hash': 'u',
+        'user_name': 'user',
+        'workspace': 'default',
+        'is_managed': False,
+        'nodes': 1,
+    }
+
+
+class TestStatusKeepsEveryCluster:
+
+    def test_a_cluster_without_a_launch_time_is_returned(self):
+        with mock.patch.object(core.backend_utils,
+                               'get_clusters',
+                               return_value=[_record('c', None)]):
+            [cluster] = core.status()
+        assert (cluster.name, cluster.launched_at) == ('c', 0)
+        assert status_utils._get_launched(cluster, True) == '-'
+
+    def test_a_page_of_invalid_records_does_not_end_the_list(self):
+        pages = [[_record('bad-1', 9, None),
+                  _record('bad-2', None, None)], [_record('c', None)]]
+        with mock.patch.object(core.backend_utils,
+                               'get_clusters',
+                               side_effect=pages) as get_clusters:
+            clusters = core.status(limit=2)
+        assert [c.name for c in clusters] == ['c']
+        assert [c.kwargs['after'] for c in get_clusters.call_args_list
+               ] == [None, (0, 'bad-2')]
+
+    def test_the_list_ends_when_the_records_run_out(self):
+        pages = [[_record('bad', 9, None)], []]
+        with mock.patch.object(core.backend_utils,
+                               'get_clusters',
+                               side_effect=pages) as get_clusters:
+            assert core.status(limit=1) == []
+        assert get_clusters.call_count == 2
+
+    def test_a_whole_list_is_read_once(self):
+        with mock.patch.object(core.backend_utils,
+                               'get_clusters',
+                               return_value=[_record('bad', 9,
+                                                     None)]) as get_clusters:
+            assert core.status() == []
+        get_clusters.assert_called_once()
 
 
 def _request():
