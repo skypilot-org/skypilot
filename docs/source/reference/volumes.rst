@@ -96,6 +96,7 @@ A volume belongs to the :ref:`workspace <workspaces>` that was active when it wa
 - ``sky volumes delete --all`` and glob patterns skip the volumes that you cannot delete.
 - ``kubernetes.auto_mounts``, including the per-context entries under ``context_configs``, is read only from the API server's config: a remote API server ignores the entries in a client's local config. Volumes that the server's config or admin policy adds are not checked.
 - Only an admin can create or delete a ``k8s-hostpath`` volume, since it exposes a node directory and deleting it with ``cleanup_on_deletion`` empties that directory on every node. ``sky volumes delete --no-cleanup`` keeps the files.
+- Only an admin can create or register a volume in a namespace of their choice. For other users, ``config.namespace`` must be the :ref:`namespace <config-yaml-kubernetes-namespace>` that the API server uses for the workspace. A namespace set by an admin policy does not count: set it on the workspace, or have an admin create the volume.
 
 .. note::
 
@@ -187,7 +188,8 @@ Persistent volumes are created and managed independently using the ``sky volumes
 
   # Optional: additional configuration
   config:
-    namespace: default
+    # Default: the workspace's namespace. Only an admin can use another one.
+    # namespace: my-namespace
     storage_class_name: csi-mounted-fs-path-sc
     access_mode: ReadWriteMany  # Required for multi-node clusters
 

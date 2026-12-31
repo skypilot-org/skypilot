@@ -2012,6 +2012,9 @@ When set, the namespace is used for both pod creation and resource discovery
 (e.g., listing pods to count used resources), so quotas and visibility line up
 with the chosen namespace.
 
+A remote API server uses only the namespace in its own config, and ignores this
+field, including the per-context form, in a client's local config.
+
 For per-workspace overrides — e.g. sharing a single cluster context across
 teams, with each team scoped to its own namespace — see
 :ref:`Workspaces <workspaces>`.

@@ -9058,3 +9058,82 @@ def test_submit_check_refuses_client_volume_with_task_mount(
             'volumeMounts'][0]['readOnly'] = True
         utils.check_task_pod_config_no_cross_layer_rw_mounts(
             ro_override, ['ctx-a'])
+
+
+# --- GHSA-86j8: post-render pod identity guard ---
+
+
+def test_check_rendered_pod_identity_accepts_intended_identity():
+    """The identity SkyPilot's template set passes unchanged."""
+    # Normal launch: the pod uses the SkyPilot SA and mounts its token.
+    utils.check_rendered_pod_identity(
+        {
+            'spec': {
+                'serviceAccountName': 'skypilot-service-account',
+                'automountServiceAccountToken': True,
+            }
+        },
+        expected_service_account_name='skypilot-service-account',
+        expected_automount=True)
+    # remote_identity: NONE -- the pod gets no token.
+    utils.check_rendered_pod_identity(
+        {
+            'spec': {
+                'serviceAccountName': 'skypilot-service-account',
+                'automountServiceAccountToken': False,
+            }
+        },
+        expected_service_account_name='skypilot-service-account',
+        expected_automount=False)
+
+
+@pytest.mark.parametrize(
+    'spec',
+    [
+        # Injected the API server's own identity + its token.
+        {
+            'serviceAccountName': 'skypilot-api-sa',
+            'automountServiceAccountToken': True
+        },
+        # Injected the serviceAccount alias the template never emits.
+        {
+            'serviceAccountName': 'skypilot-service-account',
+            'serviceAccount': 'skypilot-api-sa',
+            'automountServiceAccountToken': False
+        },
+        # Flipped the token back on under NONE identity.
+        {
+            'serviceAccountName': 'skypilot-service-account',
+            'automountServiceAccountToken': True
+        },
+        # Injection swallowed the automount line entirely.
+        {
+            'serviceAccountName': 'skypilot-service-account'
+        },
+        # Injection displaced the serviceAccountName line.
+        {
+            'automountServiceAccountToken': False
+        },
+        # Injected host-namespace sharing (keys the template never emits).
+        {
+            'serviceAccountName': 'skypilot-service-account',
+            'automountServiceAccountToken': False,
+            'hostPID': True
+        },
+        {
+            'serviceAccountName': 'skypilot-service-account',
+            'automountServiceAccountToken': False,
+            'hostIPC': True
+        },
+    ])
+def test_check_rendered_pod_identity_rejects_injected_identity(spec):
+    """Any privileged field SkyPilot did not set is rejected (GHSA-86j8).
+
+    The expected pod is NONE identity: SA = skypilot-service-account, no token.
+    """
+    with pytest.raises(exceptions.InvalidSkyPilotConfigError,
+                       match='privileged field SkyPilot did not set'):
+        utils.check_rendered_pod_identity(
+            {'spec': spec},
+            expected_service_account_name='skypilot-service-account',
+            expected_automount=False)
