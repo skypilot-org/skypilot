@@ -22,6 +22,7 @@ import asyncio
 import base64
 import dataclasses
 import functools
+import hashlib
 import os
 import tempfile
 import textwrap
@@ -265,7 +266,8 @@ def generate_inline_networking_setup_script(
     updater_script = generate_k8s_dns_updater_script(dns_mappings,
                                                      job_group_name)
     encoded_script = base64.b64encode(updater_script.encode()).decode()
-    updater_process_name = f'skypilot-jobgroup-dns-updater-{job_group_name}'
+    updater_process_name = (
+        f'skypilot-jobgroup-dns-updater-{_job_group_file_slug(job_group_name)}')
     script_path = f'/tmp/{updater_process_name}.sh'
     log_path = f'/tmp/{updater_process_name}.log'
     # Must match the PID file path written by the updater script in
@@ -388,6 +390,8 @@ def generate_k8s_dns_updater_script(dns_mappings: List[Tuple[str, str]],
     mapping_pairs = ' '.join(
         f'{dns}:{hostname}' for dns, hostname in dns_mappings)
 
+    pid_file = (f'/tmp/skypilot-jobgroup-dns-updater-'
+                f'{_job_group_file_slug(job_group_name)}.pid')
     # Note: job_group_name is validated at YAML load time to be shell-safe
     # Use ALIAS_SUDO_TO_EMPTY_FOR_ROOT_CMD to handle containers without sudo
     # but running as root (e.g., pytorch/pytorch images)
@@ -404,7 +408,7 @@ def generate_k8s_dns_updater_script(dns_mappings: List[Tuple[str, str]],
         # Record our PID so the controller can check liveness (and skip
         # starting a duplicate updater) without pgrep, whose -f pattern
         # would match the checking shell's own command line.
-        echo $$ > "/tmp/skypilot-jobgroup-dns-updater-{job_group_name}.pid"
+        echo $$ > "{pid_file}"
 
         echo "$(date '+%Y-%m-%d %H:%M:%S') [INFO] Starting DNS updater for {job_group_name}"
         echo "$(date '+%Y-%m-%d %H:%M:%S') [INFO] Monitoring mappings: $MAPPINGS"
@@ -480,7 +484,8 @@ async def _start_k8s_dns_updater_on_node(
     # Note: job_group_name is validated at YAML load time to be shell-safe
     # (alphanumeric, hyphens, underscores only - see dag_utils.py:477-485),
     # so updater_process_name is safe to embed in shell commands and paths.
-    updater_process_name = f'skypilot-jobgroup-dns-updater-{job_group_name}'
+    updater_process_name = (
+        f'skypilot-jobgroup-dns-updater-{_job_group_file_slug(job_group_name)}')
     script_path = f'/tmp/{updater_process_name}.sh'
     log_path = f'/tmp/{updater_process_name}.log'
 
@@ -767,6 +772,12 @@ async def setup_job_group_networking(
     return await NetworkConfigurator.setup(job_group_name, tasks_handles)
 
 
+def _job_group_file_slug(job_group_name: str) -> str:
+    """Returns a fixed-length, shell-safe filename suffix for a JobGroup."""
+    digest = hashlib.sha256(job_group_name.encode('utf-8')).hexdigest()[:16]
+    return f'hash-{digest}'
+
+
 def get_network_ready_marker_path(job_group_name: str) -> str:
     """Get the path to the networking ready marker file.
 
@@ -780,7 +791,8 @@ def get_network_ready_marker_path(job_group_name: str) -> str:
     Returns:
         Path to the marker file.
     """
-    return f'/tmp/skypilot-jobgroup-network-ready-{job_group_name}'
+    return (f'/tmp/skypilot-jobgroup-network-ready-'
+            f'{_job_group_file_slug(job_group_name)}')
 
 
 def generate_wait_for_networking_script(job_group_name: str,
@@ -816,13 +828,12 @@ def generate_wait_for_networking_script(job_group_name: str,
 
     hostname_list = ' '.join(hostnames)
     # Note: job_group_name is validated at YAML load time to be shell-safe
+    file_slug = _job_group_file_slug(job_group_name)
     marker_file = get_network_ready_marker_path(job_group_name)
-    updater_log = (f'/tmp/skypilot-jobgroup-dns-updater-'
-                   f'{job_group_name}.log')
+    updater_log = f'/tmp/skypilot-jobgroup-dns-updater-{file_slug}.log'
     # Must match the PID file path written by the updater script in
     # generate_k8s_dns_updater_script.
-    updater_pid_file = (f'/tmp/skypilot-jobgroup-dns-updater-'
-                        f'{job_group_name}.pid')
+    updater_pid_file = f'/tmp/skypilot-jobgroup-dns-updater-{file_slug}.pid'
 
     wait_script = textwrap.dedent(f"""
         # Wait for JobGroup networking to be ready. This job group requires

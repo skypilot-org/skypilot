@@ -705,3 +705,103 @@ def test_job_with_local_sources_pins_its_blob(tmp_path, _jobs_db):
 def test_job_without_a_blob_records_none(tmp_path, _jobs_db):
     job_id, _ = _submit(tmp_path, None, None)
     assert managed_job_state.get_file_mounts_blob_id(job_id) is None
+
+
+def test_launch_with_long_job_name_avoids_enametoolong(tmp_path):
+    """Long job names must not appear in temp or YAML filenames."""
+    long_name = 'long-managed-job-' + 'a' * 283
+    assert len(long_name) == 300
+    task = sky.Task(name=long_name, run='echo hi')
+    dag = dag_utils.convert_entrypoint_to_dag(task)
+    task_yaml_dir = tmp_path / 'managed_jobs'
+    controller_yaml_dir = tmp_path / 'jobs_controller'
+    local_config = tmp_path / 'config.yaml'
+    local_config.write_text('{}\n', encoding='utf-8')
+    task_yaml_dir.mkdir()
+    controller_yaml_dir.mkdir()
+
+    captured = {}
+
+    def _capture_consolidated_launch(controller, controller_task, job_ids):
+        del controller
+        captured['controller_task'] = controller_task
+        captured['job_ids'] = job_ids
+        return job_ids, mock.Mock()
+
+    with mock.patch.object(jobs_core.managed_job_constants,
+                           'JOBS_TASK_YAML_PREFIX',
+                           str(task_yaml_dir)), \
+         mock.patch.object(jobs_core.managed_job_constants,
+                           'JOBS_CONTROLLER_YAML_PREFIX',
+                           str(controller_yaml_dir)), \
+         mock.patch.object(jobs_core.managed_job_utils,
+                           'is_consolidation_mode',
+                           return_value=True), \
+         mock.patch.object(jobs_core.global_user_state,
+                           'cluster_with_name_exists',
+                           return_value=False), \
+         mock.patch.object(jobs_core.backend_utils,
+                           'check_request_keeps_server_credentials'), \
+         mock.patch.object(jobs_core, '_warn_file_mounts_rolling_update'), \
+         mock.patch.object(jobs_core,
+                           '_upload_files_to_controller',
+                           return_value={}), \
+         mock.patch.object(jobs_core.controller_utils,
+                           'get_controller_resources',
+                           return_value=[]), \
+         mock.patch.object(jobs_core,
+                           '_maybe_submit_job_locally',
+                           return_value=[42]), \
+         mock.patch.object(jobs_core.controller_utils,
+                           'shared_controller_vars_to_fill',
+                           return_value={
+                               'local_user_config_path': str(local_config),
+                               'controller_envs': {'SKYPILOT_DEV': '0'},
+                               'sky_activate_python_env': '',
+                           }), \
+         mock.patch.object(jobs_core.common,
+                           'with_server_user',
+                           side_effect=contextlib.nullcontext), \
+         mock.patch.object(jobs_core.skypilot_config,
+                           'local_active_workspace_ctx',
+                           side_effect=lambda *args: contextlib.nullcontext()
+                          ), \
+         mock.patch.object(jobs_core,
+                           '_consolidated_launch',
+                           side_effect=_capture_consolidated_launch):
+        job_ids, _ = jobs_core._launch(task,
+                                       dag, {},
+                                       name='../../' + long_name,
+                                       pool=None,
+                                       num_jobs=1,
+                                       stream_logs=False,
+                                       file_mounts_blob_id=None,
+                                       parent_job_id=None,
+                                       parent_task_id=None,
+                                       root_job_id=None,
+                                       depends_on=[])
+
+    assert job_ids == [42]
+    controller_task = captured['controller_task']
+    assert controller_task.name == long_name
+
+    # All staged file mount paths (remote and local temp files) stay short and
+    # omit the job name.
+    assert len(controller_task.file_mounts) == 3
+    for dst, src in controller_task.file_mounts.items():
+        for path in (dst, src):
+            basename = os.path.basename(path)
+            assert len(basename.encode('utf-8')) <= 255
+            assert long_name not in basename
+
+    # The controller run script (which references the remote YAML and env file
+    # paths) must not embed the job name in any path.
+    assert isinstance(controller_task.run, str)
+    assert long_name not in controller_task.run
+
+    # Controller YAML stays under JOBS_CONTROLLER_YAML_PREFIX with a short name.
+    yaml_files = list(controller_yaml_dir.iterdir())
+    assert len(yaml_files) == 1
+    assert len(yaml_files[0].name.encode('utf-8')) <= 255
+    assert long_name not in yaml_files[0].name
+    assert yaml_files[0].name.startswith('job-42-')
