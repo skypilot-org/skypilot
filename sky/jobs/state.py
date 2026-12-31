@@ -3204,7 +3204,9 @@ def get_nonterminal_job_counts_by_pool(pool: str) -> Dict[str, int]:
 
 
 def get_nonterminal_job_ids_by_pool_grouped(
-        pool: str) -> Dict[Optional[str], List[int]]:
+    pool: str,
+    cluster_names: Optional[Set[str]] = None,
+) -> Dict[Optional[str], List[int]]:
     """Get nonterminal job ids in a pool, grouped by current_cluster_name.
 
     Equivalent to calling get_nonterminal_job_ids_by_pool once per replica
@@ -3212,35 +3214,63 @@ def get_nonterminal_job_ids_by_pool_grouped(
     callers like pool_status avoid the N+1 round-trips that dominate
     dashboard latency when there are many finished jobs.
 
+    Args:
+        pool: Pool name to scope the query to.
+        cluster_names: Optional set of ``current_cluster_name`` values to
+            restrict the lookup to. When provided, the query filters on
+            ``current_cluster_name IN (...)`` (chunked by
+            ``_JOB_IN_QUERY_CHUNK_SIZE``), letting the DB use the
+            ``current_cluster_name`` index to skip historical jobs on retired
+            workers as well as unassigned PENDING jobs. When ``None``, all
+            nonterminal jobs in the pool are returned with unassigned jobs
+            grouped under the ``None`` key.
+
     Returns:
         A dict mapping current_cluster_name to the list of nonterminal
         spot_job_ids assigned to that cluster. Jobs not yet bound to a
         specific cluster (current_cluster_name IS NULL) are grouped under
-        the ``None`` key. Each list is sorted by spot_job_id ascending.
+        the ``None`` key (only when ``cluster_names is None``). Each list is
+        sorted by spot_job_id ascending.
     """
+    if cluster_names is not None and not cluster_names:
+        return {}
+    terminal_values = [
+        status.value for status in ManagedJobStatus.terminal_statuses()
+    ]
+    base_from = spot_table.outerjoin(
+        job_info_table,
+        spot_table.c.spot_job_id == job_info_table.c.spot_job_id,
+    )
+    if cluster_names is None:
+        batches: List[Optional[List[str]]] = [None]
+    else:
+        sorted_names = sorted(cluster_names)
+        batches = [
+            sorted_names[offset:offset + _JOB_IN_QUERY_CHUNK_SIZE]
+            for offset in range(0, len(sorted_names), _JOB_IN_QUERY_CHUNK_SIZE)
+        ]
     engine = _db_manager.get_engine()
+    result: Dict[Optional[str], List[int]] = {}
     with orm.Session(engine) as session:
-        query = sqlalchemy.select(
-            job_info_table.c.current_cluster_name,
-            spot_table.c.spot_job_id,
-        ).distinct().select_from(
-            spot_table.outerjoin(
-                job_info_table, spot_table.c.spot_job_id ==
-                job_info_table.c.spot_job_id)).where(
-                    sqlalchemy.and_(
-                        ~spot_table.c.status.in_([
-                            status.value
-                            for status in ManagedJobStatus.terminal_statuses()
-                        ]),
-                        job_info_table.c.pool == pool,
-                    )).order_by(spot_table.c.spot_job_id.asc())
-        rows = session.execute(query).fetchall()
-        result: Dict[Optional[str], List[int]] = {}
-        for cluster_name, job_id in rows:
-            if job_id is None:
-                continue
-            result.setdefault(cluster_name, []).append(job_id)
-        return result
+        for batch in batches:
+            conditions = [
+                ~spot_table.c.status.in_(terminal_values),
+                job_info_table.c.pool == pool,
+            ]
+            if batch is not None:
+                conditions.append(
+                    job_info_table.c.current_cluster_name.in_(batch))
+            query = sqlalchemy.select(
+                job_info_table.c.current_cluster_name,
+                spot_table.c.spot_job_id,
+            ).distinct().select_from(base_from).where(
+                sqlalchemy.and_(*conditions)).order_by(
+                    spot_table.c.spot_job_id.asc())
+            for cluster_name, job_id in session.execute(query).fetchall():
+                if job_id is None:
+                    continue
+                result.setdefault(cluster_name, []).append(job_id)
+    return result
 
 
 def _is_any_of_or_ordered(resource_config: Dict[str, Any]) -> bool:
@@ -3257,6 +3287,80 @@ def _is_any_of_or_ordered(resource_config: Dict[str, Any]) -> bool:
     return 'any_of' in resource_config or 'ordered' in resource_config
 
 
+# Bound the IN list per query so we stay under SQLite's
+# SQLITE_MAX_VARIABLE_NUMBER (default 999 on sqlite < 3.32, 32766+ on newer
+# builds) and avoid pathological IN-clause planning on PostgreSQL. 500 is
+# comfortably under both ceilings.
+# Module-level so tests can monkeypatch.
+_JOB_IN_QUERY_CHUNK_SIZE = 500
+
+
+def _get_full_resources_by_job_id(
+    job_ids: Set[int],) -> Dict[int, List[Optional[Dict[str, Any]]]]:
+    """Fetch full_resources JSON rows for all given spot_job_ids in batches."""
+    if not job_ids:
+        return {}
+    sorted_ids = sorted(job_ids)
+    configs_by_job_id: Dict[int, List[Optional[Dict[str, Any]]]] = {}
+    engine = _db_manager.get_engine()
+    with orm.Session(engine) as session:
+        # Query spot_table for full_resources. Don't check for running status
+        # because we want to include jobs that may have just been scheduled.
+        # The job_ids come from get_nonterminal_job_ids_by_pool[_grouped]
+        # anyway so we don't need to worry about removing old jobs.
+        for offset in range(0, len(sorted_ids), _JOB_IN_QUERY_CHUNK_SIZE):
+            batch = sorted_ids[offset:offset + _JOB_IN_QUERY_CHUNK_SIZE]
+            query = sqlalchemy.select(
+                spot_table.c.spot_job_id,
+                spot_table.c.full_resources,
+            ).where(spot_table.c.spot_job_id.in_(batch))
+            for spot_job_id, full_resources in session.execute(
+                    query).fetchall():
+                configs_by_job_id.setdefault(spot_job_id,
+                                             []).append(full_resources)
+    return configs_by_job_id
+
+
+def _sum_job_resource_configs(
+    resource_configs: List[Optional[Dict[str, Any]]],
+) -> Optional['resources_lib.Resources']:
+    """Parse and sum full_resources dicts into a single Resources object.
+
+    Returns None if ``resource_configs`` is empty or if any entry is missing,
+    unresolved (``any_of``/``ordered``), or unparseable.
+    """
+    if not resource_configs:
+        return None
+    total_resources: Optional[resources_lib.Resources] = None
+    # full_resources is stored as a JSON dict from to_yaml_config().
+    for resource_config in resource_configs:
+        if resource_config is None:
+            # We don't have full_resources for this job. We should return
+            # None since we can't make any guarantees about what resources
+            # are being used.
+            return None
+        # Check if this is an unresolved heterogeneous config (any_of/ordered).
+        if _is_any_of_or_ordered(resource_config):
+            # Can't determine usage for heterogeneous unresolved configs.
+            # Return None to fall back to non-resource-aware scheduling.
+            return None
+
+        resources_set = resources_lib.Resources.from_yaml_config(
+            resource_config)
+        if len(resources_set) == 0:
+            # We couldn't parse the resources JSON. We should return
+            # None since we can't make any guarantees about what resources
+            # are being used.
+            return None
+        # Get the first Resources object from the set/list.
+        parsed = next(iter(resources_set))
+        if total_resources is None:
+            total_resources = parsed
+        else:
+            total_resources = total_resources + parsed
+    return total_resources
+
+
 def get_pool_worker_used_resources(
         job_ids: Set[int]) -> Optional['resources_lib.Resources']:
     """Get the total used resources by running jobs.
@@ -3270,52 +3374,49 @@ def get_pool_worker_used_resources(
     """
     if not job_ids:
         return None
+    configs_by_job_id = _get_full_resources_by_job_id(job_ids)
+    resource_configs = [
+        config for job_id in sorted(job_ids)
+        for config in configs_by_job_id.get(job_id, [])
+    ]
+    return _sum_job_resource_configs(resource_configs)
 
-    engine = _db_manager.get_engine()
-    with orm.Session(engine) as session:
-        # Query spot_table for full_resources. Use full_resources if available,
-        # otherwise fall back to resources for backward compatibility.
-        # Don't check for running status because we want to include jobs that
-        # may have just been scheduled. The job_ids come from
-        # get_nonterminal_job_ids_by_pool anyway so we don't need to worry
-        # about removing old jobs.
-        query = sqlalchemy.select(spot_table.c.full_resources).where(
-            sqlalchemy.and_(spot_table.c.spot_job_id.in_(job_ids)))
-        rows = session.execute(query).fetchall()
 
-        resource_configs = []
-        for row in rows:
-            if row[0] is None:
-                # We don't have full_resources for this job. We should return
-                # none since we can't make any guarantees about what resources
-                # are being used.
-                return None
-            resource_configs.append(row[0])
+def get_pool_workers_used_resources(
+    job_ids_by_cluster: Dict[str, Set[int]]
+) -> Dict[str, Optional['resources_lib.Resources']]:
+    """Batched ``get_pool_worker_used_resources`` across many pool workers.
 
-    # Parse resources dicts into Resources objects and sum them using +
-    total_resources = None
-    # full_resources is now stored as JSON dict from to_yaml_config()
-    for resource_config in resource_configs:
-        # Check if this is an unresolved heterogeneous config (any_of/ordered)
-        if _is_any_of_or_ordered(resource_config):
-            # Can't determine usage for heterogeneous unresolved configs.
-            # Return None to fall back to non-resource-aware scheduling.
-            return None
+    Fetches ``full_resources`` for all active jobs across all requested workers
+    in a single DB session (chunked by ``_JOB_IN_QUERY_CHUNK_SIZE`` to stay
+    below SQLite's bind-parameter limit), then sums per worker.
 
-        resources_set = resources_lib.Resources.from_yaml_config(
-            resource_config)
-        if len(resources_set) == 0:
-            # We couldn't parse the resources JSON. We should return
-            # none since we can't make any guarantees about what resources
-            # are being used.
-            return None
-        # Get the first Resources object from the set/list
-        parsed = next(iter(resources_set))
-        if total_resources is None:
-            total_resources = parsed
-        else:
-            total_resources = total_resources + parsed
-    return total_resources
+    Args:
+        job_ids_by_cluster: Mapping of cluster_name to the set of active
+            spot_job_id values running on that cluster.
+
+    Returns:
+        Dict mapping each cluster_name in ``job_ids_by_cluster`` to its summed
+        ``Resources`` object, or ``None`` if the worker has no jobs or any
+        job's ``full_resources`` is missing, unresolved, or unparseable.
+    """
+    if not job_ids_by_cluster:
+        return {}
+    all_job_ids: Set[int] = set()
+    for cluster_job_ids in job_ids_by_cluster.values():
+        all_job_ids.update(cluster_job_ids)
+    configs_by_job_id = _get_full_resources_by_job_id(all_job_ids)
+    result: Dict[str, Optional['resources_lib.Resources']] = {}
+    for cluster_name, cluster_job_ids in job_ids_by_cluster.items():
+        if not cluster_job_ids:
+            result[cluster_name] = None
+            continue
+        resource_configs = [
+            config for job_id in sorted(cluster_job_ids)
+            for config in configs_by_job_id.get(job_id, [])
+        ]
+        result[cluster_name] = _sum_job_resource_configs(resource_configs)
+    return result
 
 
 @db_retries.retry_async

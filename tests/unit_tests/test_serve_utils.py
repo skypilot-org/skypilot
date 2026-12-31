@@ -87,9 +87,7 @@ class TestGetNextClusterName:
                             lambda *args, **kwargs: {'pool': True})
         monkeypatch.setattr(serve_utils, 'get_service_filelock_path',
                             lambda name: str(tmp_path / f'{name}.lock'))
-        monkeypatch.setattr(serve_utils, 'get_free_worker_resources',
-                            lambda name: {})
-        monkeypatch.setattr(serve_utils, 'get_ready_replicas', lambda name: [])
+        monkeypatch.setattr(serve_state, 'get_replica_infos', lambda name: [])
         assert serve_utils.get_next_cluster_name('busy-pool', job_id=1) is None
 
 
@@ -1092,3 +1090,479 @@ class TestPoolWorkspace:
 
     def test_missing_pool_is_refused(self):
         assert serve_utils.get_pool_refusal('nosuch', 'ws-a') == (False, None)
+
+
+class TestPoolSchedulingBatchedQueries:
+    """Real-SQLite tests for batched DB queries inside pool.lock in
+    get_free_worker_resources() and get_next_cluster_name().
+    """
+
+    @pytest.fixture
+    def pool_dbs(self, tmp_path, monkeypatch):
+        """Provision isolated SQLite DBs for serve_state, global_user_state,
+        and managed_job_state, plus a helper to count executed SQL statements
+        across all three engines."""
+        # pylint: disable=import-outside-toplevel
+        import contextlib
+
+        import filelock
+
+        from sky import global_user_state
+        from sky.jobs import state as managed_job_state
+        from sky.skylet import constants as skylet_constants
+        from sky.utils.db import db_utils
+
+        monkeypatch.setenv(skylet_constants.SKY_RUNTIME_DIR_ENV_VAR_KEY,
+                           str(tmp_path))
+        monkeypatch.setattr(serve_utils, 'get_service_filelock_path',
+                            lambda name: str(tmp_path / f'{name}.lock'))
+        monkeypatch.setattr(
+            serve_utils,
+            '_get_service_status',
+            lambda name, pool=True, with_replica_info=False: {
+                'name': name,
+                'pool': True,
+            },
+        )
+
+        # Serve state DB
+        serve_engine = sqlalchemy.create_engine(
+            f'sqlite:///{tmp_path / "serve.db"}')
+        monkeypatch.setattr(serve_state._db_manager, '_engine', serve_engine)
+        serve_state.create_table(serve_engine)
+
+        # Global user state DB
+        monkeypatch.setattr(
+            global_user_state,
+            '_db_manager',
+            db_utils.DatabaseManager(
+                'state',
+                global_user_state.create_table,
+                post_init_fn=lambda _: global_user_state.
+                _sqlite_supports_returning(),
+            ),
+        )
+        state_engine = global_user_state._db_manager.get_engine()
+
+        # Managed jobs DB
+        jobs_engine = sqlalchemy.create_engine(
+            f'sqlite:///{tmp_path / "jobs.db"}')
+
+        @contextlib.contextmanager
+        def _tmp_db_lock(_section: str):
+            with filelock.FileLock(str(tmp_path / f'.{_section}.lock'),
+                                   timeout=10):
+                yield
+
+        monkeypatch.setattr(managed_job_state.migration_utils, 'db_lock',
+                            _tmp_db_lock)
+        monkeypatch.setattr(managed_job_state._db_manager, '_engine',
+                            jobs_engine)
+        managed_job_state.create_table(jobs_engine)
+
+        engines = (serve_engine, state_engine, jobs_engine)
+
+        @contextlib.contextmanager
+        def count_sql_queries():
+            statements = []
+
+            def _listener(_conn, _cursor, statement, _parameters, _context,
+                          _executemany):
+                statements.append(statement)
+
+            for eng in engines:
+                sqlalchemy.event.listen(eng, 'before_cursor_execute', _listener)
+            try:
+                yield statements
+            finally:
+                for eng in engines:
+                    sqlalchemy.event.remove(eng, 'before_cursor_execute',
+                                            _listener)
+
+        return {
+            'serve_engine': serve_engine,
+            'state_engine': state_engine,
+            'jobs_engine': jobs_engine,
+            'count_sql_queries': count_sql_queries,
+        }
+
+    @staticmethod
+    def _add_replica(
+        pool: str,
+        replica_id: int,
+        *,
+        status: serve_state.ReplicaStatus = serve_state.ReplicaStatus.READY,
+        launched_resources: Resources = None,
+        add_cluster_handle: bool = True,
+    ) -> str:
+        # pylint: disable=import-outside-toplevel
+        from sky import backends
+        from sky import global_user_state
+        from sky.serve import replica_managers
+        from sky.utils import common_utils
+
+        cluster_name = f'{pool}-{replica_id}'
+        info = replica_managers.ReplicaInfo(
+            replica_id=replica_id,
+            cluster_name=cluster_name,
+            replica_port='-',
+            is_spot=False,
+            location=None,
+            version=1,
+            resources_override=None,
+        )
+        if status == serve_state.ReplicaStatus.READY:
+            info.status_property.sky_launch_status = (
+                common_utils.ProcessStatus.SUCCEEDED)
+            info.status_property.service_ready_now = True
+        elif status == serve_state.ReplicaStatus.PROVISIONING:
+            info.status_property.sky_launch_status = (
+                common_utils.ProcessStatus.RUNNING)
+        elif status == serve_state.ReplicaStatus.SHUTTING_DOWN:
+            info.status_property.sky_launch_status = (
+                common_utils.ProcessStatus.SUCCEEDED)
+            info.status_property.sky_down_status = (
+                common_utils.ProcessStatus.RUNNING)
+        else:
+            raise ValueError(f'Unsupported test status: {status}')
+        assert info.status == status
+
+        serve_state.add_or_update_replica(pool, replica_id, info)
+        if add_cluster_handle:
+            handle = backends.CloudVmRayResourceHandle(
+                cluster_name=cluster_name,
+                cluster_name_on_cloud=f'{cluster_name}-cloud',
+                cluster_yaml=None,
+                launched_nodes=1,
+                launched_resources=launched_resources,
+            )
+            global_user_state.add_or_update_cluster(
+                cluster_name=cluster_name,
+                cluster_handle=handle,
+                requested_resources=set(),
+                ready=True,
+            )
+        return cluster_name
+
+    @staticmethod
+    def _add_job(
+        pool: str,
+        *,
+        cluster_name=None,
+        full_resources=None,
+        status=None,
+    ) -> int:
+        # pylint: disable=import-outside-toplevel
+        from sqlalchemy import orm
+
+        from sky.jobs import state as managed_job_state
+
+        if status is None:
+            status = managed_job_state.ManagedJobStatus.RUNNING
+        job_id = managed_job_state.set_job_info_without_job_id(
+            name=f'job-{pool}',
+            workspace='default',
+            entrypoint='echo hi',
+            pool=pool,
+            pool_hash=None,
+            user_hash='u',
+        )
+        engine = managed_job_state._db_manager.get_engine()
+        with orm.Session(engine) as session:
+            session.execute(
+                sqlalchemy.insert(managed_job_state.spot_table).values(
+                    spot_job_id=job_id,
+                    task_id=0,
+                    task_name='task-0',
+                    status=status.value,
+                    full_resources=full_resources,
+                ))
+            session.commit()
+        if cluster_name is not None:
+            managed_job_state.set_current_cluster_name(job_id, cluster_name)
+        return job_id
+
+    def test_get_free_worker_resources_equivalence(self, pool_dbs):
+        """Covers idle, single-job, multi-job, empty-resource job, missing
+        handle, launched_resources=None, non-READY ignored, empty pool, and
+        missing full_resources -> None."""
+        # Empty pool -> {}
+        assert serve_utils.get_free_worker_resources('empty-pool') == {}
+
+        worker_res = Resources(
+            cloud=clouds.AWS(),
+            region='us-east-1',
+            zone='us-east-1a',
+            cpus='8',
+            memory='32',
+            accelerators={'L4': 2},
+        )
+        pool = 'equiv-pool'
+        w_idle = self._add_replica(pool, 1, launched_resources=worker_res)
+        w_single = self._add_replica(pool, 2, launched_resources=worker_res)
+        w_multi = self._add_replica(pool, 3, launched_resources=worker_res)
+        w_empty_job = self._add_replica(pool, 4, launched_resources=worker_res)
+        w_no_handle = self._add_replica(pool, 5, add_cluster_handle=False)
+        w_no_lr = self._add_replica(pool, 6, launched_resources=None)
+        w_prov = self._add_replica(
+            pool,
+            7,
+            status=serve_state.ReplicaStatus.PROVISIONING,
+            launched_resources=worker_res,
+        )
+        w_down = self._add_replica(
+            pool,
+            8,
+            status=serve_state.ReplicaStatus.SHUTTING_DOWN,
+            launched_resources=worker_res,
+        )
+
+        # Single-job busy worker
+        self._add_job(
+            pool,
+            cluster_name=w_single,
+            full_resources={
+                'cpus': '2',
+                'memory': '8',
+                'accelerators': {
+                    'L4': 1
+                }
+            },
+        )
+        # Multi-job shared worker
+        self._add_job(
+            pool,
+            cluster_name=w_multi,
+            full_resources={
+                'cpus': '2',
+                'memory': '8',
+                'accelerators': {
+                    'L4': 1
+                }
+            },
+        )
+        self._add_job(
+            pool,
+            cluster_name=w_multi,
+            full_resources={
+                'cpus': '4',
+                'memory': '16',
+            },
+        )
+        # Job with empty resource spec ({}) -> forces empty Resources()
+        self._add_job(pool, cluster_name=w_empty_job, full_resources={})
+        # Non-READY replica with a None full_resources job must be ignored and
+        # NOT poison free_resources for the whole pool.
+        self._add_job(pool, cluster_name=w_down, full_resources=None)
+
+        free = serve_utils.get_free_worker_resources(pool)
+        assert free is not None
+        # Non-READY replicas excluded.
+        assert w_prov not in free
+        assert w_down not in free
+        assert set(free.keys()) == {
+            w_idle, w_single, w_multi, w_empty_job, w_no_handle, w_no_lr
+        }
+
+        assert free[w_idle] is not None
+        assert free[w_idle].cpus == worker_res.cpus
+        assert free[w_idle].memory == worker_res.memory
+        assert free[w_idle].accelerators == worker_res.accelerators
+        assert free[w_single] is not None
+        assert free[w_single].cpus == '6.0'
+        assert free[w_single].memory == '24.0'
+        assert free[w_single].accelerators == {'L4': 1.0}
+
+        assert free[w_multi] is not None
+        assert free[w_multi].cpus == '2.0'
+        assert free[w_multi].memory == '8.0'
+        assert free[w_multi].accelerators == {'L4': 1.0}
+
+        assert free[w_empty_job] is not None
+        assert serve_utils._is_empty_resource(free[w_empty_job])
+        assert free[w_no_handle] is None
+        assert free[w_no_lr] is None
+
+        # Adding a job with full_resources=None on a READY worker returns None.
+        self._add_job(pool, cluster_name=w_idle, full_resources=None)
+        assert serve_utils.get_free_worker_resources(pool) is None
+
+    def test_constant_query_count_independent_of_pool_size(self, pool_dbs):
+        """DB query count inside pool.lock must stay O(1) across W=2 and W=25
+        for get_free_worker_resources and get_next_cluster_name (both full-pool
+        fallback and dispatch paths)."""
+        # pylint: disable=import-outside-toplevel
+        from sky.jobs import state as managed_job_state
+
+        worker_res = Resources(
+            cloud=clouds.AWS(),
+            region='us-west-2',
+            zone='us-west-2a',
+            cpus='4',
+            memory='16',
+        )
+        full_job_cfg = {'cpus': '4', 'memory': '16'}
+        half_job_cfg = {'cpus': '2', 'memory': '8'}
+        task_req = Resources(cpus='2', memory='8', cloud=clouds.AWS())
+
+        counts_by_size = {}
+        for pool_size in (2, 25):
+            pool = f'pool-w{pool_size}'
+            clusters = []
+            for i in range(pool_size):
+                cname = self._add_replica(pool,
+                                          i + 1,
+                                          launched_resources=worker_res)
+                clusters.append(cname)
+                self._add_job(pool,
+                              cluster_name=cname,
+                              full_resources=full_job_cfg)
+
+            pending_job = self._add_job(
+                pool,
+                cluster_name=None,
+                full_resources=half_job_cfg,
+                status=managed_job_state.ManagedJobStatus.PENDING,
+            )
+
+            # 1. get_free_worker_resources: 4 batched SELECTs regardless of W.
+            with pool_dbs['count_sql_queries']() as stmts:
+                free = serve_utils.get_free_worker_resources(pool)
+            assert free is not None and len(free) == pool_size
+            free_res_queries = len(stmts)
+
+            # 2. get_next_cluster_name (full-pool fallback, returns None):
+            #    4 batched SELECTs regardless of W (was 2 + 4W / 2 + 5W).
+            with pool_dbs['count_sql_queries']() as stmts:
+                chosen = serve_utils.get_next_cluster_name(
+                    pool, pending_job, task_req)
+            assert chosen is None
+            full_pool_queries = len(stmts)
+
+            # 3. get_next_cluster_name (resource-unaware full-pool fallback):
+            #    2 batched SELECTs regardless of W.
+            with pool_dbs['count_sql_queries']() as stmts:
+                chosen_unaware = serve_utils.get_next_cluster_name(
+                    pool, pending_job, task_resources=None)
+            assert chosen_unaware is None
+            unaware_full_queries = len(stmts)
+
+            # 4. get_next_cluster_name (dispatch path with 1 worker having room
+            #    for a second job): constant reads + writes, zero extra handle
+            #    lookup.
+            open_pool = f'pool-open-w{pool_size}'
+            for i in range(pool_size):
+                cname = self._add_replica(open_pool,
+                                          i + 1,
+                                          launched_resources=worker_res)
+                cfg = half_job_cfg if i == pool_size - 1 else full_job_cfg
+                self._add_job(open_pool, cluster_name=cname, full_resources=cfg)
+            dispatch_job = self._add_job(
+                open_pool,
+                cluster_name=None,
+                full_resources=half_job_cfg,
+                status=managed_job_state.ManagedJobStatus.PENDING,
+            )
+            with pool_dbs['count_sql_queries']() as stmts:
+                chosen_dispatch = serve_utils.get_next_cluster_name(
+                    open_pool, dispatch_job, task_req)
+            assert chosen_dispatch == f'{open_pool}-{pool_size}'
+            dispatch_queries = len(stmts)
+
+            # Verify current_cluster_name and infra were recorded.
+            assert managed_job_state.get_pool_submit_info(
+                dispatch_job)[0] == chosen_dispatch
+
+            counts_by_size[pool_size] = (
+                free_res_queries,
+                full_pool_queries,
+                unaware_full_queries,
+                dispatch_queries,
+            )
+
+        assert counts_by_size[2] == counts_by_size[25]
+        assert counts_by_size[25][0] == 4
+        assert counts_by_size[25][1] == 4
+        assert counts_by_size[25][2] == 2
+        assert counts_by_size[25][3] == 6  # 4 batched reads + 2 writes
+
+    def test_resource_unaware_fallback_reuses_prefetched_data(self, pool_dbs):
+        """When used resources cannot be determined, fallback must reuse
+        already-fetched jobs_by_cluster and handles_by_cluster without calling
+        per-replica legacy helpers."""
+        # pylint: disable=import-outside-toplevel
+        from sky.jobs import state as managed_job_state
+
+        worker_res = Resources(
+            cloud=clouds.AWS(),
+            region='eu-west-1',
+            zone='eu-west-1b',
+            cpus='4',
+            memory='16',
+        )
+        pool = 'fallback-pool'
+        w1 = self._add_replica(pool, 1, launched_resources=worker_res)
+        w2 = self._add_replica(pool, 2, launched_resources=worker_res)
+        # w1 has a busy job with full_resources=None -> free_resources is None.
+        self._add_job(pool, cluster_name=w1, full_resources=None)
+        waiting_job = self._add_job(
+            pool,
+            cluster_name=None,
+            full_resources={'cpus': '1'},
+            status=managed_job_state.ManagedJobStatus.PENDING,
+        )
+
+        with mock.patch(
+                'sky.serve.serve_utils.managed_job_state.'
+                'get_nonterminal_job_ids_by_pool',
+                side_effect=AssertionError('per-replica query must not run'),
+        ), mock.patch(
+                'sky.serve.serve_utils.global_user_state.'
+                'get_handle_from_cluster_name',
+                side_effect=AssertionError('per-replica handle lookup'),
+        ):
+            chosen = serve_utils.get_next_cluster_name(
+                pool, waiting_job, task_resources=Resources(cpus='1'))
+
+        assert chosen == w2
+        assert managed_job_state.get_pool_submit_info(waiting_job)[0] == w2
+
+    def test_heterogeneous_task_resources_updates_full_resources(
+            self, pool_dbs):
+        """When multiple task resource options are supplied, the matching
+        option is persisted via update_job_full_resources inside pool.lock."""
+        # pylint: disable=import-outside-toplevel
+        from sky.jobs import state as managed_job_state
+
+        worker_res = Resources(
+            cloud=clouds.AWS(),
+            region='us-east-1',
+            cpus='4',
+            memory='16',
+        )
+        pool = 'hetero-pool'
+        w1 = self._add_replica(pool, 1, launched_resources=worker_res)
+        waiting_job = self._add_job(
+            pool,
+            cluster_name=None,
+            full_resources={'any_of': [{
+                'cpus': '8'
+            }, {
+                'cpus': '2'
+            }]},
+            status=managed_job_state.ManagedJobStatus.PENDING,
+        )
+
+        chosen = serve_utils.get_next_cluster_name(
+            pool,
+            waiting_job,
+            task_resources=[
+                Resources(cpus='8', cloud=clouds.AWS()),
+                Resources(cpus='2', cloud=clouds.AWS()),
+            ],
+        )
+
+        assert chosen == w1
+        used = managed_job_state.get_pool_worker_used_resources({waiting_job})
+        assert used is not None
+        assert used.cpus == '2'

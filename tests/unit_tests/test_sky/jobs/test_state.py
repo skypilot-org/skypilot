@@ -47,6 +47,7 @@ def _insert_task(
     end_at: Optional[float] = None,
     local_log_file: Optional[str] = None,
     logs_cleaned_at: Optional[float] = None,
+    full_resources=None,
 ):
     with orm.Session(engine) as session:
         session.execute(
@@ -58,6 +59,7 @@ def _insert_task(
                 end_at=end_at,
                 local_log_file=local_log_file,
                 logs_cleaned_at=logs_cleaned_at,
+                full_resources=full_resources,
             ))
         session.commit()
 
@@ -550,3 +552,381 @@ def test_get_nonterminal_job_ids_by_pool_grouped_all_terminal(
                   cluster_name='replica-x')
     _new_pool_job(engine, pool='pool-done', status=ManagedJobStatus.FAILED)
     assert not state.get_nonterminal_job_ids_by_pool_grouped('pool-done')
+
+
+def _new_pool_job_with_resources(
+    engine,
+    *,
+    pool: str,
+    cluster_name: str,
+    task_resources_list,
+    status: ManagedJobStatus = ManagedJobStatus.RUNNING,
+) -> int:
+    """Create a pool job with one or more task rows carrying full_resources."""
+    job_id = state.set_job_info_without_job_id(
+        name=f'job-{pool}',
+        workspace='ws',
+        entrypoint='entry',
+        pool=pool,
+        pool_hash=None,
+        user_hash='u',
+    )
+    for task_id, full_resources in enumerate(task_resources_list):
+        _insert_task(
+            engine,
+            job_id,
+            task_id,
+            status=status,
+            full_resources=full_resources,
+        )
+    state.set_current_cluster_name(job_id, cluster_name)
+    return job_id
+
+
+def test_get_pool_workers_used_resources_matches_single_helper(
+        _mock_managed_jobs_db_conn):
+    """Batched helper must match get_pool_worker_used_resources per cluster."""
+    engine = state._db_manager.get_engine()
+
+    # Single-job cluster.
+    j_single = _new_pool_job_with_resources(
+        engine,
+        pool='pool-a',
+        cluster_name='w-single',
+        task_resources_list=[{
+            'cpus': '2',
+            'memory': '8',
+            'accelerators': {
+                'L4': 1
+            }
+        }],
+    )
+    # Multi-job shared cluster.
+    j_shared_1 = _new_pool_job_with_resources(
+        engine,
+        pool='pool-a',
+        cluster_name='w-shared',
+        task_resources_list=[{
+            'cpus': '2',
+            'memory': '4',
+            'accelerators': {
+                'L4': 1
+            }
+        }],
+    )
+    j_shared_2 = _new_pool_job_with_resources(
+        engine,
+        pool='pool-a',
+        cluster_name='w-shared',
+        task_resources_list=[{
+            'cpus': '4',
+            'memory': '12',
+            'accelerators': {
+                'L4': 2
+            }
+        }],
+    )
+    # Multi-task job (multiple spot rows sharing one spot_job_id).
+    j_multitask = _new_pool_job_with_resources(
+        engine,
+        pool='pool-a',
+        cluster_name='w-multitask',
+        task_resources_list=[
+            {
+                'cpus': '1',
+                'memory': '2'
+            },
+            {
+                'cpus': '3',
+                'memory': '6'
+            },
+        ],
+    )
+    # Cluster with a job missing full_resources (None) -> must yield None only
+    # for that cluster.
+    j_missing_ok = _new_pool_job_with_resources(
+        engine,
+        pool='pool-a',
+        cluster_name='w-missing',
+        task_resources_list=[{
+            'cpus': '2'
+        }],
+    )
+    j_missing_none = _new_pool_job_with_resources(
+        engine,
+        pool='pool-a',
+        cluster_name='w-missing',
+        task_resources_list=[None],
+    )
+    # Cluster with unresolved heterogeneous full_resources (any_of / ordered).
+    j_any_of = _new_pool_job_with_resources(
+        engine,
+        pool='pool-a',
+        cluster_name='w-any-of',
+        task_resources_list=[{
+            'any_of': [{
+                'cpus': '2'
+            }, {
+                'cpus': '4'
+            }]
+        }],
+    )
+    j_ordered = _new_pool_job_with_resources(
+        engine,
+        pool='pool-a',
+        cluster_name='w-ordered',
+        task_resources_list=[{
+            'ordered': [{
+                'cpus': '2'
+            }, {
+                'cpus': '4'
+            }]
+        }],
+    )
+
+    job_ids_by_cluster = {
+        'w-single': {j_single},
+        'w-shared': {j_shared_1, j_shared_2},
+        'w-multitask': {j_multitask},
+        'w-missing': {j_missing_ok, j_missing_none},
+        'w-any-of': {j_any_of},
+        'w-ordered': {j_ordered},
+        'w-empty': set(),
+        'w-unknown': {999999},
+    }
+
+    assert not state.get_pool_workers_used_resources({})
+    batched = state.get_pool_workers_used_resources(job_ids_by_cluster)
+
+    assert set(batched.keys()) == set(job_ids_by_cluster.keys())
+    for cluster_name, job_ids in job_ids_by_cluster.items():
+        single = state.get_pool_worker_used_resources(job_ids)
+        if single is None:
+            assert batched[cluster_name] is None, cluster_name
+        else:
+            assert batched[cluster_name] is not None, cluster_name
+            assert batched[cluster_name].cpus == single.cpus, cluster_name
+            assert batched[cluster_name].memory == single.memory, cluster_name
+            assert (batched[cluster_name].accelerators == single.accelerators
+                   ), cluster_name
+
+    assert batched['w-single'] is not None
+    assert batched['w-single'].cpus == '2'
+    assert batched['w-single'].memory == '8'
+    assert batched['w-single'].accelerators == {'L4': 1}
+
+    assert batched['w-shared'] is not None
+    assert batched['w-shared'].cpus == '6.0'
+    assert batched['w-shared'].memory == '16.0'
+    assert batched['w-shared'].accelerators == {'L4': 3.0}
+
+    assert batched['w-multitask'] is not None
+    assert batched['w-multitask'].cpus == '4.0'
+    assert batched['w-multitask'].memory == '8.0'
+
+    assert batched['w-missing'] is None
+    assert batched['w-any-of'] is None
+    assert batched['w-ordered'] is None
+    assert batched['w-empty'] is None
+    assert batched['w-unknown'] is None
+
+
+def test_get_pool_workers_used_resources_chunks_over_1000_jobs(
+        _mock_managed_jobs_db_conn):
+    """IN-clause chunking keeps >1,000 active jobs below SQLite's 999 bind
+    parameter ceiling and executes ceil(N / chunk_size) SELECTs."""
+    engine = state._db_manager.get_engine()
+    total_jobs = 1050
+    job_ids_by_cluster = {}
+
+    # Bulk-insert 1,050 spot rows directly to keep the test fast.
+    with orm.Session(engine) as session:
+        session.execute(
+            state.sqlalchemy.insert(state.spot_table),
+            [{
+                'spot_job_id': i,
+                'task_id': 0,
+                'task_name': 'task-0',
+                'status': ManagedJobStatus.RUNNING.value,
+                'full_resources': {
+                    'cpus': '2',
+                    'memory': '4',
+                },
+            } for i in range(1, total_jobs + 1)],
+        )
+        session.commit()
+
+    for i in range(1, total_jobs + 1):
+        job_ids_by_cluster[f'worker-{i}'] = {i}
+
+    executed_param_counts = []
+
+    def _on_execute(_conn, _cursor, _statement, parameters, _context,
+                    _executemany):
+        executed_param_counts.append(len(parameters))
+
+    state.sqlalchemy.event.listen(engine, 'before_cursor_execute', _on_execute)
+    try:
+        result = state.get_pool_workers_used_resources(job_ids_by_cluster)
+    finally:
+        state.sqlalchemy.event.remove(engine, 'before_cursor_execute',
+                                      _on_execute)
+
+    assert len(result) == total_jobs
+    assert all(res is not None and res.cpus == '2' and res.memory == '4'
+               for res in result.values())
+    # 1,050 jobs / 500 chunk size -> 3 chunked SELECTs, each <= 500 params.
+    assert executed_param_counts == [500, 500, 50]
+
+    # Single-worker helper also chunks cleanly past 999 jobs.
+    summed = state.get_pool_worker_used_resources(set(range(1, total_jobs + 1)))
+    assert summed is not None
+    assert summed.cpus == f'{total_jobs * 2}.0'
+    assert summed.memory == f'{total_jobs * 4}.0'
+
+
+def test_get_pool_workers_used_resources_respects_chunk_size_knob(
+        _mock_managed_jobs_db_conn, monkeypatch):
+    """Shrinking _JOB_IN_QUERY_CHUNK_SIZE exercises boundary chunking."""
+    engine = state._db_manager.get_engine()
+    monkeypatch.setattr(state, '_JOB_IN_QUERY_CHUNK_SIZE', 2)
+    job_ids = [
+        _new_pool_job_with_resources(
+            engine,
+            pool='pool-chunk',
+            cluster_name=f'w-{i}',
+            task_resources_list=[{
+                'cpus': '1'
+            }],
+        ) for i in range(5)
+    ]
+    job_ids_by_cluster = {f'w-{i}': {jid} for i, jid in enumerate(job_ids)}
+
+    executed = []
+
+    def _on_execute(_conn, _cursor, _statement, parameters, _context,
+                    _executemany):
+        executed.append(len(parameters))
+
+    state.sqlalchemy.event.listen(engine, 'before_cursor_execute', _on_execute)
+    try:
+        result = state.get_pool_workers_used_resources(job_ids_by_cluster)
+    finally:
+        state.sqlalchemy.event.remove(engine, 'before_cursor_execute',
+                                      _on_execute)
+
+    assert executed == [2, 2, 1]
+    assert all(res is not None and res.cpus == '1' for res in result.values())
+
+
+def test_get_nonterminal_job_ids_by_pool_grouped_filtered_and_chunked(
+        _mock_managed_jobs_db_conn, monkeypatch):
+    """cluster_names filter scopes to live workers, chunks >chunk_size, and
+    lets the DB use the current_cluster_name index over retired-worker history.
+    """
+    engine = state._db_manager.get_engine()
+
+    # Empty cluster_names set returns {} without querying the DB.
+    empty_queries = []
+
+    def _count_empty(_conn, _cursor, statement, _parameters, _context,
+                     _executemany):
+        empty_queries.append(statement)
+
+    state.sqlalchemy.event.listen(engine, 'before_cursor_execute', _count_empty)
+    try:
+        assert not state.get_nonterminal_job_ids_by_pool_grouped(
+            'pool-f', cluster_names=set())
+    finally:
+        state.sqlalchemy.event.remove(engine, 'before_cursor_execute',
+                                      _count_empty)
+    assert not empty_queries
+
+    # Unassigned PENDING job + retired-worker jobs + 5 live workers.
+    _new_pool_job(engine, pool='pool-f', status=ManagedJobStatus.PENDING)
+    _new_pool_job(engine,
+                  pool='pool-f',
+                  status=ManagedJobStatus.RUNNING,
+                  cluster_name='retired-live-straggler')
+    live_jobs = {}
+    for i in range(5):
+        cname = f'live-{i}'
+        live_jobs[cname] = _new_pool_job(engine,
+                                         pool='pool-f',
+                                         status=ManagedJobStatus.RUNNING,
+                                         cluster_name=cname)
+
+    # Shrink chunk size to 2 to verify 5 cluster names chunk into [2, 2, 1].
+    monkeypatch.setattr(state, '_JOB_IN_QUERY_CHUNK_SIZE', 2)
+    chunk_queries = []
+
+    def _count_chunks(_conn, _cursor, statement, _parameters, _context,
+                      _executemany):
+        chunk_queries.append(statement)
+
+    state.sqlalchemy.event.listen(engine, 'before_cursor_execute',
+                                  _count_chunks)
+    try:
+        grouped = state.get_nonterminal_job_ids_by_pool_grouped(
+            'pool-f', cluster_names=set(live_jobs.keys()))
+    finally:
+        state.sqlalchemy.event.remove(engine, 'before_cursor_execute',
+                                      _count_chunks)
+
+    assert len(chunk_queries) == 3
+    assert set(grouped.keys()) == set(live_jobs.keys())
+    assert None not in grouped
+    assert 'retired-live-straggler' not in grouped
+    for cname, jid in live_jobs.items():
+        assert grouped[cname] == [jid]
+
+    # Verify SQLite uses ix_job_info_current_cluster_name when retired-worker
+    # history dominates the pool.
+    with orm.Session(engine) as session:
+        session.execute(
+            state.sqlalchemy.insert(state.job_info_table),
+            [{
+                'spot_job_id': 1000 + i,
+                'name': f'retired-{i}',
+                'pool': 'pool-f',
+                'current_cluster_name': f'retired-{i % 200}',
+            } for i in range(2000)],
+        )
+        session.execute(
+            state.sqlalchemy.insert(state.spot_table),
+            [{
+                'spot_job_id': 1000 + i,
+                'task_id': 0,
+                'task_name': 'task-0',
+                'status': ManagedJobStatus.SUCCEEDED.value,
+            } for i in range(2000)],
+        )
+        session.commit()
+    with engine.begin() as conn:
+        conn.execute(state.sqlalchemy.text('ANALYZE'))
+
+    plans = []
+
+    def _capture_plan(conn, _cursor, statement, parameters, _context,
+                      _executemany):
+        if statement.lstrip().startswith('SELECT'):
+            plan_rows = conn.exec_driver_sql(f'EXPLAIN QUERY PLAN {statement}',
+                                             parameters).fetchall()
+            plans.append(' | '.join(str(r[-1]) for r in plan_rows))
+
+    monkeypatch.setattr(state, '_JOB_IN_QUERY_CHUNK_SIZE', 500)
+    state.sqlalchemy.event.listen(engine, 'before_cursor_execute',
+                                  _capture_plan)
+    try:
+        grouped_after = state.get_nonterminal_job_ids_by_pool_grouped(
+            'pool-f', cluster_names={'live-0', 'live-1'})
+    finally:
+        state.sqlalchemy.event.remove(engine, 'before_cursor_execute',
+                                      _capture_plan)
+
+    assert grouped_after == {
+        'live-0': [live_jobs['live-0']],
+        'live-1': [live_jobs['live-1']],
+    }
+    assert len(plans) == 1
+    assert 'ix_job_info_current_cluster_name' in plans[0]
