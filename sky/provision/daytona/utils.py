@@ -47,6 +47,8 @@ CLUSTER_LABEL = 'skypilot-cluster'
 # required so that provisioned sandboxes match the catalog's priced
 # shapes. Builds are cached per image, so subsequent launches are fast.
 DEFAULT_IMAGE = 'daytonaio/sandbox:latest'
+# The packages that SkyPilot needs on a cluster. The default image has them.
+_IMAGE_SYSTEM_PACKAGES = ('sudo', 'rsync', 'curl', 'procps', 'patch', 'lsof')
 
 _TIMEOUT = 60
 _LAUNCH_TIMEOUT = 20 * 60  # GPU sandboxes may wait for capacity.
@@ -283,6 +285,19 @@ def _instance_type_to_create_body(instance_type: str,
     return body
 
 
+def _dockerfile(image_id: Optional[str]) -> str:
+    """Returns the Dockerfile that the sandbox image is built from.
+
+    As on other clouds, a custom image has to be based on Debian or Ubuntu.
+    """
+    if image_id is None:
+        return f'FROM {DEFAULT_IMAGE}'
+    return (f'FROM {image_id}\n'
+            'USER root\n'
+            'RUN apt-get update && DEBIAN_FRONTEND=noninteractive '
+            f'apt-get install -y {" ".join(_IMAGE_SYSTEM_PACKAGES)}\n')
+
+
 def launch_sandbox(
     cluster_name_on_cloud: str,
     instance_type: str,
@@ -328,9 +343,7 @@ def launch_sandbox(
                 logger.debug(
                     'Skipping default disk size for Daytona CPU sandbox; '
                     'using the platform default.')
-    body['buildInfo'] = {
-        'dockerfileContent': f'FROM {image_id or DEFAULT_IMAGE}'
-    }
+    body['buildInfo'] = {'dockerfileContent': _dockerfile(image_id)}
     if instance_type.startswith('cpu-') and region:
         # CPU sandboxes run in shared regions (e.g. us, eu). GPU sandboxes
         # run in the Earth region and ignore the target.

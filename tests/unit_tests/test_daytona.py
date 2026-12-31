@@ -521,9 +521,9 @@ class TestDaytonaCloudFeatures:
 
 
 class TestDaytonaLaunchBody:
-    """Disk handling in the sandbox create request."""
+    """Disk and image handling in the sandbox create request."""
 
-    def _launch_body(self, instance_type, disk_size):
+    def _launch_body(self, instance_type, disk_size, image_id=None):
         captured = {}
 
         def fake_request(method, path, params=None, body=None, timeout=None):
@@ -539,6 +539,7 @@ class TestDaytonaLaunchBody:
                 region='us',
                 use_spot=False,
                 disk_size=disk_size,
+                image_id=image_id,
             )
         return captured
 
@@ -554,6 +555,53 @@ class TestDaytonaLaunchBody:
         body = self._launch_body('cpu-2x-8gb',
                                  resources_lib.DEFAULT_DISK_SIZE_GB)
         assert 'disk' not in body
+
+    def test_default_image(self):
+        body = self._launch_body('cpu-2x-8gb', 8)
+        assert body['buildInfo'] == {
+            'dockerfileContent': f'FROM {daytona_utils.DEFAULT_IMAGE}'
+        }
+
+    def test_custom_image_gets_the_tools_that_skypilot_needs(self):
+        body = self._launch_body('cpu-2x-8gb', 8, image_id='ubuntu:22.04')
+        base, user, install = body['buildInfo']['dockerfileContent'].split(
+            '\n', 2)
+        assert (base, user) == ('FROM ubuntu:22.04', 'USER root')
+        assert 'apt-get install -y' in install
+        assert 'rsync' in install
+
+
+class TestDaytonaImages:
+    """Custom images."""
+
+    @pytest.mark.parametrize('image_id,expected', [
+        (None, ''),
+        ('ubuntu:22.04', 'ubuntu:22.04'),
+        ('docker:ubuntu:22.04', 'ubuntu:22.04'),
+        ({
+            'docker': 'ubuntu:22.04'
+        }, 'ubuntu:22.04'),
+        ({
+            'us': 'ubuntu:22.04',
+            'eu': 'debian:12'
+        }, 'ubuntu:22.04'),
+        ({
+            'us': 'docker:ubuntu:22.04',
+            'eu': 'docker:debian:12'
+        }, 'ubuntu:22.04'),
+    ])
+    def test_image_reaches_the_sandbox(self, image_id, expected):
+        resources = resources_lib.Resources(cloud=clouds.Daytona(),
+                                            instance_type='cpu-2x-8gb',
+                                            image_id=image_id)
+        resources.validate()
+        # The backend launches in a specific region.
+        resources = resources.copy(region='us')
+        resources.validate()
+        variables = clouds.Daytona().make_deploy_resources_variables(
+            resources, resources_utils.ClusterName('c', 'c-abcd'),
+            clouds.Region('us'), None, 1)
+        assert variables['image_id'] == expected
 
 
 class TestDaytonaSpotDefaults:

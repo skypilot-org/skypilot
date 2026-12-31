@@ -248,6 +248,12 @@ class Daytona(clouds.Cloud):
         return catalog.validate_region_zone(region, zone, 'daytona')
 
     @classmethod
+    def get_image_size(cls, image_id: str, region: Optional[str]) -> float:
+        # Any registry image is allowed, and its size is not known up front.
+        del image_id, region  # unused
+        return 0.0
+
+    @classmethod
     def regions(cls) -> List[clouds.Region]:
         return catalog.regions('daytona')
 
@@ -302,21 +308,15 @@ class Daytona(clouds.Cloud):
 
         # When no image is specified, the Daytona default sandbox image is
         # used (it ships Python, sudo and rsync).
-        image_id: Optional[str] = ''
-        if resources.image_id is not None:
-            docker_image = resources.extract_docker_image()
-            if docker_image is not None:
-                image_id = docker_image
-            elif resources.region in resources.image_id:
-                image_id = resources.image_id[resources.region]
-            else:
-                image_id = resources.image_id.get(None, '')
-        image_id = image_id or ''
+        image_id = resources.extract_docker_image()
+        if image_id is None and resources.image_id is not None:
+            image_id = resources.image_id.get(resources.region,
+                                              resources.image_id.get(None))
 
         return {
             'instance_type': resources.instance_type,
             'custom_resources': custom_resources,
             'region': region.name,
-            'image_id': image_id,
+            'image_id': image_id or '',
             'use_spot': resources.use_spot,
         }
