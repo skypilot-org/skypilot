@@ -6,6 +6,7 @@ jest.mock('@/data/connectors/jobs', () => ({
   getManagedJobs: jest.fn(),
 }));
 
+import dashboardCache from './cache';
 import { JobsCacheManager } from './jobs-cache-manager';
 
 describe('JobsCacheManager._groupTasksByJob', () => {
@@ -39,5 +40,30 @@ describe('JobsCacheManager._groupTasksByJob', () => {
     const rows = [row(72, { root_job_id: 66 }), row(70)];
     const { jobOrder } = new JobsCacheManager()._groupTasksByJob(rows);
     expect(jobOrder).toEqual([70, 72]);
+  });
+});
+
+describe('JobsCacheManager sorting', () => {
+  const requestsFor = async (sortBy) => {
+    dashboardCache.get.mockReset();
+    dashboardCache.get.mockResolvedValue({ jobs: [], total: 0 });
+    const manager = new JobsCacheManager();
+    const options = { page: 2, limit: 10, sortBy, sortOrder: 'desc' };
+    await manager.getPaginatedJobs(options);
+    await Promise.all(manager.backgroundPrefetching.values());
+    // The page in view, then the full list the other pages are cut from.
+    return dashboardCache.get.mock.calls.map(([, [request]]) => request);
+  };
+
+  test('a resources sort reaches the server for every page', async () => {
+    const [page, full] = await requestsFor('resources');
+    expect(page).toMatchObject({ sortBy: 'resources', sortOrder: 'desc' });
+    expect(full).toMatchObject({ sortBy: 'resources', sortOrder: 'desc' });
+  });
+
+  test('other columns still sort the page in view only', async () => {
+    const requests = await requestsFor('name');
+    expect(requests).toHaveLength(2);
+    requests.forEach((r) => expect(r).not.toHaveProperty('sortBy'));
   });
 });

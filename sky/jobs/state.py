@@ -9,10 +9,11 @@ import dataclasses
 import datetime
 import enum
 import json
+import re
 import time
 import typing
-from typing import (Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple,
-                    Union)
+from typing import (Any, Awaitable, Callable, Dict, Iterable, List, Optional,
+                    Set, Tuple, Union)
 
 import colorama
 
@@ -2298,12 +2299,69 @@ def _sort_field_map(
         'duration': spot_table.c.job_duration,
         'recovery_count': spot_table.c.recovery_count,
         'recoveries': spot_table.c.recovery_count,
-        'resources': spot_table.c.resources,
         'user_hash': job_info_table.c.user_hash,
         'user': job_info_table.c.user_hash,
         'cloud': job_info_table.c.cloud,
         'infra': job_info_table.c.cloud,  # Sort by cloud for infra
     }
+
+
+_RESOURCES_STR_RE = re.compile(r'\s*(\d+)x\s*\[([^\]]*)\]')
+_DEVICE_RE = re.compile(r'([^:]+):(\d+\.?\d*|\.\d+)\+?')
+# The slice size is in the name: 'tpu-v4-512:1' is one slice of 512.
+_TPU_SLICE_RE = re.compile(r'tpu-.*-(\d+)')
+
+
+def _requested_size(resources_str: Optional[str]) -> Tuple[int, float, str]:
+    """What a task asks for in total, comparable between tasks.
+
+    The result is (kind, amount, per-node device), where kind is 2 for
+    accelerators, 1 for a CPU-only task and 0 for a string in any other
+    format. '64x[B200:8]' gives (2, 512, 'B200:8') and '2x[CPU:4+]' gives
+    (1, 8, 'CPU:4+'). When the string lists several candidates
+    ('2x[A100:8, H100:4]') the largest counts.
+
+    The dashboard's requestSize (components/jobs.jsx) follows the same rule.
+    """
+    request = _RESOURCES_STR_RE.match(resources_str or '')
+    if request is None:
+        return 0, 0, ''
+    sizes: List[Tuple[int, float, str]] = [(0, 0, '')]
+    for device in request.group(2).split(','):
+        match = _DEVICE_RE.fullmatch(device.strip())
+        if match is None:
+            continue
+        name, count = match.groups()
+        amount = int(request.group(1)) * float(count)
+        tpu_slice = _TPU_SLICE_RE.fullmatch(name)
+        if tpu_slice is not None:
+            amount *= int(tpu_slice.group(1))
+        sizes.append((1 if name == 'CPU' else 2, amount, device.strip()))
+    return max(sizes)
+
+
+def _trees_by_resources(tasks: Iterable[Tuple[int, Optional[str]]],
+                        sort_order: Optional[str]) -> List[int]:
+    """Order job trees by the size of the resources they ask for.
+
+    ``tasks`` are (tree root id, resources string) pairs. A tree sorts by its
+    largest task. Equal sizes group by device, then keep their input order.
+    CPU-only trees come after the ones with accelerators in both directions.
+    """
+    parsed: Dict[Optional[str], Tuple[int, float, str]] = {}
+    largest: Dict[int, Tuple[int, float, str]] = {}
+    for root, resources_str in tasks:
+        if resources_str not in parsed:
+            parsed[resources_str] = _requested_size(resources_str)
+        size = parsed[resources_str]
+        largest[root] = max(largest.get(root, size), size)
+    sign = 1 if sort_order == 'asc' else -1
+
+    def key(root: int) -> Tuple[int, float, str]:
+        kind, amount, device = largest[root]
+        return -kind, sign * amount, device
+
+    return sorted(largest, key=key)
 
 
 def _order_for_display(query: sqlalchemy.Select, sort_by: Optional[str],
@@ -2342,10 +2400,19 @@ def _order_for_display(query: sqlalchemy.Select, sort_by: Optional[str],
 
 
 def _load_job_rows(engine: sqlalchemy.engine.Engine,
-                   query: sqlalchemy.Select) -> List[Dict[str, Any]]:
+                   query: sqlalchemy.Select,
+                   sort_by: Optional[str] = None,
+                   sort_order: Optional[str] = None) -> List[Dict[str, Any]]:
     """Run the query and convert each row to the queue's job dict."""
     with orm.Session(engine) as session:
         rows = session.execute(query).fetchall()
+    if sort_by == 'resources':
+        # Rows arrive newest tree first with its tasks together, and stay so
+        # among trees of equal size.
+        trees = _trees_by_resources(
+            ((row.tree_root, row.requested) for row in rows), sort_order)
+        rank = {root: i for i, root in enumerate(trees)}
+        rows = sorted(rows, key=lambda row: rank[row.tree_root])
     jobs: List[Dict[str, Any]] = []
     for row in rows:
         # pylint: disable=protected-access
@@ -2430,7 +2497,8 @@ def get_managed_jobs_with_filters(
         sort_by: Field to sort by. Valid values: 'job_id', 'id', 'job_name',
             'name', 'submitted_at', 'status', 'job_duration', 'duration',
             'recovery_count', 'recoveries', 'resources', 'user_hash', 'user',
-            'cloud', 'infra'.
+            'cloud', 'infra'. 'resources' sorts by the number of accelerators
+            requested; CPU-only jobs come last in either direction, by CPUs.
         sort_order: Sort direction, 'asc' or 'desc'. Defaults to 'desc'.
         after_job_id: With pagination, only the trees whose root comes after
             this job id in job id order. The total ignores it. The caller
@@ -2531,13 +2599,21 @@ def get_managed_jobs_with_filters(
                 job_ids_subquery = job_ids_subquery.where(
                     tree_root < after_job_id)
 
-        job_ids_subquery = job_ids_subquery.offset(
-            (page - 1) * limit).limit(limit)
+        start = (page - 1) * limit
+        if sort_by == 'resources':
+            # The size is only in the display text, so rank the trees here.
+            job_ids_subquery = job_ids_subquery.add_columns(
+                spot_table.c.resources).group_by(spot_table.c.resources)
+        else:
+            job_ids_subquery = job_ids_subquery.offset(start).limit(limit)
 
         with orm.Session(engine) as session:
-            paginated_root_ids = [
-                row[0] for row in session.execute(job_ids_subquery).fetchall()
-            ]
+            rows = session.execute(job_ids_subquery).fetchall()
+        if sort_by == 'resources':
+            paginated_root_ids = _trees_by_resources(
+                rows, sort_order)[start:start + limit]
+        else:
+            paginated_root_ids = [row[0] for row in rows]
 
         if not paginated_root_ids:
             return [], total
@@ -2580,7 +2656,10 @@ def get_managed_jobs_with_filters(
         )
 
     query = _order_for_display(query, sort_by, sort_order, sort_field_map)
-    jobs = _load_job_rows(engine, query)
+    if sort_by == 'resources':
+        query = query.add_columns(_tree_root_expr().label('tree_root'),
+                                  spot_table.c.resources.label('requested'))
+    jobs = _load_job_rows(engine, query, sort_by, sort_order)
     return jobs, total
 
 

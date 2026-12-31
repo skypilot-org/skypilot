@@ -74,6 +74,7 @@ jest.mock('@/data/connectors/jobs', () => ({
 const getPaginatedJobs = jest.fn();
 jest.mock('@/lib/jobs-cache-manager', () => ({
   __esModule: true,
+  isServerSorted: () => false,
   default: {
     getPaginatedJobs: (...args) => getPaginatedJobs(...args),
     prefetchNextPage: jest.fn(async () => {}),
