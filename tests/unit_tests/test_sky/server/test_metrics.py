@@ -2326,7 +2326,7 @@ def test_gpu_metrics_passes_the_snapshot_to_slurm_federation(monkeypatch):
     monkeypatch.setattr(metrics.metrics_utils, 'get_metrics_for_slurm_cluster',
                         fetch)
 
-    asyncio.run(metrics.gpu_metrics())
+    asyncio.run(metrics.gpu_metrics(_http_request('/gpu-metrics')))
 
     assert [c.args[0] for c in fetch.call_args_list] == ['c1', 'c2']
     assert all(
