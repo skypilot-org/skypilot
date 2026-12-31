@@ -2223,7 +2223,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "DCGM_FI_DEV_GPU_UTIL{cluster=~\"$cluster\", pod=~\"$endpoint_name-.+\"}",
+          "expr": "(DCGM_FI_DEV_GPU_UTIL{cluster=~\"$cluster\", pod=~\"$endpoint_name-.+\"} or DCGM_FI_DEV_GPU_UTIL_RATIO{cluster=~\"$cluster\", pod=~\"$endpoint_name-.+\"} * 100)",
           "hide": false,
           "instant": false,
           "legendFormat": "{{pod}} - GPU {{gpu}}",
@@ -2328,7 +2328,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "(DCGM_FI_DEV_FB_USED{cluster=~\"$cluster\", pod=~\"$endpoint_name-.+\"} / (DCGM_FI_DEV_FB_USED{cluster=~\"$cluster\", pod=~\"$endpoint_name-.+\"} + DCGM_FI_DEV_FB_FREE{cluster=~\"$cluster\", pod=~\"$endpoint_name-.+\"})) * 100",
+          "expr": "((DCGM_FI_DEV_FB_USED{cluster=~\"$cluster\", pod=~\"$endpoint_name-.+\"} or DCGM_FI_DEV_FB_USED_BYTES{cluster=~\"$cluster\", pod=~\"$endpoint_name-.+\"} / 1048576) / ((DCGM_FI_DEV_FB_USED{cluster=~\"$cluster\", pod=~\"$endpoint_name-.+\"} or DCGM_FI_DEV_FB_USED_BYTES{cluster=~\"$cluster\", pod=~\"$endpoint_name-.+\"} / 1048576) + (DCGM_FI_DEV_FB_FREE{cluster=~\"$cluster\", pod=~\"$endpoint_name-.+\"} or DCGM_FI_DEV_FB_FREE_BYTES{cluster=~\"$cluster\", pod=~\"$endpoint_name-.+\"} / 1048576))) * 100",
           "hide": false,
           "instant": false,
           "legendFormat": "{{pod}} - GPU {{gpu}}",
@@ -2431,7 +2431,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "DCGM_FI_DEV_GPU_TEMP{cluster=~\"$cluster\", pod=~\"$endpoint_name-.+\"}",
+          "expr": "(DCGM_FI_DEV_GPU_TEMP{cluster=~\"$cluster\", pod=~\"$endpoint_name-.+\"} or DCGM_FI_DEV_GPU_TEMP_CELSIUS{cluster=~\"$cluster\", pod=~\"$endpoint_name-.+\"})",
           "hide": false,
           "instant": false,
           "legendFormat": "{{pod}} - GPU {{gpu}}",
@@ -2534,7 +2534,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "DCGM_FI_DEV_POWER_USAGE{cluster=~\"$cluster\", pod=~\"$endpoint_name-.+\"}",
+          "expr": "(DCGM_FI_DEV_POWER_USAGE{cluster=~\"$cluster\", pod=~\"$endpoint_name-.+\"} or DCGM_FI_DEV_BOARD_POWER_WATTS{cluster=~\"$cluster\", pod=~\"$endpoint_name-.+\"})",
           "hide": false,
           "instant": false,
           "legendFormat": "{{pod}} - GPU {{gpu}}",
