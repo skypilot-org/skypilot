@@ -305,7 +305,6 @@ class PostgresLock(DistributedLock):
                 unlock_func = 'pg_advisory_unlock'
             cursor.execute(f'SELECT {unlock_func}(%s)', (self._lock_key,))
             self._connection.commit()
-            self._acquired = False
         except psycopg2.DatabaseError as e:
             # Lost connection to the database, likely the lock is force unlocked
             # by other routines. Catch `DatabaseError` (parent of
@@ -319,6 +318,11 @@ class PostgresLock(DistributedLock):
             # Invalidate if connection was lost to prevent SQLAlchemy from
             # trying to reset a dead connection
             self._close_connection(invalidate=connection_lost)
+            # The connection is gone either way, so this object no longer
+            # holds the lock. Leaving `_acquired` set would make the next
+            # acquire() return without taking the advisory lock and turn
+            # force_unlock() into a no-op.
+            self._acquired = False
 
     def force_unlock(self) -> None:
         """Force unlock the postgres advisory lock."""

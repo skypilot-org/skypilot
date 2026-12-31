@@ -4,6 +4,7 @@ from concurrent import futures
 import os
 from unittest import mock
 
+import psycopg2
 import pytest
 import sqlalchemy
 
@@ -508,6 +509,37 @@ class TestPostgresLock:
         connection.close.assert_called_once()
         assert not lock._acquired
         assert lock._connection is None
+
+    @mock.patch.object(locks.PostgresLock, '_get_connection')
+    def test_postgres_lock_release_connection_lost(self, mock_get_connection,
+                                                   mock_connection):
+        """A release on a lost session must not leave the lock acquired.
+
+        The connection is invalidated, so the session and its advisory lock
+        are gone. A stale ``_acquired`` would make the next acquire() return
+        without taking the advisory lock and force_unlock() a no-op.
+        """
+        connection, cursor = mock_connection
+        cursor.execute.side_effect = psycopg2.OperationalError(
+            'server closed the connection unexpectedly')
+        lock = locks.PostgresLock('test_lock')
+        lock._acquired = True
+        lock._connection = connection
+
+        lock.release()
+
+        connection.invalidate.assert_called_once()
+        assert not lock.is_locked()
+        assert lock._connection is None
+
+        healthy = mock.Mock()
+        healthy.cursor.return_value.fetchone.return_value = [True]
+        mock_get_connection.return_value = healthy
+        lock.acquire(blocking=False)
+        mock_get_connection.assert_called_once()
+        healthy.cursor.return_value.execute.assert_called_once_with(
+            'SELECT pg_try_advisory_lock(%s)', (mock.ANY,))
+        assert lock.is_locked()
 
     @mock.patch.object(locks.PostgresLock, '_get_connection')
     def test_postgres_lock_force_unlock(self, mock_get_connection,
