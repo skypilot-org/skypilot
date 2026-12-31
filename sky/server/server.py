@@ -5377,6 +5377,8 @@ if __name__ == '__main__':
         for gt in global_tasks:
             gt.cancel()
         metrics.stop_metrics_server()
+        # Must precede plugin.shutdown(), which may hand requests over.
+        state.set_requests_handed_over()
         for plugin in plugins.get_plugins():
             plugin.shutdown()
         subprocess_utils.run_in_parallel(lambda worker: worker.cancel(),

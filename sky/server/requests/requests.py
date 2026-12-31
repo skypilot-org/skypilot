@@ -1374,6 +1374,35 @@ def set_request_failed_if_active(request_id: str,
         return True
 
 
+def reset_request_for_retry(request_id: str,
+                            status_msg: str,
+                            rerun_started: bool,
+                            created_at: Optional[float] = None) -> bool:
+    """Make a request whose worker process died executable again.
+
+    Args:
+        request_id: The request to retry.
+        status_msg: Status message for a request that had started.
+        rerun_started: Whether a request that had started may run again.
+        created_at: See ``set_request_failed_if_active``.
+
+    Returns:
+        True if the request may be queued again.
+    """
+    with update_request(request_id) as request_task:
+        if (request_task is None or
+                request_task.status not in RequestStatus.active_statuses() or
+            (created_at is not None and request_task.created_at != created_at)):
+            return False
+        if request_task.status == RequestStatus.RUNNING:
+            if not rerun_started:
+                return False
+            request_task.status = RequestStatus.WAITING
+            request_task.status_msg = status_msg
+            request_task.pid = None
+        return True
+
+
 @metrics_lib.time_me_async
 @asyncio_utils.shield
 async def set_request_failed_async(request_id: str, e: BaseException) -> None:

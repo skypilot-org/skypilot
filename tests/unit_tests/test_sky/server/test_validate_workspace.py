@@ -6,6 +6,7 @@ without its own resolution it always ran in the literal 'default' workspace.
 Real state DB, config file and casbin policy; the handler is called directly.
 """
 import asyncio
+import contextvars
 import json
 import os
 import threading
@@ -149,6 +150,11 @@ def env(tmp_path, monkeypatch):
     # What a service built by `initialize()` already holds.
     service._build_viewer_allowlist_no_lock()
     monkeypatch.setattr(permission, 'permission_service', service)
+    # `validate` sets the endpoint in the test's own context, so a shared
+    # variable would keep it for later tests.
+    monkeypatch.setattr(
+        workspace_access, '_request_endpoint',
+        contextvars.ContextVar('request_endpoint', default=None))
     # The server hijacks os.environ so that a request's env vars (and thus its
     # current user) are contextual; see `context_utils.hijack_sys_attrs`.
     monkeypatch.setattr(os, 'environ', context.ContextualEnviron(os.environ))
