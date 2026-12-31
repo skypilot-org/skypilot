@@ -698,7 +698,7 @@ def _replace_yaml_dicts(
     """
 
     def _restore_block(new_block: Dict[str, Any], old_block: Dict[str, Any]):
-        for key, value in new_block.items():
+        for key, value in list(new_block.items()):
             if key in restore_key_names:
                 if key in old_block:
                     new_block[key] = old_block[key]
