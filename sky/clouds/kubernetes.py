@@ -641,17 +641,10 @@ class Kubernetes(clouds.Cloud):
             raise errors[0]
 
     @classmethod
-    def _can_only_land_on_kubernetes(cls,
-                                     cloud: Optional[clouds.Cloud]) -> bool:
-        """Whether resources pinned to `cloud` (None: not pinned) can land on
-        Kubernetes only. SSH node pools do not count as Kubernetes."""
-        candidates = [cloud] if cloud is not None else (
-            global_user_state.get_cached_enabled_clouds(
-                clouds.CloudCapability.COMPUTE,
-                skypilot_config.get_active_workspace()))
-        return bool(candidates) and all(
-            isinstance(candidate, Kubernetes) and
-            not isinstance(candidate, clouds.SSH) for candidate in candidates)
+    def _is_kubernetes_context_cloud(cls, cloud: clouds.Cloud) -> bool:
+        """Whether `cloud` is Kubernetes and not SSH node pools."""
+        return (isinstance(cloud, Kubernetes) and
+                not isinstance(cloud, clouds.SSH))
 
     @classmethod
     def _refuse_restricted_references(cls, task: 'task_lib.Task') -> None:
@@ -661,9 +654,22 @@ class Kubernetes(clouds.Cloud):
         A task that may land on another cloud, or on a context that allows its
         references, is left to the launch, which fails over to it.
         """
-        error: Optional[exceptions.InvalidSkyPilotConfigError] = None
+        if all(not resources.cluster_config_overrides
+               for resources in task.resources):
+            return
+        error: Optional[exceptions.InvalidCloudConfigs] = None
+        enabled = global_user_state.get_cached_enabled_clouds(
+            clouds.CloudCapability.COMPUTE,
+            skypilot_config.get_active_workspace())
         for resources in task.resources:
-            if not cls._can_only_land_on_kubernetes(resources.cloud):
+            cloud = resources.cloud
+            if cloud is None:
+                if not enabled or not all(
+                        cls._is_kubernetes_context_cloud(c) for c in enabled):
+                    return
+            elif not cls._is_kubernetes_context_cloud(cloud):
+                if enabled and not any(cloud.is_same_cloud(c) for c in enabled):
+                    continue  # The optimizer skips a disabled cloud, too.
                 return
             if resources.region is not None:
                 contexts = [resources.region]
@@ -679,10 +685,15 @@ class Kubernetes(clouds.Cloud):
                     region=context,
                     keys=('pod_config',),
                     default_value={})
+                base_pod_config = skypilot_config.get_effective_region_config(
+                    cloud='kubernetes',
+                    region=context,
+                    keys=('pod_config',),
+                    default_value={})
                 try:
                     kubernetes_utils.check_task_pod_config_references(
-                        pod_config, 'kubernetes', context)
-                except exceptions.InvalidSkyPilotConfigError as e:
+                        pod_config, base_pod_config, 'kubernetes', context)
+                except exceptions.InvalidCloudConfigs as e:
                     error = error or e
                     continue
                 return
@@ -763,8 +774,11 @@ class Kubernetes(clouds.Cloud):
             raise exceptions.InvalidCloudConfigs(
                 f'{prefix} on the API server; `remote_identity: '
                 f'{requested}` from your config or task cannot override it.')
+        # The references are checked where they matter: a submit passes if one
+        # context allows them, and this runs for the others, too.
         spec = (kubernetes_utils.resolve_effective_pod_config(
-            cluster_config_overrides, cls(), context).get('spec') or {})
+            cluster_config_overrides, cls(), context,
+            check_references=False).get('spec') or {})
         conflicts = kubernetes_utils.pod_spec_identity_conflicts(spec)
         if conflicts:
             raise exceptions.InvalidCloudConfigs(

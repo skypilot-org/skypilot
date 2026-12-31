@@ -2364,12 +2364,21 @@ When a kind is restricted:
   container. ``imagePullSecrets`` is not, because only the node reads those
   Secrets.
 - A volume type that SkyPilot does not know is refused, since it may reference
-  anything.
-- References in the API server's own ``pod_config`` are always allowed.
-- ``sky launch`` is refused at launch. A managed job or a service is refused
-  when it is submitted, if it can only run on Kubernetes and no context it may
-  run on allows its references. References in a user's own config must be allowed on
-  every context.
+  anything. So is a CSI volume that names a ``SecretProviderClass`` or the
+  namespace of a Secret, when ``secrets`` is restricted. Storage that a volume
+  names directly, such as an NFS server, is not checked.
+- What the API server's own ``pod_config`` defines is always allowed, and is
+  available to every task: a task can mount its volumes, also read-write.
+- ``sky launch`` skips a context that does not allow the references, and is
+  refused if no other one is left. A managed job or a service is refused when it
+  is submitted, if it can only run on Kubernetes and no context it may run on
+  allows its references. References in a user's own config must then be allowed
+  on every context.
+- The context of a :ref:`job group <job-groups>` is chosen before this check.
+  If contexts have different lists, set ``infra`` in its jobs.
+- Jobs and services submitted before the key was set are checked when they next
+  launch, except for references from the user's own config.
+- SSH node pools are not restricted.
 
 It can also be set for a single context through ``context_configs``. Names from
 a context are added to the global ones.

@@ -10,6 +10,7 @@ from sky import clouds
 from sky import exceptions
 from sky import global_user_state
 from sky import skypilot_config
+from sky.backends import cloud_vm_ray_backend
 from sky.provision.kubernetes import utils
 from sky.skylet import constants
 from sky.utils import schemas
@@ -18,7 +19,8 @@ _ALL = utils.TaskReferenceRestriction(secrets=(),
                                       config_maps=(),
                                       persistent_volume_claims=())
 _KINDS = ('secrets', 'config_maps', 'persistent_volume_claims')
-_REFUSED = exceptions.InvalidSkyPilotConfigError
+# The error that a launch fails over from.
+_REFUSED = exceptions.InvalidCloudConfigs
 
 
 @pytest.fixture
@@ -229,9 +231,31 @@ def test_a_pod_config_without_references_passes(pod_config):
         'name': 'obj'
     }}),
     _claim('dataSource', kind='VolumeSnapshot', name='obj'),
+    _claim('dataSourceRef',
+           kind='PersistentVolumeClaim',
+           name='obj',
+           namespace='other'),
+    _volume(ephemeral={'volumeClaimTemplate': {
+        'spec': {
+            'volumeName': 'obj'
+        }
+    }}),
+    _volume(csi={'volumeAttributes': {
+        'secretProviderClass': 'obj'
+    }}),
+    _volume(csi={
+        'volumeAttributes': {
+            'secretName': 'obj',
+            'secretNamespace': 'other'
+        }
+    }),
 ],
-                         ids=['volume', 'projected', 'snapshot'])
-def test_an_unknown_source_is_refused(pod_config):
+                         ids=[
+                             'volume', 'projected', 'snapshot',
+                             'other-namespace-clone', 'volume-name',
+                             'secret-provider-class', 'secret-namespace'
+                         ])
+def test_a_source_that_no_name_can_allow_is_refused(pod_config):
     allow_any = utils.TaskReferenceRestriction(secrets=('*',),
                                                config_maps=('*',),
                                                persistent_volume_claims=('*',))
@@ -309,6 +333,148 @@ class TestLaunch:
         with pytest.raises(_REFUSED):
             self._resolve(_volume(secret={'items': [{'key': 'b'}]}))
 
+    @pytest.mark.parametrize('own,task', [
+        ({
+            'azureFile': {
+                'secretName': 'admin',
+                'shareName': 'a'
+            }
+        }, {
+            'azureFile': {
+                'shareName': 'b'
+            }
+        }),
+        ({
+            'cephfs': {
+                'secretRef': {
+                    'name': 'admin'
+                },
+                'path': '/a'
+            }
+        }, {
+            'cephfs': {
+                'path': '/b'
+            }
+        }),
+        ({
+            'rbd': {
+                'secretRef': {
+                    'name': 'admin'
+                },
+                'image': 'a'
+            }
+        }, {
+            'rbd': {
+                'image': 'b'
+            }
+        }),
+        ({
+            'csi': {
+                'nodePublishSecretRef': {
+                    'name': 'admin'
+                },
+                'volumeAttributes': {
+                    'share': 'a'
+                }
+            }
+        }, {
+            'csi': {
+                'volumeAttributes': {
+                    'share': 'b'
+                }
+            }
+        }),
+    ],
+                             ids=['azureFile', 'cephfs', 'rbd', 'csi'])
+    def test_a_task_cannot_redirect_an_admins_volume(self, server_config, own,
+                                                     task):
+        server_config(
+            _k8s(pod_config=_volume(**own),
+                 restrict_task_references={'secrets': []}))
+        with pytest.raises(_REFUSED, match='The task config'):
+            self._resolve(_volume(**task))
+
+    def test_a_task_cannot_read_another_key_of_an_admins_env(
+            self, server_config):
+        own = _env({'secretKeyRef': {'name': 'admin', 'key': 'a'}})
+        server_config(
+            _k8s(pod_config=own, restrict_task_references={'secrets': []}))
+        self._resolve({'spec': {'nodeSelector': {'a': 'b'}}})
+        with pytest.raises(_REFUSED, match='The task config'):
+            self._resolve(_env({'secretKeyRef': {'name': 'admin', 'key': 'b'}}))
+
+    def test_it_fails_over_to_a_context_that_allows_it(self, server_config):
+        server_config(TestSubmit._SERVER)  # pylint: disable=protected-access
+        backend = cloud_vm_ray_backend
+        provisioner = object.__new__(backend.RetryingVmProvisioner)
+        candidates = []
+        for context in ('strict', 'open'):
+            candidate = mock.MagicMock(region=context,
+                                       cloud=clouds.Kubernetes())
+            # MagicMock rejects attributes that start with `assert`.
+            setattr(candidate, 'assert_launchable', lambda c=candidate: c)
+            candidates.append(candidate)
+        task = mock.MagicMock(best_resources=candidates[0], volume_mounts=None)
+        task.is_controller_task.return_value = False
+        dag = mock.MagicMock(tasks=[task])
+        tried = []
+
+        def retry_zones(to_provision, *args, **kwargs):
+            del args, kwargs
+            tried.append(to_provision.region)
+            self._resolve(_volume(secret={'secretName': 'x'}),
+                          context=to_provision.region)
+            return {'region': to_provision.region}
+
+        def optimize(*args, **kwargs):
+            del args, kwargs
+            task.best_resources = candidates[1]
+            return dag
+
+        provisioner.__dict__.update(_failover_history=[],
+                                    _resource_exceptions={},
+                                    _dag=dag,
+                                    _optimize_target=mock.MagicMock(),
+                                    _requested_features=set(),
+                                    _blocked_resources=set(),
+                                    _is_launched_by_jobs_controller=False,
+                                    log_dir='/tmp',
+                                    _retry_zones=retry_zones)
+        config = backend.RetryingVmProvisioner.ToProvisionConfig(
+            'c',
+            candidates[0],
+            1,
+            None,
+            None,
+            prev_cluster_ever_up=False,
+            prev_config_hash=None)
+        with mock.patch.multiple(clouds.Kubernetes,
+                                 get_identity_from_context_name=mock.Mock(
+                                     return_value=None),
+                                 check_features_are_supported=mock.Mock()), \
+                mock.patch.object(backend.optimizer.Optimizer,
+                                  'optimize',
+                                  side_effect=optimize), \
+                mock.patch.object(backend, '_add_to_blocked_resources'):
+            result = provisioner.provision_with_retries(
+                task,
+                config,
+                dryrun=False,
+                stream_logs=False,
+                skip_unnecessary_provisioning=False)
+        assert tried == ['strict', 'open']
+        assert result['region'] == 'open'
+
+    def test_reading_tolerations_is_not_refused(self, server_config):
+        toleration = {'key': 'k', 'operator': 'Exists'}
+        pod_config = _volume(secret={'secretName': 'x'})
+        pod_config['spec']['tolerations'] = [toleration]
+        server_config(_k8s(restrict_task_references={'secrets': []}))
+        with self._with_client(pod_config, {}):
+            with pytest.raises(_REFUSED):
+                self._resolve()
+            assert utils.get_configured_tolerations('ctx') == [toleration]
+
     def _with_client(self, pod_config, server_pod_config):
         # On the server, the effective config has the client's merged in.
         return mock.patch.multiple(
@@ -346,6 +512,8 @@ class TestLaunch:
         }},
                                            cloud=clouds.SSH(),
                                            context='ssh-pool')
+        assert utils.get_task_reference_restriction('kubernetes', None).active
+        assert not utils.get_task_reference_restriction('ssh', None).active
 
 
 class TestSubmit:
@@ -359,11 +527,16 @@ class TestSubmit:
         }
     })
 
-    def _check(self, *alternatives, contexts=('strict',), enabled=()):
+    def _check(self,
+               *alternatives,
+               contexts=('strict',),
+               enabled=(),
+               check='_refuse_restricted_references'):
         task = mock.MagicMock()
         task.resources = [
             mock.MagicMock(cloud=cloud,
                            region=region,
+                           kubernetes_identity=None,
                            cluster_config_overrides=_k8s(pod_config=_volume(
                                secret={'secretName': 'x'})))
             for cloud, region in alternatives
@@ -374,8 +547,7 @@ class TestSubmit:
                 mock.patch.object(global_user_state,
                                   'get_cached_enabled_clouds',
                                   return_value=list(enabled)):
-            # pylint: disable=protected-access
-            clouds.Kubernetes._refuse_restricted_references(task)
+            getattr(clouds.Kubernetes, check)(task)
 
     def test_refused_when_no_context_allows_it(self, server_config):
         server_config(self._SERVER)
@@ -403,6 +575,37 @@ class TestSubmit:
             self._check((None, None), enabled=[k8s])
         for enabled in ([], [k8s, clouds.AWS()], [k8s, clouds.SSH()]):
             self._check((None, None), enabled=enabled)
+
+    def test_an_alternative_on_a_disabled_cloud_does_not_count(
+            self, server_config):
+        server_config(self._SERVER)
+        k8s, aws = clouds.Kubernetes(), clouds.AWS()
+        with pytest.raises(_REFUSED, match='strict'):
+            self._check((aws, None), (k8s, None), enabled=[k8s])
+        self._check((aws, None), (k8s, None), enabled=[k8s, aws])
+
+    def test_the_servers_own_references_are_allowed(self, server_config):
+        server_config({
+            'kubernetes': {
+                'pod_config': _volume(secret={'secretName': 'x'}),
+                **self._SERVER['kubernetes']
+            }
+        })
+        self._check((clouds.Kubernetes(), 'strict'))
+
+    def test_a_context_with_no_identity_may_refuse_it(self, server_config):
+        strict = {
+            'remote_identity': 'NONE',
+            'restrict_task_references': {
+                'secrets': []
+            }
+        }
+        server_config(_k8s(context_configs={'strict': strict}))
+        k8s = clouds.Kubernetes()
+        check = 'check_task_keeps_server_identity'
+        self._check((k8s, None), contexts=('strict', 'open'), check=check)
+        with pytest.raises(_REFUSED, match='references objects'):
+            self._check((k8s, None), check=check)
 
     def test_the_submit_check_calls_it(self, server_config):
         server_config(self._SERVER)

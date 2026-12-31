@@ -2148,7 +2148,8 @@ def get_configured_tolerations(
                                      context.startswith('ssh-') else None)
     pod_config = resolve_effective_pod_config(cluster_config_overrides={},
                                               cloud=cloud,
-                                              context=context)
+                                              context=context,
+                                              check_references=False)
     spec = pod_config.get('spec') if isinstance(pod_config, dict) else None
     tolerations = spec.get('tolerations') if isinstance(spec, dict) else None
     if not isinstance(tolerations, list):
@@ -6237,15 +6238,20 @@ def _volume_references(
         elif source == 'ephemeral':
             template = _as_dict(body.get('volumeClaimTemplate'))
             claim = _as_dict(template.get('spec'))
+            if claim.get('volumeName'):
+                # Binds to an existing volume, whose claim is not known here.
+                yield ('persistent_volume_claims', None,
+                       f'ephemeral.volumeName={claim["volumeName"]!r}')
             for key in ('dataSource', 'dataSourceRef'):
                 origin = claim.get(key)
                 if not origin:
                     continue
                 # A new volume filled from another one exposes that one's
-                # data. Only a PVC can be allowed by name.
+                # data. Only a PVC of the same namespace can be allowed by name.
                 origin_dict = _as_dict(origin)
-                is_pvc = origin_dict.get('kind') == 'PersistentVolumeClaim'
-                name = origin_dict.get('name') if is_pvc else None
+                is_own_pvc = (origin_dict.get('kind') == 'PersistentVolumeClaim'
+                              and not origin_dict.get('namespace'))
+                name = origin_dict.get('name') if is_own_pvc else None
                 yield ('persistent_volume_claims', name,
                        f'ephemeral.{key}={origin!r}')
         elif source in _VOLUME_SOURCE_SECRET_FIELDS:
@@ -6253,11 +6259,17 @@ def _volume_references(
             if ref is not None:
                 name = ref.get('name') if isinstance(ref, dict) else ref
                 yield 'secrets', name, described
-            # Some CSI drivers take the Secret's name as an attribute.
+            # Some CSI drivers take the Secret as attributes. One in another
+            # namespace, or behind a SecretProviderClass, has no name that an
+            # admin could have allowed.
             for key, attribute in _as_dict(
                     body.get('volumeAttributes')).items():
-                if str(key).lower().endswith('secretname'):
+                attribute_name = str(key).lower()
+                if attribute_name.endswith('secretname'):
                     yield 'secrets', attribute, described
+                elif attribute_name.endswith(
+                    ('secretnamespace', 'secretproviderclass')):
+                    yield 'secrets', None, described
         else:
             yield None, None, described
 
@@ -6323,27 +6335,47 @@ def _raise_for_references(source: str, violations: List[str],
                           restriction: TaskReferenceRestriction,
                           context: Optional[str]) -> None:
     where = f' on context {context!r}' if context is not None else ''
-    raise exceptions.InvalidSkyPilotConfigError(
+    # Not InvalidSkyPilotConfigError: a launch fails over from this one to a
+    # context that allows the references.
+    raise exceptions.InvalidCloudConfigs(
         f'{source} references objects that are not allowed{where}: '
         f'{", ".join(violations)}. Allowed names: {restriction.describe()}. '
         'Remove the references, or ask an admin to add the names to '
         '`kubernetes.restrict_task_references` in the API server\'s config.')
 
 
-def check_task_pod_config_references(task_pod_config: Dict[str,
+def _added_reference_violations(
+        before: Dict[str, Any], after: Dict[str, Any],
+        restriction: TaskReferenceRestriction) -> List[str]:
+    existing = set(task_pod_config_reference_violations(before, restriction))
+    return [
+        violation for violation in task_pod_config_reference_violations(
+            after, restriction) if violation not in existing
+    ]
+
+
+def check_task_pod_config_references(task_pod_config: Dict[str, Any],
+                                     base_pod_config: Dict[str,
                                                            Any], cloud_str: str,
                                      context: Optional[str]) -> None:
-    """Rejects references in a task's pod_config that an admin did not allow.
+    """Rejects references that a task's pod_config adds to the
+    ``base_pod_config`` it is merged into, and that an admin did not allow.
+
+    The merged result is checked, since a task can change an admin's volume and
+    keep its Secret, e.g. point an azureFile volume at another share.
 
     Raises:
-        exceptions.InvalidSkyPilotConfigError: if there is one.
+        exceptions.InvalidCloudConfigs: if there is one.
     """
     restriction = get_task_reference_restriction(cloud_str, context)
-    violations = task_pod_config_reference_violations(task_pod_config,
-                                                      restriction)
-    if violations:
-        _raise_for_references('The task config.kubernetes.pod_config',
-                              violations, restriction, context)
+    if not restriction.active or not task_pod_config:
+        return
+    merged = copy.deepcopy(base_pod_config)
+    config_utils.merge_k8s_configs(merged, task_pod_config)
+    added = _added_reference_violations(base_pod_config, merged, restriction)
+    if added:
+        _raise_for_references('The task config.kubernetes.pod_config', added,
+                              restriction, context)
 
 
 def check_client_pod_config_references(effective_pod_config: Dict[str, Any],
@@ -6356,25 +6388,21 @@ def check_client_pod_config_references(effective_pod_config: Dict[str, Any],
     See ``check_client_pod_config_no_escalation`` for the two layers.
 
     Raises:
-        exceptions.InvalidSkyPilotConfigError: if there is one.
+        exceptions.InvalidCloudConfigs: if there is one.
     """
     restriction = get_task_reference_restriction(cloud_str, context)
-    server_violations = set(
-        task_pod_config_reference_violations(server_pod_config, restriction))
-    extra = [
-        violation for violation in task_pod_config_reference_violations(
-            effective_pod_config, restriction)
-        if violation not in server_violations
-    ]
-    if extra:
+    added = _added_reference_violations(server_pod_config, effective_pod_config,
+                                        restriction)
+    if added:
         _raise_for_references('Your SkyPilot config\'s kubernetes.pod_config',
-                              extra, restriction, context)
+                              added, restriction, context)
 
 
 def resolve_effective_pod_config(
     cluster_config_overrides: Dict[str, Any],
     cloud: Optional[clouds.Cloud] = None,
     context: Optional[str] = None,
+    check_references: bool = True,
 ) -> Dict[str, Any]:
     """Resolves the effective ``kubernetes.pod_config`` (global + overrides).
 
@@ -6382,6 +6410,9 @@ def resolve_effective_pod_config(
     the rendered cluster YAML. make_deploy_resources_variables() needs it
     before the template is rendered (to detect ``hostNetwork``), so both
     resolve it here to stay in agreement on the SSH cloud/context handling.
+
+    ``check_references=False`` skips ``kubernetes.restrict_task_references``,
+    for callers that create no pod from the result.
     """
     # We don't use override_configs in `get_effective_region_config`, as
     # merging the pod config requires special handling.
@@ -6409,8 +6440,9 @@ def resolve_effective_pod_config(
     allowlist = get_task_escalation_allowlist(cloud_str, context_str)
     check_client_pod_config_no_escalation(kubernetes_config, server_pod_config,
                                           allowlist)
-    check_client_pod_config_references(kubernetes_config, server_pod_config,
-                                       cloud_str, context_str)
+    if check_references:
+        check_client_pod_config_references(kubernetes_config, server_pod_config,
+                                           cloud_str, context_str)
     override_pod_config = config_utils.get_cloud_config_value_from_dict(
         dict_config=cluster_config_overrides,
         cloud=cloud_str,
@@ -6421,8 +6453,9 @@ def resolve_effective_pod_config(
     # before folding it into the pod the API server creates with its own
     # credentials (GHSA-4p22).
     check_task_pod_config_no_escalation(override_pod_config, allowlist)
-    check_task_pod_config_references(override_pod_config, cloud_str,
-                                     context_str)
+    if check_references:
+        check_task_pod_config_references(override_pod_config, kubernetes_config,
+                                         cloud_str, context_str)
     config_utils.merge_k8s_configs(kubernetes_config, override_pod_config)
     return kubernetes_config
 
