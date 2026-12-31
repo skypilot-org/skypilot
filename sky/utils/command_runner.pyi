@@ -15,6 +15,7 @@ from sky.skylet import log_lib as log_lib
 from sky.utils import subprocess_utils as subprocess_utils
 
 MAX_INLINE_COMMAND_LENGTH: int
+TIMEOUT_RETURNCODE: int
 GIT_EXCLUDE: str
 RSYNC_DISPLAY_OPTION: str
 RSYNC_FILTER_GITIGNORE: str

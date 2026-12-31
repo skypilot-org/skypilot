@@ -1437,6 +1437,9 @@ class SSHCommandRunner(CommandRunner):
                                             preexec_fn=setup_pty_session,
                                             timeout=timeout,
                                             **kwargs)
+            except subprocess.TimeoutExpired:
+                # Let run() translate interactive and initial timeouts alike.
+                raise
             except Exception as e:
                 raise RuntimeError(f'Exception in setup: {e}') from e
             finally:

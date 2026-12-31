@@ -536,6 +536,7 @@ class TestCheckJobHasNodes:
                 require_outputs=True,
                 separate_stderr=True,
                 stream_logs=False,
+                timeout=30,
             )
 
     def test_returns_false_when_no_nodes(self):
@@ -588,6 +589,7 @@ class TestGetJobState:
                 require_outputs=True,
                 separate_stderr=True,
                 stream_logs=False,
+                timeout=30,
             )
             assert result == 'RUNNING'
 
@@ -612,6 +614,7 @@ class TestGetJobState:
                 require_outputs=True,
                 separate_stderr=True,
                 stream_logs=False,
+                timeout=30,
             )
             assert result == 'PENDING'
 
@@ -655,6 +658,7 @@ class TestGetJobsStateByName:
                 require_outputs=True,
                 separate_stderr=True,
                 stream_logs=False,
+                timeout=30,
             )
 
             assert result == ['RUNNING']
@@ -678,6 +682,7 @@ class TestGetJobsStateByName:
                 require_outputs=True,
                 separate_stderr=True,
                 stream_logs=False,
+                timeout=30,
             )
 
             assert result == ['RUNNING', 'PENDING', 'RUNNING']

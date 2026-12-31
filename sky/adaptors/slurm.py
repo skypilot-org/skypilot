@@ -913,10 +913,10 @@ class SlurmClient:
         # Fall back to the command without --only-job-state for older
         # Slurm versions (< 21.08) that don't support this flag.
         cmd = ['squeue', '-h', '--only-job-state', '--jobs', job_id, '-o', '%T']
-        rc, stdout, stderr = self._run_slurm_cmd(cmd)
+        rc, stdout, stderr = self._run_slurm_cmd(cmd, timeout=30)
         if rc != 0 and 'unrecognized option' in stderr:
             cmd = ['squeue', '-h', '--jobs', job_id, '-o', '%T']
-            rc, stdout, stderr = self._run_slurm_cmd(cmd)
+            rc, stdout, stderr = self._run_slurm_cmd(cmd, timeout=30)
         subprocess_utils.handle_returncode(
             rc,
             shlex.join(cmd),
@@ -931,7 +931,7 @@ class SlurmClient:
         """Get the states of all Slurm jobs by name.
         """
         cmd = ['squeue', '-h', '--name', job_name, '-o', '%T']
-        rc, stdout, stderr = self._run_slurm_cmd(cmd)
+        rc, stdout, stderr = self._run_slurm_cmd(cmd, timeout=30)
         subprocess_utils.handle_returncode(
             rc,
             shlex.join(cmd),
@@ -951,7 +951,7 @@ class SlurmClient:
         """
         # Without --states all, squeue omits terminated jobs.
         cmd = ['squeue', '-h', '--jobs', job_id, '--states', 'all', '-o', '%r']
-        rc, stdout, stderr = self._run_slurm_cmd(cmd)
+        rc, stdout, stderr = self._run_slurm_cmd(cmd, timeout=30)
         subprocess_utils.handle_returncode(
             rc,
             shlex.join(cmd),
@@ -978,7 +978,7 @@ class SlurmClient:
             The number of pending jobs, or -1 if the query fails.
         """
         cmd = f'squeue -h -p {partition} --states=pending -o "%i"'
-        rc, stdout, _ = self._run_slurm_cmd(cmd)
+        rc, stdout, _ = self._run_slurm_cmd(cmd, timeout=30)
         if rc != 0:
             return -1
         job_ids = [j.strip() for j in stdout.strip().splitlines() if j.strip()]
@@ -989,7 +989,7 @@ class SlurmClient:
     def check_job_has_nodes(self, job_id: str) -> bool:
         """Check if a Slurm job has nodes allocated."""
         cmd = ['squeue', '-h', '--jobs', job_id, '-o', '%N']
-        rc, stdout, stderr = self._run_slurm_cmd(cmd)
+        rc, stdout, stderr = self._run_slurm_cmd(cmd, timeout=30)
         if rc != 0:
             logger.debug(f'Failed to check nodes for job {job_id}: '
                          f'{stdout}\n{stderr}')
