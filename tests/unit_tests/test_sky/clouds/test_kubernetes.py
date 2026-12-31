@@ -12,6 +12,7 @@ import pytest
 from sky import exceptions as sky_exceptions
 from sky.adaptors import kubernetes as kubernetes_adaptor
 from sky.clouds import kubernetes
+from sky.clouds import ssh
 from sky.clouds.utils import gcp_utils
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.utils import resources_utils
@@ -2355,15 +2356,18 @@ class TestKubernetesMakeDeployResourcesVariables(unittest.TestCase):
             'MIRROR_CANDIDATES="mirrors.wikimedia.org mirror.umd.edu"',
             rendered)
 
-    def _deploy_vars_with_kai(self, kai):
+    def _deploy_vars_with_kai(self,
+                              kai,
+                              cloud_cls=kubernetes.Kubernetes,
+                              region=None):
         with patch('sky.skypilot_config.get_effective_kai_value',
                    side_effect=lambda key, **kwargs: kai.get(key)):
-            return kubernetes.Kubernetes().make_deploy_resources_variables(
+            return cloud_cls().make_deploy_resources_variables(
                 resources=self.resources,
                 cluster_name=resources_utils.ClusterName(
                     display_name=self.cluster_name,
                     name_on_cloud=self.cluster_name),
-                region=self.region,
+                region=region or self.region,
                 zones=None,
                 num_nodes=2,
                 dryrun=False)
@@ -2540,6 +2544,69 @@ class TestKubernetesMakeDeployResourcesVariables(unittest.TestCase):
             with self.subTest(kai=kai):
                 with self.assertRaisesRegex(ValueError, error):
                     self._deploy_vars_with_kai(kai)
+
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    @patch('sky.provision.kubernetes.utils.get_current_kube_config_context_name'
+          )
+    @patch('sky.provision.kubernetes.utils.get_kube_config_context_namespace')
+    @patch('sky.provision.kubernetes.utils.get_accelerator_label_keys')
+    @patch('sky.provision.kubernetes.utils.is_kubeconfig_exec_auth')
+    @patch('sky.skypilot_config.get_effective_region_config')
+    @patch('sky.skypilot_config.get_effective_workspace_region_config')
+    @patch('sky.skypilot_config.get_workspace_cloud')
+    @patch('sky.provision.kubernetes.network_utils.get_port_mode')
+    @patch('sky.catalog.get_image_id_from_tag')
+    @patch('sky.clouds.kubernetes.Kubernetes._detect_network_type')
+    def test_workload_aware_scheduling(
+            self, mock_detect_network_type, mock_get_image, mock_get_port_mode,
+            mock_get_workspace_cloud, mock_get_workspace_region_config,
+            mock_get_cloud_config_value, mock_is_exec_auth,
+            mock_get_accelerator_label_keys, mock_get_namespace,
+            mock_get_current_context, mock_get_k8s_nodes):
+        """It reaches the template, and excludes a queue."""
+        self._setup_mocks_for_pod_resource_limits_test(
+            mock_detect_network_type,
+            mock_get_image,
+            mock_get_port_mode,
+            mock_get_workspace_cloud,
+            mock_get_workspace_region_config,
+            mock_get_cloud_config_value,
+            mock_is_exec_auth,
+            mock_get_accelerator_label_keys,
+            mock_get_namespace,
+            mock_get_current_context,
+            set_pod_resource_limits_value=False)
+        was = {'enabled': True, 'topology_key': 'rack'}
+        with patch(
+                'sky.skypilot_config.'
+                'get_effective_workload_aware_scheduling_value',
+                side_effect=lambda key, **kwargs: was.get(key)), patch.object(
+                    kubernetes.Kubernetes,
+                    '_calculate_provision_timeout',
+                    return_value=1) as mock_timeout:
+            deploy_vars = self._deploy_vars_with_kai({})
+            self.assertIs(deploy_vars['k8s_workload_aware_scheduling'], True)
+            self.assertEqual(deploy_vars['k8s_workload_topology_key'], 'rack')
+            self.assertTrue(mock_timeout.call_args.args[3])
+            with self.assertRaisesRegex(ValueError, 'set only one'):
+                self._deploy_vars_with_kai({'queue': 'q'})
+            with patch('sky.skypilot_config.get_effective_queue_name',
+                       return_value='q'):
+                with self.assertRaisesRegex(ValueError, 'set only one'):
+                    self._deploy_vars_with_kai({})
+            # SSH node pools do not serve the APIs, so the setting is ignored.
+            ssh_region = mock.MagicMock()
+            ssh_region.name = 'ssh-pool'
+            deploy_vars = self._deploy_vars_with_kai({},
+                                                     cloud_cls=ssh.SSH,
+                                                     region=ssh_region)
+            self.assertIs(deploy_vars['k8s_workload_aware_scheduling'], False)
+            self.assertFalse(mock_timeout.call_args.args[3])
+            was['enabled'] = False
+            deploy_vars = self._deploy_vars_with_kai({'queue': 'q'})
+            self.assertIs(deploy_vars['k8s_workload_aware_scheduling'], False)
+            self._deploy_vars_with_kai({})
+            self.assertFalse(mock_timeout.call_args.args[3])
 
 
 class TestKubernetesRayTemplateAptErrorHandling(unittest.TestCase):

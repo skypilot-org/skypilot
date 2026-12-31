@@ -32,6 +32,7 @@ from sky.provision import constants as provision_constants
 from sky.provision.kubernetes import constants as k8s_constants
 from sky.provision.kubernetes import kai
 from sky.provision.kubernetes import reads
+from sky.provision.kubernetes import workload_scheduling
 from sky.utils import yaml_utils
 
 logger = sky_logging.init_logger(__name__)
@@ -105,6 +106,8 @@ def dump_cluster_resources(context: Optional[str], namespace: str,
           secrets.yaml         #   Secrets [redacted], Ingresses)
           kueue/workloads.yaml # this cluster's Kueue Workload, if it uses Kueue
           kai/podgroups.yaml   # this cluster's KAI PodGroup, if it uses KAI
+          scheduling/          # if it uses workload-aware scheduling:
+            workloads.yaml  podgroups.yaml
 
     Cluster-WIDE k8s info (GPU-metrics pods, the non-Workload Kueue objects) is
     not tied to one cluster; it's collected once per kube context by
@@ -159,8 +162,17 @@ def dump_cluster_resources(context: Optional[str], namespace: str,
         kai.QUEUE_LABEL in (getattr(pod.metadata, 'labels', None) or {})
         for pod in pods)
     if uses_kai:
-        _dump_pod_group(context, namespace, cluster_name_on_cloud, output_dir,
-                        errors)
+        _dump_scheduling_object(kai.POD_GROUP_API, 'podgroups', 'kai', context,
+                                namespace, cluster_name_on_cloud, output_dir,
+                                errors)
+    uses_workload_scheduling = any(workload_scheduling.POD_GROUP_ANNOTATION in (
+        getattr(pod.metadata, 'annotations', None) or {}) for pod in pods)
+    if uses_workload_scheduling:
+        for plural in (workload_scheduling.WORKLOADS,
+                       workload_scheduling.POD_GROUPS):
+            _dump_scheduling_object(workload_scheduling.SCHEDULING_API, plural,
+                                    'scheduling', context, namespace,
+                                    cluster_name_on_cloud, output_dir, errors)
     return errors
 
 
@@ -767,29 +779,30 @@ def _dump_workload(context: Optional[str], namespace: str,
                     [_strip_managed_fields(item) for item in items])
 
 
-def _dump_pod_group(context: Optional[str], namespace: str,
-                    cluster_name_on_cloud: str, output_dir: str,
-                    errors: List[Dict[str, str]]) -> None:
-    """Dump this cluster's KAI PodGroup, named cluster_name_on_cloud."""
+def _dump_scheduling_object(api_version: Tuple[str, str], plural: str,
+                            subdir: str, context: Optional[str], namespace: str,
+                            cluster_name_on_cloud: str, output_dir: str,
+                            errors: List[Dict[str, str]]) -> None:
+    """Dump this cluster's scheduler object, named cluster_name_on_cloud."""
     api = reads.custom_objects_api(context, consistency=reads.FRESH)
     try:
-        pod_group = api.get_namespaced_custom_object(
-            *kai.POD_GROUP_API,
+        obj = api.get_namespaced_custom_object(
+            *api_version,
             namespace,
-            'podgroups',
+            plural,
             cluster_name_on_cloud,
             _request_timeout=kubernetes.API_TIMEOUT)
     except kubernetes.api_exception() as e:
         if e.status != 404:
-            _record_error(errors, 'kubernetes/kai/podgroups', e)
+            _record_error(errors, f'kubernetes/{subdir}/{plural}', e)
         return
     except Exception as e:  # pylint: disable=broad-except
-        _record_error(errors, 'kubernetes/kai/podgroups', e)
+        _record_error(errors, f'kubernetes/{subdir}/{plural}', e)
         return
-    kai_dir = os.path.join(output_dir, 'kai')
-    os.makedirs(kai_dir, exist_ok=True)
-    _write_yaml(os.path.join(kai_dir, 'podgroups.yaml'),
-                [_strip_managed_fields(pod_group)])
+    object_dir = os.path.join(output_dir, subdir)
+    os.makedirs(object_dir, exist_ok=True)
+    _write_yaml(os.path.join(object_dir, f'{plural}.yaml'),
+                [_strip_managed_fields(obj)])
 
 
 def _dump_kueue_cluster_objects(context: Optional[str], output_dir: str,

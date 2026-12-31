@@ -66,7 +66,15 @@ provider:
     {% endif %}
     {% endif %}
     {% if priority_class is not none %}
-    kai_priority_class: {{priority_class}}
+    kai_priority_class: {{ priority_class | sky_yaml_scalar }}
+    {% endif %}
+    {% endif %}
+
+    {% if k8s_workload_aware_scheduling %}
+    # The provisioner puts the pods in a scheduling.k8s.io PodGroup.
+    workload_aware_scheduling: true
+    {% if k8s_workload_topology_key %}
+    workload_topology_key: {{ k8s_workload_topology_key | sky_yaml_scalar }}
     {% endif %}
     {% endif %}
 
@@ -403,7 +411,7 @@ available_node_types:
         {% if k8s_kueue_local_queue_name or k8s_enable_gpudirect_tcpx or k8s_enable_gpudirect_tcpxo or k8s_enable_gpudirect_rdma %}
           skypilot-workspace: {{ workspace | sky_yaml_scalar }}
           {% if priority_class is not none %}
-          skypilot-priority-class: {{priority_class}}
+          skypilot-priority-class: {{ priority_class | sky_yaml_scalar }}
           {% endif %}
           {% if k8s_kueue_local_queue_name %}
           kueue.x-k8s.io/retriable-in-group: "false"
@@ -485,9 +493,9 @@ available_node_types:
         serviceAccountName: {{k8s_service_account_name}}
         {% if k8s_kai_queue_name %}
         schedulerName: {{k8s_kai_scheduler_name}}
-        {% if priority_class is not none %}
-        priorityClassName: {{priority_class}}
         {% endif %}
+        {% if (k8s_kai_queue_name or k8s_workload_aware_scheduling) and priority_class is not none %}
+        priorityClassName: {{ priority_class | sky_yaml_scalar }}
         {% endif %}
         automountServiceAccountToken: {{k8s_automount_sa_token}}
         restartPolicy: {{ "Always" if high_availability else "Never" }}

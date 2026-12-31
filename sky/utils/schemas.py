@@ -1814,6 +1814,22 @@ _KAI_SCHEMA = {
     },
 }
 
+# kubernetes.workload_aware_scheduling.
+_WAS_SCHEMA = {
+    'type': 'object',
+    'required': [],
+    'additionalProperties': False,
+    'properties': {
+        'enabled': {
+            'type': 'boolean',
+        },
+        # A node label key.
+        'topology_key': {
+            'type': 'string',
+        },
+    },
+}
+
 # The extended resource a cluster's accelerators are advertised under, when it
 # is not a built-in GPU key, e.g. a chip vendor's own device plugin key. Set at
 # the top level or per context, not per workspace: it describes the cluster,
@@ -1961,6 +1977,7 @@ _CONTEXT_CONFIG_SCHEMA_KUBERNETES = {
         },
     },
     'kai': _KAI_SCHEMA,
+    'workload_aware_scheduling': _WAS_SCHEMA,
     # Alias of `kueue.local_queue_name`; `quota.queue` takes precedence
     # when both are set. Permissive so plugins can layer their own
     # sub-fields under `quota` without requiring per-key OSS schema
@@ -3127,6 +3144,7 @@ def get_config_schema():
                             },
                         },
                         'kai': _KAI_SCHEMA,
+                        'workload_aware_scheduling': _WAS_SCHEMA,
                         'quota': {
                             'type': 'object',
                             'required': [],
@@ -3172,6 +3190,7 @@ def get_config_schema():
                                         },
                                     },
                                     'kai': _KAI_SCHEMA,
+                                    'workload_aware_scheduling': _WAS_SCHEMA,
                                     'quota': {
                                         'type': 'object',
                                         'required': [],

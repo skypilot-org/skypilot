@@ -29,6 +29,7 @@ from sky.provision.kubernetes import instance
 from sky.provision.kubernetes import kai
 from sky.provision.kubernetes import reads
 from sky.provision.kubernetes import utils as kubernetes_utils
+from sky.provision.kubernetes import workload_scheduling
 from sky.provision.kubernetes.instance import logger
 from sky.utils import subprocess_utils
 from sky.utils import volume as volume_utils
@@ -418,6 +419,27 @@ def test_create_pods_normalizes_quantities_before_api_validation(
     assert config.node_config == original
 
 
+@pytest.mark.parametrize('deployment', [False, True])
+def test_create_pods_sends_the_scheduling_group(real_client, monkeypatch,
+                                                deployment: bool) -> None:
+    """The client must not drop spec.schedulingGroup from the request.
+
+    Without it the pods would be scheduled one by one, with no error.
+    """
+    monkeypatch.setattr(workload_scheduling, 'ensure_pod_group',
+                        lambda *a, **k: True)
+    config = _quantity_config(deployment=deployment)
+    config.provider_config['workload_aware_scheduling'] = True
+    send = real_client
+    send.side_effect = RuntimeError('request reached transport')
+    with pytest.raises(RuntimeError, match='request reached transport'):
+        instance._create_pods('us', 'test', 'test', config)
+    body = send.call_args.kwargs['body']
+    pod = body['spec']['template'] if deployment else body
+    assert pod['spec']['schedulingGroup'] == {'podGroupName': 'test'}
+    assert pod['metadata']['annotations']['skypilot-pod-group'] == 'test'
+
+
 @pytest.mark.skipif(not _PYDANTIC_CLIENT,
                     reason='Legacy clients do not perform Pydantic validation.')
 @pytest.mark.parametrize('deployment', [False, True])
@@ -534,6 +556,52 @@ def test_create_pods_gangs_a_kai_cluster_only(monkeypatch, kai_queue):
             ('wait',),
             ('size', 'ctx', 'ns', cluster_on_cloud, 1),
         ]
+
+
+@pytest.mark.parametrize('enabled,joins', [(True, True), (True, False),
+                                           (False, False)])
+def test_create_pods_joins_the_pod_group(monkeypatch, enabled, joins):
+    """New pods reference the PodGroup only if the cluster has one."""
+    cluster_on_cloud = 'test-cluster-was'
+    _patch_create_pods_k8s_boundary(monkeypatch, {}, None)
+    monkeypatch.setattr(subprocess_utils, 'run_in_parallel',
+                        lambda fn, items, *a, **k: [fn(i) for i in items])
+    monkeypatch.setattr(instance, '_check_pods_can_signal',
+                        lambda *a, **k: None)
+    monkeypatch.setattr(instance.volume, 'check_pvc_usage_for_pod',
+                        lambda *a, **k: None)
+    calls = []
+
+    def ensure(*args, **kwargs):
+        calls.append((args, kwargs))
+        return joins
+
+    monkeypatch.setattr(workload_scheduling, 'ensure_pod_group', ensure)
+    created = []
+
+    def create(namespace, pod_spec, context):
+        del namespace, context
+        created.append(pod_spec)
+        pod = _fake_pod(pod_spec['metadata']['name'])
+        pod.metadata.labels = pod_spec['metadata']['labels']
+        return pod
+
+    monkeypatch.setattr(instance, '_create_namespaced_pod_with_retries', create)
+    config = _make_provision_config(count=2)
+    if enabled:
+        config.provider_config['workload_aware_scheduling'] = True
+
+    instance._create_pods('us', cluster_on_cloud, cluster_on_cloud, config)
+
+    assert calls == ([(('ctx', 'ns', cluster_on_cloud, config.provider_config,
+                        config.node_config, 2), {
+                            'has_live_pods': False
+                        })] if enabled else [])
+    assert len(created) == 2
+    for pod_spec in created:
+        assert pod_spec['spec'].get('schedulingGroup') == ({
+            'podGroupName': cluster_on_cloud
+        } if joins else None)
 
 
 def test_inject_ephemeral_volumes():

@@ -109,6 +109,9 @@ Below is the configuration syntax and some example values. See detailed explanat
       :ref:`preemptibility <config-yaml-kubernetes-kai-preemptibility>`: preemptible
       :ref:`topology <config-yaml-kubernetes-kai-topology>`: fabric
       :ref:`preferred_topology_level <config-yaml-kubernetes-kai-preferred-topology-level>`: leaf
+    :ref:`workload_aware_scheduling <config-yaml-kubernetes-workload-aware-scheduling>`:
+      :ref:`enabled <config-yaml-kubernetes-workload-aware-scheduling-enabled>`: false
+      :ref:`topology_key <config-yaml-kubernetes-workload-aware-scheduling-topology-key>`: topology.kubernetes.io/rack
     :ref:`dws <config-yaml-kubernetes-dws>`:
       enabled: true
       max_run_duration: 10m
@@ -2133,7 +2136,7 @@ single node, scaled up by ``0.2`` seconds per additional node (capped at
 ``60`` seconds); ``1200`` seconds (capped at ``2400``) when GCP DWS flex
 start is used; ``180`` seconds (capped at ``240``) when a ``ReadWriteMany``
 PVC must be provisioned; and 24 hours when a Kueue local queue or a KAI
-queue is configured.
+queue is configured, or workload-aware scheduling is enabled.
 
 Default: ``10``–``60`` seconds (see above).
 
@@ -2431,6 +2434,40 @@ enough.
 A level of the ``Topology``, by node label or alias, at or below the required
 level (optional). KAI places the pods in one domain at this level if it can,
 and otherwise in one at the lowest broader level that has room.
+
+.. _config-yaml-kubernetes-workload-aware-scheduling:
+
+``kubernetes.workload_aware_scheduling``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Gang scheduling by the default Kubernetes scheduler (optional). Needs Kubernetes
+1.37 or later with the ``GenericWorkload`` feature gate and the
+``scheduling.k8s.io/v1beta1`` API enabled. See
+:ref:`kubernetes-example-workload-aware-scheduling`. Cannot be combined with
+:ref:`kubernetes.kueue <config-yaml-kubernetes-kueue>` or
+:ref:`kubernetes.kai <config-yaml-kubernetes-kai>`. SSH node pools ignore it.
+
+The time a cluster waits for room for all of its pods counts toward
+:ref:`kubernetes.provision_timeout <config-yaml-kubernetes-provision-timeout>`.
+
+.. _config-yaml-kubernetes-workload-aware-scheduling-enabled:
+
+``kubernetes.workload_aware_scheduling.enabled``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Whether to create a ``Workload`` and a ``PodGroup`` for each cluster, so that
+its pods are scheduled together or not at all.
+
+Default: ``false``.
+
+.. _config-yaml-kubernetes-workload-aware-scheduling-topology-key:
+
+``kubernetes.workload_aware_scheduling.topology_key``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A node label key (optional). All of the cluster's pods must land on nodes with
+the same value of this label. Needs the ``TopologyAwareWorkloadScheduling``
+feature gate. Ignored unless ``enabled`` is ``true``.
 
 .. _config-yaml-kubernetes-dws:
 

@@ -2203,6 +2203,9 @@ Default: see the yaml below.
       - apiGroups: [""]
         resources: ["persistentvolumeclaims"]
         verbs: ["*"]
+      - apiGroups: ["scheduling.k8s.io"]
+        resources: ["workloads", "podgroups"]
+        verbs: ["get", "create", "patch", "delete"]
 
 .. _helm-values-rbac-clusterRules:
 

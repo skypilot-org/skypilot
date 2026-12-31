@@ -671,6 +671,10 @@ rbac:
     - apiGroups: [""]
       resources: ["persistentvolumeclaims"]
       verbs: ["*"]
+    # Required for kubernetes.workload_aware_scheduling
+    - apiGroups: ["scheduling.k8s.io"]
+      resources: ["workloads", "podgroups"]
+      verbs: ["get", "create", "patch", "delete"]
   # Cluster-scoped rules for API server.
   clusterRules:
     # Required for getting node resources.

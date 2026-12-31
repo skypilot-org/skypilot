@@ -814,3 +814,24 @@ def test_context_reachable_true_on_non_connection_error(k8s_apis):
     k8s_apis.core.list_namespaced_pod.side_effect = _FakeApiException(403)
 
     assert debug.context_reachable('ctx') is True
+
+
+def test_workload_scheduling_objects_dumped(tmp_path, k8s_apis):
+    pods = _pods('c-head')
+    pods.items[0].metadata.annotations = {'skypilot-pod-group': 'cluster-abc'}
+    k8s_apis.core.list_namespaced_pod.return_value = pods
+    k8s_apis.custom.get_namespaced_custom_object.side_effect = (
+        lambda group, version, namespace, plural, name, **kwargs: {
+            'kind': plural
+        })
+
+    assert not _run(tmp_path)
+
+    for plural in ('workloads', 'podgroups'):
+        path = tmp_path / 'scheduling' / f'{plural}.yaml'
+        assert yaml_utils.read_yaml(str(path)) == {'kind': plural}
+    assert [
+        call.args
+        for call in k8s_apis.custom.get_namespaced_custom_object.call_args_list
+    ] == [('scheduling.k8s.io', 'v1beta1', 'ns', plural, 'cluster-abc')
+          for plural in ('workloads', 'podgroups')]
