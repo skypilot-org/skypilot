@@ -139,12 +139,14 @@ def mock_client_requests(monkeypatch: pytest.MonkeyPatch, mock_queue,
                                         ignore_return_value=False,
                                         precondition=None,
                                         retryable=False,
-                                        in_process=False):
+                                        in_process=False,
+                                        thread_executor=None):
         await original_schedule(request_task,
                                 ignore_return_value,
                                 precondition=None,
                                 retryable=retryable,
-                                in_process=in_process)
+                                in_process=in_process,
+                                thread_executor=thread_executor)
 
     monkeypatch.setattr(executor, 'schedule_prepared_request',
                         _schedule_no_precondition)

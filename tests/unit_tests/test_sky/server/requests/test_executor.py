@@ -34,6 +34,7 @@ from sky.server import config as server_config
 from sky.server import constants as server_constants
 from sky.server import daemons as server_daemons
 from sky.server import plugin_hooks
+from sky.server import server
 from sky.server.auth import loopback
 from sky.server.requests import continue_condition as continue_condition_lib
 from sky.server.requests import executor
@@ -2274,10 +2275,11 @@ def test_resolution_log_silent_for_bare_launch_without_prefix(
 
 
 def _reset_thread_executors():
-    """Drop both cached per-process executors so each test starts clean."""
+    """Drop the cached per-process executors so each test starts clean."""
     # pylint: disable=protected-access
     executor._REQUEST_THREAD_EXECUTOR = None
     executor._AUTH_THREAD_EXECUTOR = None
+    executor._CANCEL_THREAD_EXECUTOR = None
 
 
 def test_auth_and_request_executors_are_distinct():
@@ -3129,6 +3131,89 @@ async def test_in_process_request_cancelled_during_claim(
     cancelled = requests_lib.get_request('in-process-claim-cancel')
     assert cancelled is not None
     assert cancelled.status == requests_lib.RequestStatus.CANCELLED
+
+
+async def _post_cancel(request_id: str, target: str) -> None:
+    body = payloads.RequestCancelBody(request_ids=[target],
+                                      env_vars=_in_process_body().env_vars)
+    await server.api_cancel(
+        mock.Mock(state=mock.Mock(request_id=request_id, auth_user=None)), body)
+
+
+async def _wait_dedicated_executor_tasks():
+    await asyncio.wait_for(
+        asyncio.gather(*list(executor._dedicated_executor_tasks)), timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_api_cancel_does_not_use_shared_capacity(in_process_env,
+                                                       monkeypatch):
+    """A cancel runs while every worker process and request thread is held."""
+    monkeypatch.setattr(executor, '_MAX_IN_PROCESS_REQUESTS', 0)
+    monkeypatch.setattr(
+        executor, 'get_request_thread_executor',
+        lambda: threads.OnDemandThreadExecutor(name='full', max_workers=0))
+    policy = mock.AsyncMock(return_value=executor.ExecutionMode.QUEUE)
+    executor.set_execution_policy(policy)
+    await _prepare_in_process('cancel-target')
+
+    await _post_cancel('cancel-request', 'cancel-target')
+    await _wait_dedicated_executor_tasks()
+
+    in_process_env.put_async.assert_not_called()
+    policy.assert_not_called()
+    target = requests_lib.get_request('cancel-target')
+    assert target is not None
+    assert target.status == requests_lib.RequestStatus.CANCELLED
+    done = requests_lib.get_request('cancel-request')
+    assert done is not None
+    assert done.status == requests_lib.RequestStatus.SUCCEEDED
+    assert done.get_return_value() == ['cancel-target']
+
+
+@pytest.mark.asyncio
+async def test_api_cancel_queued_when_cancel_executor_full(
+        in_process_env, monkeypatch):
+    """A cancel that finds no free cancel thread waits in the queue."""
+    monkeypatch.setattr(
+        executor, 'get_cancel_thread_executor',
+        lambda: threads.OnDemandThreadExecutor(name='full', max_workers=0))
+    await _prepare_in_process('cancel-target')
+
+    await _post_cancel('cancel-request', 'cancel-target')
+    await _wait_dedicated_executor_tasks()
+
+    in_process_env.put_async.assert_awaited_once_with(
+        ('cancel-request', False, False))
+    queued = requests_lib.get_request('cancel-request')
+    assert queued is not None
+    assert queued.status == requests_lib.RequestStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_api_cancel_does_not_block_event_loop(in_process_env,
+                                                    monkeypatch):
+    """The route returns, and the loop runs, while a cancel is blocked."""
+    del in_process_env
+    ENTRYPOINT_STARTED.clear()
+    RELEASE_ENTRYPOINT.clear()
+
+    def _blocked_kill(request_ids, user_id):
+        del user_id
+        return _gated_in_process_entrypoint(request_ids)
+
+    monkeypatch.setattr(requests_lib, '_kill_requests', _blocked_kill)
+    await _prepare_in_process('cancel-target')
+
+    await asyncio.wait_for(_post_cancel('cancel-request', 'cancel-target'),
+                           timeout=2)
+    assert await asyncio.get_running_loop().run_in_executor(
+        None, ENTRYPOINT_STARTED.wait, 5)
+    running = await requests_lib.get_request_async('cancel-request')
+    assert running is not None
+    assert running.status == requests_lib.RequestStatus.RUNNING
+    RELEASE_ENTRYPOINT.set()
+    await _wait_dedicated_executor_tasks()
 
 
 def _request_to_schedule(
