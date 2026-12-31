@@ -605,7 +605,7 @@ def test_slurm_ssh_proxy_teardown_does_not_await():
     kernel is then free to hand to another connection.
     """
     tree = ast.parse(
-        textwrap.dedent(inspect.getsource(server.slurm_job_ssh_proxy)))
+        textwrap.dedent(inspect.getsource(server._proxy_ssh_process)))
     func = tree.body[0]
     assert isinstance(func, ast.AsyncFunctionDef)
 
@@ -625,3 +625,35 @@ def test_slurm_ssh_proxy_teardown_does_not_await():
                 'found `await` at line(s) '
                 f'{sorted(node.lineno for node in awaits)} of the function, '
                 'inside the `finally` of slurm_job_ssh_proxy')
+
+
+@pytest.mark.asyncio
+async def test_runai_denied_caller_skips_lookup():
+    websocket = _handler_websocket(_BOB)
+    with _proxy_mocks(check_side_effect=_denied,
+                      hook=False) as (_, _, lookup, _):
+        await server.runai_ssh_proxy(websocket, 'c-a')
+    _assert_denied(websocket, lookup)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('worker', [-1, 0, 1, 2])
+async def test_runai_proxy_selects_authorized_instance(worker):
+    websocket = _handler_websocket(_BOB)
+    handle = mock.Mock()
+    info = handle.cached_cluster_info
+    handle.launched_resources.region = 'project'
+    handle.cached_external_ips = ['cluster-head', 'cluster-worker-1']
+    info.instances = {'cluster-worker-1': [], 'cluster-head': []}
+    with mock.patch.object(server, '_check_ssh_proxy_ws_permission', return_value=True), \
+            mock.patch.object(server, '_validate_cluster_for_ssh_proxy_ws', return_value=handle), \
+            mock.patch.object(server, '_proxy_ssh_process') as proxy, \
+            mock.patch.object(server, '_close_ssh_proxy_ws') as close:
+        await server.runai_ssh_proxy(websocket, 'c-a', worker)
+    if 0 <= worker < 2:
+        assert proxy.await_args.args[1][-2:] == [
+            'project', handle.cached_external_ips[worker]
+        ]
+    else:
+        proxy.assert_not_called()
+        close.assert_awaited_once()

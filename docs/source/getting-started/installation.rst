@@ -958,6 +958,31 @@ Together AI
 
   KUBECONFIG=./together-kubeconfig:~/.kube/config kubectl config view --flatten > /tmp/merged_kubeconfig && mv /tmp/merged_kubeconfig ~/.kube/config
 
+Run:ai |community-badge|
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+`NVIDIA Run:ai <https://run-ai-docs.nvidia.com/>`__ clusters are used through the Run:ai REST API; no ``kubectl`` access is needed. Each node is a Run:ai workspace, and SSH is tunnelled through the workspace's connect URL.
+
+.. code-block:: shell
+
+  pip install "skypilot[runai]"
+
+Create an `application <https://run-ai-docs.nvidia.com/api/authentication-and-authorization/tokens>`__ (client ID and secret) in the Run:ai UI and save it to ``~/.runai/sky.yaml``:
+
+.. code-block:: yaml
+
+  base_url: https://<company>.run.ai
+  client_id: <client id>
+  client_secret: <client secret>
+  # Optional: seconds to wait for workloads to be scheduled (default 600).
+  # provision_timeout: 3600
+
+A project is a region and a node pool is a zone: ``--infra runai/<project>`` or ``--infra runai/<project>/<node-pool>``. Run:ai requests GPUs by count, so pick the GPU model with the node pool.
+
+.. note::
+
+  The image (``image_id: docker:<image>``, default ``ubuntu:22.04``) must run as root and be able to reach the internet at startup. Stopping, opening ports, mounting object stores and hosting controllers are not supported yet.
+
 RunPod |community-badge|
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
