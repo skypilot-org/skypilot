@@ -5973,12 +5973,15 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
         if post_teardown_cleanup:
             self.post_teardown_cleanup(handle, terminate, purge)
 
-    def post_teardown_cleanup(self,
-                              handle: CloudVmRayResourceHandle,
-                              terminate: bool,
-                              purge: bool = False,
-                              remove_from_db: bool = True,
-                              failover: bool = False) -> None:
+    def post_teardown_cleanup(
+            self,
+            handle: CloudVmRayResourceHandle,
+            terminate: bool,
+            purge: bool = False,
+            remove_from_db: bool = True,
+            failover: bool = False,
+            expected: Optional[global_user_state.ClusterSnapshot] = None
+    ) -> None:
         """Cleanup local configs/caches and delete TPUs after teardown.
 
         This method will handle the following cleanup steps:
@@ -5990,7 +5993,13 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
           Direct if failover is False, otherwise, only delete the subnets);
         * Updating the local state of the cluster;
         * Removing the terminated cluster's scripts and ray yaml files.
+
+        If `expected` is specified and the cluster record no longer matches
+        it, raises exceptions.ClusterRecordChangedError.
         """
+        if expected is not None:
+            global_user_state.check_cluster_unchanged(handle.cluster_name,
+                                                      expected)
         cluster_name_on_cloud = handle.cluster_name_on_cloud
         cloud = handle.launched_resources.cloud
 
@@ -6089,7 +6098,7 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
 
                 if ports_cleaned_up and custom_multi_network_cleaned_up:
                     try:
-                        self.remove_cluster_config(handle)
+                        self.remove_cluster_config(handle, expected)
                     except Exception as e:  # pylint: disable=broad-except
                         if purge:
                             msg = common_utils.format_exception(
@@ -6175,13 +6184,20 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
 
         if not terminate or remove_from_db:
             global_user_state.remove_cluster(handle.cluster_name,
-                                             terminate=terminate)
+                                             terminate=terminate,
+                                             expected=expected)
 
-    def remove_cluster_config(self, handle: CloudVmRayResourceHandle) -> None:
+    def remove_cluster_config(
+            self,
+            handle: CloudVmRayResourceHandle,
+            expected: Optional[global_user_state.ClusterSnapshot] = None
+    ) -> None:
         """Remove the YAML config of a cluster."""
         cluster_yaml_path = handle.cluster_yaml
         handle.cluster_yaml = None
-        global_user_state.update_cluster_handle(handle.cluster_name, handle)
+        global_user_state.update_cluster_handle(handle.cluster_name,
+                                                handle,
+                                                expected=expected)
         # Removing the cluster YAML can cause some unexpected stability issues.
         # See #5011.
         # global_user_state.remove_cluster_yaml(handle.cluster_name)

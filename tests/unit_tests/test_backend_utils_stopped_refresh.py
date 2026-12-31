@@ -58,7 +58,9 @@ def _refresh(status: status_lib.ClusterStatus):
 
 def test_still_stopped_cluster_only_records_the_check():
     add_event, set_status, cleanup = _refresh(status_lib.ClusterStatus.STOPPED)
-    set_status.assert_called_once_with('c', status_lib.ClusterStatus.STOPPED)
+    set_status.assert_called_once_with('c',
+                                       status_lib.ClusterStatus.STOPPED,
+                                       expected=mock.ANY)
     cleanup.assert_not_called()
     add_event.assert_not_called()
 

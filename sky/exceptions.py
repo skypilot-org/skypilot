@@ -430,6 +430,11 @@ class ClusterDoesNotExist(ValueError):
     pass
 
 
+class ClusterRecordChangedError(Exception):
+    """Raised when a cluster record is no longer the one a write relies on."""
+    pass
+
+
 class CachedClusterUnavailable(Exception):
     """Raised when a cached cluster record is unavailable."""
     pass
