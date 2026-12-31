@@ -177,6 +177,64 @@ _SSH_AUTH_FAILURE_PATTERNS = [
     'Authentication failed',
 ]
 
+# What ssh prints, before exiting 255, when its mux client cannot hand its
+# stdin, stdout and stderr to the ControlMaster. On macOS the 8 KiB socket
+# buffer rejects that fd send with EMSGSIZE when the session request sent just
+# before it leaves less than about 60 bytes free, so commands a little under a
+# multiple of 8 KiB fail (#11462). Without the fds the master starts no
+# session, so the command has not run and can be sent again.
+# https://github.com/openssh/openssh-portable/blob/master/mux.c
+_SSH_MUX_SEND_FDS_FAILED = 'mux_client_request_session: send fds failed'
+# How much of the log a failed run appended to search for that message. When
+# the session never starts, ssh's own errors are all the run wrote.
+_SSH_MUX_FAILURE_LOG_BYTES = 8192
+
+
+def _file_size(path: str) -> int:
+    try:
+        return os.path.getsize(os.path.expanduser(path))
+    except OSError:
+        return 0
+
+
+def _read_file_from(path: str, offset: int, size: int) -> str:
+    try:
+        with open(os.path.expanduser(path),
+                  'r',
+                  encoding='utf-8',
+                  errors='replace') as f:
+            f.seek(offset)
+            return f.read(size)
+    except OSError:
+        return ''
+
+
+def _ssh_mux_failed_to_start_session(result: Union[int, Tuple[int, str, str]],
+                                     *, require_outputs: bool, log_path: str,
+                                     log_offset: int,
+                                     ssh_log_file: Optional[str]) -> bool:
+    """Whether ssh exited because the ControlMaster never got the session.
+
+    Only ssh's own message tells this apart from a remote command that exited
+    255, which must not run again. So the check needs output that holds ssh's
+    stderr: the returned outputs, what the run appended to `log_path`, or the
+    `-E` log file. A run that keeps none of them is never retried.
+    """
+    returncode = result[0] if isinstance(result, tuple) else result
+    if returncode != 255:
+        return False
+    outputs = []
+    if require_outputs:
+        assert isinstance(result, tuple), result
+        outputs += [result[1], result[2]]
+    elif log_path != os.devnull:
+        outputs.append(
+            _read_file_from(log_path, log_offset, _SSH_MUX_FAILURE_LOG_BYTES))
+    if ssh_log_file is not None:
+        outputs.append(
+            _read_file_from(ssh_log_file, 0, _SSH_MUX_FAILURE_LOG_BYTES))
+    return any(_SSH_MUX_SEND_FDS_FAILED in output for output in outputs)
+
 
 def wrap_command_as_user(argv: List[str],
                          user: str,
@@ -1275,7 +1333,8 @@ class SSHCommandRunner(CommandRunner):
                          ssh_mode: SshMode,
                          port_forward: Optional[List[Tuple[int, int]]],
                          connect_timeout: Optional[int],
-                         ssh_log_file: Optional[str] = None) -> List[str]:
+                         ssh_log_file: Optional[str] = None,
+                         disable_control_master: bool = False) -> List[str]:
         ssh = ['ssh']
         if ssh_log_file is not None:
             # -E is needed to capture debug logs from the ControlMaster process
@@ -1314,7 +1373,8 @@ class SSHCommandRunner(CommandRunner):
             docker_ssh_proxy_command=docker_ssh_proxy_command,
             port=self.port,
             connect_timeout=connect_timeout,
-            disable_control_master=self.disable_control_master,
+            disable_control_master=(self.disable_control_master or
+                                    disable_control_master),
             ssh_log_file=ssh_log_file,
             disable_identities_only=self.disable_identities_only,
         ) + [f'{self.ssh_user}@{self.ip}']
@@ -1547,35 +1607,60 @@ class SSHCommandRunner(CommandRunner):
             skip_num_lines=skip_num_lines,
             source_bashrc=source_bashrc,
             run_in_background=run_in_background)
-        command = base_ssh_command + [shlex.quote(command_str)]
 
         log_dir = os.path.expanduser(os.path.dirname(log_path))
         os.makedirs(log_dir, exist_ok=True)
 
         executable = None
+        output_redirect: List[str] = []
         if not process_stream:
             if stream_logs:
-                command += [
+                output_redirect = [
                     f'| tee {log_path}',
                     # This also requires the executor to be '/bin/bash' instead
                     # of the default '/bin/sh'.
                     '; exit ${PIPESTATUS[0]}'
                 ]
             else:
-                command += [f'> {log_path}']
+                output_redirect = [f'> {log_path}']
             executable = '/bin/bash'
+        command = (base_ssh_command + [shlex.quote(command_str)] +
+                   output_redirect)
+
+        def run_ssh(command: List[str]) -> Union[int, Tuple[int, str, str]]:
+            return log_lib.run_with_log(' '.join(command),
+                                        log_path,
+                                        require_outputs=require_outputs,
+                                        stream_logs=stream_logs,
+                                        process_stream=process_stream,
+                                        shell=True,
+                                        executable=executable,
+                                        timeout=timeout,
+                                        **kwargs)
 
         try:
             try:
-                result = log_lib.run_with_log(' '.join(command),
-                                              log_path,
-                                              require_outputs=require_outputs,
-                                              stream_logs=stream_logs,
-                                              process_stream=process_stream,
-                                              shell=True,
-                                              executable=executable,
-                                              timeout=timeout,
-                                              **kwargs)
+                log_offset = _file_size(log_path)
+                result = run_ssh(command)
+                if ('ControlMaster=auto' in base_ssh_command and
+                        _ssh_mux_failed_to_start_session(
+                            result,
+                            require_outputs=require_outputs,
+                            log_path=log_path,
+                            log_offset=log_offset,
+                            ssh_log_file=ssh_log_file)):
+                    logger.debug('ssh could not hand the session to its '
+                                 'ControlMaster, so the command did not run. '
+                                 'Running it once without the ControlMaster.')
+                    command = self.ssh_base_command(
+                        ssh_mode=ssh_mode,
+                        port_forward=port_forward,
+                        connect_timeout=connect_timeout,
+                        ssh_log_file=ssh_log_file,
+                        disable_control_master=True) + [
+                            shlex.quote(command_str)
+                        ] + output_redirect
+                    result = run_ssh(command)
             except subprocess.TimeoutExpired:
                 assert timeout is not None
                 return _timed_out_result(cmd, timeout, require_outputs)
