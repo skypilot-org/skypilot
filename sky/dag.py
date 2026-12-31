@@ -193,7 +193,12 @@ class Dag:
         in_degree_condition = (all(degree <= 1 for degree in in_degrees) and
                                sum(degree == 0 for degree in in_degrees) == 1)
 
-        return out_degree_condition and in_degree_condition
+        if not (out_degree_condition and in_degree_condition):
+            return False
+
+        import networkx as nx  # pylint: disable=import-outside-toplevel
+
+        return nx.is_weakly_connected(self.graph)
 
     def validate(self,
                  skip_file_mounts: bool = False,
@@ -219,8 +224,11 @@ class Dag:
 
 class _DagContext(threading.local):
     """A thread-local stack of Dags."""
-    _current_dag: Optional[Dag] = None
-    _previous_dags: List[Dag] = []
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._current_dag: Optional[Dag] = None
+        self._previous_dags: List[Dag] = []
 
     def push_dag(self, dag: Dag):
         if self._current_dag is not None:

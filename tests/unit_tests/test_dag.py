@@ -1,4 +1,6 @@
 """Unit tests for sky.dag."""
+import threading
+
 import pytest
 
 from sky import dag as dag_lib
@@ -147,3 +149,75 @@ def test_is_chain_with_cycle(cyclic_dag):
     """
     with pytest.raises(ValueError):
         cyclic_dag.is_chain()
+
+
+def test_is_chain_disconnected_cycle():
+    """Disconnected components containing a cycle must not be treated as a chain."""
+    with dag_lib.Dag() as dag:
+        t1 = task_lib.Task()
+        t2 = task_lib.Task()
+        t3 = task_lib.Task()
+        dag.add_edge(t2, t3)
+        dag.add_edge(t3, t2)
+    assert not dag.is_chain()
+
+    with dag_lib.Dag() as dag_self_loop:
+        a = task_lib.Task()
+        b = task_lib.Task()
+        c = task_lib.Task()
+        dag_self_loop.add_edge(a, b)
+        dag_self_loop.add_edge(c, c)
+    assert not dag_self_loop.is_chain()
+
+
+def test_dag_context_thread_isolation():
+    """Nested Dag contexts in one thread must not leak across threads."""
+    nested_entered = threading.Event()
+    other_thread_exited = threading.Event()
+    errors = []
+    thread_b_after_exit = {}
+    thread_a_after_inner = {}
+
+    def worker_a():
+        try:
+            with dag_lib.Dag() as dag_a1:
+                with dag_lib.Dag() as dag_a2:
+                    assert dag_lib.get_current_dag() is dag_a2
+                    nested_entered.set()
+                    assert other_thread_exited.wait(timeout=5.0)
+                thread_a_after_inner['dag'] = dag_lib.get_current_dag()
+                thread_a_after_inner['expected'] = dag_a1
+                trailing_task = task_lib.Task(name='trailing')
+                thread_a_after_inner[
+                    'in_dag_a1'] = trailing_task in dag_a1.tasks
+            thread_a_after_inner['after_outer'] = dag_lib.get_current_dag()
+        except BaseException as exc:  # pylint: disable=broad-except
+            errors.append(exc)
+
+    def worker_b():
+        try:
+            assert nested_entered.wait(timeout=5.0)
+            with dag_lib.Dag() as dag_b:
+                assert dag_lib.get_current_dag() is dag_b
+            thread_b_after_exit['dag'] = dag_lib.get_current_dag()
+            stray_task = task_lib.Task(name='stray')
+            thread_b_after_exit['stray_task'] = stray_task
+        except BaseException as exc:  # pylint: disable=broad-except
+            errors.append(exc)
+        finally:
+            other_thread_exited.set()
+
+    t_a = threading.Thread(target=worker_a)
+    t_b = threading.Thread(target=worker_b)
+    t_a.start()
+    t_b.start()
+    t_a.join(timeout=5.0)
+    t_b.join(timeout=5.0)
+
+    assert not errors, errors
+    assert thread_b_after_exit['dag'] is None
+    assert thread_a_after_inner['dag'] is thread_a_after_inner['expected']
+    assert thread_a_after_inner['in_dag_a1'] is True
+    assert thread_a_after_inner['after_outer'] is None
+    assert (thread_b_after_exit['stray_task']
+            not in thread_a_after_inner['expected'].tasks)
