@@ -2541,6 +2541,61 @@ class TestKubernetesMakeDeployResourcesVariables(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     self._deploy_vars_with_kai(kai)
 
+    @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
+    @patch('sky.provision.kubernetes.utils.get_current_kube_config_context_name'
+          )
+    @patch('sky.provision.kubernetes.utils.get_kube_config_context_namespace')
+    @patch('sky.provision.kubernetes.utils.get_accelerator_label_keys')
+    @patch('sky.provision.kubernetes.utils.is_kubeconfig_exec_auth')
+    @patch('sky.skypilot_config.get_effective_region_config')
+    @patch('sky.skypilot_config.get_effective_workspace_region_config')
+    @patch('sky.skypilot_config.get_workspace_cloud')
+    @patch('sky.provision.kubernetes.network_utils.get_port_mode')
+    @patch('sky.catalog.get_image_id_from_tag')
+    @patch('sky.clouds.kubernetes.Kubernetes._detect_network_type')
+    def test_workload_aware_scheduling(
+            self, mock_detect_network_type, mock_get_image, mock_get_port_mode,
+            mock_get_workspace_cloud, mock_get_workspace_region_config,
+            mock_get_cloud_config_value, mock_is_exec_auth,
+            mock_get_accelerator_label_keys, mock_get_namespace,
+            mock_get_current_context, mock_get_k8s_nodes):
+        """It reaches the template, and excludes a queue."""
+        self._setup_mocks_for_pod_resource_limits_test(
+            mock_detect_network_type,
+            mock_get_image,
+            mock_get_port_mode,
+            mock_get_workspace_cloud,
+            mock_get_workspace_region_config,
+            mock_get_cloud_config_value,
+            mock_is_exec_auth,
+            mock_get_accelerator_label_keys,
+            mock_get_namespace,
+            mock_get_current_context,
+            set_pod_resource_limits_value=False)
+        was = {'enabled': True, 'topology_key': 'rack'}
+        with patch(
+                'sky.skypilot_config.'
+                'get_effective_workload_aware_scheduling_value',
+                side_effect=lambda key, **kwargs: was.get(key)), patch.object(
+                    kubernetes.Kubernetes,
+                    '_calculate_provision_timeout',
+                    return_value=1) as mock_timeout:
+            deploy_vars = self._deploy_vars_with_kai({})
+            self.assertIs(deploy_vars['k8s_workload_aware_scheduling'], True)
+            self.assertEqual(deploy_vars['k8s_workload_topology_key'], 'rack')
+            self.assertTrue(mock_timeout.call_args.args[3])
+            with self.assertRaisesRegex(ValueError, 'set only one'):
+                self._deploy_vars_with_kai({'queue': 'q'})
+            with patch('sky.skypilot_config.get_effective_queue_name',
+                       return_value='q'):
+                with self.assertRaisesRegex(ValueError, 'set only one'):
+                    self._deploy_vars_with_kai({})
+            was['enabled'] = False
+            deploy_vars = self._deploy_vars_with_kai({'queue': 'q'})
+            self.assertIs(deploy_vars['k8s_workload_aware_scheduling'], False)
+            self._deploy_vars_with_kai({})
+            self.assertFalse(mock_timeout.call_args.args[3])
+
 
 class TestKubernetesRayTemplateAptErrorHandling(unittest.TestCase):
     """Verify error-handling invariants of the apt setup in

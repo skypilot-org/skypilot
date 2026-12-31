@@ -33,6 +33,7 @@ from sky.provision.kubernetes import reads
 from sky.provision.kubernetes import registry_secret
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.provision.kubernetes import volume
+from sky.provision.kubernetes import workload_scheduling
 from sky.server import clean_env as clean_env_module
 from sky.utils import command_runner
 from sky.utils import common_utils
@@ -3099,6 +3100,19 @@ def _create_pods(region: str, cluster_name: str, cluster_name_on_cloud: str,
             'This is likely a resource leak. '
             'Use "sky down" to terminate the cluster.')
 
+    if workload_scheduling.uses_workload_scheduling(provider_config):
+        # After the pods of an earlier launch are gone: they keep its PodGroup,
+        # which has the same name, from being deleted.
+        if workload_scheduling.ensure_pod_group(
+                context,
+                namespace,
+                cluster_name_on_cloud,
+                provider_config,
+                config.node_config,
+                config.count,
+                has_live_pods=bool(running_pods)):
+            workload_scheduling.add_to_pod_spec(pod_spec, cluster_name_on_cloud)
+
     # hostNetwork port blocks, assigned per pod BEFORE the parallel dispatch
     # below. Head and workers are created concurrently, so a worker cannot read
     # the head's ports off a live head pod that may not exist yet -- but it
@@ -3927,6 +3941,9 @@ def cleanup_cluster_resources(
                            provider_config)
     if kai.uses_kai(provider_config):
         kai.delete_pod_group(context, namespace, cluster_name_on_cloud)
+    if workload_scheduling.uses_workload_scheduling(provider_config):
+        workload_scheduling.delete_pod_group(context, namespace,
+                                             cluster_name_on_cloud)
 
 
 # The probe runs as soon as ray-installation finishes in step 2 of the

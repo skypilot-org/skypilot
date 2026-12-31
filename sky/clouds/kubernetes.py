@@ -1642,6 +1642,25 @@ class Kubernetes(clouds.Cloud):
                 f'Context {context} must set kubernetes.kai.topology together '
                 'with kubernetes.kai.required_topology_level or '
                 'kubernetes.kai.preferred_topology_level.')
+        k8s_workload_aware_scheduling = bool(
+            skypilot_config.get_effective_workload_aware_scheduling_value(
+                'enabled',
+                region=context,
+                override_configs=resources.cluster_config_overrides))
+        # Ignored when not enabled, so that one context or task can opt out of
+        # settings made for all of them.
+        k8s_workload_topology_key = (
+            skypilot_config.get_effective_workload_aware_scheduling_value(
+                'topology_key',
+                region=context,
+                override_configs=resources.cluster_config_overrides))
+        if k8s_workload_aware_scheduling and (k8s_kueue_local_queue_name or
+                                              k8s_kai_queue_name):
+            raise ValueError(
+                f'Context {context} sets both '
+                'kubernetes.workload_aware_scheduling and a Kueue or KAI queue '
+                f'({k8s_kueue_local_queue_name or k8s_kai_queue_name!r}); set '
+                'only one.')
 
         # Check DWS configuration for GKE.
         (enable_flex_start, enable_flex_start_queued_provisioning,
@@ -1672,7 +1691,8 @@ class Kubernetes(clouds.Cloud):
         # We use a linear scaling formula to determine the timeout based on the
         # number of nodes.
         is_using_queueing = (k8s_kueue_local_queue_name is not None or
-                             k8s_kai_queue_name is not None)
+                             k8s_kai_queue_name is not None or
+                             k8s_workload_aware_scheduling)
         # auto_mounts volumes are injected later, in write_cluster_config(), so
         # they never reach volume_mounts. Resolve them here as well, or an
         # auto-mounted ReadWriteMany volume would be held to the base timeout
@@ -1925,6 +1945,8 @@ class Kubernetes(clouds.Cloud):
             'k8s_kai_required_topology_level': k8s_kai_required_level,
             'k8s_kai_preferred_topology_level': k8s_kai_preferred_level,
             'k8s_kai_scheduler_name': kai.SCHEDULER_NAME,
+            'k8s_workload_aware_scheduling': k8s_workload_aware_scheduling,
+            'k8s_workload_topology_key': k8s_workload_topology_key,
             # Namespace to run the fusermount-server daemonset in
             'k8s_skypilot_system_namespace': _SKYPILOT_SYSTEM_NAMESPACE,
             'k8s_fusermount_shared_dir': kubernetes_fuse.FUSERMOUNT_SHARED_DIR,

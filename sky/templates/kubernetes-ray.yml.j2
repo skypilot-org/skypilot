@@ -70,6 +70,14 @@ provider:
     {% endif %}
     {% endif %}
 
+    {% if k8s_workload_aware_scheduling %}
+    # The provisioner puts the pods in a scheduling.k8s.io PodGroup.
+    workload_aware_scheduling: true
+    {% if k8s_workload_topology_key %}
+    workload_topology_key: {{ k8s_workload_topology_key | sky_yaml_scalar }}
+    {% endif %}
+    {% endif %}
+
     # Namespace used to host SkyPilot system components, such as fuse device
     # manager.
     skypilot_system_namespace: {{k8s_skypilot_system_namespace}}
@@ -485,9 +493,9 @@ available_node_types:
         serviceAccountName: {{k8s_service_account_name}}
         {% if k8s_kai_queue_name %}
         schedulerName: {{k8s_kai_scheduler_name}}
-        {% if priority_class is not none %}
-        priorityClassName: {{priority_class}}
         {% endif %}
+        {% if (k8s_kai_queue_name or k8s_workload_aware_scheduling) and priority_class is not none %}
+        priorityClassName: {{priority_class}}
         {% endif %}
         automountServiceAccountToken: {{k8s_automount_sa_token}}
         restartPolicy: {{ "Always" if high_availability else "Never" }}

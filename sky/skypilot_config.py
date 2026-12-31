@@ -1948,6 +1948,27 @@ def get_effective_kai_value(
                                               override_configs=override_configs)
 
 
+def get_effective_workload_aware_scheduling_value(
+        key: Literal['enabled', 'topology_key'],
+        region: Optional[str] = None,
+        workspace: Optional[str] = None,
+        override_configs: Optional[Dict[str, Any]] = None) -> Optional[Any]:
+    """Returns a ``kubernetes.workload_aware_scheduling.<key>`` value, or None.
+
+    Resolved with the same scope precedence as :func:`get_effective_queue_name`
+    (workspace over global, context over cloud), with ``override_configs`` (a
+    task's ``config`` block) merged in at every scope.
+    """
+    return _get_effective_scoped_config_value(cloud='kubernetes',
+                                              property_keys=[
+                                                  ('workload_aware_scheduling',
+                                                   key)
+                                              ],
+                                              region=region,
+                                              workspace=workspace,
+                                              override_configs=override_configs)
+
+
 def get_effective_namespace(
         cloud: str,
         region: Optional[str] = None,
@@ -1982,7 +2003,7 @@ def register_queue_name_key(key: Tuple[str, ...]) -> None:
 
 @contextlib.contextmanager
 def remove_queue_name_from_config() -> Iterator[None]:
-    """Removes the local_queue_name and the KAI config from the config."""
+    """Removes the queue names and gang scheduling config from the config."""
     config = to_dict()
 
     def pop_if_set(keys: Tuple[str, ...]) -> None:
@@ -1997,6 +2018,7 @@ def remove_queue_name_from_config() -> Iterator[None]:
                 config.pop_nested(keys + queue_key, None)
         # The whole block: its other keys are rejected without a KAI queue.
         config.pop_nested(keys + ('kai',), None)
+        config.pop_nested(keys + ('workload_aware_scheduling',), None)
 
     def remove_from_context_configs(keys: Tuple[str, ...]) -> None:
         for context_name, _ in config.get_nested((*keys, 'context_configs'),

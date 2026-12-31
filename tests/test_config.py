@@ -1935,6 +1935,33 @@ def test_get_effective_queue_name(monkeypatch, tmp_path) -> None:
         workspace='workspaceA') == 'workspaceA-queue-via-quota'
 
 
+def test_get_effective_workload_aware_scheduling_value(monkeypatch,
+                                                       tmp_path) -> None:
+    """A context, or a task, can opt out of a setting for all contexts."""
+    with open(tmp_path / 'was.yaml', 'w', encoding='utf-8') as f:
+        f.write(
+            textwrap.dedent("""\
+        kubernetes:
+            workload_aware_scheduling:
+                enabled: true
+                topology_key: rack
+            context_configs:
+                ctx1:
+                    workload_aware_scheduling:
+                        enabled: false
+        """))
+    monkeypatch.setenv(skypilot_config.ENV_VAR_GLOBAL_CONFIG,
+                       tmp_path / 'was.yaml')
+    skypilot_config.reload_config()
+
+    get = skypilot_config.get_effective_workload_aware_scheduling_value
+    assert get('enabled', region='ctx1') is False
+    assert get('enabled', region='ctx2') is True
+    assert get('topology_key', region='ctx2') == 'rack'
+    opt_out = {'kubernetes': {'workload_aware_scheduling': {'enabled': False}}}
+    assert get('enabled', region='ctx2', override_configs=opt_out) is False
+
+
 def test_get_effective_kai_value(monkeypatch, tmp_path) -> None:
     """`kubernetes.kai` resolves workspace > global, context > cloud."""
     with open(tmp_path / 'kai.yaml', 'w', encoding='utf-8') as f:
@@ -2460,15 +2487,16 @@ class TestRemoveQueueNameFromConfig:
                     assert current.get_nested(keys, 'NOT_SET') == 'NOT_SET', (
                         f'Expected {keys} to be removed')
 
-    def test_removes_kai_config(self):
-        """Controllers stay out of KAI queues, at every scope."""
-        kai = {'queue': 'q', 'preemptibility': 'preemptible'}
+    @pytest.mark.parametrize('block', ['kai', 'workload_aware_scheduling'])
+    def test_removes_gang_scheduling_config(self, block):
+        """Controllers are not gang scheduled, at every scope."""
+        value = {'key': 'value'}
         cfg = _make_config({
             'kubernetes': {
-                'kai': kai,
+                block: value,
                 'context_configs': {
                     'ctx1': {
-                        'kai': kai,
+                        block: value,
                         'namespace': 'ns1'
                     }
                 }
@@ -2476,10 +2504,10 @@ class TestRemoveQueueNameFromConfig:
             'workspaces': {
                 'ws1': {
                     'kubernetes': {
-                        'kai': kai,
+                        block: value,
                         'context_configs': {
                             'ctx2': {
-                                'kai': kai
+                                block: value
                             }
                         }
                     }
@@ -2490,11 +2518,11 @@ class TestRemoveQueueNameFromConfig:
             with skypilot_config.remove_queue_name_from_config():
                 current = skypilot_config.to_dict()
                 for keys in [
-                    ('kubernetes', 'kai'),
-                    ('kubernetes', 'context_configs', 'ctx1', 'kai'),
-                    ('workspaces', 'ws1', 'kubernetes', 'kai'),
+                    ('kubernetes', block),
+                    ('kubernetes', 'context_configs', 'ctx1', block),
+                    ('workspaces', 'ws1', 'kubernetes', block),
                     ('workspaces', 'ws1', 'kubernetes', 'context_configs',
-                     'ctx2', 'kai'),
+                     'ctx2', block),
                 ]:
                     assert current.get_nested(keys, 'NOT_SET') == 'NOT_SET', (
                         f'Expected {keys} to be removed')
