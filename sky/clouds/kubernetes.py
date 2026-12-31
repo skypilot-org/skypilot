@@ -16,6 +16,7 @@ import colorama
 from sky import catalog
 from sky import clouds
 from sky import exceptions
+from sky import global_user_state
 from sky import sky_logging
 from sky import skypilot_config
 from sky.adaptors import kubernetes
@@ -627,6 +628,7 @@ class Kubernetes(clouds.Cloud):
             cls.check_resources_no_fixed_service_account(resources)
         for resources in task.resources:
             cls._refuse_cross_layer_rw_mounts(resources)
+        cls._refuse_restricted_references(task)
         errors = []
         for resources in task.resources:
             try:
@@ -637,6 +639,55 @@ class Kubernetes(clouds.Cloud):
             return
         if errors:
             raise errors[0]
+
+    @classmethod
+    def _can_only_land_on_kubernetes(cls,
+                                     cloud: Optional[clouds.Cloud]) -> bool:
+        """Whether resources pinned to `cloud` (None: not pinned) can land on
+        Kubernetes only. SSH node pools do not count as Kubernetes."""
+        candidates = [cloud] if cloud is not None else (
+            global_user_state.get_cached_enabled_clouds(
+                clouds.CloudCapability.COMPUTE,
+                skypilot_config.get_active_workspace()))
+        return bool(candidates) and all(
+            isinstance(candidate, Kubernetes) and
+            not isinstance(candidate, clouds.SSH) for candidate in candidates)
+
+    @classmethod
+    def _refuse_restricted_references(cls, task: 'task_lib.Task') -> None:
+        """Raises if every context the task may land on refuses a reference in
+        its pod_config (`kubernetes.restrict_task_references`).
+
+        A task that may land on another cloud, or on a context that allows its
+        references, is left to the launch, which fails over to it.
+        """
+        error: Optional[exceptions.InvalidSkyPilotConfigError] = None
+        for resources in task.resources:
+            if not cls._can_only_land_on_kubernetes(resources.cloud):
+                return
+            if resources.region is not None:
+                contexts = [resources.region]
+            else:
+                try:
+                    contexts = list(cls.existing_allowed_contexts())
+                except Exception:  # pylint: disable=broad-except
+                    return  # The launch reports it.
+            for context in contexts:
+                pod_config = config_utils.get_cloud_config_value_from_dict(
+                    dict_config=resources.cluster_config_overrides,
+                    cloud='kubernetes',
+                    region=context,
+                    keys=('pod_config',),
+                    default_value={})
+                try:
+                    kubernetes_utils.check_task_pod_config_references(
+                        pod_config, 'kubernetes', context)
+                except exceptions.InvalidSkyPilotConfigError as e:
+                    error = error or e
+                    continue
+                return
+        if error is not None:
+            raise error
 
     @classmethod
     def _refuse_cross_layer_rw_mounts(

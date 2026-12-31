@@ -16,8 +16,8 @@ import subprocess
 import threading
 import time
 import typing
-from typing import (Any, Callable, Dict, FrozenSet, Iterable, List, Literal,
-                    Optional, Set, Tuple, Union)
+from typing import (Any, Callable, Dict, FrozenSet, Iterable, Iterator, List,
+                    Literal, Optional, Set, Tuple, Union)
 
 from sky import clouds
 from sky import exceptions
@@ -6076,7 +6076,7 @@ def check_request_pod_config_no_escalation(context: Optional[str]) -> None:
     request and is read as the controller's server config, so the launch-time
     diff in ``resolve_effective_pod_config`` cannot tell the layers apart
     there. This runs on the main API server, where they are still distinct
-    (GHSA-4p22).
+    (GHSA-4p22). It also checks the references an admin restricts.
     """
     effective = skypilot_config.get_effective_region_config(
         cloud='kubernetes',
@@ -6087,6 +6087,288 @@ def check_request_pod_config_no_escalation(context: Optional[str]) -> None:
         cloud='kubernetes', keys=('pod_config',), region=context) or {}
     check_client_pod_config_no_escalation(
         effective, server, get_task_escalation_allowlist('kubernetes', context))
+    check_client_pod_config_references(effective, server, 'kubernetes', context)
+
+
+@dataclasses.dataclass(frozen=True)
+class TaskReferenceRestriction:
+    """The existing objects a task's pod_config may reference.
+
+    Set by an admin through ``kubernetes.restrict_task_references``. Each field
+    holds the allowed names (a trailing ``*`` matches a prefix), or ``None``
+    when that kind is not restricted.
+    """
+    secrets: Optional[Tuple[str, ...]] = None
+    config_maps: Optional[Tuple[str, ...]] = None
+    persistent_volume_claims: Optional[Tuple[str, ...]] = None
+
+    @classmethod
+    def from_config(cls, raw: Any) -> 'TaskReferenceRestriction':
+        """Parses the ``kubernetes.restrict_task_references`` config value."""
+        if raw is None:
+            return cls()
+        if not isinstance(raw, dict):
+            raise ValueError(f'Invalid restrict_task_references value: {raw!r}')
+        kinds = [field.name for field in dataclasses.fields(cls)]
+        return cls(**{
+            kind: tuple(raw[kind])
+            for kind in kinds
+            if raw.get(kind) is not None
+        })
+
+    @property
+    def active(self) -> bool:
+        return self != TaskReferenceRestriction()
+
+    def allows(self, kind: str, name: Any) -> bool:
+        allowed = getattr(self, kind)
+        if allowed is None:
+            return True
+        # A reference without a name may complete one from another config
+        # layer, e.g. pick another key of an admin's Secret.
+        if not isinstance(name, str) or not name:
+            return False
+        return any(
+            name.startswith(entry[:-1]) if entry.endswith('*') else name ==
+            entry for entry in allowed)
+
+    def describe(self) -> str:
+        kinds = []
+        for field in dataclasses.fields(self):
+            allowed = getattr(self, field.name)
+            if allowed is not None:
+                kinds.append(f'{field.name}: {", ".join(allowed) or "none"}')
+        return '; '.join(kinds)
+
+
+def get_task_reference_restriction(
+        cloud_str: str, context: Optional[str]) -> TaskReferenceRestriction:
+    """The admin's restriction on the objects a task's pod_config references.
+
+    Read like :func:`get_task_escalation_allowlist`: from the API server's own
+    current config, for Kubernetes only, with a context's names appended to the
+    global ones.
+    """
+    if cloud_str != 'kubernetes':
+        return TaskReferenceRestriction()
+    raw = skypilot_config.get_current_server_region_config(
+        cloud=cloud_str, keys=('restrict_task_references',), region=context)
+    return TaskReferenceRestriction.from_config(raw)
+
+
+# Volume sources that cannot reference a Secret, ConfigMap or PVC.
+_VOLUME_SOURCES_WITHOUT_REFERENCES = frozenset({
+    'awsElasticBlockStore',
+    'azureDisk',
+    'downwardAPI',
+    'emptyDir',
+    'fc',
+    'gcePersistentDisk',
+    'gitRepo',
+    'glusterfs',
+    'hostPath',
+    'image',
+    'nfs',
+    'photonPersistentDisk',
+    'portworxVolume',
+    'quobyte',
+    'flocker',
+    'vsphereVolume',
+})
+# Volume sources that name a Secret in this field: a dict with a `name`, or the
+# name itself.
+_VOLUME_SOURCE_SECRET_FIELDS = {
+    'azureFile': 'secretName',
+    'cephfs': 'secretRef',
+    'cinder': 'secretRef',
+    'csi': 'nodePublishSecretRef',
+    'flexVolume': 'secretRef',
+    'iscsi': 'secretRef',
+    'rbd': 'secretRef',
+    'scaleIO': 'secretRef',
+    'storageos': 'secretRef',
+}
+_PROJECTED_SOURCES_WITHOUT_REFERENCES = frozenset({
+    'clusterTrustBundle',
+    'downwardAPI',
+    'podCertificate',
+    'serviceAccountToken',
+})
+
+
+def _as_dict(value: Any) -> Dict[Any, Any]:
+    # A malformed value is reported by check_pod_config().
+    return value if isinstance(value, dict) else {}
+
+
+def _volume_references(
+        volume: Dict[str, Any]) -> Iterator[Tuple[Optional[str], Any, str]]:
+    """Yields (kind, name, description) for each object a volume references.
+
+    The kind is None for a source this function does not know: it may reference
+    anything.
+    """
+    for source, value in volume.items():
+        if source == 'name' or source in _VOLUME_SOURCES_WITHOUT_REFERENCES:
+            continue
+        body = _as_dict(value)
+        # The description has the whole reference, so that a change to an
+        # admin's own reference (e.g. another key) counts as a new one.
+        described = f'{source}={value!r}'
+        if source == 'secret':
+            yield 'secrets', body.get('secretName'), described
+        elif source == 'configMap':
+            yield 'config_maps', body.get('name'), described
+        elif source == 'persistentVolumeClaim':
+            yield 'persistent_volume_claims', body.get('claimName'), described
+        elif source == 'projected':
+            for projection in body.get('sources') or []:
+                if not isinstance(projection, dict):
+                    continue
+                for key, item in projection.items():
+                    if key in _PROJECTED_SOURCES_WITHOUT_REFERENCES:
+                        continue
+                    kind = {
+                        'secret': 'secrets',
+                        'configMap': 'config_maps'
+                    }.get(key)
+                    name = _as_dict(item).get('name')
+                    yield kind, name, f'projected.{key}={item!r}'
+        elif source == 'ephemeral':
+            template = _as_dict(body.get('volumeClaimTemplate'))
+            claim = _as_dict(template.get('spec'))
+            for key in ('dataSource', 'dataSourceRef'):
+                origin = claim.get(key)
+                if not origin:
+                    continue
+                # A new volume filled from another one exposes that one's
+                # data. Only a PVC can be allowed by name.
+                origin_dict = _as_dict(origin)
+                is_pvc = origin_dict.get('kind') == 'PersistentVolumeClaim'
+                name = origin_dict.get('name') if is_pvc else None
+                yield ('persistent_volume_claims', name,
+                       f'ephemeral.{key}={origin!r}')
+        elif source in _VOLUME_SOURCE_SECRET_FIELDS:
+            ref = body.get(_VOLUME_SOURCE_SECRET_FIELDS[source])
+            if ref is not None:
+                name = ref.get('name') if isinstance(ref, dict) else ref
+                yield 'secrets', name, described
+            # Some CSI drivers take the Secret's name as an attribute.
+            for key, attribute in _as_dict(
+                    body.get('volumeAttributes')).items():
+                if str(key).lower().endswith('secretname'):
+                    yield 'secrets', attribute, described
+        else:
+            yield None, None, described
+
+
+def _container_references(
+        container: Dict[str, Any]) -> Iterator[Tuple[str, Any, str]]:
+    """Yields (kind, name, description) for each object a container's
+    environment references."""
+    for env in container.get('env') or []:
+        if not isinstance(env, dict):
+            continue
+        value_from = _as_dict(env.get('valueFrom'))
+        for key, kind in (('secretKeyRef', 'secrets'), ('configMapKeyRef',
+                                                        'config_maps')):
+            if key in value_from:
+                ref = value_from[key]
+                name = _as_dict(ref).get('name')
+                yield kind, name, f'env[{env.get("name")}].{key}={ref!r}'
+    for env_from in container.get('envFrom') or []:
+        if not isinstance(env_from, dict):
+            continue
+        for key, kind in (('secretRef', 'secrets'), ('configMapRef',
+                                                     'config_maps')):
+            if key in env_from:
+                ref = env_from[key]
+                name = _as_dict(ref).get('name')
+                yield kind, name, f'envFrom.{key}={ref!r}'
+
+
+def task_pod_config_reference_violations(
+        pod_config: Dict[str, Any],
+        restriction: TaskReferenceRestriction) -> List[str]:
+    """The references in a ``pod_config``'s spec that an admin did not allow.
+
+    ``imagePullSecrets`` is not included: only the kubelet reads those Secrets,
+    not the pod.
+    """
+    if not restriction.active:
+        return []
+    spec = (pod_config or {}).get('spec') or {}
+    if not isinstance(spec, dict):
+        return []
+    violations = []
+    for volume in spec.get('volumes') or []:
+        if not isinstance(volume, dict):
+            continue
+        for kind, name, described in _volume_references(volume):
+            if kind is None or not restriction.allows(kind, name):
+                violations.append(f'pod_config.spec.volumes'
+                                  f'[{volume.get("name")}].{described}')
+    for containers in ('containers', 'initContainers', 'ephemeralContainers'):
+        for container in spec.get(containers) or []:
+            if not isinstance(container, dict):
+                continue
+            for kind, name, described in _container_references(container):
+                if not restriction.allows(kind, name):
+                    violations.append(f'pod_config.spec.{containers}'
+                                      f'[{container.get("name")}].{described}')
+    return violations
+
+
+def _raise_for_references(source: str, violations: List[str],
+                          restriction: TaskReferenceRestriction,
+                          context: Optional[str]) -> None:
+    where = f' on context {context!r}' if context is not None else ''
+    raise exceptions.InvalidSkyPilotConfigError(
+        f'{source} references objects that are not allowed{where}: '
+        f'{", ".join(violations)}. Allowed names: {restriction.describe()}. '
+        'Remove the references, or ask an admin to add the names to '
+        '`kubernetes.restrict_task_references` in the API server\'s config.')
+
+
+def check_task_pod_config_references(task_pod_config: Dict[str,
+                                                           Any], cloud_str: str,
+                                     context: Optional[str]) -> None:
+    """Rejects references in a task's pod_config that an admin did not allow.
+
+    Raises:
+        exceptions.InvalidSkyPilotConfigError: if there is one.
+    """
+    restriction = get_task_reference_restriction(cloud_str, context)
+    violations = task_pod_config_reference_violations(task_pod_config,
+                                                      restriction)
+    if violations:
+        _raise_for_references('The task config.kubernetes.pod_config',
+                              violations, restriction, context)
+
+
+def check_client_pod_config_references(effective_pod_config: Dict[str, Any],
+                                       server_pod_config: Dict[str, Any],
+                                       cloud_str: str,
+                                       context: Optional[str]) -> None:
+    """Rejects references that a requester's config added to the server's own
+    pod_config and that an admin did not allow.
+
+    See ``check_client_pod_config_no_escalation`` for the two layers.
+
+    Raises:
+        exceptions.InvalidSkyPilotConfigError: if there is one.
+    """
+    restriction = get_task_reference_restriction(cloud_str, context)
+    server_violations = set(
+        task_pod_config_reference_violations(server_pod_config, restriction))
+    extra = [
+        violation for violation in task_pod_config_reference_violations(
+            effective_pod_config, restriction)
+        if violation not in server_violations
+    ]
+    if extra:
+        _raise_for_references('Your SkyPilot config\'s kubernetes.pod_config',
+                              extra, restriction, context)
 
 
 def resolve_effective_pod_config(
@@ -6127,6 +6409,8 @@ def resolve_effective_pod_config(
     allowlist = get_task_escalation_allowlist(cloud_str, context_str)
     check_client_pod_config_no_escalation(kubernetes_config, server_pod_config,
                                           allowlist)
+    check_client_pod_config_references(kubernetes_config, server_pod_config,
+                                       cloud_str, context_str)
     override_pod_config = config_utils.get_cloud_config_value_from_dict(
         dict_config=cluster_config_overrides,
         cloud=cloud_str,
@@ -6137,6 +6421,8 @@ def resolve_effective_pod_config(
     # before folding it into the pod the API server creates with its own
     # credentials (GHSA-4p22).
     check_task_pod_config_no_escalation(override_pod_config, allowlist)
+    check_task_pod_config_references(override_pod_config, cloud_str,
+                                     context_str)
     config_utils.merge_k8s_configs(kubernetes_config, override_pod_config)
     return kubernetes_config
 

@@ -766,6 +766,9 @@ SKIPPED_CLIENT_OVERRIDE_KEYS: List[Tuple[str, ...]] = [
     # task-config validation rejects by default. Opting a context in is the
     # administrator's decision, so a client config must not set it.
     ('kubernetes', 'allow_task_escalations'),
+    # Restricts the Secrets, ConfigMaps and PVCs a task's pod_config may
+    # reference, so a client config must not loosen it.
+    ('kubernetes', 'restrict_task_references'),
     # Whether the jobs controller can reach the public addresses its network
     # check uses depends on the server's network, so the server sets it.
     ('jobs', 'status_check', 'network_check'),
@@ -799,6 +802,9 @@ REMOTE_SKIPPED_CLIENT_OVERRIDE_KUBERNETES_CONTEXT_KEYS: List[str] = [
     # A context's label is the same for every user of the API server, and the
     # server resolves it in places that never see the client's config.
     'display_name',
+    # The per-context form of ('kubernetes', 'restrict_task_references') in
+    # SKIPPED_CLIENT_OVERRIDE_KEYS.
+    'restrict_task_references',
 ]
 
 # Constants for Azure blob storage

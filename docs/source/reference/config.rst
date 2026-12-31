@@ -2332,6 +2332,55 @@ submit-time config predates the opt-in still picks it up on its next
 retry; a jobs controller running on its own cluster cannot read the main
 server's config, so jobs there need a resubmit after the opt-in.
 
+.. _config-yaml-kubernetes-restrict-task-references:
+
+``kubernetes.restrict_task_references``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The existing Secrets, ConfigMaps and PersistentVolumeClaims that a
+:ref:`pod_config <config-yaml-kubernetes-pod-config>` in a task or in a user's
+own config may reference (optional, default: not restricted).
+
+This key is read from the API server's own config only: a task or a client
+config cannot set it. It applies to every user, admins included.
+
+.. code-block:: yaml
+
+   kubernetes:
+     restrict_task_references:
+       # Only these names. A trailing * matches a prefix.
+       secrets:
+         - wandb-token
+         - train-*
+       # An empty list allows none.
+       config_maps: []
+       # A kind that is not listed is not restricted.
+       # persistent_volume_claims:
+       #   - shared-datasets
+
+When a kind is restricted:
+
+- Environment variables, volumes and projected volumes are checked, in every
+  container. ``imagePullSecrets`` is not, because only the node reads those
+  Secrets.
+- A volume type that SkyPilot does not know is refused, since it may reference
+  anything.
+- References in the API server's own ``pod_config`` are always allowed.
+- ``sky launch`` is refused at launch. A managed job or a service is refused
+  when it is submitted, if it can only run on Kubernetes and no context it may
+  run on allows its references. References in a user's own config must be allowed on
+  every context.
+
+It can also be set for a single context through ``context_configs``. Names from
+a context are added to the global ones.
+
+.. note::
+
+   Set :ref:`remote_identity <config-yaml-kubernetes-remote-identity>` to
+   ``NONE``, or to a service account that cannot read these objects. With the
+   default ``SERVICE_ACCOUNT``, a task can read every Secret and ConfigMap in
+   its namespace through the Kubernetes API, whatever its ``pod_config`` says.
+
 .. _config-yaml-kubernetes-kueue:
 
 ``kubernetes.kueue``

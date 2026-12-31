@@ -106,11 +106,14 @@ A volume belongs to the :ref:`workspace <workspaces>` that was active when it wa
    Kubernetes cluster is not checked. To isolate workspaces' storage, give each
    workspace its own Kubernetes namespace.
 
-   ``kubernetes.pod_config`` from a task or a client config is applied as is,
-   including ``hostPath`` volumes, ``privileged`` and ``hostPID``. A restricted
-   :ref:`remote_identity <config-yaml-kubernetes-remote-identity>` limits what
-   the pods can do through the Kubernetes API, not their access to the node. To
-   restrict pod specs, use a cluster-side policy such as
+   ``kubernetes.pod_config`` from a task or a client config cannot use
+   ``hostPath`` volumes, ``privileged`` or ``hostPID``, unless an admin permits
+   it through :ref:`allow_task_escalations
+   <config-yaml-kubernetes-allow-task-escalations>` where that is possible. An
+   admin can also limit the PVCs, Secrets and ConfigMaps it may reference
+   through :ref:`restrict_task_references
+   <config-yaml-kubernetes-restrict-task-references>`. To restrict pod specs
+   further, use a cluster-side policy such as
    `Pod Security Admission <https://kubernetes.io/docs/concepts/security/pod-security-admission/>`_
    or Kyverno on the namespaces SkyPilot uses.
 

@@ -2146,6 +2146,23 @@ _CONTEXT_CONFIG_SCHEMA_KUBERNETES = {
             },
         },
     },
+    'restrict_task_references': {
+        # Admin restriction (API server's own config only) on the existing
+        # objects that task-supplied kubernetes.pod_config may reference. A
+        # kind that is not listed stays unrestricted.
+        'type': 'object',
+        'additionalProperties': False,
+        'properties': {
+            kind: {
+                'type': 'array',
+                'items': {
+                    'type': 'string',
+                    # A name, or a prefix followed by `*`.
+                    'pattern': r'^([^*\s]+\*?|\*)$',
+                },
+            } for kind in ('secrets', 'config_maps', 'persistent_volume_claims')
+        },
+    },
 }
 
 # Seconds between Slurm scheduler queries while waiting for an allocation.
