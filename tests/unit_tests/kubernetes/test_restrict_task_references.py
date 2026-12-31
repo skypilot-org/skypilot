@@ -290,6 +290,21 @@ def test_a_source_that_no_name_can_allow_is_refused(pod_config):
     _env({'secretKeyRef': 'x'}),
     {
         'spec': {
+            'volumes': 5,
+            'containers': [{
+                'env': 5,
+                'envFrom': 5
+            }],
+            'initContainers': 5
+        }
+    },
+    _volume(projected={'sources': 5}),
+    _volume(csi={'volumeAttributes': {
+        1: 'x',
+        'a': 'y'
+    }}),
+    {
+        'spec': {
             'volumes': ['x'],
             'containers': ['x', {
                 'env': ['x'],
@@ -347,59 +362,83 @@ class TestLaunch:
         with pytest.raises(_REFUSED):
             self._resolve(_volume(secret={'items': [{'key': 'b'}]}))
 
-    @pytest.mark.parametrize('own,task', [
-        ({
-            'azureFile': {
-                'secretName': 'admin',
-                'shareName': 'a'
-            }
-        }, {
-            'azureFile': {
-                'shareName': 'b'
-            }
-        }),
-        ({
-            'cephfs': {
-                'secretRef': {
-                    'name': 'admin'
-                },
-                'path': '/a'
-            }
-        }, {
-            'cephfs': {
-                'path': '/b'
-            }
-        }),
-        ({
-            'rbd': {
-                'secretRef': {
-                    'name': 'admin'
-                },
-                'image': 'a'
-            }
-        }, {
-            'rbd': {
-                'image': 'b'
-            }
-        }),
-        ({
-            'csi': {
-                'nodePublishSecretRef': {
-                    'name': 'admin'
-                },
-                'volumeAttributes': {
-                    'share': 'a'
+    @pytest.mark.parametrize(
+        'own,task', [
+            ({
+                'azureFile': {
+                    'secretName': 'admin',
+                    'shareName': 'a'
                 }
-            }
-        }, {
-            'csi': {
-                'volumeAttributes': {
-                    'share': 'b'
+            }, {
+                'azureFile': {
+                    'shareName': 'b'
                 }
-            }
-        }),
-    ],
-                             ids=['azureFile', 'cephfs', 'rbd', 'csi'])
+            }),
+            ({
+                'cephfs': {
+                    'secretRef': {
+                        'name': 'admin'
+                    },
+                    'path': '/a'
+                }
+            }, {
+                'cephfs': {
+                    'path': '/b'
+                }
+            }),
+            ({
+                'rbd': {
+                    'secretRef': {
+                        'name': 'admin'
+                    },
+                    'image': 'a'
+                }
+            }, {
+                'rbd': {
+                    'image': 'b'
+                }
+            }),
+            ({
+                'csi': {
+                    'nodePublishSecretRef': {
+                        'name': 'admin'
+                    },
+                    'volumeAttributes': {
+                        'share': 'a'
+                    }
+                }
+            }, {
+                'csi': {
+                    'volumeAttributes': {
+                        'share': 'b'
+                    }
+                }
+            }),
+            ({
+                'projected': {
+                    'sources': [{
+                        'secret': {
+                            'name': 'admin',
+                            'items': [{
+                                'key': 'a'
+                            }]
+                        }
+                    }]
+                }
+            }, {
+                'projected': {
+                    'sources': [{
+                        'secret': {
+                            'name': 'admin',
+                            'items': [{
+                                'key': 'b'
+                            }]
+                        }
+                    }]
+                }
+            }),
+        ],
+        ids=['azureFile', 'cephfs', 'rbd', 'csi', 'projected'])
     def test_a_task_cannot_redirect_an_admins_volume(self, server_config, own,
                                                      task):
         server_config(
@@ -407,6 +446,63 @@ class TestLaunch:
                  restrict_task_references={'secrets': []}))
         with pytest.raises(_REFUSED, match='The task config'):
             self._resolve(_volume(**task))
+
+    @pytest.mark.parametrize('own,task', [
+        (_env_from({'secretRef': {
+            'name': 'admin'
+        }}), _env_from({'secretRef': {
+            'name': 'other'
+        }})),
+        *[(_volume(ephemeral={'volumeClaimTemplate': {
+            'spec': {
+                key: old
+            }
+        }}), _volume(ephemeral={'volumeClaimTemplate': {
+            'spec': {
+                key: new
+            }
+        }})) for key, old, new in (('volumeName', 'a', 'b'), ('selector', {
+            'matchLabels': {
+                'a': 'a'
+            }
+        }, {
+            'matchLabels': {
+                'a': 'b'
+            }
+        }), ('dataSource', {
+            'kind': 'VolumeSnapshot',
+            'name': 'a'
+        }, {
+            'name': 'b'
+        }))],
+    ],
+                             ids=['envFrom', 'volumeName', 'selector', 'clone'])
+    def test_a_task_cannot_replace_an_admins_reference(self, server_config, own,
+                                                       task):
+        server_config(
+            _k8s(pod_config=own,
+                 restrict_task_references={kind: [] for kind in _KINDS}))
+        self._resolve(own)
+        with pytest.raises(_REFUSED, match='The task config'):
+            self._resolve(task)
+
+    def test_the_order_of_keys_does_not_matter(self, server_config):
+        own = _volume(csi={
+            'driver': 'd',
+            'nodePublishSecretRef': {
+                'name': 'x'
+            }
+        })
+        reordered = _volume(csi={
+            'nodePublishSecretRef': {
+                'name': 'x'
+            },
+            'driver': 'd'
+        })
+        server_config(
+            _k8s(pod_config=own, restrict_task_references={'secrets': []}))
+        with self._with_client(reordered, own):
+            self._resolve()
 
     def test_a_task_cannot_read_another_key_of_an_admins_env(
             self, server_config):

@@ -6202,14 +6202,18 @@ def _as_dict(value: Any) -> Dict[Any, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _without_repeats(value: Any) -> Any:
-    """``value`` without repeated list items, at every level."""
+def _as_list(value: Any) -> List[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _normalized(value: Any) -> Any:
+    """``value`` with sorted keys and no repeated list items, at every level."""
     if isinstance(value, dict):
-        return {k: _without_repeats(v) for k, v in value.items()}
+        return {k: _normalized(value[k]) for k in sorted(value, key=repr)}
     if not isinstance(value, list):
         return value
     items: List[Any] = []
-    for item in map(_without_repeats, value):
+    for item in map(_normalized, value):
         if item not in items:
             items.append(item)
     return items
@@ -6237,7 +6241,7 @@ def _volume_references(
         elif source == 'persistentVolumeClaim':
             yield 'persistent_volume_claims', body.get('claimName'), described
         elif source == 'projected':
-            for projection in body.get('sources') or []:
+            for projection in _as_list(body.get('sources')):
                 if not isinstance(projection, dict):
                     continue
                 for key, item in projection.items():
@@ -6293,7 +6297,7 @@ def _container_references(
         container: Dict[str, Any]) -> Iterator[Tuple[str, Any, str]]:
     """Yields (kind, name, description) for each object a container's
     environment references."""
-    for env in container.get('env') or []:
+    for env in _as_list(container.get('env')):
         if not isinstance(env, dict):
             continue
         value_from = _as_dict(env.get('valueFrom'))
@@ -6303,7 +6307,7 @@ def _container_references(
             if ref is not None:
                 name = _as_dict(ref).get('name')
                 yield kind, name, f'env[{env.get("name")}].{key}={ref!r}'
-    for env_from in container.get('envFrom') or []:
+    for env_from in _as_list(container.get('envFrom')):
         if not isinstance(env_from, dict):
             continue
         for key, kind in (('secretRef', 'secrets'), ('configMapRef',
@@ -6329,9 +6333,9 @@ def task_pod_config_reference_violations(
         return []
     # Merging a config over itself, as a launch from a consolidated controller
     # does, repeats the items of plain lists. That is not a new reference.
-    spec = _without_repeats(spec)
+    spec = _normalized(spec)
     violations = []
-    for volume in spec.get('volumes') or []:
+    for volume in _as_list(spec.get('volumes')):
         if not isinstance(volume, dict):
             continue
         for kind, name, described in _volume_references(volume):
@@ -6339,7 +6343,7 @@ def task_pod_config_reference_violations(
                 violations.append(f'pod_config.spec.volumes'
                                   f'[{volume.get("name")}].{described}')
     for containers in ('containers', 'initContainers', 'ephemeralContainers'):
-        for container in spec.get(containers) or []:
+        for container in _as_list(spec.get(containers)):
             if not isinstance(container, dict):
                 continue
             for kind, name, described in _container_references(container):

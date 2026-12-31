@@ -2377,8 +2377,11 @@ When a kind is restricted:
 - ``sky launch`` skips a context that does not allow the references, and is
   refused if no other one is left. A managed job or a service is refused when it
   is submitted, if it can only run on Kubernetes and no context it may run on
-  allows its references. References in a user's own config must then be allowed
-  on every context.
+  allows its references.
+- References in a user's own config are checked for every managed job and
+  service, wherever it runs, and must be allowed on every context.
+- References that an :ref:`admin policy <advanced-policy-config>` adds are
+  checked like a user's own, so their names must be listed.
 - The context of a :ref:`job group <job-groups>` is chosen before this check.
   If contexts have different lists, set ``infra`` in its jobs.
 - Jobs and services submitted before the key was set are checked when they next
@@ -2393,8 +2396,7 @@ a context are added to the global ones.
 .. note::
 
    Set :ref:`remote_identity <config-yaml-kubernetes-remote-identity>` to
-   ``NONE``, or to a service account that cannot read these objects. With the
-   default ``SERVICE_ACCOUNT``, a task can read every Secret and ConfigMap in
+   ``NONE``. With the default ``SERVICE_ACCOUNT``, a task can read every Secret and ConfigMap in
    its namespace through the Kubernetes API, whatever its ``pod_config`` says.
 
 .. _config-yaml-kubernetes-kueue:
