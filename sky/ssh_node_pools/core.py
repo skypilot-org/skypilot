@@ -1,4 +1,5 @@
 """SSH Node Pool management core functionality."""
+import functools
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -19,7 +20,7 @@ class SSHNodePoolManager:
     def __init__(self):
         self.config_path = Path(constants.DEFAULT_SSH_NODE_POOLS_PATH)
         self.keys_dir = Path(constants.NODE_POOLS_KEY_DIR)
-        self.keys_dir.mkdir(parents=True, exist_ok=True)
+        self.keys_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     def get_all_pools(self) -> Dict[str, Any]:
         """Read all SSH Node Pool configurations from YAML file."""
@@ -37,7 +38,14 @@ class SSHNodePoolManager:
         """Write SSH Node Pool configurations to YAML file."""
         try:
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.config_path, 'w', encoding='utf-8') as f:
+            # The config can hold sudo passwords, so keep it owner-only.
+            with open(self.config_path,
+                      'w',
+                      encoding='utf-8',
+                      opener=functools.partial(os.open, mode=0o600)) as f:
+                # The mode above only applies to new files; restrict an
+                # existing one before anything is written to it.
+                os.chmod(self.config_path, 0o600)
                 yaml.dump(pools_config, f, default_flow_style=False)
         except Exception as e:
             raise RuntimeError(
@@ -76,9 +84,14 @@ class SSHNodePoolManager:
 
         key_path = self.keys_dir / key_name
         try:
-            with open(key_path, 'w', encoding='utf-8') as f:
+            # Create the file as 0o600 so the key is never readable by others,
+            # and chmod an existing file before the key is written to it.
+            with open(key_path,
+                      'w',
+                      encoding='utf-8',
+                      opener=functools.partial(os.open, mode=0o600)) as f:
+                os.chmod(key_path, 0o600)
                 f.write(key_content)
-            os.chmod(key_path, 0o600)  # Set secure permissions
             return str(key_path)
         except Exception as e:
             raise RuntimeError(f'Failed to save SSH key: {e}') from e
