@@ -13,7 +13,6 @@ from typing import Any, Dict, List, Optional, Tuple
 from sky import global_user_state
 from sky import task as task_lib
 from sky.server import common as server_common
-from sky.skylet import constants
 from sky.utils import config_utils
 from sky.utils import yaml_utils
 
@@ -24,7 +23,8 @@ _SENSITIVE_CONFIG_KEYS: List[Tuple[str, ...]] = [
     ('api_server', 'service_account_token'),
 ]
 
-# Env vars whose values are credentials.
+# Env vars whose values are credentials, besides the names that end in one of
+# _SENSITIVE_ENV_VAR_SUFFIXES.
 SENSITIVE_ENV_VARS = {
     'SKYPILOT_DB_CONNECTION_URI',
     'SKYPILOT_INITIAL_BASIC_AUTH',
@@ -37,6 +37,10 @@ SENSITIVE_ENV_VARS = {
     'AWS_ACCESS_KEY_ID',
     'AZURE_CLIENT_SECRET',
 }
+
+# A deployment can add credentials under names that are not known here.
+_SENSITIVE_ENV_VAR_SUFFIXES = ('_KEY', '_TOKEN', '_SECRET', '_PASSWORD',
+                               '_PASSWD')
 
 # Task/DAG YAML fields of a managed job record. dag_yaml_content carries the
 # secrets injected at launch, including the job's API server token.
@@ -58,17 +62,23 @@ def redact_config(config: Dict[str, Any]) -> Dict[str, Any]:
     return dict(**config_copy)
 
 
+def is_sensitive_env_var(name: str) -> bool:
+    """Whether the env var's value is a credential, judged by its name."""
+    return name in SENSITIVE_ENV_VARS or str(name).upper().endswith(
+        _SENSITIVE_ENV_VAR_SUFFIXES)
+
+
 def redact_env_vars(env_vars: Dict[str, Any]) -> Dict[str, Any]:
     """Return a copy of env_vars with credential values redacted.
 
-    Values of SENSITIVE_ENV_VARS become '<redacted>', and the basic-auth
-    password in the API server endpoint is masked.
+    Values of sensitive env vars become '<redacted>', and the password in any
+    other value that is a URL is masked.
     """
     redacted = dict(env_vars)
     for k, v in redacted.items():
-        if k in SENSITIVE_ENV_VARS:
+        if is_sensitive_env_var(k):
             redacted[k] = '<redacted>'
-        elif k == constants.SKY_API_SERVER_URL_ENV_VAR and isinstance(v, str):
+        elif isinstance(v, str):
             redacted[k] = server_common.redact_url_password(v)
     return redacted
 
