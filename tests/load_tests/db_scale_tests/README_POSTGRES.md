@@ -74,7 +74,7 @@ kubectl exec -n <namespace> <pod-name> -- python3 /tmp/inject_postgres_managed_j
 
 ## How It Works
 
-See [README.md](README.md#how-it-works) for details on the data generation approach. The PostgreSQL scripts use the same logic with `psycopg2` instead of `sqlite3`.
+See [README.md](README.md#test-data-injection) for details on the data generation approach. The PostgreSQL scripts use the same logic with `psycopg2` instead of `sqlite3`.
 
 ## Troubleshooting
 
