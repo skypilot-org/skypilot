@@ -1250,6 +1250,7 @@ def _make_task_or_dag_from_entrypoint_with_overrides(
     field_to_ignore: Optional[List[str]] = None,
     # job launch specific
     job_recovery: Optional[str] = None,
+    keep_minutes_after_error: Optional[int] = None,
     config_override: Optional[Dict[str, Any]] = None,
     git_url: Optional[str] = None,
     git_ref: Optional[str] = None,
@@ -1359,6 +1360,9 @@ def _make_task_or_dag_from_entrypoint_with_overrides(
     # job launch specific.
     if job_recovery is not None:
         override_params['job_recovery'] = job_recovery
+    if keep_minutes_after_error is not None:
+        # Overrides any job.keep_minutes_after_error in the task YAML.
+        task.job['keep_minutes_after_error'] = keep_minutes_after_error
 
     task.set_resources_override(override_params)
 
@@ -6313,6 +6317,13 @@ def _parse_depends_on(value: Optional[str]) -> Optional[List[int]]:
               default=None,
               type=str,
               help='Recovery strategy to use for managed jobs.')
+@click.option('--keep-minutes-after-error',
+              default=None,
+              type=click.IntRange(min=0),
+              help=('Keep the job\'s cluster alive for this many minutes '
+                    'after the job fails, so it can be debugged over SSH, '
+                    'before it is terminated. Overrides '
+                    'job.keep_minutes_after_error in the task YAML.'))
 @click.option(
     '--detach-run',
     '-d',
@@ -6395,6 +6406,7 @@ def jobs_launch(
     use_spot: Optional[bool],
     image_id: Optional[str],
     job_recovery: Optional[str],
+    keep_minutes_after_error: Optional[int],
     env_file: Optional[Dict[str, str]],
     env: List[Tuple[str, str]],
     secret_file: Optional[Dict[str, str]],
@@ -6479,6 +6491,7 @@ def jobs_launch(
         ports=ports,
         priority=priority,
         job_recovery=job_recovery,
+        keep_minutes_after_error=keep_minutes_after_error,
         config_override=config_override,
         git_url=git_url,
         git_ref=git_ref,

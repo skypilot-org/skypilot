@@ -547,6 +547,58 @@ def _deadline_specs(task: 'sky.Task') -> Dict[str, Optional[int]]:
     return {'wait_for_scheduling_timeout_seconds': wait_seconds}
 
 
+def _keep_minutes_after_error(task: 'sky.Task') -> int:
+    """Minutes to keep a failed task's cluster alive (0 = terminate now).
+
+    Delegates to ``recovery_strategy.keep_minutes_after_error``.
+    """
+    return recovery_strategy.keep_minutes_after_error(task)
+
+
+def _extend_retention_autodown(cluster_name: str,
+                               idle_minutes: int) -> Optional[str]:
+    """Extend a retained cluster's idle autodown; return its identity.
+
+    Runs in a worker thread. The cluster launched with only the base
+    autodown leak guard, so a successful job-group member idles no
+    longer than that; once a failure keeps the cluster for debugging,
+    the guard must cover the retention window instead of cutting it
+    short. Best-effort: if extending fails, the controller's own
+    teardown still ends the window, but the cluster may autodown
+    first.
+
+    Returns the cluster's ``cluster_hash`` (``None`` if its record is
+    gone or unreadable), so a deferred teardown can tell the retained
+    cluster apart from a same-named replacement launched later.
+    """
+    try:
+        record = global_user_state.get_cluster_from_name(
+            cluster_name, include_user_info=False, summary_response=True)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(f'Failed to look up cluster {cluster_name} to '
+                       f'extend its autodown for the '
+                       f'job.keep_minutes_after_error window: {e}')
+        return None
+    if record is None:
+        return None
+    # Pin the cluster's recorded workspace, as terminate_cluster does:
+    # this runs in the controller daemon, whose active workspace may
+    # not be the cluster's.
+    workspace = record.get('workspace')
+    workspace_ctx: contextlib.AbstractContextManager = (
+        skypilot_config.local_active_workspace_ctx(workspace)
+        if workspace else contextlib.nullcontext())
+    try:
+        with workspace_ctx:
+            core.autostop(cluster_name, idle_minutes, down=True)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(f'Failed to extend autodown of cluster '
+                       f'{cluster_name} to {idle_minutes} idle minutes '
+                       f'for the job.keep_minutes_after_error window; '
+                       f'it may autodown before the window ends: {e}')
+    return record.get('cluster_hash')
+
+
 def _build_task_specs(
     executor: 'recovery_strategy.StrategyExecutor',) -> Dict[str, Any]:
     """Merge base and strategy-specific task specs with collision detection."""
@@ -807,6 +859,13 @@ class JobController:
     # Shared map of job cost units (see __init__). Class default for the same
     # reason: controllers built without __init__ count no costs.
     _job_costs: Optional[Dict[int, int]] = None
+    # job.keep_minutes_after_error retention deadlines (cluster name ->
+    # event-loop time) and their scheduled teardown tasks, for job-group
+    # members whose clusters are not torn down by their own monitor.
+    # Class defaults for the same reason; lazily created per instance by
+    # _retention_state().
+    _retention_deadlines: Optional[Dict[str, float]] = None
+    _retention_teardown_tasks: Optional[Dict[str, 'asyncio.Task']] = None
 
     def __init__(
         self,
@@ -849,6 +908,8 @@ class JobController:
         self._emergency_backoff_seconds: Optional[float] = None
         # The task running run(); set when run() starts.
         self._run_task: Optional[asyncio.Task] = None
+        self._retention_deadlines = {}
+        self._retention_teardown_tasks = {}
 
         logger.info('Initializing JobsController for job_id=%s', job_id)
 
@@ -1142,6 +1203,168 @@ class JobController:
         if self._pool is None:
             await asyncio.to_thread(managed_job_utils.terminate_cluster,
                                     cluster_name)
+
+    def _retention_state(
+            self) -> typing.Tuple[Dict[str, float], Dict[str, asyncio.Task]]:
+        """Retention deadlines and teardown tasks, created on first use."""
+        if not isinstance(self._retention_deadlines, dict):
+            self._retention_deadlines = {}
+        if not isinstance(self._retention_teardown_tasks, dict):
+            self._retention_teardown_tasks = {}
+        return self._retention_deadlines, self._retention_teardown_tasks
+
+    def _retention_seconds_left(self, cluster_name: str) -> float:
+        """Seconds until a cluster's debugging window ends (<= 0: over)."""
+        deadlines, _ = self._retention_state()
+        deadline = deadlines.get(cluster_name)
+        if deadline is None:
+            return 0.0
+        return deadline - asyncio.get_running_loop().time()
+
+    async def _teardown_retained_cluster(
+            self,
+            task_id: int,
+            cluster_name: str,
+            delay_seconds: float,
+            cluster_hash: Optional[str] = None) -> None:
+        """Terminate a retained cluster once its debugging window ends.
+
+        The cluster is resolved by name at the deadline, so verify it
+        is still the retained one: if it was torn down meanwhile (the
+        job was cancelled, or the user ran ``sky down``) and a new
+        cluster was launched under the same name, that replacement is
+        not this job's to delete. A ``cluster_hash`` of ``None`` (the
+        record was unreadable when retention started) falls back to
+        terminating by name.
+        """
+        try:
+            await asyncio.sleep(delay_seconds)
+            if cluster_hash is not None:
+                try:
+                    record = await asyncio.to_thread(
+                        global_user_state.get_cluster_from_name,
+                        cluster_name,
+                        include_user_info=False,
+                        summary_response=True)
+                except Exception as e:  # pylint: disable=broad-except
+                    logger.warning(
+                        f'Failed to verify cluster {cluster_name} before '
+                        f'its job.keep_minutes_after_error teardown; '
+                        f'skipping it rather than risk terminating a '
+                        f'same-named replacement: {e}')
+                    return
+                if record is None:
+                    logger.info(f'Cluster {cluster_name} is already gone; its '
+                                f'job.keep_minutes_after_error teardown is a '
+                                f'no-op.')
+                    return
+                if record.get('cluster_hash') != cluster_hash:
+                    logger.warning(
+                        f'Cluster {cluster_name} was replaced during its '
+                        f'job.keep_minutes_after_error window; not '
+                        f'terminating the replacement.')
+                    return
+            logger.info(
+                f'job.keep_minutes_after_error window elapsed for job '
+                f'{self._job_id} (task: {task_id}); terminating cluster '
+                f'{cluster_name}.')
+            await self._cleanup_cluster(cluster_name)
+        finally:
+            deadlines, teardown_tasks = self._retention_state()
+            # Only clear the entry this teardown owns: a newer
+            # retention for the same cluster may have replaced it.
+            if teardown_tasks.get(cluster_name) is asyncio.current_task():
+                teardown_tasks.pop(cluster_name, None)
+                deadlines.pop(cluster_name, None)
+
+    async def _cancel_retention_teardowns(self) -> None:
+        """Revoke every scheduled retention teardown.
+
+        Called as the controller run ends (user cancel included): the
+        job's clusters are torn down by the final cleanup right after,
+        so a teardown still sleeping until its retention deadline
+        would only fire later, by name, against whatever cluster then
+        holds that name.
+        """
+        deadlines, teardown_tasks = self._retention_state()
+        pending = [task for task in teardown_tasks.values() if not task.done()]
+        deadlines.clear()
+        teardown_tasks.clear()
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _keep_cluster_after_error(self,
+                                        task_id: int,
+                                        task: 'sky.Task',
+                                        cluster_name: str,
+                                        *,
+                                        defer_teardown: bool = False) -> None:
+        """Keep a failed task's cluster alive for debugging, if configured.
+
+        With ``job.keep_minutes_after_error`` set, keep the cluster for
+        that long. The task is already marked FAILED, so the job shows
+        its final state while the cluster is still reachable over SSH.
+        Pool jobs share their cluster with other jobs and never
+        terminate it, so there is nothing to keep. A user who is done
+        debugging can run ``sky down <cluster>`` at any time, after
+        which the eventual termination is a no-op (and a same-named
+        replacement cluster is left alone).
+
+        By default this waits out the window before returning, so the
+        caller's cleanup terminates the cluster only afterwards;
+        cancelling the wait (e.g. the controller shutting down) ends it
+        early and cleanup proceeds as usual.
+
+        With ``defer_teardown`` (job-group members, whose clusters the
+        group cleans up), record the retention deadline and schedule an
+        independent teardown at that deadline, then return at once:
+        sleeping here would hold up the member's completion (delaying
+        auxiliary termination), while the group's end-of-run cleanup
+        could come long after the window, and auxiliary cleanup could
+        cut it short. Group and auxiliary cleanup consult the recorded
+        deadline instead (see ``_cleanup_job_group_clusters`` and
+        ``_terminate_auxiliary_jobs``).
+        """
+        keep_minutes = _keep_minutes_after_error(task)
+        if keep_minutes <= 0 or self._pool is not None:
+            return
+        logger.info(
+            f'Keeping cluster {cluster_name} alive for {keep_minutes} '
+            f'minute(s) after the failure of job {self._job_id} '
+            f'(task: {task_id}) for debugging '
+            '(job.keep_minutes_after_error). SSH into it with '
+            f'`sky ssh {cluster_name}`; it will be terminated afterwards. '
+            'Run `sky down '
+            f'{cluster_name}` to terminate it sooner.')
+        # Only now, on failure, extend the cluster's idle autodown
+        # past the base leak guard so it cannot cut the window short.
+        # Doing it at launch would keep successful job-group members
+        # idling (and billing) until the group cleanup.
+        cluster_hash = await asyncio.to_thread(
+            _extend_retention_autodown, cluster_name,
+            recovery_strategy.autodown_minutes(task))
+        if defer_teardown:
+            deadlines, teardown_tasks = self._retention_state()
+            previous_teardown = teardown_tasks.get(cluster_name)
+            deadlines[cluster_name] = (asyncio.get_running_loop().time() +
+                                       keep_minutes * 60)
+            teardown_tasks[cluster_name] = asyncio.create_task(
+                self._teardown_retained_cluster(task_id,
+                                                cluster_name,
+                                                keep_minutes * 60,
+                                                cluster_hash=cluster_hash),
+                name=f'retention-teardown-{cluster_name}')
+            if previous_teardown is not None and not previous_teardown.done():
+                # Superseded by the teardown above; its finally must
+                # not clear the new entry (it checks ownership).
+                previous_teardown.cancel()
+            return
+        await asyncio.sleep(keep_minutes * 60)
+        logger.info(f'job.keep_minutes_after_error window elapsed for job '
+                    f'{self._job_id} (task: {task_id}); terminating cluster '
+                    f'{cluster_name}.')
 
     async def _get_cluster_job_exit_codes(
         self, job_id: Optional[int],
@@ -1730,6 +1953,7 @@ class JobController:
         force_transit_to_recovering: bool = False,
         on_recovery: Optional[typing.Callable[[], typing.Coroutine]] = None,
         emergency_reattach: bool = False,
+        is_job_group_member: bool = False,
     ) -> bool:
         """Monitor a single task until completion with recovery support.
 
@@ -1755,6 +1979,10 @@ class JobController:
             emergency_reattach: The task kept its cluster through an
                 emergency (its latest job event is EMERGENCY-sourced); the
                 loop records the re-attach once the job answers.
+            is_job_group_member: Whether the task is a job-group member.
+                Its cluster is cleaned up by the group, so a
+                job.keep_minutes_after_error window is scheduled as an
+                independent teardown instead of slept through here.
 
         Returns:
             True if the task succeeded, False otherwise.
@@ -1778,6 +2006,7 @@ class JobController:
                 force_transit_to_recovering=force_transit_to_recovering,
                 on_recovery=on_recovery,
                 emergency_reattach=emergency_reattach,
+                is_job_group_member=is_job_group_member,
                 status_logger=status_logger,
             )
         finally:
@@ -1796,6 +2025,7 @@ class JobController:
         force_transit_to_recovering: bool = False,
         on_recovery: Optional[typing.Callable[[], typing.Coroutine]] = None,
         emergency_reattach: bool = False,
+        is_job_group_member: bool = False,
     ) -> bool:
         """Body of the monitoring loop; see _monitor_one_task for the contract.
 
@@ -2363,6 +2593,14 @@ class JobController:
                             failure_reason=failure_reason,
                             end_time=end_time,
                             callback_func=callback_func)
+                        # The cluster is still UP here; keep it for the
+                        # configured debugging window before the caller's
+                        # cleanup terminates it.
+                        await self._keep_cluster_after_error(
+                            task_id,
+                            task,
+                            cluster_name,
+                            defer_teardown=is_job_group_member)
                         return False
 
                 elif (job_status == job_lib.JobStatus.CANCELLED and
@@ -2875,6 +3113,7 @@ class JobController:
                 force_transit_to_recovering=force_transit_to_recovering,
                 on_recovery=on_recovery,
                 emergency_reattach=emergency_reattach,
+                is_job_group_member=True,
             )
         except exceptions.ProvisionPrechecksError as e:
             # A recovery that cannot succeed. The group only records a
@@ -3461,9 +3700,23 @@ class JobController:
             await managed_job_state.set_cancelling_async(
                 job_id=self._job_id, callback_func=callback_func)
 
-            # Clean up the cluster
+            # Clean up the cluster, unless it already failed and is
+            # being kept for its job.keep_minutes_after_error window:
+            # its scheduled teardown owns it, and the group cleanup
+            # waits for that deadline.
             cluster_name = cluster_names[task_id]
-            if cluster_name is not None:
+            # Read the deadline map directly: controllers built without
+            # __init__ (tests) may not have it yet.
+            deadlines = getattr(self, '_retention_deadlines', None)
+            deadline = (deadlines.get(cluster_name)
+                        if isinstance(deadlines, dict) and
+                        cluster_name is not None else None)
+            if deadline is not None and (deadline >
+                                         asyncio.get_running_loop().time()):
+                logger.info(
+                    f'Keeping failed auxiliary cluster {cluster_name} '
+                    'until its job.keep_minutes_after_error window ends')
+            elif cluster_name is not None:
                 try:
                     await self._cleanup_cluster(cluster_name)
                 except Exception as e:  # pylint: disable=broad-except
@@ -3496,10 +3749,31 @@ class JobController:
 
         Best-effort per cluster: one cluster's failure must not skip the
         others' teardown, so failures are logged and swallowed.
+
+        A cluster kept for its job.keep_minutes_after_error window is
+        torn down by its scheduled teardown at the retention deadline,
+        which may be before or after the rest of the group finishes;
+        wait for it here so the job does not finalize (and the final
+        cleanup tear the cluster down) before the window ends. The
+        trailing _cleanup_cluster is an idempotent backstop.
         """
 
         async def cleanup_one(cluster_name: str) -> None:
             try:
+                teardown_tasks = getattr(self, '_retention_teardown_tasks',
+                                         None)
+                teardown = (teardown_tasks.get(cluster_name) if isinstance(
+                    teardown_tasks, dict) else None)
+                if teardown is not None and not teardown.done():
+                    logger.info(
+                        f'Waiting for the job.keep_minutes_after_error '
+                        f'window of cluster {cluster_name} to end before '
+                        'cleaning it up')
+                    await asyncio.gather(teardown, return_exceptions=True)
+                    if not teardown.cancelled(
+                    ) and teardown.exception() is None:
+                        # The scheduled teardown already terminated it.
+                        return
                 await self._cleanup_cluster(cluster_name)
             except Exception as e:  # pylint: disable=broad-except
                 logger.warning(f'Failed to cleanup {cluster_name}: {e}')
@@ -3688,6 +3962,14 @@ class JobController:
                         msg)
                     attempt_done = True
         finally:
+            # Revoke any retention teardown still sleeping until its
+            # deadline: on a user cancel (and every other exit) the
+            # final cleanup tears the clusters down right after this
+            # run, so a leftover teardown would only fire later, by
+            # name, against a possible same-named replacement. On a
+            # natural group finish the teardown has already run (the
+            # group cleanup waits for it), so this is a no-op there.
+            await self._cancel_retention_teardowns()
             callback_func = managed_job_utils.event_callback_func(
                 job_id=self._job_id,
                 task_id=task_id,

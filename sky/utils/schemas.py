@@ -1268,6 +1268,10 @@ def get_task_job_schema():
                     'minimum': 1,
                 }],
             },
+            'keep_minutes_after_error': {
+                'type': 'integer',
+                'minimum': 0,
+            },
         },
     }
 

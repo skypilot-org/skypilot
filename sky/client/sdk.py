@@ -447,24 +447,31 @@ def kubernetes_label_gpus(
 
 
 def _omit_job_section_for_older_server(dag: 'sky.Dag') -> None:
-    """Drops the tasks' `job:` section if the server predates it.
+    """Drops `job:` settings the server predates.
 
-    An older server rejects the unknown key. `job:` only affects managed
-    jobs, whose launch refuses such a server before reaching here (see
-    sky/jobs/client/sdk.py), so nothing is lost.
+    An older server rejects unknown keys in the section. `job:` only
+    affects managed jobs, whose launch refuses such a server before
+    reaching here (see sky/jobs/client/sdk.py), so nothing is lost.
     """
     if not any(task.job for task in dag.tasks):
         return
     remote_api_version = versions.get_remote_api_version()
-    min_version = (
-        server_constants.MIN_JOBS_WAIT_FOR_SCHEDULING_TIMEOUT_API_VERSION)
-    if remote_api_version is not None and remote_api_version >= min_version:
+    if (remote_api_version is not None and remote_api_version >=
+            server_constants.MIN_JOBS_KEEP_MINUTES_AFTER_ERROR_API_VERSION):
         return
+    if (remote_api_version is None or remote_api_version <
+            server_constants.MIN_JOBS_WAIT_FOR_SCHEDULING_TIMEOUT_API_VERSION):
+        for task in dag.tasks:
+            # pylint: disable=protected-access
+            task._job = {}
+        logger.debug('`job` is ignored because the server does not support '
+                     'it yet.')
+        return
+    # The server knows the section but not keep_minutes_after_error.
     for task in dag.tasks:
-        # pylint: disable=protected-access
-        task._job = {}
-    logger.debug('`job` is ignored because the server does not support it '
-                 'yet.')
+        task.job.pop('keep_minutes_after_error', None)
+    logger.debug('`job.keep_minutes_after_error` is ignored because the '
+                 'server does not support it yet.')
 
 
 def _check_slurm_host_path_volume_api_version(dag: 'sky.Dag') -> None:

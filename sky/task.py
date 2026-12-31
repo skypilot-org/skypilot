@@ -429,8 +429,10 @@ class Task:
           job: (Managed jobs only) Lifecycle settings of the managed job, as
             in the ``job:`` section of a task YAML, e.g.
             ``{'wait_for_scheduling_timeout': '2h'}`` to cancel the job if this
-            task has not started running within 2 hours of being submitted.
-            Ignored by ``sky launch`` and ``sky exec``.
+            task has not started running within 2 hours of being submitted, or
+            ``{'keep_minutes_after_error': 60}`` to keep the cluster alive for
+            60 minutes after the job fails, for debugging over SSH, before it
+            is terminated. Ignored by ``sky launch`` and ``sky exec``.
           docker_image: (EXPERIMENTAL: Only in effect when LocalDockerBackend
             is used.) The base docker image that this Task will be built on.
             Defaults to 'gpuci/miniforge-cuda:11.4-devel-ubuntu18.04'.
@@ -592,6 +594,14 @@ class Task:
             # The schema also admits zero ('0', '0s').
             resources_utils.parse_positive_duration_seconds(
                 timeout, 'job.wait_for_scheduling_timeout')
+        keep_minutes = self.job.get('keep_minutes_after_error')
+        if keep_minutes is not None and (isinstance(keep_minutes, bool) or
+                                         not isinstance(keep_minutes, int) or
+                                         keep_minutes < 0):
+            with ux_utils.print_exception_no_traceback():
+                raise ValueError(
+                    'job.keep_minutes_after_error must be a non-negative '
+                    f'integer number of minutes. Got: {keep_minutes!r}')
 
     def expand_and_validate_file_mounts(self):
         """Expand file_mounts paths to absolute paths and validate them.

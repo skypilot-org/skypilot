@@ -246,6 +246,29 @@ together, they are cancelled a few at a time over the next checks. See
     wait_for_scheduling_timeout: 2h
 
 
+.. _yaml-spec-job-keep-minutes-after-error:
+
+``job.keep_minutes_after_error``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Keep the job's cluster alive for this many minutes after the job fails
+(optional; defaults to ``0``, i.e. terminate the cluster as soon as the job
+fails).
+
+This gives a window to SSH into the cluster (``sky ssh <cluster-name>``) and
+debug the failure before the cluster is terminated. The job is already
+marked ``FAILED`` during the window. Run ``sky down <cluster-name>`` to
+terminate the cluster sooner. It can also be set from the CLI with
+``sky jobs launch --keep-minutes-after-error 60``. For a job group member,
+the cluster is terminated when its own window ends, even if the rest of
+the group is still running.
+
+.. code-block:: yaml
+
+  job:
+    keep_minutes_after_error: 60
+
+
 .. _yaml-spec-resources:
 
 ``resources``
