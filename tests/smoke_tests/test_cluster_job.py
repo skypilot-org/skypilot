@@ -2900,13 +2900,17 @@ def test_volume_mix_on_kubernetes():
             echo "$d ok" > $d/probe
             cat $d/probe
           done
+          # The auto-mounted volume is also under the container's own home.
+          test "$(cat ~/auto-home/probe)" = "/mnt/auto ok"
+          echo "home ok" > ~/auto-home/home-probe
+          test "$(cat /mnt/auto/home-probe)" = "home ok"
           echo all three mounted
     """)
     config = textwrap.dedent(f"""\
         kubernetes:
           auto_mounts:
             - volume_name: {auto_volume}
-              mount_paths: [/mnt/auto]
+              mount_paths: [/mnt/auto, ~/auto-home]
     """)
     with tempfile.NamedTemporaryFile(suffix='.yaml', mode='w',
                                      delete=False) as pers_f, \

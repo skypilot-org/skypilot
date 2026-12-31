@@ -155,14 +155,14 @@ def inject_fixture(monkeypatch, tmp_path):
                             _fill_template)
         # Recorded and then called through, so the tests see both which
         # volumes were judged and what the real judgement does.
-        real_reject = backend_utils._reject_not_ready_volume  # pylint: disable=protected-access
+        real_reject = volume_utils.reject_not_ready_volume
         checked = []
 
         def _reject(volume_name, record, **kwargs):
             checked.append(volume_name)
             return real_reject(volume_name, record, **kwargs)
 
-        monkeypatch.setattr(backend_utils, '_reject_not_ready_volume', _reject)
+        monkeypatch.setattr(volume_utils, 'reject_not_ready_volume', _reject)
         warnings = []
         debugs = []
         monkeypatch.setattr(backend_utils.logger, 'warning', warnings.append)
@@ -198,6 +198,15 @@ class TestAutoMountInjection:
         assert out.checked == ['vol']
         assert [v.name for v in out.variables['volume_mounts']] == ['vol']
         assert [v.path for v in out.variables['volume_mounts']] == ['/mnt/auto']
+
+    def test_a_broken_volume_refuses_the_launch(self, inject):
+        broken = _mounted('vol')
+        broken.record.update(_record(ready=False))
+
+        with pytest.raises(exceptions.VolumeNotReadyError,
+                           match='auto_mounts config'):
+            inject(
+                volume_utils.AutoMountResolution(mounted=[broken], skipped=[]))
 
     def test_the_readiness_check_never_sees_a_volume_that_was_passed_over(
             self, inject):
@@ -240,8 +249,7 @@ class TestAutoMountInjection:
                 skipped=[]))
 
         paths = [v.path for v in out.variables['volume_mounts']]
-        assert all(p.startswith('/') for p in paths), paths
-        assert paths[1] == paths[0].rsplit('/data', maxsplit=1)[0]
+        assert paths == ['/home/sky/data', '/home/sky']
 
     def test_a_malformed_mount_path_is_reported_and_skipped(self, inject):
         out = inject(

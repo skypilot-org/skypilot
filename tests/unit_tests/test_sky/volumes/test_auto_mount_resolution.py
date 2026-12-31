@@ -46,17 +46,25 @@ def _record(volume_type: str = 'k8s-pvc',
 def resolve_fixture(monkeypatch):
     """Resolves against an in-memory config and volume DB."""
 
-    def _resolve(auto_mounts_config, records, *, user='owner', workspace=None):
+    def _resolve(auto_mounts_config,
+                 records,
+                 *,
+                 user='owner',
+                 workspace=None,
+                 resolve_workspace=None,
+                 **kwargs):
         monkeypatch.setattr(volume_lib.skypilot_config,
                             'get_effective_region_config',
-                            lambda **kwargs: auto_mounts_config)
+                            lambda **_: auto_mounts_config)
         monkeypatch.setattr(volume_lib.skypilot_config, 'get_active_workspace',
                             lambda: workspace)
         monkeypatch.setattr(volume_lib.global_user_state, 'get_volume_by_name',
                             records.get)
         monkeypatch.setattr(volume_lib.common_utils, 'get_current_user',
                             lambda: mock.MagicMock(id=user))
-        return volume_lib.resolve_auto_mounts('my-context')
+        if resolve_workspace is not None:
+            kwargs['workspace'] = resolve_workspace
+        return volume_lib.resolve_auto_mounts('my-context', **kwargs)
 
     return _resolve
 
@@ -144,6 +152,67 @@ class TestResolveAutoMounts:
         resolution = resolve([{'volume_name': 'vol'}], {'vol': record})
 
         assert [m.volume_name for m in resolution.mounted] == ['vol']
+
+
+class TestResolveForAnotherOwner:
+    """A caller that is not a launch says who and where it resolves for."""
+
+    _PERSONAL = [{'volume_name': 'vol', 'scope': 'personal'}]
+    _WORKSPACE = [{'volume_name': 'vol', 'scope': 'workspace'}]
+
+    def test_personal_entry_follows_the_given_owner(self, resolve):
+        records = {'vol': _record(user_hash='alice')}
+
+        assert resolve(self._PERSONAL, records, user='bob',
+                       owner='alice').mounted
+        assert not resolve(self._PERSONAL, records, user='alice',
+                           owner='bob').mounted
+
+    def test_workspace_entry_follows_the_given_workspace(self, resolve):
+        records = {'vol': _record(workspace='ws-a')}
+
+        assert resolve(self._WORKSPACE,
+                       records,
+                       workspace='ws-b',
+                       resolve_workspace='ws-a').mounted
+        assert not resolve(self._WORKSPACE,
+                           records,
+                           workspace='ws-a',
+                           resolve_workspace='ws-b').mounted
+
+    def test_not_given_means_the_current_user_and_workspace(self, resolve):
+        record = _record(user_hash='alice', workspace='ws-a')
+
+        assert resolve(self._PERSONAL, {'vol': record}, user='alice').mounted
+        assert resolve(self._WORKSPACE, {
+            'vol': record
+        }, workspace='ws-a').mounted
+
+    @pytest.mark.parametrize('owner', [None, ''])
+    @pytest.mark.parametrize('volume_owner', [None, '', 'alice'])
+    def test_no_owner_matches_no_personal_entry(self, resolve, owner,
+                                                volume_owner):
+        """No owner must not fall back to the current user, nor match a volume
+        that has no owner either."""
+        resolution = resolve(self._PERSONAL,
+                             {'vol': _record(user_hash=volume_owner)},
+                             user='alice',
+                             owner=owner)
+
+        assert not resolution.mounted
+        assert not resolution.skipped[0].is_warning
+
+
+@pytest.mark.parametrize('path,expected', [
+    ('/mnt/data', '/mnt/data'),
+    ('~', '/home/sky'),
+    ('~/data', '/home/sky/data'),
+    ('~other/data', None),
+    ('relative/path', None),
+    ('', None),
+])
+def test_expand_auto_mount_path(path, expected):
+    assert volume_lib.expand_auto_mount_path(path, '/home/sky') == expected
 
 
 class TestIsReadWriteManyPvc:
