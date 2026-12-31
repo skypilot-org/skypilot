@@ -211,6 +211,9 @@ def test_name_matching(entry, name, allowed):
     _env({'fieldRef': {
         'fieldPath': 'metadata.name'
     }}),
+    _volume(secret=None, emptyDir={}),
+    _env({'secretKeyRef': None}),
+    _env_from({'secretRef': None}),
     {
         'spec': {
             'imagePullSecrets': [{
@@ -240,6 +243,17 @@ def test_a_pod_config_without_references_passes(pod_config):
             'volumeName': 'obj'
         }
     }}),
+    _volume(ephemeral={
+        'volumeClaimTemplate': {
+            'spec': {
+                'selector': {
+                    'matchLabels': {
+                        'a': 'b'
+                    }
+                }
+            }
+        }
+    }),
     _volume(csi={'volumeAttributes': {
         'secretProviderClass': 'obj'
     }}),
@@ -252,7 +266,7 @@ def test_a_pod_config_without_references_passes(pod_config):
 ],
                          ids=[
                              'volume', 'projected', 'snapshot',
-                             'other-namespace-clone', 'volume-name',
+                             'other-namespace-clone', 'volume-name', 'selector',
                              'secret-provider-class', 'secret-namespace'
                          ])
 def test_a_source_that_no_name_can_allow_is_refused(pod_config):
@@ -475,6 +489,35 @@ class TestLaunch:
                 self._resolve()
             assert utils.get_configured_tolerations('ctx') == [toleration]
 
+    @pytest.mark.parametrize('own', [
+        _volume(secret={
+            'secretName': 'admin',
+            'items': [{
+                'key': 'a'
+            }, {
+                'key': 'b'
+            }]
+        }),
+        _volume(cephfs={
+            'monitors': ['m'],
+            'secretRef': {
+                'name': 'admin'
+            }
+        }),
+    ],
+                             ids=['secret-items', 'cephfs-monitors'])
+    def test_the_servers_config_merged_over_itself(self, server_config, own):
+        # A consolidated controller sends the config it runs with, which the
+        # server then merges over the same config.
+        config = _k8s(pod_config=own, restrict_task_references={'secrets': []})
+        server_config(config)
+        with skypilot_config.override_skypilot_config(config,
+                                                      None,
+                                                      from_loopback=True):
+            self._resolve()
+            with pytest.raises(_REFUSED, match='The task config'):
+                self._resolve(_volume(secret={'items': [{'key': 'c'}]}))
+
     def _with_client(self, pod_config, server_pod_config):
         # On the server, the effective config has the client's merged in.
         return mock.patch.multiple(
@@ -576,13 +619,12 @@ class TestSubmit:
         for enabled in ([], [k8s, clouds.AWS()], [k8s, clouds.SSH()]):
             self._check((None, None), enabled=enabled)
 
-    def test_an_alternative_on_a_disabled_cloud_does_not_count(
+    def test_a_named_cloud_counts_even_if_not_cached_as_enabled(
             self, server_config):
+        # The optimizer probes it again.
         server_config(self._SERVER)
-        k8s, aws = clouds.Kubernetes(), clouds.AWS()
-        with pytest.raises(_REFUSED, match='strict'):
-            self._check((aws, None), (k8s, None), enabled=[k8s])
-        self._check((aws, None), (k8s, None), enabled=[k8s, aws])
+        k8s = clouds.Kubernetes()
+        self._check((k8s, None), (clouds.AWS(), None), enabled=[k8s])
 
     def test_the_servers_own_references_are_allowed(self, server_config):
         server_config({

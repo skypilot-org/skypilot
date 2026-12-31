@@ -6202,6 +6202,19 @@ def _as_dict(value: Any) -> Dict[Any, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _without_repeats(value: Any) -> Any:
+    """``value`` without repeated list items, at every level."""
+    if isinstance(value, dict):
+        return {k: _without_repeats(v) for k, v in value.items()}
+    if not isinstance(value, list):
+        return value
+    items: List[Any] = []
+    for item in map(_without_repeats, value):
+        if item not in items:
+            items.append(item)
+    return items
+
+
 def _volume_references(
         volume: Dict[str, Any]) -> Iterator[Tuple[Optional[str], Any, str]]:
     """Yields (kind, name, description) for each object a volume references.
@@ -6210,7 +6223,8 @@ def _volume_references(
     anything.
     """
     for source, value in volume.items():
-        if source == 'name' or source in _VOLUME_SOURCES_WITHOUT_REFERENCES:
+        if (source == 'name' or value is None or
+                source in _VOLUME_SOURCES_WITHOUT_REFERENCES):
             continue
         body = _as_dict(value)
         # The description has the whole reference, so that a change to an
@@ -6238,10 +6252,11 @@ def _volume_references(
         elif source == 'ephemeral':
             template = _as_dict(body.get('volumeClaimTemplate'))
             claim = _as_dict(template.get('spec'))
-            if claim.get('volumeName'):
-                # Binds to an existing volume, whose claim is not known here.
-                yield ('persistent_volume_claims', None,
-                       f'ephemeral.volumeName={claim["volumeName"]!r}')
+            for key in ('volumeName', 'selector'):
+                if claim.get(key):
+                    # Binds to an existing volume, whose claim is not known.
+                    yield ('persistent_volume_claims', None,
+                           f'ephemeral.{key}={claim[key]!r}')
             for key in ('dataSource', 'dataSourceRef'):
                 origin = claim.get(key)
                 if not origin:
@@ -6284,8 +6299,8 @@ def _container_references(
         value_from = _as_dict(env.get('valueFrom'))
         for key, kind in (('secretKeyRef', 'secrets'), ('configMapKeyRef',
                                                         'config_maps')):
-            if key in value_from:
-                ref = value_from[key]
+            ref = value_from.get(key)
+            if ref is not None:
                 name = _as_dict(ref).get('name')
                 yield kind, name, f'env[{env.get("name")}].{key}={ref!r}'
     for env_from in container.get('envFrom') or []:
@@ -6293,8 +6308,8 @@ def _container_references(
             continue
         for key, kind in (('secretRef', 'secrets'), ('configMapRef',
                                                      'config_maps')):
-            if key in env_from:
-                ref = env_from[key]
+            ref = env_from.get(key)
+            if ref is not None:
                 name = _as_dict(ref).get('name')
                 yield kind, name, f'envFrom.{key}={ref!r}'
 
@@ -6312,6 +6327,9 @@ def task_pod_config_reference_violations(
     spec = (pod_config or {}).get('spec') or {}
     if not isinstance(spec, dict):
         return []
+    # Merging a config over itself, as a launch from a consolidated controller
+    # does, repeats the items of plain lists. That is not a new reference.
+    spec = _without_repeats(spec)
     violations = []
     for volume in spec.get('volumes') or []:
         if not isinstance(volume, dict):

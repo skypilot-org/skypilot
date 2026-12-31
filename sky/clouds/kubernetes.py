@@ -658,18 +658,17 @@ class Kubernetes(clouds.Cloud):
                for resources in task.resources):
             return
         error: Optional[exceptions.InvalidCloudConfigs] = None
-        enabled = global_user_state.get_cached_enabled_clouds(
-            clouds.CloudCapability.COMPUTE,
-            skypilot_config.get_active_workspace())
         for resources in task.resources:
             cloud = resources.cloud
             if cloud is None:
+                enabled = global_user_state.get_cached_enabled_clouds(
+                    clouds.CloudCapability.COMPUTE,
+                    skypilot_config.get_active_workspace())
                 if not enabled or not all(
                         cls._is_kubernetes_context_cloud(c) for c in enabled):
                     return
             elif not cls._is_kubernetes_context_cloud(cloud):
-                if enabled and not any(cloud.is_same_cloud(c) for c in enabled):
-                    continue  # The optimizer skips a disabled cloud, too.
+                # Even if not in the cached list: the optimizer probes it again.
                 return
             if resources.region is not None:
                 contexts = [resources.region]

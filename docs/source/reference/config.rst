@@ -2368,8 +2368,10 @@ When a kind is restricted:
   Secrets.
 - A volume type that SkyPilot does not know is refused, since it may reference
   anything. So is a CSI volume that names a ``SecretProviderClass`` or the
-  namespace of a Secret, when ``secrets`` is restricted. Storage that a volume
-  names directly, such as an NFS server, is not checked.
+  namespace of a Secret, when ``secrets`` is restricted, and an ephemeral volume
+  that sets ``volumeName`` or ``selector``, when ``persistent_volume_claims`` is
+  restricted. Storage that a volume names directly, such as an NFS server, is
+  not checked.
 - What the API server's own ``pod_config`` defines is always allowed, and is
   available to every task: a task can mount its volumes, also read-write.
 - ``sky launch`` skips a context that does not allow the references, and is
@@ -2380,7 +2382,9 @@ When a kind is restricted:
 - The context of a :ref:`job group <job-groups>` is chosen before this check.
   If contexts have different lists, set ``infra`` in its jobs.
 - Jobs and services submitted before the key was set are checked when they next
-  launch, except for references from the user's own config.
+  launch, except for references from the user's own config. A controller running
+  on its own cluster cannot read the API server's config, so jobs and services
+  there must be submitted again.
 - SSH node pools are not restricted.
 
 It can also be set for a single context through ``context_configs``. Names from
