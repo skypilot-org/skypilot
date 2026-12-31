@@ -111,6 +111,15 @@ def _response(status_code, body=''):
     return response
 
 
+@pytest.fixture
+def mock_api(monkeypatch):
+    """The HTTP call of every Daytona API request, without any waiting."""
+    monkeypatch.setenv('DAYTONA_API_KEY', 'dtn_test')
+    monkeypatch.setattr(daytona_utils.time, 'sleep', lambda _: None)
+    with mock.patch.object(daytona_utils.requests, 'request') as mock_request:
+        yield mock_request
+
+
 class TestDaytonaCredentials:
     """Credential resolution and checking."""
 
@@ -362,11 +371,12 @@ class TestDaytonaProvisioning:
             daytona_instance.run_instances('earth', 'cluster', 'cluster-abcd',
                                            config)
 
+    @mock.patch.object(daytona_utils, 'wait_for_sandbox_listed')
     @mock.patch.object(daytona_utils, 'wait_for_sandbox_started')
     @mock.patch.object(daytona_utils, 'launch_sandbox', return_value='sbx-1')
     @mock.patch.object(daytona_utils, 'list_cluster_sandboxes', return_value=[])
     def test_run_instances_creates_sandbox(self, mock_list, mock_launch,
-                                           mock_wait):
+                                           mock_wait, mock_wait_listed):
         config = mock.MagicMock()
         config.count = 1
         config.node_config = {
@@ -388,6 +398,30 @@ class TestDaytonaProvisioning:
             image_id=None,
         )
         mock_wait.assert_called_once_with('sbx-1')
+        mock_wait_listed.assert_called_once_with('cluster-abcd', 'sbx-1')
+
+    @pytest.mark.parametrize(
+        'failing_step', ['wait_for_sandbox_started', 'wait_for_sandbox_listed'])
+    @mock.patch.object(daytona_utils, 'delete_sandbox')
+    @mock.patch.object(daytona_utils, 'launch_sandbox', return_value='sbx-1')
+    # terminate_instances() would not find the sandbox.
+    @mock.patch.object(daytona_utils, 'list_cluster_sandboxes', return_value=[])
+    def test_run_instances_deletes_sandbox_that_failed(self, mock_list,
+                                                       mock_launch, mock_delete,
+                                                       monkeypatch,
+                                                       failing_step):
+        monkeypatch.setattr(daytona_utils, 'wait_for_sandbox_started',
+                            mock.Mock())
+        monkeypatch.setattr(
+            daytona_utils, failing_step,
+            mock.Mock(side_effect=daytona_utils.DaytonaError('build_failed')))
+        config = mock.MagicMock()
+        config.count = 1
+        config.node_config = {'InstanceType': 'cpu-2x-8gb'}
+        with pytest.raises(daytona_utils.DaytonaError, match='build_failed'):
+            daytona_instance.run_instances('us', 'cluster', 'cluster-abcd',
+                                           config)
+        mock_delete.assert_called_once_with('sbx-1')
 
     @mock.patch.object(daytona_utils, 'wait_for_sandbox_started')
     @mock.patch.object(daytona_utils, 'list_cluster_sandboxes')
@@ -515,3 +549,103 @@ class TestDaytonaSpotDefaults:
 
     def test_no_default_instance_type_for_spot(self):
         assert daytona_catalog.get_default_instance_type(use_spot=True) is None
+
+
+class TestDaytonaSandboxLookup:
+    """The list endpoint lags behind; reads by ID are always current."""
+
+    def _serve(self, mock_api, listed, by_id):
+        """Serves the list, one entry per call, and the sandboxes by ID."""
+        listed = iter(listed)
+
+        def request(method, url, **kwargs):
+            del kwargs
+            assert method == 'GET'
+            if url.endswith('/sandbox'):
+                items = [{
+                    'id': sandbox_id,
+                    'state': state,
+                    'labels': {
+                        daytona_utils.CLUSTER_LABEL: 'cluster-abcd'
+                    }
+                } for sandbox_id, state in next(listed)]
+                return _response(200, json.dumps({'items': items}))
+            sandbox_id = url.rsplit('/', 1)[1]
+            if sandbox_id not in by_id:
+                return _response(404, 'not found')
+            return _response(
+                200, json.dumps({
+                    'id': sandbox_id,
+                    'state': by_id[sandbox_id]
+                }))
+
+        mock_api.side_effect = request
+
+    def test_state_is_read_by_id(self, mock_api):
+        # The list still shows one sandbox as creating that has started, and
+        # another as started that was deleted.
+        self._serve(mock_api, [[('new', 'creating'), ('deleted', 'started')]],
+                    {'new': 'started'})
+        assert daytona_utils.list_cluster_sandboxes('cluster-abcd') == [{
+            'id': 'new',
+            'state': 'started'
+        }]
+
+    def test_new_sandbox_is_awaited_in_the_list(self, mock_api):
+        self._serve(mock_api, [[], [], [('new', 'creating')]],
+                    {'new': 'started'})
+        daytona_utils.wait_for_sandbox_listed('cluster-abcd', 'new')
+        # Three times the list, then the sandbox by ID.
+        assert mock_api.call_count == 4
+
+    def test_sandbox_missing_from_the_list_is_an_error(self, mock_api):
+        self._serve(mock_api, [[]], {'new': 'started'})
+        with mock.patch.object(daytona_utils.time,
+                               'time',
+                               side_effect=[0.0, 1.0, 100.0]):
+            with pytest.raises(daytona_utils.DaytonaError, match='show up'):
+                daytona_utils.wait_for_sandbox_listed('cluster-abcd', 'new')
+
+    def test_sandbox_that_disappears_while_starting(self, mock_api):
+        self._serve(mock_api, [], {})
+        with pytest.raises(daytona_utils.DaytonaError, match='no longer'):
+            daytona_utils.wait_for_sandbox_started('gone')
+
+
+class TestDaytonaDelete:
+    """A sandbox that is not deleted keeps billing, so it must not go
+    unnoticed."""
+
+    # The path of every request has the ID in it, and so has the error.
+    _ID = '550e8404-e29b-41d4-a716-446655440000'
+
+    @pytest.mark.parametrize('result', [
+        _response(500, 'internal error'),
+        _response(502, 'upstream returned 404'),
+        _response(401, 'unauthorized'),
+        requests.exceptions.ConnectionError('404'),
+    ])
+    def test_failure_is_raised(self, mock_api, result):
+        mock_api.side_effect = [result]
+        with pytest.raises(daytona_utils.DaytonaError):
+            daytona_utils.delete_sandbox(self._ID)
+
+    def test_missing_sandbox_is_deleted_already(self, mock_api):
+        mock_api.side_effect = [_response(404, 'not found')]
+        daytona_utils.delete_sandbox('sbx-1')
+
+    def test_state_change_in_progress_is_retried(self, mock_api):
+        mock_api.side_effect = [
+            _response(409, 'Sandbox state change in progress'),
+            _response(409, 'Sandbox state change in progress'),
+            _response(200, '{}'),
+        ]
+        daytona_utils.delete_sandbox('sbx-1')
+        assert mock_api.call_count == 3
+
+    def test_endless_state_change_is_raised(self, mock_api):
+        mock_api.return_value = _response(409,
+                                          'Sandbox state change in progress')
+        with pytest.raises(daytona_utils.DaytonaError) as e:
+            daytona_utils.delete_sandbox('sbx-1', timeout=0)
+        assert e.value.status_code == 409

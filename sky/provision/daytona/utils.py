@@ -53,10 +53,19 @@ DEFAULT_IMAGE = 'daytonaio/sandbox:latest'
 _TIMEOUT = 60
 _LAUNCH_TIMEOUT = 20 * 60  # GPU sandboxes may wait for capacity.
 _POLL_INTERVAL = 5
+# How long to wait for a sandbox to show up in the list, and to finish a state
+# change that blocks its deletion. Both normally take a few seconds.
+_SETTLE_TIMEOUT = 60
+_SETTLE_POLL_INTERVAL = 1
 
 
 class DaytonaError(Exception):
     """Raised when a Daytona API call fails."""
+
+    def __init__(self, message: str, status_code: Optional[int] = None):
+        super().__init__(message)
+        # The HTTP status of the response. None if there was no response.
+        self.status_code = status_code
 
 
 def get_credentials_path() -> str:
@@ -109,7 +118,8 @@ def _request(method: str,
     if response.status_code >= 400:
         raise DaytonaError(
             f'Daytona API error {response.status_code} on {method} {path}: '
-            f'{response.text[:300]}')
+            f'{response.text[:300]}',
+            status_code=response.status_code)
     if response.status_code == 204 or not response.content:
         return None
     return response.json()
@@ -189,6 +199,10 @@ def list_cluster_sandboxes(cluster_name_on_cloud: str) -> List[Dict[str, Any]]:
     """Lists sandboxes labeled with the given SkyPilot cluster name.
 
     Follows the list endpoint's cursor-based pagination until exhausted.
+
+    The list endpoint is eventually consistent: for a few seconds, it misses a
+    new sandbox and shows the old state of a changed one. So only the IDs are
+    taken from it, and each sandbox is then read by ID.
     """
     labels = json.dumps({CLUSTER_LABEL: cluster_name_on_cloud})
     sandboxes = []
@@ -209,13 +223,21 @@ def list_cluster_sandboxes(cluster_name_on_cloud: str) -> List[Dict[str, Any]]:
             # Defensive client-side filter in case the API ignores the query.
             if item_labels.get(CLUSTER_LABEL) != cluster_name_on_cloud:
                 continue
-            sandboxes.append(item)
+            sandbox = get_sandbox(item['id'])
+            if sandbox is not None:
+                sandboxes.append(sandbox)
         if not cursor:
             return sandboxes
 
 
-def get_sandbox(sandbox_id: str) -> Dict[str, Any]:
-    return _request('GET', f'/sandbox/{sandbox_id}')
+def get_sandbox(sandbox_id: str) -> Optional[Dict[str, Any]]:
+    """Returns a sandbox by ID, or None if it does not exist (anymore)."""
+    try:
+        return _request('GET', f'/sandbox/{sandbox_id}')
+    except DaytonaError as e:
+        if e.status_code == 404:
+            return None
+        raise
 
 
 def _catalog_shape(instance_type: str) -> Tuple[int, int]:
@@ -329,6 +351,8 @@ def wait_for_sandbox_started(sandbox_id: str,
     deadline = time.time() + timeout
     while time.time() < deadline:
         sandbox = get_sandbox(sandbox_id)
+        if sandbox is None:
+            raise DaytonaError(f'Sandbox {sandbox_id} no longer exists.')
         state = (sandbox.get('state') or '').lower()
         if state == 'started':
             return
@@ -341,14 +365,39 @@ def wait_for_sandbox_started(sandbox_id: str,
         f'Sandbox {sandbox_id} did not start within {timeout} seconds.')
 
 
-def delete_sandbox(sandbox_id: str) -> None:
-    """Deletes a sandbox. Safe to call on already-deleted sandboxes."""
-    try:
-        _request('DELETE', f'/sandbox/{sandbox_id}')
-    except DaytonaError as e:
-        if '404' in str(e):
+def wait_for_sandbox_listed(cluster_name_on_cloud: str,
+                            sandbox_id: str,
+                            timeout: int = _SETTLE_TIMEOUT) -> None:
+    """Waits until list_cluster_sandboxes() finds a new sandbox.
+
+    Every later operation on the cluster, including its termination, finds the
+    sandbox that way.
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        sandboxes = list_cluster_sandboxes(cluster_name_on_cloud)
+        if any(sandbox['id'] == sandbox_id for sandbox in sandboxes):
             return
-        raise
+        time.sleep(_SETTLE_POLL_INTERVAL)
+    raise DaytonaError(f'Sandbox {sandbox_id} did not show up in the sandbox '
+                       f'list within {timeout} seconds.')
+
+
+def delete_sandbox(sandbox_id: str, timeout: int = _SETTLE_TIMEOUT) -> None:
+    """Deletes a sandbox. Safe to call on already-deleted sandboxes."""
+    deadline = time.time() + timeout
+    while True:
+        try:
+            _request('DELETE', f'/sandbox/{sandbox_id}')
+            return
+        except DaytonaError as e:
+            if e.status_code == 404:
+                return
+            # 409: another state change is in progress, e.g. the sandbox is
+            # still being created.
+            if e.status_code != 409 or time.time() >= deadline:
+                raise
+        time.sleep(_SETTLE_POLL_INTERVAL)
 
 
 def create_ssh_token(sandbox_id: str) -> str:

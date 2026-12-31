@@ -74,7 +74,14 @@ def run_instances(
     )
     logger.debug(f'Created sandbox {sandbox_id} for cluster '
                  f'{cluster_name_on_cloud}')
-    utils.wait_for_sandbox_started(sandbox_id)
+    try:
+        utils.wait_for_sandbox_started(sandbox_id)
+        utils.wait_for_sandbox_listed(cluster_name_on_cloud, sandbox_id)
+    except Exception:
+        # Do not leave this to terminate_instances(): it may not find a
+        # sandbox this new, and the sandbox would keep running unnoticed.
+        utils.delete_sandbox(sandbox_id)
+        raise
 
     return common.ProvisionRecord(
         provider_name=PROVIDER_NAME,
