@@ -251,7 +251,13 @@ spec:
         - |
           set -e
           {{- if .Values.apiService.preDeployHook }}
+          # Come back to this directory after the hook. The API server runs
+          # with `python -m`, which imports `sky` from the current directory
+          # first, so a hook that cd's into a SkyPilot checkout would shadow
+          # the installed package and its built dashboard (#9303).
+          _sky_start_dir="$PWD"
           {{ .Values.apiService.preDeployHook | nindent 10 }}
+          cd "$_sky_start_dir"
           {{- end }}
           mkdir -p /root/.sky
           # When the config.yaml is a symlink, it should be from the old API
