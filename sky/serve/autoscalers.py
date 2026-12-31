@@ -195,7 +195,7 @@ class Autoscaler:
             self.target_num_replicas)
         self.update_mode = update_mode
 
-    def _infer_target_num_replicas(
+    def infer_target_num_replicas(
             self, live_replicas: List['replica_managers.ReplicaInfo']) -> int:
         """Infer the target that led to these live replicas of one version."""
         return len(live_replicas) - (self.num_overprovision or 0)
@@ -215,13 +215,22 @@ class Autoscaler:
                 live_replicas[info.version].append(info)
         if not live_replicas:
             return
+        inferred_targets: List[int] = []
+        for version, replicas in live_replicas.items():
+            autoscaler = self
+            if version != self.latest_version:
+                # The replicas were launched with the policy of their version.
+                spec = serve_state.get_spec(self._service_name, version)
+                if spec is not None:
+                    autoscaler = Autoscaler.from_spec(self._service_name, spec,
+                                                      version)
+            inferred_targets.append(
+                autoscaler.infer_target_num_replicas(replicas))
         # During an update, the replicas of the latest version are launched up
-        # to the target while the old ones are still serving. Use the version
-        # with the most replicas, as the sum would count the target twice.
+        # to the target while the old ones are still serving. Use the largest
+        # number, as the sum would count the target twice.
         self.target_num_replicas = self._clip_target_num_replicas(
-            max(
-                self._infer_target_num_replicas(replicas)
-                for replicas in live_replicas.values()))
+            max(inferred_targets))
         logger.info('Restored target number of replicas from live replicas: '
                     f'{self.target_num_replicas}')
 
@@ -1023,7 +1032,7 @@ class FallbackRequestRateAutoscaler(RequestRateAutoscaler):
         super().update_version(version, spec, update_mode=update_mode)
         self._setup_fallback_options(spec)
 
-    def _infer_target_num_replicas(
+    def infer_target_num_replicas(
             self, live_replicas: List['replica_managers.ReplicaInfo']) -> int:
         # On-demand replicas that fill in for spot replicas are launched on top
         # of them, so counting both would overestimate the target. There are

@@ -219,17 +219,26 @@ def _replica(
     replica.is_terminal = (status
                            in serve_state.ReplicaStatus.terminal_statuses())
     replica.is_spot = is_spot
+    replica.status_property = mock.Mock()
+    replica.status_property.unrecoverable_failure.return_value = False
     return replica
 
 
 class TestAutoscalerTargetOnRestart(unittest.TestCase):
     """A controller restart keeps the replicas the service has scaled to."""
 
-    def _restart(self, spec, replicas, version=1) -> autoscalers.Autoscaler:
+    def _restart(self,
+                 spec,
+                 replicas,
+                 version=1,
+                 old_spec=None) -> autoscalers.Autoscaler:
         with mock.patch.object(replica_managers, 'SkyPilotReplicaManager'), \
              mock.patch.object(serve_state,
                                'get_replica_infos',
-                               return_value=replicas):
+                               return_value=replicas), \
+             mock.patch.object(serve_state,
+                               'get_spec',
+                               return_value=old_spec or spec):
             return controller.SkyServeController('svc',
                                                  spec,
                                                  version,
@@ -298,6 +307,32 @@ class TestAutoscalerTargetOnRestart(unittest.TestCase):
         decisions = autoscaler.generate_scaling_decisions(replicas, [1])
         self.assertEqual([d.operator for d in decisions],
                          [autoscalers.AutoscalerDecisionOperator.SCALE_UP] * 4)
+
+    def test_update_that_changes_the_policy(self):
+        # The target is 4 before and after the update. Each version's replicas
+        # count with the policy they were launched with.
+        starting = serve_state.ReplicaStatus.STARTING
+        plain = _autoscaling_spec()
+        fallback = _autoscaling_spec(base_ondemand_fallback_replicas=2)
+        overprovision = _autoscaling_spec(num_overprovision=2)
+        for old_spec, new_spec, old_replicas, new_replicas in [
+            (plain, fallback, [_replica(i, is_spot=True) for i in range(1, 5)],
+             [_replica(i, 2, starting, is_spot=i < 7) for i in range(5, 9)]),
+            (overprovision, plain, [_replica(i) for i in range(1, 7)],
+             [_replica(i, 2, starting) for i in range(7, 11)]),
+        ]:
+            replicas = old_replicas + new_replicas
+            autoscaler = self._restart(new_spec,
+                                       replicas,
+                                       version=2,
+                                       old_spec=old_spec)
+            self.assertEqual(autoscaler.target_num_replicas, 4)
+            operators = [
+                d.operator
+                for d in autoscaler.generate_scaling_decisions(replicas, [1])
+            ]
+            self.assertNotIn(autoscalers.AutoscalerDecisionOperator.SCALE_UP,
+                             operators)
 
     def test_on_demand_fallback_is_not_counted_twice(self):
         # The target is 4: two spot replicas are ready, and two on-demand
