@@ -287,6 +287,7 @@ cloud_dependencies: Dict[str, List[str]] = {
     'slurm': [],
     'yotta': [],  # No dependencies needed for Yotta
     'verda': [],  # No dependencies needed for verda
+    'fluence': [],  # No dependencies needed for fluence
 }
 
 # Calculate which clouds should be included in the [all] installation.
