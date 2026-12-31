@@ -106,12 +106,21 @@ def make_gpu_info_json(acc_name: str, manufacturer: str, gpu_count: int,
 
 
 def fetch_pricing() -> Dict[str, Any]:
-    """Fetches the public Daytona pricing feed."""
+    """Fetches the public Daytona pricing feed.
+
+    Raises:
+        ValueError: If the feed has no GPU or resource prices. Writing the
+            catalog anyway would drop every GPU from it.
+    """
     response = requests.get(PRICING_URL, timeout=TIMEOUT)
     response.raise_for_status()
     pricing = response.json()
-    assert isinstance(pricing.get('gpus'), list), pricing
-    assert isinstance(pricing.get('resources'), dict), pricing
+    for key, expected_type in (('gpus', list), ('resources', dict)):
+        value = pricing.get(key)
+        if not isinstance(value, expected_type) or not value:
+            raise ValueError(f'Unexpected Daytona pricing feed: {key!r} should '
+                             f'be a non-empty {expected_type.__name__}, got '
+                             f'{value!r}.')
     return pricing
 
 

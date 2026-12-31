@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
+from sky import catalog
 from sky import sky_logging
 from sky.utils import status_lib
 
@@ -219,8 +220,6 @@ def get_sandbox(sandbox_id: str) -> Dict[str, Any]:
 
 def _catalog_shape(instance_type: str) -> Tuple[int, int]:
     """Returns the (vCPUs, memory GiB) of a GPU instance type."""
-    # Imported lazily: the catalog module loads the Daytona catalog CSV.
-    from sky import catalog  # pylint: disable=import-outside-toplevel
     cpus, memory = catalog.get_vcpus_mem_from_instance_type(instance_type,
                                                             clouds='daytona')
     if cpus is None or memory is None:
