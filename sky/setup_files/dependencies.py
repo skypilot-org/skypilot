@@ -283,6 +283,7 @@ cloud_dependencies: Dict[str, List[str]] = {
     # modal.clustered (multi-node) is exported since 1.6.0.
     'modal': ['modal>=1.6.0; python_version>="3.10"'],
     'shadeform': [],  # No dependencies needed for shadeform
+    'everxcloud': [],  # No dependencies needed for everxcloud
     # Slurm hostlist expansion is implemented in sky.utils.hostlist_utils.
     'slurm': [],
     'yotta': [],  # No dependencies needed for Yotta

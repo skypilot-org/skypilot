@@ -124,6 +124,7 @@ export const WORKSPACE_CLOUD_KEYS = new Set([
   'hyperbolic',
   'seeweb',
   'shadeform',
+  'everxcloud',
   'yotta',
   'mithril',
   'cloudflare',

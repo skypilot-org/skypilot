@@ -1,0 +1,6 @@
+InstanceType,AcceleratorName,AcceleratorCount,vCPUs,MemoryGiB,Price,SpotPrice,Region,GpuInfo
+rtx-pro-6000-96gb-mig-1g-24gb_1x,RTXPRO6000-MIG-1g-24gb,1,7.0,14,0.45,,sg,"{'Gpus': [{'Name': 'RTXPRO6000-MIG-1g-24gb', 'Manufacturer': 'NVIDIA', 'Count': 1.0, 'MemoryInfo': {'SizeInMiB': 24576}, 'TotalGpuMemoryInMiB': 24576}], 'TotalGpuMemoryInMiB': 24576}"
+h100-80gb_1x,H100,1,16.0,125,1.99,,us,"{'Gpus': [{'Name': 'H100', 'Manufacturer': 'NVIDIA', 'Count': 1.0, 'MemoryInfo': {'SizeInMiB': 81920}, 'TotalGpuMemoryInMiB': 81920}], 'TotalGpuMemoryInMiB': 81920}"
+h100-80gb_2x,H100,2,32.0,250,3.98,,us,"{'Gpus': [{'Name': 'H100', 'Manufacturer': 'NVIDIA', 'Count': 2.0, 'MemoryInfo': {'SizeInMiB': 81920}, 'TotalGpuMemoryInMiB': 163840}], 'TotalGpuMemoryInMiB': 163840}"
+h100-80gb_4x,H100,4,64.0,500,7.96,,us,"{'Gpus': [{'Name': 'H100', 'Manufacturer': 'NVIDIA', 'Count': 4.0, 'MemoryInfo': {'SizeInMiB': 81920}, 'TotalGpuMemoryInMiB': 327680}], 'TotalGpuMemoryInMiB': 327680}"
+h100-80gb_8x,H100,8,128.0,1000,15.92,,us,"{'Gpus': [{'Name': 'H100', 'Manufacturer': 'NVIDIA', 'Count': 8.0, 'MemoryInfo': {'SizeInMiB': 81920}, 'TotalGpuMemoryInMiB': 655360}], 'TotalGpuMemoryInMiB': 655360}"

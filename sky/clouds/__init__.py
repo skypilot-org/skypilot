@@ -17,6 +17,7 @@ from sky.clouds.aws import AWS
 from sky.clouds.azure import Azure
 from sky.clouds.cudo import Cudo
 from sky.clouds.do import DO
+from sky.clouds.everxcloud import EverXCloud
 from sky.clouds.fluidstack import Fluidstack
 from sky.clouds.gcp import GCP
 from sky.clouds.hyperbolic import Hyperbolic
@@ -56,6 +57,7 @@ __all__ = [
     'Slurm',
     'RunPod',
     'Shadeform',
+    'EverXCloud',
     'Vast',
     'OCI',
     'Verda',

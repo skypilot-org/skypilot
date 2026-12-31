@@ -277,6 +277,7 @@ This will produce a summary like:
     Fluidstack: enabled
     Cudo: enabled
     Shadeform: enabled
+    EverXCloud: enabled
     IBM: enabled
     SCP: enabled
     Seeweb: enabled
@@ -1625,6 +1626,24 @@ Go to the `API Key Management <https://platform.shadeform.ai/settings/api>`_ pag
 
   mkdir -p ~/.shadeform
   echo "<your_api_key_here>" > ~/.shadeform/api_key
+
+EverXCloud |community-badge|
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+`EverXCloud <https://everxcloud.ai/>`_ is a GPU cloud and marketplace. To configure EverXCloud access, no extra Python dependencies are needed.
+
+Create an API key (with the :code:`instances` and :code:`ssh_keys` scopes) in the EverXCloud portal, then save it to :code:`~/.everxcloud/api_key`, or export it as :code:`EVERXCLOUD_API_KEY`:
+
+.. code-block:: shell
+
+  mkdir -p -m 700 ~/.everxcloud
+  (umask 077; echo "<your_api_key_here>" > ~/.everxcloud/api_key)
+
+Each instance type is one GPU model and count (for example :code:`RTXPRO6000-MIG-1g-24gb:1`, or :code:`B300:8`), and the regions are the two-letter EverXCloud region codes. At launch time SkyPilot picks the cheapest live offer for the requested type and region.
+
+.. note::
+
+  EverXCloud instances are unprivileged containers (user :code:`ubuntu`, no root, no :code:`sudo`) reachable over SSH through a regional relay. SkyPilot installs a passthrough :code:`sudo` shim for its own setup commands. Limitations: single-node clusters only, no stop/start (use :code:`sky down`), no spot instances, no opening additional ports, and no object-store mounting (use :code:`mode: COPY`). :code:`image_id` is an EverXCloud template id (default :code:`ubuntu-cuda`) or :code:`docker:<image>`.
 
 IBM |community-badge|
 ~~~~~~~~~~~~~~~~~~~~~
