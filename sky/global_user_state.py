@@ -330,7 +330,7 @@ def _bound_user_upsert_transaction(session: orm.Session) -> None:
 @contextlib.contextmanager
 def _user_upsert_session(
         engine: sqlalchemy.engine.Engine) -> Iterator[orm.Session]:
-    """A session for the users upsert, bounded as described above.
+    """A session for a single-row auth-path write, bounded as described above.
 
     SQLite has no `SET LOCAL`. There the lock_timeout value bounds the
     connection's `PRAGMA busy_timeout` instead. That setting belongs to the
@@ -4049,11 +4049,14 @@ def update_service_account_token_last_used(token_id: str,
     commit refreshes the row, and every other caller's UPDATE re-evaluates
     against the committed row, matches zero rows, and writes nothing (no
     redundant WAL/dead-tuple churn).
+
+    Runs on the auth thread pool, so the wait for a locked row is bounded
+    like the users upsert.
     """
     engine = _db_manager.get_engine()
     last_used_at = int(time.time())
 
-    with orm.Session(engine) as session:
+    with _user_upsert_session(engine) as session:
         query = session.query(service_account_token_table).filter_by(
             token_id=token_id)
         if min_interval_seconds > 0:

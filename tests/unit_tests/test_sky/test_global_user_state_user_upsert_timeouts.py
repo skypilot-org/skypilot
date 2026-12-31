@@ -225,6 +225,15 @@ class TestPostgresUpsertIsBounded:
         ]
 
 
+def test_token_last_used_update_is_bounded_on_postgres(postgres_session):
+    """The other write on the auth pool: SET LOCAL precedes the UPDATE."""
+    global_user_state.update_service_account_token_last_used(
+        'token', min_interval_seconds=60)
+    assert [str(s) for s in postgres_session.statements
+           ] == _expected_set_local() + ['QUERY']
+    assert postgres_session.commit_after == 4
+
+
 class TestPostgresUpsertRefusesRebind:
 
     @staticmethod
@@ -517,6 +526,23 @@ class TestSqliteUpsertIsBounded:
                                match='database is locked'):
                 global_user_state.add_or_update_user(
                     models.User(id='u-locked', name='tester'))
+            assert time.monotonic() - start < 2
+        finally:
+            blocker.rollback()
+            blocker.close()
+
+    def test_token_last_used_update_gives_up_within_the_auth_deadline(
+            self, tmp_path, monkeypatch):
+        monkeypatch.setenv(_DEADLINE_ENV, '2')
+        engine = _fresh_sqlite_db(tmp_path, monkeypatch)
+        blocker = sqlite3.connect(engine.url.database)
+        blocker.execute('BEGIN IMMEDIATE')
+        try:
+            start = time.monotonic()
+            with pytest.raises(sqlalchemy.exc.OperationalError,
+                               match='database is locked'):
+                global_user_state.update_service_account_token_last_used(
+                    'token')
             assert time.monotonic() - start < 2
         finally:
             blocker.rollback()
