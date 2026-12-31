@@ -1794,9 +1794,9 @@ The pool never scales above this count. Must be greater than or equal to ``min_w
 ``pool.queue_length_threshold``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Number of pending jobs that triggers upscaling (default: 1).
+Minimum waiting backlog required to trigger upscaling (default: 1).
 
-When the number of pending jobs exceeds this threshold, the pool scales up. Requires ``max_workers`` to be set.
+Active demand is computed over non-terminal, non-cancelling jobs (``PENDING``, ``STARTING``, ``RUNNING``, ``WINDING_DOWN``, ``RECOVERING``) as ``desired = active_workers + unassigned_jobs``. When the waiting backlog (``max(0, desired - current_target)``) is greater than or equal to ``queue_length_threshold``, the pool scales directly to active demand (clipped to ``[min_workers, max_workers]``). When scaling up from 0 with ``0 < desired < queue_length_threshold``, the pool boots 1 worker so small queues are not starved. Requires ``max_workers`` to be set.
 
 .. code-block:: yaml
 
