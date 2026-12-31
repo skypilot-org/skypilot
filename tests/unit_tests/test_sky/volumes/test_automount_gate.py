@@ -3,7 +3,6 @@ import pytest
 
 from sky import exceptions
 from sky import models
-from sky.backends import backend_utils
 from sky.utils import status_lib
 from sky.utils import volume as volume_utils
 
@@ -30,11 +29,10 @@ def _record(status: status_lib.VolumeStatus,
 
 
 def _reject(record, description='Auto-mount volume', remove_hint='remove it'):
-    backend_utils._reject_not_ready_volume(  # pylint: disable=protected-access
-        'vol',
-        record,
-        description=description,
-        remove_hint=remove_hint)
+    volume_utils.reject_not_ready_volume('vol',
+                                         record,
+                                         description=description,
+                                         remove_hint=remove_hint)
 
 
 class TestRejectNotReadyVolume:
