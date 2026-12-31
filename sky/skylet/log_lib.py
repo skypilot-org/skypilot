@@ -503,7 +503,8 @@ def start_orphan_watchdog() -> None:
 def _follow_job_logs(file,
                      job_id: int,
                      start_streaming: bool,
-                     start_streaming_at: str = '') -> Iterator[str]:
+                     start_streaming_at: str = '',
+                     last_line: str = '') -> Iterator[str]:
     """Yield each line from a file as they are written.
 
     `sleep_sec` is the time to sleep after empty reads. """
@@ -523,6 +524,7 @@ def _follow_job_logs(file,
                     # TODO(zhwu): Consider using '\33[2K' to clear the
                     # line when line endswith '\r' (to avoid previous line
                     # to long problem). `colorama.ansi.clear_line`
+                    last_line = line
                     yield line
                 line = ''
         else:
@@ -540,6 +542,8 @@ def _follow_job_logs(file,
                     time.sleep(1 + SKY_LOG_TAILING_GAP_SECONDS)
                     wait_last_logs = False
                     continue
+                if last_line and not last_line.endswith('\n'):
+                    yield '\n'
                 status_str = status.value if status is not None else 'None'
                 finish = ux_utils.finishing_message(
                     f'Job finished (status: {status_str}).')
@@ -749,6 +753,7 @@ def tail_logs(job_id: Optional[int],
         # multiple lines.
         start_streaming = False
         end_pos = 0
+        last_line = ''
         if tail > 0:
             with open(log_path, 'r', newline='', encoding='utf-8') as peek:
                 head_lines_of_log_file = _peek_head_lines(peek)
@@ -760,6 +765,7 @@ def tail_logs(job_id: Optional[int],
                 if start_stream_at in line:
                     start_streaming = True
                 if start_streaming:
+                    last_line = line
                     print(line, end='')
             print(end='', flush=True)
         with open(log_path, 'r', newline='', encoding='utf-8') as log_file:
@@ -767,11 +773,13 @@ def tail_logs(job_id: Optional[int],
             for line in _follow_job_logs(log_file,
                                          job_id=job_id,
                                          start_streaming=start_streaming,
-                                         start_streaming_at=start_stream_at):
+                                         start_streaming_at=start_stream_at,
+                                         last_line=last_line):
                 print(line, end='', flush=True)
     else:
         try:
             start_streaming = False
+            last_line = ''
             if tail > 0:
                 with open(log_path, 'r', encoding='utf-8') as peek:
                     head_lines_of_log_file = _peek_head_lines(peek)
@@ -782,6 +790,7 @@ def tail_logs(job_id: Optional[int],
                     if start_stream_at in line:
                         start_streaming = True
                     if start_streaming:
+                        last_line = line
                         print(line, end='', flush=True)
             else:
                 with open(log_path, 'r', encoding='utf-8') as log_file:
@@ -789,10 +798,13 @@ def tail_logs(job_id: Optional[int],
                         if start_stream_at in line:
                             start_streaming = True
                         if start_streaming:
+                            last_line = line
                             print(line, end='', flush=True)
             status_str = status.value if status is not None else 'None'
             # Only show "Job finished" for actually terminal states
             if status is not None and status.is_terminal():
+                if last_line and not last_line.endswith('\n'):
+                    print(flush=True)
                 print(ux_utils.finishing_message(
                     f'Job finished (status: {status_str}).'),
                       flush=True)
@@ -859,6 +871,7 @@ def tail_logs_iter(job_id: Optional[int],
         # multiple lines.
         start_streaming = False
         end_pos = 0
+        last_line = ''
         if tail > 0:
             with open(log_path, 'r', newline='', encoding='utf-8') as peek:
                 head_lines_of_log_file = _peek_head_lines(peek)
@@ -870,17 +883,20 @@ def tail_logs_iter(job_id: Optional[int],
                 if start_stream_at in line:
                     start_streaming = True
                 if start_streaming:
+                    last_line = line
                     yield line
         with open(log_path, 'r', newline='', encoding='utf-8') as log_file:
             log_file.seek(end_pos)
             for line in _follow_job_logs(log_file,
                                          job_id=job_id,
                                          start_streaming=start_streaming,
-                                         start_streaming_at=start_stream_at):
+                                         start_streaming_at=start_stream_at,
+                                         last_line=last_line):
                 yield line
     else:
         try:
             start_streaming = False
+            last_line = ''
             if tail > 0:
                 with open(log_path, 'r', encoding='utf-8') as peek:
                     head_lines_of_log_file = _peek_head_lines(peek)
@@ -891,6 +907,7 @@ def tail_logs_iter(job_id: Optional[int],
                     if start_stream_at in line:
                         start_streaming = True
                     if start_streaming:
+                        last_line = line
                         yield line
             else:
                 with open(log_path, 'r', encoding='utf-8') as log_file:
@@ -898,10 +915,13 @@ def tail_logs_iter(job_id: Optional[int],
                         if start_stream_at in line:
                             start_streaming = True
                         if start_streaming:
+                            last_line = line
                             yield line
             status_str = status.value if status is not None else 'None'
             # Only show "Job finished" for actually terminal states
             if status is not None and status.is_terminal():
+                if last_line and not last_line.endswith('\n'):
+                    yield '\n'
                 finish = ux_utils.finishing_message(
                     f'Job finished (status: {status_str}).')
                 yield finish + '\n'

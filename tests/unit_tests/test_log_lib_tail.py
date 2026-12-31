@@ -15,6 +15,7 @@ import tempfile
 
 import pytest
 
+from sky.skylet import job_lib
 from sky.skylet import log_lib
 
 
@@ -261,3 +262,45 @@ def test_offset_pages_keep_other_separators(log_path, tail):
         pages.insert(0, ''.join(lines))
         offset += len(lines)
     assert ''.join(pages) == text
+
+
+def test_tail_logs_iter_separates_status_after_bare_cr(tmp_path, monkeypatch):
+    """Terminal status must start on a new line after a bare ``\\r``."""
+    log_dir = str(tmp_path)
+    log_file = os.path.join(log_dir, 'run.log')
+    _write_bytes(
+        log_file,
+        (f'{log_lib.LOG_FILE_START_STREAMING_AT}\n'
+         'Download: 50%|##\rDownload: 100%|####\r').encode(),
+    )
+    monkeypatch.setattr(
+        job_lib,
+        'update_job_status',
+        lambda job_ids, silent=True: [job_lib.JobStatus.SUCCEEDED],
+    )
+    output = ''.join(
+        log_lib.tail_logs_iter(job_id=1, log_dir=log_dir, follow=False,
+                               tail=10))
+    assert 'Download: 100%|####\r\n' in output
+    assert 'Job finished (status: SUCCEEDED).' in output
+
+
+def test_tail_logs_iter_no_extra_newline_after_lf(tmp_path, monkeypatch):
+    """LF-terminated output must not gain an extra blank line before status."""
+    log_dir = str(tmp_path)
+    log_file = os.path.join(log_dir, 'run.log')
+    _write_bytes(
+        log_file,
+        (f'{log_lib.LOG_FILE_START_STREAMING_AT}\nDone\n').encode(),
+    )
+    monkeypatch.setattr(
+        job_lib,
+        'update_job_status',
+        lambda job_ids, silent=True: [job_lib.JobStatus.SUCCEEDED],
+    )
+    chunks = list(
+        log_lib.tail_logs_iter(job_id=1, log_dir=log_dir, follow=False,
+                               tail=10))
+    assert '\n' not in chunks
+    assert chunks[-1].endswith('\n')
+    assert 'Job finished (status: SUCCEEDED).' in chunks[-1]
