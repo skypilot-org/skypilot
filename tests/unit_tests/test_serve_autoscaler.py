@@ -389,6 +389,29 @@ class TestAutoscalerTargetOnRestart(unittest.TestCase):
         self.assertEqual(autoscaler.generate_scaling_decisions(replicas, [1]),
                          [])
 
+    def test_target_below_base_on_demand_replicas(self):
+        # The target is 1, so one on-demand replica is enough.
+        spec = _autoscaling_spec(base_ondemand_fallback_replicas=2)
+        overprovision = _autoscaling_spec(base_ondemand_fallback_replicas=2,
+                                          num_overprovision=1)
+        new_service = autoscalers.Autoscaler.from_spec('svc', spec, 2)
+        updated = autoscalers.Autoscaler.from_spec('svc', overprovision, 1)
+        updated.update_version(2, spec, serve_utils.DEFAULT_UPDATE_MODE)
+        for autoscaler, replicas in [(new_service, []),
+                                     (updated, [_replica(1)])]:
+            decisions = autoscaler.generate_scaling_decisions(replicas, [1])
+            self.assertEqual([
+                (decision.operator, decision.target) for decision in decisions
+            ], [(autoscalers.AutoscalerDecisionOperator.SCALE_UP, {
+                'use_spot': False
+            })])
+
+        replicas = [_replica(2, 2)]
+        restarted = self._restart(spec, replicas, version=2)
+        self.assertEqual(restarted.target_num_replicas, 1)
+        self.assertEqual(restarted.generate_scaling_decisions(replicas, [2]),
+                         [])
+
     @mock.patch('sky.serve.autoscalers.managed_job_state.'
                 'get_nonterminal_job_ids_by_pool',
                 return_value=[])

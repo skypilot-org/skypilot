@@ -1041,6 +1041,9 @@ class FallbackRequestRateAutoscaler(RequestRateAutoscaler):
         # bound when most spot replicas are gone.
         num_spot = sum(1 for info in live_replicas if info.is_spot)
         num_ondemand = len(live_replicas) - num_spot
+        if num_spot == 0:
+            # The target can be smaller than `base_ondemand_fallback_replicas`.
+            return num_ondemand
         return max(
             num_spot + self.base_ondemand_fallback_replicas -
             (self.num_overprovision or 0), num_ondemand)
@@ -1085,9 +1088,12 @@ class FallbackRequestRateAutoscaler(RequestRateAutoscaler):
         scaling_decisions: List[AutoscalerDecision] = []
         all_replica_ids_to_scale_down: List[int] = []
 
-        # Decide how many spot instances to launch.
-        num_spot_to_provision = (self.get_final_target_num_replicas() -
-                                 self.base_ondemand_fallback_replicas)
+        # Decide how many spot instances to launch. The target can be smaller
+        # than `base_ondemand_fallback_replicas`.
+        num_spot_to_provision = max(
+            0,
+            self.get_final_target_num_replicas() -
+            self.base_ondemand_fallback_replicas)
         if num_nonterminal_spot < num_spot_to_provision:
             # Not enough spot instances, scale up.
             num_spot_to_scale_up = (num_spot_to_provision -
