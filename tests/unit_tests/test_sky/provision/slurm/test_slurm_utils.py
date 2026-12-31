@@ -483,6 +483,18 @@ class TestGetSlurmNodeInfoList:
         assert result[0]['total_gpus'] == 8
         assert result[0]['free_gpus'] == 0
 
+    @pytest.mark.parametrize('state', ['idle*', 'down*', 'mix*'])
+    def test_nonresponding_node_has_no_free_gpus(self, monkeypatch, state):
+        fake_client = _FakeSlurmClient(
+            node_infos=[self._make_sinfo_node(state)])
+        self._patch(monkeypatch, fake_client)
+
+        result = utils._get_slurm_node_info_list('cluster-a')
+
+        assert result[0]['node_state'] == state
+        assert result[0]['total_gpus'] == 8
+        assert result[0]['free_gpus'] == 0
+
     def test_alloc_tres_empty_on_idle_node(self, monkeypatch):
         """An idle node with empty AllocTRES should have all GPUs free."""
         fake_client = _FakeSlurmClient(

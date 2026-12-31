@@ -323,10 +323,12 @@ const aggregateSlurmPartitions = (nodes) => {
         gpu_name: gpuName,
         gpu_total: 0,
         gpu_free: 0,
+        gpu_not_ready: 0,
         requestableQtys: new Set(),
       };
       type.gpu_total += node.gpu_total || 0;
       type.gpu_free += node.gpu_free || 0;
+      type.gpu_not_ready += node.gpu_not_ready || 0;
       slurmRequestableCounts(node.gpu_total || 0).forEach((count) =>
         type.requestableQtys.add(count)
       );
