@@ -228,6 +228,38 @@ def delete_pod_group(context: Optional[str], namespace: str, name: str) -> None:
                 raise
 
 
+def cleanup_pod_group(context: Optional[str], namespace: str,
+                      name: str) -> None:
+    """Deletes the PodGroup and its Workload, if this cluster has them.
+
+    Unlike delete_pod_group(), tolerates a denied delete when there is nothing
+    to delete. ensure_pod_group() deletes before it creates, so a launch that
+    may not delete these objects did not create any, and failing its cleanup
+    would hide the error that lets it fail over to another context.
+    """
+    try:
+        delete_pod_group(context, namespace, name)
+    except kubernetes.api_exception() as e:
+        if e.status != 403:
+            raise
+        try:
+            exists = any(
+                _get(context, namespace, plural, name) is not None
+                for plural in (POD_GROUPS, WORKLOADS))
+        except kubernetes.api_exception() as get_error:
+            if get_error.status != 403:
+                raise
+            # Only a cluster launched before the permissions were revoked can
+            # have left something behind.
+            logger.warning(
+                f'No permission to delete or get PodGroup and Workload '
+                f'{name!r} in namespace {namespace!r} of context {context!r}. '
+                'If they exist, delete them manually.')
+            return
+        if exists:
+            raise
+
+
 def _wait_for_deletion(context: Optional[str], namespace: str,
                        name: str) -> None:
     deadline = time.time() + _DELETION_TIMEOUT_SECONDS

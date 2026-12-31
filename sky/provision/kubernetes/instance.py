@@ -3942,8 +3942,8 @@ def cleanup_cluster_resources(
     if kai.uses_kai(provider_config):
         kai.delete_pod_group(context, namespace, cluster_name_on_cloud)
     if workload_scheduling.uses_workload_scheduling(provider_config):
-        workload_scheduling.delete_pod_group(context, namespace,
-                                             cluster_name_on_cloud)
+        workload_scheduling.cleanup_pod_group(context, namespace,
+                                              cluster_name_on_cloud)
 
 
 # The probe runs as soon as ray-installation finishes in step 2 of the

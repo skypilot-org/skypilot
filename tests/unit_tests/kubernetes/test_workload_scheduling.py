@@ -32,21 +32,24 @@ class FakeSchedulingApi:
         self.objects = {}
         self.calls = []
         self.status = None  # Fails every request with this status.
+        self.denied = set()  # Verbs that fail with a 403.
         self.topology_gate = True
         # How many reads a deleted PodGroup's finalizer survives.
         self.finalizer_reads = 0
         self.uid = 0
 
-    def _check(self, args, plural):
+    def _check(self, args, plural, verb):
         assert args == ('scheduling.k8s.io', 'v1beta1', 'ns')
         assert plural in ('workloads', 'podgroups')
         if self.status is not None:
             raise FakeApiException(self.status)
+        if verb in self.denied:
+            raise FakeApiException(403)
 
     def create_namespaced_custom_object(self, group, version, namespace, plural,
                                         body, **kwargs):
         del kwargs
-        self._check((group, version, namespace), plural)
+        self._check((group, version, namespace), plural, 'create')
         key = (plural, body['metadata']['name'])
         if key in self.objects:
             raise FakeApiException(409)
@@ -68,7 +71,7 @@ class FakeSchedulingApi:
     def get_namespaced_custom_object(self, group, version, namespace, plural,
                                      name, **kwargs):
         del kwargs
-        self._check((group, version, namespace), plural)
+        self._check((group, version, namespace), plural, 'get')
         obj = self.objects.get((plural, name))
         if obj is None:
             raise FakeApiException(404)
@@ -82,7 +85,7 @@ class FakeSchedulingApi:
     def delete_namespaced_custom_object(self, group, version, namespace, plural,
                                         name, **kwargs):
         del kwargs
-        self._check((group, version, namespace), plural)
+        self._check((group, version, namespace), plural, 'delete')
         if (plural, name) not in self.objects:
             raise FakeApiException(404)
         self.calls.append(('delete', plural))
@@ -94,7 +97,7 @@ class FakeSchedulingApi:
     def patch_namespaced_custom_object(self, group, version, namespace, plural,
                                        name, body, **kwargs):
         del kwargs
-        self._check((group, version, namespace), plural)
+        self._check((group, version, namespace), plural, 'patch')
         # A JSON merge patch, which replaces lists.
         self.objects[(plural, name)]['spec'].update(copy.deepcopy(body['spec']))
         self.calls.append(('patch', plural))
@@ -255,6 +258,40 @@ def test_cleanup_deletes_both_objects(api, monkeypatch, enabled):
         'workload_aware_scheduling': enabled,
     })
     assert bool(api.objects) != enabled
+
+
+def _cleanup(monkeypatch):
+    monkeypatch.setattr(instance, '_delete_cluster_services',
+                        lambda *a, **k: None)
+    monkeypatch.setattr(instance.registry_secret, 'delete',
+                        lambda *a, **k: None)
+    instance.cleanup_cluster_resources(CLUSTER, {
+        'namespace': 'ns',
+        'context': 'ctx',
+        'workload_aware_scheduling': True,
+    })
+
+
+@pytest.mark.parametrize('denied', [{'delete'}, {'delete', 'get'}])
+def test_cleanup_after_a_denied_launch_does_not_raise(api, monkeypatch, denied):
+    """Raising would hide the error that lets the launch fail over."""
+    api.denied = denied
+    with pytest.raises(exceptions.ProvisionUnsupportedError):
+        _ensure()
+    _cleanup(monkeypatch)
+    assert not api.objects
+
+
+@pytest.mark.parametrize('remaining', ['workloads', 'podgroups'])
+def test_cleanup_reports_objects_it_may_not_delete(api, monkeypatch, remaining):
+    _ensure()
+    api.objects = {
+        key: obj for key, obj in api.objects.items() if key[0] == remaining
+    }
+    api.denied = {'delete'}
+    with pytest.raises(FakeApiException) as e:
+        _cleanup(monkeypatch)
+    assert e.value.status == 403
 
 
 def test_priority_class_from_pod_config_reaches_the_pod_group(api):

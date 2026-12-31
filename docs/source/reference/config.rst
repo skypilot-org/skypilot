@@ -2445,7 +2445,7 @@ Gang scheduling by the default Kubernetes scheduler (optional). Needs Kubernetes
 ``scheduling.k8s.io/v1beta1`` API enabled. See
 :ref:`kubernetes-example-workload-aware-scheduling`. Cannot be combined with
 :ref:`kubernetes.kueue <config-yaml-kubernetes-kueue>` or
-:ref:`kubernetes.kai <config-yaml-kubernetes-kai>`.
+:ref:`kubernetes.kai <config-yaml-kubernetes-kai>`. SSH node pools ignore it.
 
 The time a cluster waits for room for all of its pods counts toward
 :ref:`kubernetes.provision_timeout <config-yaml-kubernetes-provision-timeout>`.

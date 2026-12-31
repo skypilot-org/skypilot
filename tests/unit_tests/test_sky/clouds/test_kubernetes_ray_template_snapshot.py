@@ -911,6 +911,24 @@ def test_kai_queue_name_injection_cannot_claim_service_account() -> None:
     _assert_identity_intact(pod)
 
 
+@pytest.mark.parametrize('case_name',
+                         ['kai', 'kueue', 'workload_aware_scheduling'])
+@pytest.mark.parametrize('name', ['null', 'off', '123'])
+def test_priority_class_stays_a_string(case_name: str, name: str) -> None:
+    """PriorityClass names that YAML would read as another type."""
+    variables = _build_variables(case_name)
+    variables['priority_class'] = name
+    config = yaml.safe_load(_render(variables))
+    pod = config['available_node_types']['ray_head_default']['node_config']
+    if case_name == 'kueue':
+        annotations = pod['metadata']['annotations']
+        assert annotations['skypilot-priority-class'] == name
+        return
+    assert pod['spec']['priorityClassName'] == name
+    if case_name == 'kai':
+        assert config['provider']['kai_priority_class'] == name
+
+
 def test_volume_mount_path_injection_cannot_claim_service_account() -> None:
     payload = '/mnt\n        serviceAccountName: skypilot-api-sa'
     mount = {
@@ -1015,7 +1033,6 @@ _REVIEWED_BARE_INTERPOLATIONS = frozenset({
     'num_nodes|string',
     'path',
     'preemption_hook_timeout',
-    'priority_class',
     'raise_nofile_limit_command',
     'ray_dashboard_port',
     'ray_head_start_command',
@@ -1051,6 +1068,7 @@ _USER_CONTROLLED_SCALAR_EXPRS = [
     'k8s_kai_required_topology_level',
     'k8s_kai_preferred_topology_level',
     'k8s_workload_topology_key',
+    'priority_class',
     'workspace',
     'k8s_high_availability_storage_class_name',
     'label_key',

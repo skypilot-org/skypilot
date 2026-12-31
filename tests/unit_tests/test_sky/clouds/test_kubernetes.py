@@ -12,6 +12,7 @@ import pytest
 from sky import exceptions as sky_exceptions
 from sky.adaptors import kubernetes as kubernetes_adaptor
 from sky.clouds import kubernetes
+from sky.clouds import ssh
 from sky.clouds.utils import gcp_utils
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.utils import resources_utils
@@ -2355,15 +2356,18 @@ class TestKubernetesMakeDeployResourcesVariables(unittest.TestCase):
             'MIRROR_CANDIDATES="mirrors.wikimedia.org mirror.umd.edu"',
             rendered)
 
-    def _deploy_vars_with_kai(self, kai):
+    def _deploy_vars_with_kai(self,
+                              kai,
+                              cloud_cls=kubernetes.Kubernetes,
+                              region=None):
         with patch('sky.skypilot_config.get_effective_kai_value',
                    side_effect=lambda key, **kwargs: kai.get(key)):
-            return kubernetes.Kubernetes().make_deploy_resources_variables(
+            return cloud_cls().make_deploy_resources_variables(
                 resources=self.resources,
                 cluster_name=resources_utils.ClusterName(
                     display_name=self.cluster_name,
                     name_on_cloud=self.cluster_name),
-                region=self.region,
+                region=region or self.region,
                 zones=None,
                 num_nodes=2,
                 dryrun=False)
@@ -2590,6 +2594,14 @@ class TestKubernetesMakeDeployResourcesVariables(unittest.TestCase):
                        return_value='q'):
                 with self.assertRaisesRegex(ValueError, 'set only one'):
                     self._deploy_vars_with_kai({})
+            # SSH node pools do not serve the APIs, so the setting is ignored.
+            ssh_region = mock.MagicMock()
+            ssh_region.name = 'ssh-pool'
+            deploy_vars = self._deploy_vars_with_kai({},
+                                                     cloud_cls=ssh.SSH,
+                                                     region=ssh_region)
+            self.assertIs(deploy_vars['k8s_workload_aware_scheduling'], False)
+            self.assertFalse(mock_timeout.call_args.args[3])
             was['enabled'] = False
             deploy_vars = self._deploy_vars_with_kai({'queue': 'q'})
             self.assertIs(deploy_vars['k8s_workload_aware_scheduling'], False)

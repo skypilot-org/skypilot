@@ -1642,11 +1642,14 @@ class Kubernetes(clouds.Cloud):
                 f'Context {context} must set kubernetes.kai.topology together '
                 'with kubernetes.kai.required_topology_level or '
                 'kubernetes.kai.preferred_topology_level.')
-        k8s_workload_aware_scheduling = bool(
-            skypilot_config.get_effective_workload_aware_scheduling_value(
-                'enabled',
-                region=context,
-                override_configs=resources.cluster_config_overrides))
+        # SSH node pools inherit this method, but their k3s does not serve the
+        # scheduling APIs, so the kubernetes setting does not apply to them.
+        k8s_workload_aware_scheduling = not isinstance(
+            self, clouds.SSH) and bool(
+                skypilot_config.get_effective_workload_aware_scheduling_value(
+                    'enabled',
+                    region=context,
+                    override_configs=resources.cluster_config_overrides))
         # Ignored when not enabled, so that one context or task can opt out of
         # settings made for all of them.
         k8s_workload_topology_key = (

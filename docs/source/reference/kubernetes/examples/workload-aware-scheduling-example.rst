@@ -23,7 +23,26 @@ Prerequisites
 
 * Permission to get, create, patch and delete ``workloads`` and ``podgroups`` in
   ``scheduling.k8s.io``, in the namespace SkyPilot launches into. The SkyPilot
-  Helm chart grants it by default for the cluster it is installed in.
+  Helm chart grants it by default for the cluster it is installed in, except in
+  the case below.
+
+.. note::
+
+   ``helm upgrade --reuse-values`` keeps the ``rbac.namespaceRules`` of the
+   previous release, so a release first installed with an older chart does not
+   get the new permission. The same applies if you set ``rbac.namespaceRules``
+   yourself. Before enabling workload-aware scheduling, add this rule to the
+   list. Helm replaces lists instead of merging them, so pass the complete list,
+   which ``helm get values <release> --all`` shows:
+
+   .. code-block:: yaml
+
+       rbac:
+         namespaceRules:
+           # ... the existing rules ...
+           - apiGroups: ["scheduling.k8s.io"]
+             resources: ["workloads", "podgroups"]
+             verbs: ["get", "create", "patch", "delete"]
 
 To try it on a local `kind <https://kind.sigs.k8s.io/>`_ cluster:
 
@@ -124,5 +143,6 @@ Limitations
 -----------
 
 * It cannot be combined with Kueue or KAI for the same cluster.
+* It does not apply to SSH node pools, which ignore the setting.
 * Do not set a different ``schedulerName`` in ``pod_config``, unless that
   scheduler supports ``PodGroup`` objects from ``scheduling.k8s.io``.
