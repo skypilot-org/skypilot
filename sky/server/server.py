@@ -28,8 +28,8 @@ import threading
 import time
 import traceback
 import typing
-from typing import (Any, Callable, Dict, List, Literal, Optional, Set, Tuple,
-                    Type, Union)
+from typing import (AbstractSet, Any, Callable, Dict, List, Literal, Optional,
+                    Set, Tuple, Type, Union)
 import uuid
 import zipfile
 
@@ -322,13 +322,20 @@ class RBACMiddleware(middleware_utils.ASGIMiddleware):
     """Middleware to handle RBAC."""
 
     async def on_request(self, request: fastapi.Request):
+        auth_user = getattr(request.state, 'auth_user', None)
+        # Synchronous handlers run without a request context; record the
+        # authenticated user so `common_utils.get_current_user()` names them
+        # instead of falling back to the server's OS user. Recorded before
+        # the RBAC exemptions below, which also cover handlers (e.g. under
+        # `/api/`) that act on behalf of the user.
+        if auth_user is not None:
+            common_utils.set_current_auth_user(auth_user)
         # TODO(hailong): should have a list of paths
         # that are not checked for RBAC
         if (request.url.path.startswith('/dashboard/') or
                 request.url.path.startswith('/api/')):
             return None
 
-        auth_user = request.state.auth_user
         if auth_user is None:
             return None
 
@@ -369,6 +376,10 @@ class RequestIDMiddleware(middleware_utils.ASGIMiddleware):
 
     async def on_request(self, request: fastapi.Request):
         request.state.request_id = requests_lib.get_new_request_id()
+        # Let code running inside the request (including synchronous handlers)
+        # see the id through common_utils.
+        common_utils.set_http_request_id(request.state.request_id,
+                                         request.url.path)
         return None
 
     def on_response(self, request: fastapi.Request, status_code: int,
@@ -425,7 +436,7 @@ def _extract_identity_from_jwt(
         logger.warning(f'Unexpected error decoding JWT: {e}')
         return None, metrics_utils.AUTH_PROXY_HEADER_JWT_DECODE_ERROR
     identity = payload.get(claim)
-    if not identity:
+    if not identity or not isinstance(identity, str):
         logger.warning(f'JWT from header has no usable {claim!r} claim')
         return None, metrics_utils.AUTH_PROXY_HEADER_JWT_CLAIM_MISSING
     return identity, None
@@ -440,7 +451,8 @@ def _extract_user_from_header(
 
     Supports both plaintext headers (e.g., X-Auth-Request-Email) and
     JWT-encoded headers. With count_unusable, a header that is present but
-    yields no identity is counted in the unusable-header metric.
+    yields no identity is counted in the unusable-header metric, and marked on
+    the request for `AnonymousRequestMiddleware`.
     """
     if proxy_config.header_name not in request.headers:
         return None
@@ -464,6 +476,10 @@ def _extract_user_from_header(
                 middleware_utils.increment,
                 metrics_utils.SKY_APISERVER_AUTH_PROXY_HEADER_UNUSABLE_TOTAL,
                 reason=unusable_reason)
+            # An empty header carries no identity to misread, so it counts as
+            # an absent one.
+            request.state.auth_proxy_header_unusable = (
+                unusable_reason != metrics_utils.AUTH_PROXY_HEADER_EMPTY)
         return None
 
     # MD5 only derives a stable user id from the (non-secret) user name;
@@ -933,17 +949,21 @@ _ANONYMOUS_ALLOWED_PATHS = ('/api/health', '/api/v1/auth/token')
 class AnonymousRequestMiddleware(middleware_utils.ASGIMiddleware):
     """Reject requests without an identity on an external proxy server.
 
-    See `server_config.rejects_anonymous_requests`. Innermost, so every core
-    and plugin authentication middleware has had its chance to set auth_user.
-    Unaffected: the server's own internal requests, and paths an auth
-    middleware marked as allowed anonymously (`anonymous_user`).
+    See `server_config.rejects_anonymous_requests`. A request whose identity
+    header cannot be read is always rejected: only a server configured for JWT
+    headers can get one. Innermost, so every core and plugin authentication
+    middleware has had its chance to set auth_user. Unaffected: the server's own
+    internal requests, and paths an auth middleware marked as allowed
+    anonymously (`anonymous_user`).
     """
 
     async def on_request(self, request: fastapi.Request):
         if (request.state.auth_user is not None or
                 getattr(request.state, 'anonymous_user', False) or
-                not server_config.rejects_anonymous_requests() or
                 loopback.is_trusted_local_request(request)):
+            return None
+        if not (getattr(request.state, 'auth_proxy_header_unusable', False) or
+                server_config.rejects_anonymous_requests()):
             return None
         if request.url.path in _ANONYMOUS_ALLOWED_PATHS:
             return None
@@ -1034,7 +1054,10 @@ class AuthProxyMiddleware(middleware_utils.ASGIMiddleware):
             # Same deadline as the upsert above; see the helper for why a new
             # user's seed is awaited while a returning one's repair is queued.
             failed = await db_lookup.ensure_role_for_authenticated_user(
-                auth_user.id, newly_added, request=request)
+                auth_user.id,
+                newly_added,
+                request=request,
+                actor=auth_user.name or auth_user.id)
             if failed is not None:
                 return failed
 
@@ -1946,6 +1969,44 @@ def _kubernetes_scope(
     return scope, current
 
 
+async def _resolve_context_display_name(
+        visible_contexts: Optional[AbstractSet[str]], name: str) -> str:
+    """Resolves a context display name among the contexts the caller reads.
+
+    The matching is `kubernetes_utils.resolve_context_name`, the same as
+    when resources are validated; this only passes the caller's contexts as
+    the candidates and maps the error. The caller then checks the returned
+    name against the visible contexts, which is where a name that is not
+    one of them becomes a 404.
+
+    A context name takes precedence over a display name even if the caller
+    cannot read that context: the name is returned as is and the visibility
+    check answers 404, exactly as for a name that does not exist. Resolving
+    it to the caller's context with that display name instead would answer
+    with another context than the one a launch with the same name selects.
+    The cost is that a caller who sees a display name on one of their
+    contexts and gets a 404 for it can tell that another context has that
+    name. This cannot be avoided while a context name wins, and it is
+    limited to names an admin chose as display names; `sky check` warns
+    whoever may see both contexts.
+
+    Raises:
+        fastapi.HTTPException: 400 if the name is the display name of
+            several of the caller's contexts. Only those are named.
+    """
+    if visible_contexts is None or name in visible_contexts:
+        return name
+    try:
+        # Parses the kubeconfig: run it off the event loop.
+        resolved = await asyncio.to_thread(
+            lambda: kubernetes_utils.resolve_context_name(
+                name, kubernetes_utils.get_all_kube_context_names(),
+                visible_contexts))
+    except kubernetes_utils.AmbiguousContextDisplayNameError as e:
+        raise fastapi.HTTPException(status_code=400, detail=str(e)) from e
+    return name if resolved is None else resolved
+
+
 async def _require_visible_kubernetes_context(
         request: fastapi.Request, k8s_context: Optional[str],
         resolve_current: bool) -> Optional[str]:
@@ -1967,6 +2028,9 @@ async def _require_visible_kubernetes_context(
         if current is None:
             raise visibility.not_found('Kubernetes context')
         k8s_context = current
+    # The caller may name the context by its display name.
+    k8s_context = await _resolve_context_display_name(scope.kubernetes,
+                                                      k8s_context)
     visibility.require_kubernetes_context(scope, k8s_context)
     return k8s_context
 
@@ -2007,6 +2071,10 @@ async def _scope_accelerator_listing(
     if scope.unscoped:
         return
     assert scope.kubernetes is not None and scope.slurm is not None
+    if body.region_filter not in scope.slurm:
+        # A Kubernetes context may be named by its display name.
+        body.region_filter = await _resolve_context_display_name(
+            scope.kubernetes, body.region_filter)
     visible = {
         'kubernetes': body.region_filter in scope.kubernetes,
         'ssh': body.region_filter in scope.kubernetes,
@@ -2025,8 +2093,11 @@ async def realtime_kubernetes_gpu_availability(
     realtime_gpu_availability_body: payloads.RealtimeGpuAvailabilityRequestBody
 ) -> None:
     """Gets real-time Kubernetes GPU availability."""
-    await _require_visible_kubernetes_context(
-        request, realtime_gpu_availability_body.context, resolve_current=False)
+    realtime_gpu_availability_body.context = (
+        await _require_visible_kubernetes_context(
+            request,
+            realtime_gpu_availability_body.context,
+            resolve_current=False))
     await executor.schedule_request_async(
         request_id=request.state.request_id,
         request_name=request_names.RequestName.
@@ -2051,7 +2122,7 @@ async def kubernetes_node_info(
         request_id=request.state.request_id,
         request_name=request_names.RequestName.KUBERNETES_NODE_INFO,
         request_body=kubernetes_node_info_body,
-        func=kubernetes_utils.get_kubernetes_node_info,
+        func=core.kubernetes_node_info,
         schedule_type=requests_lib.ScheduleType.SHORT,
         auth_user=request.state.auth_user,
     )
@@ -3880,6 +3951,27 @@ def _get_local_contexts(user: Optional[models.User]) -> List[str]:
     return [c for c in local_contexts if c in readable]
 
 
+def _get_context_display_names(user: Optional[models.User]) -> Dict[str, str]:
+    """Display names of Kubernetes contexts, keyed by context name.
+
+    For a non-admin ``user``, only the contexts of the workspaces that user
+    reads are returned, so a display name never reveals a context the caller
+    cannot see.
+    """
+    display_names = kubernetes_utils.get_context_display_names()
+    if not display_names or user is None or permission.is_admin(user.id):
+        return display_names
+    # This worker does not get the executor's per-request config reload.
+    common.refresh_workspace_state_for_sync_handler()
+    workspaces = list(workspaces_core.workspaces_for_user(user.id))
+    readable = visibility.visible_for_workspaces(workspaces, 'kubernetes')
+    return {
+        context: display_name
+        for context, display_name in display_names.items()
+        if context in readable
+    }
+
+
 @app.get('/kubernetes/allowed_nodes')
 async def kubernetes_allowed_nodes(k8s_context: str) -> Dict[str, Any]:
     """Whether a K8s context's node list is filtered by ``allowed_nodes``.
@@ -3952,6 +4044,16 @@ async def dashboard_config(request: fastapi.Request) -> Dict[str, Any]:
                     sanitized_entry['scope'] = valid_scope
             sanitized.append(sanitized_entry)
     dashboard_settings: Dict[str, Any] = {'external_links': sanitized}
+    try:
+        # Labels for Kubernetes contexts, keyed by context name. Omitted when
+        # none is configured, or when they cannot be determined.
+        context_display_names = await asyncio.to_thread(
+            _get_context_display_names, request.state.auth_user)
+        if context_display_names:
+            dashboard_settings['context_display_names'] = context_display_names
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning('Failed to determine Kubernetes context display names '
+                       f'for the dashboard: {common_utils.format_exception(e)}')
     try:
         # May probe each uncached context once (blocking k8s API calls);
         # keep it off the event loop. Failures must not break the rest of

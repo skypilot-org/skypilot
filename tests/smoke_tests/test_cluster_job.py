@@ -2900,13 +2900,17 @@ def test_volume_mix_on_kubernetes():
             echo "$d ok" > $d/probe
             cat $d/probe
           done
+          # The auto-mounted volume is also under the container's own home.
+          test "$(cat ~/auto-home/probe)" = "/mnt/auto ok"
+          echo "home ok" > ~/auto-home/home-probe
+          test "$(cat /mnt/auto/home-probe)" = "home ok"
           echo all three mounted
     """)
     config = textwrap.dedent(f"""\
         kubernetes:
           auto_mounts:
             - volume_name: {auto_volume}
-              mount_paths: [/mnt/auto]
+              mount_paths: [/mnt/auto, ~/auto-home]
     """)
     with tempfile.NamedTemporaryFile(suffix='.yaml', mode='w',
                                      delete=False) as pers_f, \
@@ -4100,6 +4104,50 @@ def test_kubernetes_pod_failed_mount_escalation():
             timeout=25 * 60,
         )
         smoke_tests_utils.run_one_test(test)
+
+
+@pytest.mark.kubernetes
+def test_kubernetes_pod_failure_while_launch_paused():
+    """A pod that fails while its launch is paused must fail the launch.
+
+    A launch pauses once a scheduled pod has been starting for a minute, and
+    resumes when the pod fails. The resumed launch must report that failure.
+    If it replaces the pod instead, the new pod pauses and fails the same way
+    and the launch never ends.
+    """
+    name = smoke_tests_utils.get_cluster_name()
+    task_yaml = 'tests/test_yamls/test_k8s_pod_config_failing_init_container.yaml'
+    test = smoke_tests_utils.Test(
+        'kubernetes_pod_failure_while_launch_paused',
+        [
+            # Pin the launch to a single context: the pod fails on every
+            # context, so an unpinned launch on a multi-context API server
+            # would fail over instead of ending. All three steps are no-ops on
+            # a local single-context server.
+            smoke_tests_utils.launch_cluster_for_cloud_cmd('kubernetes', name),
+            smoke_tests_utils.run_cloud_cmd_on_cluster(name, 'true'),
+            smoke_tests_utils.resolve_cloud_cmd_k8s_context_cmd(name),
+            # One attempt takes about 3 minutes. 124 is the exit code of
+            # `timeout`: the launch was still going.
+            f's=$(timeout 600 sky launch -y -c {name} '
+            f'--infra {smoke_tests_utils.cloud_cmd_landed_k8s_infra(name)} '
+            f'{smoke_tests_utils.LOW_RESOURCE_ARG} {task_yaml} 2>&1); ret=$?; '
+            f'echo "$s"; echo "launch exit code: $ret"; '
+            f'[ $ret -ne 124 ] || {{ echo "FAIL: the launch did not end"; exit 1; }}; '
+            f'[ $ret -ne 0 ] || {{ echo "FAIL: the launch succeeded"; exit 1; }}; '
+            # The launch paused, so the failure went through the resume path.
+            f'echo "$s" | grep "Pods are scheduled and starting" || '
+            f'{{ echo "FAIL: the launch never paused"; exit 1; }}',
+            # The error names the pod that failed.
+            f's=$(sky logs --provision {name} --no-follow 2>&1); echo "$s"; '
+            f'echo "$s" | grep -E "Pod .*-head failed|Failed to run init container for pod"',
+        ],
+        smoke_tests_utils.chain_teardown(
+            f'sky down -y {name}',
+            smoke_tests_utils.down_cluster_for_cloud_cmd(name)),
+        timeout=20 * 60,
+    )
+    smoke_tests_utils.run_one_test(test)
 
 
 def _remove_image_from_kind_nodes_cmd(image: str) -> str:
@@ -5439,6 +5487,61 @@ def test_kubernetes_remote_identity_none_refusals():
         timeout=10 * 60,
     )
     smoke_tests_utils.run_one_test(test)
+
+
+@pytest.mark.kubernetes
+@pytest.mark.no_remote_server
+@pytest.mark.no_dependency  # Restarts the API server.
+def test_kubernetes_allow_task_escalations():
+    """A shape the admin opted in to launches; others stay refused."""
+    name = smoke_tests_utils.get_cluster_name()
+    escalated = smoke_tests_utils.write_task_yaml(
+        smoke_tests_utils.ALLOW_ESCALATIONS_TASK)
+    read_write = smoke_tests_utils.write_task_yaml(
+        smoke_tests_utils.ALLOW_ESCALATIONS_RW_TASK)
+    restart, restore, cleanup = (
+        smoke_tests_utils.restart_api_server_with_kubernetes_config(
+            smoke_tests_utils.ALLOW_ESCALATIONS_OPT_IN))
+    launch = (f'sky launch -y --infra kubernetes '
+              f'{smoke_tests_utils.LOW_RESOURCE_ARG}')
+    ran = smoke_tests_utils.ALLOW_ESCALATIONS_TASK_RAN
+    rw_ran = smoke_tests_utils.ALLOW_ESCALATIONS_RW_TASK_RAN
+
+    def refused(cmd: str, reason: str, not_ran: str = '') -> str:
+        # Debug logs echo the task and the config, so a refusal is the
+        # command failing with the refusal text, and the task's computed
+        # marker never appearing.
+        check = f' && ! echo "$s" | grep {not_ran}' if not_ran else ''
+        return (f'if s=$({cmd} 2>&1); then echo "$s"; '
+                'echo "Expected a refusal, but the launch succeeded"; false; '
+                f'else echo "$s"; echo "$s" | grep "{reason}"{check}; fi')
+
+    test = smoke_tests_utils.Test(
+        'kubernetes_allow_task_escalations',
+        [
+            # Without the opt-in the same task is refused.
+            refused(f'{launch} -c {name}-off {escalated}',
+                    'An admin can permit', ran),
+            restart,
+            f's=$({launch} -c {name} {escalated} 2>&1); echo "$s"; '
+            f'echo "$s" | grep {ran}',
+            # A read-write mount of the read-only prefix is refused.
+            refused(f'{launch} -c {name}-rw {read_write}',
+                    'read-write mount of a read-only prefix', rw_ran),
+            # The opt-in does not reopen anything it does not name.
+            refused(
+                f'{launch} -c {name}-sa --config '
+                'kubernetes.pod_config.spec.hostPID=true echo hi',
+                'would let the task pod escalate.*hostPID'),
+        ],
+        (f'sky down -y {name} {name}-off {name}-rw {name}-sa; {restore}'),
+        timeout=20 * 60)
+    try:
+        smoke_tests_utils.run_one_test(test)
+        cleanup()
+    finally:
+        os.unlink(escalated)
+        os.unlink(read_write)
 
 
 @pytest.mark.kubernetes

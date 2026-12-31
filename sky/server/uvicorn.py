@@ -468,6 +468,26 @@ class SlowStartMultiprocess(multiprocess.Multiprocess):
                                               on_start=self.processes.append,
                                               should_exit=self.should_exit)
 
+    def handle_term(self) -> None:
+        self._block_requests()
+        super().handle_term()
+
+    def handle_int(self) -> None:
+        self._block_requests()
+        super().handle_int()
+
+    def _block_requests(self) -> None:
+        """Block new requests in this supervisor process.
+
+        Workers block requests in their own processes once they start
+        shutting down. Request dispatchers run in this process, and a queue
+        backend shared with other API servers reads the flag here to stop
+        taking new requests for the whole shutdown.
+        """
+        logger.info('Block new requests being dequeued in supervisor '
+                    f'{os.getpid()}.')
+        state.set_block_requests(True)
+
     def terminate_all(self) -> None:
         """Wait init thread to finish before terminating all processes."""
         if self._init_thread is not None:

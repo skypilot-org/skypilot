@@ -1,6 +1,6 @@
 """A follow-mode job log tail exits once the caller that runs it is gone."""
 import os
-import select
+import selectors
 import shlex
 import signal
 import subprocess
@@ -54,14 +54,17 @@ def _follow_tail_argv(tmp_path):
 def _wait_for_output(proc: subprocess.Popen, text: str) -> None:
     deadline = time.time() + 30
     out = b''
-    while text.encode() not in out:
-        remaining = deadline - time.time()
-        assert remaining > 0, out
-        readable, _, _ = select.select([proc.stdout], [], [], remaining)
-        if readable:
-            chunk = os.read(proc.stdout.fileno(), 4096)
-            assert chunk, f'tail exited before streaming: {out!r}'
-            out += chunk
+    # Not select.select: it raises ValueError for fds >= 1024, which a
+    # long-lived xdist worker can reach.
+    with selectors.DefaultSelector() as selector:
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        while text.encode() not in out:
+            remaining = deadline - time.time()
+            assert remaining > 0, out
+            if selector.select(remaining):
+                chunk = os.read(proc.stdout.fileno(), 4096)
+                assert chunk, f'tail exited before streaming: {out!r}'
+                out += chunk
 
 
 def test_follow_tail_exits_when_stdin_closes(tmp_path):

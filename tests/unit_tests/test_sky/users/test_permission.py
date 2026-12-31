@@ -221,7 +221,7 @@ class TestPermissionService:
         ] + mock_users[1:]
 
         service = _service_over(policy_engine)
-        service._maybe_initialize_policies()
+        service._maybe_initialize_policies([])
 
         mock_get_plugin_rules.assert_called_once()
         # The user role's blocklist and the workspace grants.
@@ -280,7 +280,7 @@ class TestPermissionService:
         mock_get_users.return_value = mock_users
 
         service = _service_over(policy_engine)
-        service._maybe_initialize_policies()
+        service._maybe_initialize_policies([])
 
         # Nothing added twice, nothing dropped.
         assert _stored(policy_engine, 'p') == sorted(existing_policies)
@@ -744,7 +744,7 @@ class TestPermissionService:
         service = permission.PermissionService()
         service.enforcer = mock_enforcer
 
-        service._maybe_initialize_basic_auth_user()
+        service._maybe_initialize_basic_auth_user([])
 
         # Verify user was created
         assert mock_add_user.called
@@ -776,7 +776,7 @@ class TestPermissionService:
         service = permission.PermissionService()
         service.enforcer = mock_enforcer
 
-        service._maybe_initialize_basic_auth_user()
+        service._maybe_initialize_basic_auth_user([])
 
         # Verify no new user was created and no role was assigned
         mock_enforcer.add_grouping_policy.assert_not_called()
@@ -797,7 +797,7 @@ class TestPermissionService:
         service = permission.PermissionService()
         service.enforcer = mock_enforcer
 
-        service._maybe_initialize_basic_auth_user()
+        service._maybe_initialize_basic_auth_user([])
 
         # Verify nothing was called
         mock_enforcer.add_grouping_policy.assert_not_called()
@@ -841,7 +841,7 @@ class TestPermissionService:
         mock_get_users.return_value = mock_users
 
         service = _service_over(policy_engine)
-        service._maybe_initialize_policies()
+        service._maybe_initialize_policies([])
 
         mock_get_plugin_rules.assert_called_once()
         stored = _stored(policy_engine, 'p')
@@ -875,7 +875,7 @@ class TestPermissionService:
 
         service = _service_over(policy_engine)
         # Should not raise an exception, should handle gracefully
-        service._maybe_initialize_policies()
+        service._maybe_initialize_policies([])
 
         mock_get_plugin_rules.assert_called_once()
         # Verify policies were still initialized correctly
@@ -913,7 +913,7 @@ class TestPermissionService:
 
         service = _service_over(policy_engine)
         with _PolicyWrites(policy_engine) as writes:
-            service._maybe_initialize_policies()
+            service._maybe_initialize_policies([])
 
         assert writes.count == 0
 
@@ -944,7 +944,7 @@ class TestPermissionService:
         mock_get_users.return_value = mock_users
 
         service = _service_over(policy_engine)
-        service._maybe_initialize_policies()
+        service._maybe_initialize_policies([])
 
         assert _stored(policy_engine, 'p') == sorted([
             ('user', '/workspaces/config', 'POST'),
@@ -958,7 +958,7 @@ class TestPermissionService:
 
         # Viewer attempting to delete a token they own:
         assert service.check_service_account_token_permission(
-            'viewer-bob', 'viewer-bob', 'delete') is False
+            'viewer-bob', 'viewer-bob', 'delete', 'sa-1') is False
 
     def test_sa_token_permission_user_can_manage_own(self):
         """Regular user can still manage their own SA tokens."""
@@ -966,7 +966,7 @@ class TestPermissionService:
         service.get_user_roles = mock.Mock(return_value=['user'])
 
         assert service.check_service_account_token_permission(
-            'alice', 'alice', 'delete') is True
+            'alice', 'alice', 'delete', 'sa-1') is True
 
     def test_sa_token_permission_admin_can_manage_others(self):
         """Admins can manage anyone's tokens."""
@@ -974,7 +974,7 @@ class TestPermissionService:
         service.get_user_roles = mock.Mock(return_value=['admin'])
 
         assert service.check_service_account_token_permission(
-            'eve', 'someone-else', 'delete') is True
+            'eve', 'someone-else', 'delete', 'sa-1') is True
 
     def test_sa_token_permission_admin_wins_over_viewer(self):
         """A user holding both admin and viewer can manage any token."""
@@ -983,7 +983,26 @@ class TestPermissionService:
 
         # Without admin precedence, the viewer rule would deny this.
         assert service.check_service_account_token_permission(
-            'dual', 'someone-else', 'delete') is True
+            'dual', 'someone-else', 'delete', 'sa-1') is True
+
+    @pytest.mark.parametrize('account_roles,allowed', [
+        (['admin'], False),
+        (['admin', 'viewer'], False),
+        (['user'], True),
+        (['viewer'], True),
+    ])
+    def test_sa_token_permission_owner_outranked_by_account(
+            self, account_roles, allowed):
+        """An owner cannot manage their account once it outranks them."""
+        service = permission.PermissionService()
+        roles = {'alice': ['user'], 'sa-1': account_roles}
+        service.get_user_roles = mock.Mock(side_effect=roles.get)
+
+        for action in ('delete', 'update'):
+            assert service.check_service_account_token_permission(
+                'alice', 'alice', action, 'sa-1') is allowed
+        assert service.check_service_account_token_permission(
+            'alice', 'alice', 'view', 'sa-1') is True
 
 
 @pytest.mark.usefixtures("reset_permission_singleton", "cleanup_env_vars")
@@ -1025,7 +1044,7 @@ class TestPermissionServiceMultiProcess:
             try:
                 service = _service_over(policy_engine)
                 with permission._policy_lock():
-                    service._maybe_initialize_policies()
+                    service._maybe_initialize_policies([])
             except Exception as e:  # pylint: disable=broad-except
                 errors.append(e)
 
@@ -1079,9 +1098,9 @@ class TestPermissionServiceMultiProcess:
         service = _service_over(policy_engine)
 
         # Initialize policies multiple times
-        service._maybe_initialize_policies()
-        service._maybe_initialize_policies()
-        service._maybe_initialize_policies()
+        service._maybe_initialize_policies([])
+        service._maybe_initialize_policies([])
+        service._maybe_initialize_policies([])
 
         # Each user holds exactly one role (3 mock users + 3 system users).
         # The fixture users have no type: the unauthenticated default.
@@ -1967,7 +1986,7 @@ class TestStalePolicyWrites:
         worker_b.enforcer.load_policy()
         worker_a.update_role('early', 'admin')
 
-        worker_b._maybe_initialize_policies()
+        worker_b._maybe_initialize_policies([])
 
         # Role assignments are not derived from config, so this method has no
         # basis for dropping one -- it only does so by rewriting the table from
@@ -1987,7 +2006,7 @@ class TestStalePolicyWrites:
         worker_b.enforcer.load_policy()
         worker_a.update_role('early', 'viewer')
 
-        worker_b._maybe_initialize_basic_auth_user()
+        worker_b._maybe_initialize_basic_auth_user([])
 
         assert _grouping_rows(worker_a, 'early') == ['viewer']
 

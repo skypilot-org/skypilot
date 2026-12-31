@@ -21,6 +21,7 @@ provider. See the comments in setup_lambda_authentication)
 import copy
 import os
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -49,7 +50,6 @@ from sky.provision.primeintellect import utils as primeintellect_utils
 from sky.provision.runpod import utils as runpod_utils
 from sky.utils import auth_utils
 from sky.utils import common_utils
-from sky.utils import subprocess_utils
 from sky.utils import ux_utils
 from sky.utils import yaml_utils
 
@@ -203,23 +203,30 @@ def setup_gcp_authentication(config: Dict[str, Any]) -> Dict[str, Any]:
             check=True,
             shell=True,
             stdout=subprocess.DEVNULL)
-        # Enable ssh port for all the instances
-        enable_ssh_cmd = ('gcloud compute firewall-rules create '
-                          'allow-ssh-ingress-from-iap '
-                          '--direction=INGRESS '
-                          '--action=allow '
-                          '--rules=tcp:22 '
-                          '--source-ranges=0.0.0.0/0')
-        proc = subprocess.run(enable_ssh_cmd,
-                              check=False,
-                              shell=True,
-                              stdout=subprocess.DEVNULL,
-                              stderr=subprocess.PIPE)
-        if proc.returncode != 0 and 'already exists' not in proc.stderr.decode(
-                'utf-8'):
-            subprocess_utils.handle_returncode(proc.returncode, enable_ssh_cmd,
-                                               'Failed to enable ssh port.',
-                                               proc.stderr.decode('utf-8'))
+        # Enable ssh port for all the instances. A user-specified VPC is used
+        # as is, see `get_usable_vpc_and_subnet`.
+        provider_config = config['provider']
+        if (provider_config.get('vpc_name') is None and
+                not provider_config.get('subnet_names')):
+            enable_ssh_cmd = ('gcloud compute firewall-rules create '
+                              'allow-ssh-ingress-from-iap '
+                              f'--project={shlex.quote(project_id)} '
+                              '--direction=INGRESS '
+                              '--action=allow '
+                              '--rules=tcp:22 '
+                              '--source-ranges=0.0.0.0/0')
+            proc = subprocess.run(enable_ssh_cmd,
+                                  check=False,
+                                  shell=True,
+                                  stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE)
+            stderr = proc.stderr.decode('utf-8')
+            if proc.returncode != 0 and 'already exists' not in stderr:
+                # Not fatal, e.g. the project may have no `default` VPC:
+                # `get_usable_vpc_and_subnet` checks the SSH rule itself and
+                # creates a VPC with one if needed.
+                logger.debug('Failed to create the SSH firewall rule in '
+                             f'project {project_id}: {stderr}')
     return configure_ssh_info(config)
 
 

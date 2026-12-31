@@ -1,6 +1,7 @@
 """Unit tests for sky.server.requests.executor module."""
 import asyncio
 import concurrent.futures
+import contextvars
 import functools
 import gc
 import os
@@ -18,15 +19,21 @@ import weakref
 import prometheus_client as prom
 import pytest
 
+from sky import clouds
 from sky import exceptions
 from sky import global_user_state
 from sky import models
+from sky import resources
+from sky import sky_logging
 from sky import skypilot_config
+from sky.backends import cloud_vm_ray_backend
 from sky.metrics import utils as metrics_utils
 from sky.server import caller_usage
+from sky.server import common as server_common
 from sky.server import config as server_config
 from sky.server import constants as server_constants
 from sky.server import daemons as server_daemons
+from sky.server import plugin_hooks
 from sky.server.auth import loopback
 from sky.server.requests import continue_condition as continue_condition_lib
 from sky.server.requests import executor
@@ -35,11 +42,13 @@ from sky.server.requests import preconditions
 from sky.server.requests import process
 from sky.server.requests import requests as requests_lib
 from sky.server.requests import threads
+from sky.server.requests import workspace_access
 from sky.skylet import constants
 from sky.usage import constants as usage_constants
 from sky.utils import common_utils
 from sky.utils import context
 from sky.utils import context_utils
+from sky.utils import status_lib
 from sky.utils import timeline
 from sky.utils.db import db_utils
 from sky.workspaces import constants as workspace_constants
@@ -3377,7 +3386,68 @@ def test_unauthenticated_request_upserts_user(counted_user_upsert):
     _run_override_as_user(authenticated=False)
     # The client chose the id, so a new name for it is a rename, allowed.
     assert counted_user_upsert == [('user-1', True)]
-    executor._seed_role_if_missing.assert_called_once_with('user-1')
+    executor._seed_role_if_missing.assert_called_once_with('user-1',
+                                                           actor='alice')
+
+
+def test_seed_access_change_carries_current_request(monkeypatch):
+    """A reused worker attributes its role seed to the current request.
+
+    The seed runs after the request context is installed, so the fired
+    access-change context carries the second request's id and name rather
+    than the previous request's.
+    """
+    fake_user = models.User(id='client-user-id', name='client-user')
+    monkeypatch.setattr('sky.global_user_state.add_or_update_user',
+                        lambda user, return_user=False, **kwargs:
+                        (True, fake_user) if return_user else True)
+    monkeypatch.setattr(
+        'sky.workspaces.core.reject_request_for_unauthorized_workspace',
+        lambda *args, **kwargs: None)
+    monkeypatch.setattr(sky_logging, 'reload_logger', lambda: None)
+    monkeypatch.setattr(skypilot_config, 'reload_config', lambda: None)
+    monkeypatch.setattr(server_common.annotations, 'clear_request_level_cache',
+                        lambda **kwargs: None)
+    monkeypatch.setattr(server_common.usage_lib.messages, 'reset',
+                        lambda *args: None)
+
+    service = executor.permission.permission_service
+    monkeypatch.setattr(service, 'role_seed_missing', lambda user_id: True)
+    monkeypatch.setattr(service, 'claim_role_seed_attempt',
+                        lambda user_id: True)
+
+    def fake_seed(user_id):
+        plugin_hooks.fire_access_changes([
+            plugin_hooks.AccessChange(subject_id=user_id,
+                                      kind='role',
+                                      before=[],
+                                      after=['user'])
+        ])
+
+    monkeypatch.setattr(executor.permission, 'seed_new_user_role', fake_seed)
+
+    seen = []
+    monkeypatch.setattr(plugin_hooks, '_ACCESS_CHANGE_HOOKS',
+                        {'test': lambda changes, ctx: seen.append(ctx)})
+
+    # No isolated context: the request context lives in process globals, as
+    # it does in a reused process executor worker.
+    monkeypatch.setattr(context, '_PROCESS_GLOBAL_VARS', {})
+    for request_id, request_name in [('req-1', 'sky.launch'),
+                                     ('req-2', 'sky.exec')]:
+        body = payloads.RequestBody(
+            env_vars={
+                constants.USER_ID_ENV_VAR: 'client-user-id',
+                constants.USER_ENV_VAR: 'client-user',
+            })
+        with executor.override_request_env_and_config(
+                body, request_id=request_id, request_name=request_name):
+            pass
+
+    assert [(ctx.request_id, ctx.request_name) for ctx in seen] == [
+        ('req-1', 'sky.launch'),
+        ('req-2', 'sky.exec'),
+    ]
 
 
 def test_authenticated_request_reads_user_for_resolver(counted_user_upsert,
@@ -4168,3 +4238,365 @@ def test_worker_releases_user_lock_before_backing_off(pause_harness,
     worker.process_request(pool, queue)
 
     assert events == ['release', 'wait']
+
+
+def test_stamp_records_the_request_path():
+    """The dispatched route is stamped on the body, overwriting any
+    client-supplied value; with no dispatched route it is None."""
+    body = payloads.RequestBody(env_vars={
+        constants.USER_ID_ENV_VAR: 'abcd1234',
+        constants.USER_ENV_VAR: 'client-user',
+    },
+                                request_path='/client-claimed')
+
+    def stamp_in_request():
+        workspace_access.set_request_endpoint('/status', 'POST')
+        executor.stamp_request_body(body, auth_user=None)
+
+    contextvars.copy_context().run(stamp_in_request)
+    assert body.request_path == '/status'
+    assert 'request_path' not in body.to_kwargs()
+
+    contextvars.copy_context().run(executor.stamp_request_body, body, None)
+    assert body.request_path is None
+
+
+_REAL_RELOAD_FOR_NEW_REQUEST = server_common.reload_for_new_request
+
+
+def test_worker_request_identity_is_installed_then_cleared(
+        stub_override_request_env_deps, monkeypatch):
+    """A reused worker process (no SkyPilot context, so request vars live in
+    process scope) sees each request's id, name and route only while that
+    request runs: an access change fired between two requests, or in a
+    request with no route, is not attributed to the previous one."""
+    monkeypatch.setattr('sky.server.common.reload_for_new_request',
+                        _REAL_RELOAD_FOR_NEW_REQUEST)
+    monkeypatch.setattr(context, '_PROCESS_GLOBAL_VARS', {})
+    events = []
+    monkeypatch.setattr(plugin_hooks, '_ACCESS_CHANGE_HOOKS',
+                        {'test': lambda changes, ctx: events.append(ctx)})
+    change = plugin_hooks.AccessChange(subject_id='u1',
+                                       kind='role',
+                                       before=[],
+                                       after=['user'])
+
+    def body(request_path):
+        result = payloads.RequestBody(
+            env_vars={
+                constants.USER_ID_ENV_VAR: 'client-user-id',
+                constants.USER_ENV_VAR: 'client-user',
+            })
+        result.request_path = request_path
+        return result
+
+    def run():
+        assert context.get() is None
+        with executor.override_request_env_and_config(
+                body('/status'), request_id='req-a', request_name='sky.status'):
+            assert common_utils.get_current_request_path() == '/status'
+            plugin_hooks.fire_access_changes([change])
+        # Between requests, e.g. a thread the first request started.
+        assert not common_utils.is_in_request_context()
+        assert common_utils.get_current_request_path() is None
+        plugin_hooks.fire_access_changes([change])
+        with executor.override_request_env_and_config(
+                body(None), request_id='req-b', request_name='sky.daemon'):
+            plugin_hooks.fire_access_changes([change])
+
+    contextvars.copy_context().run(run)
+    assert [(e.request_id, e.request_name, e.request_path) for e in events
+           ] == [('req-a', 'sky.status', '/status'), (None, None, None),
+                 ('req-b', 'sky.daemon', None)]
+
+
+@pytest.mark.parametrize('configured,expected', [
+    (None, 'spawn'),
+    ('spawn', 'spawn'),
+    ('forkserver', 'forkserver'),
+    ('fork', 'spawn'),
+    ('bogus', 'spawn'),
+])
+def test_executor_start_method(monkeypatch, configured, expected):
+    """Only spawn and forkserver are accepted; others fall back to spawn."""
+    monkeypatch.delenv(executor.EXECUTOR_START_METHOD_ENV, raising=False)
+    if configured is not None:
+        monkeypatch.setenv(executor.EXECUTOR_START_METHOD_ENV, configured)
+    monkeypatch.setattr(executor, '_forkserver_ready',
+                        lambda ctx, cancel_event: True)
+    ctx = executor._get_executor_mp_context(threading.Event())
+    assert ctx.get_start_method() == expected
+
+
+def test_executor_start_method_forkserver_not_ready(monkeypatch):
+    monkeypatch.setenv(executor.EXECUTOR_START_METHOD_ENV, 'forkserver')
+    monkeypatch.setattr(executor, '_forkserver_ready',
+                        lambda ctx, cancel_event: False)
+    ctx = executor._get_executor_mp_context(threading.Event())
+    assert ctx.get_start_method() == 'spawn'
+
+
+def test_forkserver_ready():
+    ctx = mock.Mock()
+    assert executor._forkserver_ready(ctx, threading.Event())
+
+
+def test_forkserver_ready_start_fails():
+    ctx = mock.Mock()
+    ctx.Process.return_value.start.side_effect = EOFError('died')
+    assert not executor._forkserver_ready(ctx, threading.Event())
+
+
+@pytest.mark.parametrize('cancelled', [False, True])
+def test_forkserver_ready_preload_blocked(monkeypatch, cancelled):
+    """A blocked preload ends the wait on timeout or on cancellation."""
+    monkeypatch.setattr(executor, '_FORKSERVER_READY_POLL_SECONDS', 0.01)
+    monkeypatch.setattr(executor, '_FORKSERVER_READY_TIMEOUT_SECONDS',
+                        600 if cancelled else 0.05)
+    unblock = threading.Event()
+    ctx = mock.Mock()
+    ctx.Process.return_value.start.side_effect = unblock.wait
+    cancel_event = threading.Event()
+    if cancelled:
+        cancel_event.set()
+    try:
+        assert not executor._forkserver_ready(ctx, cancel_event)
+    finally:
+        unblock.set()
+
+
+# What each run of _scripted_entrypoint raises, and the resume state it saw.
+_SCRIPT: List[Exception] = []
+_SEEN_RESUME_STATES: List[Optional[str]] = []
+
+
+def _scripted_entrypoint():
+    _SEEN_RESUME_STATES.append(common_utils.get_resume_state())
+    raise _SCRIPT.pop(0)
+
+
+def _pause(resume_state=None):
+    return exceptions.ExecutionPausedError('waiting',
+                                           hint='',
+                                           retry_wait_seconds=0,
+                                           resume_state=resume_state)
+
+
+def test_resume_state_reaches_the_rerun(pause_harness, mock_fd_operations,
+                                        mock_global_user_state,
+                                        mock_skypilot_config):
+    """A pause's state lasts through later pauses, until a plain retry."""
+    del mock_fd_operations, mock_global_user_state, mock_skypilot_config
+    _SEEN_RESUME_STATES.clear()
+    _SCRIPT[:] = [
+        _pause('first'),
+        # E.g. the cluster lock: raised before there is anything to carry.
+        _pause(),
+        _pause('second'),
+        exceptions.ExecutionRetryableError('retry',
+                                           hint='',
+                                           retry_wait_seconds=0),
+        ValueError('failed'),
+    ]
+    _run_request(pause_harness, _scripted_entrypoint, max_runs=5)
+    assert _SEEN_RESUME_STATES == [None, 'first', 'first', 'second', None]
+
+
+def _run_request(harness, entrypoint, max_runs):
+    """Runs a request as the scheduler does, until it ends or max_runs."""
+    request_id = f'request-{uuid.uuid4()}'
+    asyncio.run(
+        requests_lib.create_if_not_exists_async(
+            requests_lib.Request(request_id=request_id,
+                                 name='test',
+                                 entrypoint=entrypoint,
+                                 request_body=payloads.RequestBody(),
+                                 status=requests_lib.RequestStatus.PENDING,
+                                 created_at=0.0,
+                                 user_id='test-user')))
+    for _ in range(max_runs):
+        fut = concurrent.futures.Future()
+        try:
+            executor._request_execution_wrapper(request_id,
+                                                ignore_return_value=False)
+            break
+        except exceptions.ExecutionRetryableError as e:
+            # The error reaches the scheduler from another process.
+            fut.set_exception(pickle.loads(pickle.dumps(e)))
+        harness.worker.handle_task_result(fut, (request_id, False, True))
+    request = requests_lib.get_request(request_id)
+    assert request is not None
+    return request
+
+
+class _SlowThenFailingContexts:
+    """Kubernetes contexts where a launch pauses, then fails when resumed.
+
+    Only the cloud is faked: the executor, the request table and the failover
+    loop are real.
+    """
+
+    CONTEXTS = ['ctx-a', 'ctx-b']
+
+    def __init__(self, retry_until_up=False, refused_on_resume=()):
+        self.retry_until_up = retry_until_up
+        # Contexts whose config is refused on resume, instead of failing.
+        self.refused_on_resume = refused_on_resume
+        # The contexts the launch created pods in.
+        self.tried: List[str] = []
+        # The context the paused launch has pods in.
+        self.paused_on: Optional[str] = None
+
+    @staticmethod
+    def _launchable(context_name):
+        return resources.Resources(cloud=clouds.Kubernetes(),
+                                   region=context_name,
+                                   instance_type='1CPU--1GB')
+
+    def _check_existing_cluster(self, *args, **kwargs):
+        del args, kwargs
+        return cloud_vm_ray_backend.RetryingVmProvisioner.ToProvisionConfig(
+            'c',
+            self._launchable(self.paused_on or self.CONTEXTS[0]),
+            1,
+            status_lib.ClusterStatus.INIT if self.paused_on else None,
+            None,
+            prev_cluster_ever_up=False,
+            prev_config_hash=None)
+
+    def _retry_zones(self, provisioner, to_provision, *args, **kwargs):
+        del args, kwargs
+        name = to_provision.region
+        if self.paused_on != name:
+            self.tried.append(name)
+            self.paused_on = name
+            raise _pause()
+        if name in self.refused_on_resume:
+            raise exceptions.InvalidCloudConfigs(f'{name} refused')
+        self.paused_on = None
+        error = RuntimeError(f'{name} failed')
+        cloud_vm_ray_backend.FailoverCloudErrorHandlerV2.\
+            update_blocklist_on_error(provisioner._blocked_resources,
+                                      to_provision, clouds.Region(name), None,
+                                      error)
+        raise exceptions.ResourcesUnavailableError(str(error))
+
+    def _optimize(self, dag, minimize, blocked_resources):
+        del minimize
+        candidates = cloud_vm_ray_backend.optimizer.\
+            _filter_out_blocked_launchable_resources(
+                [self._launchable(c) for c in self.CONTEXTS],
+                blocked_resources)
+        if not candidates:
+            raise exceptions.ResourcesUnavailableError('nothing left')
+        dag.tasks[0].best_resources = candidates[0]
+        return dag
+
+    def launch(self):
+        task = mock.MagicMock(num_nodes=1,
+                              resources={'1x Kubernetes'},
+                              blocked_resources=None)
+        task.is_controller_task.return_value = False
+        backend = object.__new__(cloud_vm_ray_backend.CloudVmRayBackend)
+        backend._dag = mock.MagicMock(tasks=[task])
+        backend._optimize_target = mock.MagicMock()
+        backend._requested_features = set()
+        backend._is_managed = False
+        backend._extra_launch_context = {}
+        backend._is_launched_by_jobs_controller = False
+        backend.log_dir = '/tmp'
+        backend._check_existing_cluster = self._check_existing_cluster
+        backend._maybe_clear_external_cluster_failures = mock.MagicMock()
+        provisioner_cls = cloud_vm_ray_backend.RetryingVmProvisioner
+        with mock.patch.object(provisioner_cls, '_retry_zones',
+                               autospec=True,
+                               side_effect=self._retry_zones), \
+                mock.patch.object(cloud_vm_ray_backend.optimizer.Optimizer,
+                                  'optimize', side_effect=self._optimize), \
+                mock.patch.object(clouds.Kubernetes,
+                                  'get_identity_from_context_name',
+                                  return_value=None), \
+                mock.patch.object(clouds.Kubernetes,
+                                  'check_features_are_supported'), \
+                mock.patch.object(cloud_vm_ray_backend,
+                                  '_format_provision_failure_blocks',
+                                  side_effect=lambda failures: '\n'.join(
+                                      str(e) for e in failures.values())), \
+                mock.patch.object(cloud_vm_ray_backend.lock_events,
+                                  'DistributedLockEvent'), \
+                mock.patch.object(cloud_vm_ray_backend.wheel_utils,
+                                  'build_sky_wheel',
+                                  return_value=(pathlib.Path('w'), 'h')), \
+                mock.patch.object(cloud_vm_ray_backend, 'global_user_state'), \
+                mock.patch.object(cloud_vm_ray_backend, 'usage_lib'):
+            backend._locked_provision('lock',
+                                      task,
+                                      None,
+                                      dryrun=False,
+                                      stream_logs=False,
+                                      cluster_name='c',
+                                      retry_until_up=self.retry_until_up)
+
+
+_PAUSING_CONTEXTS: Optional[_SlowThenFailingContexts] = None
+
+
+def _pausing_launch_entrypoint():
+    assert _PAUSING_CONTEXTS is not None
+    _PAUSING_CONTEXTS.launch()
+
+
+def _launch_on_pausing_contexts(harness, monkeypatch, max_runs, **kwargs):
+    contexts = _SlowThenFailingContexts(**kwargs)
+    monkeypatch.setitem(globals(), '_PAUSING_CONTEXTS', contexts)
+    request = _run_request(harness, _pausing_launch_entrypoint, max_runs)
+    return contexts, request
+
+
+def test_paused_launch_tries_each_context_once(pause_harness, monkeypatch,
+                                               mock_fd_operations,
+                                               mock_global_user_state,
+                                               mock_skypilot_config):
+    """A launch that pauses and then fails in every context ends."""
+    del mock_fd_operations, mock_global_user_state, mock_skypilot_config
+    contexts, request = _launch_on_pausing_contexts(pause_harness,
+                                                    monkeypatch,
+                                                    max_runs=10)
+    assert contexts.tried == ['ctx-a', 'ctx-b']
+    assert request.status == requests_lib.RequestStatus.FAILED
+    error = request.get_error()['object']
+    assert isinstance(error, exceptions.ResourcesUnavailableError)
+    # The error covers the failures of every run, not only of the last one.
+    assert 'ctx-a failed' in str(error)
+    assert 'ctx-b failed' in str(error)
+    assert len(error.failover_history) == 2
+
+
+def test_retry_until_up_starts_a_new_round(pause_harness, monkeypatch,
+                                           mock_fd_operations,
+                                           mock_global_user_state,
+                                           mock_skypilot_config):
+    """--retry-until-up tries every context again after a full round."""
+    del mock_fd_operations, mock_global_user_state, mock_skypilot_config
+    # A round is three runs: pause on a; fail a, pause on b; fail b.
+    contexts, request = _launch_on_pausing_contexts(pause_harness,
+                                                    monkeypatch,
+                                                    max_runs=6,
+                                                    retry_until_up=True)
+    assert contexts.tried == ['ctx-a', 'ctx-b'] * 2
+    assert request.status == requests_lib.RequestStatus.WAITING
+
+
+def test_config_refusal_after_a_pause_counts_earlier_failures(
+        pause_harness, monkeypatch, mock_fd_operations, mock_global_user_state,
+        mock_skypilot_config):
+    """--retry-until-up stops only if every context refused the config."""
+    del mock_fd_operations, mock_global_user_state, mock_skypilot_config
+    # ctx-a failed for another reason before the pause, so a retry may work.
+    contexts, request = _launch_on_pausing_contexts(pause_harness,
+                                                    monkeypatch,
+                                                    max_runs=3,
+                                                    retry_until_up=True,
+                                                    refused_on_resume=['ctx-b'])
+    assert contexts.tried == ['ctx-a', 'ctx-b']
+    assert request.status == requests_lib.RequestStatus.WAITING

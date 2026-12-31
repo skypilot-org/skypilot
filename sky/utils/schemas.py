@@ -1814,7 +1814,40 @@ _KAI_SCHEMA = {
     },
 }
 
+# The extended resource a cluster's accelerators are advertised under, when it
+# is not a built-in GPU key, e.g. a chip vendor's own device plugin key. Set at
+# the top level or per context, not per workspace: it describes the cluster,
+# and is read where no workspace is active (e.g. background accounting).
+_CUSTOM_GPU_KEY_SCHEMA_KUBERNETES = {
+    'custom_gpu_resource_key': {
+        'type': 'string',
+        # A DNS subdomain prefix of at most 253 characters, '/', and a name.
+        'maxLength': 317,
+        # TPU and Neuron keys are handled separately and are not GPU keys,
+        # and an NVIDIA MIG profile (`nvidia.com/mig-<profile>`) is a slice of
+        # a GPU, not the key a cluster's whole GPUs are advertised under.
+        # `nvidia.com/gpu` and `amd.com/gpu` are allowed, so a context can
+        # override a top-level custom key with its own GPU key.
+        'not': {
+            'anyOf': [
+                {
+                    'enum': ['google.com/tpu', 'aws.amazon.com/neuron']
+                },
+                {
+                    'pattern': r'^nvidia\.com/mig-'
+                },
+            ]
+        },
+        # An extended resource name: a DNS subdomain prefix, '/', and a name
+        # of at most 63 characters.
+        'pattern': (r'^[a-z0-9]([-a-z0-9]*[a-z0-9])?'
+                    r'(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*'
+                    r'/[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$'),
+    },
+}
+
 _CONTEXT_CONFIG_SCHEMA_KUBERNETES = {
+    **_CUSTOM_GPU_KEY_SCHEMA_KUBERNETES,
     # Per context because the constraint it satisfies is per cluster: the
     # range has to sit outside the node's ephemeral port pool, and that
     # pool's floor is a per-node sysctl. Measured 32768 on GKE and OCI,
@@ -2054,6 +2087,64 @@ _CONTEXT_CONFIG_SCHEMA_KUBERNETES = {
                 },
             },
         ],
+    },
+    'allow_task_escalations': {
+        # Admin opt-in (API server's own config only) that permits specific
+        # escalation fields in task-supplied kubernetes.pod_config. All
+        # shapes default to off; every other field stays rejected.
+        'type': 'object',
+        'additionalProperties': False,
+        'properties': {
+            # runAsUser: 0, at the pod level or on any container.
+            'run_as_user_zero': {
+                'type': 'boolean',
+            },
+            # privileged: true on any container.
+            'privileged': {
+                'type': 'boolean',
+            },
+            # hostPath volumes whose path falls under one of these absolute
+            # path prefixes. Such a volume must be mounted readOnly; a
+            # writable mount needs writable_host_path_prefixes below.
+            'host_path_prefixes': {
+                'type': 'array',
+                'items': {
+                    'type': 'string',
+                    'minLength': 1,
+                    'pattern': '^/',
+                },
+            },
+            # Prefixes whose hostPath volumes may also be mounted
+            # read-write. A writable prefix is equivalent to root on the
+            # node.
+            'writable_host_path_prefixes': {
+                'type': 'array',
+                'items': {
+                    'type': 'string',
+                    'minLength': 1,
+                    'pattern': '^/',
+                },
+            },
+            # Capabilities a task may add beyond the Pod Security Standards
+            # baseline allow-list.
+            'capabilities': {
+                'type': 'array',
+                'items': {
+                    'type': 'string',
+                    'minLength': 1,
+                },
+            },
+            # Audiences of projected serviceAccountToken volumes a task may
+            # request. A projection with no audience targets the Kubernetes
+            # API and is never permitted.
+            'service_account_token_audiences': {
+                'type': 'array',
+                'items': {
+                    'type': 'string',
+                    'minLength': 1,
+                },
+            },
+        },
     },
 }
 
@@ -2384,6 +2475,15 @@ def get_config_schema():
                         # server-side validation.
                         'additionalProperties': _allow_additional_properties(),
                         'properties': {
+                            # A human-readable label for the context. Only
+                            # valid per context, so it is defined here
+                            # rather than in the shared schema that is
+                            # also applied at the top level.
+                            'display_name': {
+                                'type': 'string',
+                                'maxLength': 63,
+                                'pattern': '^[A-Za-z0-9][A-Za-z0-9._-]*$',
+                            },
                             **_CONTEXT_CONFIG_SCHEMA_KUBERNETES,
                             **_extra_kubernetes_properties,
                         },

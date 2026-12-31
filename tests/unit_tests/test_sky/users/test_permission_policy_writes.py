@@ -424,7 +424,7 @@ def test_startup_sync_commits_once_and_matches_expected(service, engine,
             ('alice', 'gone', '*'))
 
     with _policy_commits(engine) as counts:
-        service._maybe_initialize_policies()
+        service._maybe_initialize_policies([])
 
     assert counts['commits'] == 1
     assert _rows(engine, 'p') == {('user', '/a', 'POST'),
@@ -442,7 +442,7 @@ def test_startup_keeps_role_rules_when_plugin_rules_failed(
     plugin_rule = ('user', '/plugins/api/thing', 'POST')
     _insert(engine, 'p', plugin_rule, ('alice', 'gone', '*'))
 
-    service._maybe_initialize_policies()
+    service._maybe_initialize_policies([])
 
     rows = _rows(engine, 'p')
     # Without every plugin's rules, a missing rule may be one of theirs.
@@ -463,7 +463,7 @@ def test_startup_restores_the_server_rows_name(service, engine, monkeypatch):
             sqlalchemy.insert(users).values(id=common.SERVER_ID,
                                             name='localuser'))
 
-    service._maybe_initialize_policies()
+    service._maybe_initialize_policies([])
 
     assert global_user_state.get_user(common.SERVER_ID).name == common.SERVER_ID
 
@@ -599,11 +599,11 @@ def test_startup_clears_older_servers_member_cache_even_if_unchanged(
     """A rollback right after this server starts must not find entries an
     older server cached before the upgrade."""
     _startup_patches(monkeypatch, service, rules_complete=True)
-    service._maybe_initialize_policies()
+    service._maybe_initialize_policies([])
     cleared = []
     monkeypatch.setattr(permission.kv_cache, 'delete_cache_entries_by_prefix',
                         cleared.append)
-    service._maybe_initialize_policies()  # Nothing left to change.
+    service._maybe_initialize_policies([])  # Nothing left to change.
     assert cleared == ['perm:ws:']
 
 
@@ -829,7 +829,8 @@ def test_config_save_writes_every_workspace_in_one_transaction(
     locks_taken = []
 
     @contextlib.contextmanager
-    def _counting_lock():
+    def _counting_lock(timeout=None):
+        del timeout
         locks_taken.append(1)
         yield
 

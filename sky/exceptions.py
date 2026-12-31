@@ -720,11 +720,17 @@ class RequestCancelled(Exception):
 class ApiServerConnectionError(RuntimeError):
     """Raised when the API server cannot be connected."""
 
-    def __init__(self, server_url: str):
+    def __init__(self,
+                 server_url: str,
+                 reason: Optional[str] = None,
+                 health_check_command: Optional[str] = None):
+        reason_str = f' ({reason})' if reason else ''
+        if health_check_command is None:
+            health_check_command = f'curl {server_url}/api/health'
         super().__init__(
-            f'Could not connect to SkyPilot API server at {server_url}. '
-            f'Please ensure that the server is running. '
-            f'Try: curl {server_url}/api/health')
+            f'Could not connect to SkyPilot API server at {server_url}'
+            f'{reason_str}. Please ensure that the server is running. '
+            f'Try: {health_check_command}')
 
 
 class ApiServerAuthenticationError(RuntimeError):
@@ -850,20 +856,27 @@ class ExecutionPausedError(ExecutionRetryableError):
     (see ``continue_condition.py``); it must be picklable, as the error crosses
     the worker/scheduler process boundary. ``retry_wait_seconds`` is the
     fallback wait when it is absent.
+
+    ``resume_state`` is an opaque string for the re-run. The executor stores it
+    with the request, and the re-run reads it with
+    ``common_utils.get_resume_state()``. A pause that leaves it None keeps the
+    state of the previous pause.
     """
 
     def __init__(self,
                  message: str,
                  hint: str,
                  retry_wait_seconds: int,
-                 continue_condition: Optional[Any] = None) -> None:
+                 continue_condition: Optional[Any] = None,
+                 resume_state: Optional[str] = None) -> None:
         super().__init__(message, hint, retry_wait_seconds)
         self.continue_condition = continue_condition
+        self.resume_state = resume_state
 
     def __reduce__(self):
         # Make sure the exception is picklable
         return (self.__class__, (str(self), self.hint, self.retry_wait_seconds,
-                                 self.continue_condition))
+                                 self.continue_condition, self.resume_state))
 
 
 class ExecutionPoolFullError(Exception):

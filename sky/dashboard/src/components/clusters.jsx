@@ -83,6 +83,8 @@ import yaml from 'js-yaml';
 import { UserDisplay } from '@/components/elements/UserDisplay';
 import { filterData } from '@/components/shared/FilterSystem';
 import { useUrlFilterState } from '@/hooks/useUrlFilterState';
+import { useContextDisplayNames } from '@/hooks/useContextDisplayNames';
+import { getInfraWithContextDisplayName } from '@/utils/infraUtils';
 import { SegmentedToggle } from '@/components/elements/SegmentedToggle';
 import { getCurrentUserInfo } from '@/data/connectors/client';
 import { trackClusterAction, trackFilterUsed } from '@/lib/analytics';
@@ -738,6 +740,7 @@ export function ClusterTable({
     key: null,
     direction: 'ascending',
   });
+  const contextDisplayNames = useContextDisplayNames();
   // The row whose Details cell is expanded below it, as in the jobs table.
   const [expandedRowId, setExpandedRowId] = useState(null);
   const expandedRowRef = useRef(null);
@@ -1213,19 +1216,26 @@ export function ClusterTable({
         // clusters read can return it unchanged for the rest, instead of
         // reimplementing this markup. `fallback` keeps the no-plugin case
         // byte-identical.
+        // A Kubernetes context is shown by its display name, if it has one.
+        // Only what is shown changes: sorting and the Infra filter keep
+        // using the row's own `infra`, with the context name. 25 is the
+        // length the row's region is truncated to.
+        const { infra, fullInfra } = getInfraWithContextDisplayName(
+          item,
+          contextDisplayNames,
+          { maxLength: 25 }
+        );
         const infraContent = (
           <NonCapitalizedTooltip
-            content={item.full_infra || item.infra}
+            content={fullInfra}
             className="text-sm text-muted-foreground"
           >
             <span>
               <Link href="/infra" className="text-blue-fg hover:underline">
                 {item.cloud}
               </Link>
-              {item.infra.includes('(') && (
-                <span>
-                  {' ' + item.infra.substring(item.infra.indexOf('('))}
-                </span>
+              {infra.includes('(') && (
+                <span>{' ' + infra.substring(infra.indexOf('('))}</span>
               )}
             </span>
           </NonCapitalizedTooltip>

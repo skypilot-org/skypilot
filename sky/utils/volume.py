@@ -8,14 +8,21 @@ from typing import Any, Dict, List, Optional, Tuple
 from sky import exceptions
 from sky import global_user_state
 from sky import models
+from sky import sky_logging
 from sky import skypilot_config
 from sky.skylet import constants
 from sky.utils import common_utils
 from sky.utils import resources_utils
 from sky.utils import schemas
 from sky.utils import status_lib
+from sky.utils import ux_utils
+
+logger = sky_logging.init_logger(__name__)
 
 MIN_RUNPOD_NETWORK_VOLUME_SIZE_GB = 10
+
+# Default of an argument for which None is a value of its own.
+_NOT_GIVEN: Any = object()
 
 
 class VolumeAccessMode(enum.Enum):
@@ -77,7 +84,8 @@ def auto_mount_in_scope(scope: str, volume_user_hash: Optional[str],
         scope: The entry's scope ('personal', 'workspace', or 'global').
         volume_user_hash: user_hash of the volume record (its owner).
         volume_workspace: workspace of the volume record.
-        current_user_hash: user hash of the user performing the launch.
+        current_user_hash: user hash of the user performing the launch. None
+            or empty matches no personal entry.
         active_workspace: workspace the launch is running in.
 
     Returns:
@@ -89,8 +97,8 @@ def auto_mount_in_scope(scope: str, volume_user_hash: Optional[str],
     if scope == AutoMountScope.GLOBAL.value:
         return True
     if scope == AutoMountScope.PERSONAL.value:
-        return (volume_user_hash is not None and
-                volume_user_hash == current_user_hash)
+        # An empty hash is no owner, so it must not match another empty one.
+        return bool(volume_user_hash) and volume_user_hash == current_user_hash
     if scope == AutoMountScope.WORKSPACE.value:
         return (volume_workspace is not None and
                 volume_workspace == active_workspace)
@@ -220,6 +228,44 @@ def volume_error_may_resolve(error_message: Optional[str]) -> bool:
     return PVC_PROVISIONING_MESSAGE in error_message
 
 
+def reject_not_ready_volume(volume_name: str, record: Dict[str, Any],
+                            description: str, remove_hint: str) -> None:
+    """Raises if a volume about to be mounted is not usable.
+
+    Runs on every launch, not once per task: a volume that was ready when a
+    task was submitted can have become unusable since. A managed job resolves
+    its volumes once and then relaunches for as long as its recovery strategy
+    allows, so without this the same broken volume is retried for hours.
+
+    Args:
+        description: how the volume reached this launch, for the message
+            ('Volume' or 'Auto-mount volume').
+        remove_hint: how to stop mounting it, for the message.
+
+    Raises:
+        exceptions.VolumeNotReadyError: if the volume is not ready and waiting
+            will not make it ready. One that is being provisioned is accepted.
+    """
+    if record.get('status') != status_lib.VolumeStatus.NOT_READY:
+        return
+    if volume_error_may_resolve(record.get('error_message')):
+        # Being provisioned is not a reason to refuse a launch: waiting is all
+        # it needs, and the wait loop is the component built to do that -- with
+        # the minutes a network filesystem takes already in its timeout. Doing
+        # otherwise would fail a managed job's relaunch over a volume that was
+        # about to work, and a job that fails prechecks does not retry.
+        logger.debug(f'{description} {volume_name!r} is not ready yet but may '
+                     f'resolve: {record.get("error_message")}. Leaving it to '
+                     f'the provisioning wait.')
+        return
+    error_message = (record.get('error_message') or
+                     'The last status refresh found it unusable.')
+    raise exceptions.VolumeNotReadyError(
+        f'{description} {volume_name!r} is not ready, so it cannot be '
+        f'mounted. Error: {error_message}. Check it with `sky volumes ls`, '
+        f'or {remove_hint}.')
+
+
 def mount_is_read_write_many_pvc(volume_mount: 'VolumeMount') -> bool:
     """`is_read_write_many_pvc` for a volume declared on a task.
 
@@ -268,7 +314,20 @@ class AutoMountResolution:
     skipped: List[SkippedAutoMount]
 
 
-def resolve_auto_mounts(region: Optional[str]) -> AutoMountResolution:
+def expand_auto_mount_path(path: str, home_dir: str) -> Optional[str]:
+    """Expands `~` in a mount path; None if the result is not absolute."""
+    if path.startswith('/'):
+        return path
+    if path.startswith('~/'):
+        return f'{home_dir}/{path[2:]}'
+    if path == '~':
+        return home_dir
+    return None
+
+
+def resolve_auto_mounts(region: Optional[str],
+                        owner: Optional[str] = _NOT_GIVEN,
+                        workspace: str = _NOT_GIVEN) -> AutoMountResolution:
     """Resolves which `auto_mounts` volumes a launch will mount.
 
     Applies the three filters that decide whether an entry is mounted at all:
@@ -281,8 +340,15 @@ def resolve_auto_mounts(region: Optional[str]) -> AutoMountResolution:
     per launch, so the caller on the launch path logs `skipped` and the others
     ignore it.
 
-    `auto_mounts` is a Kubernetes config key; `region` is the context whose
-    effective config to read.
+    `auto_mounts` is a Kubernetes config key.
+
+    Args:
+        region: the context whose effective config to read.
+        owner: user hash that 'personal' entries are matched against. The
+            current user if not given; None matches no personal entry.
+        workspace: id of the workspace that 'workspace' entries are matched
+            against. Not its name: volume records store the id, and a workspace
+            can be renamed. The active workspace if not given.
     """
     auto_mounts_config = skypilot_config.get_effective_region_config(
         cloud='kubernetes',
@@ -294,8 +360,10 @@ def resolve_auto_mounts(region: Optional[str]) -> AutoMountResolution:
 
     mounted: List[AutoMount] = []
     skipped: List[SkippedAutoMount] = []
-    current_user_hash = common_utils.get_current_user().id
-    active_workspace = skypilot_config.get_active_workspace()
+    if owner is _NOT_GIVEN:
+        owner = common_utils.get_current_user().id
+    if workspace is _NOT_GIVEN:
+        workspace = skypilot_config.get_active_workspace()
     for entry in auto_mounts_config:
         volume_name = entry['volume_name']
         record = global_user_state.get_volume_by_name(volume_name)
@@ -311,15 +379,15 @@ def resolve_auto_mounts(region: Optional[str]) -> AutoMountResolution:
         if not auto_mount_in_scope(scope,
                                    volume_user_hash=record['user_hash'],
                                    volume_workspace=record['workspace'],
-                                   current_user_hash=current_user_hash,
-                                   active_workspace=active_workspace):
+                                   current_user_hash=owner,
+                                   active_workspace=workspace):
             skipped.append(
                 SkippedAutoMount(
                     volume_name,
                     f'Auto-mount volume {volume_name!r} has scope {scope!r} '
-                    f'and does not apply to this launch (user '
-                    f'{current_user_hash!r}, workspace '
-                    f'{skypilot_config.get_workspace_name(active_workspace)!r}'
+                    f'and does not apply to this launch (user {owner!r}, '
+                    f'workspace '
+                    f'{skypilot_config.get_workspace_name(workspace)!r}'
                     '). Skipping.',
                     is_warning=False))
             continue
@@ -355,6 +423,29 @@ class VolumeInfo:
     sub_path: Optional[str] = None
     volume_type: Optional[str] = None
     host_path: Optional[str] = None
+
+
+def reject_control_chars_in_volume_mounts(
+        volume_mount_vars: List[VolumeInfo]) -> None:
+    """Rejects a volume mount field with a control or line-break character.
+
+    name / path / sub_path / host_path / volume_name_on_cloud are interpolated
+    into the Kubernetes pod template, and the mount path is also interpolated
+    bare into a shell ``|`` block scalar (the permission-fix loop). A block
+    scalar ends on a dedent, so a line break in one of these could dedent out of
+    the scalar and inject a sibling pod key (e.g. a privileged securityContext).
+    A real mount field never carries such a character (GHSA-86j8).
+    """
+    for mount in volume_mount_vars:
+        for field_name in ('name', 'path', 'sub_path', 'host_path',
+                           'volume_name_on_cloud'):
+            value = getattr(mount, field_name, None)
+            if isinstance(value, str) and (
+                    common_utils.contains_control_or_line_break(value)):
+                with ux_utils.print_exception_no_traceback():
+                    raise ValueError(
+                        f'Invalid volume mount {field_name} {value!r}: it '
+                        'contains a control or line-break character.')
 
 
 class VolumeMount:
@@ -409,7 +500,7 @@ class VolumeMount:
         if record.get('status') == status_lib.VolumeStatus.NOT_READY:
             error_message = record.get('error_message')
             # Same rule as the check that runs on every launch (see
-            # `_reject_not_ready_volume`): a volume that is being provisioned is
+            # `reject_not_ready_volume`): a volume that is being provisioned is
             # not-ready and is not a reason to refuse.
             if not volume_error_may_resolve(error_message):
                 msg = f'Volume {volume_name} is not ready.'

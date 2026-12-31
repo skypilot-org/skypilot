@@ -129,7 +129,8 @@ def _list_accelerators(
     if not _kubernetes_enabled():
         return {}, {}, {}
     if region_filter is not None:
-        contexts = [region_filter]
+        # The filter may be a context display name.
+        contexts = [sky_clouds.Kubernetes.resolve_context(region_filter)]
     else:
         # List accelerators from all contexts allowed by the active workspace,
         # never falling back to a context it does not allow. The in-cluster
@@ -485,7 +486,7 @@ def _list_accelerators_in_context(
             exclude_cordon=True,
             exclude_not_ready=True,
             exclude_effects=['PreferNoSchedule'],
-            exclude_keys=kubernetes_utils.get_handled_taint_keys(),
+            exclude_keys=kubernetes_utils.get_handled_taint_keys(context),
             tolerations=configured_tolerations)
         # A taint that is tolerated by the user's configured pod tolerations
         # does not make the node un-schedulable for the user's workloads.

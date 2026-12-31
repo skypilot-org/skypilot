@@ -1,4 +1,10 @@
 """Unit tests for sky.server.requests.payloads module."""
+import json
+import pickle
+from typing import Optional
+
+import pydantic
+
 from sky import skypilot_config
 from sky.server.requests import payloads
 from sky.skylet import constants
@@ -133,3 +139,60 @@ def test_launch_body_drops_disable_controller_check(monkeypatch):
     assert kwargs['cluster_name'] == 'sky-jobs-controller-attacker'
     assert '_disable_controller_check' not in kwargs
     assert 'disable_controller_check' not in kwargs
+
+
+def test_client_cannot_set_the_resume_state():
+    """The server may unpickle the resume state, so no input can carry it."""
+    sent = {'_resume_state': 'evil', 'resume_state': 'evil'}
+    bodies = [
+        payloads.RequestBody(**sent),
+        payloads.RequestBody.model_validate(sent),
+        payloads.RequestBody.model_validate_json(json.dumps(sent)),
+    ]
+    assert [body.resume_state for body in bodies] == [None] * 3
+    for obj in vars(payloads).values():
+        if isinstance(obj, type) and issubclass(obj, payloads.RequestBody):
+            assert not set(sent) & set(obj.model_fields), obj
+            # With `allow`, undeclared input would be kept on the body.
+            assert obj.model_config.get('extra') == 'ignore', obj
+
+
+def test_resume_state_is_not_an_argument_of_the_entrypoint():
+    body = payloads.RequestBody()
+    body.set_resume_state('state')
+    assert body.to_kwargs() == {}
+
+
+class _BodyBeforeResumeState(pydantic.BaseModel):
+    x: int = 0
+
+
+class _BodyWithResumeState(_BodyBeforeResumeState):
+    _resume_state: Optional[str] = pydantic.PrivateAttr(default=None)
+    resume_state = payloads.RequestBody.resume_state
+    set_resume_state = payloads.RequestBody.set_resume_state
+
+
+# Both versions pickle the body under the same class path.
+_BodyBeforeResumeState.__qualname__ = '_Body'
+_BodyWithResumeState.__qualname__ = '_Body'
+
+
+def test_resume_state_across_server_versions(monkeypatch):
+    """Servers with and without the attribute read each other's bodies."""
+
+    def run_as(cls, func, *args):
+        monkeypatch.setitem(globals(), '_Body', cls)
+        return func(*args)
+
+    old, new = _BodyBeforeResumeState, _BodyWithResumeState
+    from_old = run_as(new, pickle.loads, run_as(old, pickle.dumps, old(x=1)))
+    assert from_old.x == 1
+    assert from_old.resume_state is None
+
+    from_old.set_resume_state('state')
+    # An older server reads the body and writes it back.
+    on_old = run_as(old, pickle.loads, run_as(new, pickle.dumps, from_old))
+    assert on_old.model_dump() == {'x': 1}
+    back = run_as(new, pickle.loads, run_as(old, pickle.dumps, on_old))
+    assert back.resume_state == 'state'

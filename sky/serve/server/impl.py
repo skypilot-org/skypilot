@@ -24,6 +24,7 @@ from sky.adaptors import common as adaptors_common
 from sky.backends import backend_utils
 from sky.catalog import common as service_catalog_common
 from sky.data import storage as storage_lib
+from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.serve import constants as serve_constants
 from sky.serve import runner as serve_runner
 from sky.serve import serve_rpc_utils
@@ -1624,9 +1625,43 @@ def status(
                 service_record['endpoint'] = f'{protocol}://{endpoint}'
 
     _resolve_user_names(service_records)
+    _add_region_display_names(service_records)
     _withhold_details_of_others(service_records)
 
     return service_records
+
+
+def _add_region_display_names(service_records: List[Dict[str, Any]]) -> None:
+    """Adds the display name of the Kubernetes context of each replica.
+
+    Display names come from the config of the API server, which the
+    controller does not need to see. A replica gets `region_display_name`
+    (and `region_display_name_ambiguous`) only if its context has one, like
+    cluster records do.
+    """
+    for record in service_records:
+        for replica in record.get('replica_info') or []:
+            if not isinstance(replica, dict):
+                continue
+            cloud = replica.get('cloud')
+            region = replica.get('region')
+            if cloud is None:
+                # A controller that does not send the cloud and region sends
+                # the handle they are read from.
+                launched_resources = getattr(replica.get('handle'),
+                                             'launched_resources', None)
+                if launched_resources is None:
+                    continue
+                cloud = launched_resources.cloud
+                region = launched_resources.region
+            display_name = kubernetes_utils.get_region_display_name(
+                cloud, region)
+            if display_name is None:
+                continue
+            replica['region_display_name'] = display_name
+            replica['region_display_name_ambiguous'] = (
+                kubernetes_utils.is_region_display_name_ambiguous(
+                    cloud, region))
 
 
 def _readable_only(

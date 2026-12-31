@@ -43,6 +43,7 @@ from sky import exceptions
 from sky import sky_logging
 from sky.metrics import utils as metrics_utils
 from sky.server import middleware_utils
+from sky.server import plugin_hooks
 from sky.server.requests import executor
 from sky.users import permission
 from sky.utils import common_utils
@@ -253,16 +254,20 @@ def _mark(request: Optional[fastapi.Request], reason: str) -> None:
         middleware_utils.mark_rejection(request, reason)
 
 
-def _seed_login_role(user_id: str) -> None:
+def _seed_login_role(user_id: str, actor: Optional[str] = None) -> None:
     # A login is the only seed that may make the first admin; a bulk
     # provisioner (SCIM) must not hand admin to whoever comes first.
-    permission.seed_new_user_role(user_id, bootstrap_admin=True)
+    with plugin_hooks.access_change_context('login_seed',
+                                            actor=actor,
+                                            actor_id=user_id):
+        permission.seed_new_user_role(user_id, bootstrap_admin=True)
 
 
 async def ensure_role_for_authenticated_user(
-    user_id: str,
-    newly_added: bool,
-    request: Optional[fastapi.Request] = None
+        user_id: str,
+        newly_added: bool,
+        request: Optional[fastapi.Request] = None,
+        actor: Optional[str] = None
 ) -> Optional[fastapi.responses.JSONResponse]:
     """Give an authenticated principal a role. A response to send, or None.
 
@@ -286,7 +291,7 @@ async def ensure_role_for_authenticated_user(
     """
     if newly_added:
         try:
-            await _call_on_request_pool(_seed_login_role, user_id)
+            await _call_on_request_pool(_seed_login_role, user_id, actor)
         except exceptions.ConcurrentWorkerExhaustedError as e:
             logger.error(f'Concurrent worker exhausted seeding a role for '
                          f'{user_id}: {e}')

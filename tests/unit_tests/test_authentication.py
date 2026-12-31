@@ -34,6 +34,82 @@ def test_setup_gcp_authentication():
             auth.setup_gcp_authentication(mock_config)
 
 
+def _run_oslogin_setup(provider_config, firewall_stderr=None):
+    """Runs setup_gcp_authentication with OS Login on, returns its commands.
+
+    The firewall command fails with `firewall_stderr` when it is set.
+    """
+    mock_config = {
+        'provider': {
+            'project_id': 'launch-project',
+            **provider_config
+        },
+        'auth': {}
+    }
+    oslogin_project = {
+        'commonInstanceMetadata': {
+            'items': [{
+                'key': 'enable-oslogin',
+                'value': 'True'
+            }]
+        }
+    }
+    profile = MagicMock(returncode=0,
+                        stdout=b'posixAccounts:\n- username: test_user\n',
+                        stderr=b'')
+
+    def run(cmd, **_):
+        if firewall_stderr is not None and 'firewall-rules create' in cmd:
+            return MagicMock(returncode=1, stderr=firewall_stderr)
+        return profile
+
+    with patch('sky.adaptors.gcp.build') as mock_build, \
+            patch('sky.authentication.auth_utils.get_or_generate_keys',
+                  return_value=('/tmp/key', '/tmp/key.pub')), \
+            patch('sky.authentication.subprocess.run',
+                  side_effect=run) as mock_run, \
+            patch('sky.authentication.configure_ssh_info',
+                  side_effect=lambda config: config):
+        get_project = mock_build.return_value.projects.return_value.get
+        get_project.return_value.execute.return_value = oslogin_project
+        config = auth.setup_gcp_authentication(mock_config)
+
+    assert config['auth']['ssh_user'] == 'test_user'
+    return [call.args[0] for call in mock_run.call_args_list]
+
+
+def test_setup_gcp_authentication_oslogin_firewall_rule_uses_project():
+    commands = _run_oslogin_setup({})
+    firewall_cmds = [c for c in commands if 'firewall-rules create' in c]
+    assert len(firewall_cmds) == 1
+    assert '--project=launch-project' in firewall_cmds[0]
+
+
+def test_setup_gcp_authentication_oslogin_firewall_failure_is_not_fatal():
+    # Without a `default` VPC, provisioning picks or creates another one.
+    commands = _run_oslogin_setup(
+        {}, firewall_stderr=b"networks/default' was not found")
+    assert any('firewall-rules create' in c for c in commands)
+
+
+@pytest.mark.parametrize('provider_config', [
+    {
+        'vpc_name': 'my-vpc'
+    },
+    {
+        'vpc_name': 'host-project/shared-vpc'
+    },
+    {
+        'subnet_names': ['my-subnet']
+    },
+])
+def test_setup_gcp_authentication_oslogin_skips_firewall_rule_for_user_vpc(
+        provider_config):
+    commands = _run_oslogin_setup(provider_config)
+    assert any('os-login ssh-keys add' in c for c in commands)
+    assert not any('firewall-rules create' in c for c in commands)
+
+
 def test_gcp_project_metadata_parsing_normal():
     """Test normal GCP project metadata parsing."""
     # Normal project response with OS Login enabled

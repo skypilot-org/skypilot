@@ -30,17 +30,23 @@ export const invalidateDashboardConfig = () => {
 // local by construction) so the infra page keeps matching the local
 // cluster's unstamped GPU series even when the config endpoint is
 // unreachable.
-const EMPTY_CONFIG = { externalLinks: [], localContexts: ['in-cluster'] };
+const EMPTY_CONFIG = {
+  externalLinks: [],
+  localContexts: ['in-cluster'],
+  contextDisplayNames: {},
+};
 
 /**
  * Fetch the admin-configured dashboard settings from the server.
  *
  * Returns an object of the shape
  * { externalLinks: [{ label, regex, scope? } | { label, url, scope? }],
- *   localContexts: [string] }, where `regex` entries are matched against
+ *   localContexts: [string], contextDisplayNames: { [context]: string } },
+ * where `regex` entries are matched against
  * logs, `url` entries are templates resolved against cluster/job metadata,
- * and `localContexts` lists the Kubernetes contexts the server detected as
- * pointing at its own cluster. `scope`, when present, is a non-empty array
+ * `localContexts` lists the Kubernetes contexts the server detected as
+ * pointing at its own cluster, and `contextDisplayNames` maps a Kubernetes
+ * context name to the display name configured for it. `scope`, when present, is a non-empty array
  * of EXTERNAL_LINK_SCOPES values restricting which pages render the link;
  * entries without a scope appear on all pages. On network or parse
  * failure, returns a default config rather than throwing so the dashboard
@@ -98,7 +104,16 @@ export const getDashboardConfig = async () => {
       const localContexts = Array.isArray(data?.local_contexts)
         ? data.local_contexts.filter((entry) => typeof entry === 'string')
         : config.localContexts;
-      config = { externalLinks, localContexts };
+      const contextDisplayNames = {};
+      const rawDisplayNames = data?.context_display_names;
+      if (rawDisplayNames && typeof rawDisplayNames === 'object') {
+        Object.entries(rawDisplayNames).forEach(([context, name]) => {
+          if (typeof name === 'string' && name.length > 0) {
+            contextDisplayNames[context] = name;
+          }
+        });
+      }
+      config = { externalLinks, localContexts, contextDisplayNames };
       if (generation === dashboardConfigGeneration) {
         lastGoodDashboardConfig = config;
       }

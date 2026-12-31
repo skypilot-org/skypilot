@@ -24,6 +24,7 @@ from sky.adaptors import coreweave
 from sky.adaptors import huggingface
 from sky.adaptors import vastdata
 from sky.clouds import cloud as sky_cloud
+from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.skylet import constants
 from sky.utils import annotations
 from sky.utils import common_utils
@@ -1009,6 +1010,30 @@ def _green_color(str_to_format: str) -> str:
     return f'{colorama.Fore.GREEN}{str_to_format}{colorama.Style.RESET_ALL}'
 
 
+def _shadowing_contexts_for_caller(contexts: Iterable[str]) -> List[str]:
+    """The contexts whose names the caller is warned about, if they shadow.
+
+    A warning that the display name of one of `contexts` is also the name of
+    a context tells that this context exists. So the names compared are the
+    contexts the caller can read: all of them for an admin and off the API
+    server, otherwise those of the workspaces the caller can read. A display
+    name shadowed by a context the caller cannot read gets no warning for
+    this caller; an admin still gets it.
+    """
+    display_names = kubernetes_utils.get_context_display_names()
+    if not any(context in display_names for context in contexts):
+        # Nothing to warn about: skip listing the contexts.
+        return []
+    # Import here to avoid circular import:
+    # pylint: disable=import-outside-toplevel
+    from sky.workspaces import visibility
+    readable = visibility.kubernetes_contexts_for_caller()
+    all_contexts = kubernetes_utils.get_all_kube_context_names()
+    if readable is None:
+        return all_contexts
+    return [context for context in all_contexts if context in readable]
+
+
 def _format_context_details(cloud: Union[str, sky_clouds.Cloud],
                             show_details: bool,
                             ctx2text: Optional[Dict[str, str]] = None) -> str:
@@ -1054,6 +1079,16 @@ def _format_context_details(cloud: Union[str, sky_clouds.Cloud],
                 f'{str_to_format}'
                 f'{colorama.Style.RESET_ALL}')
 
+    def _yellow_color(str_to_format: str) -> str:
+        return (f'{colorama.Fore.LIGHTYELLOW_EX}'
+                f'{str_to_format}'
+                f'{colorama.Style.RESET_ALL}')
+
+    is_kubernetes = not isinstance(cloud_type,
+                                   (sky_clouds.SSH, sky_clouds.Slurm))
+    shadowing_contexts = (_shadowing_contexts_for_caller(filtered_contexts)
+                          if is_kubernetes else [])
+
     # Format the context info with consistent styling
     contexts_formatted = []
     for i, context in enumerate(filtered_contexts):
@@ -1062,8 +1097,11 @@ def _format_context_details(cloud: Union[str, sky_clouds.Cloud],
             # context name. Once we have a separate kubeconfig for SSH,
             # this will not be required.
             cleaned_context = common_utils.removeprefix(context, 'ssh-')
-        else:
+        elif isinstance(cloud_type, sky_clouds.Slurm):
             cleaned_context = context
+        else:
+            cleaned_context = (
+                kubernetes_utils.format_context_with_display_name(context))
         symbol = (ux_utils.INDENT_LAST_SYMBOL if i == len(filtered_contexts) -
                   1 else ux_utils.INDENT_SYMBOL)
         text_suffix = ''
@@ -1078,6 +1116,15 @@ def _format_context_details(cloud: Union[str, sky_clouds.Cloud],
                         '`sky ssh up --infra '
                         f'{common_utils.removeprefix(context, "ssh-")}` '
                         'to set up.'))
+        if is_kubernetes:
+            shadowed = kubernetes_utils.get_shadowed_display_name(
+                context, shadowing_contexts)
+            if shadowed is not None:
+                text_suffix += _yellow_color(
+                    f' Warning: display name {shadowed!r} is also the name '
+                    f'of a context, so `--infra k8s/{shadowed}` selects '
+                    'that context. Use a different display name, or '
+                    f'`--infra k8s/{context}`.')
         contexts_formatted.append(
             f'\n    {symbol}{cleaned_context}{text_suffix}')
     if isinstance(cloud_type, sky_clouds.SSH):

@@ -2,7 +2,7 @@
 
 from contextlib import suppress
 import os
-import select
+import selectors
 import shlex
 import shutil
 import socket
@@ -300,15 +300,17 @@ class TestSSHCommandRunnerInteractiveAuth:
                 sock.connect(fd_socket_path)
                 pty_master_fd = interactive_utils.recv_fd(sock)
 
-                # Wait for and read prompt from SSH
-                # Use select to wait for data to be available
+                # Wait for and read prompt from SSH. Not select.select: it
+                # raises ValueError for fds >= 1024, which a long-lived xdist
+                # worker can reach.
                 prompt_data = b''
                 deadline = time.time() + 5.0  # 5 second timeout
 
-                while time.time() < deadline:
-                    # Check if data is available to read
-                    readable, _, _ = select.select([pty_master_fd], [], [], 0.1)
-                    if readable:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(pty_master_fd, selectors.EVENT_READ)
+                    while time.time() < deadline:
+                        if not selector.select(0.1):
+                            continue
                         try:
                             chunk = os.read(pty_master_fd, 1024)
                             if chunk:

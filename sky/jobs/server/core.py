@@ -42,6 +42,7 @@ from sky.jobs import state as managed_job_state
 from sky.jobs import utils as managed_job_utils
 from sky.metrics import utils as metrics_lib
 from sky.provision import common as provision_common
+from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.schemas.api import responses
 from sky.serve import serve_state
 from sky.serve import serve_utils
@@ -1127,15 +1128,14 @@ def launch(
 
 
 def _validate_launch_dag_name(dag_name: Any) -> None:
-    """Rejects a pipeline/job name that could inject shell into the controller.
+    """Rejects a pipeline/job name that could break the controller YAML.
 
-    ``dag.name`` is interpolated into the controller launch-script file paths
-    (remote_env_file_path, remote_user_yaml_path, ...), which the template
-    passes to a shell. A single-task dag's name is already validated as a task
-    name, but a pipeline header-only name otherwise reaches here unchecked.
-    Validate on this launch path only: the shared dag loader also reloads
-    already-stored dags for recovery, where rejecting a name that predates this
-    check would break it.
+    ``dag.name`` is rendered unescaped into ``name: {{dag_name}}`` in
+    ``jobs-controller.yaml.j2``. A single-task dag's name is already validated
+    as a task name, but a pipeline header-only name otherwise reaches here
+    unchecked. Validate on this launch path only: the shared dag loader also
+    reloads already-stored dags for recovery, where rejecting a name that
+    predates this check would break it.
     """
     if dag_name is None:
         return
@@ -1163,6 +1163,7 @@ def _launch(
     """``launch`` after the attachment and dependencies are resolved and the
     admin policy is applied (``dag``, ``mutated_user_config``); ids are
     recorded as-is."""
+    del name  # Name is already set on dag.
     # using hasattr instead of isinstance to avoid importing sky
     if hasattr(task, 'metadata'):
         metadata = task.metadata
@@ -1285,14 +1286,14 @@ def _launch(
 
     dag_utils.maybe_infer_and_fill_dag_and_task_names(dag)
 
-    # Validate the (now final) dag name before anything is persisted or any
-    # controller launch-script path is built from it: it is interpolated into
-    # the controller launch-script file paths, which the template passes to a
-    # shell. Doing this here (not at the loader) keeps job recovery working for
-    # names created before this check, and rejects a bad name before any job
-    # row is written. A job group's name is already validated by its own loader
-    # (`_load_job_group`, alphanumeric + `-`/`_` only), which accepts names this
-    # pipeline-name check would wrongly reject, so skip it for job groups.
+    # Validate the (now final) dag name before anything is persisted or
+    # rendered into the controller YAML: ``dag.name`` is rendered unescaped into
+    # ``name: {{dag_name}}`` in ``jobs-controller.yaml.j2``. Doing this here
+    # (not at the loader) keeps job recovery working for names created before
+    # this check, and rejects a bad name before any job row is written. A job
+    # group's name is already validated by its own loader (``_load_job_group``,
+    # alphanumeric + ``-``/``_`` only), which accepts names this pipeline-name
+    # check would wrongly reject, so skip it for job groups.
     if not dag.is_job_group():
         _validate_launch_dag_name(dag.name)
 
@@ -1436,18 +1437,20 @@ def _launch(
         service_catalog_common.get_modified_catalog_file_mounts())
 
     # Submit the job(s).
-    # Create a single set of YAML files (not per-rank)
-    remote_orig_user_yaml_path = (
-        f'{prefix}/{dag.name}-{dag_uuid}.original_user_yaml')
-    remote_user_yaml_path = (f'{prefix}/{dag.name}-{dag_uuid}.yaml')
-    remote_user_config_path = (f'{prefix}/{dag.name}-{dag_uuid}.config_yaml')
-    remote_env_file_path = (f'{prefix}/{dag.name}-{dag_uuid}.env')
+    # Create a single set of YAML files (not per-rank). Keep the job name out
+    # of filenames: job names are unbounded and can exceed the 255-byte
+    # filesystem filename limit (ENAMETOOLONG).
+    file_stem = f'job-{min(job_ids)}-{dag_uuid}'
+    remote_orig_user_yaml_path = f'{prefix}/{file_stem}.original_user_yaml'
+    remote_user_yaml_path = f'{prefix}/{file_stem}.yaml'
+    remote_user_config_path = f'{prefix}/{file_stem}.config_yaml'
+    remote_env_file_path = f'{prefix}/{file_stem}.env'
 
     with tempfile.NamedTemporaryFile(
-            prefix=f'managed-dag-{dag.name}-',
+            prefix='managed-dag-',
             mode='w',
     ) as f, tempfile.NamedTemporaryFile(
-            prefix=f'managed-user-dag-{dag.name}-',
+            prefix='managed-user-dag-',
             mode='w',
     ) as original_user_yaml_path:
         original_user_yaml_path.write(user_dag_str_user_specified)
@@ -1533,13 +1536,9 @@ def _launch(
             ),
         }
 
-        # Strip any path components from the launch name: a direct API caller
-        # can set it to e.g. ``../../x`` and the dag-name validation above does
-        # not cover it (and is skipped entirely for job groups), so basename
-        # keeps this YAML inside the prefix.
         yaml_path = os.path.join(
             managed_job_constants.JOBS_CONTROLLER_YAML_PREFIX,
-            f'{os.path.basename(str(name))}-{dag_uuid}.yaml')
+            f'{file_stem}.yaml')
 
         # Launch with the api server's user hash, so that sky status does
         # not show the owner of the controller as whatever user launched
@@ -1852,10 +1851,26 @@ def queue_v2_api(
         keep = set(fields) | {'job_id', 'task_id', 'status'}
         jobs = [{k: v for k, v in job.items() if k in keep} for job in jobs]
     workspaces = skypilot_config.get_nested(('workspaces',), {})
+    region_display_names: Dict[Tuple[Optional[str], Optional[str]],
+                               Tuple[Optional[str], bool]] = {}
     for job in jobs:
         if job.get('workspace') is not None:
             job['workspace_name'] = skypilot_config.get_workspace_name(
                 job['workspace'], workspaces)
+        # The display name of the Kubernetes context the job runs on comes
+        # from the config of the API server, which the jobs controller does
+        # not need to see. Like the workspace name, it is only set when it
+        # applies, so it stays out of the payload otherwise.
+        infra_key = (job.get('cloud'), job.get('region'))
+        if infra_key not in region_display_names:
+            # Looked up once per region: a page can hold many jobs.
+            region_display_names[infra_key] = (
+                kubernetes_utils.get_region_display_name(*infra_key),
+                kubernetes_utils.is_region_display_name_ambiguous(*infra_key))
+        region_display_name, ambiguous = region_display_names[infra_key]
+        if region_display_name is not None:
+            job['region_display_name'] = region_display_name
+            job['region_display_name_ambiguous'] = ambiguous
     return ([responses.ManagedJobRecord(**job) for job in jobs], total,
             status_counts, total_no_filter, infra_options)
 

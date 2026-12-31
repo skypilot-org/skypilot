@@ -145,6 +145,12 @@ class StatusResponse(ResponseBaseModel):
     nodes: int
     cloud: Optional[str] = None
     region: Optional[str] = None
+    # The display name configured for the region, if any. Only set for
+    # Kubernetes contexts with kubernetes.context_configs.<ctx>.display_name.
+    region_display_name: Optional[str] = None
+    # Whether another context has the same display name, in which case the
+    # region is shown with it.
+    region_display_name_ambiguous: bool = False
     cpus: Optional[str] = None
     memory: Optional[str] = None
     accelerators: Optional[str] = None
@@ -223,6 +229,11 @@ class ManagedJobRecord(ResponseBaseModel):
     region: Optional[str] = None
     zone: Optional[str] = None
     infra: Optional[str] = None
+    # The display name configured for the region, if any, and whether another
+    # region has the same one; see StatusResponse. Set by the API server, not
+    # by the jobs controller.
+    region_display_name: Optional[str] = None
+    region_display_name_ambiguous: Optional[bool] = None
     recovery_count: Optional[int] = None
     details: Optional[str] = None
     failure_reason: Optional[str] = None

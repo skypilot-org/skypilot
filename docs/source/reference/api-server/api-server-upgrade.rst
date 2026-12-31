@@ -278,6 +278,15 @@ Breaking changes
 
 Check these before upgrading an API server, whether it is deployed with Helm or on a VM. Changes are grouped by the release that introduced them. Check the section for every release you upgrade across (for example, from 0.14.x to 0.16.0, check 0.15.0 and 0.16.0).
 
+Upgrading to 0.15.1
+~~~~~~~~~~~~~~~~~~~
+
+.. warning::
+
+  **Breaking change in 0.15.1: the API server decides the Kubernetes namespace.** A remote API server now ignores :ref:`kubernetes.namespace <config-yaml-kubernetes-namespace>`, including under ``context_configs``, in a client's config, for every user. New clusters, jobs and services run in the namespace set in the API server's config, or in the kubeconfig's namespace if none is set. Users who are not admins can no longer create or register a volume whose ``config.namespace`` is a different one.
+
+  Existing clusters, jobs and volumes stay in their namespace. A pod can only mount a volume in its own namespace, so new clusters cannot mount a volume that was created in a namespace chosen by a client. Before upgrading, set ``kubernetes.namespace`` on the :ref:`workspaces <workspaces>` whose users set a namespace in their own config.
+
 Upgrading to 0.15.0
 ~~~~~~~~~~~~~~~~~~~
 
@@ -293,7 +302,7 @@ For deployments with Helm, chart version 0.15.0 also refuses to install or upgra
 
   **Breaking change in 0.15.0: requests without an identity are rejected with an external proxy.** When the API server's ``server.yaml`` sets ``auth.external_proxy.enabled: true`` (e.g., :ref:`auth.externalProxy <helm-values-auth-externalProxy>` or OAuth2 Proxy on the ingress), a request that carries no identity header, service account token or other credentials now gets ``401``. Previously it was treated as an administrator. Health checks and the server's own internal requests are unaffected.
 
-  If clients or automation reach the API server without an identity, move them to :ref:`service account tokens <service-accounts>` before upgrading. To keep the old behavior and accept the risk until then, set ``SKYPILOT_SERVER_EXTERNAL_PROXY_ALLOW_ANONYMOUS=true`` in the API server's environment (e.g., with :ref:`apiService.extraEnvs <helm-values-apiService-extraEnvs>`) before upgrading; older versions ignore it. Remove it once every client sends an identity.
+  If clients or automation reach the API server without an identity, move them to :ref:`service account tokens <service-accounts>` before upgrading. To keep the old behavior and accept the risk until then, set ``SKYPILOT_SERVER_EXTERNAL_PROXY_ALLOW_ANONYMOUS=true`` in the API server's environment (e.g., with :ref:`apiService.extraEnvs <helm-values-apiService-extraEnvs>`) before upgrading; older versions ignore it. It does not cover a request whose identity header is present but cannot be read (e.g., a JWT that cannot be decoded or lacks the configured claim), which always gets ``401``, even when ``auth.external_proxy.enabled`` is not set. Remove it once every client sends an identity.
 
 .. warning::
 

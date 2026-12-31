@@ -136,6 +136,8 @@ Below is the configuration syntax and some example values. See detailed explanat
           cpu: 0.08
       context2:
         remote_identity: my-k8s-service-account
+      my-accel-cluster:
+        :ref:`custom_gpu_resource_key <config-yaml-kubernetes-custom-gpu-resource-key>`: example.com/accel
 
   :ref:`ssh <config-yaml-ssh>`:
     # See :ref:`kubernetes.pod_config <config-yaml-kubernetes-pod-config>` for more details.
@@ -2010,6 +2012,9 @@ When set, the namespace is used for both pod creation and resource discovery
 (e.g., listing pods to count used resources), so quotas and visibility line up
 with the chosen namespace.
 
+A remote API server uses only the namespace in its own config, and ignores this
+field, including the per-context form, in a client's local config.
+
 For per-workspace overrides — e.g. sharing a single cluster context across
 teams, with each team scoped to its own namespace — see
 :ref:`Workspaces <workspaces>`.
@@ -2265,6 +2270,71 @@ enables it:
 
 See :ref:`use-docker-in-pod` for a full guide.
 
+.. _config-yaml-kubernetes-allow-task-escalations:
+
+``kubernetes.allow_task_escalations``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Admin opt-in (optional, default: all off) that permits *specific*
+privilege-escalating fields in a task's
+:ref:`pod_config <config-yaml-kubernetes-pod-config>`. Without it, those
+fields are rejected in task-supplied ``pod_config`` and may only be set in
+the admin-managed server-global ``pod_config``.
+
+This key is read from the API server's own config only — a task override or
+a client config cannot set it. Every shape defaults to off, and every field
+outside the named shapes (``nodeName``, host namespaces,
+``serviceAccountName``, ``automountServiceAccountToken``, ...) stays
+rejected.
+
+.. code-block:: yaml
+
+   kubernetes:
+     allow_task_escalations:
+       # runAsUser: 0, at the pod level or on any container.
+       run_as_user_zero: true
+       # privileged: true on any container. Also permits
+       # allowPrivilegeEscalation, which Kubernetes treats as always true
+       # for a privileged container.
+       privileged: false
+       # hostPath volumes whose path falls under one of these absolute
+       # path prefixes (matching is on path boundaries: /etc/nccl covers
+       # /etc/nccl/topo.xml but not /etc/nccl2). Such a volume must be
+       # mounted readOnly — see writable_host_path_prefixes.
+       host_path_prefixes:
+         - /etc/nccl
+       # Prefixes whose hostPath volumes may also be mounted read-write.
+       # A writable prefix is equivalent to root on the node: a task with a
+       # writable mount under an allowed prefix can plant a symlink there
+       # for the next task (the PodSecurityPolicy allowedHostPaths
+       # caveat), so read-write access is a separate, deliberate opt-in.
+       writable_host_path_prefixes:
+         - /mnt/data
+       # Capabilities a task may add beyond the Pod Security Standards
+       # baseline allow-list (names are case-insensitive).
+       capabilities:
+         - SYS_PTRACE
+       # Audiences of projected serviceAccountToken volumes a task may
+       # request — outbound identities such as GCP workload identity
+       # federation. A projection with no audience targets the Kubernetes
+       # API and is never permitted.
+       service_account_token_audiences:
+         - iam.googleapis.com/projects/.../providers/...
+
+It can also be scoped to a single context via ``context_configs``. Per the
+established Kubernetes config semantics, list values from a context are
+appended to the global ones, while a boolean set in a context replaces the
+global one.
+
+Two boundaries worth knowing. Prefix matching is by spelling: the API
+server cannot resolve symlinks on the target node (kubelet follows them at
+mount time), so opting a prefix in is the admin vouching for that subtree —
+the same trust the server-global ``pod_config`` hostPath already requires.
+And the key is read from the server's *current* config, so a job whose
+submit-time config predates the opt-in still picks it up on its next
+retry; a jobs controller running on its own cluster cannot read the main
+server's config, so jobs there need a resubmit after the opt-in.
+
 .. _config-yaml-kubernetes-kueue:
 
 ``kubernetes.kueue``
@@ -2458,6 +2528,41 @@ This can also be configured per-context using ``context_configs``:
     context_configs:
       prod-cluster:
         set_pod_resource_limits: 2.0
+
+.. _config-yaml-kubernetes-custom-gpu-resource-key:
+
+``kubernetes.custom_gpu_resource_key``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The extended resource a cluster's accelerators are advertised under, when it is
+not one SkyPilot detects (``nvidia.com/gpu``, ``amd.com/gpu``) (optional).
+
+Use it for accelerators whose device plugin advertises its own resource, e.g.
+``example.com/accel: 2`` in a node's capacity. SkyPilot then counts, requests
+and tolerates that resource instead of the detected GPU key, and names each
+node's accelerator by its ``skypilot.co/accelerator`` label (a node labeled
+``skypilot.co/accelerator: accel`` serves ``--gpus accel:1``).
+
+Set it per context with ``context_configs``, so other contexts on the same API
+server keep detecting their GPUs. Set it in the API server's config, not per
+workspace: the key describes the cluster, not who uses it.
+
+If it is set at the top level, a GPU cluster can set ``nvidia.com/gpu`` or
+``amd.com/gpu`` for its own context to keep its GPUs. ``google.com/tpu``,
+``aws.amazon.com/neuron`` and NVIDIA MIG profiles (``nvidia.com/mig-*``) are
+not allowed.
+
+Default: none (the ``CUSTOM_GPU_RESOURCE_KEY`` environment variable of the API
+server, if set, applies to every context).
+
+Example:
+
+.. code-block:: yaml
+
+  kubernetes:
+    context_configs:
+      my-accel-cluster:
+        custom_gpu_resource_key: example.com/accel
 
 .. _config-yaml-kubernetes-pricing:
 
@@ -2664,6 +2769,34 @@ Example:
 
 When a config field is specified for both the ``kubernetes`` and specific context ``kubernetes.context_configs.context-name``,
 the context-specific config overrides the general config according to the :ref:`config-overrides` rules.
+
+.. _config-yaml-kubernetes-context-configs-display-name:
+
+``kubernetes.context_configs.<context>.display_name``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A human-readable name for a Kubernetes context (optional).
+
+The context name stays the identifier of the cluster. The display name is shown next to it in
+``sky check``, ``sky gpus list``, ``sky status`` and the dashboard, and can be used in place of
+the context name in ``--infra k8s/<display_name>``. It can be changed at any time without
+affecting running clusters and jobs. See :ref:`multi-kubernetes-display-name`.
+
+It can only be set per context. It must start with a letter or a digit, contain only letters,
+digits, ``.``, ``_`` and ``-``, and be at most 63 characters long.
+
+The display name is set in the API server's config, so that every user and the dashboard see the
+same name. With a remote API server, a ``display_name`` in a user's own config (``~/.sky/config.yaml``,
+a project config or ``--config``) is ignored with a warning.
+
+Example:
+
+.. code-block:: yaml
+
+  kubernetes:
+    context_configs:
+      cluster-a1b2c3d4:
+        display_name: training-prod
 
 .. _config-yaml-ssh:
 

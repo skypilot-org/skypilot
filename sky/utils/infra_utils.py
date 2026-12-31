@@ -179,11 +179,20 @@ class InfraInfo:
         # Join the parts with '/'
         return '/'.join(parts)
 
-    def formatted_str(self, truncate: bool = True) -> str:
+    def formatted_str(self,
+                      truncate: bool = True,
+                      display_name: Optional[str] = None,
+                      display_name_ambiguous: bool = False) -> str:
         """Formats cloud, region, and zone into an infra string.
 
         Args:
             truncate: Whether to truncate the region or zone
+            display_name: The display name configured for the region (a
+                Kubernetes context), if any. When truncating, it is shown
+                instead of the region; otherwise both are shown.
+            display_name_ambiguous: Whether another region has the same
+                display name. If so, both are shown even when truncating,
+                to tell the regions apart.
 
         Returns:
             A formatted infra string, or None if cloud is None or '*'
@@ -204,6 +213,11 @@ class InfraInfo:
             # TODO(romilb): This is a workaround while we use the global
             # kubeconfig to store the ssh contexts.
             region_or_zone = common_utils.removeprefix(self.region, 'ssh-')
+            if display_name:
+                if truncate and not display_name_ambiguous:
+                    region_or_zone = display_name
+                else:
+                    region_or_zone = f'{display_name}, {region_or_zone}'
 
         if region_or_zone is not None and truncate:
             region_or_zone = common_utils.truncate_long_string(

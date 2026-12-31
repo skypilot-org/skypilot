@@ -219,8 +219,9 @@ TRUSTED_PROXY_AUTH_HEADER = 'X-SkyPilot-Proxy-Auth'
 # With server.yaml `auth.external_proxy.enabled: true`, a request with no
 # identity (no proxy identity header, token or other credentials) gets 401.
 # Setting this to true keeps the legacy behavior, where such a request is
-# unscoped (admin). An env var, not a server.yaml key, so it can be set before
-# upgrading: an older server rejects unknown server.yaml keys.
+# unscoped (admin); one whose identity header cannot be read still gets 401. An
+# env var, not a server.yaml key, so it can be set before upgrading: an older
+# server rejects unknown server.yaml keys.
 # Server-only (SKYPILOT_SERVER_ prefix): never taken from a client's env.
 EXTERNAL_PROXY_ALLOW_ANONYMOUS_ENV_VAR = (
     'SKYPILOT_SERVER_EXTERNAL_PROXY_ALLOW_ANONYMOUS')
