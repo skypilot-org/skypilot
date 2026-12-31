@@ -6,6 +6,7 @@ from sky.serve import autoscalers
 from sky.serve import controller
 from sky.serve import replica_managers
 from sky.serve import serve_state
+from sky.serve import serve_utils
 from sky.serve import service_spec
 
 
@@ -333,6 +334,25 @@ class TestAutoscalerTargetOnRestart(unittest.TestCase):
             ]
             self.assertNotIn(autoscalers.AutoscalerDecisionOperator.SCALE_UP,
                              operators)
+
+    def test_update_applies_the_new_overprovision(self):
+        # The controller keeps the autoscaler when its type doesn't change. The
+        # new version has to launch with its own policy, as a restart counts its
+        # replicas with that policy.
+        plain = _autoscaling_spec()
+        overprovision = _autoscaling_spec(num_overprovision=2)
+        for old_spec, new_spec, num_replicas in [(plain, overprovision, 6),
+                                                 (overprovision, plain, 4)]:
+            autoscaler = autoscalers.Autoscaler.from_spec('svc', old_spec, 1)
+            autoscaler.update_version(2, new_spec,
+                                      serve_utils.DEFAULT_UPDATE_MODE)
+            autoscaler.target_num_replicas = 4
+            self.assertEqual(autoscaler.get_final_target_num_replicas(),
+                             num_replicas)
+
+            replicas = [_replica(i, 2) for i in range(num_replicas)]
+            restarted = self._restart(new_spec, replicas, version=2)
+            self.assertEqual(restarted.target_num_replicas, 4)
 
     def test_on_demand_fallback_is_not_counted_twice(self):
         # The target is 4: two spot replicas are ready, and two on-demand

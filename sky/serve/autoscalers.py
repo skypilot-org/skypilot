@@ -190,6 +190,7 @@ class Autoscaler:
         self.min_replicas = spec.min_replicas
         self.max_replicas = (spec.max_replicas if spec.max_replicas is not None
                              else spec.min_replicas)
+        self.num_overprovision = spec.num_overprovision
         # Re-clip self.target_num_replicas with new min and max replicas.
         self.target_num_replicas = self._clip_target_num_replicas(
             self.target_num_replicas)
