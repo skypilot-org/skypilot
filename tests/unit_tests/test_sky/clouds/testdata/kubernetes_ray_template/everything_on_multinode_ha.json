@@ -372,7 +372,8 @@
   "cluster_name": "sky-cluster-abc123",
   "file_mounts": {
     "/tmp/sky_wheels/WHEELHASH": "/tmp/local_wheel.whl",
-    "~/.sky/sky_ray.yml": "/tmp/sky_ray.yml"
+    "~/.sky/sky_ray.yml": "/tmp/sky_ray.yml",
+    "~/.ssh/sky-cluster-key": "~/.ssh/sky-key"
   },
   "head_node_type": "ray_head_default",
   "idle_timeout_minutes": 60,
