@@ -346,8 +346,9 @@ def resolve_auto_mounts(region: Optional[str],
         region: the context whose effective config to read.
         owner: user hash that 'personal' entries are matched against. The
             current user if not given; None matches no personal entry.
-        workspace: id (not name) of the workspace that 'workspace' entries are
-            matched against. The active workspace if not given.
+        workspace: id of the workspace that 'workspace' entries are matched
+            against. Not its name: volume records store the id, and a workspace
+            can be renamed. The active workspace if not given.
     """
     auto_mounts_config = skypilot_config.get_effective_region_config(
         cloud='kubernetes',
