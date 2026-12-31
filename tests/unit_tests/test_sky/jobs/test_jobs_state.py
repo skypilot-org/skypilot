@@ -11,6 +11,7 @@ import time
 from typing import Optional
 from unittest import mock
 
+import asyncpg
 import filelock
 import pytest
 import sqlalchemy
@@ -22,6 +23,7 @@ from sky.jobs import constants as managed_job_constants
 from sky.jobs import state
 from sky.jobs import utils as jobs_utils
 from sky.skylet import constants
+from sky.utils.db import retries
 
 
 @pytest.fixture
@@ -52,6 +54,85 @@ def _mock_managed_jobs_db_conn(tmp_path, monkeypatch):
     state.create_table(engine)
 
     yield engine
+
+
+_ASYNCPG_PREPARE_DURING_ERROR_CONSUME = (
+    'cannot switch to state 11; another operation (2) is in progress')
+
+
+def _recovery_script_connection_error(
+        message=_ASYNCPG_PREPARE_DURING_ERROR_CONSUME,
+        *,
+        invalidated=True,
+        driver_error_type=asyncpg.exceptions.InternalClientError):
+    # SQLAlchemy wraps the driver error via its asyncpg DBAPI adapter.
+    adapter_error = Exception(message)
+    adapter_error.__cause__ = driver_error_type(message)
+    return sqlalchemy.exc.InternalError('DELETE FROM ha_recovery_script',
+                                        None,
+                                        adapter_error,
+                                        connection_invalidated=invalidated)
+
+
+class TestRemoveHARecoveryScript:
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('recover', [True, False],
+                             ids=['recovers', 'exhausts'])
+    async def test_retries_disconnected_asyncpg_session(
+            self, _mock_managed_jobs_db_conn, monkeypatch, recover):
+        table = state.ha_recovery_script_table
+        with _mock_managed_jobs_db_conn.begin() as conn:
+            conn.execute(table.insert().values(job_id=1, script='recovery'))
+
+        sessions = []
+        execute = state.sql_async.AsyncSession.execute
+
+        async def execute_with_disconnect(session, *args, **kwargs):
+            sessions.append(session)
+            if len(sessions) == 1 or not recover:
+                raise _recovery_script_connection_error()
+            return await execute(session, *args, **kwargs)
+
+        monkeypatch.setattr(state.sql_async.AsyncSession, 'execute',
+                            execute_with_disconnect)
+        sleep = mock.AsyncMock()
+        monkeypatch.setattr(retries.asyncio, 'sleep', sleep)
+
+        if recover:
+            await state.remove_ha_recovery_script_async(1)
+            assert len(set(sessions)) == len(sessions) == 2
+            assert sleep.await_count == 1
+        else:
+            with pytest.raises(sqlalchemy.exc.InternalError):
+                await state.remove_ha_recovery_script_async(1)
+            assert len(set(sessions)) == len(sessions) == 5
+            assert sleep.await_count == 4
+        with _mock_managed_jobs_db_conn.connect() as conn:
+            assert (conn.execute(table.select()).first() is None) == recover
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('error', [
+        _recovery_script_connection_error(invalidated=False),
+        _recovery_script_connection_error(
+            'cannot switch to state 11; another operation (12) is in progress'),
+        _recovery_script_connection_error(driver_error_type=RuntimeError),
+        sqlalchemy.exc.PendingRollbackError('transaction was not rolled back'),
+    ],
+                             ids=[
+                                 'connection-valid', 'different-protocol-state',
+                                 'different-driver-error', 'pending-rollback'
+                             ])
+    async def test_propagates_other_errors(self, _mock_managed_jobs_db_conn,
+                                           monkeypatch, error):
+        execute = mock.AsyncMock(side_effect=error)
+        monkeypatch.setattr(state.sql_async.AsyncSession, 'execute', execute)
+
+        with pytest.raises(type(error)) as raised:
+            await state.remove_ha_recovery_script_async(1)
+
+        assert raised.value is error
+        execute.assert_awaited_once()
 
 
 @pytest.fixture
