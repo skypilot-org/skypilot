@@ -1545,6 +1545,13 @@ def write_cluster_config(
         keys=('post_provision_runcmd',),
         default_value=None)
 
+    # Reject a volume mount field that carries a control or line-break
+    # character before it is rendered: the mount path is interpolated bare into
+    # a shell block scalar (the permission-fix loop below), where a line break
+    # could dedent out and inject a sibling pod key (GHSA-86j8). Covers task
+    # volumes and auto_mounts, which do not all pass through Task.validate().
+    volume_utils.reject_control_chars_in_volume_mounts(volume_mount_vars)
+
     # Build a list of read-write volume mount paths. The container startup
     # script checks each path and fixes permissions if the current user cannot
     # write to it (e.g. hostPath dirs created as root by kubelet, PVC subPath
@@ -1732,6 +1739,18 @@ def write_cluster_config(
         with open(tmp_yaml_path, 'r', encoding='utf-8') as f:
             tmp_yaml_str = f.read()
         cluster_yaml_obj = yaml_utils.safe_load(tmp_yaml_str)
+        # Verify the freshly rendered pod still carries the service identity
+        # SkyPilot chose. An untrusted string (image_id, queue name, volume
+        # path) with a line break can dedent out of its YAML scalar and inject
+        # serviceAccountName/automountServiceAccountToken, bypassing the
+        # pod_config escalation guard (GHSA-86j8). Run before any merge, so an
+        # admin's legitimate pod_config override is not misread as injection.
+        rendered_node_config = cluster_yaml_obj['available_node_types'][
+            'ray_head_default']['node_config']
+        kubernetes_utils.check_rendered_pod_identity(
+            rendered_node_config,
+            expected_service_account_name=variables['k8s_service_account_name'],
+            expected_automount=variables['k8s_automount_sa_token'] == 'true')
         # The user's pod_config is merged on top of these.
         cluster_yaml_obj = kubernetes_utils.combine_pod_fields(
             cluster_yaml_obj, pod_fields)

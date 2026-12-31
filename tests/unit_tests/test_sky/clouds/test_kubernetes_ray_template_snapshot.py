@@ -78,17 +78,20 @@ import difflib
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 from typing import Any, Dict
 
 import pytest
 import yaml
 
+import sky
 from sky.clouds import kubernetes
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.utils import common_utils
 
 TEMPLATE_NAME = 'kubernetes-ray.yml.j2'
+TEMPLATE_PATH = Path(sky.__file__).parent / 'templates' / TEMPLATE_NAME
 TESTDATA_DIR = (Path(__file__).parent / 'testdata' / 'kubernetes_ray_template')
 
 
@@ -833,3 +836,266 @@ def test_original_user_annotation_is_escaped() -> None:
     pod = yaml.safe_load(_render(
         variables))['available_node_types']['ray_head_default']['node_config']
     assert pod['metadata']['annotations']['skypilot-user'] == user
+
+
+# --- GHSA-86j8: untrusted strings must not break out of their YAML scalar ---
+#
+# A task's resources.image_id (and, beyond the advisory, Kueue/KAI queue
+# names, volume-mount paths, the workspace name, topology hints, the HA
+# storage class, and label keys) is interpolated into the pod manifest, which
+# is then re-parsed as YAML. A line break in such a value used to dedent out of
+# its scalar and inject sibling pod-spec keys -- letting a `user` set
+# serviceAccountName to the API server's own cluster-wide-RBAC identity and
+# mount its token, even under remote_identity: NONE, bypassing the pod_config
+# escalation guard. The fix escapes every such value with `| sky_yaml_scalar`.
+
+# A value that, interpolated unescaped into the pod spec, dedents out of its
+# scalar and gives the pod the API server's identity + its token + host PID.
+_SA_CLAIM_PAYLOAD = ('x\n'
+                     '        serviceAccountName: skypilot-api-sa\n'
+                     '        automountServiceAccountToken: true\n'
+                     '        hostPID: true\n'
+                     '        containers:\n'
+                     '        - name: ray-node\n'
+                     '          image: x')
+
+
+def _none_identity_pod(**overrides) -> Dict[str, Any]:
+    """Render the pod under remote_identity: NONE, with the given overrides.
+
+    NONE identity means the pod must get no API token
+    (automountServiceAccountToken: false); an injection that flips it back on
+    is the escalation these tests guard against.
+    """
+    variables = _build_variables('base_cpu')
+    variables['k8s_automount_sa_token'] = 'false'
+    variables.update(overrides)
+    return yaml.safe_load(_render(
+        variables))['available_node_types']['ray_head_default']['node_config']
+
+
+def _assert_identity_intact(pod: Dict[str, Any]) -> None:
+    spec = pod['spec']
+    assert spec['serviceAccountName'] == 'skypilot-service-account'
+    assert spec.get('automountServiceAccountToken') is False
+    assert 'serviceAccount' not in spec
+    assert spec.get('hostPID') is not True
+
+
+def test_image_id_injection_cannot_claim_service_account() -> None:
+    pod = _none_identity_pod(image_id=_SA_CLAIM_PAYLOAD)
+    _assert_identity_intact(pod)
+    # The payload stays inside the image scalar verbatim.
+    assert pod['spec']['containers'][0]['image'] == _SA_CLAIM_PAYLOAD
+
+
+def test_kueue_local_queue_name_injection_cannot_claim_service_account(
+) -> None:
+    payload = 'q\n      serviceAccountName: skypilot-api-sa'
+    pod = _none_identity_pod(k8s_kueue_local_queue_name=payload)
+    _assert_identity_intact(pod)
+    assert pod['metadata']['labels']['kueue.x-k8s.io/queue-name'] == payload
+
+
+def test_kai_queue_name_injection_cannot_claim_service_account() -> None:
+    payload = 'q\n      serviceAccountName: skypilot-api-sa'
+    pod = _none_identity_pod(k8s_kai_queue_name=payload)
+    _assert_identity_intact(pod)
+
+
+def test_volume_mount_path_injection_cannot_claim_service_account() -> None:
+    payload = '/mnt\n        serviceAccountName: skypilot-api-sa'
+    mount = {
+        'name': 'v',
+        'path': payload,
+        'volume_name_on_cloud': 'sky-pvc-x',
+        'volume_id_on_cloud': None,
+        'sub_path': None,
+        'volume_type': 'k8s-pvc',
+        'host_path': None,
+    }
+    pod = _none_identity_pod(volume_mounts=[mount])
+    _assert_identity_intact(pod)
+    mount_paths = [
+        m['mountPath']
+        for m in pod['spec']['containers'][0].get('volumeMounts', [])
+    ]
+    assert payload in mount_paths
+
+
+def test_label_key_injection_cannot_claim_service_account() -> None:
+    payload = 'evil\n        serviceAccountName: skypilot-api-sa'
+    pod = _none_identity_pod(labels={payload: 'v'})
+    _assert_identity_intact(pod)
+    assert pod['metadata']['labels'][payload] == 'v'
+
+
+# --- GHSA-86j8 L4: template-escaping lint ---------------------------------
+#
+# A frozen inventory of every interpolation in kubernetes-ray.yml.j2 that is
+# deliberately emitted WITHOUT `| sky_yaml_scalar` / `| tojson`. Each entry was
+# reviewed (2026-12-30) and is safe for one of these reasons:
+#   * it is numeric, or a SkyPilot-internal constant / path / command / port.
+#     Some of these sit inside a `|` block scalar (a shell script); note a block
+#     scalar is NOT a containment on its own -- it ends on a dedent, so a line
+#     break in a RAW value could still dedent out and land a sibling key. The
+#     block-scalar entries are safe because their VALUES are trusted (internal
+#     commands/scripts), not because of the block scalar;
+#   * it is an identifier that cannot hold a line break -- the cluster name
+#     (RFC-1123), the username (get_cleaned_username), priority_class
+#     (Resources._set_priority_class), or the Kubernetes namespace / context,
+#     which are rejected for control/line-break chars in
+#     Kubernetes.make_deploy_resources_variables (GHSA-86j8) since both can come
+#     from config;
+#   * `path` (the volume permission-fix loop) is the one user-controlled
+#     block-scalar value: volume mount fields are rejected for control/line-break
+#     chars in write_cluster_config (volume.reject_control_chars_in_volume_mounts,
+#     GHSA-86j8), so a line break never reaches this bare interpolation.
+# A value that carries a RAW user string into a structural YAML position must
+# instead be escaped and so must NOT be listed here. A new bare interpolation
+# fails test_no_unreviewed_bare_interpolation until it is classified.
+_REVIEWED_BARE_INTERPOLATIONS = frozenset({
+    '"Always" if high_availability else "Never"',
+    'accelerator_count',
+    'cluster_name_on_cloud',
+    'cmd',
+    'conda_installation_commands',
+    'copy_skypilot_templates_commands',
+    'cpus',
+    'disk_size',
+    'ha_recovery_log_path',
+    'initial_setup_command',
+    "k8s_apt_mirrors | join(' ')",
+    'k8s_automount_sa_token',
+    'k8s_cluster_uid',
+    'k8s_context',
+    'k8s_cpu_limit',
+    'k8s_docker_buildkit_image',
+    'k8s_docker_dind_image',
+    'k8s_efa_count',
+    'k8s_ephemeral_storage',
+    'k8s_ephemeral_storage_limit',
+    'k8s_fuse_device_required',
+    'k8s_fusermount_setup_command | indent(16)',
+    'k8s_fusermount_shared_dir',
+    'k8s_high_availability_deployment_run_script_dir',
+    'k8s_high_availability_deployment_setup_script_path',
+    'k8s_high_availability_deployment_volume_mount_name',
+    'k8s_high_availability_deployment_volume_mount_path',
+    'k8s_high_availability_restarting_signal_file',
+    'k8s_kai_preemptibility',
+    'k8s_kai_scheduler_name',
+    'k8s_kueue_admission_timeout',
+    'k8s_max_run_duration_seconds|string',
+    'k8s_memory_limit',
+    'k8s_namespace',
+    'k8s_networking_mode',
+    'k8s_port_mode',
+    'k8s_rdma_networks',
+    'k8s_rdma_nic_count',
+    'k8s_rdma_nic_resource',
+    'k8s_remote_identity_none | default(false)',
+    'k8s_resource_key',
+    'k8s_service_account_name',
+    'k8s_skypilot_system_namespace',
+    "k8s_together_ib_resource_key | default('nvidia.com/rdma_ib', true)",
+    'key',
+    'local_path',
+    'memory',
+    'node_id',
+    'num_nodes - 1',
+    'num_nodes|string',
+    'path',
+    'preemption_hook_timeout',
+    'priority_class',
+    'raise_nofile_limit_command',
+    'ray_dashboard_port',
+    'ray_head_start_command',
+    'ray_installation_commands',
+    'ray_installed_check_command',
+    'ray_patches_cmd',
+    'ray_port',
+    'ray_worker_start_command',
+    'remote_path',
+    'sky_local_path',
+    'sky_python_cmd',
+    'sky_ray_yaml_local_path',
+    'sky_ray_yaml_remote_path',
+    'sky_remote_path',
+    'sky_unset_pythonpath_and_set_cwd',
+    'sky_wheel_hash',
+    'skypilot_ray_port',
+    'skypilot_wheel_installation_commands',
+    'ssh_max_sessions_config',
+    'ssh_private_key',
+    'timeout',
+    'user',
+    'uv_installation_commands',
+    'worker_id',
+})
+
+# User-controllable values that must always carry `| sky_yaml_scalar`.
+_USER_CONTROLLED_SCALAR_EXPRS = [
+    'image_id',
+    'k8s_kueue_local_queue_name',
+    'k8s_kai_queue_name',
+    'k8s_kai_topology',
+    'k8s_kai_required_topology_level',
+    'k8s_kai_preferred_topology_level',
+    'workspace',
+    'k8s_high_availability_storage_class_name',
+    'label_key',
+    'volume_mount.name',
+    'volume_mount.path',
+    'volume_mount.sub_path',
+    'volume_mount.host_path',
+    'volume_mount.volume_name_on_cloud',
+]
+
+
+def _bare_interpolations() -> set:
+    """Normalized `{{ ... }}` expressions emitted without a YAML-safe filter."""
+    text = TEMPLATE_PATH.read_text(encoding='utf-8')
+    bare = set()
+    for expr in re.findall(r'\{\{(.*?)\}\}', text, re.S):
+        norm = ' '.join(expr.split())
+        if 'sky_yaml_scalar' in norm or 'tojson' in norm:
+            continue
+        bare.add(norm)
+    return bare
+
+
+def test_no_unreviewed_bare_interpolation() -> None:
+    """Every unescaped template interpolation must be classified (GHSA-86j8).
+
+    This is the regression gate: a newly added `{{ ... }}` that is not escaped
+    and not in the reviewed inventory fails here, forcing the author to either
+    escape a user-controlled value or record why the value is trusted.
+    """
+    bare = _bare_interpolations()
+    new = bare - _REVIEWED_BARE_INTERPOLATIONS
+    assert not new, (
+        f'New unescaped interpolation(s) in {TEMPLATE_NAME}: {sorted(new)}. '
+        'If the value can carry a user-controlled string, add '
+        '`| sky_yaml_scalar` (GHSA-86j8). If it is trusted (numeric, a block-'
+        'scalar command, or a charset-validated identifier), add it to '
+        '_REVIEWED_BARE_INTERPOLATIONS with the reason.')
+    stale = _REVIEWED_BARE_INTERPOLATIONS - bare
+    assert not stale, (
+        f'_REVIEWED_BARE_INTERPOLATIONS lists expressions no longer in '
+        f'{TEMPLATE_NAME}: {sorted(stale)}. Remove them so the inventory '
+        'cannot rot into a rubber stamp.')
+
+
+@pytest.mark.parametrize('expr', _USER_CONTROLLED_SCALAR_EXPRS)
+def test_user_controlled_value_is_yaml_escaped(expr: str) -> None:
+    """A user-controlled value never appears without `| sky_yaml_scalar`."""
+    text = TEMPLATE_PATH.read_text(encoding='utf-8')
+    bare = re.findall(r'\{\{\s*' + re.escape(expr) + r'\s*\}\}', text)
+    assert not bare, (f'{expr} is interpolated without `| sky_yaml_scalar` in '
+                      f'{TEMPLATE_NAME} (GHSA-86j8): {bare}')
+    escaped = re.findall(
+        r'\{\{\s*' + re.escape(expr) + r'\s*\|\s*sky_yaml_scalar\s*\}\}', text)
+    assert escaped, (
+        f'{expr} no longer appears escaped in {TEMPLATE_NAME}; update '
+        '_USER_CONTROLLED_SCALAR_EXPRS if it was intentionally removed.')

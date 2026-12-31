@@ -52,17 +52,17 @@ provider:
     {% endif %}
 
     {% if k8s_kai_queue_name %}
-    kai_queue: {{k8s_kai_queue_name}}
+    kai_queue: {{ k8s_kai_queue_name | sky_yaml_scalar }}
     {% if k8s_kai_preemptibility %}
     kai_preemptibility: {{k8s_kai_preemptibility}}
     {% endif %}
     {% if k8s_kai_topology %}
-    kai_topology: {{k8s_kai_topology}}
+    kai_topology: {{ k8s_kai_topology | sky_yaml_scalar }}
     {% if k8s_kai_required_topology_level %}
-    kai_required_topology_level: {{k8s_kai_required_topology_level}}
+    kai_required_topology_level: {{ k8s_kai_required_topology_level | sky_yaml_scalar }}
     {% endif %}
     {% if k8s_kai_preferred_topology_level %}
-    kai_preferred_topology_level: {{k8s_kai_preferred_topology_level}}
+    kai_preferred_topology_level: {{ k8s_kai_preferred_topology_level | sky_yaml_scalar }}
     {% endif %}
     {% endif %}
     {% if priority_class is not none %}
@@ -368,7 +368,7 @@ available_node_types:
             skypilot-user: {{ user }}
             # Custom tags for the pods
             {%- for label_key, label_value in labels.items() %}
-            {{ label_key }}: {{ label_value|tojson }}
+            {{ label_key | sky_yaml_scalar }}: {{ label_value|tojson }}
             {%- endfor %}
             {% if high_availability %}
             app: {{cluster_name_on_cloud}}
@@ -377,11 +377,11 @@ available_node_types:
             skypilot-binpack: "gpu"
             {% endif %}
             {% if k8s_kueue_local_queue_name %}
-            kueue.x-k8s.io/queue-name: {{k8s_kueue_local_queue_name}}
+            kueue.x-k8s.io/queue-name: {{ k8s_kueue_local_queue_name | sky_yaml_scalar }}
             kueue.x-k8s.io/pod-group-name: {{cluster_name_on_cloud}}
             {% endif %}
             {% if k8s_kai_queue_name %}
-            kai.scheduler/queue: {{k8s_kai_queue_name}}
+            kai.scheduler/queue: {{ k8s_kai_queue_name | sky_yaml_scalar }}
             {% endif %}
         annotations:
           {% if k8s_kai_queue_name %}
@@ -401,7 +401,7 @@ available_node_types:
           # so consumers can recover the exact username regardless of config.
           skypilot-user: {{ original_user | sky_yaml_scalar }}
         {% if k8s_kueue_local_queue_name or k8s_enable_gpudirect_tcpx or k8s_enable_gpudirect_tcpxo or k8s_enable_gpudirect_rdma %}
-          skypilot-workspace: {{ workspace }}
+          skypilot-workspace: {{ workspace | sky_yaml_scalar }}
           {% if priority_class is not none %}
           skypilot-priority-class: {{priority_class}}
           {% endif %}
@@ -593,14 +593,14 @@ available_node_types:
         {% for volume_mount in volume_mounts %}
         {% if volume_mount.name not in seen_volumes %}
         {% if volume_mount.volume_type == 'k8s-hostpath' %}
-        - name: {{volume_mount.name}}
+        - name: {{ volume_mount.name | sky_yaml_scalar }}
           hostPath:
-            path: {{volume_mount.host_path}}
+            path: {{ volume_mount.host_path | sky_yaml_scalar }}
             type: DirectoryOrCreate
         {% else %}
-        - name: {{volume_mount.name}}
+        - name: {{ volume_mount.name | sky_yaml_scalar }}
           persistentVolumeClaim:
-            claimName: {{volume_mount.volume_name_on_cloud}}
+            claimName: {{ volume_mount.volume_name_on_cloud | sky_yaml_scalar }}
         {% endif %}
         {% if seen_volumes.append(volume_mount.name) %}{% endif %}
         {% endif %}
@@ -651,7 +651,7 @@ available_node_types:
         containers:
         - name: ray-node
           imagePullPolicy: Always
-          image: {{image_id}}
+          image: {{ image_id | sky_yaml_scalar }}
           {% if preemption_hook_timeout is defined and preemption_hook_timeout %}
           # Forward kubelet SIGTERM to the skylet on the head pod.
           # Skylet isn't PID 1 in the pod (the setup bash script is)
@@ -1986,10 +1986,10 @@ available_node_types:
             mountPath: /run/buildkit
           {% endif %}
           {% for volume_mount in volume_mounts %}
-          - name: {{volume_mount.name}}
-            mountPath: {{volume_mount.path}}
+          - name: {{ volume_mount.name | sky_yaml_scalar }}
+            mountPath: {{ volume_mount.path | sky_yaml_scalar }}
             {% if volume_mount.sub_path %}
-            subPath: {{volume_mount.sub_path}}
+            subPath: {{ volume_mount.sub_path | sky_yaml_scalar }}
             {% endif %}
           {% endfor %}
           resources:
@@ -2168,7 +2168,7 @@ available_node_types:
           accessModes:
             - ReadWriteOnce # Our controller pod is singleton
           {% if k8s_high_availability_storage_class_name is not none %}
-          storageClassName: {{k8s_high_availability_storage_class_name}}
+          storageClassName: {{ k8s_high_availability_storage_class_name | sky_yaml_scalar }}
           {% endif %}
           resources:
             requests:
@@ -2196,7 +2196,7 @@ available_node_types:
               # we use initContainers to copy it first to /mnt/home, which will later be mounted to home dir.
               initContainers:
                 - name: init-copy-home
-                  image: {{image_id}}
+                  image: {{ image_id | sky_yaml_scalar }}
                   command: ["/bin/sh", "-c"]
                   args:
                     - |

@@ -14,6 +14,7 @@ from sky.utils import common_utils
 from sky.utils import resources_utils
 from sky.utils import schemas
 from sky.utils import status_lib
+from sky.utils import ux_utils
 
 MIN_RUNPOD_NETWORK_VOLUME_SIZE_GB = 10
 
@@ -355,6 +356,29 @@ class VolumeInfo:
     sub_path: Optional[str] = None
     volume_type: Optional[str] = None
     host_path: Optional[str] = None
+
+
+def reject_control_chars_in_volume_mounts(
+        volume_mount_vars: List[VolumeInfo]) -> None:
+    """Rejects a volume mount field with a control or line-break character.
+
+    name / path / sub_path / host_path / volume_name_on_cloud are interpolated
+    into the Kubernetes pod template, and the mount path is also interpolated
+    bare into a shell ``|`` block scalar (the permission-fix loop). A block
+    scalar ends on a dedent, so a line break in one of these could dedent out of
+    the scalar and inject a sibling pod key (e.g. a privileged securityContext).
+    A real mount field never carries such a character (GHSA-86j8).
+    """
+    for mount in volume_mount_vars:
+        for field_name in ('name', 'path', 'sub_path', 'host_path',
+                           'volume_name_on_cloud'):
+            value = getattr(mount, field_name, None)
+            if isinstance(value, str) and (
+                    common_utils.contains_control_or_line_break(value)):
+                with ux_utils.print_exception_no_traceback():
+                    raise ValueError(
+                        f'Invalid volume mount {field_name} {value!r}: it '
+                        'contains a control or line-break character.')
 
 
 class VolumeMount:

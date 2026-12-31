@@ -1755,3 +1755,46 @@ def test_kubernetes_end_to_end_make_deploy_variables(mock_check_deps,
     # Clean up
     del os.environ[skypilot_config.ENV_VAR_SKYPILOT_CONFIG]
     importlib.reload(skypilot_config)
+
+
+def test_image_id_rejects_control_or_line_break_chars(enable_all_clouds):
+    """A line break / control char in image_id is rejected at validate().
+
+    Such a character, interpolated into a cluster-config template and re-parsed
+    as YAML, could dedent out of its scalar and inject sibling keys (e.g. a
+    pod's serviceAccountName). The template filter contains it; this rejects it
+    at the input with a clear error (GHSA-86j8). Covers the plain-string form,
+    the {region: image} dict form, and the docker_image form.
+    """
+    k8s_cloud = clouds.Kubernetes()
+    payload = 'alpine\nserviceAccountName: skypilot-api-sa'
+    for kwargs in (
+        {
+            'image_id': payload
+        },
+        {
+            'image_id': {
+                None: payload
+            }
+        },
+        {
+            'image_id': {
+                'us-east-1': payload
+            }
+        },
+    ):
+        res = Resources(cloud=k8s_cloud, **kwargs)
+        with pytest.raises(ValueError, match='control or line-break'):
+            res.validate()
+
+    # A benign image name still validates.
+    Resources(cloud=k8s_cloud, image_id='alpine:3.19').validate()
+
+
+def test_image_id_rejects_yaml_line_separator(enable_all_clouds):
+    """U+2028 (YAML line separator) in image_id is rejected too (GHSA-86j8)."""
+    k8s_cloud = clouds.Kubernetes()
+    payload = 'alpine' + chr(0x2028) + 'serviceAccountName: x'
+    res = Resources(cloud=k8s_cloud, image_id=payload)
+    with pytest.raises(ValueError, match='control or line-break'):
+        res.validate()

@@ -1238,6 +1238,62 @@ class TestKubernetesMakeDeployResourcesVariables(unittest.TestCase):
         self.region = mock.MagicMock()
         self.region.name = "my-k8s-cluster"
 
+    @patch('sky.provision.kubernetes.utils.get_accelerator_label_keys')
+    @patch('sky.provision.kubernetes.utils.is_kubeconfig_exec_auth')
+    @patch('sky.skypilot_config.get_effective_region_config')
+    @patch('sky.skypilot_config.get_workspace_cloud')
+    @patch('sky.provision.kubernetes.network_utils.get_port_mode')
+    @patch('sky.catalog.get_image_id_from_tag')
+    @patch('sky.provision.kubernetes.utils.get_namespace')
+    @patch('sky.clouds.kubernetes.Kubernetes._detect_network_type')
+    def test_namespace_or_context_injection_is_rejected(
+            self, mock_detect_network_type, mock_get_namespace, mock_get_image,
+            mock_get_port_mode, mock_get_workspace_cloud,
+            mock_get_cloud_config_value, mock_is_exec_auth,
+            mock_get_accelerator_label_keys):
+        """A line break in the Kubernetes namespace or context (both can come
+        from config) is rejected before it reaches the template (GHSA-86j8)."""
+        mock_detect_network_type.return_value = (
+            kubernetes_utils.KubernetesHighPerformanceNetworkType.NONE, None)
+        mock_get_accelerator_label_keys.return_value = []
+        mock_get_workspace_cloud.return_value.get.return_value = None
+        mock_is_exec_auth.return_value = (False, None)
+        mock_get_cloud_config_value.side_effect = (
+            lambda cloud, keys, region, default_value=None, override_configs=
+            None: {
+                ('kubernetes', 'remote_identity'): 'SERVICE_ACCOUNT',
+                ('kubernetes', 'provision_timeout'): 10,
+            }.get((cloud,) + keys, default_value))
+        mock_port_mode = mock.MagicMock()
+        mock_port_mode.value = 'portforward'
+        mock_get_port_mode.return_value = mock_port_mode
+        mock_get_image.return_value = 'test-image:latest'
+
+        payload = 'default\n      ssh_proxy_command: $(touch /tmp/pwned)'
+        k8s_cloud = kubernetes.Kubernetes()
+
+        def _run():
+            return k8s_cloud.make_deploy_resources_variables(
+                resources=self.resources,
+                cluster_name=resources_utils.ClusterName(
+                    display_name=self.cluster_name,
+                    name_on_cloud=self.cluster_name),
+                region=self.region,
+                zones=None,
+                num_nodes=1,
+                dryrun=True)
+
+        # Malicious namespace.
+        mock_get_namespace.return_value = payload
+        with self.assertRaisesRegex(ValueError, 'control or line-break'):
+            _run()
+
+        # Malicious context (context is region.name).
+        mock_get_namespace.return_value = 'default'
+        self.region.name = payload
+        with self.assertRaisesRegex(ValueError, 'control or line-break'):
+            _run()
+
     @patch('sky.provision.kubernetes.utils.get_accelerator_label_key_values')
     @patch('sky.provision.kubernetes.utils.get_kubernetes_nodes')
     @patch('sky.provision.kubernetes.utils.get_current_kube_config_context_name'

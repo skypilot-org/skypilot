@@ -30,6 +30,8 @@ _MINIMAL_CLUSTER_YAML = textwrap.dedent("""\
           metadata:
             labels: {}
           spec:
+            serviceAccountName: skypilot-service-account
+            automountServiceAccountToken: false
             containers:
               - name: ray-node
     """)
@@ -116,8 +118,15 @@ def inject_fixture(monkeypatch, tmp_path):
         monkeypatch.setattr(backend_utils.global_user_state,
                             'get_volume_by_name', _get_volume_by_name)
         # Everything the launch would do besides resolve and inject volumes.
-        monkeypatch.setattr(Resources, 'make_deploy_variables',
-                            lambda *a, **kw: {'pod_fields': {}})
+        # write_cluster_config verifies the rendered pod's service identity
+        # against these (GHSA-86j8), so the stand-in must provide them to match
+        # the stand-in cluster YAML's pod spec.
+        monkeypatch.setattr(
+            Resources, 'make_deploy_variables', lambda *a, **kw: {
+                'pod_fields': {},
+                'k8s_service_account_name': 'skypilot-service-account',
+                'k8s_automount_sa_token': 'false',
+            })
         yaml_path = str(tmp_path / 'cluster.yml')
         monkeypatch.setattr(backend_utils, '_get_yaml_path_from_cluster_name',
                             lambda *a, **kw: yaml_path)
@@ -294,3 +303,55 @@ class TestTaskVolumeReadiness:
 
         assert out.looked_up == []
         assert out.checked == []
+
+
+# --- GHSA-86j8: a user-controlled volume mount field must not carry a line
+# break that dedents out of the permission-fix shell block scalar to inject a
+# sibling pod key (e.g. a privileged securityContext). Rejected before render.
+
+
+def _vinfo(**overrides):
+    base = dict(name='vol', path='/mnt/pvc')
+    base.update(overrides)
+    return volume_utils.VolumeInfo(**base)
+
+
+def test_reject_control_chars_accepts_benign_volume_mounts():
+    # A normal set of mounts passes untouched.
+    volume_utils.reject_control_chars_in_volume_mounts([
+        _vinfo(sub_path='subdir',
+               host_path='/host/dir',
+               volume_name_on_cloud='pvc-abc'),
+        _vinfo(name='vol2', path='/mnt/host'),
+    ])
+
+
+@pytest.mark.parametrize('field,value', [
+    ('path', '/mnt/pvc\n        securityContext:\n          privileged: true'),
+    ('path', '/mnt/pvc' + chr(0x2028) + 'injected'),
+    ('path', '/mnt/pvc\ttab'),
+    ('sub_path', 'subdir\n  serviceAccountName: skypilot-api-sa'),
+    ('host_path', '/host\n  hostNetwork: true'),
+    ('name', 'vol\n  key: v'),
+    ('volume_name_on_cloud', 'pvc\n  evil: 1'),
+])
+def test_reject_control_chars_rejects_injected_volume_field(field, value):
+    mount = _vinfo()
+    setattr(mount, field, value)
+    with pytest.raises(ValueError, match='control or line-break'):
+        volume_utils.reject_control_chars_in_volume_mounts([mount])
+
+
+def test_a_volume_path_that_breaks_out_of_the_block_scalar_is_rejected(inject):
+    """A crafted mount path cannot dedent out of the permission-fix block
+    scalar to inject a privileged pod field: write_cluster_config rejects it
+    before the template is rendered (GHSA-86j8)."""
+    payload = '/mnt/vol\n        securityContext:\n          privileged: true'
+    malicious = volume_utils.VolumeMount(path=payload,
+                                         volume_name='vol',
+                                         volume_config=_volume_config('vol'),
+                                         is_ephemeral=False)
+    with pytest.raises(ValueError, match='control or line-break'):
+        inject(_NOTHING_AUTO_MOUNTED,
+               volume_mounts=[malicious],
+               volume_records={'vol': _record()})
