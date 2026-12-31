@@ -143,9 +143,17 @@ class TaskCodeGen:
         Returns:
             Bash script as string
         """
+        # Run the flush loop in a subshell with strict shell options disabled
+        # so flags leaked from the user's run script (e.g. `set -euo pipefail`,
+        # `set -f`) do not cause early-exit pipelines (`tac | grep -m 1`,
+        # `head`) to abort with SIGPIPE (141), and without mutating the parent
+        # shell's options or variables before any user EXIT trap runs.
         return textwrap.dedent(f"""\
 
         __skypilot_user_exit_code=$?
+        (
+        set +e +u +f
+        set +o pipefail 2>/dev/null || true
         # Only waits if cached mount is enabled (RCLONE_MOUNT_CACHED_LOG_DIR is not empty)
         # findmnt alone is not enough, as some clouds (e.g. AWS on ARM64) uses
         # rclone for normal mounts as well.
@@ -192,6 +200,7 @@ class TaskCodeGen:
             TOTAL_FLUSH_TIME=$(($(date +%s) - FLUSH_START_TIME))
             echo "skypilot: cached mount upload complete (took ${{TOTAL_FLUSH_TIME}}s)"
         fi
+        ) || true
         exit $__skypilot_user_exit_code""")
 
     @staticmethod
