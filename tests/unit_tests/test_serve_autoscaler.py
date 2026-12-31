@@ -5,6 +5,7 @@ from unittest import mock
 from sky.serve import autoscalers
 from sky.serve import replica_managers
 from sky.serve import serve_state
+from sky.serve import serve_utils
 from sky.serve import service_spec
 
 
@@ -192,6 +193,35 @@ class TestAutoscalerOnRecoveredVersion(unittest.TestCase):
         self.assertEqual(
             autoscaler.generate_scaling_decisions(replicas,
                                                   active_versions=[3]), [])
+
+
+def test_instance_aware_autoscaler_updates_version():
+    replica_policy = {
+        'min_replicas': 1,
+        'max_replicas': 4,
+        'target_qps_per_replica': {
+            'A100': 10
+        },
+    }
+    config = {
+        'load_balancing_policy': 'instance_aware_least_load',
+        'replica_policy': replica_policy,
+    }
+    spec = service_spec.SkyServiceSpec.from_yaml_config(config)
+    autoscaler = autoscalers.Autoscaler.from_spec('svc', spec)
+    assert isinstance(autoscaler,
+                      autoscalers.InstanceAwareRequestRateAutoscaler)
+    autoscaler.upscale_counter = 1
+
+    replica_policy['min_replicas'] = 2
+    replica_policy['target_qps_per_replica'] = {'A100': 20}
+    updated_spec = service_spec.SkyServiceSpec.from_yaml_config(config)
+    autoscaler.update_version(2, updated_spec, serve_utils.UpdateMode.ROLLING)
+
+    assert autoscaler.latest_version == 2
+    assert autoscaler.target_qps_per_replica == {'A100': 20}
+    assert autoscaler.get_final_target_num_replicas() == 2
+    assert autoscaler.upscale_counter == 0
 
 
 if __name__ == '__main__':
