@@ -16,6 +16,7 @@ import colorama
 from sky import catalog
 from sky import clouds
 from sky import exceptions
+from sky import global_user_state
 from sky import sky_logging
 from sky import skypilot_config
 from sky.adaptors import kubernetes
@@ -627,6 +628,7 @@ class Kubernetes(clouds.Cloud):
             cls.check_resources_no_fixed_service_account(resources)
         for resources in task.resources:
             cls._refuse_cross_layer_rw_mounts(resources)
+        cls._refuse_restricted_references(task)
         errors = []
         for resources in task.resources:
             try:
@@ -637,6 +639,65 @@ class Kubernetes(clouds.Cloud):
             return
         if errors:
             raise errors[0]
+
+    @classmethod
+    def _is_kubernetes_context_cloud(cls, cloud: clouds.Cloud) -> bool:
+        """Whether `cloud` is Kubernetes and not SSH node pools."""
+        return (isinstance(cloud, Kubernetes) and
+                not isinstance(cloud, clouds.SSH))
+
+    @classmethod
+    def _refuse_restricted_references(cls, task: 'task_lib.Task') -> None:
+        """Raises if every context the task may land on refuses a reference in
+        its pod_config (`kubernetes.restrict_task_references`).
+
+        A task that may land on another cloud, or on a context that allows its
+        references, is left to the launch, which fails over to it.
+        """
+        if all(not resources.cluster_config_overrides
+               for resources in task.resources):
+            return
+        error: Optional[exceptions.InvalidCloudConfigs] = None
+        for resources in task.resources:
+            cloud = resources.cloud
+            if cloud is None:
+                enabled = global_user_state.get_cached_enabled_clouds(
+                    clouds.CloudCapability.COMPUTE,
+                    skypilot_config.get_active_workspace())
+                if not enabled or not all(
+                        cls._is_kubernetes_context_cloud(c) for c in enabled):
+                    return
+            elif not cls._is_kubernetes_context_cloud(cloud):
+                # Even if not in the cached list: the optimizer probes it again.
+                return
+            if resources.region is not None:
+                contexts = [resources.region]
+            else:
+                try:
+                    contexts = list(cls.existing_allowed_contexts())
+                except Exception:  # pylint: disable=broad-except
+                    return  # The launch reports it.
+            for context in contexts:
+                pod_config = config_utils.get_cloud_config_value_from_dict(
+                    dict_config=resources.cluster_config_overrides,
+                    cloud='kubernetes',
+                    region=context,
+                    keys=('pod_config',),
+                    default_value={})
+                base_pod_config = skypilot_config.get_effective_region_config(
+                    cloud='kubernetes',
+                    region=context,
+                    keys=('pod_config',),
+                    default_value={})
+                try:
+                    kubernetes_utils.check_task_pod_config_references(
+                        pod_config, base_pod_config, 'kubernetes', context)
+                except exceptions.InvalidCloudConfigs as e:
+                    error = error or e
+                    continue
+                return
+        if error is not None:
+            raise error
 
     @classmethod
     def _refuse_cross_layer_rw_mounts(
@@ -712,8 +773,11 @@ class Kubernetes(clouds.Cloud):
             raise exceptions.InvalidCloudConfigs(
                 f'{prefix} on the API server; `remote_identity: '
                 f'{requested}` from your config or task cannot override it.')
+        # The references are checked where they matter: a submit passes if one
+        # context allows them, and this runs for the others, too.
         spec = (kubernetes_utils.resolve_effective_pod_config(
-            cluster_config_overrides, cls(), context).get('spec') or {})
+            cluster_config_overrides, cls(), context,
+            check_references=False).get('spec') or {})
         conflicts = kubernetes_utils.pod_spec_identity_conflicts(spec)
         if conflicts:
             raise exceptions.InvalidCloudConfigs(
