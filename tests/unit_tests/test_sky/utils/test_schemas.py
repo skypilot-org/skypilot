@@ -874,6 +874,50 @@ class TestKubernetesSchema(unittest.TestCase):
         )
 
 
+class TestSlurmSchema(unittest.TestCase):
+    """Tests for the slurm schema in schemas.py."""
+
+    def setUp(self):
+        self._saved_plugins_loaded = plugins._plugins_loaded
+        # Strict validation, as on the server: unknown fields are rejected.
+        plugins._plugins_loaded = True
+        self._env_patcher = mock.patch.dict(
+            'os.environ', {constants.ENV_VAR_IS_SKYPILOT_SERVER: 'true'})
+        self._env_patcher.start()
+        self.config_schema = schemas.get_config_schema()
+
+    def tearDown(self):
+        self._env_patcher.stop()
+        plugins._plugins_loaded = self._saved_plugins_loaded
+
+    def test_cluster_configs_allows_provision_timeout(self):
+        """`slurm.cluster_configs.<cluster>.provision_timeout` validates."""
+        jsonschema.validate(instance={
+            'slurm': {
+                'provision_timeout': 900,
+                'cluster_configs': {
+                    'my-cluster': {
+                        'provision_timeout': 120
+                    }
+                },
+            }
+        },
+                            schema=self.config_schema)
+
+    def test_cluster_configs_provision_timeout_must_be_integer(self):
+        with self.assertRaises(jsonschema.exceptions.ValidationError):
+            jsonschema.validate(instance={
+                'slurm': {
+                    'cluster_configs': {
+                        'my-cluster': {
+                            'provision_timeout': '120'
+                        }
+                    }
+                }
+            },
+                                schema=self.config_schema)
+
+
 class TestSSHSchema(unittest.TestCase):
     """Tests for the SSH schema in schemas.py."""
 

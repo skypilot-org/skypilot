@@ -2596,6 +2596,9 @@ def get_config_schema():
                             'tmpdir': {
                                 'type': 'string',
                             },
+                            'provision_timeout': {
+                                'type': 'integer',
+                            },
                             'poll_interval': _SLURM_POLL_INTERVAL_SCHEMA,
                             'max_poll_interval': _SLURM_POLL_INTERVAL_SCHEMA,
                             'submit_as_user': {
