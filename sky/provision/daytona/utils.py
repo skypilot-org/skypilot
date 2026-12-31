@@ -415,5 +415,9 @@ def create_ssh_token(sandbox_id: str) -> Tuple[str, float]:
     )
     token = data.get('token')
     if not token:
-        raise DaytonaError(f'SSH access response has no token: {data}')
+        # Leave out the response: it repeats the token in `sshCommand`.
+        raise DaytonaError('SSH access response has no token for sandbox '
+                           f'{sandbox_id}.')
+    # SkyPilot logs SSH usernames, but this one is a credential.
+    sky_logging.register_sensitive_value(token)
     return token, expires_at

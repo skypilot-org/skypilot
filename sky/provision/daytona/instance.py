@@ -203,6 +203,8 @@ def get_command_runners(
                 logger.warning('Failed to renew the SSH access token of '
                                f'sandbox {head.instance_id}: {e}')
     if cluster_info.ssh_user is not None:
+        # Usually read from the handle and not issued in this process.
+        sky_logging.register_sensitive_value(cluster_info.ssh_user)
         credentials = {**credentials, 'ssh_user': cluster_info.ssh_user}
     return command_runner.SSHCommandRunner.make_runner_list(
         node_list=zip(cluster_info.get_feasible_ips(),

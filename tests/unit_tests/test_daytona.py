@@ -1,8 +1,13 @@
 """Tests for the Daytona cloud provider."""
 
+import contextlib
 import csv
+import io
 import json
+import logging
+import subprocess
 import time
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -11,13 +16,17 @@ import requests
 from sky import clouds
 from sky import provision
 from sky import resources as resources_lib
+from sky import sky_logging
 from sky.catalog import common as catalog_common
 from sky.catalog import daytona_catalog
 from sky.catalog.data_fetchers import fetch_daytona
 from sky.clouds import daytona
 from sky.provision import common as provision_common
+from sky.provision import logging as provision_logging
+from sky.provision import provisioner
 from sky.provision.daytona import instance as daytona_instance
 from sky.provision.daytona import utils as daytona_utils
+from sky.utils import resources_utils
 from sky.utils import status_lib
 
 # A part of the public pricing feed, plus two GPU types that do not exist.
@@ -658,6 +667,12 @@ _SSH_TOKEN = 'SshAccessTokenSshAccessTokenSshA'
 _OLD_SSH_TOKEN = 'OldAccessTokenOldAccessTokenOldA'
 
 
+@pytest.fixture
+def _no_sensitive_values(monkeypatch):
+    monkeypatch.setattr(sky_logging, '_sensitive_values', ())
+
+
+@pytest.mark.usefixtures('_no_sensitive_values')
 class TestDaytonaSshToken:
     """The SSH username is an access token that expires within a day."""
 
@@ -693,6 +708,14 @@ class TestDaytonaSshToken:
         assert mock_api.call_args.kwargs['params'] == {'expiresInMinutes': 1440}
         assert expires_at == pytest.approx(time.time() + 24 * 60 * 60, abs=60)
 
+    def test_error_does_not_contain_the_token(self, mock_api):
+        mock_api.return_value = _response(
+            200,
+            json.dumps({'sshCommand': f'ssh {_SSH_TOKEN}@ssh.app.daytona.io'}))
+        with pytest.raises(daytona_utils.DaytonaError) as e:
+            daytona_utils.create_ssh_token('sbx-1')
+        assert _SSH_TOKEN not in str(e.value)
+
     def test_valid_token_is_reused(self, mock_api):
         cluster_info = self._cluster_info(expires_in=20 * 60 * 60)
         assert self._runners(cluster_info)[0].ssh_user == _OLD_SSH_TOKEN
@@ -722,3 +745,70 @@ class TestDaytonaSshToken:
                                                     provider_name='daytona')
         assert not self._runners(cluster_info)
         mock_api.assert_not_called()
+
+    def test_token_from_the_handle_is_not_logged(self):
+        """E.g. `sky exec`, in a process that did not issue the token."""
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        handler.setFormatter(sky_logging.FORMATTER)
+        logger = logging.getLogger('sky.utils.command_runner')
+        logger.addHandler(handler)
+        try:
+            runner = self._runners(self._cluster_info(20 * 60 * 60))[0]
+            with mock.patch('sky.skylet.log_lib.run_with_log',
+                            return_value=(0, '', '')) as mock_run:
+                runner.rsync('/tmp/a', '/tmp/b', up=True)
+        finally:
+            logger.removeHandler(handler)
+        assert _OLD_SSH_TOKEN in mock_run.call_args.args[0]
+        assert 'Running rsync command' in stream.getvalue()
+        assert _OLD_SSH_TOKEN not in stream.getvalue()
+
+    @mock.patch.object(daytona_utils, 'list_cluster_sandboxes')
+    def test_token_is_not_in_the_provision_log(self, mock_list, mock_api,
+                                               monkeypatch, tmp_path):
+        mock_list.return_value = [{'id': 'sbx-1', 'state': 'started'}]
+        mock_api.return_value = _response(200,
+                                          json.dumps({'token': _SSH_TOKEN}))
+        monkeypatch.setattr(provisioner, 'global_user_state', mock.Mock())
+        provisioner.global_user_state.get_cluster_yaml_dict.return_value = {}
+        monkeypatch.setattr(
+            provisioner.backend_utils, 'ssh_credential_from_yaml',
+            lambda _, ssh_user: {
+                'ssh_user': ssh_user,
+                'ssh_private_key': '/key',
+                'ssh_control_name': 'c'
+            })
+        monkeypatch.setattr(provisioner.rich_utils, 'safe_status',
+                            lambda *_: contextlib.nullcontext(mock.Mock()))
+        monkeypatch.setattr(provisioner.socket, 'create_connection',
+                            mock.MagicMock())
+        # The gateway is reachable, but SSH hangs until the deadline.
+        socket = provisioner.socket.create_connection.return_value
+        socket.__enter__.return_value.recv.return_value = b'SSH-2.0-Go'
+        now = iter(range(0, 10000, 400))
+        monkeypatch.setattr(
+            provisioner, 'time',
+            mock.Mock(time=lambda: next(now), sleep=lambda _: None))
+
+        def hang(command, **kwargs):
+            raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+
+        monkeypatch.setattr(provisioner.subprocess, 'run', hang)
+
+        record = provision_common.ProvisionRecord('daytona', 'us', None, 'c',
+                                                  'sbx-1', [], ['sbx-1'])
+        with provision_logging.setup_provision_logging(str(tmp_path)):
+            with pytest.raises(RuntimeError, match='Failed to SSH') as e:
+                provisioner._post_provision_setup(  # pylint: disable=protected-access
+                    SimpleNamespace(cloud=clouds.Daytona()),
+                    resources_utils.ClusterName('c', 'c-abcd'), '/cluster.yaml',
+                    record, None)
+
+        log = (tmp_path / 'provision.log').read_text(encoding='utf-8')
+        # Both places that have the SSH user in them were reached.
+        assert '"ssh_user": "<redacted>"' in log
+        assert '<redacted>@ssh.app.daytona.io' in log
+        assert _SSH_TOKEN not in log
+        assert '<redacted>@ssh.app.daytona.io' in str(e.value)
+        assert _SSH_TOKEN not in str(e.value)
