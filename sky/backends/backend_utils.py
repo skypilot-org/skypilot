@@ -49,6 +49,7 @@ from sky.adaptors import common as adaptors_common
 from sky.jobs import utils as managed_job_utils
 from sky.provision import common as provision_common
 from sky.provision import instance_setup
+from sky.provision.hotaisle import hotaisle_utils
 from sky.provision.kubernetes import constants as k8s_constants
 from sky.provision.kubernetes import instance as k8s_instance
 from sky.provision.kubernetes import utils as kubernetes_utils
@@ -1792,6 +1793,12 @@ def write_cluster_config(
     # become. Written after the restore above, which would otherwise put back
     # the old 'provider' block wholesale and discard it.
     yaml_config.setdefault('provider', {})[_RAY_VERSION_KEY] = ray_version
+    if isinstance(cloud, clouds.HotAisle):
+        # Record what this launch uploads, after restoring the provider block
+        # but before the individual mounts are bundled into one directory.
+        yaml_config['provider']['remote_identity_none'] = (
+            not hotaisle_utils.has_mountable_credentials(
+                yaml_config['file_mounts']))
     yaml_utils.dump_yaml(tmp_yaml_path, yaml_config)
 
     # Make sure to do this before we optimize file mounts. Optimization is
@@ -1871,6 +1878,8 @@ def _add_auth_to_cluster_config(cloud: clouds.Cloud, tmp_yaml_path: str):
         config = auth.setup_vast_authentication(config)
     elif isinstance(cloud, clouds.Fluidstack):
         config = auth.setup_fluidstack_authentication(config)
+    elif isinstance(cloud, clouds.HotAisle):
+        config = auth.setup_hotaisle_authentication(config)
     elif isinstance(cloud, clouds.Hyperbolic):
         config = auth.setup_hyperbolic_authentication(config)
     elif isinstance(cloud, clouds.Shadeform):

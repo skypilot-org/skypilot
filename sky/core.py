@@ -654,6 +654,7 @@ def _start(
 
     hook: Optional[str] = None
     hook_timeout: Optional[int] = None
+    restore_autostop = False
     controller = controller_utils.Controllers.from_name(cluster_name)
     if controller is not None:
         if down or idle_minutes_to_autostop:
@@ -726,6 +727,7 @@ def _start(
                                    f'. To turn off autostop, run: '
                                    f'`sky autostop {cluster_name} --cancel`')
                     idle_minutes_to_autostop = stored_autostop
+                    restore_autostop = True
                     # Only restore 'down' if it was explicitly set and we're
                     # restoring autostop
                     if stored_to_down:
@@ -738,6 +740,15 @@ def _start(
                         f'`sky autostop {cluster_name} -i <minutes>`')
 
     usage_lib.record_cluster_name_for_current_operation(cluster_name)
+
+    # As in sky launch, validate an explicit timer against the upcoming
+    # credential upload before resuming any billable VMs.
+    if (not restore_autostop and idle_minutes_to_autostop is not None and
+            idle_minutes_to_autostop >= 0 and
+            isinstance(handle.launched_resources.cloud, clouds.HotAisle)):
+        feature = (clouds.CloudImplementationFeatures.AUTODOWN
+                   if down else clouds.CloudImplementationFeatures.AUTOSTOP)
+        backend.register_info(requested_features={feature})
 
     with dag_lib.Dag():
         dummy_task = task_lib.Task().set_resources(handle.launched_resources)
@@ -757,6 +768,18 @@ def _start(
     backend.sync_file_mounts(handle=handle,
                              all_file_mounts=None,
                              storage_mounts=storage_mounts)
+    if (restore_autostop and
+            isinstance(handle.launched_resources.cloud, clouds.HotAisle) and
+            handle.launched_resources.remote_identity_none_at_launch):
+        # Don't trust stale files left on a resumed VM. Clear the old timer
+        # on the head and in the cluster record.
+        logger.warning(
+            f'Cluster {cluster_name!r} is running without automatic shutdown. '
+            'The saved timer could not be restored because matching Hot Aisle '
+            'credentials were not uploaded. Use '
+            f'`sky stop {cluster_name}` or `sky down {cluster_name}` manually.')
+        idle_minutes_to_autostop = -1
+        down = False
     if idle_minutes_to_autostop is not None:
         # For controller clusters, hook comes from controller_autostop_config.
         # For regular clusters, hook is None so it will be inherited from the

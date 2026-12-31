@@ -68,6 +68,10 @@ EXTERNAL_LOCAL_ENV_VARS = [
     'AZURE_SUBSCRIPTION_ID',
     # Allow overriding the GCP authentication.
     'GOOGLE_APPLICATION_CREDENTIALS',
+    # Allow overriding Hot Aisle credentials and their API endpoint.
+    'HOTAISLE_API_TOKEN',
+    'HOTAISLE_TEAM',
+    'HOTAISLE_ENDPOINT',
     # Allow overriding the kubeconfig.
     'KUBECONFIG',
 ]

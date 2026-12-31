@@ -3417,6 +3417,21 @@ def get_config_schema():
         else:
             config['properties'].update(_REMOTE_IDENTITY_SCHEMA)
 
+    # Hot Aisle VMs can use uploaded files but have no service accounts.
+    cloud_configs['hotaisle'] = {
+        'type': 'object',
+        'additionalProperties': False,
+        'properties': {
+            'remote_identity': {
+                'type': 'string',
+                'case_insensitive_enum': [
+                    RemoteIdentityOptions.LOCAL_CREDENTIALS.value,
+                    RemoteIdentityOptions.NO_UPLOAD.value,
+                ],
+            },
+        },
+    }
+
     # TODO (kyuds): deprecated; remove v0.13.0
     data_schema = {
         'type': 'object',

@@ -356,6 +356,7 @@ def _get_cluster_config_template(cloud):
         clouds.Vsphere: 'vsphere-ray.yml.j2',
         clouds.Vast: 'vast-ray.yml.j2',
         clouds.Fluidstack: 'fluidstack-ray.yml.j2',
+        clouds.HotAisle: 'hotaisle-ray.yml.j2',
         clouds.Nebius: 'nebius-ray.yml.j2',
         clouds.Hyperbolic: 'hyperbolic-ray.yml.j2',
         clouds.Seeweb: 'seeweb-ray.yml.j2',
@@ -1282,13 +1283,20 @@ class RetryingVmProvisioner(object):
                 if zones and len(zones) == 1:
                     launched_resources = launched_resources.copy(
                         zone=zones[0].name)
-                if isinstance(to_provision.cloud, clouds.Kubernetes):
-                    # What the pods actually got, so later autodown checks on
-                    # this cluster do not depend on today's config.
+                if isinstance(to_provision.cloud,
+                              (clouds.Kubernetes, clouds.HotAisle)):
+                    # Later teardown checks must use the cluster's identity,
+                    # not the API server's current credentials.
                     provider = global_user_state.get_cluster_yaml_dict(
                         cluster_config_file).get('provider', {})
                     launched_resources.set_remote_identity_none_at_launch(
                         bool(provider.get('remote_identity_none', False)))
+                    if (isinstance(to_provision.cloud, clouds.HotAisle) and
+                            launched_resources.remote_identity_none_at_launch):
+                        # The final mount set can exclude credentials even
+                        # when matching files exist on the API server.
+                        to_provision.cloud.check_features_are_supported(
+                            launched_resources, self._requested_features)
 
                 prev_cluster_ips, prev_ssh_ports, prev_cluster_info = (None,
                                                                        None,
@@ -1910,6 +1918,12 @@ class RetryingVmProvisioner(object):
                 logger.warning(warnings)
 
         to_provision = to_provision.assert_launchable()
+        if (isinstance(to_provision.cloud, clouds.HotAisle) and
+                to_provision.remote_identity_none_at_launch is not None):
+            # A relaunch refreshes credential mounts. Keep the old head's
+            # identity on its handle, not on the candidate being checked.
+            to_provision = to_provision.copy().assert_launchable()
+            to_provision.set_remote_identity_none_at_launch(None)
         # Retrying launchable resources.
         while True:
             try:

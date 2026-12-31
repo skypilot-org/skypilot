@@ -43,6 +43,7 @@ from sky.adaptors import vast
 from sky.adaptors import verda
 from sky.adaptors.verda import VerdaClient
 from sky.provision.fluidstack import fluidstack_utils
+from sky.provision.hotaisle import hotaisle_utils
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.provision.lambda_cloud import lambda_utils
 from sky.provision.mithril import utils as mithril_utils
@@ -436,6 +437,18 @@ def setup_fluidstack_authentication(config: Dict[str, Any]) -> Dict[str, Any]:
     public_key = None
     with open(public_key_path, 'r', encoding='utf-8') as f:
         public_key = f.read()
+    client.get_or_add_ssh_key(public_key)
+    config['auth']['ssh_public_key'] = public_key_path
+    return configure_ssh_info(config)
+
+
+def setup_hotaisle_authentication(config: Dict[str, Any]) -> Dict[str, Any]:
+    """Sets up SSH authentication for Hot Aisle."""
+    _, public_key_path = auth_utils.get_or_generate_keys()
+
+    client = hotaisle_utils.HotAisleClient()
+    with open(public_key_path, 'r', encoding='utf-8') as f:
+        public_key = f.read().strip()
     client.get_or_add_ssh_key(public_key)
     config['auth']['ssh_public_key'] = public_key_path
     return configure_ssh_info(config)

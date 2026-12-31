@@ -4,22 +4,41 @@
 # instead of implementing our own handlers.
 import base64
 import dataclasses
+import io
 import pickle
 import typing
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from sky import clouds as clouds_lib
 from sky import models
 from sky.catalog import common
 from sky.schemas.api import responses
 from sky.server import constants as server_constants
+from sky.utils import registry
 from sky.utils import serialize_utils
 
 if typing.TYPE_CHECKING:
     from sky import backends
-    from sky import clouds
     from sky.provision.kubernetes import utils as kubernetes_utils
 
 handlers: Dict[str, Any] = {}
+
+
+class _HotAislePickler(pickle.Pickler):
+    """Resolve Hot Aisle on the client without requiring its provider module."""
+
+    def reducer_override(self, obj: Any) -> Any:
+        if obj is registry.CLOUD_REGISTRY:
+            # Pickle the global by name, not the server's registered providers.
+            return 'CLOUD_REGISTRY'
+        if isinstance(obj, clouds_lib.HotAisle):
+            # Unlike from_str(), dict.get() lets older clients display an
+            # unknown provider without importing its module.
+            fallback = clouds_lib.DummyCloud()
+            # Cloud.__repr__ on the old client reads this instance state.
+            vars(fallback)['_REPR'] = str(obj)
+            return registry.CLOUD_REGISTRY.get, (obj.canonical_name(), fallback)
+        return NotImplemented
 
 
 def pickle_and_encode(obj: Any) -> str:
@@ -27,6 +46,11 @@ def pickle_and_encode(obj: Any) -> str:
         # Apply backwards compatibility processing at the lowest level
         # to catch any handles that might have bypassed the encoders
         obj = serialize_utils.prepare_handle_for_backwards_compatibility(obj)
+        resources = getattr(obj, 'launched_resources', obj)
+        if isinstance(getattr(resources, 'cloud', None), clouds_lib.HotAisle):
+            buffer = io.BytesIO()
+            _HotAislePickler(buffer).dump(obj)
+            return base64.b64encode(buffer.getbuffer()).decode('utf-8')
         return base64.b64encode(pickle.dumps(obj)).decode('utf-8')
     except TypeError as e:
         raise ValueError(f'Failed to pickle object: {obj}') from e
@@ -233,7 +257,7 @@ def encode_cost_report(
 
 
 @register_encoder('enabled_clouds')
-def encode_enabled_clouds(clouds: List['clouds.Cloud']) -> List[str]:
+def encode_enabled_clouds(clouds: List['clouds_lib.Cloud']) -> List[str]:
     enabled_clodus_list = [str(cloud) for cloud in clouds]
     return enabled_clodus_list
 

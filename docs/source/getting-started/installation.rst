@@ -275,6 +275,7 @@ This will produce a summary like:
     RunPod: enabled
     Paperspace: enabled
     Fluidstack: enabled
+    HotAisle: enabled
     Cudo: enabled
     Shadeform: enabled
     IBM: enabled
@@ -1513,6 +1514,38 @@ Go to the `Home <https://dashboard.fluidstack.io/>`__ page on your Fluidstack co
 
   mkdir -p ~/.fluidstack
   echo "your_api_key_here" > ~/.fluidstack/api_key
+
+Hot Aisle |community-badge|
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+`Hot Aisle <https://hotaisle.xyz/>`__ requires no additional dependencies.
+Save your API token in ``~/.hotaisle/config.json`` and restrict file access to your user.
+If the token has access to only one team, you can omit ``team``. Otherwise, specify the team handle:
+
+.. code-block:: json
+
+  {
+    "api_token": "YOUR_API_TOKEN",
+    "team": "YOUR_TEAM_HANDLE"
+  }
+
+Check access and list the GPUs currently available to your team:
+
+.. code-block:: shell
+
+  sky check hotaisle
+  sky gpus list --infra hotaisle --all
+
+You can also store just the token in ``~/.hotaisle/token``. The environment variables
+``HOTAISLE_API_TOKEN`` and ``HOTAISLE_TEAM`` override the file settings.
+
+.. note::
+
+  Autostop and autodown run on the head node. They require credential uploads to be
+  enabled and the files to specify the same credentials and team as the launch.
+  To keep Hot Aisle credentials off clusters, set ``hotaisle.remote_identity``
+  to ``NO_UPLOAD`` in ``~/.sky/config.yaml``. With uploads disabled or only
+  environment variables configured, use ``sky stop`` or ``sky down`` manually.
 
 Cudo Compute |community-badge|
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

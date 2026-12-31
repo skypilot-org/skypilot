@@ -277,6 +277,7 @@ cloud_dependencies: Dict[str, List[str]] = {
         GRPC,
         PROTOBUF,
     ] + aws_dependencies,
+    'hotaisle': [],  # The REST client uses requests from install_requires.
     'hyperbolic': [],  # No dependencies needed for hyperbolic
     'seeweb': ['ecsapi==0.4.0'],
     'mithril': [],  # No dependencies needed for mithril

@@ -2581,8 +2581,30 @@ def test_sanitize_request_env_vars_loopback_server_keeps_credentials():
     }
 
 
+@pytest.mark.parametrize('token', [None, '', '   '])
+def test_hotaisle_endpoint_requires_request_token(monkeypatch, token):
+    monkeypatch.setattr(server_common, 'should_enforce_mount_containment',
+                        lambda: False)
+    monkeypatch.setenv('HOTAISLE_API_TOKEN', 'server-token')
+    env_vars = {
+        'HOTAISLE_ENDPOINT': 'https://untrusted.example.com/api',
+        'HOTAISLE_TEAM': 'client-team',
+    }
+    if token is not None:
+        env_vars['HOTAISLE_API_TOKEN'] = token
+    sanitized = _sanitize(env_vars)
+    assert 'HOTAISLE_ENDPOINT' not in sanitized
+    assert sanitized['HOTAISLE_TEAM'] == 'client-team'
+
+
 # Server settings a client sends that a remote request must not apply.
+_HOTAISLE_ENV_VARS = {
+    'HOTAISLE_API_TOKEN': 'client-token',
+    'HOTAISLE_TEAM': 'client-team',
+    'HOTAISLE_ENDPOINT': 'https://client.example.com/api',
+}
 _SERVER_SETTING_ENV_VARS = {
+    **_HOTAISLE_ENV_VARS,
     'KUBECONFIG': '/tmp/uploaded-kubeconfig.yaml',
     'AWS_PROFILE': 'other',
     'SKYPILOT_CONFIG': '/tmp/uploaded-config.yaml',
@@ -2608,6 +2630,30 @@ _REMOTE_CLIENT_ENV_VARS = {
     'SKYPILOT_SUPPRESS_SENSITIVE_LOG': '1',
     'SKYPILOT_DEBUG': '1',
 }
+
+
+@pytest.mark.parametrize('feature', [
+    clouds.CloudImplementationFeatures.AUTOSTOP,
+    clouds.CloudImplementationFeatures.AUTODOWN,
+])
+def test_hotaisle_shell_only_launch_rejects_automatic_teardown(
+        stub_override_request_env_deps, monkeypatch, tmp_path, feature):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    for key in _HOTAISLE_ENV_VARS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(server_common, 'should_enforce_mount_containment',
+                        lambda: False)
+    body = payloads.RequestBody(env_vars={
+        **_REMOTE_CLIENT_ENV_VARS,
+        'HOTAISLE_API_TOKEN': 'shell-only',
+    })
+    body.from_loopback = True
+    with executor.override_request_env_and_config(
+            body, request_id='not-a-daemon-uuid', request_name='sky.launch'):
+        assert os.environ['HOTAISLE_API_TOKEN'] == 'shell-only'
+        res = resources.Resources(cloud=clouds.HotAisle())
+        with pytest.raises(exceptions.NotSupportedError, match='head node'):
+            clouds.HotAisle.check_features_are_supported(res, {feature})
 
 
 def test_remote_filter_classifies_every_sender_var(monkeypatch):
@@ -2693,6 +2739,9 @@ def test_loopback_request_keeps_skypilot_env(stub_override_request_env_deps,
         assert os.environ['SKYPILOT_FUTURE_SETTING'] == '1'
         assert ('KUBECONFIG' in os.environ) is (not enforce_containment)
         assert ('AWS_PROFILE' in os.environ) is (not enforce_containment)
+        for key, value in _HOTAISLE_ENV_VARS.items():
+            expected = None if enforce_containment else value
+            assert os.environ.get(key) == expected
         assert 'LD_PRELOAD' not in os.environ
         assert constants.OVERRIDE_CONSOLIDATION_MODE not in os.environ
 
@@ -2703,10 +2752,12 @@ def test_stamp_overwrites_client_from_loopback():
     body = payloads.RequestBody(env_vars={
         constants.USER_ID_ENV_VAR: 'abcd1234',
         constants.USER_ENV_VAR: 'client-user',
+        **_HOTAISLE_ENV_VARS,
     },
                                 from_loopback=True)
     executor.stamp_request_body(body, auth_user=None)
     assert body.from_loopback is False
+    assert _HOTAISLE_ENV_VARS.keys().isdisjoint(body.env_vars)
 
     token = loopback._request_from_loopback.set(True)
     try:

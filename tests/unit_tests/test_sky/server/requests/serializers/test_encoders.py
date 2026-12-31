@@ -1,17 +1,76 @@
 """Unit tests for sky.server.requests.serializers.encoders module."""
 import base64
 import pickle
+import sys
 
+import pytest
+
+from sky import clouds
 from sky import resources as resources_lib
 from sky.backends import cloud_vm_ray_backend
 from sky.jobs import state as managed_job_state
 from sky.schemas.api import responses
+from sky.server.requests.serializers import decoders
 from sky.server.requests.serializers import encoders
+from sky.utils import registry
 from sky.utils import status_lib
 
 
 class TestEncodeStatus:
     """Test the encode_status function."""
+
+    @pytest.mark.parametrize('legacy_client', [True, False])
+    def test_hotaisle_status_and_resources(self, monkeypatch, legacy_client):
+        """One new provider must not prevent decoding a mixed workspace."""
+
+        def cluster(name, cloud, region, instance_type):
+            resources = resources_lib.Resources(cloud=cloud,
+                                                region=region,
+                                                instance_type=instance_type)
+            handle = cloud_vm_ray_backend.CloudVmRayResourceHandle(
+                cluster_name=name,
+                cluster_name_on_cloud=name,
+                cluster_yaml=None,
+                launched_nodes=1,
+                launched_resources=resources)
+            return responses.StatusResponse(name=name,
+                                            launched_at=1,
+                                            handle=handle,
+                                            status=status_lib.ClusterStatus.UP,
+                                            autostop=-1,
+                                            to_down=False,
+                                            cluster_hash=name,
+                                            cluster_ever_up=True,
+                                            user_hash='user',
+                                            user_name='user',
+                                            workspace='default',
+                                            is_managed=False,
+                                            nodes=1,
+                                            resources_str=instance_type)
+
+        aws = cluster('aws', clouds.AWS(), 'us-east-1', 'm5.large')
+        hot = cluster('hot', clouds.HotAisle(), 'global', 'ha-c16-m64')
+        status = encoders.encode_status([aws, hot])
+        resources = encoders.encode_resources(hot.handle.launched_resources)
+
+        if legacy_client:
+            monkeypatch.setitem(sys.modules, 'sky.clouds.hotaisle', None)
+            monkeypatch.delattr(clouds, 'HotAisle')
+            legacy_registry = registry.CLOUD_REGISTRY.copy()
+            del legacy_registry['hotaisle']
+            monkeypatch.setattr(registry, 'CLOUD_REGISTRY', legacy_registry)
+
+        aws_status, hot_status = decoders.decode_status(status)
+        assert isinstance(aws_status.handle.launched_resources.cloud,
+                          clouds.AWS)
+        assert hot_status.name == 'hot'
+        assert hot_status.status == status_lib.ClusterStatus.UP
+        for decoded in (hot_status.handle.launched_resources,
+                        decoders.decode_resources(resources)):
+            assert decoded.infra.to_str() == 'hotaisle/global'
+            assert decoded.instance_type == 'ha-c16-m64'
+            if not legacy_client:
+                assert isinstance(decoded.cloud, clouds.HotAisle)
 
     def test_encode_status_with_ssh_tunnel_backwards_compatibility(self):
         """Test that encode_status removes SSH tunnel info for backwards compatibility."""

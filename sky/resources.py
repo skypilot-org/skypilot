@@ -468,8 +468,8 @@ class Resources:
         # Not a constructor argument and never in YAML, so a requester cannot
         # set it: only a cluster SkyPilot launches in-process for itself does.
         self._kubernetes_identity: Optional[str] = None
-        # Recorded from the rendered cluster config when a Kubernetes cluster
-        # is launched; None until then (and for clusters from older versions).
+        # Recorded from the rendered Kubernetes or Hot Aisle cluster config;
+        # None before launch and for clusters from older versions.
         self._remote_identity_none: Optional[bool] = None
         self._cached_repr: Optional[str] = None
         self._no_missing_accel_warnings = _no_missing_accel_warnings
@@ -845,7 +845,7 @@ class Resources:
 
     @property
     def remote_identity_none_at_launch(self) -> Optional[bool]:
-        """Whether its launched pods got no Kubernetes token, if known."""
+        """Whether nodes launched without a usable cloud identity, if known."""
         return self._remote_identity_none
 
     def set_remote_identity_none_at_launch(self, value: Optional[bool]) -> None:
