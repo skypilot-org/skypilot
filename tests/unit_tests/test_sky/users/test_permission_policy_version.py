@@ -393,6 +393,98 @@ def test_concurrent_stale_readers_load_once(new_service, engine, monkeypatch):
     assert loads == ['a']
 
 
+def test_probe_cooldown_does_not_hide_a_newer_role(new_service, engine):
+    """A cooldown from a reload before the grant must not deny it (#11230)."""
+    service = new_service()
+    service.get_user_roles('alice')
+    cooldown = service._probe_cooldown_until = time.time() + 60
+    _grant(engine, 'sa', 'user')
+    with mock.patch.object(service, 'queue_role_repair') as repair:
+        assert not service.check_endpoint_permission('sa', '/status', 'POST')
+    repair.assert_not_called()
+    assert service._probe_cooldown_until == cooldown
+
+
+def test_probe_cooldown_loads_nothing_while_the_version_holds(
+        new_service, engine):
+    service = new_service()
+    service.get_user_roles('alice')
+    service._probe_cooldown_until = time.time() + 60
+    with _count_statements(engine) as counts:
+        assert service._probe_unknown_principal('ghost') == []
+    assert counts == {'version': 1, 'load': 0}
+
+
+def test_probe_cooldown_after_a_failed_reload_reads_no_database(
+        new_service, engine):
+    service = new_service()
+    service.get_user_roles('alice')
+    with mock.patch.object(service,
+                           '_load_policy_no_lock',
+                           side_effect=RuntimeError('db down')):
+        assert service._probe_unknown_principal('ghost') == []
+    service._probe_cooldown_until = time.time() + 60
+    _grant(engine, 'sa', 'user')
+    with _count_statements(engine) as counts:
+        assert service._probe_unknown_principal('sa') == []
+    assert counts == {'version': 0, 'load': 0}
+
+
+def test_probe_cooldown_never_waits_on_a_running_rebuild(new_service, engine):
+    service = new_service()
+    service.get_user_roles('alice')
+    service._probe_cooldown_until = time.time() + 60
+    _grant(engine, 'sa', 'user')
+    with service._policy_version.reload_lock:
+        probe = threading.Thread(target=service._probe_unknown_principal,
+                                 args=('sa',))
+        probe.start()
+        probe.join(timeout=5)
+        assert not probe.is_alive()
+
+
+def test_probe_cooldown_never_waits_on_a_rebuild_that_starts_late(
+        new_service, engine, monkeypatch):
+    service = new_service()
+    service.get_user_roles('alice')
+    service._probe_cooldown_until = time.time() + 60
+    _grant(engine, 'sa', 'user')
+    state = service._policy_version
+    original = state.read
+
+    def read_as_a_rebuild_starts():
+        state.reload_lock.acquire(blocking=False)
+        return original()
+
+    monkeypatch.setattr(state, 'read', read_as_a_rebuild_starts)
+    probe = threading.Thread(target=service._probe_unknown_principal,
+                             args=('sa',))
+    probe.start()
+    probe.join(timeout=5)
+    waited = probe.is_alive()
+    state.reload_lock.release()
+    probe.join(timeout=5)
+    assert not waited
+
+
+def test_probe_cooldown_counts_a_rebuild_it_runs(new_service, engine,
+                                                 monkeypatch):
+    service = new_service()
+    service.get_user_roles('alice')
+    cooldown = service._probe_cooldown_until = time.time() + 0.5
+    _grant(engine, 'sa', 'user')
+    adapter = service._policy_version.adapter
+    original = adapter.load_policy
+
+    def slow_load(model):
+        time.sleep(0.1)
+        original(model)
+
+    monkeypatch.setattr(adapter, 'load_policy', slow_load)
+    assert service._probe_unknown_principal('sa') == ['user']
+    assert service._probe_cooldown_until > cooldown
+
+
 def test_unknown_casbin_internals_reload_in_place(new_service, engine,
                                                   monkeypatch):
     """If casbin renames its inner enforcer, reload as before, never skip."""
