@@ -1371,6 +1371,55 @@ def test_priority_with_ordered():
     assert resources_list[1].priority == 700  # Override priority
 
 
+@pytest.mark.parametrize('candidates_key', ['any_of', 'ordered'])
+def test_candidate_labels_do_not_leak(candidates_key):
+    """Test each any_of/ordered candidate only gets base and its own labels."""
+    config = {
+        'labels': {
+            'project': 'demo',
+            'pool': 'default'
+        },
+        candidates_key: [
+            {
+                'infra': 'aws',
+                # Valid for AWS tags, but not for GCP labels.
+                'labels': {
+                    'pool': 'aws-pool',
+                    'Team:Name': 'ml'
+                }
+            },
+            {
+                'infra': 'gcp',
+                'labels': {
+                    'pool': 'gcp-pool'
+                }
+            },
+            {
+                'infra': 'kubernetes'
+            },
+        ]
+    }
+    resources = Resources.from_yaml_config(config)
+
+    assert {r.infra.cloud.lower(): r.labels for r in resources} == {
+        'aws': {
+            'project': 'demo',
+            'pool': 'aws-pool',
+            'Team:Name': 'ml'
+        },
+        'gcp': {
+            'project': 'demo',
+            'pool': 'gcp-pool'
+        },
+        'kubernetes': {
+            'project': 'demo',
+            'pool': 'default'
+        },
+    }
+    # The base labels passed in by the caller should not be modified.
+    assert config['labels'] == {'project': 'demo', 'pool': 'default'}
+
+
 @pytest.mark.parametrize(['resources_kwargs', 'expected_yaml_config'], [
     ({
         'infra': 'aws/us-east-1',
