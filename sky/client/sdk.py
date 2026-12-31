@@ -2579,6 +2579,29 @@ def status_kubernetes() -> server_common.RequestId[
 
 
 # === API request APIs ===
+@rest.retry_transient_errors()
+def _fetch_request(
+        request_id: server_common.RequestId[T]) -> 'requests.Response':
+    """Waits for a request to finish and returns the /api/get response.
+
+    Reading a request is idempotent, so this waits while the server is
+    unavailable (503) and retries dropped connections and gateway errors. The
+    request's own error is left in the response and is not retried.
+    """
+    response = server_common.make_authenticated_request(
+        'GET',
+        f'/api/get?request_id={request_id}',
+        timeout=(client_common.API_SERVER_REQUEST_CONNECTION_TIMEOUT_SECONDS,
+                 None))
+    if response.status_code in (502, 504):
+        # raise_for_status() quotes the URL, which can carry a password.
+        raise requests.exceptions.HTTPError(
+            f'Failed to get request {request_id}: '
+            f'{response.status_code} {response.reason}',
+            response=response)
+    return response
+
+
 @usage_lib.entrypoint
 @client_common.return_sync_call_result
 @annotations.client_api
@@ -2602,12 +2625,7 @@ def get(request_id: server_common.RequestId[T]) -> T:
             see ``Request Raises`` in the documentation of the specific requests
             above.
     """
-    response = server_common.make_authenticated_request(
-        'GET',
-        f'/api/get?request_id={request_id}',
-        retry=False,
-        timeout=(client_common.API_SERVER_REQUEST_CONNECTION_TIMEOUT_SECONDS,
-                 None))
+    response = _fetch_request(request_id)
     try:
         body = response.json()
     except ValueError:
@@ -2693,7 +2711,6 @@ def stream_and_get(
         'GET',
         '/api/stream',
         params=params,
-        retry=False,
         timeout=(client_common.API_SERVER_REQUEST_CONNECTION_TIMEOUT_SECONDS,
                  None),
         stream=True)
