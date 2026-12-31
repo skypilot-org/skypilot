@@ -71,6 +71,7 @@ You can layer configurations from multiple sources. When multiple sources are sp
   With a remote API server, a client's value for these is ignored:
 
   * :ref:`kubernetes.allowed_contexts <config-yaml-kubernetes-allowed-contexts>`
+  * :ref:`kubernetes.namespace <config-yaml-kubernetes-namespace>`, including under ``context_configs``
   * :ref:`ssh.allowed_node_pools <config-yaml-ssh-allowed-node-pools>`
   * :ref:`slurm.allowed_clusters <config-yaml-slurm-allowed-clusters>`
 
