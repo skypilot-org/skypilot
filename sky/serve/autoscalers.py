@@ -1,5 +1,6 @@
 """Autoscalers: perform autoscaling by monitoring metrics."""
 import bisect
+import collections
 import copy
 import dataclasses
 import enum
@@ -193,6 +194,36 @@ class Autoscaler:
         self.target_num_replicas = self._clip_target_num_replicas(
             self.target_num_replicas)
         self.update_mode = update_mode
+
+    def _infer_target_num_replicas(
+            self, live_replicas: List['replica_managers.ReplicaInfo']) -> int:
+        """Infer the target that led to these live replicas of one version."""
+        return len(live_replicas) - (self.num_overprovision or 0)
+
+    def restore_target_num_replicas(
+            self, replica_infos: List['replica_managers.ReplicaInfo']) -> None:
+        """Restore the target from the replicas that are already running.
+
+        The target is only kept in memory. If the controller restarts and the
+        autoscaler starts again from min_replicas, its first decision scales
+        down every replica above that, without waiting for the downscale delay.
+        """
+        live_replicas: Dict[int, List['replica_managers.ReplicaInfo']] = (
+            collections.defaultdict(list))
+        for info in replica_infos:
+            if not info.is_terminal:
+                live_replicas[info.version].append(info)
+        if not live_replicas:
+            return
+        # During an update, the replicas of the latest version are launched up
+        # to the target while the old ones are still serving. Use the version
+        # with the most replicas, as the sum would count the target twice.
+        self.target_num_replicas = self._clip_target_num_replicas(
+            max(
+                self._infer_target_num_replicas(replicas)
+                for replicas in live_replicas.values()))
+        logger.info('Restored target number of replicas from live replicas: '
+                    f'{self.target_num_replicas}')
 
     def collect_request_information(
             self, request_aggregator_info: Dict[str, Any]) -> None:
@@ -991,6 +1022,18 @@ class FallbackRequestRateAutoscaler(RequestRateAutoscaler):
                        update_mode: serve_utils.UpdateMode) -> None:
         super().update_version(version, spec, update_mode=update_mode)
         self._setup_fallback_options(spec)
+
+    def _infer_target_num_replicas(
+            self, live_replicas: List['replica_managers.ReplicaInfo']) -> int:
+        # On-demand replicas that fill in for spot replicas are launched on top
+        # of them, so counting both would overestimate the target. There are
+        # never more on-demand replicas than the target, which gives a lower
+        # bound when most spot replicas are gone.
+        num_spot = sum(1 for info in live_replicas if info.is_spot)
+        num_ondemand = len(live_replicas) - num_spot
+        return max(
+            num_spot + self.base_ondemand_fallback_replicas -
+            (self.num_overprovision or 0), num_ondemand)
 
     def _generate_scaling_decisions(
         self,

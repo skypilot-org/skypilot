@@ -56,6 +56,9 @@ class SkyServeController:
             autoscalers.Autoscaler.from_spec(service_name=service_name,
                                              spec=service_spec,
                                              version=version))
+        # There are no replicas yet unless this is a recovery run.
+        self._autoscaler.restore_target_num_replicas(
+            serve_state.get_replica_infos(service_name))
         self._host = host
         self._port = port
         self._app = fastapi.FastAPI(lifespan=self.lifespan)

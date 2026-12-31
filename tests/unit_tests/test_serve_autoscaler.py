@@ -3,6 +3,7 @@ import unittest
 from unittest import mock
 
 from sky.serve import autoscalers
+from sky.serve import controller
 from sky.serve import replica_managers
 from sky.serve import serve_state
 from sky.serve import service_spec
@@ -192,6 +193,165 @@ class TestAutoscalerOnRecoveredVersion(unittest.TestCase):
         self.assertEqual(
             autoscaler.generate_scaling_decisions(replicas,
                                                   active_versions=[3]), [])
+
+
+def _autoscaling_spec(**replica_policy) -> service_spec.SkyServiceSpec:
+    return service_spec.SkyServiceSpec.from_yaml_config({
+        'readiness_probe': '/health',
+        'replica_policy': {
+            'min_replicas': 1,
+            'max_replicas': 8,
+            'target_qps_per_replica': 1,
+            **replica_policy,
+        },
+    })
+
+
+def _replica(
+        replica_id: int,
+        version: int = 1,
+        status: serve_state.ReplicaStatus = serve_state.ReplicaStatus.READY,
+        is_spot: bool = False) -> mock.Mock:
+    replica = _ready_replica(replica_id, version)
+    replica.cluster_name = f'svc-{replica_id}'
+    replica.status = status
+    replica.is_ready = status == serve_state.ReplicaStatus.READY
+    replica.is_terminal = (status
+                           in serve_state.ReplicaStatus.terminal_statuses())
+    replica.is_spot = is_spot
+    return replica
+
+
+class TestAutoscalerTargetOnRestart(unittest.TestCase):
+    """A controller restart keeps the replicas the service has scaled to."""
+
+    def _restart(self, spec, replicas, version=1) -> autoscalers.Autoscaler:
+        with mock.patch.object(replica_managers, 'SkyPilotReplicaManager'), \
+             mock.patch.object(serve_state,
+                               'get_replica_infos',
+                               return_value=replicas):
+            return controller.SkyServeController('svc',
+                                                 spec,
+                                                 version,
+                                                 host='localhost',
+                                                 port=0)._autoscaler
+
+    def test_scale_down_waits_for_downscale_delay(self):
+        replicas = [_replica(i) for i in range(1, 5)]
+        autoscaler = self._restart(_autoscaling_spec(), replicas)
+        # There is no traffic, so the replicas are removed, but not before the
+        # delay is over.
+        for _ in range(autoscaler.scale_down_threshold - 1):
+            self.assertEqual(
+                autoscaler.generate_scaling_decisions(replicas, [1]), [])
+        decisions = autoscaler.generate_scaling_decisions(replicas, [1])
+        self.assertEqual([d.operator for d in decisions],
+                         [autoscalers.AutoscalerDecisionOperator.SCALE_DOWN] *
+                         3)
+
+    def test_first_start_uses_min_replicas(self):
+        autoscaler = self._restart(_autoscaling_spec(min_replicas=2), [])
+        self.assertEqual(autoscaler.target_num_replicas, 2)
+
+    def test_terminal_replicas_do_not_count(self):
+        status = serve_state.ReplicaStatus
+        autoscaler = self._restart(_autoscaling_spec(), [
+            _replica(1),
+            _replica(2, status=status.STARTING),
+            _replica(3, status=status.SHUTTING_DOWN),
+            _replica(4, status=status.FAILED),
+            _replica(5, status=status.PREEMPTED),
+        ])
+        self.assertEqual(autoscaler.target_num_replicas, 2)
+
+    def test_target_stays_within_bounds(self):
+        replicas = [_replica(i) for i in range(1, 5)]
+        autoscaler = self._restart(_autoscaling_spec(max_replicas=3), replicas)
+        self.assertEqual(autoscaler.target_num_replicas, 3)
+        autoscaler = self._restart(_autoscaling_spec(min_replicas=6), replicas)
+        self.assertEqual(autoscaler.target_num_replicas, 6)
+
+    def test_overprovisioned_replicas_are_not_part_of_the_target(self):
+        replicas = [_replica(i) for i in range(1, 5)]
+        autoscaler = self._restart(_autoscaling_spec(num_overprovision=1),
+                                   replicas)
+        self.assertEqual(autoscaler.target_num_replicas, 3)
+        self.assertEqual(autoscaler.generate_scaling_decisions(replicas, [1]),
+                         [])
+
+    def test_rolling_update_keeps_old_replicas(self):
+        # The target is 4: one new replica is ready and has replaced one old
+        # replica, the other three new replicas are starting.
+        starting = serve_state.ReplicaStatus.STARTING
+        replicas = [_replica(i, version=1) for i in range(1, 4)]
+        replicas.append(_replica(5, version=2))
+        replicas.extend(
+            _replica(i, version=2, status=starting) for i in range(6, 9))
+        autoscaler = self._restart(_autoscaling_spec(), replicas, version=2)
+        self.assertEqual(autoscaler.target_num_replicas, 4)
+        self.assertEqual(
+            autoscaler.generate_scaling_decisions(replicas, [1, 2]), [])
+
+    def test_rolling_update_before_new_replicas_are_launched(self):
+        replicas = [_replica(i, version=1) for i in range(1, 5)]
+        autoscaler = self._restart(_autoscaling_spec(), replicas, version=2)
+        decisions = autoscaler.generate_scaling_decisions(replicas, [1])
+        self.assertEqual([d.operator for d in decisions],
+                         [autoscalers.AutoscalerDecisionOperator.SCALE_UP] * 4)
+
+    def test_on_demand_fallback_is_not_counted_twice(self):
+        # The target is 4: two spot replicas are ready, and two on-demand
+        # replicas fill in for the two that are not.
+        spec = _autoscaling_spec(dynamic_ondemand_fallback=True)
+        provisioning = serve_state.ReplicaStatus.PROVISIONING
+        replicas = [
+            _replica(1, is_spot=True),
+            _replica(2, is_spot=True),
+            _replica(3, is_spot=True, status=provisioning),
+            _replica(4, is_spot=True, status=provisioning),
+            _replica(5),
+            _replica(6),
+        ]
+        autoscaler = self._restart(spec, replicas)
+        self.assertEqual(autoscaler.target_num_replicas, 4)
+        self.assertEqual(autoscaler.generate_scaling_decisions(replicas, [1]),
+                         [])
+
+    def test_on_demand_fallback_with_all_spot_replicas_preempted(self):
+        spec = _autoscaling_spec(dynamic_ondemand_fallback=True)
+        replicas = [_replica(i) for i in range(1, 5)]
+        autoscaler = self._restart(spec, replicas)
+        self.assertEqual(autoscaler.target_num_replicas, 4)
+
+    def test_base_on_demand_replicas_with_overprovision(self):
+        # The target is 3, plus one more: one on-demand and three spot replicas.
+        spec = _autoscaling_spec(base_ondemand_fallback_replicas=1,
+                                 num_overprovision=1)
+        replicas = [_replica(1)
+                   ] + [_replica(i, is_spot=True) for i in range(2, 5)]
+        autoscaler = self._restart(spec, replicas)
+        self.assertEqual(autoscaler.target_num_replicas, 3)
+        self.assertEqual(autoscaler.generate_scaling_decisions(replicas, [1]),
+                         [])
+
+    @mock.patch('sky.serve.autoscalers.managed_job_state.'
+                'get_nonterminal_job_ids_by_pool',
+                return_value=[])
+    @mock.patch('sky.serve.autoscalers.managed_job_state.'
+                'get_pending_jobs_count_by_pool',
+                return_value=1)
+    def test_pool_keeps_idle_workers(self, *_):
+        spec = service_spec.SkyServiceSpec.from_yaml_config({
+            'pool': {
+                'min_workers': 1,
+                'max_workers': 8,
+            },
+        })
+        workers = [_replica(i) for i in range(1, 5)]
+        autoscaler = self._restart(spec, workers)
+        self.assertIsInstance(autoscaler, autoscalers.QueueLengthAutoscaler)
+        self.assertEqual(autoscaler.generate_scaling_decisions(workers, [1]),
+                         [])
 
 
 if __name__ == '__main__':
