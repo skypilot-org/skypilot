@@ -1630,11 +1630,31 @@ class TestQueueV2RejectsUnboundedFullListing:
                        skip_finished=skip_finished)
         assert e.value.status_code == 400
 
+    # Naming a file field reads that file for every job, as no field list does.
+    @pytest.mark.parametrize('field', [
+        'user_yaml', 'original_user_yaml_content', 'dag_yaml_content',
+        'env_file_content', 'config_file_content'
+    ])
+    def test_rejects_all_users_file_content_field_no_ids_no_limit(self, field):
+        with pytest.raises(fastapi.HTTPException) as e:
+            self._call(all_users=True, fields=['job_id', 'status', field])
+        assert e.value.status_code == 400
+        assert 'user_yaml' in e.value.detail
+
     @pytest.mark.parametrize(
         'body_kwargs',
         [
             # A field list, as current clients send for listings.
             dict(all_users=True, fields=['job_id', 'status']),
+            # The YAML of named jobs, of a bounded page, and of the caller's
+            # own jobs.
+            dict(all_users=True, fields=['job_id', 'user_yaml'], job_ids=[7]),
+            dict(all_users=True, fields=['job_id', 'user_yaml'], limit=50),
+            dict(all_users=False, fields=['job_id', 'user_yaml']),
+            # The active jobs, as old dashboards list them.
+            dict(all_users=True,
+                 fields=['job_id', 'user_yaml'],
+                 skip_finished=True),
             # Every field of named jobs, as `sky jobs describe` asks.
             dict(all_users=True, fields=None, job_ids=[7]),
             # Every field of a bounded page.

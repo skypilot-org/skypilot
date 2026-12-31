@@ -377,8 +377,10 @@ def queue_v2(
             set of fields (see
             ``sky.jobs.constants.DEFAULT_MANAGED_JOB_FIELDS``) that excludes
             heavy fields such as the task YAML. Pass ``fields=None`` to fetch
-            every field (larger payload); with ``all_users``, the server then
-            requires ``job_ids`` or ``limit``.
+            every field (larger payload). With ``all_users``, the server
+            requires ``job_ids`` or ``limit`` for every field, and also for a
+            field list that names the task YAML (``user_yaml``), unless
+            ``skip_finished`` is set.
         sort_by: Field to sort by (e.g., 'job_id', 'name', 'submitted_at').
         sort_order: Sort direction ('asc' or 'desc').
         statuses: Only return jobs whose status is in this list.
