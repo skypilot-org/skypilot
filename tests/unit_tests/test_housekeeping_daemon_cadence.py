@@ -1,5 +1,6 @@
-"""Tests for housekeeping daemon wake intervals and startup jitter."""
+"""Tests for housekeeping daemon wake intervals, jitter and DB errors."""
 import asyncio
+import threading
 from unittest import mock
 
 import pytest
@@ -149,3 +150,75 @@ async def test_gc_daemon_jitters_before_first_pass():
             await requests_lib.requests_gc_daemon()
 
     assert order == ['jitter', 'pass', 'interval'], order
+
+
+def _failing_then_working_reload(threads):
+    """A reload_config that fails once, as on a database outage."""
+
+    def reload_config():
+        threads.append(threading.current_thread())
+        if len(threads) == 1:
+            raise RuntimeError('database is down')
+
+    return reload_config
+
+
+def _stop_on_second_sleep():
+    sleeps = []
+
+    async def fake_sleep(secs):
+        sleeps.append(secs)
+        if len(sleeps) == 2:
+            raise _StopLoop
+
+    return fake_sleep
+
+
+@pytest.mark.asyncio
+async def test_requests_gc_survives_failed_config_reload():
+    """A database error in one pass must not end the requests GC daemon."""
+    threads = []
+    clean = mock.AsyncMock()
+    with mock.patch.object(skypilot_config, 'reload_config',
+                           _failing_then_working_reload(threads)), \
+         mock.patch.object(skypilot_config, 'get_nested', return_value=24), \
+         mock.patch.object(requests_lib,
+                           'clean_finished_requests_with_retention', clean), \
+         mock.patch.object(asyncio_utils, 'sleep_startup_jitter',
+                           mock.AsyncMock()), \
+         mock.patch.object(asyncio, 'sleep', _stop_on_second_sleep()):
+        with pytest.raises(_StopLoop):
+            await requests_lib.requests_gc_daemon()
+
+    clean.assert_awaited_once_with(24 * 3600)
+    assert threading.current_thread() not in threads
+
+
+@pytest.mark.asyncio
+async def test_cluster_event_retention_survives_failed_config_reload():
+    """Same for the cluster event daemon, whose deletes also run off-loop."""
+    reload_threads = []
+    delete_threads = []
+
+    def record_thread(*_args):
+        delete_threads.append(threading.current_thread())
+        return 0
+
+    with mock.patch.object(skypilot_config, 'reload_config',
+                           _failing_then_working_reload(reload_threads)), \
+         mock.patch.object(skypilot_config, 'get_nested', return_value=24), \
+         mock.patch.object(global_user_state,
+                           'cleanup_cluster_events_with_retention',
+                           record_thread), \
+         mock.patch.object(global_user_state,
+                           'cleanup_launch_attempts_with_retention',
+                           record_thread), \
+         mock.patch.object(asyncio_utils, 'sleep_startup_jitter',
+                           mock.AsyncMock()), \
+         mock.patch.object(asyncio, 'sleep', _stop_on_second_sleep()):
+        with pytest.raises(_StopLoop):
+            await global_user_state.cluster_event_retention_daemon()
+
+    # One pass: every event type, then the launch attempts.
+    assert len(delete_threads) == len(global_user_state.ClusterEventType) + 1
+    assert threading.current_thread() not in reload_threads + delete_threads

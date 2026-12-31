@@ -1820,12 +1820,13 @@ async def requests_gc_daemon():
     await asyncio_utils.sleep_startup_jitter('requests GC daemon')
     while True:
         logger.info('Running requests GC daemon...')
-        # Use the latest config.
-        skypilot_config.reload_config()
-        retention_seconds = skypilot_config.get_nested(
-            ('api_server', 'requests_retention_hours'),
-            DEFAULT_REQUESTS_RETENTION_HOURS) * 3600
         try:
+            # Use the latest config. Reading it blocks on the database, so it
+            # runs off the event loop.
+            await asyncio.to_thread(skypilot_config.reload_config)
+            retention_seconds = skypilot_config.get_nested(
+                ('api_server', 'requests_retention_hours'),
+                DEFAULT_REQUESTS_RETENTION_HOURS) * 3600
             # Negative value disables the requests GC
             if retention_seconds >= 0:
                 await clean_finished_requests_with_retention(retention_seconds)

@@ -111,6 +111,44 @@ def test_launch_progress_retention_cleans_old_rows(tmp_path, monkeypatch):
     assert remaining == 'recent-launch-step'
 
 
+def test_retention_deletes_in_batches(tmp_path, monkeypatch):
+    """A backlog larger than a batch is deleted over several transactions."""
+    _fresh_db(tmp_path, monkeypatch)
+    _add_cluster('c3')
+    monkeypatch.setattr(global_user_state, '_CLUSTER_EVENT_DELETE_BATCH_SIZE',
+                        2)
+    debug = global_user_state.ClusterEventType.DEBUG
+    launch_progress = global_user_state.ClusterEventType.LAUNCH_PROGRESS
+    now = int(time.time())
+    old = now - 24 * 3600
+    events = [(f'old-{i}', debug, old + i) for i in range(5)]
+    events += [('recent', debug, now), ('other-type', launch_progress, old)]
+    for reason, event_type, transitioned_at in events:
+        global_user_state.add_cluster_event('c3',
+                                            new_status=None,
+                                            reason=reason,
+                                            event_type=event_type,
+                                            transitioned_at=transitioned_at)
+
+    deleted = []
+    engine = global_user_state._db_manager.get_engine()
+
+    @sqlalchemy.event.listens_for(engine, 'after_cursor_execute')
+    def _record_delete(_conn, cursor, statement, *_args):
+        if statement.startswith('DELETE FROM cluster_events'):
+            deleted.append(cursor.rowcount)
+
+    global_user_state.cleanup_cluster_events_with_retention(retention_hours=1,
+                                                            event_type=debug)
+
+    assert deleted == [2, 2, 1]
+    cluster_hash = global_user_state._get_hash_for_existing_cluster('c3')
+    assert global_user_state.get_cluster_events(None, cluster_hash,
+                                                debug) == ['recent']
+    assert global_user_state.get_cluster_events(
+        None, cluster_hash, launch_progress) == ['other-type']
+
+
 def test_get_last_event_of_type_multiple(tmp_path, monkeypatch):
     _fresh_db(tmp_path, monkeypatch)
     h1 = _add_cluster('a')
