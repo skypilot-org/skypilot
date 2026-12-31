@@ -10,7 +10,7 @@ from typing import List, Optional
 import unittest.mock as mock
 
 import filelock
-import orjson
+import pydantic_core
 import pytest
 
 from sky import core
@@ -124,7 +124,7 @@ async def test_set_request_succeeded(isolated_database, test_async):
         stored = await requests.set_request_succeeded_async(request, result)
     else:
         stored = requests.set_request_succeeded('test-request-1', result)
-    assert stored == len(orjson.dumps(result))
+    assert stored == len(pydantic_core.to_json(result))
 
     # Get the updated request
     if test_async:
@@ -238,7 +238,7 @@ async def test_set_request_succeeded_async_stores_result(conditional_backend):
 
     stored = await requests.set_request_succeeded_async(created, result)
 
-    assert stored == len(orjson.dumps(result))
+    assert stored == len(pydantic_core.to_json(result))
     # The caller's request object is left as it was.
     assert created.return_value is None
     request = await requests.get_request_async('cond-request')
@@ -2761,7 +2761,7 @@ def test_stored_result_size_counts_utf8_bytes():
     result = {'name': '名字'}
     request.set_return_value(result)
     request.to_row()
-    assert request.stored_result_size == len(orjson.dumps(result))
+    assert request.stored_result_size == len(pydantic_core.to_json(result))
 
 
 def _running_request(request_id: str) -> requests.Request:
@@ -2803,7 +2803,7 @@ async def test_large_result_is_stored_outside_the_row(isolated_database,
     else:
         size = requests.set_request_succeeded('large-req', _LARGE_RESULT)
 
-    encoded = orjson.dumps(_LARGE_RESULT)
+    encoded = pydantic_core.to_json(_LARGE_RESULT)
     # The usage metrics still see the size of the result itself.
     assert size == len(encoded)
     assert requests.stored_results.result_path('large-req').exists()
@@ -2880,7 +2880,7 @@ async def test_listing_does_not_load_stored_results(isolated_database,
             mock.patch.object(requests.stored_results,
                               'load_text',
                               side_effect=AssertionError('loaded')):
-        listing = orjson.loads(
+        listing = pydantic_core.from_json(
             requests.list_requests_json(
                 requests.RequestTaskFilter(fields=requests.DISPLAY_COLUMNS)))
     assert [item['request_id'] for item in listing] == ['list-req']
@@ -2898,7 +2898,7 @@ async def test_listing_does_not_read_request_bodies(isolated_database,
         decoders, 'decode_and_unpickle', lambda encoded: unpickled.append(
             encoded) or decode_and_unpickle(encoded))
 
-    listing = orjson.loads(
+    listing = pydantic_core.from_json(
         requests.list_requests_json(
             requests.RequestTaskFilter(fields=requests.DISPLAY_COLUMNS)))
 
@@ -2985,7 +2985,7 @@ def test_stored_result_goes_through_a_version_aware_serializer(
     def serializer(value):
         if old_client:
             value = {'jobs': [{'id': job['id']} for job in value['jobs']]}
-        return orjson.dumps(value).decode('utf-8')
+        return pydantic_core.to_json(value).decode('utf-8')
 
     monkeypatch.setitem(return_value_serializers.handlers, 'test-request',
                         serializer)
@@ -2995,7 +2995,7 @@ def test_stored_result_goes_through_a_version_aware_serializer(
     assert request.has_stored_result
 
     old_client.append(True)
-    assert request.encode().return_value == orjson.dumps({
+    assert request.encode().return_value == pydantic_core.to_json({
         'jobs': [{
             'id': i
         } for i in range(200)]

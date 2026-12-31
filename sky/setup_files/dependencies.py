@@ -53,7 +53,6 @@ install_requires = [
     # <= 3.13 may encounter https://github.com/ultralytics/yolov5/issues/414
     'pyyaml > 3.13, != 5.4.*',
     'ijson',
-    'orjson',
     'requests',
     # SkyPilot inherits from uvicorn.Server to customize the behavior of
     # uvicorn, so we need to pin uvicorn version to avoid potential break
@@ -67,8 +66,10 @@ install_requires = [
     # Some pydantic versions are not compatible with ray. Adopted from ray's
     # setup.py:
     # https://github.com/ray-project/ray/blob/ray-2.9.3/python/setup.py#L254
-    # We need pydantic>=2.0.0 for API server and client.
-    'pydantic!=2.0.*,!=2.1.*,!=2.2.*,!=2.3.*,!=2.4.*,<3,>2',
+    # We need pydantic>=2.7.0 (pydantic-core>=2.18.1) for API server/client and
+    # working pydantic_core.to_json(..., inf_nan_mode='null') support (2.16.x
+    # accepted inf_nan_mode but still emitted NaN/Infinity).
+    'pydantic>=2.7.0,<3',
     # Required for Form data by pydantic
     'python-multipart',
     'aiofiles',

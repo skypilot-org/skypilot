@@ -23,7 +23,7 @@ import uuid
 import anyio
 import colorama
 import filelock
-import orjson
+import pydantic_core
 
 from sky import exceptions
 from sky import global_user_state
@@ -253,7 +253,7 @@ def _encode_error(error: BaseException) -> Dict[str, Any]:
 
 
 def _serialize_error(error: Optional[Dict[str, Any]]) -> str:
-    return orjson.dumps(error).decode('utf-8')
+    return pydantic_core.to_json(error, inf_nan_mode='null').decode('utf-8')
 
 
 def _stored_size(stored: str) -> int:
@@ -401,10 +401,10 @@ class Request:
             name=self.name,
             entrypoint=_entrypoint_name(self.entrypoint),
             # No client reads the body, and it may hold the server's env.
-            request_body=orjson.dumps(None).decode('utf-8'),
+            request_body=pydantic_core.to_json(None).decode('utf-8'),
             status=_status_value_for_client(self.status.value),
-            return_value=orjson.dumps(None).decode('utf-8'),
-            error=orjson.dumps(None).decode('utf-8'),
+            return_value=pydantic_core.to_json(None).decode('utf-8'),
+            error=pydantic_core.to_json(None).decode('utf-8'),
             pid=None,
             created_at=self.created_at,
             schedule_type=_schedule_type_value_for_client(self.schedule_type),
@@ -536,8 +536,8 @@ class Request:
                 request_body=decoders.decode_and_unpickle(payload.request_body),
                 status=RequestStatus(payload.status),
                 return_value=stored_results.from_column(
-                    orjson.loads(payload.return_value)),
-                error=orjson.loads(payload.error),
+                    pydantic_core.from_json(payload.return_value)),
+                error=pydantic_core.from_json(payload.error),
                 pid=payload.pid,
                 created_at=payload.created_at,
                 schedule_type=ScheduleType(payload.schedule_type),
@@ -595,10 +595,10 @@ def encode_requests(requests: List[Request]) -> List[payloads.RequestPayload]:
             entrypoint=_entrypoint_name(request.entrypoint)
             if request.entrypoint is not None else '',
             # No client reads the body, and it may hold the server's env.
-            request_body=orjson.dumps(None).decode('utf-8'),
+            request_body=pydantic_core.to_json(None).decode('utf-8'),
             status=_status_value_for_client(request.status.value),
-            return_value=orjson.dumps(None).decode('utf-8'),
-            error=orjson.dumps(None).decode('utf-8'),
+            return_value=pydantic_core.to_json(None).decode('utf-8'),
+            error=pydantic_core.to_json(None).decode('utf-8'),
             pid=None,
             created_at=request.created_at,
             schedule_type=_schedule_type_value_for_client(
@@ -655,9 +655,9 @@ def _update_request_row_fields(
     if 'user_id' not in fields:
         content['user_id'] = ''
     if 'return_value' not in fields:
-        content['return_value'] = orjson.dumps(None).decode('utf-8')
+        content['return_value'] = pydantic_core.to_json(None).decode('utf-8')
     if 'error' not in fields:
-        content['error'] = orjson.dumps(None).decode('utf-8')
+        content['error'] = pydantic_core.to_json(None).decode('utf-8')
     if 'schedule_type' not in fields:
         content['schedule_type'] = ScheduleType.SHORT.value
     # Optional fields in RequestPayload

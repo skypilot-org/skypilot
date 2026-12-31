@@ -12,7 +12,7 @@ from typing import Any, Optional
 import uuid
 import zlib
 
-import orjson
+import pydantic_core
 
 from sky import sky_logging
 from sky.metrics import utils as metrics_lib
@@ -89,7 +89,7 @@ def _load_encoded(request_id: str) -> bytes:
 
 def load(request_id: str) -> Any:
     """Load a stored result as the decoded JSON value of the encoded result."""
-    return orjson.loads(_load_encoded(request_id))
+    return pydantic_core.from_json(_load_encoded(request_id))
 
 
 def load_text(request_id: str) -> str:
@@ -99,7 +99,7 @@ def load_text(request_id: str) -> str:
 
 def to_column(reference: StoredResult) -> str:
     """The ``return_value`` column value that refers to a stored result."""
-    return orjson.dumps({
+    return pydantic_core.to_json({
         _REFERENCE_KEY: dataclasses.asdict(reference)
     }).decode('utf-8')
 
