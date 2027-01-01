@@ -1390,6 +1390,23 @@ def test_dashboard_config_endpoint_serializes_external_links(monkeypatch):
     }
 
 
+def test_dashboard_config_hides_default_links(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from sky import skypilot_config
+
+    def _get_nested(keys, default):
+        if tuple(keys) == ('dashboard', 'hide_default_links'):
+            return True
+        return default
+
+    monkeypatch.setattr(skypilot_config, 'get_nested', _get_nested)
+    monkeypatch.setattr(server, '_get_local_contexts', lambda user: [])
+
+    response = TestClient(server.app).get('/dashboard_config')
+    assert response.json()['hide_default_links'] is True
+
+
 def test_dashboard_config_endpoint_returns_context_display_names(monkeypatch):
     """/dashboard_config carries the configured context display names."""
     from fastapi.testclient import TestClient

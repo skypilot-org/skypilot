@@ -48,6 +48,7 @@ const ICON_MAP = {
   activity: Activity,
 };
 import { BASE_PATH, ENDPOINT } from '@/data/connectors/constants';
+import { getDashboardConfig } from '@/data/connectors/dashboard_config';
 import { getUserRole } from '@/data/connectors/client';
 import { CustomTooltip } from '@/components/utils';
 import { useMobile } from '@/hooks/useMobile';
@@ -207,6 +208,14 @@ export function TopBar() {
   // menu, so they keep the top-bar theme button. userRole is set once the
   // user lookup finishes, which keeps the button from flashing on load.
   const showNavThemeMenu = userRole !== null && !userEmail;
+  // Wait for the server setting so hidden links never flash on load.
+  const [showDefaultLinks, setShowDefaultLinks] = useState(false);
+  useEffect(() => {
+    getDashboardConfig().then(({ hideDefaultLinks }) => {
+      setShowDefaultLinks(!hideDefaultLinks);
+    });
+  }, []);
+
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const [openNavDropdown, setOpenNavDropdown] = useState(null);
   const { ungrouped, groups } = useGroupedNavLinks();
@@ -618,66 +627,70 @@ export function TopBar() {
                   renderDesktopDropdownMenu(groupName, links)
                 )}
 
-                <CustomTooltip
-                  content="Documentation"
-                  className="text-sm text-muted-foreground"
-                >
-                  <a
-                    href="https://docs.skypilot.co/en/latest/"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center align-middle border-b-2 border-transparent px-1 pt-1 space-x-1 text-content-secondary hover:text-blue-fg transition-colors duration-150 cursor-pointer"
-                    title="Docs"
-                  >
-                    <span className="leading-none">Docs</span>
-                    <ExternalLinkIcon className="w-3.5 h-3.5" />
-                  </a>
-                </CustomTooltip>
+                {showDefaultLinks && (
+                  <>
+                    <CustomTooltip
+                      content="Documentation"
+                      className="text-sm text-muted-foreground"
+                    >
+                      <a
+                        href="https://docs.skypilot.co/en/latest/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center align-middle border-b-2 border-transparent px-1 pt-1 space-x-1 text-content-secondary hover:text-blue-fg transition-colors duration-150 cursor-pointer"
+                        title="Docs"
+                      >
+                        <span className="leading-none">Docs</span>
+                        <ExternalLinkIcon className="w-3.5 h-3.5" />
+                      </a>
+                    </CustomTooltip>
 
-                <CustomTooltip
-                  content="GitHub Repository"
-                  className="text-sm text-muted-foreground"
-                >
-                  <a
-                    href="https://github.com/skypilot-org/skypilot"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center justify-center align-middle p-2 rounded-full text-content-secondary hover:bg-surface-muted transition-colors duration-150 cursor-pointer"
-                    title="GitHub"
-                  >
-                    <GitHubIcon className="w-5 h-5" />
-                  </a>
-                </CustomTooltip>
+                    <CustomTooltip
+                      content="GitHub Repository"
+                      className="text-sm text-muted-foreground"
+                    >
+                      <a
+                        href="https://github.com/skypilot-org/skypilot"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center justify-center align-middle p-2 rounded-full text-content-secondary hover:bg-surface-muted transition-colors duration-150 cursor-pointer"
+                        title="GitHub"
+                      >
+                        <GitHubIcon className="w-5 h-5" />
+                      </a>
+                    </CustomTooltip>
 
-                <CustomTooltip
-                  content="Join Slack"
-                  className="text-sm text-muted-foreground"
-                >
-                  <a
-                    href="https://slack.skypilot.co/"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center justify-center align-middle p-2 rounded-full text-content-secondary hover:bg-surface-muted transition-colors duration-150 cursor-pointer"
-                    title="Slack"
-                  >
-                    <SlackIcon className="w-5 h-5" />
-                  </a>
-                </CustomTooltip>
+                    <CustomTooltip
+                      content="Join Slack"
+                      className="text-sm text-muted-foreground"
+                    >
+                      <a
+                        href="https://slack.skypilot.co/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center justify-center align-middle p-2 rounded-full text-content-secondary hover:bg-surface-muted transition-colors duration-150 cursor-pointer"
+                        title="Slack"
+                      >
+                        <SlackIcon className="w-5 h-5" />
+                      </a>
+                    </CustomTooltip>
 
-                <CustomTooltip
-                  content="Leave Feedback"
-                  className="text-sm text-muted-foreground"
-                >
-                  <a
-                    href="https://github.com/skypilot-org/skypilot/issues/new"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center justify-center align-middle p-2 rounded-full text-content-secondary hover:bg-surface-muted transition-colors duration-150 cursor-pointer"
-                    title="Leave Feedback"
-                  >
-                    <CommentFeedbackIcon className="w-5 h-5" />
-                  </a>
-                </CustomTooltip>
+                    <CustomTooltip
+                      content="Leave Feedback"
+                      className="text-sm text-muted-foreground"
+                    >
+                      <a
+                        href="https://github.com/skypilot-org/skypilot/issues/new"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center justify-center align-middle p-2 rounded-full text-content-secondary hover:bg-surface-muted transition-colors duration-150 cursor-pointer"
+                        title="Leave Feedback"
+                      >
+                        <CommentFeedbackIcon className="w-5 h-5" />
+                      </a>
+                    </CustomTooltip>
+                  </>
+                )}
 
                 {showNavThemeMenu && <ThemeMenu />}
 
@@ -926,39 +939,42 @@ export function TopBar() {
                   <div className="border-t border-line my-4"></div>
                 )}
 
-                {/* External links in mobile */}
-                <a
-                  href="https://docs.skypilot.co/en/latest/"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex items-center px-4 py-3 text-sm font-medium text-content hover:bg-surface-muted hover:text-blue-fg rounded-md transition-colors"
-                  onClick={toggleMobileSidebar}
-                >
-                  <ExternalLinkIcon className="w-5 h-5 mr-3" />
-                  Documentation
-                </a>
+                {showDefaultLinks && (
+                  <>
+                    <a
+                      href="https://docs.skypilot.co/en/latest/"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center px-4 py-3 text-sm font-medium text-content hover:bg-surface-muted hover:text-blue-fg rounded-md transition-colors"
+                      onClick={toggleMobileSidebar}
+                    >
+                      <ExternalLinkIcon className="w-5 h-5 mr-3" />
+                      Documentation
+                    </a>
 
-                <a
-                  href="https://github.com/skypilot-org/skypilot"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex items-center px-4 py-3 text-sm font-medium text-content hover:bg-surface-muted hover:text-blue-fg rounded-md transition-colors"
-                  onClick={toggleMobileSidebar}
-                >
-                  <GitHubIcon className="w-5 h-5 mr-3" />
-                  GitHub
-                </a>
+                    <a
+                      href="https://github.com/skypilot-org/skypilot"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center px-4 py-3 text-sm font-medium text-content hover:bg-surface-muted hover:text-blue-fg rounded-md transition-colors"
+                      onClick={toggleMobileSidebar}
+                    >
+                      <GitHubIcon className="w-5 h-5 mr-3" />
+                      GitHub
+                    </a>
 
-                <a
-                  href="https://slack.skypilot.co/"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex items-center px-4 py-3 text-sm font-medium text-content hover:bg-surface-muted hover:text-blue-fg rounded-md transition-colors"
-                  onClick={toggleMobileSidebar}
-                >
-                  <SlackIcon className="w-5 h-5 mr-3" />
-                  Slack
-                </a>
+                    <a
+                      href="https://slack.skypilot.co/"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center px-4 py-3 text-sm font-medium text-content hover:bg-surface-muted hover:text-blue-fg rounded-md transition-colors"
+                      onClick={toggleMobileSidebar}
+                    >
+                      <SlackIcon className="w-5 h-5 mr-3" />
+                      Slack
+                    </a>
+                  </>
+                )}
 
                 {/* Config link: hidden for non-admins when the server
                     restricts config to admins (it exposes secrets). */}

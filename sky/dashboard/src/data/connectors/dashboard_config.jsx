@@ -32,6 +32,7 @@ export const invalidateDashboardConfig = () => {
 // unreachable.
 const EMPTY_CONFIG = {
   externalLinks: [],
+  hideDefaultLinks: false,
   localContexts: ['in-cluster'],
   contextDisplayNames: {},
 };
@@ -41,6 +42,7 @@ const EMPTY_CONFIG = {
  *
  * Returns an object of the shape
  * { externalLinks: [{ label, regex, scope? } | { label, url, scope? }],
+ *   hideDefaultLinks: boolean,
  *   localContexts: [string], contextDisplayNames: { [context]: string } },
  * where `regex` entries are matched against
  * logs, `url` entries are templates resolved against cluster/job metadata,
@@ -113,7 +115,12 @@ export const getDashboardConfig = async () => {
           }
         });
       }
-      config = { externalLinks, localContexts, contextDisplayNames };
+      config = {
+        externalLinks,
+        hideDefaultLinks: data?.hide_default_links === true,
+        localContexts,
+        contextDisplayNames,
+      };
       if (generation === dashboardConfigGeneration) {
         lastGoodDashboardConfig = config;
       }

@@ -3471,6 +3471,9 @@ def get_config_schema():
         'required': [],
         'additionalProperties': False,
         'properties': {
+            'hide_default_links': {
+                'type': 'boolean',
+            },
             'external_links': {
                 'type': 'array',
                 'items': {
