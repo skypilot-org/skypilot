@@ -126,6 +126,10 @@ _PROJECT_CONFIG_PATH = '.sky.yaml'
 API_SERVER_CONFIG_KEY = 'api_server_config'
 
 
+class _ConfigFileParseError(ValueError):
+    """A config read that may have observed an incomplete internal write."""
+
+
 class ConfigContext:
     """The loaded config for one request context (or the process)."""
 
@@ -898,19 +902,33 @@ def reload_config() -> None:
         _reload_config_as_client()
 
 
-def parse_and_validate_config_file(config_path: str) -> config_utils.Config:
+def parse_and_validate_config_file(config_path: str,
+                                   strict: bool = False) -> config_utils.Config:
+    """Parse a config, rejecting empty or malformed YAML in internal reads."""
     with open(config_path, 'rb') as f:
-        return _parse_and_validate_config(config_path, f.read())[0]
+        return _parse_and_validate_config(config_path, f.read(),
+                                          strict=strict)[0]
 
 
 def _parse_and_validate_config(
         config_path: str,
-        content: bytes) -> Tuple[config_utils.Config, Optional[str]]:
-    """Parses a config file's bytes. Returns the config and its `db` URL."""
+        content: bytes,
+        strict: bool = False) -> Tuple[config_utils.Config, Optional[str]]:
+    """Parses a config file's bytes. Returns the config and its `db` URL.
+
+    With `strict`, empty, null or malformed YAML raises
+    `_ConfigFileParseError`, because an internal read may have observed an
+    incomplete write.
+    """
     config = config_utils.Config()
     db_url = None
     try:
         config_dict = yaml_utils.safe_load(content.decode('utf-8'))
+        # An explicitly serialized {} is valid; an empty/null document is not
+        # evidence that an internal job config was successfully written.
+        if strict and config_dict is None:
+            raise _ConfigFileParseError(
+                'Internal config YAML is empty or null.')
         config = config_utils.Config.from_dict(config_dict)
         # pop the db url from the config, and set it to the env var.
         # this is to avoid db url (considered a sensitive value)
@@ -922,7 +940,14 @@ def _parse_and_validate_config(
             logger.debug(f'Config loaded from {config_path}:\n'
                          f'{config_utils.dump_redacted_yaml(config)}')
     except yaml.YAMLError as e:
-        logger.error(f'Error in loading config file ({config_path}):', e)
+        # YAML errors can include source lines containing secrets. Report only
+        # the error type, and do not chain the original exception for jobs.
+        if strict:
+            raise _ConfigFileParseError(
+                f'Internal config YAML is malformed ({type(e).__name__}).'
+            ) from None
+        logger.error(f'Error in loading config file ({config_path}): '
+                     f'{type(e).__name__}')
     if config:
         _validate_config(config, config_path)
 
@@ -961,7 +986,7 @@ def _read_internal_config_file(
     if not os.path.exists(config_path):
         return None
     logger.debug(f'Using config path: {config_path}')
-    return parse_and_validate_config_file(config_path)
+    return parse_and_validate_config_file(config_path, strict=True)
 
 
 def _is_transient_file_error(e: OSError) -> bool:
@@ -987,6 +1012,16 @@ def _reload_config_from_internal_file(internal_config_path: str) -> None:
         attempt += 1
         try:
             config = _read_internal_config_file(config_path)
+        except _ConfigFileParseError as e:
+            # The file may hold an incomplete write. Schema errors are not
+            # retried, and the previously-loaded config stays in place.
+            if attempt >= _INTERNAL_CONFIG_READ_ATTEMPTS:
+                raise ValueError(
+                    f'Failed to load internal config ({config_path!r}) after '
+                    f'{attempt} attempts: {e} Refusing to use an empty config.'
+                ) from None
+            logger.debug(f'Config file {config_path!r} is incomplete; '
+                         f'retrying: {e}')
         except OSError as e:
             if (attempt >= _INTERNAL_CONFIG_READ_ATTEMPTS or
                     not _is_transient_file_error(e)):

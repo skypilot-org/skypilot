@@ -238,7 +238,7 @@ async def test_controller_fast_terminal_does_not_repeat_user_retry(
                                             include_user_info=False,
                                             summary_response=True)
         controller.download_log_and_stream.assert_called_once_with(
-            0, succeeded_handle, None)
+            0, succeeded_handle, None, force_download=False)
     executor.should_restart_on_failure.assert_not_called()
     executor.recover.assert_not_called()
     refresh.assert_not_called()
