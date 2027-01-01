@@ -474,8 +474,12 @@ def load_job_group_from_yaml(
     Raises:
         ValueError: If the YAML is not a valid JobGroup format.
     """
-    configs = yaml_utils.read_yaml_all(path)
-    return _load_job_group(configs, env_overrides, secrets_overrides)
+    with open(path, 'r', encoding='utf-8') as f:
+        yaml_str = f.read()
+    with ux_utils.print_exception_no_traceback():
+        yaml_utils.check_no_duplicate_keys(yaml_str)
+    return load_job_group_from_yaml_str(yaml_str, env_overrides,
+                                        secrets_overrides)
 
 
 def load_job_group_from_yaml_str(

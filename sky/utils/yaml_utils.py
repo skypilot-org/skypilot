@@ -27,7 +27,9 @@ def check_no_duplicate_keys(yaml_str: str) -> None:
     """
     stream = io.StringIO(yaml_str)
     try:
-        nodes = list(yaml.compose_all(stream))
+        # Match the file loader: the C parser accepts tabs after a colon
+        # that the Python parser would reject before checking any keys.
+        nodes = list(yaml.compose_all(stream, Loader=_get_safe_loader()))
     except yaml.YAMLError:
         # Let the regular `safe_load` path produce the user-facing parse
         # error; this function's job is only to catch silent duplicates.
