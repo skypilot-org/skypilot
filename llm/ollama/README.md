@@ -106,7 +106,11 @@ setup: |
   fi
   
   # Pull the model
-  ollama pull $MODEL_NAME
+  ollama pull "$MODEL_NAME" || {
+      pull_status=$?
+      kill "$OLLAMA_PID" || true
+      exit "$pull_status"
+  }
   echo "Model $MODEL_NAME pulled successfully."
   
   # Kill `ollama serve` after pull is done
