@@ -257,6 +257,21 @@ class TestCheckInstanceFitsCanonical:  # pylint: disable=unused-argument
         assert not fits
         assert 'A100' in reason
 
+    @pytest.mark.parametrize('gres', [
+        'gpu:a100:4,gpu:t4:2',
+        'gpu:t4:2,gpu:a100:4',
+    ])
+    def test_mixed_gpu_types_on_node(self, mock_nodes, mock_part, gres):
+        """Every type on a node is usable, up to its own count. See #11828."""
+        mock_nodes.return_value = [_node('n1', gres)]
+        for acc, expected in [('A100:4', True), ('T4:2', True),
+                              ('A100:5', False), ('T4:3', False)]:
+            fits, reason = check_instance_fits('cluster1',
+                                               f'4CPU--16GB--{acc}',
+                                               partition='gpu')
+            assert fits == expected, (acc, reason)
+        assert resolve_gres_gpu_type('cluster1', 'T4', 2) == 't4'
+
 
 class TestCanonicalizeRawGpuName:
     """Tests for canonicalize_raw_gpu_name."""

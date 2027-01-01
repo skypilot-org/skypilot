@@ -357,30 +357,56 @@ class TestSlurmClusterNames:
 
 
 class TestGetGpuTypeAndCount:
-    """Test get_gpu_type_and_count() GRES parsing."""
+    """Test get_gpu_counts_by_type() GRES parsing."""
 
     @pytest.mark.parametrize(
         'gres_str,expected',
         [
             # Colon-style GRES from sinfo %G / squeue %b.
-            ('gpu:8', (None, 8)),
-            ('gpu:H100:8', ('H100', 8)),
-            ('gpu:nvidia_h100_80gb_hbm3:8(S:0-1)',
-             ('nvidia_h100_80gb_hbm3', 8)),
+            ('gpu:8', {
+                None: 8
+            }),
+            ('gpu:H100:8', {
+                'H100': 8
+            }),
+            ('gpu:nvidia_h100_80gb_hbm3:8(S:0-1)', {
+                'nvidia_h100_80gb_hbm3': 8
+            }),
             # TRES/equals-style GRES that some Slurm versions return for
             # squeue %b. See #10283.
-            ('gres/gpu=1', (None, 1)),
-            ('gres/gpu:8', (None, 8)),
-            ('gres/gpu:h100=2', ('h100', 2)),
-            ('gres/gpu:h100:4', ('h100', 4)),
+            ('gres/gpu=1', {
+                None: 1
+            }),
+            ('gres/gpu:8', {
+                None: 8
+            }),
+            ('gres/gpu:h100=2', {
+                'h100': 2
+            }),
+            ('gres/gpu:h100:4', {
+                'h100': 4
+            }),
+            # Several GPU types on one node, in order of appearance.
+            ('gpu:a100:4,gpu:t4:2', {
+                'a100': 4,
+                't4': 2
+            }),
+            ('gpu:a100:4(S:0),nic:1,gpu:t4:2(S:1)', {
+                'a100': 4,
+                't4': 2
+            }),
+            # The same type listed twice is summed.
+            ('gpu:a100:4(S:0),gpu:a100:2(S:1)', {
+                'a100': 6
+            }),
             # No GPU allocation.
-            ('N/A', (None, 0)),
-            ('(null)', (None, 0)),
-            ('', (None, 0)),
-            ('cpu=8,mem=32G', (None, 0)),
+            ('N/A', {}),
+            ('(null)', {}),
+            ('', {}),
+            ('cpu=8,mem=32G', {}),
         ])
-    def test_get_gpu_type_and_count(self, gres_str, expected):
-        assert utils.get_gpu_type_and_count(gres_str) == expected
+    def test_get_gpu_counts_by_type(self, gres_str, expected):
+        assert utils.get_gpu_counts_by_type(gres_str) == expected
 
 
 class TestGetGpuCountFromTres:
@@ -600,6 +626,72 @@ class TestGetSlurmNodeInfoList:
         assert len(result) == 1
         assert result[0]['free_gpus'] == 4
         assert fake_client.jobs_gres_calls == 0
+
+    def _mixed_node_free_gpus(self, monkeypatch, state='mix', **client_kwargs):
+        """Returns {gpu_type: (total, free)} for a 4x A100 + 2x T4 node."""
+        node = self._make_sinfo_node(state)._replace(gres='gpu:a100:4,gpu:t4:2')
+        fake_client = _FakeSlurmClient(node_infos=[node], **client_kwargs)
+        self._patch(monkeypatch, fake_client)
+
+        result = utils._get_slurm_node_info_list('cluster-a')
+
+        assert len(result) == 1
+        gpus = result[0]['gpus']
+        # The top-level fields describe the first type.
+        for key in ('gpu_type', 'total_gpus', 'free_gpus'):
+            assert result[0][key] == gpus[0][key]
+        return {g['gpu_type']: (g['total_gpus'], g['free_gpus']) for g in gpus}
+
+    @pytest.mark.parametrize(
+        'alloc_tres,a100_free,t4_free',
+        [
+            ('', 4, 2),
+            ('cpu=8,gres/gpu=1,gres/gpu:t4=1', 4, 1),
+            ('cpu=8,gres/gpu=4,gres/gpu:a100=3,gres/gpu:t4=1', 1, 1),
+            # Only the total is known: count it against both types.
+            ('cpu=8,gres/gpu=1', 3, 1),
+            ('cpu=8,gres/gpu=6', 0, 0),
+        ])
+    def test_mixed_gpu_types_from_tres(self, monkeypatch, alloc_tres, a100_free,
+                                       t4_free):
+        """Allocated GPUs only count against their own type. See #11828."""
+        gpus = self._mixed_node_free_gpus(
+            monkeypatch,
+            node_details={
+                'node1': {
+                    'CfgTRES': 'cpu=64,gres/gpu=6,gres/gpu:a100=4,'
+                               'gres/gpu:t4=2',
+                    'AllocTRES': alloc_tres,
+                },
+            })
+        assert gpus == {'A100': (4, a100_free), 'T4': (2, t4_free)}
+
+    @pytest.mark.parametrize('state,jobs,a100_free,t4_free', [
+        ('mix', ['gres/gpu:T4:1', 'gres/gpu:a100:2'], 2, 1),
+        ('mix', ['gpu:a100:1,gpu:t4:2'], 3, 0),
+        ('mix', ['gres/gpu:1'], 3, 1),
+        ('alloc', [], 0, 0),
+        ('drain', [], 0, 0),
+    ])
+    def test_mixed_gpu_types_from_squeue(self, monkeypatch, state, jobs,
+                                         a100_free, t4_free):
+        gpus = self._mixed_node_free_gpus(monkeypatch,
+                                          state=state,
+                                          jobs_gres={'node1': jobs})
+        assert gpus == {'A100': (4, a100_free), 'T4': (2, t4_free)}
+
+    def test_types_with_same_canonical_name_are_merged(self, monkeypatch):
+        node = self._make_sinfo_node('idle')._replace(
+            gres='gpu:nvidia_a100_pcie_40gb:1,gpu:a100:2')
+        self._patch(monkeypatch, _FakeSlurmClient(node_infos=[node]))
+
+        result = utils._get_slurm_node_info_list('cluster-a')
+
+        assert result[0]['gpus'] == [{
+            'gpu_type': 'A100',
+            'total_gpus': 3,
+            'free_gpus': 3
+        }]
 
 
 class TestGetSlurmNodeInfoListEnrichment:
