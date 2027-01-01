@@ -123,7 +123,7 @@ class SkyServeController:
             request_aggregator: Dict[str, Any] = request_data.get(
                 'request_aggregator', {})
             timestamps: List[int] = request_aggregator.get('timestamps', [])
-            logger.info(f'Received {len(timestamps)} inflight requests.')
+            logger.info(f'Received {len(timestamps)} request timestamps.')
             self._autoscaler.collect_request_information(request_aggregator)
 
             # Get replica information for instance-aware load balancing
@@ -154,8 +154,17 @@ class SkyServeController:
                 for url in missing_urls:
                     replica_info[url] = {'gpu_type': 'unknown'}
 
-            return responses.JSONResponse(
-                content={'replica_info': replica_info}, status_code=200)
+            # Fixed zero cannot launch a replacement. Stop admissions while
+            # existing streams finish, but keep reporting their clients.
+            draining = (self._autoscaler.update_mode
+                        == serve_utils.UpdateMode.BLUE_GREEN and
+                        self._autoscaler.max_replicas == 0 and
+                        self._autoscaler.get_final_target_num_replicas() == 0)
+            return responses.JSONResponse(content={
+                'replica_info': replica_info,
+                'draining': draining
+            },
+                                          status_code=200)
 
         @self._app.post('/controller/update_service')
         async def update_service(request: fastapi.Request) -> fastapi.Response:
@@ -188,16 +197,21 @@ class SkyServeController:
                                                      update_mode=update_mode)
                 new_autoscaler = autoscalers.Autoscaler.from_spec(
                     self._service_name, service)
-                if not isinstance(self._autoscaler, type(new_autoscaler)):
+                # The fallback autoscaler subclasses RequestRateAutoscaler.
+                # Disabling fallback must replace it with the base policy.
+                autoscaler = self._autoscaler
+                if type(autoscaler) is not type(new_autoscaler):
                     logger.info('Autoscaler type changed to '
                                 f'{type(new_autoscaler)}, updating autoscaler.')
-                    old_autoscaler = self._autoscaler
-                    self._autoscaler = new_autoscaler
-                    self._autoscaler.load_dynamic_states(
-                        old_autoscaler.dump_dynamic_states())
-                self._autoscaler.update_version(version,
-                                                service,
-                                                update_mode=update_mode)
+                    new_autoscaler.load_dynamic_states(
+                        autoscaler.dump_dynamic_states())
+                    autoscaler = new_autoscaler
+                # Publish the replacement to the decision thread only after
+                # its target has been recomputed from the restored traffic.
+                autoscaler.update_version(version,
+                                          service,
+                                          update_mode=update_mode)
+                self._autoscaler = autoscaler
                 return responses.JSONResponse(content={'message': 'Success'},
                                               status_code=200)
             except Exception as e:  # pylint: disable=broad-except
