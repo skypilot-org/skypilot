@@ -1402,12 +1402,18 @@ class SkyPilotReplicaManager(ReplicaManager):
 
         # Clean old version
         replica_infos = serve_state.get_replica_infos(self._service_name)
-        current_least_recent_version = min([
-            info.version for info in replica_infos
-        ]) if replica_infos else self.least_recent_version
-        if self.least_recent_version < current_least_recent_version:
-            for version in range(self.least_recent_version,
-                                 current_least_recent_version):
+        current_least_recent_version = min(
+            (info.version
+             for info in replica_infos
+             if info.status not in serve_state.ReplicaStatus.failed_statuses()),
+            default=self.least_recent_version)
+        old_versions = [
+            version
+            for version in serve_state.get_service_versions(self._service_name)
+            if version < current_least_recent_version
+        ]
+        if old_versions:
+            for version in old_versions:
                 yaml_content = serve_utils.get_yaml_content(
                     self._service_name, version)
                 # Delete old version metadata.
