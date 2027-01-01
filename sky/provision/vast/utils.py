@@ -5,6 +5,7 @@
 # python sdk.
 #
 """Vast library wrapper for SkyPilot."""
+import inspect
 from pathlib import Path
 import shlex
 from typing import Any, Dict, List, Optional
@@ -33,6 +34,33 @@ def list_instances() -> Dict[str, Dict[str, Any]]:
         instance_dict[instance['id']] = info
 
     return instance_dict
+
+
+# create_instance() options that make vastai-sdk 1.x pick a launch mode. A
+# runtype passed alongside a true ssh/jupyter/direct raises ValueError in
+# 1.5.6+, and otherwise overrides the mode these select.
+_MODE_FLAGS = ('ssh', 'jupyter', 'direct', 'jupyter_lab', 'jupyter_dir')
+
+
+def _user_selected_mode(launch_params: Dict[str, Any]) -> bool:
+    """Whether create_instance_kwargs already pick a Vast launch mode."""
+    if 'runtype' in launch_params:
+        return True
+    # Any `args` value selects args mode, even an empty list or string. (None
+    # values were dropped from launch_params already.)
+    if 'args' in launch_params:
+        return True
+    return any(launch_params.get(flag) for flag in _MODE_FLAGS)
+
+
+def _sdk_create_accepts(param: str) -> bool:
+    """Whether the installed vastai-sdk's create_instance() takes `param`."""
+    try:
+        params = inspect.signature(vast.vast().create_instance).parameters
+    except (TypeError, ValueError):
+        return False
+    return param in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def launch(name: str,
@@ -156,8 +184,19 @@ def launch(name: str,
     use_template = template_hash_id is not None
 
     if use_template:
+        # Every vastai-sdk release takes `template_hash` (and sends it to Vast
+        # as `template_hash_id`). None of them takes a `template_hash_id`
+        # argument: 0.x and 1.5.6+ raise TypeError on it, and 1.0.0-1.5.5
+        # accepted it only through **kwargs.
         launch_params['template_hash'] = template_hash_id
-        launch_params['template_hash_id'] = template_hash_id
+    elif (not _user_selected_mode(launch_params) and
+          _sdk_create_accepts('runtype')):
+        # vastai-sdk 0.x sent runtype 'ssh' on every create. 1.x sends a
+        # runtype only when given one or when the user picks a mode through
+        # its flags, and SkyPilot needs SSH access to the instance. Leave
+        # templates (they carry their own runtype) and user-picked modes
+        # alone.
+        launch_params['runtype'] = 'ssh'
 
     # Handle image - user can override, but required if no template
     if 'image' not in launch_params and not use_template:
