@@ -5059,14 +5059,17 @@ def _show_gpus_impl(
                 continue
 
             for node_info in nodes_info:
-                gpu_type = node_info.get('gpu_type') or ''
-                total = node_info.get('total_gpus', 0)
-                free = node_info.get('free_gpus', 0)
                 partitions = node_info.get('partition', '').split(',')
-                for partition in partitions:
-                    key = (cluster_name, partition.strip(), gpu_type)
-                    gpu_counts[key][0] += total
-                    gpu_counts[key][1] += free
+                # `gpus` is missing on older API servers and empty on CPU-only
+                # nodes; use the node's top-level GPU fields then.
+                for gpu in node_info.get('gpus') or [node_info]:
+                    gpu_type = gpu.get('gpu_type') or ''
+                    total = gpu.get('total_gpus', 0)
+                    free = gpu.get('free_gpus', 0)
+                    for partition in partitions:
+                        key = (cluster_name, partition.strip(), gpu_type)
+                        gpu_counts[key][0] += total
+                        gpu_counts[key][1] += free
 
         for key in sorted(gpu_counts):
             cluster_name, partition, gpu_type = key

@@ -180,10 +180,15 @@ def list_accelerators_realtime(
     total_capacity: Dict[str, int] = collections.defaultdict(int)
     total_available: Dict[str, int] = collections.defaultdict(int)
 
-    for node_info in slurm_nodes_info:
-        gpu_type = node_info['gpu_type']
-        node_total_gpus = node_info['total_gpus']
-        node_free_gpus = node_info['free_gpus']
+    # One entry per GPU type on each node. CPU-only nodes have no `gpus`, so
+    # they contribute their (empty) top-level GPU fields.
+    node_gpus = [(node_info, gpu)
+                 for node_info in slurm_nodes_info
+                 for gpu in node_info.get('gpus') or [node_info]]
+    for node_info, gpu in node_gpus:
+        gpu_type = gpu['gpu_type']
+        node_total_gpus = gpu['total_gpus']
+        node_free_gpus = gpu['free_gpus']
         partition = node_info['partition']
 
         # Apply name filter to the determined GPU type
@@ -194,7 +199,7 @@ def list_accelerators_realtime(
             if not re.match(name_filter, gpu_type, flags=regex_flags):
                 continue
 
-        # Apply quantity filter (total GPUs on node must meet this)
+        # Apply quantity filter (GPUs of this type on node must meet this)
         if quantity_filter and node_total_gpus < quantity_filter:
             continue
 

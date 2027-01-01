@@ -323,6 +323,14 @@ def test_slurm_nodes_are_deduped_across_partitions():
     assert counts == {'h100': 8}
 
 
+def test_slurm_nodes_with_mixed_gpu_types():
+    counts = usage_lib._gpu_capacity_from_slurm_nodes([
+        _fake_slurm_node('s1', 'gpu:a100:4,gpu:t4:2'),
+        _fake_slurm_node('s2', 'gpu:t4:1'),
+    ])
+    assert counts == {'a100': 4, 't4': 3}
+
+
 def test_gpu_capacity_includes_tpu_neuron_and_unknown_types():
     counts = usage_lib._gpu_capacity_from_nodes(
         _fake_nodes_info(_fake_node(None, 8), _fake_node('H100', 4),

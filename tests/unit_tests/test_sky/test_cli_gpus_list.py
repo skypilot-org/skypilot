@@ -411,6 +411,41 @@ class TestGpusList:
         assert 'node2' not in result.output
         assert 'node3' not in result.output
 
+    def test_gpus_list_slurm_mixed_gpu_types_on_node(self):
+        """Each GPU type on a node gets its own row."""
+        gpu_availability = [
+            ('cluster1', [('A100', [1, 2, 4], 4, 3), ('T4', [1, 2], 2, 0)]),
+        ]
+        node_info = [{
+            'node_name': 'node1',
+            'partition': 'gpu',
+            'node_state': 'mixed',
+            'gpu_type': 'A100',
+            'total_gpus': 4,
+            'free_gpus': 3,
+            'gpus': [
+                {
+                    'gpu_type': 'A100',
+                    'total_gpus': 4,
+                    'free_gpus': 3
+                },
+                {
+                    'gpu_type': 'T4',
+                    'total_gpus': 2,
+                    'free_gpus': 0
+                },
+            ],
+        }]
+
+        result = self._invoke_slurm_gpus_list(gpu_availability,
+                                              node_info,
+                                              extra_args=['-v'])
+
+        assert result.exit_code == 0
+        partition_table = result.output.split('per-partition')[1]
+        assert '3 of 4 free' in partition_table
+        assert '0 of 2 free' in partition_table
+
     def test_gpus_list_slurm_multiple_partitions_gpu_types(self):
         """Test that each (partition, gpu_type) combo gets its own row."""
         gpu_availability = [

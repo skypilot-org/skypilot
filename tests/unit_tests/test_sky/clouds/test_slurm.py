@@ -975,7 +975,7 @@ class TestIsInsideSlurmCluster:
 
 
 class TestGRESGPUParsing:
-    """Test slurm_utils.get_gpu_type_and_count."""
+    """Test slurm_utils.get_gpu_counts_by_type."""
 
     @pytest.mark.parametrize(
         'gres_str,expected_type,expected_count',
@@ -1005,12 +1005,11 @@ class TestGRESGPUParsing:
             ('not_a_gpu:8', None, 0),
             ('mygpu:8', None, 0),
         ])
-    def test_get_gpu_type_and_count(self, gres_str, expected_type,
+    def test_get_gpu_counts_by_type(self, gres_str, expected_type,
                                     expected_count):
         """Test that the helper correctly parses various GRES strings."""
-        gpu_type, gpu_count = slurm_utils.get_gpu_type_and_count(gres_str)
-        assert gpu_type == expected_type
-        assert gpu_count == expected_count
+        expected = {expected_type: expected_count} if expected_count else {}
+        assert slurm_utils.get_gpu_counts_by_type(gres_str) == expected
 
 
 SBATCH_TESTDATA_DIR = Path(__file__).parent / 'testdata' / 'slurm_sbatch'

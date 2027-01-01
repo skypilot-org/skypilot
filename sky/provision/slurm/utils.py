@@ -108,16 +108,21 @@ def resolve_sky_base_dir(cluster: str, client: 'slurm.SlurmClient') -> str:
     return remote_home_dir
 
 
-def get_gpu_type_and_count(gres_str: str) -> Tuple[Optional[str], int]:
-    """Parses GPU type and count from a GRES string.
+def get_gpu_counts_by_type(gres_str: str) -> Dict[Optional[str], int]:
+    """Parses the GPU count of every GPU type in a GRES string.
+
+    A node can have several GPU types, e.g. ``gpu:a100:4,gpu:t4:2``.
 
     Returns:
-        A tuple of (GPU type, GPU count). If no GPU is found, returns (None, 0).
+        A dict mapping each GPU type to its count, in the order the types
+        appear. GPUs without a type are keyed by None. If no GPU is found,
+        returns an empty dict.
     """
-    match = _GRES_GPU_PATTERN.search(gres_str)
-    if not match:
-        return None, 0
-    return match.group('type'), int(match.group('count'))
+    counts: Dict[Optional[str], int] = {}
+    for match in _GRES_GPU_PATTERN.finditer(gres_str):
+        gpu_type = match.group('type')
+        counts[gpu_type] = counts.get(gpu_type, 0) + int(match.group('count'))
+    return counts
 
 
 def get_gpu_count_from_tres(tres_str: str) -> int:
@@ -136,6 +141,39 @@ def get_gpu_count_from_tres(tres_str: str) -> int:
             return int(match.group('count'))
         typed_total += int(match.group('count'))
     return typed_total
+
+
+def _get_free_gpus_by_type(
+    gpu_counts: Dict[Optional[str], int],
+    allocated_by_type: Dict[Optional[str], int],
+    total_allocated: int,
+) -> Dict[Optional[str], int]:
+    """Computes the free GPUs of each GPU type on a node.
+
+    Args:
+        gpu_counts: GPUs on the node, by raw GRES type.
+        allocated_by_type: Allocated GPUs, by type as reported by Slurm.
+        total_allocated: Allocated GPUs of all types on the node.
+
+    Allocated GPUs that Slurm does not attribute to one of the node's types
+    (e.g. if only the untyped ``gres/gpu`` is tracked in TRES) could be of any
+    type, so they are counted against each one. This is exact for nodes with a
+    single GPU type, and never overestimates the free GPUs of other nodes.
+    """
+    allocated_lower: Dict[str, int] = {}
+    for gpu_type, count in allocated_by_type.items():
+        if gpu_type is not None:
+            key = gpu_type.lower()
+            allocated_lower[key] = allocated_lower.get(key, 0) + count
+    attributed = {
+        gpu_type: allocated_lower.get(gpu_type.lower(), 0) if gpu_type else 0
+        for gpu_type in gpu_counts
+    }
+    unattributed = max(0, total_allocated - sum(attributed.values()))
+    return {
+        gpu_type: max(0, count - attributed[gpu_type] - unattributed)
+        for gpu_type, count in gpu_counts.items()
+    }
 
 
 def pyxis_container_name(cluster_name_on_cloud: str) -> str:
@@ -758,15 +796,15 @@ def check_instance_fits(
             # Count-only check: assume GRES does not have a GPU type.
             gpu_nodes = []
             for node_info in nodes:
-                node_acc_type, node_acc_count = get_gpu_type_and_count(
-                    node_info.gres)
-                if node_acc_type is not None:
+                gpu_counts = get_gpu_counts_by_type(node_info.gres)
+                if any(gpu_type is not None for gpu_type in gpu_counts):
                     logger.warning(f'gpu_partition_map is configured for '
                                    f'{acc_type!r}, but node {node_info.node!r} '
                                    f'has typed GRES {node_info.gres!r}. '
                                    f'gpu_partition_map may not be needed for '
                                    f'this cluster.')
-                if node_acc_count >= acc_count:
+                # An untyped request can be served by GPUs of any type.
+                if sum(gpu_counts.values()) >= acc_count:
                     gpu_nodes.append(node_info)
             candidate_nodes = gpu_nodes
             not_fit_reason_prefix = (
@@ -787,10 +825,8 @@ def check_instance_fits(
             # GPUs.
             gpu_nodes = []
             for node_info in nodes:
-                node_acc_type, node_acc_count = get_gpu_type_and_count(
-                    node_info.gres)
-                if (node_acc_type == resolved_type and
-                        node_acc_count >= acc_count):
+                gpu_counts = get_gpu_counts_by_type(node_info.gres)
+                if gpu_counts.get(resolved_type, 0) >= acc_count:
                     gpu_nodes.append(node_info)
 
             candidate_nodes = gpu_nodes
@@ -1034,14 +1070,17 @@ def resolve_gres_gpu_type(
             if node_part != partition:
                 continue
 
-        node_acc_type, node_acc_count = get_gpu_type_and_count(node_info.gres)
-        if node_acc_type is None:
-            continue
-        all_gpu_types[node_acc_type] = all_gpu_types.get(node_acc_type, 0) + 1
-        if node_acc_count < requested_count:
-            continue
-        if _accelerator_name_matches_slurm(requested_gpu_type, node_acc_type):
-            candidates[node_acc_type] = candidates.get(node_acc_type, 0) + 1
+        for node_acc_type, node_acc_count in get_gpu_counts_by_type(
+                node_info.gres).items():
+            if node_acc_type is None:
+                continue
+            all_gpu_types[node_acc_type] = (
+                all_gpu_types.get(node_acc_type, 0) + 1)
+            if node_acc_count < requested_count:
+                continue
+            if _accelerator_name_matches_slurm(requested_gpu_type,
+                                               node_acc_type):
+                candidates[node_acc_type] = candidates.get(node_acc_type, 0) + 1
 
     if not candidates:
         partition_msg = f' in partition {partition!r}' if partition else ''
@@ -1192,12 +1231,12 @@ def _build_slurm_node_info_list(
             continue
 
         # Extract GPU info from GRES
-        node_gpu_type, total_gpus = get_gpu_type_and_count(gres_str)
-        if total_gpus > 0:
-            if node_gpu_type is not None:
-                node_gpu_type = canonicalize_raw_gpu_name(node_gpu_type)
-            else:
-                node_gpu_type = 'GPU'
+        gpu_counts = {
+            gpu_type: count
+            for gpu_type, count in get_gpu_counts_by_type(gres_str).items()
+            if count > 0
+        }
+        total_gpus = sum(gpu_counts.values())
 
         # Per-node scontrol attributes (fetched once above); empty when
         # scontrol was unavailable.
@@ -1212,6 +1251,7 @@ def _build_slurm_node_info_list(
         # be overestimated.
         # See https://github.com/skypilot-org/skypilot/issues/10283.
         allocated_gpus = 0
+        allocated_by_type: Dict[Optional[str], int] = {}
         use_tres = False
         if details and total_gpus > 0:
             # Only trust AllocTRES if the cluster actually tracks
@@ -1223,6 +1263,7 @@ def _build_slurm_node_info_list(
             alloc_tres = details.get('AllocTRES', '')
             if get_gpu_count_from_tres(cfg_tres) >= total_gpus:
                 allocated_gpus = get_gpu_count_from_tres(alloc_tres)
+                allocated_by_type = get_gpu_counts_by_type(alloc_tres)
                 use_tres = True
         if not use_tres and total_gpus > 0:
             # Fall back to job-level accounting via squeue.
@@ -1236,8 +1277,12 @@ def _build_slurm_node_info_list(
                     jobs_gres = jobs_gres_by_node.get(node_name, [])
                 if jobs_gres:
                     for job_line in jobs_gres:
-                        _, job_gpu_count = get_gpu_type_and_count(job_line)
-                        allocated_gpus += job_gpu_count
+                        for job_gpu_type, job_gpu_count in (
+                                get_gpu_counts_by_type(job_line).items()):
+                            allocated_gpus += job_gpu_count
+                            allocated_by_type[job_gpu_type] = (
+                                allocated_by_type.get(job_gpu_type, 0) +
+                                job_gpu_count)
                 elif state == 'alloc':
                     # If no GRES info found but node is fully allocated,
                     # assume all GPUs are in use.
@@ -1245,11 +1290,20 @@ def _build_slurm_node_info_list(
             elif state == 'idle':
                 allocated_gpus = 0
 
-        free_gpus = total_gpus - allocated_gpus if state not in ('down',
-                                                                 'drain',
-                                                                 'drng',
-                                                                 'maint') else 0
-        free_gpus = max(0, free_gpus)
+        if state in ('down', 'drain', 'drng', 'maint'):
+            free_by_type = {gpu_type: 0 for gpu_type in gpu_counts}
+        else:
+            free_by_type = _get_free_gpus_by_type(gpu_counts, allocated_by_type,
+                                                  allocated_gpus)
+
+        # Different raw types can share a canonical name. Keep them separate,
+        # because a typed request can only use GPUs of a single raw type.
+        gpus = [{
+            'gpu_type': ('GPU' if raw_type is None else
+                         canonicalize_raw_gpu_name(raw_type)),
+            'total_gpus': count,
+            'free_gpus': free_by_type[raw_type],
+        } for raw_type, count in gpu_counts.items()]
 
         # CPU/memory allocation + sampled usage from scontrol. All of
         # these are None when scontrol was unavailable or reported N/A
@@ -1276,9 +1330,12 @@ def _build_slurm_node_info_list(
             'slurm_cluster_name': slurm_cluster_name,
             'partitions': [partition],
             'node_state': state,
-            'gpu_type': node_gpu_type,
-            'total_gpus': total_gpus,
-            'free_gpus': free_gpus,
+            # The first GPU type only, for consumers that expect a single type
+            # per node. `gpus` has all of them.
+            'gpu_type': gpus[0]['gpu_type'] if gpus else None,
+            'total_gpus': gpus[0]['total_gpus'] if gpus else 0,
+            'free_gpus': gpus[0]['free_gpus'] if gpus else 0,
+            'gpus': gpus,
             'vcpu_count': node_info.cpus,
             'memory_gb': round(node_info.memory_gb, 2),
             # Scheduler-allocation view: CPUs / memory not reserved by
@@ -1352,12 +1409,16 @@ def slurm_node_info(
     Returns:
         List[Dict[str, Any]]: One dictionary per node with keys:
             node_name, slurm_cluster_name, partition (comma-joined),
-            node_state, gpu_type, total_gpus, free_gpus, vcpu_count,
+            node_state, gpu_type, total_gpus, free_gpus, gpus, vcpu_count,
             memory_gb, and the scontrol-derived enrichment fields
             free_vcpus / free_alloc_memory_gb (scheduler allocation) and
             cpu_load / free_memory_gb (slurmd-sampled usage) — the
             enrichment fields are None when scontrol is unavailable or
-            reports N/A.
+            reports N/A. gpus has one dictionary (gpu_type, total_gpus,
+            free_gpus) per GRES GPU type on the node, so a gpu_type can
+            repeat if several GRES types share a canonical name. The
+            top-level gpu_type, total_gpus and free_gpus cover the first
+            type only.
 
     Raises:
         exceptions.CommandError: If a single cluster is explicitly requested
