@@ -1573,6 +1573,24 @@ class Resources:
         Raises:
             ValueError: if the attribute is invalid.
         """
+        # A control or YAML line-break character in an image name would, once
+        # interpolated into a cluster config template and re-parsed as YAML,
+        # dedent out of its scalar and inject sibling keys (e.g. a pod's
+        # serviceAccountName, or a provider ssh_proxy_command). The template
+        # filter (sky_yaml_scalar) contains it; this rejects it at the input
+        # with a clear error. Runs before the docker early-returns below, which
+        # is the path the rendered-YAML injection takes. No real image name
+        # carries these characters.
+        image_candidates = list((self._image_id or {}).values())
+        if self._docker_image is not None:
+            image_candidates.append(self._docker_image)
+        for candidate in image_candidates:
+            if common_utils.contains_control_or_line_break(candidate):
+                with ux_utils.print_exception_no_traceback():
+                    raise ValueError(
+                        f'Invalid image_id {candidate!r}: it contains a '
+                        'control or line-break character.')
+
         if self._network_tier == resources_utils.NetworkTier.BEST:
             if isinstance(self._cloud, clouds.GCP):
                 # Handle GPU Direct TCPX requirement for docker images

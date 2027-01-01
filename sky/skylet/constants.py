@@ -786,13 +786,17 @@ REMOTE_SKIPPED_CLIENT_OVERRIDE_KEYS: List[Tuple[str, ...]] = [
     # Auto-mounts attach volumes without checking who may use them, so only
     # the server's own entries count.
     ('kubernetes', 'auto_mounts'),
+    # The namespace separates workspaces that share a context.
+    ('kubernetes', 'namespace'),
     ('ssh', 'allowed_node_pools'),
     ('slurm', 'allowed_clusters'),
 ]
 # The same, for keys under each `kubernetes.context_configs.<context>`.
 REMOTE_SKIPPED_CLIENT_OVERRIDE_KUBERNETES_CONTEXT_KEYS: List[str] = [
-    # The per-context form of ('kubernetes', 'auto_mounts') above.
+    # The per-context forms of ('kubernetes', 'auto_mounts') and
+    # ('kubernetes', 'namespace') above.
     'auto_mounts',
+    'namespace',
     # The per-context form of ('kubernetes', 'allow_task_escalations') in
     # SKIPPED_CLIENT_OVERRIDE_KEYS.
     'allow_task_escalations',

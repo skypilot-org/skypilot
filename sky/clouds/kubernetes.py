@@ -1710,6 +1710,22 @@ class Kubernetes(clouds.Cloud):
             cloud=cloud_config_str,
         )
 
+        # A control or line-break character in the context or namespace would,
+        # once interpolated into the cluster-config template, break out of its
+        # YAML scalar (or its comment) and inject sibling keys into the provider
+        # block. Both can come from config (kubernetes.namespace, resolved by
+        # get_namespace, and the context name), so validate them here, where
+        # they enter the template variables (GHSA-86j8). A real context or
+        # namespace never carries these characters.
+        for field_name, field_value in (('context', context), ('namespace',
+                                                               namespace)):
+            if isinstance(field_value, str) and (
+                    common_utils.contains_control_or_line_break(field_value)):
+                with ux_utils.print_exception_no_traceback():
+                    raise ValueError(
+                        f'Invalid Kubernetes {field_name} {field_value!r}: it '
+                        'contains a control or line-break character.')
+
         # Detect hostNetwork before the template is rendered so the probe
         # env vars can be wired into deploy_vars. Two independent paths put
         # a pod on the host network namespace, and both need the probe:

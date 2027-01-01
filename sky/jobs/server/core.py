@@ -1128,15 +1128,14 @@ def launch(
 
 
 def _validate_launch_dag_name(dag_name: Any) -> None:
-    """Rejects a pipeline/job name that could inject shell into the controller.
+    """Rejects a pipeline/job name that could break the controller YAML.
 
-    ``dag.name`` is interpolated into the controller launch-script file paths
-    (remote_env_file_path, remote_user_yaml_path, ...), which the template
-    passes to a shell. A single-task dag's name is already validated as a task
-    name, but a pipeline header-only name otherwise reaches here unchecked.
-    Validate on this launch path only: the shared dag loader also reloads
-    already-stored dags for recovery, where rejecting a name that predates this
-    check would break it.
+    ``dag.name`` is rendered unescaped into ``name: {{dag_name}}`` in
+    ``jobs-controller.yaml.j2``. A single-task dag's name is already validated
+    as a task name, but a pipeline header-only name otherwise reaches here
+    unchecked. Validate on this launch path only: the shared dag loader also
+    reloads already-stored dags for recovery, where rejecting a name that
+    predates this check would break it.
     """
     if dag_name is None:
         return
@@ -1164,6 +1163,7 @@ def _launch(
     """``launch`` after the attachment and dependencies are resolved and the
     admin policy is applied (``dag``, ``mutated_user_config``); ids are
     recorded as-is."""
+    del name  # Name is already set on dag.
     # using hasattr instead of isinstance to avoid importing sky
     if hasattr(task, 'metadata'):
         metadata = task.metadata
@@ -1286,14 +1286,14 @@ def _launch(
 
     dag_utils.maybe_infer_and_fill_dag_and_task_names(dag)
 
-    # Validate the (now final) dag name before anything is persisted or any
-    # controller launch-script path is built from it: it is interpolated into
-    # the controller launch-script file paths, which the template passes to a
-    # shell. Doing this here (not at the loader) keeps job recovery working for
-    # names created before this check, and rejects a bad name before any job
-    # row is written. A job group's name is already validated by its own loader
-    # (`_load_job_group`, alphanumeric + `-`/`_` only), which accepts names this
-    # pipeline-name check would wrongly reject, so skip it for job groups.
+    # Validate the (now final) dag name before anything is persisted or
+    # rendered into the controller YAML: ``dag.name`` is rendered unescaped into
+    # ``name: {{dag_name}}`` in ``jobs-controller.yaml.j2``. Doing this here
+    # (not at the loader) keeps job recovery working for names created before
+    # this check, and rejects a bad name before any job row is written. A job
+    # group's name is already validated by its own loader (``_load_job_group``,
+    # alphanumeric + ``-``/``_`` only), which accepts names this pipeline-name
+    # check would wrongly reject, so skip it for job groups.
     if not dag.is_job_group():
         _validate_launch_dag_name(dag.name)
 
@@ -1437,18 +1437,20 @@ def _launch(
         service_catalog_common.get_modified_catalog_file_mounts())
 
     # Submit the job(s).
-    # Create a single set of YAML files (not per-rank)
-    remote_orig_user_yaml_path = (
-        f'{prefix}/{dag.name}-{dag_uuid}.original_user_yaml')
-    remote_user_yaml_path = (f'{prefix}/{dag.name}-{dag_uuid}.yaml')
-    remote_user_config_path = (f'{prefix}/{dag.name}-{dag_uuid}.config_yaml')
-    remote_env_file_path = (f'{prefix}/{dag.name}-{dag_uuid}.env')
+    # Create a single set of YAML files (not per-rank). Keep the job name out
+    # of filenames: job names are unbounded and can exceed the 255-byte
+    # filesystem filename limit (ENAMETOOLONG).
+    file_stem = f'job-{min(job_ids)}-{dag_uuid}'
+    remote_orig_user_yaml_path = f'{prefix}/{file_stem}.original_user_yaml'
+    remote_user_yaml_path = f'{prefix}/{file_stem}.yaml'
+    remote_user_config_path = f'{prefix}/{file_stem}.config_yaml'
+    remote_env_file_path = f'{prefix}/{file_stem}.env'
 
     with tempfile.NamedTemporaryFile(
-            prefix=f'managed-dag-{dag.name}-',
+            prefix='managed-dag-',
             mode='w',
     ) as f, tempfile.NamedTemporaryFile(
-            prefix=f'managed-user-dag-{dag.name}-',
+            prefix='managed-user-dag-',
             mode='w',
     ) as original_user_yaml_path:
         original_user_yaml_path.write(user_dag_str_user_specified)
@@ -1534,13 +1536,9 @@ def _launch(
             ),
         }
 
-        # Strip any path components from the launch name: a direct API caller
-        # can set it to e.g. ``../../x`` and the dag-name validation above does
-        # not cover it (and is skipped entirely for job groups), so basename
-        # keeps this YAML inside the prefix.
         yaml_path = os.path.join(
             managed_job_constants.JOBS_CONTROLLER_YAML_PREFIX,
-            f'{os.path.basename(str(name))}-{dag_uuid}.yaml')
+            f'{file_stem}.yaml')
 
         # Launch with the api server's user hash, so that sky status does
         # not show the owner of the controller as whatever user launched

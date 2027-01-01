@@ -182,10 +182,13 @@ async def volume_validate(
             volume = volume_lib.Volume.from_yaml_config(volume_config)
             volume.validate()
             # As in /volumes/apply: re-applying an existing volume is not
-            # held to infra the workspace may have dropped since.
+            # held to infra or a namespace the workspace may have dropped
+            # since.
             if (volume.cloud is not None and
                     global_user_state.get_volume_by_name(volume.name) is None):
                 core.check_volume_infra_allowed(volume.cloud, volume.region)
+                core.check_volume_namespace_allowed(volume.cloud, volume.region,
+                                                    volume.config)
 
     with _volume_errors_as_400():
         context.initialize()

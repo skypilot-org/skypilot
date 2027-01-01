@@ -410,7 +410,13 @@ def add_job(job_name: str,
     for row in rows:
         job_id = row[0]
     assert job_id is not None
-    log_dir = os.path.join(constants.SKY_LOGS_DIRECTORY, f'{job_id}-{job_name}')
+    # Truncate job_name to 200 UTF-8 bytes so '{job_id}-{safe_job_name}' stays
+    # under the 255-byte NAME_MAX limit while preserving job_name in log_path
+    # for external log filtering.
+    safe_job_name = str(job_name).encode('utf-8')[:200].decode('utf-8',
+                                                               errors='ignore')
+    log_dir = os.path.join(constants.SKY_LOGS_DIRECTORY,
+                           f'{job_id}-{safe_job_name}')
     set_log_dir_no_lock(job_id, log_dir)
     return job_id, log_dir
 

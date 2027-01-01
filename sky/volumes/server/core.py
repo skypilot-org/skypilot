@@ -16,6 +16,7 @@ from sky import provision
 from sky import sky_logging
 from sky import skypilot_config
 from sky.clouds import cloud as sky_cloud
+from sky.provision.kubernetes import volume as kubernetes_volume
 from sky.schemas.api import responses
 from sky.server import plugin_hooks
 from sky.skylet import constants
@@ -579,6 +580,30 @@ def check_volume_infra_allowed(cloud: str, region: Optional[str]) -> None:
                 f'workspace. Allowed contexts: {allowed_contexts}')
 
 
+def check_volume_namespace_allowed(cloud: str, region: Optional[str],
+                                   config: Dict[str, Any]) -> Optional[str]:
+    """Only an admin may put a volume in a namespace of their choice.
+
+    A namespace set by an admin policy is not seen here: policies run on
+    launches, not on volumes.
+
+    Returns:
+        The region to create the volume on: `region`, or the Kubernetes
+        context the namespace was checked on if `region` is None.
+
+    Raises:
+        PermissionDeniedError: If a non-admin names a namespace other than the
+            one the server resolves for the active workspace.
+    """
+    namespace = config.get('namespace')
+    if namespace is None or permission.caller_is_admin():
+        return region
+    if not isinstance(registry.CLOUD_REGISTRY.from_str(cloud),
+                      clouds.Kubernetes):
+        return region
+    return kubernetes_volume.check_namespace_for_new_volume(region, namespace)
+
+
 def volume_apply(
     name: str,
     volume_type: str,
@@ -630,6 +655,9 @@ def volume_apply(
         if not is_ephemeral:
             check_volume_infra_allowed(cloud, region)
         region, zone = cloud_obj.validate_region_zone(region, zone)
+        # An ephemeral volume follows its cluster's namespace.
+        if not is_ephemeral:
+            region = check_volume_namespace_allowed(cloud, region, config)
         if use_existing:
             name_on_cloud = name
         else:

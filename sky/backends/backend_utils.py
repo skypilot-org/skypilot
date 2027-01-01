@@ -833,43 +833,6 @@ def _get_volume_name(path: str, cluster_name_on_cloud: str) -> str:
     return f'{cluster_name_on_cloud}-{path_hash}'
 
 
-def _reject_not_ready_volume(volume_name: str, record: Dict[str, Any],
-                             description: str, remove_hint: str) -> None:
-    """Raises if a volume about to be mounted is not usable.
-
-    Runs on every launch, not once per task: a volume that was ready when a
-    task was submitted can have become unusable since. A managed job resolves
-    its volumes once and then relaunches for as long as its recovery strategy
-    allows, so without this the same broken volume is retried for hours.
-
-    Args:
-        description: how the volume reached this launch, for the message
-            ('Volume' or 'Auto-mount volume').
-        remove_hint: how to stop mounting it, for the message.
-
-    Raises:
-        exceptions.VolumeNotReadyError: if the volume is not ready.
-    """
-    if record.get('status') != status_lib.VolumeStatus.NOT_READY:
-        return
-    if volume_utils.volume_error_may_resolve(record.get('error_message')):
-        # Being provisioned is not a reason to refuse a launch: waiting is all
-        # it needs, and the wait loop is the component built to do that -- with
-        # the minutes a network filesystem takes already in its timeout. Doing
-        # otherwise would fail a managed job's relaunch over a volume that was
-        # about to work, and a job that fails prechecks does not retry.
-        logger.debug(f'{description} {volume_name!r} is not ready yet but may '
-                     f'resolve: {record.get("error_message")}. Leaving it to '
-                     f'the provisioning wait.')
-        return
-    error_message = (record.get('error_message') or
-                     'The last status refresh found it unusable.')
-    raise exceptions.VolumeNotReadyError(
-        f'{description} {volume_name!r} is not ready, so it cannot be '
-        f'mounted. Error: {error_message}. Check it with `sky volumes ls`, '
-        f'or {remove_hint}.')
-
-
 def _check_cluster_queue(cloud: str, queue: Optional[str]) -> None:
     """Checks that the queue a cluster will run in is allowed."""
     try:
@@ -1428,7 +1391,7 @@ def write_cluster_config(
                 # break launches that work today.
                 record = global_user_state.get_volume_by_name(vol.volume_name)
                 if record is not None:
-                    _reject_not_ready_volume(
+                    volume_utils.reject_not_ready_volume(
                         vol.volume_name,
                         record,
                         description='Volume',
@@ -1486,20 +1449,16 @@ def write_cluster_config(
                 # to someone else's scope, or one that would have been passed
                 # over for its access mode -- and would also raise on the
                 # provision-timeout path.
-                _reject_not_ready_volume(
+                volume_utils.reject_not_ready_volume(
                     volume_name,
                     auto_mount.record,
                     description='Auto-mount volume',
                     remove_hint=(f'remove {volume_name!r} from the '
                                  f'auto_mounts config'))
                 for path in auto_mount.mount_paths:
-                    if path.startswith('/'):
-                        mount_path = path
-                    elif path.startswith('~/'):
-                        mount_path = f'{home_dir}/{path[2:]}'
-                    elif path == '~':
-                        mount_path = home_dir
-                    else:
+                    mount_path = volume_utils.expand_auto_mount_path(
+                        path, home_dir)
+                    if mount_path is None:
                         logger.warning(f'Malformed automount path {path}')
                         continue
                     vol_info = volume_utils.VolumeInfo(
@@ -1544,6 +1503,13 @@ def write_cluster_config(
         region=to_provision.region,
         keys=('post_provision_runcmd',),
         default_value=None)
+
+    # Reject a volume mount field that carries a control or line-break
+    # character before it is rendered: the mount path is interpolated bare into
+    # a shell block scalar (the permission-fix loop below), where a line break
+    # could dedent out and inject a sibling pod key (GHSA-86j8). Covers task
+    # volumes and auto_mounts, which do not all pass through Task.validate().
+    volume_utils.reject_control_chars_in_volume_mounts(volume_mount_vars)
 
     # Build a list of read-write volume mount paths. The container startup
     # script checks each path and fixes permissions if the current user cannot
@@ -1732,6 +1698,18 @@ def write_cluster_config(
         with open(tmp_yaml_path, 'r', encoding='utf-8') as f:
             tmp_yaml_str = f.read()
         cluster_yaml_obj = yaml_utils.safe_load(tmp_yaml_str)
+        # Verify the freshly rendered pod still carries the service identity
+        # SkyPilot chose. An untrusted string (image_id, queue name, volume
+        # path) with a line break can dedent out of its YAML scalar and inject
+        # serviceAccountName/automountServiceAccountToken, bypassing the
+        # pod_config escalation guard (GHSA-86j8). Run before any merge, so an
+        # admin's legitimate pod_config override is not misread as injection.
+        rendered_node_config = cluster_yaml_obj['available_node_types'][
+            'ray_head_default']['node_config']
+        kubernetes_utils.check_rendered_pod_identity(
+            rendered_node_config,
+            expected_service_account_name=variables['k8s_service_account_name'],
+            expected_automount=variables['k8s_automount_sa_token'] == 'true')
         # The user's pod_config is merged on top of these.
         cluster_yaml_obj = kubernetes_utils.combine_pod_fields(
             cluster_yaml_obj, pod_fields)

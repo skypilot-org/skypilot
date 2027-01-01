@@ -6089,6 +6089,62 @@ def check_request_pod_config_no_escalation(context: Optional[str]) -> None:
         effective, server, get_task_escalation_allowlist('kubernetes', context))
 
 
+def check_rendered_pod_identity(node_config: Dict[str, Any],
+                                expected_service_account_name: Optional[str],
+                                expected_automount: bool) -> None:
+    """Rejects a rendered pod whose service identity SkyPilot did not choose.
+
+    The identity fields (``serviceAccountName`` / ``serviceAccount`` /
+    ``automountServiceAccountToken``) decide which Kubernetes RBAC a cluster
+    pod runs under; ``remote_identity: NONE`` turns them off so the pod gets no
+    API token. The template sets them only from its own variables, so a
+    rendered value that differs was injected through an untrusted string (e.g.
+    ``image_id``, a queue name, a volume path) that broke out of its YAML
+    scalar and dedented sibling keys into the pod spec -- the template-render
+    counterpart of the pod_config escalation guarded by
+    :func:`check_task_pod_config_no_escalation`, which never sees this path.
+    Run this on the freshly rendered pod, before any pod_config merge, so an
+    admin's legitimate serviceAccountName override is not mistaken for one.
+
+    Raises:
+        exceptions.InvalidSkyPilotConfigError: if an identity field was
+            overridden in the rendered pod.
+    """
+    spec = (node_config or {}).get('spec') or {}
+    if not isinstance(spec, dict):
+        return
+    mismatches = []
+    actual_sa = spec.get('serviceAccountName')
+    if actual_sa != expected_service_account_name:
+        mismatches.append(f'serviceAccountName={actual_sa!r} (expected '
+                          f'{expected_service_account_name!r})')
+    # The template never emits the serviceAccount alias; its presence is an
+    # injected key.
+    if 'serviceAccount' in spec:
+        mismatches.append(f'serviceAccount={spec["serviceAccount"]!r}')
+    actual_automount = spec.get('automountServiceAccountToken')
+    if actual_automount != expected_automount:
+        mismatches.append(
+            f'automountServiceAccountToken={actual_automount!r} (expected '
+            f'{expected_automount!r})')
+    # hostPID / hostIPC share the host's process / IPC namespace. The template
+    # never emits them (unlike hostNetwork, privileged or hostPath, which it
+    # does emit under their own guards and so cannot be checked here), so their
+    # presence is an injected key. This is a backstop for the host-breakout
+    # class should a future user-controlled value reach the pod spec unescaped;
+    # the escaping (L1) is the primary guard.
+    for host_namespace in ('hostPID', 'hostIPC'):
+        if spec.get(host_namespace) is True:
+            mismatches.append(f'{host_namespace}=True')
+    if mismatches:
+        raise exceptions.InvalidSkyPilotConfigError(
+            'The rendered Kubernetes pod carries a privileged field SkyPilot '
+            'did not set: ' + ', '.join(mismatches) + '. This usually means an '
+            'untrusted value (e.g. image_id, a queue name, or a volume path) '
+            'contains a character that broke out of its YAML field. Remove the '
+            'offending character from the task.')
+
+
 def resolve_effective_pod_config(
     cluster_config_overrides: Dict[str, Any],
     cloud: Optional[clouds.Cloud] = None,

@@ -6,6 +6,7 @@ import time as time_module
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from sky import clouds
+from sky import exceptions
 from sky import global_user_state
 from sky import models
 from sky import sky_logging
@@ -166,6 +167,29 @@ def _resolve_context_for_new_volume() -> Optional[str]:
         f'context {current_context!r} is not in allowed_contexts; using '
         f'{context!r}. Set the volume\'s infra to a specific context '
         f'(e.g. `--infra k8s/<context>`) to choose explicitly.')
+    return context
+
+
+def check_namespace_for_new_volume(context: Optional[str],
+                                   namespace: str) -> Optional[str]:
+    """Refuses a namespace other than the one the server resolves.
+
+    Returns:
+        The context the namespace was checked on: `context`, or the one a new
+        volume gets when it names none. Create the volume on it.
+
+    Raises:
+        PermissionDeniedError: If the server resolves another namespace.
+    """
+    if context is None:
+        context = _resolve_context_for_new_volume()
+    allowed = kubernetes_utils.get_namespace(context=context)
+    if namespace != allowed:
+        raise exceptions.PermissionDeniedError(
+            f'Volume namespace {namespace!r} is not the namespace the active '
+            f'workspace uses on context {context!r} ({allowed!r}). Remove '
+            '`config.namespace`, or ask an admin to set `kubernetes.namespace` '
+            'on the workspace.')
     return context
 
 
