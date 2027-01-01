@@ -38,6 +38,9 @@ SENSITIVE_ENV_VARS = {
     'AZURE_CLIENT_SECRET',
 }
 
+# Clouds whose SSH user is an access token instead of an account name.
+_CLOUDS_WITH_SSH_USER_TOKEN = {'daytona'}
+
 # Task/DAG YAML fields of a managed job record. dag_yaml_content carries the
 # secrets injected at launch, including the job's API server token.
 _MANAGED_JOB_YAML_FIELDS = ('user_yaml', 'original_user_yaml_content',
@@ -128,6 +131,11 @@ def serialize_cluster_record(cluster_record: Dict[str, Any]) -> Dict[str, Any]:
     handle = cluster_record.get('handle')
     handle_info: Dict[str, Any] = {}
     if handle:
+        ssh_user = getattr(handle, 'ssh_user', None)
+        cloud = getattr(getattr(handle, 'launched_resources', None), 'cloud',
+                        None)
+        if ssh_user and str(cloud).lower() in _CLOUDS_WITH_SSH_USER_TOKEN:
+            ssh_user = '<redacted>'
         handle_info = {
             'cluster_name': getattr(handle, 'cluster_name', None),
             'cluster_name_on_cloud': getattr(handle, 'cluster_name_on_cloud',
@@ -140,7 +148,7 @@ def serialize_cluster_record(cluster_record: Dict[str, Any]) -> Dict[str, Any]:
                 handle, 'stable_internal_external_ips', None),
             'stable_ssh_ports': getattr(handle, 'stable_ssh_ports', None),
             'docker_user': getattr(handle, 'docker_user', None),
-            'ssh_user': getattr(handle, 'ssh_user', None),
+            'ssh_user': ssh_user,
         }
 
     launched_at = cluster_record.get('launched_at')

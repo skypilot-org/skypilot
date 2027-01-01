@@ -280,6 +280,7 @@ cloud_dependencies: Dict[str, List[str]] = {
     'hyperbolic': [],  # No dependencies needed for hyperbolic
     'seeweb': ['ecsapi==0.4.0'],
     'mithril': [],  # No dependencies needed for mithril
+    'daytona': [],  # No dependencies needed for daytona
     # modal.clustered (multi-node) is exported since 1.6.0.
     'modal': ['modal>=1.6.0; python_version>="3.10"'],
     'shadeform': [],  # No dependencies needed for shadeform

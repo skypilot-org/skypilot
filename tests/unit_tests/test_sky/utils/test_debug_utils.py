@@ -2469,6 +2469,15 @@ class TestSerializeClusterRecord:
         defaults.update(overrides)
         return defaults
 
+    @pytest.mark.parametrize('cloud,expected', [('AWS', 'ubuntu'),
+                                                ('Daytona', '<redacted>')])
+    def test_ssh_user_that_is_a_token_is_redacted(self, cloud, expected):
+        """Daytona's SSH user gives access to the cluster."""
+        record = self._make_full_cluster_record(handle=self._make_mock_handle(
+            launched_resources=SimpleNamespace(cloud=cloud)))
+        result = debug_dump_helpers.serialize_cluster_record(record)
+        assert result['handle']['ssh_user'] == expected
+
     def test_all_expected_keys_present(self):
         """All expected keys should be present in serialized output."""
         record = self._make_full_cluster_record()

@@ -6,7 +6,7 @@ import logging
 import os
 import sys
 import threading
-from typing import Optional
+from typing import Optional, Tuple
 
 import colorama
 
@@ -30,14 +30,42 @@ WARNING = logging.WARNING
 ERROR = logging.ERROR
 CRITICAL = logging.CRITICAL
 
+# Values to leave out of the logs, see register_sensitive_value(). Limited to
+# the most recent ones, as each of them is looked up in every log message.
+_MAX_SENSITIVE_VALUES = 1000
+_sensitive_values: Tuple[str, ...] = ()
+
 
 def _show_logging_prefix():
     return env_options.Options.SHOW_DEBUG_INFO.get(
     ) or not env_options.Options.MINIMIZE_LOGGING.get()
 
 
+def register_sensitive_value(value: str) -> None:
+    """Redacts a value in everything that this process logs from now on.
+
+    This is for a credential that ends up in places SkyPilot logs as a matter
+    of course, e.g. an access token that a cloud takes as the SSH username.
+    """
+    global _sensitive_values
+    if value and value not in _sensitive_values:
+        # Replace the tuple instead of changing a list in place, because other
+        # threads may be iterating over it.
+        _sensitive_values = (*_sensitive_values, value)[-_MAX_SENSITIVE_VALUES:]
+
+
+def redact(text: str) -> str:
+    """Replaces the registered sensitive values in a text."""
+    for value in _sensitive_values:
+        text = text.replace(value, '<redacted>')
+    return text
+
+
 class NewLineFormatter(logging.Formatter):
-    """Adds logging prefix to newlines to align multi-line messages."""
+    """Adds logging prefix to newlines to align multi-line messages.
+
+    It also redacts the values from register_sensitive_value().
+    """
 
     def __init__(self, fmt, datefmt=None, dim=False):
         logging.Formatter.__init__(self, fmt, datefmt)
@@ -50,7 +78,7 @@ class NewLineFormatter(logging.Formatter):
             msg = msg.replace('\n', '\r\n' + parts[0])
             if self.dim:
                 msg = colorama.Style.DIM + msg + colorama.Style.RESET_ALL
-        return msg
+        return redact(msg)
 
 
 class EnvAwareHandler(rich_utils.RichSafeStreamHandler):

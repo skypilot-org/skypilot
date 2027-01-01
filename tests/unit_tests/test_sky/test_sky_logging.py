@@ -122,3 +122,38 @@ def test_handler_output(mock_get, handler, stream, monkeypatch):
     handler.level = logging.DEBUG
     logger.debug('Debug message 2')
     assert 'Debug message 2' in stream.getvalue()
+
+
+@pytest.fixture
+def no_sensitive_values(monkeypatch):
+    monkeypatch.setattr(sky_logging, '_sensitive_values', ())
+
+
+@pytest.mark.usefixtures('no_sensitive_values')
+@pytest.mark.parametrize('formatter', [
+    sky_logging.FORMATTER, sky_logging.DIM_FORMATTER,
+    sky_logging.NO_PREFIX_FORMATTER
+])
+def test_sensitive_value_is_redacted(formatter):
+    """Test that a registered value is redacted wherever it is in a record."""
+    record = logging.LogRecord('test', logging.DEBUG, 'file.py', 1,
+                               'ssh %s@host\nssh other@host', ('s3cret',), None)
+    record_with_error = logging.LogRecord('test', logging.DEBUG, 'file.py', 1,
+                                          'failed', (), None)
+    record_with_error.exc_text = 'RuntimeError: ssh s3cret@host'
+    before = formatter.format(record)
+    assert 's3cret' in before
+
+    sky_logging.register_sensitive_value('s3cret')
+    # Nothing else changes, e.g. the prefix of the second line.
+    assert formatter.format(record) == before.replace('s3cret', '<redacted>')
+    assert 'ssh <redacted>@host' in formatter.format(record_with_error)
+
+
+@pytest.mark.usefixtures('no_sensitive_values')
+def test_sensitive_values_are_limited(monkeypatch):
+    """Test that a long-lived process does not collect values forever."""
+    monkeypatch.setattr(sky_logging, '_MAX_SENSITIVE_VALUES', 2)
+    for value in ('', 'one', 'two', 'two', 'three'):
+        sky_logging.register_sensitive_value(value)
+    assert sky_logging.redact('one two three') == ('one <redacted> <redacted>')

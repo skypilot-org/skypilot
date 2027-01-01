@@ -597,9 +597,10 @@ def wait_for_ssh(cluster_info: provision_common.ClusterInfo,
                                      ssh_probe_timeout=ssh_probe_timeout)
             if not success and time.time() - start > timeout:
                 with ux_utils.print_exception_no_traceback():
+                    # stderr can have the whole SSH command in it.
                     raise RuntimeError(
                         f'Failed to SSH to {ip} after timeout {timeout}s, with '
-                        f'{stderr}')
+                        f'{sky_logging.redact(stderr)}')
             logger.debug('Retrying in 1 second...')
             time.sleep(1)
 
