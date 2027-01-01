@@ -2228,7 +2228,7 @@ def get_config_schema():
             'properties': props,
         }
 
-    # Budgets bounding how long the managed-job controller tolerates
+    # Polling interval and budgets bounding how long the controller tolerates
     # consecutive failures of its job-status check before treating the job as
     # unhealthy and recovering it. Recovery is only triggered once *both*
     # budgets are exhausted; see
@@ -2241,6 +2241,11 @@ def get_config_schema():
         'required': [],
         'additionalProperties': False,
         'properties': {
+            'interval_seconds': {
+                'type': 'number',
+                'minimum': 1,
+                'maximum': 60,
+            },
             'min_elapsed_seconds': {
                 'type': 'number',
                 'minimum': 0,

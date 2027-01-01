@@ -88,7 +88,7 @@ else:
 
 logger = sky_logging.init_logger(__name__)
 
-# Controller checks its job's status every this many seconds.
+# Default interval for the controller to check its job's status.
 # This is a tradeoff between the latency and the resource usage.
 JOB_STATUS_CHECK_GAP_SECONDS = 15
 
@@ -568,12 +568,19 @@ def _batched(items: List[Dict[str, Any]],
         yield items[i:i + size]
 
 
+def get_job_status_check_gap_seconds() -> float:
+    """Returns the configured managed-job status polling interval in seconds."""
+    return skypilot_config.get_nested(
+        ('jobs', 'status_check', 'interval_seconds'),
+        JOB_STATUS_CHECK_GAP_SECONDS)
+
+
 class JobStatusLogger:
     """Logs job-status poll results, collapsing consecutive identical ones.
 
-    The controller polls the status of its job every
-    JOB_STATUS_CHECK_GAP_SECONDS and logs the result, which for a long-running
-    job is the same on almost every poll. Logging every one of them dominates
+    The controller polls its job at the configured status-check interval and
+    logs the result, which for a long-running job is the same on almost every
+    poll. Logging every one of them dominates
     the controller log and pushes the loglines that are actually useful for
     debugging the job (recovery reasons, transient cloud API errors,
     cluster-fetch failures, user-job exit codes) far out of the visible window
@@ -650,7 +657,7 @@ class TransientStatusCheckWindow:
     """Tracks a run of consecutive transient job-status-check failures.
 
     The controller polls its job's status every
-    JOB_STATUS_CHECK_GAP_SECONDS. A check can fail for reasons that say
+    configured status-check interval. A check can fail for reasons that say
     nothing about whether the job is alive: a transport error on the way to
     the cluster, or a provider API error while refreshing cluster status. To
     avoid tearing down a healthy job on such a blip, the controller retries
@@ -2976,6 +2983,7 @@ def _stream_logs_by_id(job_id: int, follow: bool, tail: Optional[int],
         task_id = latest_task_id
 
         while should_keep_logging(managed_job_status):
+            status_check_gap_seconds = get_job_status_check_gap_seconds()
             context_utils.raise_if_canceled()
             handle = None
             job_id_to_tail = None
@@ -3002,9 +3010,8 @@ def _stream_logs_by_id(job_id: int, follow: bool, tail: Optional[int],
                 if (managed_job_status is not None and managed_job_status !=
                         managed_job_state.ManagedJobStatus.RUNNING):
                     status_str = f' (status: {managed_job_status.value})'
-                logger.debug(
-                    f'INFO: The log is not ready yet{status_str}. '
-                    f'Waiting for {JOB_STATUS_CHECK_GAP_SECONDS} seconds.')
+                logger.debug(f'INFO: The log is not ready yet{status_str}. '
+                             f'Waiting for {status_check_gap_seconds} seconds.')
                 # Looked up lazily below: a normally provisioning job has a
                 # live headline and never needs it, and this runs once per
                 # status check per streaming client.
@@ -3012,7 +3019,7 @@ def _stream_logs_by_id(job_id: int, follow: bool, tail: Optional[int],
                 parked_reason_read = False
                 # Poll the controller log frequently for provisioning spinner
                 # updates, but only re-check the (more expensive) managed job
-                # status every JOB_STATUS_CHECK_GAP_SECONDS.
+                # status every status_check_gap_seconds.
                 waited = 0.0
                 while True:
                     context_utils.raise_if_canceled()
@@ -3036,10 +3043,12 @@ def _stream_logs_by_id(job_id: int, follow: bool, tail: Optional[int],
                     if msg != prev_msg:
                         status_display.update(msg)
                         prev_msg = msg
-                    if waited >= JOB_STATUS_CHECK_GAP_SECONDS:
+                    if waited >= status_check_gap_seconds:
                         break
-                    time.sleep(_PROVISION_LOG_POLL_GAP_SECONDS)
-                    waited += _PROVISION_LOG_POLL_GAP_SECONDS
+                    poll_gap = min(_PROVISION_LOG_POLL_GAP_SECONDS,
+                                   status_check_gap_seconds - waited)
+                    time.sleep(poll_gap)
+                    waited += poll_gap
                 latest_task_id, managed_job_status = task_id_status_to_follow()
                 assert managed_job_status is not None, (job_id, latest_task_id,
                                                         managed_job_status)
@@ -3168,7 +3177,7 @@ def _stream_logs_by_id(job_id: int, follow: bool, tail: Optional[int],
                         while not is_managed_job_status_updated(
                                 managed_job_status := status_to_follow()):
                             context_utils.raise_if_canceled()
-                            time.sleep(JOB_STATUS_CHECK_GAP_SECONDS)
+                            time.sleep(status_check_gap_seconds)
                         assert managed_job_status is not None, (
                             job_id, managed_job_status)
                         continue
@@ -3201,7 +3210,7 @@ def _stream_logs_by_id(job_id: int, follow: bool, tail: Optional[int],
                             task_id_status_to_follow())
                         if original_task_id != latest_task_id:
                             break
-                        time.sleep(JOB_STATUS_CHECK_GAP_SECONDS)
+                        time.sleep(status_check_gap_seconds)
                     assert managed_job_status is not None, (job_id,
                                                             latest_task_id,
                                                             managed_job_status)
@@ -3213,11 +3222,11 @@ def _stream_logs_by_id(job_id: int, follow: bool, tail: Optional[int],
                 # the cluster is partially preempted).
                 logger.debug(
                     'INFO: Job is cancelled. Waiting for the status update in '
-                    f'{JOB_STATUS_CHECK_GAP_SECONDS} seconds.')
+                    f'{status_check_gap_seconds} seconds.')
             else:
                 logger.debug(
                     f'INFO: (Log streaming) Got return code {returncode}. '
-                    f'Retrying in {JOB_STATUS_CHECK_GAP_SECONDS} seconds.')
+                    f'Retrying in {status_check_gap_seconds} seconds.')
             # Finish early if the managed job status is already in terminal
             # state.
             managed_job_status = status_to_follow()
@@ -3236,7 +3245,7 @@ def _stream_logs_by_id(job_id: int, follow: bool, tail: Optional[int],
             # Wait a bit longer than the controller, so as to make sure the
             # managed job state is updated.
             context_utils.raise_if_canceled()
-            time.sleep(3 * JOB_STATUS_CHECK_GAP_SECONDS)
+            time.sleep(3 * status_check_gap_seconds)
             managed_job_status = status_to_follow()
             assert managed_job_status is not None, (job_id, managed_job_status)
 

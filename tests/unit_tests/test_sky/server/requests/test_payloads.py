@@ -1,14 +1,103 @@
 """Unit tests for sky.server.requests.payloads module."""
+import copy
 import json
 import pickle
 from typing import Optional
+from unittest import mock
 
 import pydantic
+import pytest
 
 from sky import skypilot_config
+from sky.server import constants as server_constants
 from sky.server.requests import payloads
 from sky.skylet import constants
 from sky.usage import usage_lib
+
+
+@pytest.mark.parametrize('api_version', [
+    None,
+    server_constants.MIN_JOBS_STATUS_CHECK_INTERVAL_API_VERSION - 1,
+    server_constants.MIN_JOBS_STATUS_CHECK_INTERVAL_API_VERSION,
+    server_constants.MIN_JOBS_STATUS_CHECK_INTERVAL_API_VERSION + 1,
+])
+@pytest.mark.parametrize('other_settings', [{}, {'min_retries': 10}])
+def test_status_check_interval_override_api_compatibility(
+        monkeypatch, capsys, api_version, other_settings):
+    config = {
+        'jobs': {
+            'status_check': {
+                'interval_seconds': 2.5,
+                **other_settings
+            }
+        }
+    }
+    original = copy.deepcopy(config)
+    monkeypatch.setattr(payloads.annotations, 'is_on_api_server', False)
+    monkeypatch.setattr(payloads.versions, 'get_remote_api_version',
+                        lambda: api_version)
+
+    with skypilot_config.override_skypilot_config(config):
+        loaded_config = skypilot_config.to_dict()
+        body = payloads.RequestBody()
+        outgoing = json.loads(
+            body.model_dump_json())['override_skypilot_config']
+        supported = (
+            api_version is not None and api_version >=
+            server_constants.MIN_JOBS_STATUS_CHECK_INTERVAL_API_VERSION)
+        expected = dict(original['jobs']['status_check'])
+        captured = capsys.readouterr()
+        assert captured.out == ''
+        if supported:
+            assert captured.err == ''
+        else:
+            expected.pop('interval_seconds')
+            assert captured.err.count('WARNING:') == 1
+            assert 'jobs.status_check.interval_seconds' in captured.err
+            assert 'Falling back to the server default' in captured.err
+        assert outgoing['jobs']['status_check'] == expected
+        assert skypilot_config.to_dict() == loaded_config
+    assert config == original
+
+    # An empty status_check override must preserve server-side defaults.
+    with skypilot_config.override_skypilot_config(
+        {'jobs': {
+            'status_check': {
+                'min_retries': 7
+            }
+        }}):
+        with skypilot_config.override_skypilot_config(outgoing):
+            assert skypilot_config.get_nested(
+                ('jobs', 'status_check', 'min_retries'),
+                default_value=None) == other_settings.get('min_retries', 7)
+
+
+def test_status_check_interval_absent_does_not_check_api_version(
+        monkeypatch, capsys):
+    monkeypatch.setattr(payloads.annotations, 'is_on_api_server', False)
+    get_version = mock.Mock()
+    monkeypatch.setattr(payloads.versions, 'get_remote_api_version',
+                        get_version)
+    with skypilot_config.override_skypilot_config(
+        {'jobs': {
+            'status_check': {
+                'min_retries': 5
+            }
+        }}):
+        payloads.get_override_skypilot_config_from_client()
+    get_version.assert_not_called()
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert captured.err == ''
+
+
+def test_status_check_interval_override_on_api_server(monkeypatch):
+    monkeypatch.setattr(payloads.annotations, 'is_on_api_server', True)
+    get_version = mock.Mock()
+    monkeypatch.setattr(payloads.versions, 'get_remote_api_version',
+                        get_version)
+    assert payloads.get_override_skypilot_config_from_client() == {}
+    get_version.assert_not_called()
 
 
 def test_request_body_env_vars_includes_expected_keys(monkeypatch):

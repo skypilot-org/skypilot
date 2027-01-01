@@ -24,16 +24,18 @@ Also refer to sky.server.constants.MIN_COMPATIBLE_API_VERSION and the
 sky.server.versions module for more details.
 """
 import os
+import sys
 import typing
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from sky import admin_policy
 from sky import serve
-from sky import sky_logging
 from sky import skypilot_config
 from sky.adaptors import common as adaptors_common
 from sky.adaptors import kubernetes as kubernetes_adaptor
 from sky.server import common
+from sky.server import constants as server_constants
+from sky.server import versions
 from sky.skylet import autostop_lib
 from sky.skylet import constants
 from sky.usage import constants as usage_constants
@@ -47,8 +49,6 @@ if typing.TYPE_CHECKING:
     import pydantic
 else:
     pydantic = adaptors_common.LazyImport('pydantic')
-
-logger = sky_logging.init_logger(__name__)
 
 # These non-skypilot environment variables will be updated from the local
 # environment on each request when running a local API server.
@@ -130,6 +130,20 @@ def get_override_skypilot_config_from_client() -> Dict[str, Any]:
     # Remove the admin policy, as the policy has been applied on the client
     # side.
     config.pop_nested(('admin_policy',), default_value=None)
+    interval_key = ('jobs', 'status_check', 'interval_seconds')
+    if config.get_nested(interval_key, default_value=None) is not None:
+        remote_api_version = versions.get_remote_api_version()
+        min_version = (
+            server_constants.MIN_JOBS_STATUS_CHECK_INTERVAL_API_VERSION)
+        if remote_api_version is None or remote_api_version < min_version:
+            # to_dict() returns a deep copy. Empty nested dicts left by
+            # pop_nested() preserve the server's settings when merged.
+            config.pop_nested(interval_key, default_value=None)
+            sys.stderr.write(
+                'WARNING: `jobs.status_check.interval_seconds` is ignored '
+                'because the API server does not support it (requires '
+                f'API_VERSION >= {min_version}). Falling back to the server '
+                'default status-check interval.\n')
     return config
 
 

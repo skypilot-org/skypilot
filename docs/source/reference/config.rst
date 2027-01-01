@@ -502,7 +502,9 @@ Example:
 ``jobs.status_check``
 ~~~~~~~~~~~~~~~~~~~~~
 
-Tune how long the managed jobs controller tolerates consecutive failures of its job-status check before treating the job as unhealthy and recovering it (which cancels the job and relaunches it).
+Tune the managed jobs controller's status polling interval and how long it tolerates consecutive failures of its job-status check before treating the job as unhealthy and recovering it (which cancels the job and relaunches it).
+
+``interval_seconds`` sets the time between status checks (a number from 1 to 60 seconds, inclusive; default: 15). The 60-second upper bound keeps the polling interval within the 120-second final-status wait and the idle autodown window. Lower values can detect job failures and preemptions sooner, at the cost of more status requests and controller load. The first check is spread randomly over one interval; later checks use a random variation of +/-20% of the interval to spread controller load. Time spent performing a check adds to the polling interval. This setting does not change the separate polling interval used while waiting for a submitted job to start, or the retry backoff for transient status-check failures.
 
 A status check can fail for reasons that say nothing about whether the job is alive -- for example a transport error on the way to the cluster, or a provider API error while refreshing cluster status. The controller retries such failures, and recovers the job only once **both** of these budgets are exhausted:
 
@@ -515,7 +517,7 @@ Raise either value if the controller reaches its clusters over a link that is kn
 
 A successful status check ends the run and resets both budgets.
 
-Defaults: ``min_elapsed_seconds: 60``, ``min_retries: 5``.
+Defaults: ``interval_seconds: 15``, ``min_elapsed_seconds: 60``, ``min_retries: 5``.
 
 Example:
 
@@ -523,6 +525,7 @@ Example:
 
   jobs:
     status_check:
+      interval_seconds: 5
       min_elapsed_seconds: 600
       min_retries: 10
 
@@ -533,7 +536,7 @@ Example:
 
 Whether the managed jobs controller checks its own network connection before each status check of a job (optional).
 
-The check sends an HTTPS ``HEAD`` request to ``https://8.8.8.8``, and to ``https://1.1.1.1`` if that fails. It does not use an HTTP proxy. If neither address answers, the controller assumes its own network is down, skips that status check and tries again about 15 seconds later, so that a network outage on the controller is not mistaken for a failed job. One successful check is shared by all jobs in a controller process for one status-check interval.
+The check sends an HTTPS ``HEAD`` request to ``https://8.8.8.8``, and to ``https://1.1.1.1`` if that fails. It does not use an HTTP proxy. If neither address answers, the controller assumes its own network is down, skips that status check and tries again after approximately ``interval_seconds`` (15 seconds by default), so that a network outage on the controller is not mistaken for a failed job. One successful check is shared by all jobs in a controller process for the shortest status-check interval (80% of ``interval_seconds``).
 
 On a network that blocks outbound traffic to these addresses, the check always fails and the controller never checks its jobs: they show ``RUNNING`` after they finish, and preemptions and failures are not recovered. ``sky jobs pool status`` runs the same check and fails with ``Failed to refresh pools status due to network error``. Set this to ``false`` on such networks. The controller then checks job status directly, and ``sky jobs pool status`` skips the check. ``sky serve status`` still runs it.
 

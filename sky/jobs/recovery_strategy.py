@@ -84,7 +84,7 @@ TERMINAL_PRECHECK_FAILURES = (
 MAX_JOB_CHECKING_RETRY = 10
 
 # Minutes to job cluster autodown. This should be significantly larger than
-# managed_job_utils.JOB_STATUS_CHECK_GAP_SECONDS, to avoid tearing down the
+# configured job status-check interval, to avoid tearing down the
 # cluster before its status can be updated by the job controller.
 _AUTODOWN_MINUTES = 10
 
