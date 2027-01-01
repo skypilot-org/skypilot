@@ -2,10 +2,14 @@
 import http.client
 from http.cookiejar import Cookie
 from http.cookiejar import MozillaCookieJar
+import importlib.util
+import json
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 from unittest import mock
 
@@ -22,6 +26,7 @@ from sky.server import constants as server_constants
 from sky.server.common import ApiServerInfo
 from sky.server.common import ApiServerStatus
 from sky.skylet import constants
+from sky.utils import context
 
 
 def _create_test_cookie(name: str = 'test-cookie', value: str = 'test-value'):
@@ -1712,3 +1717,912 @@ def test_reload_for_new_request_passes_sync_refresh(mock_all_dependencies,
         )
     mock_clear.assert_called_once_with(sync_refresh=sync_refresh)
     assert mock_all_dependencies['reload_logger'].called is not sync_refresh
+
+
+_BLAS_THREAD_ENV_VARS = (
+    'OPENBLAS_NUM_THREADS',
+    'OMP_NUM_THREADS',
+    'MKL_NUM_THREADS',
+    'NUMEXPR_NUM_THREADS',
+    'NUMEXPR_MAX_THREADS',
+)
+_ALL_BLAS_THREAD_ENV_VARS = (*_BLAS_THREAD_ENV_VARS, 'GOTO_NUM_THREADS')
+
+
+def test_set_default_blas_thread_env_vars_defaults():
+    """Unset BLAS/OpenMP/NumExpr env vars all default to '1'."""
+    env = {}
+    server_constants.set_default_blas_thread_env_vars(env)
+    assert server_constants.SERVER_BLAS_THREAD_ENV_VARS == _BLAS_THREAD_ENV_VARS
+    assert server_constants.DEFAULT_SERVER_BLAS_NUM_THREADS == '1'
+    assert env == {var: '1' for var in _BLAS_THREAD_ENV_VARS}
+
+
+@pytest.mark.parametrize(
+    'initial_env,expected_env',
+    [
+        pytest.param(
+            {'OPENBLAS_NUM_THREADS': '4'},
+            {
+                'OPENBLAS_NUM_THREADS': '4',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='openblas-override',
+        ),
+        pytest.param(
+            {'OMP_NUM_THREADS': '4'},
+            {
+                'OMP_NUM_THREADS': '4',
+            },
+            id='omp-override-not-shadowed',
+        ),
+        pytest.param(
+            {'OMP_NUM_THREADS': '4,2'},
+            {
+                'OMP_NUM_THREADS': '4,2',
+                'NUMEXPR_NUM_THREADS': '4',
+                'NUMEXPR_MAX_THREADS': '4',
+            },
+            id='omp-nested-derives-numexpr-scalar',
+        ),
+        pytest.param(
+            {'OMP_NUM_THREADS': '4, 2'},
+            {
+                'OMP_NUM_THREADS': '4, 2',
+                'NUMEXPR_NUM_THREADS': '4',
+                'NUMEXPR_MAX_THREADS': '4',
+            },
+            id='omp-nested-spaces-derives-numexpr-scalar',
+        ),
+        pytest.param(
+            {'OMP_NUM_THREADS': '2,2,2'},
+            {
+                'OMP_NUM_THREADS': '2,2,2',
+                'NUMEXPR_NUM_THREADS': '2',
+                'NUMEXPR_MAX_THREADS': '2',
+            },
+            id='omp-nested-three-levels-derives-first',
+        ),
+        pytest.param(
+            {
+                'OMP_NUM_THREADS': '4,2',
+                'NUMEXPR_MAX_THREADS': '2',
+            },
+            {
+                'OMP_NUM_THREADS': '4,2',
+                'NUMEXPR_NUM_THREADS': '2',
+                'NUMEXPR_MAX_THREADS': '2',
+            },
+            id='omp-nested-clamps-numexpr-to-lower-max',
+        ),
+        pytest.param(
+            {
+                'OMP_NUM_THREADS': '4,2',
+                'NUMEXPR_MAX_THREADS': '8',
+            },
+            {
+                'OMP_NUM_THREADS': '4,2',
+                'NUMEXPR_NUM_THREADS': '4',
+                'NUMEXPR_MAX_THREADS': '8',
+            },
+            id='omp-nested-preserves-higher-numexpr-max',
+        ),
+        pytest.param(
+            {
+                'OMP_NUM_THREADS': '4,2',
+                'NUMEXPR_NUM_THREADS': '3',
+            },
+            {
+                'OMP_NUM_THREADS': '4,2',
+                'NUMEXPR_NUM_THREADS': '3',
+                'NUMEXPR_MAX_THREADS': '3',
+            },
+            id='omp-nested-preserves-explicit-numexpr-num',
+        ),
+        pytest.param(
+            {
+                'OMP_NUM_THREADS': '4,2',
+                'NUMEXPR_NUM_THREADS': '',
+            },
+            {
+                'OMP_NUM_THREADS': '4,2',
+                'NUMEXPR_NUM_THREADS': '',
+            },
+            id='omp-nested-empty-numexpr-num-preserved',
+        ),
+        pytest.param(
+            {
+                'OMP_NUM_THREADS': '4,2',
+                'NUMEXPR_NUM_THREADS': '   ',
+            },
+            {
+                'OMP_NUM_THREADS': '4,2',
+                'NUMEXPR_NUM_THREADS': '   ',
+            },
+            id='omp-nested-whitespace-numexpr-num-preserved',
+        ),
+        pytest.param(
+            {
+                'OMP_NUM_THREADS': '4,2',
+                'NUMEXPR_MAX_THREADS': 'invalid',
+            },
+            {
+                'OMP_NUM_THREADS': '4,2',
+                'NUMEXPR_NUM_THREADS': '4',
+                'NUMEXPR_MAX_THREADS': 'invalid',
+            },
+            id='omp-nested-invalid-numexpr-max-preserved',
+        ),
+        pytest.param(
+            {'OMP_NUM_THREADS': '0,2'},
+            {
+                'OMP_NUM_THREADS': '0,2',
+            },
+            id='omp-nested-zero-first-ignored',
+        ),
+        pytest.param(
+            {'OMP_NUM_THREADS': 'abc,2'},
+            {
+                'OMP_NUM_THREADS': 'abc,2',
+            },
+            id='omp-nested-non-numeric-first-ignored',
+        ),
+        pytest.param(
+            {'OMP_NUM_THREADS': ',2'},
+            {
+                'OMP_NUM_THREADS': ',2',
+            },
+            id='omp-nested-empty-first-ignored',
+        ),
+        pytest.param(
+            {'OMP_NUM_THREADS': '-4,2'},
+            {
+                'OMP_NUM_THREADS': '-4,2',
+            },
+            id='omp-nested-negative-first-ignored',
+        ),
+        pytest.param(
+            {'OMP_NUM_THREADS': '\u0664,2'},
+            {
+                'OMP_NUM_THREADS': '\u0664,2',
+            },
+            id='omp-nested-non-ascii-digit-ignored',
+        ),
+        pytest.param(
+            {
+                'OMP_NUM_THREADS': '4',
+                'NUMEXPR_NUM_THREADS': '2',
+            },
+            {
+                'OMP_NUM_THREADS': '4',
+                'NUMEXPR_NUM_THREADS': '2',
+                'NUMEXPR_MAX_THREADS': '2',
+            },
+            id='omp-and-numexpr-num-override',
+        ),
+        pytest.param(
+            {
+                'OMP_NUM_THREADS': '4',
+                'NUMEXPR_MAX_THREADS': '2',
+            },
+            {
+                'OMP_NUM_THREADS': '4',
+                'NUMEXPR_MAX_THREADS': '2',
+            },
+            id='omp-and-numexpr-max-override',
+        ),
+        pytest.param(
+            {
+                'OMP_NUM_THREADS': '4',
+                'NUMEXPR_NUM_THREADS': '',
+            },
+            {
+                'OMP_NUM_THREADS': '4',
+                'NUMEXPR_NUM_THREADS': '',
+            },
+            id='omp-and-empty-numexpr-num-does-not-cap-max',
+        ),
+        pytest.param(
+            {
+                'OMP_NUM_THREADS': '4',
+                'NUMEXPR_NUM_THREADS': '   ',
+            },
+            {
+                'OMP_NUM_THREADS': '4',
+                'NUMEXPR_NUM_THREADS': '   ',
+            },
+            id='omp-and-whitespace-numexpr-num-does-not-cap-max',
+        ),
+        pytest.param(
+            {
+                'OMP_NUM_THREADS': '4',
+                'GOTO_NUM_THREADS': '2',
+            },
+            {
+                'OMP_NUM_THREADS': '4',
+                'GOTO_NUM_THREADS': '2',
+            },
+            id='omp-and-goto-both-preserved',
+        ),
+        pytest.param(
+            {'GOTO_NUM_THREADS': '4'},
+            {
+                'GOTO_NUM_THREADS': '4',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='goto-override-not-shadowed',
+        ),
+        pytest.param(
+            {
+                'GOTO_NUM_THREADS': '4',
+                'OPENBLAS_NUM_THREADS': '2',
+            },
+            {
+                'GOTO_NUM_THREADS': '4',
+                'OPENBLAS_NUM_THREADS': '2',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='goto-and-openblas-both-preserved',
+        ),
+        pytest.param(
+            {'MKL_NUM_THREADS': '4'},
+            {
+                'OPENBLAS_NUM_THREADS': '1',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '4',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='mkl-override',
+        ),
+        pytest.param(
+            {'NUMEXPR_NUM_THREADS': '4'},
+            {
+                'OPENBLAS_NUM_THREADS': '1',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '4',
+                'NUMEXPR_MAX_THREADS': '4',
+            },
+            id='numexpr-num-only-propagates-to-max',
+        ),
+        pytest.param(
+            {'NUMEXPR_MAX_THREADS': '8'},
+            {
+                'OPENBLAS_NUM_THREADS': '1',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '8',
+            },
+            id='numexpr-max-only',
+        ),
+        pytest.param(
+            {
+                'NUMEXPR_NUM_THREADS': '4',
+                'NUMEXPR_MAX_THREADS': '8',
+            },
+            {
+                'OPENBLAS_NUM_THREADS': '1',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '4',
+                'NUMEXPR_MAX_THREADS': '8',
+            },
+            id='numexpr-both-preserved',
+        ),
+        pytest.param(
+            {'OPENBLAS_NUM_THREADS': ''},
+            {
+                'OPENBLAS_NUM_THREADS': '',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='openblas-empty-preserved',
+        ),
+        pytest.param(
+            {'OMP_NUM_THREADS': ''},
+            {
+                'OPENBLAS_NUM_THREADS': '1',
+                'OMP_NUM_THREADS': '',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='omp-empty-does-not-disable-caps',
+        ),
+        pytest.param(
+            {
+                'OMP_NUM_THREADS': '',
+                'NUMEXPR_MAX_THREADS': '8',
+            },
+            {
+                'OPENBLAS_NUM_THREADS': '1',
+                'OMP_NUM_THREADS': '',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '8',
+            },
+            id='omp-empty-and-numexpr-max-override',
+        ),
+        pytest.param(
+            {'OMP_NUM_THREADS': '   '},
+            {
+                'OPENBLAS_NUM_THREADS': '1',
+                'OMP_NUM_THREADS': '   ',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='omp-whitespace-does-not-disable-caps',
+        ),
+        pytest.param(
+            {'GOTO_NUM_THREADS': ''},
+            {
+                'GOTO_NUM_THREADS': '',
+                'OPENBLAS_NUM_THREADS': '1',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='goto-empty-does-not-disable-openblas-cap',
+        ),
+        pytest.param(
+            {'GOTO_NUM_THREADS': '   '},
+            {
+                'GOTO_NUM_THREADS': '   ',
+                'OPENBLAS_NUM_THREADS': '1',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='goto-whitespace-does-not-disable-openblas-cap',
+        ),
+        pytest.param(
+            {'NUMEXPR_NUM_THREADS': ''},
+            {
+                'OPENBLAS_NUM_THREADS': '1',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='numexpr-empty-falls-back-max-to-default',
+        ),
+        pytest.param(
+            {'NUMEXPR_NUM_THREADS': '   '},
+            {
+                'OPENBLAS_NUM_THREADS': '1',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '   ',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='numexpr-whitespace-falls-back-max-to-default',
+        ),
+    ],
+)
+def test_set_default_blas_thread_env_vars_preserves_overrides(
+        initial_env, expected_env):
+    """Explicit and fallback overrides are preserved without shadowing."""
+    env = dict(initial_env)
+    server_constants.set_default_blas_thread_env_vars(env)
+    assert env == expected_env
+    # Calling repeatedly across server launcher -> server __main__ ->
+    # executor.start must be idempotent.
+    server_constants.set_default_blas_thread_env_vars(env)
+    assert env == expected_env
+    server_constants.set_default_blas_thread_env_vars(env)
+    assert env == expected_env
+
+
+def test_set_default_blas_thread_env_vars_contextual_environ():
+    """Works with ContextualEnviron (MutableMapping[str, str])."""
+    env = context.ContextualEnviron({})
+    server_constants.set_default_blas_thread_env_vars(env)
+    assert dict(env) == {var: '1' for var in _BLAS_THREAD_ENV_VARS}
+
+
+def _probe_numpy_blas_threads(initial_env: dict, apply_defaults: bool) -> dict:
+    """Runs numpy SVD in a fresh subprocess and reports BLAS thread counts."""
+    probe_code = textwrap.dedent("""\
+        import ctypes
+        import json
+        import os
+
+        import numpy as np
+
+        def _get_openblas_info():
+            libs = set()
+            try:
+                with open('/proc/self/maps', encoding='utf-8') as f:
+                    for line in f:
+                        parts = line.split(None, 5)
+                        if len(parts) < 6:
+                            continue
+                        path = parts[5].strip()
+                        if path.endswith(' (deleted)'):
+                            continue
+                        if 'openblas' in path.lower() and '.so' in path:
+                            libs.add(path)
+            except OSError:
+                return None, None
+            for libpath in sorted(libs):
+                try:
+                    lib = ctypes.CDLL(libpath)
+                except OSError:
+                    continue
+                num_threads = None
+                for sym in (
+                    'openblas_get_num_threads',
+                    'openblas_get_num_threads64_',
+                    'scipy_openblas_get_num_threads',
+                    'scipy_openblas_get_num_threads64_',
+                ):
+                    fn = getattr(lib, sym, None)
+                    if fn is not None:
+                        fn.restype = ctypes.c_int
+                        num_threads = int(fn())
+                        break
+                if num_threads is None:
+                    continue
+                parallel = None
+                for sym in (
+                    'openblas_get_parallel',
+                    'openblas_get_parallel64_',
+                    'scipy_openblas_get_parallel',
+                    'scipy_openblas_get_parallel64_',
+                ):
+                    fn = getattr(lib, sym, None)
+                    if fn is not None:
+                        fn.restype = ctypes.c_int
+                        parallel = int(fn())
+                        break
+                return num_threads, parallel
+            return None, None
+
+        np.linalg.svd(np.ones((128, 128)))
+        openblas_threads, openblas_parallel = _get_openblas_info()
+        print(json.dumps({
+            'openblas_threads': openblas_threads,
+            'openblas_parallel': openblas_parallel,
+            'env': {
+                k: os.environ.get(k)
+                for k in (
+                    'OPENBLAS_NUM_THREADS',
+                    'GOTO_NUM_THREADS',
+                    'OMP_NUM_THREADS',
+                    'MKL_NUM_THREADS',
+                    'NUMEXPR_NUM_THREADS',
+                    'NUMEXPR_MAX_THREADS',
+                )
+            },
+        }))
+    """)
+    env = os.environ.copy()
+    for var in _ALL_BLAS_THREAD_ENV_VARS:
+        env.pop(var, None)
+    env.update(initial_env)
+    if apply_defaults:
+        server_constants.set_default_blas_thread_env_vars(env)
+    output = subprocess.check_output([sys.executable, '-c', probe_code],
+                                     env=env,
+                                     text=True,
+                                     timeout=30)
+    return json.loads(output.strip().splitlines()[-1])
+
+
+@pytest.mark.parametrize(
+    'initial_env,expected_env',
+    [
+        pytest.param(
+            {},
+            {
+                **{var: '1' for var in _BLAS_THREAD_ENV_VARS},
+                'GOTO_NUM_THREADS': None,
+            },
+            id='unset',
+        ),
+        pytest.param(
+            {'OMP_NUM_THREADS': ''},
+            {
+                'OPENBLAS_NUM_THREADS': '1',
+                'GOTO_NUM_THREADS': None,
+                'OMP_NUM_THREADS': '',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='omp-empty',
+        ),
+        pytest.param(
+            {'GOTO_NUM_THREADS': ''},
+            {
+                'OPENBLAS_NUM_THREADS': '1',
+                'GOTO_NUM_THREADS': '',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='goto-empty',
+        ),
+    ],
+)
+def test_set_default_blas_thread_env_vars_caps_effective_openblas_pool(
+        initial_env, expected_env):
+    """Unset or empty fallback overrides still cap OpenBLAS to one thread."""
+    uncapped = _probe_numpy_blas_threads(initial_env, apply_defaults=False)
+    capped = _probe_numpy_blas_threads(initial_env, apply_defaults=True)
+
+    assert capped['env'] == expected_env
+    if uncapped['openblas_threads'] is not None:
+        is_omp_empty = ('OMP_NUM_THREADS' in initial_env and
+                        not initial_env['OMP_NUM_THREADS'].strip())
+        # OpenBLAS built with OpenMP (openblas_parallel == 2) ignores
+        # OPENBLAS_NUM_THREADS and uses omp_get_max_threads(), while setdefault
+        # intentionally preserves an explicit empty OMP_NUM_THREADS=''.
+        check_pool = (uncapped['openblas_parallel'] in (0, 1)
+                      if is_omp_empty else True)
+        if check_pool:
+            assert capped['openblas_threads'] == 1
+            if uncapped['openblas_threads'] > 1:
+                assert capped['openblas_threads'] < uncapped['openblas_threads']
+
+
+@pytest.mark.parametrize(
+    'override_env,expected_env',
+    [
+        pytest.param(
+            {'OMP_NUM_THREADS': '2'},
+            {
+                'OPENBLAS_NUM_THREADS': None,
+                'GOTO_NUM_THREADS': None,
+                'OMP_NUM_THREADS': '2',
+                'MKL_NUM_THREADS': None,
+                'NUMEXPR_NUM_THREADS': None,
+                'NUMEXPR_MAX_THREADS': None,
+            },
+            id='omp-fallback',
+        ),
+        pytest.param(
+            {'GOTO_NUM_THREADS': '2'},
+            {
+                'OPENBLAS_NUM_THREADS': None,
+                'GOTO_NUM_THREADS': '2',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '1',
+            },
+            id='goto-fallback',
+        ),
+    ],
+)
+def test_set_default_blas_thread_env_vars_preserves_effective_openblas_pool(
+        override_env, expected_env):
+    """OMP_NUM_THREADS / GOTO_NUM_THREADS overrides stay effective in OpenBLAS."""
+    baseline = _probe_numpy_blas_threads(override_env, apply_defaults=False)
+    with_defaults = _probe_numpy_blas_threads(override_env, apply_defaults=True)
+
+    assert with_defaults['env'] == expected_env
+
+    if baseline['openblas_threads'] is not None:
+        is_goto_only = ('GOTO_NUM_THREADS' in override_env and
+                        'OMP_NUM_THREADS' not in override_env)
+        # OpenBLAS built with OpenMP (openblas_parallel == 2) ignores
+        # GOTO_NUM_THREADS and reads OMP_NUM_THREADS instead; only assert the
+        # effective GOTO_NUM_THREADS pool on pthread OpenBLAS (parallel == 1).
+        check_pool = (baseline['openblas_parallel'] == 1
+                      if is_goto_only else True)
+        if check_pool and baseline['openblas_threads'] > 1:
+            assert (with_defaults['openblas_threads'] ==
+                    baseline['openblas_threads'])
+
+
+@pytest.mark.parametrize(
+    'initial_env,expected_env,expected_nthreads,expected_max_threads',
+    [
+        pytest.param(
+            {'OMP_NUM_THREADS': '4,2'},
+            {
+                'OPENBLAS_NUM_THREADS': None,
+                'GOTO_NUM_THREADS': None,
+                'OMP_NUM_THREADS': '4,2',
+                'MKL_NUM_THREADS': None,
+                'NUMEXPR_NUM_THREADS': '4',
+                'NUMEXPR_MAX_THREADS': '4',
+            },
+            4,
+            4,
+            id='nested-omp-only',
+        ),
+        pytest.param(
+            {
+                'OMP_NUM_THREADS': '4,2',
+                'NUMEXPR_MAX_THREADS': '2',
+            },
+            {
+                'OPENBLAS_NUM_THREADS': None,
+                'GOTO_NUM_THREADS': None,
+                'OMP_NUM_THREADS': '4,2',
+                'MKL_NUM_THREADS': None,
+                'NUMEXPR_NUM_THREADS': '2',
+                'NUMEXPR_MAX_THREADS': '2',
+            },
+            2,
+            2,
+            id='nested-omp-clamped-by-max',
+        ),
+        pytest.param(
+            {
+                'OMP_NUM_THREADS': '4,2',
+                'NUMEXPR_MAX_THREADS': '8',
+            },
+            {
+                'OPENBLAS_NUM_THREADS': None,
+                'GOTO_NUM_THREADS': None,
+                'OMP_NUM_THREADS': '4,2',
+                'MKL_NUM_THREADS': None,
+                'NUMEXPR_NUM_THREADS': '4',
+                'NUMEXPR_MAX_THREADS': '8',
+            },
+            4,
+            8,
+            id='nested-omp-higher-max-preserved',
+        ),
+    ],
+)
+def test_set_default_blas_thread_env_vars_nested_omp_numexpr_subprocess(
+        initial_env, expected_env, expected_nthreads, expected_max_threads):
+    """Nested OMP_NUM_THREADS derives scalar NumExpr env vars for subprocesses.
+
+    When numexpr is installed, importing numexpr in a fresh subprocess with
+    OMP_NUM_THREADS='4,2' succeeds without ValueError and uses the derived
+    scalar thread count. When numexpr is not installed, still verifies the
+    resulting subprocess environment variables.
+    """
+    has_numexpr = importlib.util.find_spec('numexpr') is not None
+    probe_code = textwrap.dedent("""\
+        import importlib.util
+        import json
+        import os
+
+        result = {
+            'env': {
+                k: os.environ.get(k)
+                for k in (
+                    'OPENBLAS_NUM_THREADS',
+                    'GOTO_NUM_THREADS',
+                    'OMP_NUM_THREADS',
+                    'MKL_NUM_THREADS',
+                    'NUMEXPR_NUM_THREADS',
+                    'NUMEXPR_MAX_THREADS',
+                )
+            },
+            'numexpr_nthreads': None,
+            'numexpr_max_threads': None,
+        }
+        if importlib.util.find_spec('numexpr') is not None:
+            import numexpr
+            result['numexpr_nthreads'] = numexpr.nthreads
+            result['numexpr_max_threads'] = numexpr.MAX_THREADS
+        print(json.dumps(result))
+    """)
+    env = os.environ.copy()
+    for var in _ALL_BLAS_THREAD_ENV_VARS:
+        env.pop(var, None)
+    env.update(initial_env)
+    server_constants.set_default_blas_thread_env_vars(env)
+
+    proc = subprocess.run([sys.executable, '-c', probe_code],
+                          env=env,
+                          capture_output=True,
+                          text=True,
+                          timeout=30,
+                          check=True)
+    probed = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert probed['env'] == expected_env
+    if has_numexpr:
+        assert probed['numexpr_nthreads'] == expected_nthreads
+        assert probed['numexpr_max_threads'] == expected_max_threads
+        assert 'NUMEXPR_MAX_THREADS' not in proc.stderr
+
+
+@pytest.mark.parametrize(
+    'initial_env,expected_env',
+    [
+        pytest.param(
+            {},
+            {
+                **{var: '1' for var in _BLAS_THREAD_ENV_VARS},
+                'GOTO_NUM_THREADS': None,
+            },
+            id='defaults',
+        ),
+        pytest.param(
+            {
+                'OPENBLAS_NUM_THREADS': '4',
+                'NUMEXPR_NUM_THREADS': '3',
+            },
+            {
+                'OPENBLAS_NUM_THREADS': '4',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '3',
+                'NUMEXPR_MAX_THREADS': '3',
+                'GOTO_NUM_THREADS': None,
+            },
+            id='overrides',
+        ),
+        pytest.param(
+            {'OMP_NUM_THREADS': '4'},
+            {
+                'OPENBLAS_NUM_THREADS': None,
+                'OMP_NUM_THREADS': '4',
+                'MKL_NUM_THREADS': None,
+                'NUMEXPR_NUM_THREADS': None,
+                'NUMEXPR_MAX_THREADS': None,
+                'GOTO_NUM_THREADS': None,
+            },
+            id='omp-fallback',
+        ),
+        pytest.param(
+            {'GOTO_NUM_THREADS': '4'},
+            {
+                'OPENBLAS_NUM_THREADS': None,
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '1',
+                'GOTO_NUM_THREADS': '4',
+            },
+            id='goto-fallback',
+        ),
+    ],
+)
+def test_start_api_server_sets_blas_thread_defaults_background(
+        monkeypatch, initial_env, expected_env):
+    """Background _start_api_server caps server_env without mutating caller."""
+    _isolate_server_url(monkeypatch)
+    monkeypatch.delenv('SKYPILOT_DISABLE_LOCAL_API_SERVER', raising=False)
+    for var in _ALL_BLAS_THREAD_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    for var, value in initial_env.items():
+        monkeypatch.setenv(var, value)
+    expected_caller_env = {
+        var: os.environ.get(var) for var in _ALL_BLAS_THREAD_ENV_VARS
+    }
+
+    proc = mock.Mock()
+    proc.poll.return_value = None
+    status_info = mock.Mock(version='1.0.0')
+    captured_popen_env = {}
+
+    def _fake_popen(*args, **kwargs):
+        del args
+        captured_popen_env.update(kwargs['env'])
+        return proc
+
+    monkeypatch.setattr(common, 'is_api_server_local', lambda *a, **k: True)
+    monkeypatch.setattr(common.subprocess, 'Popen', _fake_popen)
+    monkeypatch.setattr(common.os, 'makedirs', lambda *a, **k: None)
+    monkeypatch.setattr(common.common_utils, 'get_mem_size_gb', lambda: 16.0)
+    monkeypatch.setattr(common, 'get_api_server_status',
+                        lambda url: status_info)
+    monkeypatch.setattr(
+        common, 'check_server_healthy',
+        mock.Mock(return_value=(ApiServerStatus.HEALTHY, status_info)))
+
+    with mock.patch('builtins.open', mock.mock_open()):
+        common._start_api_server(deploy=False,
+                                 host='127.0.0.1',
+                                 foreground=False)
+
+    assert {
+        var: captured_popen_env.get(var) for var in _ALL_BLAS_THREAD_ENV_VARS
+    } == expected_env
+    # The caller's (CLI/SDK) os.environ must remain untouched.
+    assert {var: os.environ.get(var) for var in _ALL_BLAS_THREAD_ENV_VARS
+           } == expected_caller_env
+
+
+@pytest.mark.parametrize(
+    'initial_env,expected_env',
+    [
+        pytest.param(
+            {},
+            {
+                **{var: '1' for var in _BLAS_THREAD_ENV_VARS},
+                'GOTO_NUM_THREADS': None,
+            },
+            id='defaults',
+        ),
+        pytest.param(
+            {
+                'OPENBLAS_NUM_THREADS': '4',
+                'NUMEXPR_NUM_THREADS': '3',
+            },
+            {
+                'OPENBLAS_NUM_THREADS': '4',
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '3',
+                'NUMEXPR_MAX_THREADS': '3',
+                'GOTO_NUM_THREADS': None,
+            },
+            id='overrides',
+        ),
+        pytest.param(
+            {'OMP_NUM_THREADS': '4'},
+            {
+                'OPENBLAS_NUM_THREADS': None,
+                'OMP_NUM_THREADS': '4',
+                'MKL_NUM_THREADS': None,
+                'NUMEXPR_NUM_THREADS': None,
+                'NUMEXPR_MAX_THREADS': None,
+                'GOTO_NUM_THREADS': None,
+            },
+            id='omp-fallback',
+        ),
+        pytest.param(
+            {'GOTO_NUM_THREADS': '4'},
+            {
+                'OPENBLAS_NUM_THREADS': None,
+                'OMP_NUM_THREADS': '1',
+                'MKL_NUM_THREADS': '1',
+                'NUMEXPR_NUM_THREADS': '1',
+                'NUMEXPR_MAX_THREADS': '1',
+                'GOTO_NUM_THREADS': '4',
+            },
+            id='goto-fallback',
+        ),
+    ],
+)
+def test_start_api_server_sets_blas_thread_defaults_foreground(
+        monkeypatch, initial_env, expected_env):
+    """Foreground _start_api_server caps os.environ before os.execvp."""
+    _isolate_server_url(monkeypatch)
+    monkeypatch.delenv('SKYPILOT_DISABLE_LOCAL_API_SERVER', raising=False)
+    for var in _ALL_BLAS_THREAD_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    for var, value in initial_env.items():
+        monkeypatch.setenv(var, value)
+
+    monkeypatch.setattr(common, 'is_api_server_local', lambda *a, **k: True)
+    monkeypatch.setattr(common.common_utils, 'get_mem_size_gb', lambda: 16.0)
+
+    class _Exec(Exception):
+        pass
+
+    captured_exec_env = {}
+
+    def _execvp(*args):
+        del args
+        captured_exec_env.update(os.environ)
+        raise _Exec()
+
+    monkeypatch.setattr(common.os, 'execvp', _execvp)
+
+    with mock.patch.dict(os.environ):
+        with pytest.raises(_Exec):
+            common._start_api_server(deploy=False,
+                                     host='127.0.0.1',
+                                     foreground=True)
+
+    assert {
+        var: captured_exec_env.get(var) for var in _ALL_BLAS_THREAD_ENV_VARS
+    } == expected_env

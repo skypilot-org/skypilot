@@ -2797,6 +2797,24 @@ def test_init_internal_auth_runs_before_anything_is_spawned():
     assert init < source.index('skyuvicorn.run(')
 
 
+def test_blas_thread_cap_runs_before_anything_is_spawned():
+    """BLAS/OpenMP/NumExpr thread caps must run at the top of __main__ before
+    uvicorn, plugins, refresh daemons, clean env snapshot or executor workers
+    are imported or spawned."""
+    source = pathlib.Path(server.__file__).read_text(encoding='utf-8')
+    main_block = source[source.index("if __name__ == '__main__':"):]
+    cap = main_block.index(
+        'server_constants.set_default_blas_thread_env_vars(os.environ)')
+    assert cap < main_block.index('import uvicorn')
+    assert cap < main_block.index(
+        'plugins.ExtensionContext(context=plugins.PluginContext.MAIN)')
+    assert cap < main_block.index(
+        'managed_job_refresh_thread.start_managed_job_refresh_daemon()')
+    assert cap < main_block.index('clean_env_module.capture_clean_server_env()')
+    assert cap < main_block.index('executor.start(config)')
+    assert cap < main_block.index('skyuvicorn.run(')
+
+
 def _basic_auth_request(host, headers=None):
     request = mock.Mock(spec=fastapi.Request)
     request.client = mock.Mock()

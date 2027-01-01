@@ -2363,6 +2363,10 @@ def start(
         A tuple of the queue server process and the list of request worker
         threads.
     """
+    # Cap BLAS/OpenMP/NumExpr thread pools before spawning queue or executor
+    # worker processes (also covers callers invoking executor.start directly).
+    server_constants.set_default_blas_thread_env_vars(os.environ)
+
     global _queue_factory
     factory = queue_base.get_queue_backend_factory()
     # Use specified factory if any, and fallback to default impl
