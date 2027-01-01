@@ -6378,6 +6378,35 @@ def _make_pod(*,
             message=message))
 
 
+@pytest.mark.parametrize('requests,cpus,memory', [
+    (dict(cpu='250m', memory='1536Mi'), '0.25', '1.5'),
+    (dict(cpu='500m', memory='512Mi'), '0.5', '0.5'),
+    (dict(cpu='2', memory='4Gi'), '2', '4'),
+    (dict(memory='1100M'), None, str(1100 * 10**6 / 2**30)),
+    (dict(memory='1100Mi'), None, str(1100 / 1024)),
+    (dict(memory='1e9'), None, str(10**9 / 2**30)),
+    (dict(memory='1Gi'), None, '1'),
+    (dict(cpu='1'), '1', None),
+    (dict(cpu='0', memory='0'), None, None),
+    (None, None, None),
+])
+def test_process_skypilot_pods_resource_requests(requests, cpus, memory):
+    pod = _make_pod(phase='Running')
+    pod.metadata.labels = {'skypilot-cluster-name': 'cluster-1234'}
+    container = kubernetes.client.V1Container(
+        name=k8s_constants.RAY_NODE_CONTAINER_NAME,
+        resources=kubernetes.client.V1ResourceRequirements(requests=requests))
+    pod.spec = kubernetes.client.V1PodSpec(containers=[container])
+
+    with patch.object(utils,
+                      'get_gpu_resource_key',
+                      return_value='nvidia.com/gpu'):
+        clusters, _, _ = utils.process_skypilot_pods([pod])
+
+    assert clusters[0].resources.cpus == cpus
+    assert clusters[0].resources.memory == memory
+
+
 def test_get_condensed_pod_reason_oomkilled():
     pod = _make_pod(phase='Failed',
                     container_statuses=[
