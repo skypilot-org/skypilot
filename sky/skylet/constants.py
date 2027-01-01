@@ -761,6 +761,8 @@ SKIPPED_CLIENT_OVERRIDE_KEYS: List[Tuple[str, ...]] = [
     # Opt-in for the deprecated managed-job `event_callback`; set by the API
     # server's administrator, not by clients.
     ('jobs', 'allow_event_callback'),
+    # Only the server chooses where the controller may retain Workloads.
+    ('jobs', 'kueue_workload_retention'),
     # Permits specific escalation fields in task-supplied pod_config
     # (runAsUser: 0, hostPath prefixes, extra capabilities, ...), which the
     # task-config validation rejects by default. Opting a context in is the
