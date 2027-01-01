@@ -193,6 +193,9 @@ def run_instances(
         region,
         [ssh_key_id],
         instance_quantity=to_start_count,
+        limit_price=float(
+            config.provider_config.get('limit_price',
+                                       utils.DEFAULT_LIMIT_PRICE)),
     )
     logger.debug(
         f'Submitted bid {bid_id}, created {len(created_instance_ids)} instances'

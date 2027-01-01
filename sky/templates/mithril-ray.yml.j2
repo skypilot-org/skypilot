@@ -13,6 +13,7 @@ provider:
   region: "{{region}}"
   profile: "{{mithril_profile}}"
   project_id: "{{mithril_project_id}}"
+  limit_price: {{mithril_limit_price}}
   # Ray's autoscaler periodically checks if workers' launch config hash
   # matches the current YAML. On mismatch (e.g. after re-provision) it
   # terminates the "stale" worker and tries to replace it, leaking VMs.
