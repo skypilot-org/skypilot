@@ -63,6 +63,15 @@ def test_filters_apply_to_each_gpu_type():
     assert _list(nodes, quantity_filter=3)[1] == {'A100': 4}
 
 
+def test_same_gpu_name_twice_on_node():
+    """Capacity is summed, but one request cannot span two GRES types."""
+    nodes = [_node('n1', [_gpu('A100', 1, 1), _gpu('A100', 2, 1)])]
+    counts, total, free = _list(nodes)
+    assert set(counts['A100']) == {1, 2}
+    assert total == {'A100': 3}
+    assert free == {'A100': 2}
+
+
 def test_cpu_only_cluster():
     counts, total, _ = _list([_node('n1', [])])
     assert not counts

@@ -1296,19 +1296,14 @@ def _build_slurm_node_info_list(
             free_by_type = _get_free_gpus_by_type(gpu_counts, allocated_by_type,
                                                   allocated_gpus)
 
-        # Different raw types can share a canonical name, so merge them.
-        gpus_by_name: Dict[str, Dict[str, Any]] = {}
-        for raw_type, count in gpu_counts.items():
-            gpu_name = ('GPU' if raw_type is None else
-                        canonicalize_raw_gpu_name(raw_type))
-            gpu = gpus_by_name.setdefault(gpu_name, {
-                'gpu_type': gpu_name,
-                'total_gpus': 0,
-                'free_gpus': 0,
-            })
-            gpu['total_gpus'] += count
-            gpu['free_gpus'] += free_by_type[raw_type]
-        gpus = list(gpus_by_name.values())
+        # Different raw types can share a canonical name. Keep them separate,
+        # because a typed request can only use GPUs of a single raw type.
+        gpus = [{
+            'gpu_type': ('GPU' if raw_type is None else
+                         canonicalize_raw_gpu_name(raw_type)),
+            'total_gpus': count,
+            'free_gpus': free_by_type[raw_type],
+        } for raw_type, count in gpu_counts.items()]
 
         # CPU/memory allocation + sampled usage from scontrol. All of
         # these are None when scontrol was unavailable or reported N/A
@@ -1420,8 +1415,10 @@ def slurm_node_info(
             cpu_load / free_memory_gb (slurmd-sampled usage) — the
             enrichment fields are None when scontrol is unavailable or
             reports N/A. gpus has one dictionary (gpu_type, total_gpus,
-            free_gpus) per GPU type on the node, while the top-level
-            gpu_type, total_gpus and free_gpus cover the first type only.
+            free_gpus) per GRES GPU type on the node, so a gpu_type can
+            repeat if several GRES types share a canonical name. The
+            top-level gpu_type, total_gpus and free_gpus cover the first
+            type only.
 
     Raises:
         exceptions.CommandError: If a single cluster is explicitly requested

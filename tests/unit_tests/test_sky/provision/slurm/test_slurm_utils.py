@@ -680,7 +680,7 @@ class TestGetSlurmNodeInfoList:
                                           jobs_gres={'node1': jobs})
         assert gpus == {'A100': (4, a100_free), 'T4': (2, t4_free)}
 
-    def test_types_with_same_canonical_name_are_merged(self, monkeypatch):
+    def test_types_with_same_canonical_name_stay_separate(self, monkeypatch):
         node = self._make_sinfo_node('idle')._replace(
             gres='gpu:nvidia_a100_pcie_40gb:1,gpu:a100:2')
         self._patch(monkeypatch, _FakeSlurmClient(node_infos=[node]))
@@ -689,8 +689,12 @@ class TestGetSlurmNodeInfoList:
 
         assert result[0]['gpus'] == [{
             'gpu_type': 'A100',
-            'total_gpus': 3,
-            'free_gpus': 3
+            'total_gpus': 1,
+            'free_gpus': 1
+        }, {
+            'gpu_type': 'A100',
+            'total_gpus': 2,
+            'free_gpus': 2
         }]
 
 

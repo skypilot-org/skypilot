@@ -1507,7 +1507,9 @@ Gets the resource information for all nodes in the Slurm cluster.
 **Request Returns:**
     List[Dict[str, Any]]: A list of dictionaries, each containing info
         for a single Slurm node (node_name, partition, node_state,
-        gpu_type, total_gpus, free_gpus, vcpu_count, memory_gb).
+        gpu_type, total_gpus, free_gpus, gpus, vcpu_count, memory_gb).
+        gpus lists every GPU type on the node; the top-level gpu_type,
+        total_gpus and free_gpus cover the first type only.
 
 ### `sky.ssh_down`
 
