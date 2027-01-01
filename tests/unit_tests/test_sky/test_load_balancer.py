@@ -2,6 +2,7 @@
 import asyncio
 from unittest import mock
 
+import fastapi
 import httpx
 import pytest
 
@@ -17,6 +18,17 @@ def _make_request():
     request.headers.raw = []
     request.body = mock.AsyncMock(return_value=b'')
     return request
+
+
+def _make_post_request(*messages):
+    scope = {
+        'type': 'http',
+        'method': 'POST',
+        'path': '/',
+        'query_string': b'',
+        'headers': [],
+    }
+    return fastapi.Request(scope, receive=mock.AsyncMock(side_effect=messages))
 
 
 def _make_load_balancer():
@@ -231,6 +243,51 @@ async def test_client_disconnect_before_streaming_releases_load_accounting(
 
     assert lb._load_balancing_policy.load_map.get(replica_url) == 0
     proxy_response.aclose.assert_awaited_once()
+
+
+@pytest.mark.parametrize('missing_client', [False, True],
+                         ids=['no-replica', 'missing-client'])
+@pytest.mark.asyncio
+async def test_proxy_retry_preserves_unread_body(missing_client):
+    lb = _make_load_balancer()
+    replica_url = 'http://replica'
+    policy = lb._load_balancing_policy
+    if missing_client:
+        policy.set_ready_replicas([replica_url])
+
+    async def make_replica_ready(_):
+        policy.set_ready_replicas([replica_url])
+        _configure_multi_replica_clients(lb, [replica_url], None)
+
+    # The first chunk is already available when the first attempt fails.
+    first = {'type': 'http.request', 'body': b'hello ', 'more_body': True}
+    last = {'type': 'http.request', 'body': b'world'}
+    request = _make_post_request(first, last)
+
+    with mock.patch.object(load_balancer.asyncio,
+                           'sleep',
+                           side_effect=make_replica_ready):
+        response = await lb._proxy_with_retries(request)
+    await _run_response_with_client_disconnect(response, '2.3')
+
+    client = lb._client_pool[replica_url]
+    assert client.build_request.call_args.kwargs['content'] == b'hello world'
+
+
+@pytest.mark.asyncio
+async def test_disconnect_while_reading_body_releases_load():
+    lb = _make_load_balancer()
+    replica_url = 'http://replica'
+    lb._load_balancing_policy.set_ready_replicas([replica_url])
+    clients, _ = _configure_multi_replica_clients(lb, [replica_url], None)
+    first = {'type': 'http.request', 'body': b'partial', 'more_body': True}
+    request = _make_post_request(first, {'type': 'http.disconnect'})
+
+    response = await lb._proxy_with_retries(request)
+
+    assert response.status_code == 499
+    clients[replica_url].send.assert_not_awaited()
+    assert lb._load_balancing_policy.load_map[replica_url] == 0
 
 
 @pytest.mark.parametrize('spec_version', ['2.3', '2.4'])

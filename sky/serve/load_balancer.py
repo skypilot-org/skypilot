@@ -10,6 +10,7 @@ from typing import Awaitable, Callable, Dict, List, Optional, Union
 import aiohttp
 import fastapi
 import httpx
+from starlette.requests import ClientDisconnect
 import uvicorn
 
 from sky import sky_logging
@@ -241,6 +242,8 @@ class SkyServeLoadBalancer:
             # Transfer release ownership to the streaming response.
             release_load = None
             return response
+        except ClientDisconnect:
+            return fastapi.responses.Response(status_code=499)
         except (httpx.RequestError, httpx.HTTPStatusError) as e:
             logger.error(f'Error when proxy request to {url}: '
                          f'{common_utils.format_exception(e)}'
@@ -281,9 +284,11 @@ class SkyServeLoadBalancer:
                     ready_replica_url, request)
             if not isinstance(response_or_exception, Exception):
                 return response_or_exception
-            # When the user aborts the request during streaming, the request
-            # will be disconnected. We do not need to retry for this case.
-            if await request.is_disconnected():
+            # Starlette's is_disconnected() can consume a pending body chunk.
+            # Only probe after an HTTPX failure, when request.body() has
+            # cached the payload. A missing replica or client leaves it unread.
+            if (isinstance(response_or_exception, httpx.HTTPError) and
+                    await request.is_disconnected()):
                 # 499 means a client terminates the connection
                 # before the server is able to respond.
                 return fastapi.responses.Response(status_code=499)
