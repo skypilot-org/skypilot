@@ -9,6 +9,7 @@ from pathlib import Path
 import shlex
 from typing import Any, Dict, List, Optional
 
+from sky import exceptions
 from sky import sky_logging
 from sky.adaptors import vast
 
@@ -16,8 +17,26 @@ logger = sky_logging.init_logger(__name__)
 
 
 def list_instances() -> Dict[str, Dict[str, Any]]:
-    """Lists instances associated with API key."""
+    """Lists instances associated with API key.
+
+    Raises:
+        exceptions.ClusterStatusFetchingError: if the Vast SDK does not return
+            a list of instances.
+    """
     instances = vast.vast().show_instances()
+    # Anything but a list means the SDK could not read the account's
+    # instances, not that it has none. vastai-sdk releases before 1.1.0 call
+    # the deprecated /api/v0/instances/ endpoint and return '' (#10517).
+    # Reading that as an empty account hides every running instance: launches
+    # wait forever for the instance they just created, status refreshes treat
+    # live clusters as terminated, and SkyServe keeps launching replicas.
+    if not isinstance(instances, list):
+        raise exceptions.ClusterStatusFetchingError(
+            'Failed to list Vast instances: the Vast SDK returned '
+            f'{type(instances).__name__} {str(instances)[:200]!r} instead of '
+            'a list. Vast deprecated the instance listing that vastai-sdk '
+            'releases before 1.1.0 use. Upgrade it with: '
+            'pip install -U "vastai-sdk>=1.1.0" (needs Python 3.10+).')
 
     instance_dict: Dict[str, Dict[str, Any]] = {}
     for instance in instances:
