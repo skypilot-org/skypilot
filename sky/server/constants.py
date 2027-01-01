@@ -11,7 +11,7 @@ from sky.skylet import runtime_utils
 # based on version info is needed.
 # For more details and code guidelines, refer to:
 # https://docs.skypilot.co/en/latest/developers/CONTRIBUTING.html#backward-compatibility-guidelines
-API_VERSION = 77  # realtime GPU availability: parent and fraction fields
+API_VERSION = 78  # Runcrate cloud provider
 
 # The minimum peer API version that the code should still work with.
 # Notes (dev):
@@ -110,6 +110,12 @@ MIN_VOLUME_NO_CLEANUP_API_VERSION = 70
 # RealtimeGpuAvailability. An older client builds the namedtuple from exactly
 # four fields, so the server sends it only those.
 MIN_REALTIME_GPU_PARENT_API_VERSION = 77
+
+# Minimum client API version that includes the sky.clouds.runcrate module.
+# Older clients cannot unpickle handles referencing Runcrate, so status
+# responses omit the handle for Runcrate clusters when talking to older
+# clients.
+MIN_RUNCRATE_API_VERSION = 78
 
 # Servers >= this version omit the bulky pickled `handle` from each replica
 # in serve/pool status responses, shipping pre-computed `infra` /

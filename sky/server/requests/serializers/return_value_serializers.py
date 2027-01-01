@@ -7,6 +7,8 @@ The existing encoders.py handles object -> dict conversion at set_return_value()
 time. This module handles dict -> JSON string serialization at encode() time,
 with version-aware field filtering for backward compatibility.
 """
+import base64
+import binascii
 from typing import Any, Callable, Dict, List
 
 import orjson
@@ -86,13 +88,49 @@ def _needs_autostopping_compat() -> bool:
     return remote_api_version is not None and remote_api_version < 29
 
 
+def _needs_runcrate_compat() -> bool:
+    """Check if the client predates Runcrate cloud support."""
+    remote_api_version = versions.get_remote_api_version()
+    return (remote_api_version is not None and
+            remote_api_version < server_constants.MIN_RUNCRATE_API_VERSION)
+
+
+def _is_runcrate_pickled(encoded_blob: Any) -> bool:
+    """Returns True if a pickled blob references sky.clouds.runcrate."""
+    if not isinstance(encoded_blob, str):
+        return False
+    try:
+        raw = base64.b64decode(encoded_blob, validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    return b'sky.clouds.runcrate' in raw
+
+
+def _strip_runcrate_handle(encoded_handle: Any) -> Any:
+    """Returns None if a pickled handle references sky.clouds.runcrate."""
+    if _is_runcrate_pickled(encoded_handle):
+        return None
+    return encoded_handle
+
+
 @register_serializer('status')
 def serialize_status(return_value: Any) -> str:
-    """Serialize cluster status with AUTOSTOPPING compat for old clients."""
-    if return_value is not None and _needs_autostopping_compat():
-        for cluster in return_value:
-            if cluster['status'] == 'AUTOSTOPPING':
-                cluster['status'] = 'INIT'
+    """Serialize cluster status with backward compat for old clients."""
+    if return_value is not None:
+        autostopping_compat = _needs_autostopping_compat()
+        runcrate_compat = _needs_runcrate_compat()
+        if autostopping_compat or runcrate_compat:
+            serialized = []
+            for cluster in return_value:
+                cluster_copy = dict(cluster)
+                if (autostopping_compat and
+                        cluster_copy.get('status') == 'AUTOSTOPPING'):
+                    cluster_copy['status'] = 'INIT'
+                if runcrate_compat and 'handle' in cluster_copy:
+                    cluster_copy['handle'] = _strip_runcrate_handle(
+                        cluster_copy['handle'])
+                serialized.append(cluster_copy)
+            return orjson.dumps(serialized).decode('utf-8')
     return orjson.dumps(return_value).decode('utf-8')
 
 
@@ -108,11 +146,22 @@ def serialize_status_kubernetes(return_value: Any) -> str:
 
 @register_serializer('cost_report')
 def serialize_cost_report(return_value: Any) -> str:
-    """Serialize cost report with AUTOSTOPPING compat for old clients."""
-    if return_value is not None and _needs_autostopping_compat():
-        for cluster_report in return_value:
-            if cluster_report['status'] == 'AUTOSTOPPING':
-                cluster_report['status'] = 'INIT'
+    """Serialize cost report with backward compat for old clients."""
+    if return_value is not None:
+        autostopping_compat = _needs_autostopping_compat()
+        runcrate_compat = _needs_runcrate_compat()
+        if autostopping_compat or runcrate_compat:
+            serialized = []
+            for cluster_report in return_value:
+                if (runcrate_compat and
+                        _is_runcrate_pickled(cluster_report.get('resources'))):
+                    continue
+                report_copy = dict(cluster_report)
+                if (autostopping_compat and
+                        report_copy.get('status') == 'AUTOSTOPPING'):
+                    report_copy['status'] = 'INIT'
+                serialized.append(report_copy)
+            return orjson.dumps(serialized).decode('utf-8')
     return orjson.dumps(return_value).decode('utf-8')
 
 
@@ -133,13 +182,29 @@ def serialize_serve_status(return_value: Any) -> str:
     ``record['replica_info'][i]['handle'].external_ips()`` keeps working.
     """
     remote_api_version = versions.get_remote_api_version()
-    if (return_value is not None and remote_api_version is not None and
+    if return_value is not None and remote_api_version is not None:
+        strip_all_handles = (
             remote_api_version >=
-            server_constants.MIN_LAZY_REPLICA_HANDLE_API_VERSION):
-        for service_status in return_value:
-            for replica_info in service_status.get('replica_info', []):
-                if 'handle' in replica_info:
-                    replica_info['handle'] = None
+            server_constants.MIN_LAZY_REPLICA_HANDLE_API_VERSION)
+        strip_runcrate = _needs_runcrate_compat()
+        if strip_all_handles or strip_runcrate:
+            serialized = []
+            for service_status in return_value:
+                service_copy = dict(service_status)
+                if 'replica_info' in service_copy:
+                    replicas = []
+                    for replica_info in service_copy['replica_info']:
+                        replica_copy = dict(replica_info)
+                        if 'handle' in replica_copy:
+                            if strip_all_handles:
+                                replica_copy['handle'] = None
+                            elif strip_runcrate:
+                                replica_copy['handle'] = _strip_runcrate_handle(
+                                    replica_copy['handle'])
+                        replicas.append(replica_copy)
+                    service_copy['replica_info'] = replicas
+                serialized.append(service_copy)
+            return orjson.dumps(serialized).decode('utf-8')
     return orjson.dumps(return_value).decode('utf-8')
 
 

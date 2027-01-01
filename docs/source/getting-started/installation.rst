@@ -2180,6 +2180,25 @@ Verda |community-badge|
 4. Alternatively, you can set the environment variables :code:`VERDA_CLIENT_ID` and :code:`VERDA_CLIENT_SECRET`.
 5. You are all set! Verda Cloud does not require any additional setup or dependencies.
 
+Runcrate |community-badge|
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+`Runcrate <https://www.runcrate.ai>`__ is an AI cloud providing on-demand GPU and CPU virtual machines across multiple regions. To use Runcrate with SkyPilot:
+
+1. Create an API key on the `API keys <https://www.runcrate.ai/dashboard/api-keys>`__ page of the Runcrate dashboard. A key acts in one environment of your workspace.
+2. Save the key to :code:`~/.runcrate/api_key` with owner-only permissions:
+
+.. code-block:: shell
+
+  mkdir -p -m 700 ~/.runcrate
+  (umask 077 && printf '%s\n' "<your_api_key_here>" > ~/.runcrate/api_key)
+
+3. You are all set! Runcrate does not require any additional dependencies.
+
+.. note::
+
+  Runcrate clusters are single-node, and they can be terminated with ``sky down`` (stop and auto-stop/auto-down are not supported). Per-cluster ``ports:`` is not supported because Runcrate firewall rules apply to the entire environment; configure environment firewall rules or per-instance HTTPS links in the Runcrate dashboard or API instead.
+
 
 .. _docker-image:
 
