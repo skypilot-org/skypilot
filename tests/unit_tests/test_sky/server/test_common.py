@@ -1249,6 +1249,43 @@ def test_start_api_server_warns_auth_on_local_only(monkeypatch,
     assert warned == enable_basic_auth
 
 
+@pytest.mark.parametrize('pid,tini,expected_prefix,expect_warning', [
+    (1, '/usr/bin/tini', ['/usr/bin/tini', '--'], False),
+    (1, None, [], True),
+    (42, '/usr/bin/tini', [], False),
+])
+def test_foreground_server_runs_under_init_as_pid1(monkeypatch, pid, tini,
+                                                   expected_prefix,
+                                                   expect_warning):
+    """As PID 1, the server must not be the one inheriting orphans."""
+    _isolate_server_url(monkeypatch)
+    monkeypatch.setattr(common, 'is_api_server_local', lambda *a, **k: True)
+    monkeypatch.setattr(common.common_utils, 'get_mem_size_gb', lambda: 16.0)
+    monkeypatch.setattr(common.os, 'getpid', lambda: pid)
+    monkeypatch.setattr(common.shutil, 'which', lambda _: tini)
+
+    class _Exec(Exception):
+        pass
+
+    mock_execvp = mock.Mock(side_effect=_Exec)
+    monkeypatch.setattr(common.os, 'execvp', mock_execvp)
+
+    # Foreground mode edits os.environ before exec.
+    with mock.patch.dict(os.environ), \
+            mock.patch.object(common, 'logger') as mock_logger:
+        with pytest.raises(_Exec):
+            common._start_api_server(foreground=True)
+
+    file, argv = mock_execvp.call_args.args
+    assert file == argv[0]
+    server_cmd = [sys.executable, *common.API_SERVER_CMD.split()]
+    assert argv[:len(expected_prefix) + len(server_cmd)] == (expected_prefix +
+                                                             server_cmd)
+    warned = any('zombie' in str(call.args[0])
+                 for call in mock_logger.warning.call_args_list)
+    assert warned == expect_warning
+
+
 def test_cookies_get_no_file(monkeypatch):
     """Test getting cookies from local file."""
 
