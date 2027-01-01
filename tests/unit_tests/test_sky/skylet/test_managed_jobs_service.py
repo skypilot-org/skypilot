@@ -776,6 +776,48 @@ class TestCancelJobs:
         assert response.message == "No running job found with name 'b'."
         context_mock.abort.assert_not_called()
 
+    def test_cancel_jobs_by_name_skips_other_users_jobs(self):
+        """Another user's running job named 'b' is left alone: only the
+        caller's job_id2 is cancelled, and the other id is not named."""
+        other_job_id = state.set_job_info_without_job_id(name='b',
+                                                         workspace='ws1',
+                                                         entrypoint='ep5',
+                                                         pool=None,
+                                                         pool_hash=None,
+                                                         user_hash='efgh5678')
+        state.set_pending(other_job_id,
+                          task_id=0,
+                          task_name='task0',
+                          resources_str='{}',
+                          metadata='{}')
+        request = managed_jobsv1_pb2.CancelJobsRequest(job_name='b',
+                                                       user_hash='abcd1234',
+                                                       current_workspace='ws1')
+        context_mock = mock.Mock()
+
+        response = self.service.CancelJobs(request, context_mock)
+
+        assert response.message.lower() == (
+            f"'b' job with id {self.job_ids['job_id2']} is scheduled to be "
+            'cancelled.')
+        assert str(other_job_id) not in response.message
+        assert state.get_status(other_job_id) == state.ManagedJobStatus.PENDING
+        context_mock.abort.assert_not_called()
+
+    def test_cancel_jobs_by_name_only_other_users_job(self):
+        """A name that only another user's job has cancels nothing."""
+        request = managed_jobsv1_pb2.CancelJobsRequest(job_name='a',
+                                                       user_hash='efgh5678',
+                                                       current_workspace='ws1')
+        context_mock = mock.Mock()
+
+        response = self.service.CancelJobs(request, context_mock)
+
+        assert response.message == "No running job found with name 'a'."
+        assert state.get_status(
+            self.job_ids['job_id1']) == state.ManagedJobStatus.PENDING
+        context_mock.abort.assert_not_called()
+
     def test_cancel_jobs_by_pool_success(self):
         """Test successful job cancellation by pool using real seed data."""
         # Use the pool name from seed data
