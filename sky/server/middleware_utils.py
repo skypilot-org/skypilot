@@ -123,6 +123,7 @@ REJECT_REASON_UNAUTHORIZED = 'unauthorized'
 REJECT_REASON_FORBIDDEN = 'forbidden'
 REJECT_REASON_SHUTTING_DOWN = 'shutting_down'
 REJECT_REASON_API_VERSION = 'api_version'
+REJECT_REASON_IDEMPOTENCY_KEY = 'idempotency_key'
 # Could not reach the auth proxy at all (connection error, timeout).
 REJECT_REASON_AUTH_PROXY_UNAVAILABLE = 'auth_proxy_unavailable'
 # Reached it, and the answer was unusable: authenticated but no user info, or

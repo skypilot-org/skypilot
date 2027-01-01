@@ -39,6 +39,7 @@ async def launch(
         sdk_async.StreamConfig] = sdk_async.DEFAULT_STREAM_CONFIG,
     job_group: Union[int, str, None, sdk._AutoJobGroup] = sdk.AUTO_JOB_GROUP,  # pylint: disable=protected-access
     depends_on: Optional[List[int]] = None,
+    idempotency_key: Optional[str] = None,
 ) -> Tuple[Optional[List[int]], Optional[backends.ResourceHandle]]:
     """Async version of launch() that launches a managed job."""
     request_id = await asyncio.to_thread(sdk.launch,
@@ -48,6 +49,7 @@ async def launch(
                                          num_jobs,
                                          job_group=job_group,
                                          depends_on=depends_on,
+                                         idempotency_key=idempotency_key,
                                          _need_confirmation=_need_confirmation)
     if stream_logs is not None:
         return await sdk_async._stream_and_get(request_id, stream_logs)  # pylint: disable=protected-access

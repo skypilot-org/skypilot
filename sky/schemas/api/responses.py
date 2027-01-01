@@ -97,6 +97,21 @@ class APIHealthResponse(ResponseBaseModel):
     # The largest `limit` this server accepts in a sync call; unset when the
     # server does not answer sync calls (see server constants SYNC_CALL_HEADER).
     sync_call_max_limit: Optional[int] = None
+    # The requests that take an idempotency key (see server constants
+    # IDEMPOTENCY_KEY_HEADER), e.g. 'sky.jobs.launch'; unset on servers that
+    # predate idempotency keys.
+    idempotent_requests: Optional[List[str]] = None
+
+
+class RequestWithdrawalResponse(ResponseBaseModel):
+    """Response for withdrawing an idempotency key."""
+    # The ID of the request the key names.
+    request_id: str
+    # True when a placeholder holds the ID, so no request is ever recorded
+    # under the key; False when the request was recorded first.
+    withdrawn: bool
+    # The status of the request that holds the ID.
+    status: str
 
 
 class StatusResponse(ResponseBaseModel):

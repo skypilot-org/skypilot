@@ -424,10 +424,11 @@ async def exec(  # pylint: disable=redefined-builtin
     down: bool = False,  # pylint: disable=redefined-outer-name
     backend: Optional['backends.Backend'] = None,
     stream_logs: Optional[StreamConfig] = DEFAULT_STREAM_CONFIG,
+    idempotency_key: Optional[str] = None,
 ) -> Tuple[Optional[int], Optional['backends.ResourceHandle']]:
     """Async version of exec() that executes a task on an existing cluster."""
     request_id = await asyncio.to_thread(sdk.exec, task, cluster_name, dryrun,
-                                         down, backend)
+                                         down, backend, idempotency_key)
     if stream_logs is not None:
         return await _stream_and_get(request_id, stream_logs)
     else:
