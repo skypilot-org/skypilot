@@ -67,6 +67,8 @@ class InstanceTypeInfo(NamedTuple):
     - price: Regular instance price per hour (cheapest across all regions).
     - spot_price: Spot instance price per hour (cheapest across all regions).
     - region: Region where this instance type belongs to.
+    - catalog_age_seconds: Age of the server's cached catalog at query time,
+      or None if unknown. Providers may have sampled prices earlier.
     """
     cloud: str
     instance_type: Optional[str]
@@ -78,6 +80,7 @@ class InstanceTypeInfo(NamedTuple):
     price: float
     spot_price: float
     region: str
+    catalog_age_seconds: Optional[int] = None
 
 
 def get_catalog_path(filename: str) -> str:
@@ -161,7 +164,11 @@ class LazyDataFrame:
     a bool indicating whether the update was done.
     """
 
-    def __init__(self, filename: str, update_if_stale_func: Callable[[], bool]):
+    def __init__(self,
+                 filename: str,
+                 update_if_stale_func: Callable[[], bool],
+                 checksum_path: Optional[str] = None):
+        self._checksum_path = checksum_path
         self._filename = filename
         self._df: Optional['pd.DataFrame'] = None
         # mtime of the file when self._df was read. Another process (e.g.
@@ -189,6 +196,18 @@ class LazyDataFrame:
                 self._df = pd.read_csv(self._filename,
                                        dtype={'AcceleratorName': str})
                 self._df_mtime = mtime
+                # Failed refreshes touch the CSV to throttle retries. Only a
+                # successful download writes the checksum. Locally generated
+                # catalogs (e.g. Nebius contract prices) have just the CSV.
+                updated_at = mtime
+                if self._checksum_path is not None:
+                    try:
+                        updated_at = os.path.getmtime(self._checksum_path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        updated_at = None
+                self._df.attrs['catalog_updated_at'] = updated_at
             except Exception as e:  # pylint: disable=broad-except
                 # As users can manually modify the catalog, read_csv can fail.
                 logger.error(f'Failed to read {self._filename}. '
@@ -314,7 +333,9 @@ def read_catalog(filename: str,
             logger.debug(f'Updated {cloud} catalog {filename}.')
         return True
 
-    return LazyDataFrame(catalog_path, update_if_stale_func=_update_catalog)
+    return LazyDataFrame(catalog_path,
+                         update_if_stale_func=_update_catalog,
+                         checksum_path=meta_path + '.md5')
 
 
 def _get_instance_type(
@@ -821,7 +842,18 @@ def list_accelerators_impl(
         #  ValueError: malformed node or string: <_ast.Name object at ..>
         df['DeviceMemoryGiB'] = None
 
+    # A merged catalog may contain rows from different snapshots.
+    if 'CatalogUpdatedAt' not in df:
+        df['CatalogUpdatedAt'] = df.attrs.get('catalog_updated_at')
+    now = time.time()
+
+    def catalog_age(updated_at: Optional[float]) -> Optional[int]:
+        if updated_at is None or pd.isna(updated_at):
+            return None
+        return max(0, int(now - updated_at))
+
     df = df[[
+        'CatalogUpdatedAt',
         'InstanceType',
         'AcceleratorName',
         'AcceleratorCount',
@@ -871,6 +903,7 @@ def list_accelerators_impl(
                 row['Price'],
                 row['SpotPrice'],
                 row['Region'],
+                catalog_age(row['CatalogUpdatedAt']),
             ),
             axis='columns',
         ).tolist()

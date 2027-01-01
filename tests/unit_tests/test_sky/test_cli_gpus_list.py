@@ -4,6 +4,7 @@ This module contains tests for the gpus_list/show_gpus functions in
 sky.client.cli.command module. The show_gpus command is deprecated
 in favor of `sky gpus list`.
 """
+import json
 from unittest import mock
 
 from click.testing import CliRunner
@@ -65,6 +66,39 @@ class TestGpusList:
 
         assert result.exit_code == 0
         assert 'V100' in result.output
+
+    @pytest.mark.parametrize('age,expected', [(0, '< 1s'), (3720, '1h 2m'),
+                                              (None, '-')])
+    def test_catalog_age(self, age, expected):
+        self.cloud_registry_mock.return_value = None
+        info = catalog_common.InstanceTypeInfo('AWS', 'p3.2xlarge', 'V100', 1,
+                                               8, 16, 61, 3.06, 0.9,
+                                               'us-east-1', age)
+        self.stream_and_get_mock.return_value = {'V100': [info]}
+        with mock.patch.object(sdk, 'list_accelerators'):
+            args = ['V100', '--all-regions']
+            default = self.runner.invoke(command.gpus_list, args)
+            assert default.exit_code == 0, default.output
+            assert 'CATALOG_AGE' not in default.output
+            result = self.runner.invoke(command.gpus_list,
+                                        args + ['--show-catalog-age'])
+            assert result.exit_code == 0, result.output
+            assert 'CATALOG_AGE' in result.output
+            assert result.output.strip().endswith(expected)
+
+            args += ['-o', 'json']
+            default = self.runner.invoke(command.gpus_list, args)
+            assert 'catalog_age_seconds' not in json.loads(
+                default.output)['V100'][0]
+            result = self.runner.invoke(command.gpus_list,
+                                        args + ['--show-catalog-age'])
+            assert json.loads(
+                result.output)['V100'][0]['catalog_age_seconds'] == age
+
+    def test_catalog_age_requires_prices(self):
+        result = self.runner.invoke(command.gpus_list, ['--show-catalog-age'])
+        assert result.exit_code == 2
+        assert 'accelerator name or --all' in result.output
 
     def test_gpus_list_with_specific_accelerator(self):
         """Test show_gpus with a specific accelerator string."""

@@ -82,6 +82,8 @@ def test_personal_catalog_expires_and_stale_catalog_is_used_on_failure():
     clock = [1000.0]
     static_df = _catalog(1.0)
     personal_df = _catalog(0.5)
+    static_df.attrs['catalog_updated_at'] = 100
+    personal_df.attrs['catalog_updated_at'] = 900
     refreshed_df = _catalog(0.25)
     fetch = mock.Mock(side_effect=[
         personal_df,
@@ -110,6 +112,7 @@ def test_personal_catalog_expires_and_stale_catalog_is_used_on_failure():
         clock[0] += nebius_catalog._PULL_FREQUENCY_HOURS * 3600 + 1
         result = nebius_catalog._get_df()
         assert result.iloc[0]['Price'] == 0.5
+        assert result.iloc[0]['CatalogUpdatedAt'] == 900
         assert fetch.call_count == 2
 
         # The failed refresh is cached and serves stale personalized pricing.

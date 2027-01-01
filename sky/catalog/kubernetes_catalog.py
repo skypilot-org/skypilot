@@ -347,7 +347,8 @@ def list_accelerators_in_contexts(
                       columns=[
                           'Cloud', 'InstanceType', 'AcceleratorName',
                           'AcceleratorCount', 'vCPUs', 'DeviceMemoryGiB',
-                          'MemoryGiB', 'Price', 'SpotPrice', 'Region'
+                          'MemoryGiB', 'Price', 'SpotPrice', 'Region',
+                          'CatalogAgeSeconds'
                       ])
     df['GpuInfo'] = True
     # all_regions=True keeps one entry per context (the Region column): without

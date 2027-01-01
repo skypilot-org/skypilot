@@ -757,6 +757,23 @@ class TestHandlersRegistration:
         assert expected_key in return_value_serializers.handlers
 
 
+@pytest.mark.parametrize('version,length', [
+    (77, 10),
+    (server_constants.MIN_CATALOG_AGE_API_VERSION, 11),
+])
+def test_list_accelerators_catalog_age(version, length):
+    serializer = return_value_serializers.get_serializer(
+        server_constants.REQUEST_NAME_PREFIX + 'list_accelerators')
+    row = [
+        'AWS', 'p3.2xlarge', 'V100', 1, 8, 16, 61, 3.06, 0.9, 'us-east-1', 42
+    ]
+    with mock.patch.object(return_value_serializers.versions,
+                           'get_remote_api_version',
+                           return_value=version):
+        result = json.loads(serializer({'V100': [row]}))
+    assert result == {'V100': [row[:length]]}
+
+
 class TestRealtimeGpuAvailabilitySerializer:
     """Tests for the parent and fraction fields of GPU availability."""
 
