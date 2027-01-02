@@ -5,7 +5,7 @@ import logging
 import os
 import threading
 import traceback
-from typing import Awaitable, Callable, Dict, List, Optional, Union
+from typing import Awaitable, Callable, Dict, List, Optional, Set, Union
 
 import aiohttp
 import fastapi
@@ -111,9 +111,36 @@ class SkyServeLoadBalancer:
         # connection is available.
         # Reference: https://github.com/encode/httpcore/blob/a8f80980daaca98d556baea1783c5568775daadc/httpcore/_async/connection_pool.py#L69-L71 # pylint: disable=line-too-long
         self._client_pool: Dict[str, httpx.AsyncClient] = dict()
+        self._active_requests_per_client: Dict[httpx.AsyncClient, int] = dict()
+        self._draining_clients: Set[httpx.AsyncClient] = set()
         # We need this lock to avoid getting from the client pool while
         # updating it from _sync_with_controller.
         self._client_pool_lock: threading.Lock = threading.Lock()
+
+    async def _release_request(
+        self,
+        url: str,
+        client: httpx.AsyncClient,
+        release_load_fn: Callable[[], None],
+    ) -> None:
+        """Release policy load (if client is still active) and client ref."""
+        should_close = False
+        with self._client_pool_lock:
+            if self._client_pool.get(url, None) is client:
+                release_load_fn()
+            remaining = self._active_requests_per_client.get(client, 0) - 1
+            if remaining > 0:
+                self._active_requests_per_client[client] = remaining
+            else:
+                self._active_requests_per_client.pop(client, None)
+                if client in self._draining_clients:
+                    self._draining_clients.remove(client)
+                    should_close = True
+        if should_close:
+            try:
+                await client.aclose()
+            except Exception:  # pylint: disable=broad-except
+                logger.exception('Error closing drained replica client.')
 
     async def _sync_with_controller_once(self) -> List[asyncio.Task]:
         close_client_tasks = []
@@ -159,8 +186,12 @@ class SkyServeLoadBalancer:
                         self._client_pool.keys()) - set(ready_replica_urls)
                     client_to_close = []
                     for replica_url in urls_to_close:
-                        client_to_close.append(
-                            self._client_pool.pop(replica_url))
+                        client = self._client_pool.pop(replica_url)
+                        if self._active_requests_per_client.get(client, 0) > 0:
+                            self._draining_clients.add(client)
+                        else:
+                            self._active_requests_per_client.pop(client, None)
+                            client_to_close.append(client)
                 for client in client_to_close:
                     close_client_tasks.append(client.aclose())
         return close_client_tasks
@@ -200,16 +231,22 @@ class SkyServeLoadBalancer:
         """
         logger.info(f'Proxy request to {url}')
         release_load: Optional[Callable[[], None]] = None
+        client_to_release: Optional[httpx.AsyncClient] = None
         try:
-            release_load = self._load_balancing_policy.begin_request(
-                url, request)
             # We defer the get of the client here on purpose, for case when the
             # replica is ready in `_proxy_with_retries` but refreshed before
             # entering this function. In that case we will return an error here
-            # and retry to find next ready replica. We also need to wait for the
-            # update of the client pool to finish before getting the client.
+            # and retry to find next ready replica. Acquire policy load and the
+            # client lease together under `_client_pool_lock` so load accounting
+            # stays bound to this client generation across URL re-admission.
             with self._client_pool_lock:
+                release_load = self._load_balancing_policy.begin_request(
+                    url, request)
                 client = self._client_pool.get(url, None)
+                if client is not None:
+                    self._active_requests_per_client[client] = (
+                        self._active_requests_per_client.get(client, 0) + 1)
+                    client_to_release = client
             if client is None:
                 return RuntimeError(f'Client for {url} not found.')
             worker_url = httpx.URL(path=request.url.path,
@@ -223,23 +260,27 @@ class SkyServeLoadBalancer:
             proxy_response = await client.send(proxy_request, stream=True)
 
             async def cleanup_response(
-                    release_load: Callable[[], None]) -> None:
+                    proxied_client: httpx.AsyncClient,
+                    release_load_fn: Callable[[], None]) -> None:
                 try:
                     await proxy_response.aclose()
                 except Exception:  # pylint: disable=broad-except
                     logger.exception(
                         f'Error closing proxied response to {url}.')
                 finally:
-                    release_load()
+                    await self._release_request(url, proxied_client,
+                                                release_load_fn)
 
             assert release_load is not None
             response = _CleanupStreamingResponse(
                 content=proxy_response.aiter_raw(),
                 status_code=proxy_response.status_code,
                 headers=proxy_response.headers,
-                cleanup=functools.partial(cleanup_response, release_load))
+                cleanup=functools.partial(cleanup_response, client,
+                                          release_load))
             # Transfer release ownership to the streaming response.
             release_load = None
+            client_to_release = None
             return response
         except (httpx.RequestError, httpx.HTTPStatusError) as e:
             logger.error(f'Error when proxy request to {url}: '
@@ -248,10 +289,13 @@ class SkyServeLoadBalancer:
             return e
         finally:
             # If proxying failed before release ownership was transferred to
-            # a StreamingResponse, release the load here. This also covers a
-            # replica disappearing from the client pool between selection and
-            # proxying.
-            if release_load is not None:
+            # a StreamingResponse, release the load and client reference here.
+            # This also covers a replica disappearing from the client pool
+            # between selection and proxying.
+            if client_to_release is not None and release_load is not None:
+                await self._release_request(url, client_to_release,
+                                            release_load)
+            elif release_load is not None:
                 release_load()  # pylint: disable=not-callable
 
     async def _proxy_with_retries(
