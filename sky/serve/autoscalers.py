@@ -410,12 +410,12 @@ class _AutoscalerWithHysteresis(Autoscaler):
         self.scale_up_threshold: int = int(
             upscale_delay_seconds /
             constants.AUTOSCALER_DEFAULT_DECISION_INTERVAL_SECONDS)
-        downscale_delay_seconds = (
+        self._downscale_delay_seconds = (
             spec.downscale_delay_seconds
             if spec.downscale_delay_seconds is not None else
             constants.AUTOSCALER_DEFAULT_DOWNSCALE_DELAY_SECONDS)
         self.scale_down_threshold: int = int(
-            downscale_delay_seconds /
+            self._downscale_delay_seconds /
             constants.AUTOSCALER_DEFAULT_DECISION_INTERVAL_SECONDS)
 
     def __init__(self,
@@ -449,6 +449,9 @@ class _AutoscalerWithHysteresis(Autoscaler):
         self.downscale_counter = 0
         self._setup_thresholds(spec)
 
+    def _downscale_delay_elapsed(self) -> bool:
+        return self.downscale_counter >= self.scale_down_threshold
+
     def _set_target_num_replicas_with_hysteresis(self) -> None:
         """Set target_num_replicas based on request rate with hysteresis."""
         target_num_replicas = self._calculate_target_num_replicas()
@@ -466,7 +469,7 @@ class _AutoscalerWithHysteresis(Autoscaler):
         elif target_num_replicas < self.target_num_replicas:
             self.downscale_counter += 1
             self.upscale_counter = 0
-            if self.downscale_counter >= self.scale_down_threshold:
+            if self._downscale_delay_elapsed():
                 self.downscale_counter = 0
                 self.target_num_replicas = target_num_replicas
         else:
@@ -479,8 +482,7 @@ class _AutoscalerWithHysteresis(Autoscaler):
             f'Num overprovision: {self.num_overprovision}. '
             f'Upscale counter: {self.upscale_counter}/'
             f'{self.scale_up_threshold}. '
-            f'Downscale counter: {self.downscale_counter}/'
-            f'{self.scale_down_threshold}. ')
+            f'Consecutive downscale observations: {self.downscale_counter}. ')
 
 
 class RequestRateAutoscaler(_AutoscalerWithHysteresis):
@@ -1125,6 +1127,7 @@ class QueueLengthAutoscaler(_AutoscalerWithHysteresis):
             service_name: The pool name (used to query pending jobs).
         """
         super().__init__(service_name, spec, version)
+        self._downscale_started_at = 0.0
         # Use default threshold if not specified
         self.queue_length_threshold = (
             spec.queue_length_threshold
@@ -1135,6 +1138,14 @@ class QueueLengthAutoscaler(_AutoscalerWithHysteresis):
                     f'min_replicas={self.min_replicas}, '
                     f'max_replicas={self.max_replicas}, '
                     f'queue_length_threshold={self.queue_length_threshold}')
+
+    def _downscale_delay_elapsed(self) -> bool:
+        # Replica operations can delay the next controller poll. Measure from
+        # the first downscale observation rather than counting fixed intervals.
+        now = time.monotonic()
+        if self.downscale_counter <= 1:
+            self._downscale_started_at = now
+        return now - self._downscale_started_at >= self._downscale_delay_seconds
 
     def _calculate_target_num_replicas(self) -> int:
         """Calculate target number of replicas based on queue length."""
