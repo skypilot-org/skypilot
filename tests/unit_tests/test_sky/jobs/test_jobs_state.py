@@ -1950,6 +1950,9 @@ class TestInfraFilter:
         # `from_str` re-attaches the `ssh-` the context is stored under.
         assert self._match('ssh/my-pool')[0] == ['job-ssh-pool']
 
+    def test_ssh_wildcard_matches_pool(self, _seed_infra_jobs):
+        assert self._match('ssh/*')[0] == ['job-ssh-pool']
+
     def test_underscore_is_literal_not_a_wildcard(self, _seed_infra_jobs):
         # Without LIKE escaping this would also match `gkeXsky-dev...`.
         assert self._match('k8s/gke_sky-dev')[0] == ['job-gke']
