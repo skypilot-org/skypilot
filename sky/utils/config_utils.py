@@ -280,7 +280,9 @@ def _recursive_update(
             (next_allowed_override_keys, next_disallowed_override_keys
             ) = _check_allowed_and_disallowed_override_keys(
                 key, allowed_override_keys, disallowed_override_keys)
-            if key in ['custom_metadata', 'pod_config'] and key in base_config:
+            if (key in ['custom_metadata', 'pod_config'] and
+                    isinstance(value, dict) and key in base_config and
+                    isinstance(base_config[key], dict)):
                 merge_k8s_configs(base_config[key], value,
                                   next_allowed_override_keys,
                                   next_disallowed_override_keys)
@@ -297,7 +299,8 @@ def _recursive_update(
         (next_allowed_override_keys, next_disallowed_override_keys
         ) = _check_allowed_and_disallowed_override_keys(
             key, allowed_override_keys, disallowed_override_keys)
-        if key == 'kubernetes' and key in base_config:
+        if (key == 'kubernetes' and isinstance(value, dict) and
+                key in base_config and isinstance(base_config[key], dict)):
             _update_k8s_config(base_config[key], value,
                                next_allowed_override_keys,
                                next_disallowed_override_keys)
@@ -368,9 +371,10 @@ def _validate_mergeable_types(key: Any, base_value: Any,
     Only checked where the merge actually reads the base value: an override
     that replaces the base outright works whatever shape the base has.
     """
-    if override_value is None:
-        # An explicit null replaces the value; Kubernetes reads a null field as
-        # absent, so this is how a config clears an inherited subtree.
+    if base_value is None or override_value is None:
+        # An explicit null replaces the value, and a null base value is
+        # equivalent to an absent key (Kubernetes reads a null field as absent),
+        # so neither case merges into an existing base structure.
         return
     if isinstance(override_value, dict):
         # Always merged key by key, so the base has to be a dict to recurse
@@ -425,13 +429,14 @@ def merge_k8s_configs(
         (next_allowed_override_keys, next_disallowed_override_keys
         ) = _check_allowed_and_disallowed_override_keys(
             key, allowed_override_keys, disallowed_override_keys)
-        if key in base_config:
+        base_has_value = key in base_config and base_config[key] is not None
+        if base_has_value:
             _validate_mergeable_types(key, base_config[key], value)
-        if isinstance(value, dict) and key in base_config:
+        if isinstance(value, dict) and base_has_value:
             merge_k8s_configs(base_config[key], value,
                               next_allowed_override_keys,
                               next_disallowed_override_keys)
-        elif isinstance(value, list) and key in base_config:
+        elif isinstance(value, list) and base_has_value:
             if key == 'nodeSelectorTerms':
                 base_config[key] = _merge_node_selector_terms(
                     base_config[key], value)
@@ -534,7 +539,7 @@ def _merge_node_selector_terms(
                                 base_val.append(copy.deepcopy(item))
                     else:
                         _validate_mergeable_types(field, base_val, override_val)
-                elif field in merged_term:
+                elif field in merged_term and merged_term[field] is not None:
                     _validate_mergeable_types(field, merged_term[field],
                                               override_val)
                     if isinstance(override_val, dict):
