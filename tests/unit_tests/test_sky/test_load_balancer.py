@@ -445,19 +445,40 @@ async def test_retired_replica_client_stays_open_until_last_stream_finishes(
     assert retiring_client in lb._draining_clients
 
     # Re-admitting the same URL allocates a fresh client without closing the
-    # draining client early.
+    # draining client early, and finishing the old stream must not decrement
+    # load acquired on the replacement client.
     _patch_controller_sync_response(monkeypatch, [retiring_url, staying_url])
     await lb._sync_with_controller_once()
     replacement_client = lb._client_pool[retiring_url]
     assert replacement_client is not retiring_client
     retiring_client.aclose.assert_not_awaited()
 
-    # Completing the last in-flight stream closes the retired client cleanly.
+    finish_replacement = asyncio.Event()
+    replacement_resp = _make_streaming_response(
+        stream_body(finish_replacement, b's3'))
+    replacement_client.build_request = mock.MagicMock(
+        return_value=mock.sentinel.replacement_request)
+    replacement_client.send = mock.AsyncMock(return_value=replacement_resp)
+    streaming_3 = await lb._proxy_request_to(retiring_url, _make_request())
+    assert lb._load_balancing_policy.load_map.get(retiring_url) == 1
+
+    # Completing the last in-flight stream on the old client closes the retired
+    # client cleanly while leaving the replacement client's load count at 1.
     finish_stream_2.set()
     await task_2
     retiring_client.aclose.assert_awaited_once()
     assert retiring_client not in lb._draining_clients
     assert retiring_client not in lb._active_requests_per_client
+    assert lb._load_balancing_policy.load_map.get(retiring_url) == 1
+
+    finish_replacement.set()
+    await streaming_3({
+        'type': 'http',
+        'asgi': {
+            'spec_version': '2.3'
+        }
+    }, receive, mock.AsyncMock())
+    assert lb._load_balancing_policy.load_map.get(retiring_url) == 0
     await replacement_client.aclose()
 
     bodies_1 = b''.join(m.get('body', b'') for m in received_1)
