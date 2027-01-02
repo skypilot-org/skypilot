@@ -2,6 +2,8 @@
 import asyncio
 from unittest import mock
 
+from aiohttp import test_utils
+from aiohttp import web
 import httpx
 import pytest
 
@@ -24,6 +26,48 @@ def _make_load_balancer():
         controller_url='http://controller',
         load_balancer_port=30001,
         load_balancing_policy_name='least_load')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('first_response_status', [200, 503])
+async def test_controller_sync_preserves_requests_during_report(
+        first_response_status):
+    batches = []
+    first_report_received = asyncio.Event()
+    send_first_response = asyncio.Event()
+
+    async def receive_report(request):
+        report = await request.json()
+        batches.append(report['request_aggregator']['timestamps'])
+        if len(batches) == 1:
+            first_report_received.set()
+            await send_first_response.wait()
+            return web.json_response({'replica_info': {}},
+                                     status=first_response_status)
+        return web.json_response({'replica_info': {}})
+
+    app = web.Application()
+    app.router.add_post('/controller/load_balancer_sync', receive_report)
+    async with test_utils.TestServer(app) as server:
+        lb = load_balancer.SkyServeLoadBalancer(
+            controller_url=str(server.make_url('/').origin()),
+            load_balancer_port=30001,
+            load_balancing_policy_name='least_load')
+        aggregator = lb._request_aggregator
+        aggregator.add(_make_request())
+        first_timestamp = aggregator.to_dict()['timestamps'][0]
+        report_task = asyncio.create_task(lb._sync_with_controller_once())
+        try:
+            await asyncio.wait_for(first_report_received.wait(), timeout=4)
+            aggregator.add(_make_request())
+            second_timestamp = aggregator.to_dict()['timestamps'][-1]
+        finally:
+            send_first_response.set()
+            await report_task
+
+        await lb._sync_with_controller_once()
+        assert batches == [[first_timestamp], [second_timestamp]]
+        assert aggregator.to_dict()['timestamps'] == []
 
 
 async def _run_response_with_client_disconnect(response, spec_version):
